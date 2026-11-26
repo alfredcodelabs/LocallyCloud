@@ -3761,6 +3761,7 @@ mod tests {
             vpc_config: None,
             logging_config: Default::default(),
             tracing_mode: crate::model::TracingMode::PassThrough,
+            image: None,
         }
     }
 

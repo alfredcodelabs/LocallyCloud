@@ -30,6 +30,9 @@ use uuid::Uuid;
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::ecr::{
+    EcrImage, EcrImageApi, EcrImageError, EcrImagePullRequest,
+};
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
@@ -159,6 +162,25 @@ impl EcrHandler {
     ) -> Option<ImageBlobs> {
         self.registry_v2
             .image_blobs(account, region, name, reference)
+    }
+
+    fn resolve_image_blocking(
+        &self,
+        request: EcrImagePullRequest,
+    ) -> Result<EcrImage, EcrImageError> {
+        validate_repository_name(&request.repository)
+            .map_err(|_| EcrImageError::RepositoryNotFound)?;
+        self.authorize_caller_pull(&request.caller, &request.repository)
+            .map_err(|error| match error.http_status {
+                500.. => EcrImageError::Unavailable,
+                _ => EcrImageError::AccessDenied,
+            })?;
+        let key = registry_v2::RepoKey {
+            account: request.caller.account_id,
+            region: request.caller.region,
+            name: request.repository,
+        };
+        self.registry_v2.resolve_image(&key, &request.reference)
     }
 
     /// Read/decrypt only the requested image on a blocking worker.
@@ -1084,10 +1106,36 @@ async fn register_with_state_config(
     Ok(handle)
 }
 
+#[async_trait]
+impl EcrImageApi for EcrHandler {
+    async fn resolve_image(&self, request: EcrImagePullRequest) -> Result<EcrImage, EcrImageError> {
+        let handler = self.clone();
+        tokio::task::spawn_blocking(move || handler.resolve_image_blocking(request))
+            .await
+            .map_err(|_| EcrImageError::Unavailable)?
+    }
+
+    fn open_blob(
+        &self,
+        account_id: &str,
+        region: &str,
+        repository: &str,
+        digest: &str,
+    ) -> Result<Box<dyn std::io::Read + Send>, EcrImageError> {
+        let key = registry_v2::RepoKey {
+            account: account_id.into(),
+            region: region.into(),
+            name: repository.into(),
+        };
+        self.registry_v2.blob_reader(&key, digest)
+    }
+}
+
 fn register_handle(registry: &Arc<ServiceRegistry>, handle: Arc<EcrHandler>) {
-    registry.register_native(
+    registry.register_native_with_ecr_image_api(
         ServiceName::new("ecr"),
         ServiceMetadata::new(AwsProtocol::Json11, Some(TARGET_PREFIX)),
+        handle.clone(),
         handle,
     );
 }
@@ -1099,12 +1147,7 @@ pub fn register(registry: &Arc<ServiceRegistry>) {
 
 pub fn register_with_handle(registry: &Arc<ServiceRegistry>) -> Arc<EcrHandler> {
     let handle = Arc::new(EcrHandler::with_registry(registry));
-    let handler: Arc<dyn NativeHandler> = handle.clone();
-    registry.register_native(
-        ServiceName::new("ecr"),
-        ServiceMetadata::new(AwsProtocol::Json11, Some(TARGET_PREFIX)),
-        handler,
-    );
+    register_handle(registry, handle.clone());
     handle
 }
 

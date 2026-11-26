@@ -462,6 +462,7 @@ fn mapping_arn(req: &ServiceRequest, uuid: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control_plane::create_function;
     use locallycloud_core::integration::authorization::{
         AuthorizationError, AuthorizationEvaluator,
     };

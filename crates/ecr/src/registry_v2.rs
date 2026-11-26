@@ -13,9 +13,13 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+use locallycloud_core::integration::ecr::{
+    EcrImage, EcrImageError, EcrImageLayer, EcrImageReference,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub(super) const MAX_MANIFEST: usize = 4 * 1024 * 1024;
 const MAX_UPLOADS: usize = 32;
@@ -23,6 +27,9 @@ const MAX_UPLOADS: usize = 32;
 const STREAM_CHUNKS_IN_FLIGHT: usize = 2;
 pub(super) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub(super) const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
+const OCI_IMAGE_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+const DOCKER_IMAGE_CONFIG: &str = "application/vnd.docker.container.image.v1+json";
+const MAX_IMAGE_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct RepoKey {
@@ -50,6 +57,31 @@ pub(super) enum BlobStorage {
 pub(super) struct Blob {
     pub(super) size: u64,
     pub(super) storage: BlobStorage,
+}
+
+/// `Read` over a sealed blob; the final read fails if the content does not match its digest.
+struct BlobRead {
+    reader: Box<BlobReader>,
+    chunk: Zeroizing<Vec<u8>>,
+    offset: usize,
+}
+
+impl std::io::Read for BlobRead {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        while self.offset == self.chunk.len() {
+            match self.reader.next_chunk()? {
+                Some(chunk) => {
+                    self.chunk = chunk;
+                    self.offset = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let count = buffer.len().min(self.chunk.len() - self.offset);
+        buffer[..count].copy_from_slice(&self.chunk[self.offset..self.offset + count]);
+        self.offset += count;
+        Ok(count)
+    }
 }
 
 /// Open handle on one committed blob, readable outside the registry lock.
@@ -359,8 +391,7 @@ impl RegistryV2Handler {
             }
             if !matches!(
                 value["config"]["mediaType"].as_str()?,
-                "application/vnd.oci.image.config.v1+json"
-                    | "application/vnd.docker.container.image.v1+json"
+                OCI_IMAGE_CONFIG | DOCKER_IMAGE_CONFIG
             ) {
                 return None;
             }
@@ -398,6 +429,99 @@ impl RegistryV2Handler {
             .collect::<Option<Vec<_>>>()?;
         Some((config, layers))
     }
+    /// Resolve a tag or digest to its manifest, image configuration and layer descriptors.
+    pub(crate) fn resolve_image(
+        &self,
+        key: &RepoKey,
+        reference: &EcrImageReference,
+    ) -> Result<EcrImage, EcrImageError> {
+        let corrupt = || EcrImageError::Unavailable;
+        let (manifest_digest, config, layers) = {
+            let repos = self.repos.lock().map_err(|_| EcrImageError::Unavailable)?;
+            let repo = repos.get(key).ok_or(EcrImageError::RepositoryNotFound)?;
+            let digest = match reference {
+                EcrImageReference::Tag(tag) => repo.tags.get(tag),
+                EcrImageReference::Digest(digest) => Some(digest),
+            }
+            .ok_or(EcrImageError::ImageNotFound)?;
+            let (manifest, _) = repo
+                .manifests
+                .get(digest)
+                .ok_or(EcrImageError::ImageNotFound)?;
+            let value: Value = serde_json::from_slice(manifest).map_err(|_| corrupt())?;
+            let config_type = value["config"]["mediaType"].as_str().unwrap_or_default();
+            if !matches!(config_type, OCI_IMAGE_CONFIG | DOCKER_IMAGE_CONFIG) {
+                return Err(EcrImageError::UnsupportedManifest(config_type.to_owned()));
+            }
+            let descriptor = |entry: &Value| -> Result<(String, Blob), EcrImageError> {
+                let digest = entry["digest"].as_str().ok_or_else(corrupt)?;
+                let blob = *repo.blobs.get(digest).ok_or_else(corrupt)?;
+                (Some(blob.size) == entry["size"].as_u64())
+                    .then(|| (digest.to_owned(), blob))
+                    .ok_or_else(corrupt)
+            };
+            let config = descriptor(&value["config"])?;
+            if config.1.size > MAX_IMAGE_CONFIG_BYTES {
+                return Err(EcrImageError::UnsupportedManifest(
+                    "image configuration exceeds 8 MiB".into(),
+                ));
+            }
+            let layers = value["layers"]
+                .as_array()
+                .ok_or_else(corrupt)?
+                .iter()
+                .map(|layer| {
+                    let (digest, blob) = descriptor(layer)?;
+                    Ok(EcrImageLayer {
+                        digest,
+                        media_type: layer["mediaType"].as_str().ok_or_else(corrupt)?.to_owned(),
+                        size: blob.size,
+                    })
+                })
+                .collect::<Result<Vec<_>, EcrImageError>>()?;
+            (digest.clone(), config, layers)
+        };
+        let (config_digest, config_blob) = config;
+        let config = self
+            .open_blob(key, &config_digest, config_blob)
+            .and_then(BlobSource::read_all)
+            .map_err(|_| corrupt())?;
+        Ok(EcrImage {
+            manifest_digest,
+            config: Bytes::from(config),
+            layers,
+        })
+    }
+
+    /// Sequential reader over one committed blob, outside the registry lock.
+    pub(crate) fn blob_reader(
+        &self,
+        key: &RepoKey,
+        digest: &str,
+    ) -> Result<Box<dyn std::io::Read + Send>, EcrImageError> {
+        let blob = {
+            let repos = self.repos.lock().map_err(|_| EcrImageError::Unavailable)?;
+            repos
+                .get(key)
+                .ok_or(EcrImageError::RepositoryNotFound)?
+                .blobs
+                .get(digest)
+                .copied()
+                .ok_or(EcrImageError::ImageNotFound)?
+        };
+        match self
+            .open_blob(key, digest, blob)
+            .map_err(|_| EcrImageError::Unavailable)?
+        {
+            BlobSource::Legacy(bytes) => Ok(Box::new(std::io::Cursor::new(bytes))),
+            BlobSource::File(reader) => Ok(Box::new(BlobRead {
+                reader,
+                chunk: Zeroizing::new(Vec::new()),
+                offset: 0,
+            })),
+        }
+    }
+
     fn upload(&self, key: &RepoKey, id: &str) -> Result<Arc<Mutex<Option<Spool>>>, BlobFailure> {
         let repos = self.repos.lock().map_err(|_| BlobFailure::Unavailable)?;
         let repo = repos.get(key).ok_or(BlobFailure::RepositoryUnknown)?;

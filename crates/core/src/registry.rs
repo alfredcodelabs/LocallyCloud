@@ -9,6 +9,7 @@ use crate::audit::{CompletionObserver, DispatchOutcome};
 use crate::handler::NativeHandler;
 use crate::integration::authorization::{AuthorizationEvaluator, AUTHORIZATION_EVALUATOR_VERSION};
 use crate::integration::dynamodb::{DynamoDbStreamsApi, DYNAMODB_STREAMS_API_VERSION};
+use crate::integration::ecr::{EcrImageApi, ECR_IMAGE_API_VERSION};
 use crate::integration::kms::{KmsInternalApi, KMS_INTERNAL_API_VERSION};
 use crate::integration::lambda::{LambdaInternalApi, LAMBDA_INTERNAL_API_VERSION};
 use crate::integration::logs::{InternalLogSink, INTERNAL_LOG_SINK_VERSION};
@@ -90,6 +91,7 @@ pub struct ServiceEntry {
     authorization_evaluator: Option<Arc<dyn AuthorizationEvaluator>>,
     dynamodb_streams_api: Option<Arc<dyn DynamoDbStreamsApi>>,
     s3_delivery_api: Option<Arc<dyn S3DeliveryAuthorizationApi>>,
+    ecr_image_api: Option<Arc<dyn EcrImageApi>>,
 }
 
 #[derive(Default)]
@@ -101,6 +103,7 @@ struct NativeCapabilities {
     authorization_evaluator: Option<Arc<dyn AuthorizationEvaluator>>,
     dynamodb_streams_api: Option<Arc<dyn DynamoDbStreamsApi>>,
     s3_delivery_api: Option<Arc<dyn S3DeliveryAuthorizationApi>>,
+    ecr_image_api: Option<Arc<dyn EcrImageApi>>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -284,6 +287,7 @@ impl ServiceRegistry {
                 authorization_evaluator: None,
                 dynamodb_streams_api: None,
                 s3_delivery_api: None,
+                ecr_image_api: None,
             },
         );
     }
@@ -409,6 +413,7 @@ impl ServiceRegistry {
             authorization_evaluator,
             dynamodb_streams_api,
             s3_delivery_api,
+            ecr_image_api,
         } = capabilities;
         self.services.insert(
             name,
@@ -423,6 +428,7 @@ impl ServiceRegistry {
                 authorization_evaluator,
                 dynamodb_streams_api,
                 s3_delivery_api,
+                ecr_image_api,
             },
         );
     }
@@ -527,6 +533,38 @@ impl ServiceRegistry {
                 .s3_delivery_api
                 .as_ref()
                 .filter(|api| api.version() == S3_DELIVERY_AUTHORIZATION_VERSION)
+                .cloned()
+        })
+    }
+
+    pub fn register_native_with_ecr_image_api(
+        &self,
+        name: ServiceName,
+        metadata: ServiceMetadata,
+        handler: Arc<dyn NativeHandler>,
+        api: Arc<dyn EcrImageApi>,
+    ) {
+        self.register_native_entry(
+            name,
+            metadata,
+            handler,
+            NativeCapabilities {
+                ecr_image_api: Some(api),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Resolve the version-compatible ECR image capability.
+    pub fn ecr_image_api(&self, name: &ServiceName) -> Option<Arc<dyn EcrImageApi>> {
+        self.services.get(name).and_then(|entry| {
+            if entry.disposition != Disposition::Native || entry.handler.is_none() {
+                return None;
+            }
+            entry
+                .ecr_image_api
+                .as_ref()
+                .filter(|api| api.version() == ECR_IMAGE_API_VERSION)
                 .cloned()
         })
     }

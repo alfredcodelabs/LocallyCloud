@@ -691,3 +691,118 @@ async fn multi_part_blobs_stream_from_files_and_legacy_rows_stay_readable() {
     let blobs = db.root.join("state.sqlite3.ecr-blobs-v1/blobs");
     assert_eq!(std::fs::read_dir(blobs).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn image_api_resolves_references_and_streams_verified_blobs() {
+    use locallycloud_core::integration::ecr::{
+        EcrImageApi, EcrImageError, EcrImagePullRequest, EcrImageReference,
+    };
+    use std::io::Read;
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    control(
+        &handler,
+        "CreateRepository",
+        json!({"repositoryName":"team/app"}),
+    )
+    .await;
+    let auth = token(&handler).await;
+    let config = br#"{"architecture":"arm64","os":"linux"}"#;
+    // Spans several 1 MiB frames so reads cross frame boundaries.
+    let layer: Vec<u8> = (0..2_500_000u32).map(|index| (index % 251) as u8).collect();
+    let config_digest = blob(&handler, &auth, config).await;
+    let layer_digest = blob(&handler, &auth, &layer).await;
+    let body = manifest(&config_digest, config.len(), &layer_digest, layer.len());
+    let pushed = registry(
+        &handler,
+        &auth,
+        Method::PUT,
+        "/v2/team/app/manifests/v1",
+        body.as_bytes(),
+        Some(OCI_MANIFEST),
+    )
+    .await;
+    assert_eq!(pushed.status(), StatusCode::CREATED);
+    let pull = |repository: &str, reference: EcrImageReference| EcrImagePullRequest {
+        caller: request(Method::POST, "/", Bytes::new()),
+        repository: repository.into(),
+        reference,
+    };
+    let by_tag = handler
+        .resolve_image(pull("team/app", EcrImageReference::Tag("v1".into())))
+        .await
+        .unwrap();
+    assert_eq!(by_tag.manifest_digest, sha256(body.as_bytes()));
+    assert_eq!(by_tag.config, config.as_slice());
+    assert_eq!(by_tag.layers.len(), 1);
+    assert_eq!(by_tag.layers[0].digest, layer_digest);
+    assert_eq!(
+        by_tag.layers[0].media_type,
+        "application/vnd.oci.image.layer.v1.tar"
+    );
+    assert_eq!(by_tag.layers[0].size, layer.len() as u64);
+    let by_digest = handler
+        .resolve_image(pull(
+            "team/app",
+            EcrImageReference::Digest(by_tag.manifest_digest.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(by_digest.manifest_digest, by_tag.manifest_digest);
+    for (repository, reference, expected) in [
+        (
+            "team/app",
+            EcrImageReference::Tag("missing".into()),
+            EcrImageError::ImageNotFound,
+        ),
+        (
+            "team/other",
+            EcrImageReference::Tag("v1".into()),
+            EcrImageError::RepositoryNotFound,
+        ),
+        (
+            "../app",
+            EcrImageReference::Tag("v1".into()),
+            EcrImageError::RepositoryNotFound,
+        ),
+    ] {
+        let error = handler
+            .resolve_image(pull(repository, reference))
+            .await
+            .unwrap_err();
+        assert_eq!(error, expected, "{repository}");
+    }
+    let mut other_account = pull("team/app", EcrImageReference::Tag("v1".into()));
+    other_account.caller.account_id = "222222222222".into();
+    assert_eq!(
+        handler.resolve_image(other_account).await.unwrap_err(),
+        EcrImageError::RepositoryNotFound
+    );
+
+    let mut content = Vec::new();
+    handler
+        .open_blob("111111111111", "us-east-1", "team/app", &layer_digest)
+        .unwrap()
+        .read_to_end(&mut content)
+        .unwrap();
+    assert_eq!(content, layer);
+    assert!(matches!(
+        handler.open_blob("111111111111", "us-east-1", "team/app", &sha256(b"absent")),
+        Err(EcrImageError::ImageNotFound)
+    ));
+
+    db.corrupt_blob_files();
+    let mut corrupted = Vec::new();
+    assert!(handler
+        .open_blob("111111111111", "us-east-1", "team/app", &layer_digest)
+        .unwrap()
+        .read_to_end(&mut corrupted)
+        .is_err());
+    assert_eq!(
+        handler
+            .resolve_image(pull("team/app", EcrImageReference::Tag("v1".into())))
+            .await
+            .unwrap_err(),
+        EcrImageError::Unavailable
+    );
+}

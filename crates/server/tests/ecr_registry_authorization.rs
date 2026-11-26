@@ -890,3 +890,157 @@ async fn native_execution_image_pull_rechecks_trust_and_repository_policies() {
         .await
         .is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_image_pulls_authorize_the_original_caller() {
+    use locallycloud_core::integration::ecr::{
+        EcrImageError, EcrImagePullRequest, EcrImageReference,
+    };
+    let fixture = Fixture::new().await;
+    let admin = fixture.token(ADMIN).await;
+    let config_digest = fixture.seed_image(&admin).await;
+    fixture.role(
+        "deployer",
+        json!([{"Effect":"Allow","Action":"ecr:BatchGetImage","Resource":REPOSITORY_ARN}]),
+    );
+    let key = fixture.assume("deployer", None).await;
+    let api = fixture
+        .registry
+        .ecr_image_api(&ServiceName::new("ecr"))
+        .expect("ECR publishes the image capability");
+    let pull = |key: &str, tag: &str| EcrImagePullRequest {
+        caller: ServiceRequest {
+            method: Method::POST,
+            uri: "/2015-03-31/functions".parse().unwrap(),
+            headers: Fixture::headers(key, "lambda"),
+            body: Default::default(),
+            region: "us-east-1".into(),
+            account_id: ACCOUNT.into(),
+            request_id: "lambda-image-pull".into(),
+        },
+        repository: REPOSITORY.into(),
+        reference: EcrImageReference::Tag(tag.into()),
+    };
+    assert_eq!(
+        api.resolve_image(pull(&key, "latest")).await.unwrap_err(),
+        EcrImageError::AccessDenied,
+        "BatchGetImage alone is not enough to pull"
+    );
+    fixture.role_policy(
+        "deployer",
+        json!([{"Effect":"Allow","Action":["ecr:BatchGetImage","ecr:GetDownloadUrlForLayer"],"Resource":REPOSITORY_ARN}]),
+    );
+    let image = api.resolve_image(pull(&key, "latest")).await.unwrap();
+    assert_eq!(
+        format!("sha256:{:x}", Sha256::digest(&image.config)),
+        config_digest
+    );
+    assert_eq!(
+        api.resolve_image(pull(&key, "missing")).await.unwrap_err(),
+        EcrImageError::ImageNotFound
+    );
+    let role = format!("arn:aws:iam::{ACCOUNT}:role/deployer");
+    fixture
+        .repository_policy(json!({"Statement":{"Effect":"Deny","Principal":{"AWS":role},"Action":"ecr:GetDownloadUrlForLayer"}}))
+        .await;
+    assert_eq!(
+        api.resolve_image(pull(&key, "latest")).await.unwrap_err(),
+        EcrImageError::AccessDenied
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lambda_image_functions_resolve_local_ecr_images_as_the_caller() {
+    let fixture = Fixture::new().await;
+    locallycloud_lambda::service::register(&fixture.registry);
+    let admin = fixture.token(ADMIN).await;
+    fixture.seed_image(&admin).await;
+    let lambda_access =
+        json!({"Effect":"Allow","Action":["lambda:*","iam:PassRole"],"Resource":"*"});
+    fixture.role(
+        "deployer",
+        json!([lambda_access, {"Effect":"Allow","Action":"ecr:BatchGetImage","Resource":REPOSITORY_ARN}]),
+    );
+    let key = fixture.assume("deployer", None).await;
+    let execution_role = fixture.role("image-function", json!([]));
+    fixture.iam.update_role(ACCOUNT, "image-function", |role| {
+        role.assume_role_policy_document = json!({"Statement":{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}}).to_string();
+    });
+    let lambda = |method: Method, path: &str, body: Value| {
+        let handler = fixture
+            .registry
+            .native_handler(&ServiceName::new("lambda"))
+            .unwrap();
+        let request = ServiceRequest {
+            method,
+            uri: path.parse().unwrap(),
+            headers: Fixture::headers(&key, "lambda"),
+            body: body.to_string().into(),
+            region: "us-east-1".into(),
+            account_id: ACCOUNT.into(),
+            request_id: "lambda-image".into(),
+        };
+        async move {
+            let response = handler.handle(request).await;
+            let status = response.status().as_u16();
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let image_uri = format!("{ACCOUNT}.dkr.ecr.us-east-1.amazonaws.com/{REPOSITORY}:latest");
+    let create = |uri: String| json!({"FunctionName":"img","Role":execution_role,"PackageType":"Image","Code":{"ImageUri":uri}});
+
+    let (status, body) = lambda(
+        Method::POST,
+        "/2015-03-31/functions",
+        create(image_uri.clone()),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.to_string().contains("access the ECR image"), "{body}");
+
+    fixture.role_policy(
+        "deployer",
+        json!([lambda_access, {"Effect":"Allow","Action":["ecr:BatchGetImage","ecr:GetDownloadUrlForLayer"],"Resource":REPOSITORY_ARN}]),
+    );
+    let missing = format!("{ACCOUNT}.dkr.ecr.us-east-1.amazonaws.com/{REPOSITORY}:missing");
+    let (status, body) = lambda(Method::POST, "/2015-03-31/functions", create(missing)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("does not exist"), "{body}");
+
+    let (status, body) = lambda(
+        Method::POST,
+        "/2015-03-31/functions",
+        create(image_uri.clone()),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["PackageType"], "Image");
+    assert_eq!(body["CodeSize"], 0);
+    let (status, body) = lambda(Method::GET, "/2015-03-31/functions/img", Value::Null).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["Code"]["RepositoryType"], "ECR");
+    assert_eq!(body["Code"]["ImageUri"], image_uri);
+    let resolved = body["Code"]["ResolvedImageUri"].as_str().unwrap();
+    assert!(
+        resolved.ends_with(&format!(
+            "@sha256:{}",
+            body["Configuration"]["CodeSha256"].as_str().unwrap()
+        )),
+        "{resolved}"
+    );
+
+    let (status, body) = lambda(
+        Method::POST,
+        "/2015-03-31/functions/img/invocations",
+        json!({}),
+    )
+    .await;
+    assert!(
+        status >= 400,
+        "Image invocation stays unsupported until the executor stage: {body}"
+    );
+}

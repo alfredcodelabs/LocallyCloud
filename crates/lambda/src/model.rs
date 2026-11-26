@@ -223,6 +223,9 @@ pub struct LambdaFunction {
     pub tracing_mode: TracingMode,
     #[serde(default)]
     pub logging_config: LoggingConfig,
+    /// The resolved container image of a `PackageType=Image` function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::image::FunctionImage>,
 }
 
 impl LambdaFunction {
@@ -257,6 +260,13 @@ impl LambdaFunction {
         }
         if let Some(config) = &self.vpc_config {
             json["VpcConfig"] = config.to_json();
+        }
+        if let (Some(image), Some(fields)) = (&self.image, json.as_object_mut()) {
+            fields.remove("Runtime");
+            fields.remove("Handler");
+            if let Some(response) = image.config_response() {
+                fields.insert("ImageConfigResponse".into(), response);
+            }
         }
         json
     }
@@ -1690,6 +1700,7 @@ mod tests {
             vpc_config: None,
             tracing_mode: TracingMode::PassThrough,
             logging_config: LoggingConfig::default(),
+            image: None,
         };
         let mut configured = f("a");
         assert!(configured

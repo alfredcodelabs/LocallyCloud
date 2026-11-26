@@ -76,6 +76,33 @@ impl EcrHandler {
         }).await.map_err(|_| "ECR image authorization worker unavailable".to_owned())?
     }
 
+    /// Authorize another service's caller for the two actions a direct image pull needs.
+    pub(super) fn authorize_caller_pull(
+        &self,
+        caller: &ServiceRequest,
+        repository: &str,
+    ) -> Result<(), AwsError> {
+        let Some(evaluator) = self
+            .evaluator()?
+            .filter(|evaluator| evaluator.strict_sigv4_required())
+        else {
+            return Ok(());
+        };
+        let identity = Self::request_identity(caller);
+        let delegated = trusted_role(caller);
+        for action in ["BatchGetImage", "GetDownloadUrlForLayer"] {
+            self.authorize_repository(
+                evaluator.as_ref(),
+                caller,
+                identity.clone(),
+                delegated.clone(),
+                action,
+                repository,
+            )?;
+        }
+        Ok(())
+    }
+
     fn evaluator(&self) -> Result<Option<Arc<dyn AuthorizationEvaluator>>, AwsError> {
         let Some(registry) = &self.registry else {
             return Ok(None);

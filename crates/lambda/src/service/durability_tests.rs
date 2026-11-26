@@ -700,3 +700,69 @@ async fn tracing_config_is_validated_persisted_versioned_and_listed() {
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn image_functions_survive_restart_with_their_resolved_image() {
+    let root = std::env::temp_dir().join(format!(
+        "locallycloud-lambda-image-state-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let db = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+    let handler = restore_handler(db.clone(), 0x52).unwrap();
+    let uri = "000000000000.dkr.ecr.us-east-1.amazonaws.com/app:v1";
+    let input = json!({"FunctionName":"img","Role":"arn:aws:iam::000000000000:role/executor","PackageType":"Image","Code":{"ImageUri":uri},"ImageConfig":{"Command":["app.handler"]}});
+    let image = crate::image::FunctionImage::from_ecr(
+        uri,
+        &crate::image::ImageUri::parse(uri).unwrap(),
+        locallycloud_core::integration::ecr::EcrImage {
+            manifest_digest: format!("sha256:{}", "c".repeat(64)),
+            config: json!({"architecture":"arm64","config":{"Entrypoint":["/lambda-entrypoint.sh"],"Env":["A=1"]}}).to_string().into(),
+            layers: vec![locallycloud_core::integration::ecr::EcrImageLayer {
+                digest: format!("sha256:{}", "d".repeat(64)),
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+                size: 42,
+            }],
+        },
+        crate::image::ImageConfig::from_input(&input).unwrap().unwrap(),
+    )
+    .unwrap();
+    crate::control_plane::create_function_with_image(
+        &handler.store,
+        "us-east-1",
+        "000000000000",
+        &input,
+        None,
+        Some(image.clone()),
+    )
+    .unwrap();
+    // Requests commit through route_durable; this test stores the resolved image directly.
+    let persistence = handler.persistence.lock().unwrap().clone().unwrap();
+    let staged = handler.store.stage_one("000000000000", "us-east-1", "img");
+    persistence
+        .commit_function(&handler.store, &staged, "000000000000", "us-east-1", "img")
+        .unwrap();
+    drop(handler);
+
+    let restored = restore_handler(db, 0x52).unwrap();
+    let (status, body) = call(
+        &restored,
+        Method::GET,
+        "/2015-03-31/functions/img",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["Configuration"]["PackageType"], "Image");
+    assert_eq!(body["Configuration"]["CodeSha256"], "c".repeat(64));
+    assert_eq!(
+        body["Configuration"]["ImageConfigResponse"]["ImageConfig"]["Command"][0],
+        "app.handler"
+    );
+    assert_eq!(body["Code"]["ResolvedImageUri"], image.resolved_image_uri);
+    let stored = restored
+        .store
+        .get("000000000000", "us-east-1", "img")
+        .unwrap();
+    assert_eq!(stored.image, Some(image));
+    let _ = std::fs::remove_dir_all(root);
+}

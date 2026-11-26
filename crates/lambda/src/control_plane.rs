@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::LambdaError;
+use crate::image::{FunctionImage, ImageConfig};
 use crate::model::{
     compute_zip_code, function_arn, function_url_id, is_supported_runtime, layer_arn,
     resolve_function_name, Alias, ApplicationLogLevel, FunctionStore, FunctionUrlConfig,
@@ -26,6 +27,18 @@ pub fn create_function(
     account: &str,
     input: &Value,
     vpc_config: Option<Option<VpcConfig>>,
+) -> OpResult {
+    create_function_with_image(store, region, account, input, vpc_config, None)
+}
+
+/// `CreateFunction` with the image an Image package request already resolved in ECR.
+pub fn create_function_with_image(
+    store: &FunctionStore,
+    region: &str,
+    account: &str,
+    input: &Value,
+    vpc_config: Option<Option<VpcConfig>>,
+    image: Option<FunctionImage>,
 ) -> OpResult {
     if input.get("VpcConfig").is_some() && vpc_config.is_none() {
         return Err(LambdaError::InvalidParameterValue(
@@ -58,44 +71,40 @@ pub fn create_function(
         patch.apply(&mut logging_config);
     }
 
-    // Image requests are shape-validated and rejected before any state is created. Zip carries
-    // the only executable package supported by this module.
-    if is_image {
-        if input.get("Runtime").is_some() || input.get("Handler").is_some() {
-            return Err(LambdaError::InvalidParameterValue(
-                "Runtime and Handler are not valid for Image package functions".into(),
-            ));
+    let (runtime, handler, code_sha256, code_size, code_zip) = if is_image {
+        validate_image_fields(input)?;
+        let resolved = image.as_ref().ok_or_else(|| {
+            LambdaError::InvalidParameterValue(
+                "Code.ImageUri is required for Image packages".into(),
+            )
+        })?;
+        (None, None, resolved.code_sha256(), 0, None)
+    } else {
+        if input.get("ImageConfig").is_some() {
+            return Err(image_config_requires_image());
         }
-        let _ = input
+        let runtime = require_str(input, "Runtime")?;
+        if !is_supported_runtime(runtime) {
+            return Err(LambdaError::InvalidParameterValue(format!(
+                "Value {runtime} at 'runtime' failed to satisfy constraint: a supported runtime"
+            )));
+        }
+        let handler = require_str(input, "Handler")?;
+        let (code_sha256, code_size) = resolve_code(input)?;
+        let code_zip = input
             .get("Code")
-            .and_then(|c| c.get("ImageUri"))
+            .and_then(|c| c.get("ZipFile"))
             .and_then(Value::as_str)
-            .filter(|uri| !uri.is_empty())
-            .ok_or_else(|| {
-                LambdaError::InvalidParameterValue(
-                    "Code.ImageUri is required for Image packages".into(),
-                )
-            })?;
-        return Err(LambdaError::NotImplemented(
-            "Image package functions require an OCI image data plane, which is not supported"
-                .into(),
-        ));
-    }
-
-    let runtime = require_str(input, "Runtime")?;
-    if !is_supported_runtime(runtime) {
-        return Err(LambdaError::InvalidParameterValue(format!(
-            "Value {runtime} at 'runtime' failed to satisfy constraint: a supported runtime"
-        )));
-    }
-    let handler = require_str(input, "Handler")?;
-    let (code_sha256, code_size) = resolve_code(input)?;
-    let code_zip = input
-        .get("Code")
-        .and_then(|c| c.get("ZipFile"))
-        .and_then(Value::as_str)
-        .and_then(crate::model::decode_inline_zip)
-        .map(std::sync::Arc::<[u8]>::from);
+            .and_then(crate::model::decode_inline_zip)
+            .map(std::sync::Arc::<[u8]>::from);
+        (
+            Some(runtime.to_string()),
+            Some(handler.to_string()),
+            code_sha256,
+            code_size,
+            code_zip,
+        )
+    };
 
     let timeout = u32_field(input, "Timeout").unwrap_or(DEFAULT_TIMEOUT_SECS);
     let memory_size = u32_field(input, "MemorySize").unwrap_or(DEFAULT_MEMORY_MB);
@@ -130,9 +139,9 @@ pub fn create_function(
     let func = LambdaFunction {
         function_arn: function_arn(region, account, &name),
         function_name: name,
-        runtime: Some(runtime.to_string()),
+        runtime,
         role: role.to_string(),
-        handler: Some(handler.to_string()),
+        handler,
         package_type: package_type.to_string(),
         code_sha256,
         code_size,
@@ -152,6 +161,7 @@ pub fn create_function(
         vpc_config: vpc_config.flatten(),
         tracing_mode,
         logging_config,
+        image: image.filter(|_| is_image),
     };
     store.create(account, region, func.clone())?;
     Ok((201, Some(func.to_configuration_json())))
@@ -376,10 +386,13 @@ pub fn list_provisioned_concurrency(
 /// `GetFunction` — returns the configuration plus a `Code` location.
 pub fn get_function(store: &FunctionStore, region: &str, account: &str, name: &str) -> OpResult {
     let f = lookup(store, region, account, name)?;
-    let code = serde_json::json!({
-        "RepositoryType": "S3",
-        "Location": format!("{}/code", f.function_arn)
-    });
+    let code = match &f.image {
+        Some(image) => image.code_location(),
+        None => serde_json::json!({
+            "RepositoryType": "S3",
+            "Location": format!("{}/code", f.function_arn)
+        }),
+    };
     let mut body = serde_json::json!({
         "Configuration": f.to_configuration_json(),
         "Code": code,
@@ -681,6 +694,17 @@ pub fn update_function_configuration(
     validate_env(input)?;
     let tracing_mode = tracing_mode(input)?;
     let logging_config = logging_config_patch(input)?;
+    let image_config = ImageConfig::from_input(input)?;
+    let is_image = store
+        .get(account, region, &name)
+        .ok_or_else(|| not_found(&name))?
+        .image
+        .is_some();
+    match (is_image, image_config.is_some()) {
+        (true, _) => validate_image_fields(input)?,
+        (false, true) => return Err(image_config_requires_image()),
+        (false, false) => {}
+    }
 
     // Validate supplied fields before mutating anything.
     if let Some(runtime) = input.get("Runtime").and_then(Value::as_str) {
@@ -730,6 +754,9 @@ pub fn update_function_configuration(
 
     let updated = store
         .update(account, region, &name, |f| {
+            if let (Some(config), Some(image)) = (image_config, f.image.as_mut()) {
+                image.config = config;
+            }
             if let Some(v) = runtime {
                 f.runtime = Some(v);
             }
@@ -797,14 +824,44 @@ pub fn update_function_code(
     name: &str,
     input: &Value,
 ) -> OpResult {
+    update_function_code_with_image(store, region, account, name, input, None)
+}
+
+/// `UpdateFunctionCode` with the image an Image package request already resolved in ECR.
+pub fn update_function_code_with_image(
+    store: &FunctionStore,
+    region: &str,
+    account: &str,
+    name: &str,
+    input: &Value,
+    image: Option<FunctionImage>,
+) -> OpResult {
     let name = resolve_function_name(name, region)?;
     let architectures = parse_architectures(input)?;
-    let (code_sha256, code_size) = resolve_update_code(input)?;
-    let code_zip = input
-        .get("ZipFile")
-        .and_then(Value::as_str)
-        .and_then(crate::model::decode_inline_zip)
-        .map(std::sync::Arc::<[u8]>::from);
+    let current = store
+        .get(account, region, &name)
+        .ok_or_else(|| not_found(&name))?;
+    let (code_sha256, code_size, code_zip) = if current.image.is_some() {
+        if input.get("ZipFile").is_some() || input.get("S3Bucket").is_some() {
+            return Err(LambdaError::InvalidParameterValue(
+                "Please provide ImageUri when updating a function with packageType Image.".into(),
+            ));
+        }
+        let resolved = image.as_ref().ok_or_else(|| {
+            LambdaError::InvalidParameterValue(
+                "Please provide ImageUri when updating a function with packageType Image.".into(),
+            )
+        })?;
+        (resolved.code_sha256(), 0, None)
+    } else {
+        let (code_sha256, code_size) = resolve_update_code(input)?;
+        let code_zip = input
+            .get("ZipFile")
+            .and_then(Value::as_str)
+            .and_then(crate::model::decode_inline_zip)
+            .map(std::sync::Arc::<[u8]>::from);
+        (code_sha256, code_size, code_zip)
+    };
     let updated = store
         .update(account, region, &name, |f| {
             f.code_sha256 = code_sha256;
@@ -814,6 +871,11 @@ pub fn update_function_code(
             }
             if code_zip.is_some() {
                 f.code_zip = code_zip.clone();
+            }
+            if let (Some(mut resolved), Some(previous)) = (image, f.image.as_ref()) {
+                // ImageConfig belongs to the function configuration, not to the image.
+                resolved.config = previous.config.clone();
+                f.image = Some(resolved);
             }
             f.last_modified = now_iso8601();
             f.revision_id = Uuid::new_v4().to_string();
@@ -1496,8 +1558,8 @@ fn resolve_update_code(input: &Value) -> Result<(String, u64), LambdaError> {
         ));
     }
     if input.get("ImageUri").is_some() {
-        return Err(LambdaError::NotImplemented(
-            "Image package functions are not yet supported".into(),
+        return Err(LambdaError::InvalidParameterValue(
+            "Please don't provide ImageUri when updating a function with packageType Zip.".into(),
         ));
     }
     Err(LambdaError::InvalidParameterValue(
@@ -1583,6 +1645,31 @@ fn u32_field(input: &Value, field: &str) -> Option<u32> {
     input.get(field).and_then(Value::as_u64).map(|v| v as u32)
 }
 
+/// Fields that only apply to Zip packages are rejected for Image packages.
+fn validate_image_fields(input: &Value) -> Result<(), LambdaError> {
+    if input.get("Runtime").is_some() || input.get("Handler").is_some() {
+        return Err(LambdaError::InvalidParameterValue(
+            "Runtime and Handler are not valid for Image package functions".into(),
+        ));
+    }
+    if input
+        .get("Layers")
+        .and_then(Value::as_array)
+        .is_some_and(|layers| !layers.is_empty())
+    {
+        return Err(LambdaError::InvalidParameterValue(
+            "Layers are not supported for functions with packageType Image".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn image_config_requires_image() -> LambdaError {
+    LambdaError::InvalidParameterValue(
+        "ImageConfig is only supported for functions with packageType Image".into(),
+    )
+}
+
 /// Resolve the code package, returning `(code_sha256, code_size)`. Only inline zip is
 /// supported in this slice; S3 and image sources are deferred.
 fn resolve_code(input: &Value) -> Result<(String, u64), LambdaError> {
@@ -1598,8 +1685,8 @@ fn resolve_code(input: &Value) -> Result<(String, u64), LambdaError> {
         ));
     }
     if code.get("ImageUri").is_some() {
-        return Err(LambdaError::NotImplemented(
-            "Image package functions are not yet supported".into(),
+        return Err(LambdaError::InvalidParameterValue(
+            "Code.ImageUri requires PackageType Image".into(),
         ));
     }
     Err(LambdaError::InvalidParameterValue(
@@ -1641,6 +1728,220 @@ mod tests {
             "Handler": "index.handler",
             "Code": { "ZipFile": zip_base64(b"exports.handler=async()=>({})") }
         })
+    }
+
+    fn resolved_image(tag: &str, digest: char) -> FunctionImage {
+        let uri = format!("000000000000.dkr.ecr.us-east-1.amazonaws.com/app:{tag}");
+        let parsed = crate::image::ImageUri::parse(&uri).unwrap();
+        FunctionImage::from_ecr(
+            &uri,
+            &parsed,
+            locallycloud_core::integration::ecr::EcrImage {
+                manifest_digest: format!("sha256:{}", digest.to_string().repeat(64)),
+                config:
+                    serde_json::json!({"architecture":"amd64","config":{"Cmd":["app.handler"]}})
+                        .to_string()
+                        .into(),
+                layers: Vec::new(),
+            },
+            ImageConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn image_input(name: &str) -> Value {
+        serde_json::json!({
+            "FunctionName": name,
+            "Role": "arn:aws:iam::000000000000:role/svc",
+            "PackageType": "Image",
+            "Code": { "ImageUri": "000000000000.dkr.ecr.us-east-1.amazonaws.com/app:v1" },
+            "ImageConfig": { "Command": ["app.override"], "WorkingDirectory": "/var/task" }
+        })
+    }
+
+    #[test]
+    fn image_functions_report_ecr_code_and_keep_image_config_across_updates() {
+        let store = FunctionStore::new();
+        let (region, account) = ("us-east-1", "000000000000");
+        let mut image = resolved_image("v1", 'a');
+        image.config = ImageConfig::from_input(&image_input("img"))
+            .unwrap()
+            .unwrap();
+        let (status, body) = create_function_with_image(
+            &store,
+            region,
+            account,
+            &image_input("img"),
+            None,
+            Some(image),
+        )
+        .unwrap();
+        assert_eq!(status, 201);
+        let body = body.unwrap();
+        assert_eq!(body["PackageType"], "Image");
+        assert_eq!(body["CodeSha256"], "a".repeat(64));
+        assert_eq!(body["CodeSize"], 0);
+        assert!(body.get("Runtime").is_none() && body.get("Handler").is_none());
+        assert_eq!(
+            body["ImageConfigResponse"]["ImageConfig"],
+            serde_json::json!({"Command":["app.override"],"WorkingDirectory":"/var/task"})
+        );
+        let code = get_function(&store, region, account, "img")
+            .unwrap()
+            .1
+            .unwrap()["Code"]
+            .clone();
+        assert_eq!(code["RepositoryType"], "ECR");
+        assert_eq!(
+            code["ImageUri"],
+            "000000000000.dkr.ecr.us-east-1.amazonaws.com/app:v1"
+        );
+        assert_eq!(
+            code["ResolvedImageUri"],
+            format!(
+                "000000000000.dkr.ecr.us-east-1.amazonaws.com/app@sha256:{}",
+                "a".repeat(64)
+            )
+        );
+
+        let updated = update_function_code_with_image(
+            &store,
+            region,
+            account,
+            "img",
+            &serde_json::json!({"ImageUri":"000000000000.dkr.ecr.us-east-1.amazonaws.com/app:v2"}),
+            Some(resolved_image("v2", 'b')),
+        )
+        .unwrap()
+        .1
+        .unwrap();
+        assert_eq!(updated["CodeSha256"], "b".repeat(64));
+        assert_eq!(
+            updated["ImageConfigResponse"]["ImageConfig"]["Command"][0],
+            "app.override"
+        );
+        let reconfigured = update_function_configuration(
+            &store,
+            region,
+            account,
+            "img",
+            &serde_json::json!({"ImageConfig":{"EntryPoint":["/bin/app"]}}),
+            None,
+        )
+        .unwrap()
+        .1
+        .unwrap();
+        assert_eq!(
+            reconfigured["ImageConfigResponse"]["ImageConfig"],
+            serde_json::json!({"EntryPoint":["/bin/app"]})
+        );
+        let published = publish_version(&store, region, account, "img")
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(published["PackageType"], "Image");
+        assert_eq!(published["CodeSha256"], "b".repeat(64));
+    }
+
+    #[test]
+    fn package_types_reject_each_others_fields() {
+        let store = FunctionStore::new();
+        let (region, account) = ("us-east-1", "000000000000");
+        let invalid = |result: OpResult| {
+            assert!(
+                matches!(result, Err(LambdaError::InvalidParameterValue(_))),
+                "{result:?}"
+            );
+        };
+        let mut with_runtime = image_input("img");
+        with_runtime["Runtime"] = "nodejs22.x".into();
+        invalid(create_function_with_image(
+            &store,
+            region,
+            account,
+            &with_runtime,
+            None,
+            Some(resolved_image("v1", 'a')),
+        ));
+        let mut with_layers = image_input("img");
+        with_layers["Layers"] =
+            serde_json::json!(["arn:aws:lambda:us-east-1:000000000000:layer:l:1"]);
+        invalid(create_function_with_image(
+            &store,
+            region,
+            account,
+            &with_layers,
+            None,
+            Some(resolved_image("v1", 'a')),
+        ));
+        invalid(create_function(
+            &store,
+            region,
+            account,
+            &image_input("img"),
+            None,
+        ));
+        let mut zip_with_config = create_input("zip");
+        zip_with_config["ImageConfig"] = serde_json::json!({"Command":["x"]});
+        invalid(create_function(
+            &store,
+            region,
+            account,
+            &zip_with_config,
+            None,
+        ));
+        let mut zip_with_image = create_input("zip");
+        zip_with_image["Code"] =
+            serde_json::json!({"ImageUri":"000000000000.dkr.ecr.us-east-1.amazonaws.com/app:v1"});
+        invalid(create_function(
+            &store,
+            region,
+            account,
+            &zip_with_image,
+            None,
+        ));
+
+        create_function(&store, region, account, &create_input("zip"), None).unwrap();
+        create_function_with_image(
+            &store,
+            region,
+            account,
+            &image_input("img"),
+            None,
+            Some(resolved_image("v1", 'a')),
+        )
+        .unwrap();
+        invalid(update_function_code_with_image(
+            &store,
+            region,
+            account,
+            "zip",
+            &serde_json::json!({"ImageUri":"000000000000.dkr.ecr.us-east-1.amazonaws.com/app:v2"}),
+            None,
+        ));
+        invalid(update_function_code(
+            &store,
+            region,
+            account,
+            "img",
+            &serde_json::json!({"ZipFile": zip_base64(b"x")}),
+        ));
+        invalid(update_function_configuration(
+            &store,
+            region,
+            account,
+            "zip",
+            &serde_json::json!({"ImageConfig":{}}),
+            None,
+        ));
+        invalid(update_function_configuration(
+            &store,
+            region,
+            account,
+            "img",
+            &serde_json::json!({"Handler":"x.y"}),
+            None,
+        ));
     }
 
     #[test]
@@ -1859,42 +2160,6 @@ mod tests {
         let mut input = create_input("fn");
         input["Runtime"] = serde_json::json!("go1.x");
         let err = create_function(&store, "us-east-1", "000000000000", &input, None).unwrap_err();
-        assert!(matches!(err, LambdaError::InvalidParameterValue(_)));
-    }
-
-    #[test]
-    fn create_image_package_never_creates_an_unexecutable_active_function() {
-        let store = FunctionStore::new();
-        let input = serde_json::json!({
-            "FunctionName": "img",
-            "Role": "arn:aws:iam::000000000000:role/svc",
-            "PackageType": "Image",
-            "Code": { "ImageUri": "repo/img:latest" },
-            "ImageConfig": { "Command": ["app.handler"] }
-        });
-        let err = create_function(&store, "us-east-1", "000000000000", &input, None).unwrap_err();
-        assert!(matches!(err, LambdaError::NotImplemented(_)));
-        assert!(store.get("000000000000", "us-east-1", "img").is_none());
-
-        // Runtime/Handler are invalid for an Image package even when its data plane is absent.
-        let bad = serde_json::json!({
-            "FunctionName": "img2",
-            "Role": "arn:aws:iam::000000000000:role/svc",
-            "PackageType": "Image",
-            "Runtime": "nodejs22.x",
-            "Code": { "ImageUri": "repo/img:latest" }
-        });
-        let err = create_function(&store, "us-east-1", "000000000000", &bad, None).unwrap_err();
-        assert!(matches!(err, LambdaError::InvalidParameterValue(_)));
-
-        // ImageUri is required and remains a validation error.
-        let missing = serde_json::json!({
-            "FunctionName": "img3",
-            "Role": "arn:aws:iam::000000000000:role/svc",
-            "PackageType": "Image",
-            "Code": {}
-        });
-        let err = create_function(&store, "us-east-1", "000000000000", &missing, None).unwrap_err();
         assert!(matches!(err, LambdaError::InvalidParameterValue(_)));
     }
 

@@ -31,17 +31,17 @@ use locallycloud_ec2::Ec2Handler;
 use crate::concurrency::ConcurrencyLimiter;
 const EXECUTION_UNAVAILABLE: &str = "Lambda invocation is disabled: no compute executor is available. Install crun or youki, ensure a rootless systemd user session and a writable Lambda work directory, and check startup diagnostics.";
 use crate::control_plane::{
-    create_alias, create_function, create_function_url_config, delete_alias, delete_function,
-    delete_function_concurrency, delete_function_event_invoke_config, delete_function_url_config,
-    delete_layer_version, delete_provisioned_concurrency, get_alias, get_function,
-    get_function_code_signing_config, get_function_concurrency, get_function_configuration,
-    get_function_event_invoke_config, get_function_url_config, get_layer_version,
-    get_provisioned_concurrency, list_aliases, list_functions, list_layer_versions, list_layers,
-    list_provisioned_concurrency, list_tags, list_versions_by_function, parse_layers,
-    publish_layer_version, publish_version, put_function_concurrency,
-    put_function_event_invoke_config, put_provisioned_concurrency, tag_resource, untag_resource,
-    update_alias, update_function_code, update_function_configuration,
-    update_function_event_invoke_config, update_function_url_config,
+    create_alias, create_function_url_config, create_function_with_image, delete_alias,
+    delete_function, delete_function_concurrency, delete_function_event_invoke_config,
+    delete_function_url_config, delete_layer_version, delete_provisioned_concurrency, get_alias,
+    get_function, get_function_code_signing_config, get_function_concurrency,
+    get_function_configuration, get_function_event_invoke_config, get_function_url_config,
+    get_layer_version, get_provisioned_concurrency, list_aliases, list_functions,
+    list_layer_versions, list_layers, list_provisioned_concurrency, list_tags,
+    list_versions_by_function, parse_layers, publish_layer_version, publish_version,
+    put_function_concurrency, put_function_event_invoke_config, put_provisioned_concurrency,
+    tag_resource, untag_resource, update_alias, update_function_code_with_image,
+    update_function_configuration, update_function_event_invoke_config, update_function_url_config,
 };
 use crate::error::LambdaError;
 use crate::esm::{
@@ -374,6 +374,63 @@ impl LambdaHandler {
         Ok(resolved)
     }
 
+    /// Resolve `ImageUri` in the local ECR for an Image package request, authorized as the
+    /// caller. `container_field` is `Code` for CreateFunction and absent for UpdateFunctionCode.
+    async fn resolve_function_image(
+        &self,
+        req: &ServiceRequest,
+        input: &Value,
+        container_field: Option<&str>,
+    ) -> Result<Option<crate::image::FunctionImage>, LambdaError> {
+        use crate::image::{ecr_error, FunctionImage, ImageConfig, ImageUri};
+        use locallycloud_core::integration::ecr::EcrImagePullRequest;
+        let creating = container_field.is_some();
+        if creating && input.get("PackageType").and_then(Value::as_str) != Some("Image") {
+            return Ok(None);
+        }
+        let source = match container_field {
+            Some(field) => input.get(field).unwrap_or(&Value::Null),
+            None => input,
+        };
+        let Some(uri) = source.get("ImageUri") else {
+            return Ok(None);
+        };
+        if source.get("ZipFile").is_some() || source.get("S3Bucket").is_some() {
+            return Err(LambdaError::InvalidParameterValue(
+                "exactly one deployment package source is allowed".into(),
+            ));
+        }
+        let uri = uri.as_str().filter(|uri| !uri.is_empty()).ok_or_else(|| {
+            LambdaError::InvalidParameterValue("ImageUri must be a non-empty string".into())
+        })?;
+        let config = match creating {
+            true => ImageConfig::from_input(input)?.unwrap_or_default(),
+            false => ImageConfig::default(),
+        };
+        let parsed = ImageUri::parse(uri)?;
+        parsed.check_scope(uri, &req.account_id, &req.region)?;
+        let api = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.ecr_image_api(&ServiceName::new("ecr")))
+            .ok_or_else(|| {
+                LambdaError::InvalidParameterValue("local ECR service is unavailable".into())
+            })?;
+        let caller = ServiceRequest {
+            body: Bytes::new(),
+            ..req.clone()
+        };
+        let image = api
+            .resolve_image(EcrImagePullRequest {
+                caller,
+                repository: parsed.repository().to_owned(),
+                reference: parsed.reference().clone(),
+            })
+            .await
+            .map_err(|error| ecr_error(uri, error))?;
+        FunctionImage::from_ecr(uri, &parsed, image, config).map(Some)
+    }
+
     async fn fetch_s3_object(
         &self,
         req: &ServiceRequest,
@@ -562,7 +619,17 @@ impl LambdaHandler {
                     let input = self.materialize_s3_zip(req, &input, Some("Code")).await?;
                     self.validate_layer_references(region, account, &input)?;
                     let vpc = self.validate_vpc_config(account, region, &input)?;
-                    let result = create_function(&self.store, region, account, &input, vpc)?;
+                    let image = self
+                        .resolve_function_image(req, &input, Some("Code"))
+                        .await?;
+                    let result = create_function_with_image(
+                        &self.store,
+                        region,
+                        account,
+                        &input,
+                        vpc,
+                        image,
+                    )?;
                     if let Some(arn) = result
                         .1
                         .as_ref()
@@ -645,7 +712,15 @@ impl LambdaHandler {
                 Method::PUT => {
                     let input = parse_json(&req.body)?;
                     let input = self.materialize_s3_zip(req, &input, None).await?;
-                    let result = update_function_code(&self.store, region, account, name, &input)?;
+                    let image = self.resolve_function_image(req, &input, None).await?;
+                    let result = update_function_code_with_image(
+                        &self.store,
+                        region,
+                        account,
+                        name,
+                        &input,
+                        image,
+                    )?;
                     self.invalidate_warm(region, account, name).await;
                     Ok(result)
                 }
