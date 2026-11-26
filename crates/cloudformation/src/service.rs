@@ -9,6 +9,8 @@ mod documents;
 mod pagination;
 mod protection;
 mod rollback;
+mod summary;
+use summary::render_template_summary;
 mod tokens;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -3122,87 +3124,6 @@ fn parameter_no_echo(definition: &Value) -> bool {
         .is_some_and(|value| value == true || value.as_str() == Some("true"))
 }
 
-fn render_template_summary(template: &Template, include_types: bool) -> String {
-    let resources = template.resources();
-    let params = template
-        .parameter_declarations()
-        .iter()
-        .map(|(name, definition)| {
-            let default = definition
-                .get("Default")
-                .map(|value| text_el("DefaultValue", &value_to_text(value)))
-                .unwrap_or_default();
-            let description = definition
-                .get("Description")
-                .and_then(Value::as_str)
-                .map(|value| text_el("Description", value))
-                .unwrap_or_default();
-            let parameter_type = if include_types {
-                definition
-                    .get("Type")
-                    .and_then(Value::as_str)
-                    .map(|value| text_el("ParameterType", value))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            format!(
-                "<member>{}{}{}{}<NoEcho>{}</NoEcho></member>",
-                text_el("ParameterKey", name),
-                parameter_type,
-                description,
-                default,
-                parameter_no_echo(definition)
-            )
-        })
-        .collect::<String>();
-    let iam = resources
-        .iter()
-        .filter(|r| r.resource_type == "AWS::IAM::Role")
-        .collect::<Vec<_>>();
-    let capabilities = if iam.is_empty() {
-        String::new()
-    } else if iam.iter().any(|r| r.properties.get("RoleName").is_some()) {
-        "<member>CAPABILITY_NAMED_IAM</member>".to_string()
-    } else {
-        "<member>CAPABILITY_IAM</member>".to_string()
-    };
-    let reason = if iam.is_empty() {
-        String::new()
-    } else {
-        text_el(
-            "CapabilitiesReason",
-            &format!(
-                "The following resource(s) require capabilities: [{}]",
-                iam.iter()
-                    .map(|r| r.logical_id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        )
-    };
-    let transforms = template
-        .declared_transform()
-        .map(|name| format!("<member>{}</member>", xml_escape(name)))
-        .unwrap_or_default();
-    let description = template
-        .description()
-        .map(|value| text_el("Description", value))
-        .unwrap_or_default();
-    let types = if include_types {
-        format!(
-            "<ResourceTypes>{}</ResourceTypes>",
-            resources
-                .iter()
-                .map(|r| format!("<member>{}</member>", xml_escape(&r.resource_type)))
-                .collect::<String>()
-        )
-    } else {
-        String::new()
-    };
-    format!("{description}<Parameters>{params}</Parameters><Capabilities>{capabilities}</Capabilities>{reason}<DeclaredTransforms>{transforms}</DeclaredTransforms>{types}")
-}
-
 fn effective_parameters(
     q: &Query,
     template: &Template,
@@ -5849,7 +5770,7 @@ mod tests {
         let (registry, handler) = handler_with_s3(failing);
         let initial = policy_template("old", false);
         let (_, original, _, _) = run_provision(&handler, &initial, true, &[], None).await;
-        let empty = Template::parse("{\"Resources\":{}}").unwrap();
+        let empty = Template::parse(r#"{"Conditions":{"Never":{"Fn::Equals":["yes","no"]}},"Resources":{"Inactive":{"Type":"AWS::S3::Bucket","Condition":"Never"}}}"#).unwrap();
         let (status, mut pending, _, _) =
             run_provision(&handler, &empty, false, &original, Some(&initial)).await;
         assert_eq!(status, StackStatus::UpdateCompleteCleanupInProgress);
@@ -5950,7 +5871,7 @@ mod tests {
             .iter()
             .any(|resource| resource.physical_id == retired));
         assert!(!groups(&ec2).await.contains(&retired));
-        let empty = Template::parse("{\"Resources\":{}}").unwrap();
+        let empty = Template::parse(r#"{"Conditions":{"Never":{"Fn::Equals":["yes","no"]}},"Resources":{"Inactive":{"Type":"AWS::S3::Bucket","Condition":"Never"}}}"#).unwrap();
         let (status, remaining, _, _) =
             run_provision(&handler, &empty, false, &updated, Some(&changed)).await;
         assert_eq!(status, StackStatus::UpdateComplete);

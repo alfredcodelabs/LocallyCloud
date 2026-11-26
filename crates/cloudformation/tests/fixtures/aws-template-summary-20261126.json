@@ -1,0 +1,668 @@
+{
+  "source": {
+    "operation": "GetTemplateSummary",
+    "region": "us-east-1",
+    "date": "2026-11-26",
+    "requestId": "8dd7bc99-7440-4fda-8d84-b82e27b93bff"
+  },
+  "input": {
+    "TemplateBody": "{\"Resources\": {\"Resource0\": {\"Type\": \"AWS::EC2::SecurityGroupIngress\"}, \"Resource1\": {\"Type\": \"AWS::EC2::SecurityGroupEgress\"}, \"Resource2\": {\"Type\": \"AWS::ECS::Cluster\"}, \"Resource3\": {\"Type\": \"AWS::ECS::TaskDefinition\"}, \"Resource4\": {\"Type\": \"AWS::ECS::Service\"}, \"Resource5\": {\"Type\": \"AWS::ElasticLoadBalancingV2::LoadBalancer\"}, \"Resource6\": {\"Type\": \"AWS::ElasticLoadBalancingV2::TargetGroup\"}, \"Resource7\": {\"Type\": \"AWS::ElasticLoadBalancingV2::Listener\"}, \"Resource8\": {\"Type\": \"AWS::Route53::HostedZone\"}, \"Resource9\": {\"Type\": \"AWS::ApiGateway::DomainName\"}, \"Resource10\": {\"Type\": \"AWS::ApiGateway::BasePathMapping\"}, \"Resource11\": {\"Type\": \"AWS::ApiGatewayV2::DomainName\"}, \"Resource12\": {\"Type\": \"AWS::ApiGatewayV2::ApiMapping\"}, \"Resource13\": {\"Type\": \"AWS::Route53::HealthCheck\"}, \"Resource14\": {\"Type\": \"AWS::Route53::RecordSet\"}, \"Resource15\": {\"Type\": \"AWS::S3::Bucket\"}, \"Resource16\": {\"Type\": \"AWS::S3::BucketPolicy\"}, \"Resource17\": {\"Type\": \"AWS::Kinesis::Stream\"}, \"Resource18\": {\"Type\": \"AWS::KinesisFirehose::DeliveryStream\"}, \"Resource19\": {\"Type\": \"AWS::SQS::Queue\"}, \"Resource20\": {\"Type\": \"AWS::SQS::QueuePolicy\"}, \"Resource21\": {\"Type\": \"AWS::DynamoDB::Table\"}, \"Resource22\": {\"Type\": \"AWS::DynamoDB::GlobalTable\"}, \"Resource23\": {\"Type\": \"AWS::Glue::Database\"}, \"Resource24\": {\"Type\": \"AWS::Glue::Table\"}, \"Resource25\": {\"Type\": \"AWS::KMS::Key\"}, \"Resource26\": {\"Type\": \"AWS::KMS::Alias\"}, \"Resource27\": {\"Type\": \"AWS::SES::EmailIdentity\"}, \"Resource28\": {\"Type\": \"AWS::SNS::Topic\"}, \"Resource29\": {\"Type\": \"AWS::SNS::Subscription\"}, \"Resource30\": {\"Type\": \"AWS::Events::EventBus\"}, \"Resource31\": {\"Type\": \"AWS::Events::Rule\"}, \"Resource32\": {\"Type\": \"AWS::Pipes::Pipe\"}, \"Resource33\": {\"Type\": \"AWS::Scheduler::Schedule\"}, \"Resource34\": {\"Type\": \"AWS::CloudWatch::Alarm\"}, \"Resource35\": {\"Type\": \"AWS::Logs::LogGroup\"}, \"Resource36\": {\"Type\": \"AWS::Logs::LogStream\"}, \"Resource37\": {\"Type\": \"AWS::StepFunctions::StateMachine\"}, \"Resource38\": {\"Type\": \"AWS::IAM::Role\"}, \"Resource39\": {\"Type\": \"AWS::Lambda::Function\"}, \"Resource40\": {\"Type\": \"AWS::Lambda::Version\"}, \"Resource41\": {\"Type\": \"AWS::Lambda::Permission\"}, \"Resource42\": {\"Type\": \"AWS::Lambda::EventInvokeConfig\"}, \"Resource43\": {\"Type\": \"AWS::Lambda::EventSourceMapping\"}, \"Resource44\": {\"Type\": \"AWS::EC2::VPC\"}, \"Resource45\": {\"Type\": \"AWS::EC2::Subnet\"}, \"Resource46\": {\"Type\": \"AWS::EC2::SecurityGroup\"}, \"Resource47\": {\"Type\": \"AWS::EC2::RouteTable\"}, \"Resource48\": {\"Type\": \"AWS::EC2::SubnetRouteTableAssociation\"}, \"Resource49\": {\"Type\": \"AWS::EC2::VPCEndpoint\"}, \"Resource50\": {\"Type\": \"AWS::EC2::EIP\"}, \"Resource51\": {\"Type\": \"AWS::EC2::NatGateway\"}, \"Resource52\": {\"Type\": \"AWS::EC2::InternetGateway\"}, \"Resource53\": {\"Type\": \"AWS::EC2::VPCGatewayAttachment\"}, \"Resource54\": {\"Type\": \"AWS::EC2::Route\"}, \"Resource55\": {\"Type\": \"AWS::ApiGateway::RestApi\"}, \"Resource56\": {\"Type\": \"AWS::ApiGateway::Authorizer\"}, \"Resource57\": {\"Type\": \"AWS::ApiGateway::Resource\"}, \"Resource58\": {\"Type\": \"AWS::ApiGateway::Method\"}, \"Resource59\": {\"Type\": \"AWS::ApiGateway::Deployment\"}, \"Resource60\": {\"Type\": \"AWS::ApiGatewayV2::Api\"}, \"Resource61\": {\"Type\": \"AWS::ApiGatewayV2::Integration\"}, \"Resource62\": {\"Type\": \"AWS::ApiGatewayV2::Route\"}, \"Resource63\": {\"Type\": \"AWS::ApiGatewayV2::Stage\"}}}"
+  },
+  "response": {
+    "Parameters": [],
+    "Capabilities": [
+      "CAPABILITY_IAM"
+    ],
+    "CapabilitiesReason": "The following resource(s) require capabilities: [AWS::IAM::Role]",
+    "ResourceTypes": [
+      "AWS::Lambda::Function",
+      "AWS::Logs::LogGroup",
+      "AWS::Logs::LogStream",
+      "AWS::StepFunctions::StateMachine",
+      "AWS::IAM::Role",
+      "AWS::Events::Rule",
+      "AWS::Pipes::Pipe",
+      "AWS::Scheduler::Schedule",
+      "AWS::CloudWatch::Alarm",
+      "AWS::Events::EventBus",
+      "AWS::EC2::SecurityGroup",
+      "AWS::EC2::RouteTable",
+      "AWS::EC2::SubnetRouteTableAssociation",
+      "AWS::EC2::VPCEndpoint",
+      "AWS::Lambda::EventInvokeConfig",
+      "AWS::Lambda::EventSourceMapping",
+      "AWS::EC2::VPC",
+      "AWS::EC2::Subnet",
+      "AWS::Lambda::Version",
+      "AWS::Lambda::Permission",
+      "AWS::Kinesis::Stream",
+      "AWS::KinesisFirehose::DeliveryStream",
+      "AWS::SQS::Queue",
+      "AWS::Route53::HealthCheck",
+      "AWS::ApiGateway::Resource",
+      "AWS::Route53::RecordSet",
+      "AWS::ApiGateway::Method",
+      "AWS::S3::Bucket",
+      "AWS::ApiGateway::Deployment",
+      "AWS::S3::BucketPolicy",
+      "AWS::EC2::VPCGatewayAttachment",
+      "AWS::ApiGateway::BasePathMapping",
+      "AWS::EC2::Route",
+      "AWS::ApiGatewayV2::DomainName",
+      "AWS::ApiGateway::RestApi",
+      "AWS::ApiGatewayV2::ApiMapping",
+      "AWS::ApiGateway::Authorizer",
+      "AWS::EC2::EIP",
+      "AWS::EC2::NatGateway",
+      "AWS::EC2::InternetGateway",
+      "AWS::SNS::Topic",
+      "AWS::SNS::Subscription",
+      "AWS::Glue::Table",
+      "AWS::KMS::Key",
+      "AWS::KMS::Alias",
+      "AWS::SES::EmailIdentity",
+      "AWS::SQS::QueuePolicy",
+      "AWS::DynamoDB::Table",
+      "AWS::DynamoDB::GlobalTable",
+      "AWS::Glue::Database",
+      "AWS::Route53::HostedZone",
+      "AWS::ApiGatewayV2::Api",
+      "AWS::ApiGateway::DomainName",
+      "AWS::ApiGatewayV2::Integration",
+      "AWS::ElasticLoadBalancingV2::TargetGroup",
+      "AWS::ApiGatewayV2::Route",
+      "AWS::ElasticLoadBalancingV2::Listener",
+      "AWS::ApiGatewayV2::Stage",
+      "AWS::ECS::Service",
+      "AWS::ElasticLoadBalancingV2::LoadBalancer",
+      "AWS::ECS::Cluster",
+      "AWS::ECS::TaskDefinition",
+      "AWS::EC2::SecurityGroupIngress",
+      "AWS::EC2::SecurityGroupEgress"
+    ],
+    "Version": "2010-09-09",
+    "ResourceIdentifierSummaries": [
+      {
+        "ResourceType": "AWS::EC2::RouteTable",
+        "LogicalResourceIds": [
+          "Resource47"
+        ],
+        "ResourceIdentifiers": [
+          "RouteTableId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::SecurityGroupIngress",
+        "LogicalResourceIds": [
+          "Resource0"
+        ],
+        "ResourceIdentifiers": [
+          "Id"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Scheduler::Schedule",
+        "LogicalResourceIds": [
+          "Resource33"
+        ],
+        "ResourceIdentifiers": [
+          "Name"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Glue::Database",
+        "LogicalResourceIds": [
+          "Resource23"
+        ],
+        "ResourceIdentifiers": [
+          "DatabaseName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Events::Rule",
+        "LogicalResourceIds": [
+          "Resource31"
+        ],
+        "ResourceIdentifiers": [
+          "Arn",
+          "RuleName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ECS::Service",
+        "LogicalResourceIds": [
+          "Resource4"
+        ],
+        "ResourceIdentifiers": [
+          "ServiceArn,Cluster"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGateway::Method",
+        "LogicalResourceIds": [
+          "Resource58"
+        ],
+        "ResourceIdentifiers": [
+          "RestApiId,ResourceId,HttpMethod"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Route53::HostedZone",
+        "LogicalResourceIds": [
+          "Resource8"
+        ],
+        "ResourceIdentifiers": [
+          "Id"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGateway::RestApi",
+        "LogicalResourceIds": [
+          "Resource55"
+        ],
+        "ResourceIdentifiers": [
+          "RestApiId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::Subnet",
+        "LogicalResourceIds": [
+          "Resource45"
+        ],
+        "ResourceIdentifiers": [
+          "SubnetId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Events::EventBus",
+        "LogicalResourceIds": [
+          "Resource30"
+        ],
+        "ResourceIdentifiers": [
+          "Name"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Lambda::EventInvokeConfig",
+        "LogicalResourceIds": [
+          "Resource42"
+        ],
+        "ResourceIdentifiers": [
+          "FunctionName,Qualifier"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::VPC",
+        "LogicalResourceIds": [
+          "Resource44"
+        ],
+        "ResourceIdentifiers": [
+          "VpcId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Glue::Table",
+        "LogicalResourceIds": [
+          "Resource24"
+        ],
+        "ResourceIdentifiers": [
+          "CatalogId,DatabaseName,Name"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::SubnetRouteTableAssociation",
+        "LogicalResourceIds": [
+          "Resource48"
+        ],
+        "ResourceIdentifiers": [
+          "Id"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGatewayV2::Stage",
+        "LogicalResourceIds": [
+          "Resource63"
+        ],
+        "ResourceIdentifiers": [
+          "ApiId,StageName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ECS::TaskDefinition",
+        "LogicalResourceIds": [
+          "Resource3"
+        ],
+        "ResourceIdentifiers": [
+          "TaskDefinitionArn"
+        ]
+      },
+      {
+        "ResourceType": "AWS::KMS::Alias",
+        "LogicalResourceIds": [
+          "Resource26"
+        ],
+        "ResourceIdentifiers": [
+          "AliasName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::Route",
+        "LogicalResourceIds": [
+          "Resource54"
+        ],
+        "ResourceIdentifiers": [
+          "RouteTableId,CidrBlock"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGatewayV2::Route",
+        "LogicalResourceIds": [
+          "Resource62"
+        ],
+        "ResourceIdentifiers": [
+          "ApiId,RouteId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Logs::LogGroup",
+        "LogicalResourceIds": [
+          "Resource35"
+        ],
+        "ResourceIdentifiers": [
+          "LogGroupName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Kinesis::Stream",
+        "LogicalResourceIds": [
+          "Resource17"
+        ],
+        "ResourceIdentifiers": [
+          "Name"
+        ]
+      },
+      {
+        "ResourceType": "AWS::SQS::Queue",
+        "LogicalResourceIds": [
+          "Resource19"
+        ],
+        "ResourceIdentifiers": [
+          "QueueUrl"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGateway::Resource",
+        "LogicalResourceIds": [
+          "Resource57"
+        ],
+        "ResourceIdentifiers": [
+          "RestApiId,ResourceId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::SQS::QueuePolicy",
+        "LogicalResourceIds": [
+          "Resource20"
+        ],
+        "ResourceIdentifiers": [
+          "Id"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Route53::RecordSet",
+        "LogicalResourceIds": [
+          "Resource14"
+        ],
+        "ResourceIdentifiers": [
+          "Name,HostedZoneId,Type,SetIdentifier"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ECS::Cluster",
+        "LogicalResourceIds": [
+          "Resource2"
+        ],
+        "ResourceIdentifiers": [
+          "ClusterName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::InternetGateway",
+        "LogicalResourceIds": [
+          "Resource52"
+        ],
+        "ResourceIdentifiers": [
+          "InternetGatewayId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::VPCEndpoint",
+        "LogicalResourceIds": [
+          "Resource49"
+        ],
+        "ResourceIdentifiers": [
+          "Id"
+        ]
+      },
+      {
+        "ResourceType": "AWS::IAM::Role",
+        "LogicalResourceIds": [
+          "Resource38"
+        ],
+        "ResourceIdentifiers": [
+          "RoleName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ElasticLoadBalancingV2::TargetGroup",
+        "LogicalResourceIds": [
+          "Resource6"
+        ],
+        "ResourceIdentifiers": [
+          "TargetGroupArn"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ElasticLoadBalancingV2::LoadBalancer",
+        "LogicalResourceIds": [
+          "Resource5"
+        ],
+        "ResourceIdentifiers": [
+          "LoadBalancerArn"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Logs::LogStream",
+        "LogicalResourceIds": [
+          "Resource36"
+        ],
+        "ResourceIdentifiers": [
+          "LogGroupName,LogStreamName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::VPCGatewayAttachment",
+        "LogicalResourceIds": [
+          "Resource53"
+        ],
+        "ResourceIdentifiers": [
+          "AttachmentType,VpcId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Pipes::Pipe",
+        "LogicalResourceIds": [
+          "Resource32"
+        ],
+        "ResourceIdentifiers": [
+          "Name",
+          "Arn"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Lambda::Function",
+        "LogicalResourceIds": [
+          "Resource39"
+        ],
+        "ResourceIdentifiers": [
+          "FunctionName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::SecurityGroupEgress",
+        "LogicalResourceIds": [
+          "Resource1"
+        ],
+        "ResourceIdentifiers": [
+          "Id"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ElasticLoadBalancingV2::Listener",
+        "LogicalResourceIds": [
+          "Resource7"
+        ],
+        "ResourceIdentifiers": [
+          "ListenerArn"
+        ]
+      },
+      {
+        "ResourceType": "AWS::DynamoDB::Table",
+        "LogicalResourceIds": [
+          "Resource21"
+        ],
+        "ResourceIdentifiers": [
+          "TableName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGatewayV2::DomainName",
+        "LogicalResourceIds": [
+          "Resource11"
+        ],
+        "ResourceIdentifiers": [
+          "DomainName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Route53::HealthCheck",
+        "LogicalResourceIds": [
+          "Resource13"
+        ],
+        "ResourceIdentifiers": [
+          "HealthCheckId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::SES::EmailIdentity",
+        "LogicalResourceIds": [
+          "Resource27"
+        ],
+        "ResourceIdentifiers": [
+          "EmailIdentity"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Lambda::Permission",
+        "LogicalResourceIds": [
+          "Resource41"
+        ],
+        "ResourceIdentifiers": [
+          "FunctionName,Id"
+        ]
+      },
+      {
+        "ResourceType": "AWS::SNS::Subscription",
+        "LogicalResourceIds": [
+          "Resource29"
+        ],
+        "ResourceIdentifiers": [
+          "Arn"
+        ]
+      },
+      {
+        "ResourceType": "AWS::StepFunctions::StateMachine",
+        "LogicalResourceIds": [
+          "Resource37"
+        ],
+        "ResourceIdentifiers": [
+          "Arn",
+          "StateMachineName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::DynamoDB::GlobalTable",
+        "LogicalResourceIds": [
+          "Resource22"
+        ],
+        "ResourceIdentifiers": [
+          "TableName",
+          "Arn",
+          "StreamArn"
+        ]
+      },
+      {
+        "ResourceType": "AWS::SNS::Topic",
+        "LogicalResourceIds": [
+          "Resource28"
+        ],
+        "ResourceIdentifiers": [
+          "TopicArn"
+        ]
+      },
+      {
+        "ResourceType": "AWS::S3::Bucket",
+        "LogicalResourceIds": [
+          "Resource15"
+        ],
+        "ResourceIdentifiers": [
+          "BucketName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGateway::Deployment",
+        "LogicalResourceIds": [
+          "Resource59"
+        ],
+        "ResourceIdentifiers": [
+          "DeploymentId,RestApiId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Lambda::Version",
+        "LogicalResourceIds": [
+          "Resource40"
+        ],
+        "ResourceIdentifiers": [
+          "FunctionArn"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGatewayV2::Integration",
+        "LogicalResourceIds": [
+          "Resource61"
+        ],
+        "ResourceIdentifiers": [
+          "ApiId,IntegrationId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::KMS::Key",
+        "LogicalResourceIds": [
+          "Resource25"
+        ],
+        "ResourceIdentifiers": [
+          "KeyId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::CloudWatch::Alarm",
+        "LogicalResourceIds": [
+          "Resource34"
+        ],
+        "ResourceIdentifiers": [
+          "AlarmName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGateway::BasePathMapping",
+        "LogicalResourceIds": [
+          "Resource10"
+        ],
+        "ResourceIdentifiers": [
+          "DomainName,BasePath"
+        ]
+      },
+      {
+        "ResourceType": "AWS::S3::BucketPolicy",
+        "LogicalResourceIds": [
+          "Resource16"
+        ],
+        "ResourceIdentifiers": [
+          "Bucket"
+        ]
+      },
+      {
+        "ResourceType": "AWS::Lambda::EventSourceMapping",
+        "LogicalResourceIds": [
+          "Resource43"
+        ],
+        "ResourceIdentifiers": [
+          "Id"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::NatGateway",
+        "LogicalResourceIds": [
+          "Resource51"
+        ],
+        "ResourceIdentifiers": [
+          "NatGatewayId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::KinesisFirehose::DeliveryStream",
+        "LogicalResourceIds": [
+          "Resource18"
+        ],
+        "ResourceIdentifiers": [
+          "DeliveryStreamName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGatewayV2::Api",
+        "LogicalResourceIds": [
+          "Resource60"
+        ],
+        "ResourceIdentifiers": [
+          "ApiId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGateway::Authorizer",
+        "LogicalResourceIds": [
+          "Resource56"
+        ],
+        "ResourceIdentifiers": [
+          "RestApiId,AuthorizerId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::EIP",
+        "LogicalResourceIds": [
+          "Resource50"
+        ],
+        "ResourceIdentifiers": [
+          "PublicIp,AllocationId"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGateway::DomainName",
+        "LogicalResourceIds": [
+          "Resource9"
+        ],
+        "ResourceIdentifiers": [
+          "DomainName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::ApiGatewayV2::ApiMapping",
+        "LogicalResourceIds": [
+          "Resource12"
+        ],
+        "ResourceIdentifiers": [
+          "ApiMappingId,DomainName"
+        ]
+      },
+      {
+        "ResourceType": "AWS::EC2::SecurityGroup",
+        "LogicalResourceIds": [
+          "Resource46"
+        ],
+        "ResourceIdentifiers": [
+          "Id"
+        ]
+      }
+    ]
+  }
+}

@@ -85,6 +85,11 @@ fn validate_resources(raw: &Value) -> Result<(), CfnError> {
         .get("Resources")
         .and_then(Value::as_object)
         .ok_or_else(|| CfnError::Validation("Resources must be a JSON object".into()))?;
+    if resources.is_empty() {
+        return Err(CfnError::Validation(
+            "Template format error: At least one Resources member must be defined.".into(),
+        ));
+    }
     for (logical_id, declaration) in resources {
         let declaration = declaration.as_object().ok_or_else(|| {
             CfnError::Validation(format!("Resource {logical_id} must be a JSON object"))
@@ -1104,11 +1109,7 @@ fn resolve_value(value: &Value, ctx: &ResolveCtx) -> Result<Resolved, CfnError> 
                         })?;
                     resolve_value(&args[if *condition { 1 } else { 2 }], ctx)?
                 }
-                _ if key.starts_with("Fn::") => {
-                    return Err(CfnError::Unsupported(format!(
-                        "Intrinsic function {key} is not implemented"
-                    )))
-                }
+                _ if key.starts_with("Fn::") => return Err(validation::unsupported_intrinsic(key)),
                 _ => {
                     let mut result = serde_json::Map::new();
                     if let Resolved::Value(value) = resolve_value(value, ctx)? {

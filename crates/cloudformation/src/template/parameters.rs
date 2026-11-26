@@ -3,6 +3,7 @@ use super::*;
 
 const MAX_PARAMETER_BYTES: usize = 4096;
 const MAX_PARAMETERS: usize = 200;
+const PATTERN_BACKTRACK_LIMIT: usize = 10_000;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -135,11 +136,26 @@ fn text(value: &Value) -> String {
         .map(str::to_owned)
         .unwrap_or_else(|| value.to_string())
 }
-fn parameter_pattern(name: &str, definition: &Value) -> Result<Option<regex::Regex>, CfnError> {
-    definition.get("AllowedPattern").map(|value| {
-        let pattern = value.as_str().ok_or_else(|| CfnError::Validation(format!("AllowedPattern for parameter {name} must be a string")))?;
-        regex::Regex::new(&format!("\\A(?:{pattern})\\z")).map_err(|_| CfnError::Unsupported(format!("AllowedPattern for parameter {name} uses unsupported regular-expression syntax")))
-    }).transpose()
+fn parameter_pattern(
+    name: &str,
+    definition: &Value,
+) -> Result<Option<fancy_regex::Regex>, CfnError> {
+    definition
+        .get("AllowedPattern")
+        .map(|value| {
+            let pattern = value.as_str().ok_or_else(|| {
+                CfnError::Validation(format!(
+                    "AllowedPattern for parameter {name} must be a string"
+                ))
+            })?;
+            fancy_regex::RegexBuilder::new(&format!("\\A(?:{pattern})\\z"))
+                .backtrack_limit(PATTERN_BACKTRACK_LIMIT)
+                .build()
+                .map_err(|_| {
+                    CfnError::Validation(format!("Invalid AllowedPattern for parameter {name}"))
+                })
+        })
+        .transpose()
 }
 fn validate_value(name: &str, definition: &Value, value: &str) -> Result<(), CfnError> {
     let invalid = || {
@@ -185,11 +201,18 @@ fn validate_value(name: &str, definition: &Value, value: &str) -> Result<(), Cfn
                 .get("MaxLength")
                 .and_then(Value::as_u64)
                 .is_some_and(|bound| length > bound)
-            || pattern
-                .as_ref()
-                .is_some_and(|pattern| !pattern.is_match(part))
         {
             return Err(invalid());
+        }
+        if let Some(pattern) = &pattern {
+            let matches = pattern.is_match(part).map_err(|_| {
+                CfnError::Validation(format!(
+                    "AllowedPattern for parameter {name} exceeded its evaluation limit"
+                ))
+            })?;
+            if !matches {
+                return Err(invalid());
+            }
         }
         if let Some(allowed) = definition.get("AllowedValues").and_then(Value::as_array) {
             let matches = allowed.iter().any(|value| {
@@ -205,4 +228,48 @@ fn validate_value(name: &str, definition: &Value, value: &str) -> Result<(), Cfn
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_support_lookaround_and_backreferences_and_reject_invalid_defaults() {
+        for (pattern, good, bad) in [
+            ("(?=a)a", "a", "b"),
+            (r"(a)\1", "aa", "ab"),
+            ("a(?!b).", "ac", "ab"),
+        ] {
+            let mut raw = serde_json::json!({"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}},"Parameters":{"Mode":{"Type":"String","AllowedPattern":pattern,"Default":good}}});
+            let template = Template::parse(&raw.to_string()).unwrap();
+            assert!(template
+                .validate_parameters(&BTreeMap::from([("Mode".into(), good.into())]))
+                .is_ok());
+            assert!(matches!(
+                template.validate_parameters(&BTreeMap::from([("Mode".into(), bad.into())])),
+                Err(CfnError::Validation(_))
+            ));
+            raw["Parameters"]["Mode"]["Default"] = Value::String(bad.into());
+            assert!(matches!(
+                Template::parse(&raw.to_string()),
+                Err(CfnError::Validation(_))
+            ));
+        }
+        assert!(matches!(
+            parameter_pattern("Mode", &serde_json::json!({"AllowedPattern":"["})),
+            Err(CfnError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn pathological_backtracking_fails_with_a_bounded_validation_error() {
+        let definition = serde_json::json!({"Type":"String","AllowedPattern":r"(a|aa)+\1"});
+        let err =
+            validate_value("Mode", &definition, &format!("{}b", "a".repeat(100))).unwrap_err();
+        assert!(
+            matches!(err, CfnError::Validation(ref reason) if reason.contains("evaluation limit")),
+            "{err}"
+        );
+    }
 }

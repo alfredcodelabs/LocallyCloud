@@ -353,7 +353,7 @@ async fn parameter_constraints_previous_template_and_resource_lookups_share_the_
         .handler
         .describe_stack_resources(&q, REGION, "111111111111")
         .is_err());
-    let large = serde_json::json!({"Metadata":{"Padding":"x".repeat(documents::INLINE_TEMPLATE_BYTES)},"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}}});
+    let large = serde_json::json!({"Metadata":{"Padding":"x".repeat(documents::INLINE_TEMPLATE_LIMIT)},"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}}});
     assert!(f
         .call("UpdateStack", &[body(&large)])
         .await
@@ -560,7 +560,7 @@ async fn url_documents_are_snapshotted_and_changesets_expose_the_processed_templ
         .await
         .unwrap();
     assert!(status < 300);
-    let template = serde_json::json!({"Metadata":{"Padding":"x".repeat(documents::INLINE_TEMPLATE_BYTES)},"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}}});
+    let template = serde_json::json!({"Metadata":{"Padding":"x".repeat(documents::INLINE_TEMPLATE_LIMIT)},"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}}});
     let (status, _) = provisioner
         .call(
             "s3",
@@ -800,5 +800,87 @@ async fn blocked_metadata_commit_does_not_stall_the_async_runtime() {
         .is_success());
     assert!(created.0.is_success(), "{}", created.1);
     assert_eq!(f.terminal().await.status, StackStatus::CreateComplete);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn aws_template_validation_rejects_empty_resources_and_unknown_intrinsics_before_effects() {
+    let f = Fixture::new();
+    for template in [
+        serde_json::json!({"Resources":{}}),
+        serde_json::json!({"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}},"Outputs":{"Unknown":{"Value":{"Fn::Imaginary":"x"}}}}),
+    ] {
+        for action in ["ValidateTemplate", "CreateStack", "CreateChangeSet"] {
+            let (status, xml) = f
+                .call(
+                    action,
+                    &[body(&template), ("ChangeSetName", "contract-probe".into())],
+                )
+                .await;
+            assert_eq!(status, http::StatusCode::BAD_REQUEST, "{action}: {xml}");
+            assert!(xml.contains("<Code>ValidationError</Code>"), "{xml}");
+        }
+        assert!(f
+            .handler
+            .store
+            .list_with_deleted(ACCOUNT, REGION)
+            .is_empty());
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn validate_template_counts_unicode_characters_at_the_measured_aws_boundary() {
+    let f = Fixture::new();
+    for symbol in ["x", "é", "😀"] {
+        for size in [
+            documents::INLINE_TEMPLATE_LIMIT,
+            documents::INLINE_TEMPLATE_LIMIT + 1,
+        ] {
+            let mut template = serde_json::json!({"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}},"Metadata":{"Padding":symbol}});
+            let overhead = template.to_string().chars().count();
+            template["Metadata"]["Padding"] =
+                Value::String(format!("{symbol}{}", "x".repeat(size - overhead)));
+            assert_eq!(template.to_string().chars().count(), size);
+            let (status, xml) = f.call("ValidateTemplate", &[body(&template)]).await;
+            assert_eq!(
+                status.is_success(),
+                size == documents::INLINE_TEMPLATE_LIMIT,
+                "{symbol} {size}: {xml}"
+            );
+            if status.is_client_error() {
+                assert!(xml.contains("<Code>ValidationError</Code>"));
+            }
+        }
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn allowed_patterns_apply_to_defaults_and_updates_without_changing_failed_stack_state() {
+    let f = Fixture::new();
+    let template = serde_json::json!({"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}},"Parameters":{"Mode":{"Type":"String","Default":"a","AllowedPattern":"(?=a)a"}}});
+    f.ok("ValidateTemplate", &[body(&template)]).await;
+    f.ok("CreateStack", &[body(&template)]).await;
+    let before = f.terminal().await;
+    let invalid = f
+        .call(
+            "UpdateStack",
+            &[
+                ("UsePreviousTemplate", "true".into()),
+                ("Parameters.member.1.ParameterKey", "Mode".into()),
+                ("Parameters.member.1.ParameterValue", "b".into()),
+            ],
+        )
+        .await;
+    assert_eq!(invalid.0, http::StatusCode::BAD_REQUEST);
+    assert!(invalid.1.contains("<Code>ValidationError</Code>"));
+    let after = f.handler.store.find(ACCOUNT, REGION, "contract").unwrap();
+    assert_eq!(before.parameters, after.parameters);
+    assert_eq!(
+        before.resources[0].physical_id,
+        after.resources[0].physical_id
+    );
+    assert_eq!(after.status, StackStatus::CreateComplete);
     f.finish().await;
 }

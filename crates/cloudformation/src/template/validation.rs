@@ -83,9 +83,7 @@ pub(super) fn validate_shape(raw: &Value) -> Result<(), CfnError> {
                                 | "Fn::And"
                                 | "Fn::Or"
                         ) {
-                            return Err(CfnError::Unsupported(format!(
-                                "Intrinsic function {name} is not implemented"
-                            )));
+                            return Err(unsupported_intrinsic(name));
                         }
                     }
                 }
@@ -114,4 +112,43 @@ pub(super) fn validate_logical_name(name: &str) -> Result<(), CfnError> {
         ));
     }
     Ok(())
+}
+
+// Recognized AWS functions without an evaluator remain an explicit feature boundary.
+pub(super) fn unsupported_intrinsic(name: &str) -> CfnError {
+    match name {
+        "Fn::GetAtt"
+        | "Fn::Sub"
+        | "Fn::Join"
+        | "Fn::Select"
+        | "Fn::Split"
+        | "Fn::If"
+        | "Fn::FindInMap"
+        | "Fn::ImportValue"
+        | "Fn::Equals"
+        | "Fn::Not"
+        | "Fn::And"
+        | "Fn::Or"
+        | "Fn::GetStackOutput"
+        | "Fn::AccountIdFromAlias"
+        | "Fn::GetConstantAZs"
+        | "Fn::Base64"
+        | "Fn::GetAZs"
+        | "Fn::Cidr"
+        | "Fn::Contains"
+        | "Fn::EachMemberEquals"
+        | "Fn::EachMemberIn"
+        | "Fn::ValueOf"
+        | "Fn::ValueOfAll"
+        | "Fn::RefAll"
+        | "Fn::ForEach"
+        | "Fn::Length"
+        | "Fn::ToJsonString"
+        | "Fn::Transform" => {
+            CfnError::Unsupported(format!("Intrinsic function {name} is not implemented"))
+        }
+        _ => CfnError::Validation(format!(
+            "Template Error: Encountered unsupported function: {name}"
+        )),
+    }
 }

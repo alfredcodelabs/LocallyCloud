@@ -2425,6 +2425,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "dashmap",
+ "fancy-regex",
  "http",
  "locallycloud-apigateway",
  "locallycloud-core",

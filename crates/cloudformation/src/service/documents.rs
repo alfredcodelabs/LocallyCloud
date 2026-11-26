@@ -1,10 +1,30 @@
 //! Bounded request documents, snapshotted before background execution.
 use super::*;
 
-pub(super) const INLINE_TEMPLATE_BYTES: usize = 51_200;
+pub(super) const INLINE_TEMPLATE_LIMIT: usize = 51_200;
 const URL_TEMPLATE_BYTES: usize = 1024 * 1024;
 const POLICY_BYTES: usize = 16 * 1024;
 const DOCUMENT_URL_BYTES: usize = 5120;
+
+enum InlineLimit {
+    Bytes(usize),
+    Characters(usize),
+}
+impl InlineLimit {
+    fn validate(&self, body: &str, name: &str) -> Result<(), CfnError> {
+        match *self {
+            Self::Bytes(maximum) => document_size(body.as_bytes(), maximum, name),
+            Self::Characters(maximum) => {
+                if body.is_empty() || body.chars().count() > maximum {
+                    return Err(CfnError::Validation(format!(
+                        "{name} must contain 1 to {maximum} characters"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 pub(super) fn boolean(q: &Query, key: &str, default: bool) -> Result<bool, CfnError> {
     match q.params.get(key).map(String::as_str) {
@@ -65,7 +85,10 @@ impl CfnHandler {
             account,
             "TemplateBody",
             "TemplateURL",
-            INLINE_TEMPLATE_BYTES,
+            match q.action().as_deref() {
+                Some("ValidateTemplate") => InlineLimit::Characters(INLINE_TEMPLATE_LIMIT),
+                _ => InlineLimit::Bytes(INLINE_TEMPLATE_LIMIT),
+            },
             URL_TEMPLATE_BYTES,
         )
         .await?
@@ -82,15 +105,23 @@ impl CfnHandler {
         slot: PolicySlot,
     ) -> Result<Option<Value>, CfnError> {
         let (body, url) = slot.fields();
-        self.document(q, region, account, body, url, POLICY_BYTES, POLICY_BYTES)
-            .await?
-            .map(|body| {
-                let value = serde_json::from_str(&body)
-                    .map_err(|_| CfnError::Validation("Stack policy must be valid JSON".into()))?;
-                protection::Policy::parse(&value)?;
-                Ok(value)
-            })
-            .transpose()
+        self.document(
+            q,
+            region,
+            account,
+            body,
+            url,
+            InlineLimit::Bytes(POLICY_BYTES),
+            POLICY_BYTES,
+        )
+        .await?
+        .map(|body| {
+            let value = serde_json::from_str(&body)
+                .map_err(|_| CfnError::Validation("Stack policy must be valid JSON".into()))?;
+            protection::Policy::parse(&value)?;
+            Ok(value)
+        })
+        .transpose()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -101,7 +132,7 @@ impl CfnHandler {
         account: &str,
         body_key: &str,
         url_key: &str,
-        inline_limit: usize,
+        inline_limit: InlineLimit,
         url_limit: usize,
     ) -> Result<Option<String>, CfnError> {
         if let Some(body) = q.documents.get(body_key) {
@@ -112,7 +143,7 @@ impl CfnHandler {
                 "Specify only one of {body_key} or {url_key}"
             ))),
             (Some(body), None) => {
-                document_size(body.as_bytes(), inline_limit, body_key)?;
+                inline_limit.validate(body, body_key)?;
                 Ok(Some(body.clone()))
             }
             (None, Some(url)) => {
