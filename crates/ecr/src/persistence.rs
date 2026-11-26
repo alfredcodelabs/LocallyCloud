@@ -1,17 +1,33 @@
 //! Incremental encrypted ECR records; callers serialize mutations with registry locks.
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use locallycloud_state::{StateCipher, StateDb};
 use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
-use crate::registry_v2::{Blob, RepoKey, DOCKER_MANIFEST, MAX_BLOB, MAX_MANIFEST, OCI_MANIFEST};
+use crate::blob_store::{BlobStore, FileId};
+use crate::registry_v2::{Blob, BlobStorage, RepoKey, DOCKER_MANIFEST, MAX_MANIFEST, OCI_MANIFEST};
 use crate::{EcrHandler, Repository};
+
+/// Version 1 blobs were single encrypted rows capped at 64 MiB.
+const LEGACY_MAX_BLOB: usize = 64 * 1024 * 1024;
+const LEGACY_BLOB_INDEX: u32 = 1;
+const FILE_BLOB_INDEX: u32 = 2;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBlobIndex {
+    size: u64,
+    file: String,
+}
 
 pub type EcrStateError = Box<dyn std::error::Error + Send + Sync>;
 
 pub(crate) struct Persistence {
     pub(crate) database: Arc<StateDb>,
-    cipher: StateCipher,
+    cipher: Arc<StateCipher>,
+    blobs: Arc<BlobStore>,
 }
 
 fn invalid() -> EcrStateError {
@@ -27,7 +43,17 @@ impl Persistence {
                 payload BLOB NOT NULL, PRIMARY KEY(account,region,repository,kind,id)
             );",
         )?;
-        Ok(Self { database, cipher })
+        let cipher = Arc::new(cipher);
+        let blobs = Arc::new(BlobStore::beside(database.path(), cipher.clone())?);
+        Ok(Self {
+            database,
+            cipher,
+            blobs,
+        })
+    }
+
+    pub(crate) fn blobs(&self) -> Arc<BlobStore> {
+        self.blobs.clone()
     }
 
     fn seal(
@@ -115,44 +141,42 @@ impl Persistence {
             "DELETE FROM ecr_records WHERE account=?1 AND region=?2 AND repository=?3",
             params![key.account, key.region, key.name],
         )?;
+        self.blobs.remove_repository(key);
         Ok(())
     }
 
-    pub(crate) fn save_blob(
+    /// Index a published blob file; the content itself never enters SQLite.
+    pub(crate) fn save_blob_index(
         &self,
         key: &RepoKey,
         digest: &str,
-        bytes: &[u8],
+        size: u64,
+        file: FileId,
     ) -> Result<(), EcrStateError> {
-        if bytes.len() > MAX_BLOB || crate::registry_v2::sha256(bytes) != digest {
-            return Err(invalid());
-        }
-        let payload = self.seal(key, "blob", digest, bytes)?;
         let index = self.seal(
             key,
             "blob-index",
             digest,
-            &serde_json::to_vec(&bytes.len())?,
+            &serde_json::to_vec(&FileBlobIndex {
+                size,
+                file: file.hex(),
+            })?,
         )?;
-        let mut connection = self.database.connection()?;
-        let transaction = connection.transaction()?;
-        for (kind, value) in [("blob", payload), ("blob-index", index)] {
-            transaction.execute("INSERT INTO ecr_records(account,region,repository,kind,id,version,payload) VALUES (?1,?2,?3,?4,?5,1,?6) ON CONFLICT(account,region,repository,kind,id) DO UPDATE SET payload=excluded.payload",params![key.account,key.region,key.name,kind,digest,value])?;
-        }
-        transaction.commit()?;
+        self.database.connection()?.execute("INSERT INTO ecr_records(account,region,repository,kind,id,version,payload) VALUES (?1,?2,?3,'blob-index',?4,?5,?6) ON CONFLICT(account,region,repository,kind,id) DO UPDATE SET version=excluded.version,payload=excluded.payload",params![key.account,key.region,key.name,digest,FILE_BLOB_INDEX,index])?;
         Ok(())
     }
 
-    pub(crate) fn load_blob(
+    pub(crate) fn load_legacy_blob(
         &self,
         key: &RepoKey,
         digest: &str,
-        size: usize,
+        size: u64,
     ) -> Result<bytes::Bytes, EcrStateError> {
-        if size > MAX_BLOB || !crate::registry_v2::valid_digest(digest) {
+        let size = usize::try_from(size)?;
+        if size > LEGACY_MAX_BLOB || !crate::registry_v2::valid_digest(digest) {
             return Err(invalid());
         }
-        let payload: Vec<u8> = self.database.connection()?.query_row("SELECT payload FROM ecr_records WHERE account=?1 AND region=?2 AND repository=?3 AND kind='blob' AND id=?4 AND version=1 AND length(payload)<=?5",params![key.account,key.region,key.name,digest,i64::try_from(MAX_BLOB+64)?],|row| row.get(0))?;
+        let payload: Vec<u8> = self.database.connection()?.query_row("SELECT payload FROM ecr_records WHERE account=?1 AND region=?2 AND repository=?3 AND kind='blob' AND id=?4 AND version=1 AND length(payload)<=?5",params![key.account,key.region,key.name,digest,i64::try_from(LEGACY_MAX_BLOB+64)?],|row| row.get(0))?;
         let clear = self.open(key, "blob", digest, &payload)?;
         if clear.len() != size || crate::registry_v2::sha256(&clear) != digest {
             return Err(invalid());
@@ -188,6 +212,7 @@ impl Persistence {
         if unknown.is_some() {
             return Err(invalid());
         }
+        let mut referenced = HashSet::new();
         // Separate scans avoid sorting/materializing every encrypted manifest payload.
         for restore_kind in ["repository", "blob-index", "manifest", "tag"] {
             let mut statement = connection.prepare("SELECT account,region,repository,kind,id,version,CASE WHEN length(payload)<=?1 THEN payload ELSE NULL END FROM ecr_records WHERE kind=?2")?;
@@ -205,7 +230,9 @@ impl Persistence {
                 let payload: Vec<u8> = row.get(6)?;
                 if !matches!(
                     (kind.as_str(), version),
-                    ("repository", 1 | 2) | ("blob-index" | "manifest" | "tag", 1)
+                    ("repository", 1 | 2)
+                        | ("blob-index", LEGACY_BLOB_INDEX | FILE_BLOB_INDEX)
+                        | ("manifest" | "tag", 1)
                 ) || crate::validate_repository_name(&key.name).is_err()
                     || payload.len() > MAX_MANIFEST + 64
                 {
@@ -268,17 +295,34 @@ impl Persistence {
                         if !crate::registry_v2::valid_digest(&id) {
                             return Err(invalid());
                         }
-                        let size: usize = serde_json::from_slice(&clear)?;
-                        if size > MAX_BLOB {
-                            return Err(invalid());
-                        }
-                        let exists:Option<i64>=connection.query_row("SELECT length(payload) FROM ecr_records WHERE account=?1 AND region=?2 AND repository=?3 AND kind='blob' AND id=?4 AND version=1",params![key.account,key.region,key.name,id],|row|row.get(0)).optional()?;
-                        if exists != Some(i64::try_from(size + 29)?) {
-                            return Err(invalid());
-                        }
-                        handler
-                            .registry_v2
-                            .restore_blob(&key, id, Blob::durable(size))?;
+                        let blob = if version == FILE_BLOB_INDEX {
+                            let index: FileBlobIndex = serde_json::from_slice(&clear)?;
+                            let file = FileId::parse(&index.file).ok_or_else(invalid)?;
+                            if index.size > crate::blob_store::MAX_LAYER_BYTES
+                                || !self.blobs.verify_present(&key, file, index.size)
+                            {
+                                return Err(invalid());
+                            }
+                            referenced.insert((key.clone(), index.file));
+                            Blob {
+                                size: index.size,
+                                storage: BlobStorage::File(file),
+                            }
+                        } else {
+                            let size: usize = serde_json::from_slice(&clear)?;
+                            if size > LEGACY_MAX_BLOB {
+                                return Err(invalid());
+                            }
+                            let exists:Option<i64>=connection.query_row("SELECT length(payload) FROM ecr_records WHERE account=?1 AND region=?2 AND repository=?3 AND kind='blob' AND id=?4 AND version=1",params![key.account,key.region,key.name,id],|row|row.get(0)).optional()?;
+                            if exists != Some(i64::try_from(size + 29)?) {
+                                return Err(invalid());
+                            }
+                            Blob {
+                                size: u64::try_from(size)?,
+                                storage: BlobStorage::LegacyRow,
+                            }
+                        };
+                        handler.registry_v2.restore_blob(&key, id, blob)?;
                     }
                     "manifest" => {
                         if clear.len() > MAX_MANIFEST || crate::registry_v2::sha256(&clear) != id {
@@ -311,6 +355,7 @@ impl Persistence {
                 }
             }
         }
+        self.blobs.remove_unreferenced(&referenced)?;
         Ok(())
     }
 }

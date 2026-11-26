@@ -34,6 +34,17 @@ impl TestDb {
             .execute_batch(sql)
             .unwrap();
     }
+    /// Flip every byte of every blob file while keeping lengths, so restore still admits them.
+    fn corrupt_blob_files(&self) {
+        let blobs = self.root.join("state.sqlite3.ecr-blobs-v1/blobs");
+        for scope in std::fs::read_dir(blobs).unwrap() {
+            for file in std::fs::read_dir(scope.unwrap().path()).unwrap() {
+                let path = file.unwrap().path();
+                let flipped: Vec<u8> = std::fs::read(&path).unwrap().iter().map(|b| !b).collect();
+                std::fs::write(path, flipped).unwrap();
+            }
+        }
+    }
     fn count(&self) -> i64 {
         self.database
             .connection()
@@ -326,7 +337,7 @@ async fn committed_images_restore_lazily_scoped_and_delete_durably() {
         .is_none());
     assert_eq!(db.count(), count);
     // Blob payload corruption is not eagerly read on restart; use fails closed.
-    db.sql("UPDATE ecr_records SET payload=randomblob(length(payload)) WHERE kind='blob'");
+    db.corrupt_blob_files();
     drop(handler);
     let handler = db.handler(7).unwrap();
     assert!(handler
@@ -503,7 +514,7 @@ async fn failed_durable_mutations_preserve_uploads_tags_and_repositories() {
         StatusCode::CREATED
     );
     let before = db.count();
-    db.sql("CREATE TRIGGER fail_delete BEFORE DELETE ON ecr_records WHEN OLD.kind='blob' BEGIN SELECT RAISE(ABORT,'injected deletion failure'); END;");
+    db.sql("CREATE TRIGGER fail_delete BEFORE DELETE ON ecr_records WHEN OLD.kind='blob-index' BEGIN SELECT RAISE(ABORT,'injected deletion failure'); END;");
     assert_eq!(
         control(
             &handler,
@@ -539,4 +550,144 @@ async fn failed_durable_mutations_preserve_uploads_tags_and_repositories() {
         StatusCode::OK
     );
     assert_eq!(db.count(), 0);
+}
+
+async fn fetch_blob(handler: &EcrHandler, token: &str, digest: &str) -> (Option<u64>, Vec<u8>) {
+    let response = registry(
+        handler,
+        token,
+        Method::GET,
+        &format!("/v2/team/app/blobs/{digest}"),
+        b"",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let length = response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse().ok());
+    let body = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    (length, body.to_vec())
+}
+
+#[tokio::test]
+async fn multi_part_blobs_stream_from_files_and_legacy_rows_stay_readable() {
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    assert_eq!(
+        control(
+            &handler,
+            "CreateRepository",
+            json!({"repositoryName":"team/app"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let auth = token(&handler).await;
+    let chunk = crate::blob_store::CHUNK;
+    let parts: [Vec<u8>; 3] = [
+        (0..chunk + 5).map(|i| (i % 251) as u8).collect(),
+        vec![3; chunk],
+        b"tail".to_vec(),
+    ];
+    let content = parts.concat();
+    let digest = sha256(&content);
+    let upload = start(&handler, &auth).await;
+    let mut uploaded = 0;
+    for part in &parts {
+        let response = registry(&handler, &auth, Method::PATCH, &upload, part, None).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        uploaded += part.len();
+        assert_eq!(
+            response.headers()[http::header::RANGE],
+            format!("0-{}", uploaded - 1).as_str()
+        );
+    }
+    let completed = registry(
+        &handler,
+        &auth,
+        Method::PUT,
+        &format!("{upload}?digest={digest}"),
+        b"",
+        None,
+    )
+    .await;
+    assert_eq!(completed.status(), StatusCode::CREATED);
+    assert_eq!(
+        fetch_blob(&handler, &auth, &digest).await,
+        (Some(content.len() as u64), content.clone())
+    );
+    // Blob content never enters SQLite; only the index row does.
+    assert_eq!(
+        db.database
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM ecr_records WHERE kind='blob'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+
+    let legacy = b"legacy single-row blob";
+    let legacy_digest = sha256(legacy);
+    let cipher = StateCipher::with_key(&[7; 32]);
+    let scope = ["ecr", "111111111111", "us-east-1", "team/app"];
+    let seal = |kind: &str, value: &[u8]| {
+        let context: Vec<&str> = scope
+            .iter()
+            .copied()
+            .chain([kind, legacy_digest.as_str()])
+            .collect();
+        cipher.seal(&context, value).unwrap()
+    };
+    let connection = db.database.connection().unwrap();
+    for (kind, payload) in [
+        ("blob", seal("blob", legacy)),
+        (
+            "blob-index",
+            seal("blob-index", legacy.len().to_string().as_bytes()),
+        ),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO ecr_records(account,region,repository,kind,id,version,payload) VALUES ('111111111111','us-east-1','team/app',?1,?2,1,?3)",
+                rusqlite::params![kind, legacy_digest, payload],
+            )
+            .unwrap();
+    }
+    let stray = db.root.join("state.sqlite3.ecr-blobs-v1/blobs/stray-scope");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(stray.join("stray"), b"orphan").unwrap();
+
+    drop(handler);
+    let handler = db.handler(7).unwrap();
+    assert!(!stray.exists());
+    let auth = token(&handler).await;
+    assert_eq!(
+        fetch_blob(&handler, &auth, &digest).await,
+        (Some(content.len() as u64), content)
+    );
+    assert_eq!(
+        fetch_blob(&handler, &auth, &legacy_digest).await,
+        (Some(legacy.len() as u64), legacy.to_vec())
+    );
+    assert_eq!(
+        control(
+            &handler,
+            "DeleteRepository",
+            json!({"repositoryName":"team/app","force":true})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let blobs = db.root.join("state.sqlite3.ecr-blobs-v1/blobs");
+    assert_eq!(std::fs::read_dir(blobs).unwrap().count(), 0);
 }

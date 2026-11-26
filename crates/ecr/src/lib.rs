@@ -5,6 +5,7 @@
 //! authentication before reaching the shared repository store.
 
 mod authorization;
+mod blob_store;
 #[cfg(test)]
 mod durability_tests;
 mod persistence;

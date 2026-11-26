@@ -2,6 +2,7 @@
 //!
 //! The control plane shares this repository state. Only EcrHandler may pass external
 //! requests here after validating a scoped, unexpired Basic token.
+use crate::blob_store::{BlobReader, BlobStore, FileId, SealError, Spool};
 use crate::persistence::{EcrStateError, Persistence};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -16,17 +17,18 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub(super) const MAX_BLOB: usize = 64 * 1024 * 1024;
 pub(super) const MAX_MANIFEST: usize = 4 * 1024 * 1024;
 const MAX_UPLOADS: usize = 32;
+/// Streamed blob responses keep at most this many decrypted chunks in flight.
+const STREAM_CHUNKS_IN_FLIGHT: usize = 2;
 pub(super) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub(super) const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct RepoKey {
-    pub(super) account: String,
-    pub(super) region: String,
-    pub(super) name: String,
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct RepoKey {
+    pub(crate) account: String,
+    pub(crate) region: String,
+    pub(crate) name: String,
 }
 impl RepoKey {
     fn new(request: &ServiceRequest, name: &str) -> Self {
@@ -37,30 +39,29 @@ impl RepoKey {
         }
     }
 }
-#[derive(Clone)]
-pub(super) struct Blob {
-    size: usize,
-    resident: Option<Bytes>,
+/// Where a committed blob's content lives.
+#[derive(Clone, Copy)]
+pub(super) enum BlobStorage {
+    /// Version 1: one encrypted SQLite row, at most 64 MiB.
+    LegacyRow,
+    File(FileId),
 }
-impl Blob {
-    pub(super) fn durable(size: usize) -> Self {
-        Self {
-            size,
-            resident: None,
-        }
-    }
-    fn len(&self) -> usize {
-        self.size
-    }
-    fn read(
-        &self,
-        persistence: Option<&Persistence>,
-        key: &RepoKey,
-        digest: &str,
-    ) -> Option<Bytes> {
-        match &self.resident {
-            Some(bytes) => Some(bytes.clone()),
-            None => persistence?.load_blob(key, digest, self.size).ok(),
+#[derive(Clone, Copy)]
+pub(super) struct Blob {
+    pub(super) size: u64,
+    pub(super) storage: BlobStorage,
+}
+
+/// Open handle on one committed blob, readable outside the registry lock.
+pub(crate) enum BlobSource {
+    Legacy(Bytes),
+    File(Box<BlobReader>),
+}
+impl BlobSource {
+    pub(crate) fn read_all(self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Legacy(bytes) => Ok(bytes.to_vec()),
+            Self::File(reader) => reader.read_all(),
         }
     }
 }
@@ -69,13 +70,15 @@ struct Repository {
     blobs: BTreeMap<String, Blob>,
     manifests: BTreeMap<String, (Bytes, &'static str)>,
     tags: BTreeMap<String, String>,
-    uploads: BTreeMap<String, Vec<u8>>,
+    uploads: BTreeMap<String, Arc<Mutex<Option<Spool>>>>,
     immutable_tags: bool,
 }
 #[derive(Clone, Default)]
 pub(crate) struct RegistryV2Handler {
     repos: Arc<Mutex<BTreeMap<RepoKey, Repository>>>,
     persistence: Option<Arc<Persistence>>,
+    /// Durable stores come from persistence; registries without state create one lazily.
+    blobs: Arc<Mutex<Option<Arc<BlobStore>>>>,
 }
 impl RegistryV2Handler {
     pub(crate) fn new() -> Self {
@@ -83,8 +86,39 @@ impl RegistryV2Handler {
     }
     pub(super) fn with_persistence(persistence: Arc<Persistence>) -> Self {
         Self {
+            blobs: Arc::new(Mutex::new(Some(persistence.blobs()))),
             persistence: Some(persistence),
             ..Self::default()
+        }
+    }
+
+    fn blob_store(&self) -> std::io::Result<Arc<BlobStore>> {
+        let mut blobs = self
+            .blobs
+            .lock()
+            .map_err(|_| std::io::Error::other("ECR blob store unavailable"))?;
+        if let Some(store) = blobs.as_ref() {
+            return Ok(store.clone());
+        }
+        let store = Arc::new(BlobStore::ephemeral()?);
+        *blobs = Some(store.clone());
+        Ok(store)
+    }
+
+    /// Open a committed blob; the caller reads it without holding the registry lock.
+    fn open_blob(&self, key: &RepoKey, digest: &str, blob: Blob) -> std::io::Result<BlobSource> {
+        match blob.storage {
+            BlobStorage::LegacyRow => self
+                .persistence
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("legacy blob without persistence"))?
+                .load_legacy_blob(key, digest, blob.size)
+                .map(BlobSource::Legacy)
+                .map_err(std::io::Error::other),
+            BlobStorage::File(id) => self
+                .blob_store()?
+                .open(key, id, blob.size, digest)
+                .map(|reader| BlobSource::File(Box::new(reader))),
         }
     }
 
@@ -304,62 +338,272 @@ impl RegistryV2Handler {
         name: &str,
         reference: &str,
     ) -> Option<(Bytes, Vec<(Bytes, bool)>)> {
-        let repos = self.repos.lock().ok()?;
         let key = RepoKey {
             account: account.into(),
             region: region.into(),
             name: name.into(),
         };
-        let repo = repos.get(&key)?;
-        let digest = if reference.starts_with("sha256:") {
-            reference
-        } else {
-            repo.tags.get(reference)?
-        };
-        let (manifest, _) = repo.manifests.get(digest)?;
-        let value: Value = serde_json::from_slice(manifest).ok()?;
-        if !execution_blob_budget(&value) {
-            return None;
-        }
-        let config_digest = value["config"]["digest"].as_str()?;
-        let config = repo.blobs.get(config_digest)?.read(
-            self.persistence.as_deref(),
-            &key,
-            config_digest,
-        )?;
-        if sha256(&config) != config_digest
-            || config.len() as u64 != value["config"]["size"].as_u64()?
-            || !matches!(
+        // Resolve under the lock, then decrypt and verify outside it.
+        let (config_entry, layer_entries) = {
+            let repos = self.repos.lock().ok()?;
+            let repo = repos.get(&key)?;
+            let digest = if reference.starts_with("sha256:") {
+                reference
+            } else {
+                repo.tags.get(reference)?
+            };
+            let (manifest, _) = repo.manifests.get(digest)?;
+            let value: Value = serde_json::from_slice(manifest).ok()?;
+            if !execution_blob_budget(&value) {
+                return None;
+            }
+            if !matches!(
                 value["config"]["mediaType"].as_str()?,
                 "application/vnd.oci.image.config.v1+json"
                     | "application/vnd.docker.container.image.v1+json"
-            )
-        {
-            return None;
-        }
-        let layers = value["layers"]
-            .as_array()?
-            .iter()
-            .map(|entry| {
-                let compressed = match entry["mediaType"].as_str()? {
-                    "application/vnd.oci.image.layer.v1.tar" => false,
-                    "application/vnd.oci.image.layer.v1.tar+gzip"
-                    | "application/vnd.docker.image.rootfs.diff.tar.gzip" => true,
-                    _ => return None,
-                };
+            ) {
+                return None;
+            }
+            let entry = |entry: &Value| -> Option<(String, Blob)> {
                 let digest = entry["digest"].as_str()?;
-                let blob =
-                    repo.blobs
-                        .get(digest)?
-                        .read(self.persistence.as_deref(), &key, digest)?;
-                if sha256(&blob) != digest || blob.len() as u64 != entry["size"].as_u64()? {
-                    return None;
-                }
-                Some((blob, compressed))
-            })
+                let blob = *repo.blobs.get(digest)?;
+                (blob.size == entry["size"].as_u64()?).then(|| (digest.to_owned(), blob))
+            };
+            let config = entry(&value["config"])?;
+            let layers = value["layers"]
+                .as_array()?
+                .iter()
+                .map(|layer| {
+                    let compressed = match layer["mediaType"].as_str()? {
+                        "application/vnd.oci.image.layer.v1.tar" => false,
+                        "application/vnd.oci.image.layer.v1.tar+gzip"
+                        | "application/vnd.docker.image.rootfs.diff.tar.gzip" => true,
+                        _ => return None,
+                    };
+                    Some((entry(layer)?, compressed))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (config, layers)
+        };
+        let read = |(digest, blob): (String, Blob)| -> Option<Bytes> {
+            self.open_blob(&key, &digest, blob)
+                .and_then(BlobSource::read_all)
+                .ok()
+                .map(Bytes::from)
+        };
+        let config = read(config_entry)?;
+        let layers = layer_entries
+            .into_iter()
+            .map(|(entry, compressed)| Some((read(entry)?, compressed)))
             .collect::<Option<Vec<_>>>()?;
         Some((config, layers))
     }
+    fn upload(&self, key: &RepoKey, id: &str) -> Result<Arc<Mutex<Option<Spool>>>, BlobFailure> {
+        let repos = self.repos.lock().map_err(|_| BlobFailure::Unavailable)?;
+        let repo = repos.get(key).ok_or(BlobFailure::RepositoryUnknown)?;
+        repo.uploads
+            .get(id)
+            .cloned()
+            .ok_or(BlobFailure::UploadUnknown)
+    }
+
+    fn forget_upload(&self, key: &RepoKey, id: &str) {
+        if let Ok(mut repos) = self.repos.lock() {
+            if let Some(repo) = repos.get_mut(key) {
+                repo.uploads.remove(id);
+            }
+        }
+    }
+
+    fn append_upload(&self, request: &ServiceRequest, key: &RepoKey, id: &str) -> Response {
+        if !request.uri.query().is_none_or(str::is_empty) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "UNSUPPORTED",
+                "Upload query is unsupported",
+            );
+        }
+        let upload = match self.upload(key, id) {
+            Ok(upload) => upload,
+            Err(failure) => return failure.into_response(),
+        };
+        let Ok(mut spool) = upload.lock() else {
+            return unavailable();
+        };
+        let Some(active) = spool.as_mut() else {
+            return upload_unknown();
+        };
+        if let Err(failure) = active.append(&request.body) {
+            // A partially written chunk cannot be resumed; the session ends here.
+            *spool = None;
+            drop(spool);
+            self.forget_upload(key, id);
+            return append_failure(&failure);
+        }
+        let mut result = response(
+            StatusCode::ACCEPTED,
+            Bytes::new(),
+            None,
+            Some(&format!("/v2/{}/blobs/uploads/{id}", key.name)),
+            Some(id),
+        );
+        if let Some(last) = active.size().checked_sub(1) {
+            if let Ok(range) = format!("0-{last}").parse() {
+                result.headers_mut().insert(http::header::RANGE, range);
+            }
+        }
+        result
+    }
+
+    fn complete_upload(&self, request: &ServiceRequest, key: &RepoKey, id: &str) -> Response {
+        let Some(digest) = request
+            .uri
+            .query()
+            .and_then(|query| query.strip_prefix("digest="))
+        else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+                "digest is required",
+            );
+        };
+        if !valid_digest(digest) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+                "Only sha256 digest is supported",
+            );
+        }
+        let upload = match self.upload(key, id) {
+            Ok(upload) => upload,
+            Err(failure) => return failure.into_response(),
+        };
+        let Ok(mut session) = upload.lock() else {
+            return unavailable();
+        };
+        let Some(spool) = session.as_mut() else {
+            return upload_unknown();
+        };
+        let Ok(store) = self.blob_store() else {
+            return unavailable();
+        };
+        let Ok(checkpoint) = spool.checkpoint() else {
+            return unavailable();
+        };
+        // Every failure restores the checkpoint so the client can retry the completion.
+        let failure = match spool.seal(&request.body, digest) {
+            Ok(()) => self
+                .commit_blob(&store, spool, key, digest)
+                .err()
+                .map(BlobFailure::into_response),
+            Err(SealError::TooLarge) => Some(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "BLOB_UPLOAD_INVALID",
+                "Blob size limit exceeded",
+            )),
+            Err(SealError::DigestMismatch) => Some(error(
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+                "Blob digest mismatch",
+            )),
+            Err(SealError::Io(failure)) => {
+                tracing::warn!(error = %failure, "ECR blob upload could not be sealed");
+                Some(unavailable())
+            }
+        };
+        if let Some(response) = failure {
+            if spool.rollback(checkpoint).is_err() {
+                *session = None;
+                drop(session);
+                self.forget_upload(key, id);
+            }
+            return response;
+        }
+        *session = None;
+        drop(session);
+        self.forget_upload(key, id);
+        response(
+            StatusCode::CREATED,
+            Bytes::new(),
+            Some(digest),
+            Some(&format!("/v2/{}/blobs/{digest}", key.name)),
+            None,
+        )
+    }
+
+    /// Publish and index a sealed spool; on error nothing is committed.
+    fn commit_blob(
+        &self,
+        store: &BlobStore,
+        spool: &Spool,
+        key: &RepoKey,
+        digest: &str,
+    ) -> Result<(), BlobFailure> {
+        let mut repos = self.repos.lock().map_err(|_| BlobFailure::Unavailable)?;
+        let repo = repos.get_mut(key).ok_or(BlobFailure::RepositoryUnknown)?;
+        // Same digest means the same verified content: keep the committed file.
+        if repo.blobs.contains_key(digest) {
+            return Ok(());
+        }
+        store.publish(spool).map_err(|_| BlobFailure::Unavailable)?;
+        if let Some(persistence) = &self.persistence {
+            if persistence
+                .save_blob_index(key, digest, spool.size(), spool.id())
+                .is_err()
+            {
+                store.remove(key, spool.id());
+                return Err(BlobFailure::PersistenceUnavailable);
+            }
+        }
+        repo.blobs.insert(
+            digest.into(),
+            Blob {
+                size: spool.size(),
+                storage: BlobStorage::File(spool.id()),
+            },
+        );
+        Ok(())
+    }
+
+    fn get_blob(&self, key: &RepoKey, digest: &str) -> Response {
+        if !valid_digest(digest) {
+            return error(StatusCode::BAD_REQUEST, "DIGEST_INVALID", "Invalid digest");
+        }
+        let blob = {
+            let Ok(repos) = self.repos.lock() else {
+                return unavailable();
+            };
+            let Some(repo) = repos.get(key) else {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "NAME_UNKNOWN",
+                    "Repository not found",
+                );
+            };
+            let Some(blob) = repo.blobs.get(digest) else {
+                return error(StatusCode::NOT_FOUND, "BLOB_UNKNOWN", "Blob not found");
+            };
+            *blob
+        };
+        let body = match self.open_blob(key, digest, blob) {
+            Ok(BlobSource::Legacy(bytes)) => Body::from(bytes),
+            Ok(BlobSource::File(mut reader)) => {
+                // Authenticate the first chunk before committing to a success status.
+                let Ok(Some(first)) = reader.next_chunk() else {
+                    return blob_unavailable();
+                };
+                stream_chunks(Bytes::copy_from_slice(&first), reader)
+            }
+            Err(_) => return blob_unavailable(),
+        };
+        let mut result = response(StatusCode::OK, Bytes::new(), Some(digest), None, None);
+        *result.body_mut() = body;
+        result
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, blob.size.into());
+        result
+    }
+
     pub(super) fn process(&self, request: &ServiceRequest) -> Response {
         if request.uri.path() == "/v2/" && request.method == Method::GET {
             return response(StatusCode::OK, Bytes::new(), None, None, None);
@@ -368,6 +612,14 @@ impl RegistryV2Handler {
             Ok(route) => route,
             Err(error) => return error.into_response(),
         };
+        let key = RepoKey::new(request, name);
+        // Blob content is written and read outside the registry lock.
+        match (&action, &request.method) {
+            (Action::Upload(id), &Method::PATCH) => return self.append_upload(request, &key, id),
+            (Action::Upload(id), &Method::PUT) => return self.complete_upload(request, &key, id),
+            (Action::Blob(digest), &Method::GET) => return self.get_blob(&key, digest),
+            _ => {}
+        }
         let Ok(mut repos) = self.repos.lock() else {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -375,7 +627,6 @@ impl RegistryV2Handler {
                 "Registry state unavailable",
             );
         };
-        let key = RepoKey::new(request, name);
         let Some(repo) = repos.get_mut(&key) else {
             return error(
                 StatusCode::NOT_FOUND,
@@ -392,8 +643,13 @@ impl RegistryV2Handler {
                         "Too many uploads",
                     );
                 }
+                let spool = match self.blob_store().and_then(|store| store.begin(&key)) {
+                    Ok(spool) => spool,
+                    Err(_) => return unavailable(),
+                };
                 let id = Uuid::new_v4().to_string();
-                repo.uploads.insert(id.clone(), Vec::new());
+                repo.uploads
+                    .insert(id.clone(), Arc::new(Mutex::new(Some(spool))));
                 let location = format!("/v2/{name}/blobs/uploads/{id}");
                 response(
                     StatusCode::ACCEPTED,
@@ -401,106 +657,6 @@ impl RegistryV2Handler {
                     None,
                     Some(&location),
                     Some(&id),
-                )
-            }
-            Action::Upload(id) if request.method == Method::PATCH => {
-                if !request.uri.query().is_none_or(str::is_empty) {
-                    return error(
-                        StatusCode::BAD_REQUEST,
-                        "UNSUPPORTED",
-                        "Upload query is unsupported",
-                    );
-                }
-                let Some(upload) = repo.uploads.get_mut(id) else {
-                    return error(
-                        StatusCode::NOT_FOUND,
-                        "BLOB_UPLOAD_UNKNOWN",
-                        "Upload not found",
-                    );
-                };
-                if upload.len().saturating_add(request.body.len()) > MAX_BLOB {
-                    return error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "BLOB_UPLOAD_INVALID",
-                        "Blob size limit exceeded",
-                    );
-                }
-                upload.extend_from_slice(&request.body);
-                let location = format!("/v2/{name}/blobs/uploads/{id}");
-                response(
-                    StatusCode::ACCEPTED,
-                    Bytes::new(),
-                    None,
-                    Some(&location),
-                    Some(id),
-                )
-            }
-            Action::Upload(id) if request.method == Method::PUT => {
-                let Some(digest) = request
-                    .uri
-                    .query()
-                    .and_then(|query| query.strip_prefix("digest="))
-                else {
-                    return error(
-                        StatusCode::BAD_REQUEST,
-                        "DIGEST_INVALID",
-                        "digest is required",
-                    );
-                };
-                if !valid_digest(digest) {
-                    return error(
-                        StatusCode::BAD_REQUEST,
-                        "DIGEST_INVALID",
-                        "Only sha256 digest is supported",
-                    );
-                }
-                let Some(upload) = repo.uploads.get(id) else {
-                    return error(
-                        StatusCode::NOT_FOUND,
-                        "BLOB_UPLOAD_UNKNOWN",
-                        "Upload not found",
-                    );
-                };
-                if upload.len().saturating_add(request.body.len()) > MAX_BLOB {
-                    return error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "BLOB_UPLOAD_INVALID",
-                        "Blob size limit exceeded",
-                    );
-                }
-                let mut content = upload.clone();
-                content.extend_from_slice(&request.body);
-                if sha256(&content) != digest {
-                    return error(
-                        StatusCode::BAD_REQUEST,
-                        "DIGEST_INVALID",
-                        "Blob digest mismatch",
-                    );
-                }
-                let blob = if let Some(persistence) = &self.persistence {
-                    if persistence.save_blob(&key, digest, &content).is_err() {
-                        return error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "UNKNOWN",
-                            "Registry persistence unavailable",
-                        );
-                    }
-                    Blob::durable(content.len())
-                } else {
-                    Blob {
-                        size: content.len(),
-                        resident: Some(Bytes::from(content)),
-                    }
-                };
-                repo.uploads.remove(id);
-                repo.blobs.insert(digest.into(), blob);
-                let location = format!("/v2/{name}/blobs/{digest}");
-                response(
-                    StatusCode::CREATED,
-                    Bytes::new(),
-                    Some(digest),
-                    Some(&location),
-                    None,
                 )
             }
             Action::Upload(id) if request.method == Method::DELETE => {
@@ -513,37 +669,17 @@ impl RegistryV2Handler {
                 }
                 response(StatusCode::NO_CONTENT, Bytes::new(), None, None, None)
             }
-            Action::Blob(digest)
-                if request.method == Method::GET || request.method == Method::HEAD =>
-            {
+            Action::Blob(digest) if request.method == Method::HEAD => {
                 if !valid_digest(digest) {
                     return error(StatusCode::BAD_REQUEST, "DIGEST_INVALID", "Invalid digest");
                 }
-                let Some(body) = repo.blobs.get(digest) else {
+                let Some(blob) = repo.blobs.get(digest) else {
                     return error(StatusCode::NOT_FOUND, "BLOB_UNKNOWN", "Blob not found");
                 };
-                let bytes = if request.method == Method::HEAD {
-                    Bytes::new()
-                } else {
-                    let Some(bytes) = body.read(self.persistence.as_deref(), &key, digest) else {
-                        return error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "UNKNOWN",
-                            "Registry blob unavailable",
-                        );
-                    };
-                    bytes
-                };
-                let mut result = response(StatusCode::OK, bytes, Some(digest), None, None);
-                if request.method == Method::HEAD {
-                    result.headers_mut().insert(
-                        http::header::CONTENT_LENGTH,
-                        body.len()
-                            .to_string()
-                            .parse()
-                            .expect("valid content length"),
-                    );
-                }
+                let mut result = response(StatusCode::OK, Bytes::new(), Some(digest), None, None);
+                result
+                    .headers_mut()
+                    .insert(http::header::CONTENT_LENGTH, blob.size.into());
                 result
             }
             Action::Manifest(reference) if request.method == Method::PUT => {
@@ -840,6 +976,85 @@ fn execution_blob_budget(manifest: &Value) -> bool {
         .is_some_and(|total| total <= 256 * 1024 * 1024)
 }
 
+fn unavailable() -> Response {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "UNKNOWN",
+        "Registry state unavailable",
+    )
+}
+fn blob_unavailable() -> Response {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "UNKNOWN",
+        "Registry blob unavailable",
+    )
+}
+fn upload_unknown() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "BLOB_UPLOAD_UNKNOWN",
+        "Upload not found",
+    )
+}
+/// Failures of the blob paths that run outside the registry lock.
+enum BlobFailure {
+    RepositoryUnknown,
+    UploadUnknown,
+    Unavailable,
+    PersistenceUnavailable,
+}
+impl BlobFailure {
+    fn into_response(self) -> Response {
+        match self {
+            Self::RepositoryUnknown => error(
+                StatusCode::NOT_FOUND,
+                "NAME_UNKNOWN",
+                "Repository not found",
+            ),
+            Self::UploadUnknown => upload_unknown(),
+            Self::Unavailable => unavailable(),
+            Self::PersistenceUnavailable => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "UNKNOWN",
+                "Registry persistence unavailable",
+            ),
+        }
+    }
+}
+fn append_failure(failure: &std::io::Error) -> Response {
+    if failure.kind() == std::io::ErrorKind::FileTooLarge {
+        error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "BLOB_UPLOAD_INVALID",
+            "Blob size limit exceeded",
+        )
+    } else {
+        unavailable()
+    }
+}
+/// Decrypt the remaining chunks on a blocking worker, bounded by the channel capacity.
+fn stream_chunks(first: Bytes, mut reader: Box<BlobReader>) -> Body {
+    let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHUNKS_IN_FLIGHT);
+    tokio::task::spawn_blocking(move || loop {
+        let next = match reader.next_chunk() {
+            Ok(Some(chunk)) => Ok(Bytes::copy_from_slice(&chunk)),
+            Ok(None) => return,
+            Err(failure) => Err(failure),
+        };
+        let failed = next.is_err();
+        if sender.blocking_send(next).is_err() || failed {
+            return;
+        }
+    });
+    let rest = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    });
+    Body::from_stream(futures_util::StreamExt::chain(
+        futures_util::stream::once(async move { Ok(first) }),
+        rest,
+    ))
+}
 fn valid_manifest(value: &Value, media_type: &str, blobs: &BTreeMap<String, Blob>) -> bool {
     if value.get("schemaVersion").and_then(Value::as_u64) != Some(2)
         || value.get("mediaType").and_then(Value::as_str) != Some(media_type)
@@ -859,10 +1074,7 @@ fn valid_manifest(value: &Value, media_type: &str, blobs: &BTreeMap<String, Blob
         let Some(size) = entry.get("size").and_then(Value::as_u64) else {
             return false;
         };
-        valid_digest(digest)
-            && blobs
-                .get(digest)
-                .is_some_and(|body| body.len() as u64 == size)
+        valid_digest(digest) && blobs.get(digest).is_some_and(|blob| blob.size == size)
     })
 }
 fn response(
