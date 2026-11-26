@@ -20,6 +20,11 @@ serde_json.workspace = true
 libc = "0.2"
 serde.workspace = true
 sha2.workspace = true
+flate2.workspace = true
+# OCI image layers; files are written by locallycloud, never by `tar::Archive::unpack`.
+tar = { version = "=0.4.46", default-features = false }
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
+tempfile = "3"
 tokio-postgres = "=0.7.18"

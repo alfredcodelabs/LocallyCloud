@@ -8,6 +8,7 @@
 //! implementation tasks.
 
 mod netns_socket;
+pub mod oci_image;
 mod output;
 pub mod private_dir;
 pub mod runtime;
