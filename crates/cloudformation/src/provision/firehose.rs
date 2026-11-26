@@ -52,6 +52,68 @@ impl Provisioner {
         }
     }
 
+    pub(super) async fn update_firehose_stream(
+        &self,
+        logical: &str,
+        current: &ResolvedResource,
+        previous: &Value,
+        props: &Value,
+    ) -> Result<ResolvedResource, CfnError> {
+        if previous == props {
+            return Ok(current.clone());
+        }
+        let mut old = firehose_api_properties(previous)?;
+        let mut new = firehose_api_properties(props)?;
+        let buffering = new
+            .get_mut("IcebergDestinationConfiguration")
+            .and_then(Value::as_object_mut)
+            .and_then(|destination| destination.remove("BufferingHints"))
+            .ok_or_else(|| {
+                CfnError::ResourceFailed(format!(
+                    "Only Iceberg BufferingHints updates are supported for {logical}"
+                ))
+            })?;
+        if let Some(destination) = old
+            .get_mut("IcebergDestinationConfiguration")
+            .and_then(Value::as_object_mut)
+        {
+            destination.remove("BufferingHints");
+        }
+        if old != new {
+            return Err(CfnError::ResourceFailed(format!(
+                "Only Iceberg BufferingHints updates are supported for {logical}"
+            )));
+        }
+        let described = self
+            .call_aws_json_11(
+                "firehose",
+                "Firehose_20150804.DescribeDeliveryStream",
+                json!({"DeliveryStreamName":current.ref_value}),
+                logical,
+            )
+            .await?;
+        let description = &described["DeliveryStreamDescription"];
+        let version = required_response_string(description, "VersionId", logical)?;
+        let destination = description["Destinations"]
+            .as_array()
+            .and_then(|destinations| destinations.first())
+            .ok_or(CfnError::Internal)?;
+        let id = required_response_string(destination, "DestinationId", logical)?;
+        self.call_aws_json_11(
+            "firehose",
+            "Firehose_20150804.UpdateDestination",
+            json!({
+                "DeliveryStreamName":current.ref_value,
+                "CurrentDeliveryStreamVersionId":version,
+                "DestinationId":id,
+                "IcebergDestinationUpdate":{"BufferingHints":buffering}
+            }),
+            logical,
+        )
+        .await?;
+        Ok(current.clone())
+    }
+
     pub(super) async fn delete_firehose_stream(&self, name: &str) -> Result<(), CfnError> {
         self.delete_aws_json_11(
             "firehose",

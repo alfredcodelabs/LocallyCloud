@@ -5,6 +5,7 @@ pub(crate) enum FirehoseError {
     Serialization(String),
     InvalidArgument(String),
     UnknownOperation,
+    ConcurrentModification,
     ResourceInUse(String),
     ResourceNotFound(String),
     AccessDenied,
@@ -20,6 +21,11 @@ impl From<FirehoseError> for AwsError {
         let (code, message, status) = match error {
             FirehoseError::Serialization(message) => ("SerializationException", message, 400),
             FirehoseError::InvalidArgument(message) => ("InvalidArgumentException", message, 400),
+            FirehoseError::ConcurrentModification => (
+                "ConcurrentModificationException",
+                "The delivery stream version has changed; describe it again before updating".into(),
+                400,
+            ),
             FirehoseError::UnknownOperation => (
                 "UnknownOperationException",
                 "The requested Firehose operation is not supported by this milestone".into(),
@@ -52,6 +58,7 @@ pub(crate) fn operation_name(value: &str) -> Option<&'static str> {
         "CreateDeliveryStream",
         "ListDeliveryStreams",
         "DescribeDeliveryStream",
+        "UpdateDestination",
         "PutRecord",
         "PutRecordBatch",
         "DeleteDeliveryStream",

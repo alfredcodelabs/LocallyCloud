@@ -52,6 +52,11 @@ const LOCAL_COALESCE_DELAY: Duration = Duration::from_secs(2);
 const COALESCE_SIZE_BYTES: usize = 1024 * 1024;
 const MAX_DELIVERY_ATTEMPTS: u8 = 6;
 const DESTINATION_ID: &str = "destinationId-000000000001";
+const MAX_VERSION_ID_BYTES: usize = 50;
+
+fn initial_version() -> u64 {
+    1
+}
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Scope {
@@ -135,6 +140,7 @@ struct KinesisSource {
 struct DeliveryStream {
     source: Option<KinesisSource>,
     generation: Uuid,
+    version: u64,
     created_at: f64,
     destination: DestinationConfig,
     role_caller: Option<RequestIdentity>,
@@ -287,16 +293,7 @@ impl FirehoseHandler {
             ));
         }
         let scope = Scope::new(request);
-        if matches!(
-            operation,
-            "CreateDeliveryStream"
-                | "ListDeliveryStreams"
-                | "DescribeDeliveryStream"
-                | "PutRecord"
-                | "PutRecordBatch"
-                | "DeleteDeliveryStream"
-                | "LocallyCloudRetryDeliveryStream"
-        ) {
+        if crate::error::operation_name(operation).is_some() {
             self.authorize_public_operation(request, &scope, operation)?;
         }
         match operation {
@@ -308,6 +305,7 @@ impl FirehoseHandler {
             "DescribeDeliveryStream" => {
                 self.describe_delivery_stream(decode(&request.body)?, &scope)
             }
+            "UpdateDestination" => self.update_destination(decode(&request.body)?, &scope),
             "PutRecord" => self.put_record(decode(&request.body)?, &scope),
             "PutRecordBatch" => self.put_record_batch(decode(&request.body)?, &scope),
             "DeleteDeliveryStream" => {
@@ -318,6 +316,60 @@ impl FirehoseHandler {
             }
             _ => Err(FirehoseError::UnknownOperation),
         }
+    }
+
+    fn update_destination(
+        &self,
+        request: UpdateDestinationRequest,
+        scope: &Scope,
+    ) -> Result<Success, FirehoseError> {
+        validate_stream_name(&request.delivery_stream_name)?;
+        let version = &request.current_delivery_stream_version_id;
+        if version.is_empty()
+            || version.len() > MAX_VERSION_ID_BYTES
+            || !version.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(FirehoseError::InvalidArgument(
+                "Invalid delivery stream version ID".into(),
+            ));
+        }
+        let key = StreamKey::new(scope, &request.delivery_stream_name);
+        let mut streams = self.inner.lock_streams()?;
+        let stream = streams
+            .get_mut(&key)
+            .ok_or_else(|| stream_not_found(scope))?;
+        if *version != stream.version.to_string() {
+            return Err(FirehoseError::ConcurrentModification);
+        }
+        if request.destination_id != DESTINATION_ID {
+            return Err(FirehoseError::InvalidArgument(
+                "DestinationId does not match the delivery stream destination".into(),
+            ));
+        }
+        let mut policy = stream
+            .iceberg_policy()
+            .ok_or_else(|| unsupported("Only Iceberg buffering updates are supported"))?;
+        if let Some(hints) = &request.iceberg_destination_update.buffering_hints {
+            if hints.size_in_m_bs.is_some() || hints.interval_in_seconds.is_some() {
+                let buffering = IcebergDeliveryPolicy::parse(Some(hints), None)?;
+                policy.size_mib = buffering.size_mib;
+                policy.interval_seconds = buffering.interval_seconds;
+            }
+        }
+        let next_version = stream
+            .version
+            .checked_add(1)
+            .ok_or(FirehoseError::Internal)?;
+        let previous_policy = stream.destination.iceberg_delivery.replace(policy);
+        let previous_version = std::mem::replace(&mut stream.version, next_version);
+        if let Err(error) = self.inner.persist_create(&key, stream) {
+            stream.destination.iceberg_delivery = previous_policy;
+            stream.version = previous_version;
+            return Err(error);
+        }
+        drop(streams);
+        self.inner.notify.notify_one();
+        Ok(Success::Empty)
     }
 
     fn list_delivery_streams(
@@ -543,6 +595,7 @@ impl FirehoseHandler {
         let stream = DeliveryStream {
             source,
             generation: Uuid::new_v4(),
+            version: initial_version(),
             created_at: now_epoch()?,
             destination,
             role_caller,
@@ -674,7 +727,7 @@ impl FirehoseHandler {
                 "DeliveryStreamARN": scope.stream_arn(&request.delivery_stream_name),
                 "DeliveryStreamStatus": "ACTIVE",
                 "DeliveryStreamType": "DirectPut",
-                "VersionId": "1",
+                "VersionId": stream.version.to_string(),
                 "CreateTimestamp": stream.created_at,
                 "Destinations": [{
                     "DestinationId": DESTINATION_ID,
@@ -2193,7 +2246,10 @@ impl NativeHandler for FirehoseHandler {
                 .status(200)
                 .header(http::header::CONTENT_TYPE, CONTENT_TYPE)
                 .header("x-amzn-RequestId", &request.request_id)
-                .body(Body::from(success.into_value().to_string()))
+                .body(match success {
+                    Success::Json(value) => Body::from(value.to_string()),
+                    Success::Empty => Body::empty(),
+                })
                 .expect("Firehose JSON response is valid"),
             Err(error) => {
                 let cause = match &error {
@@ -2227,12 +2283,15 @@ impl NativeHandler for FirehoseHandler {
 
 enum Success {
     Json(Value),
+    Empty,
 }
 
 impl Success {
+    #[cfg(test)]
     fn into_value(self) -> Value {
         match self {
             Self::Json(value) => value,
+            Self::Empty => Value::Null,
         }
     }
 }
@@ -2366,6 +2425,21 @@ struct BufferingHints {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct StreamNameRequest {
     delivery_stream_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct UpdateDestinationRequest {
+    delivery_stream_name: String,
+    current_delivery_stream_version_id: String,
+    destination_id: String,
+    iceberg_destination_update: IcebergBufferingUpdate,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct IcebergBufferingUpdate {
+    buffering_hints: Option<BufferingHints>,
 }
 
 #[derive(Deserialize)]
@@ -2793,6 +2867,7 @@ mod tests {
                 stopped: false,
             }),
             generation: Uuid::new_v4(),
+            version: initial_version(),
             created_at: 1.0,
             destination: DestinationConfig {
                 role_arn: String::new(),
@@ -2965,6 +3040,7 @@ mod tests {
             DeliveryStream {
                 source: None,
                 generation: Uuid::new_v4(),
+                version: initial_version(),
                 created_at: 0.0,
                 role_caller: None,
                 destination: DestinationConfig {
@@ -3057,6 +3133,7 @@ mod tests {
             DeliveryStream {
                 source: None,
                 generation: Uuid::new_v4(),
+                version: initial_version(),
                 created_at: 0.0,
                 role_caller: None,
                 destination: DestinationConfig {
@@ -3124,6 +3201,7 @@ mod tests {
             DeliveryStream {
                 source: None,
                 generation: Uuid::new_v4(),
+                version: initial_version(),
                 created_at: 0.0,
                 role_caller: None,
                 destination: DestinationConfig {

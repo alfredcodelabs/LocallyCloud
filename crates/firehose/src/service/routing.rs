@@ -907,6 +907,7 @@ mod tests {
         DeliveryStream {
             source: None,
             generation: Uuid::new_v4(),
+            version: initial_version(),
             created_at: 0.0,
             destination,
             role_caller: None,

@@ -177,6 +177,7 @@ mod tests {
         DeliveryStream {
             source: None,
             generation: Uuid::new_v4(),
+            version: initial_version(),
             created_at: 0.0,
             destination: DestinationConfig {
                 role_arn: String::new(),
@@ -216,6 +217,150 @@ mod tests {
             primary_failure: FailureCode::InternalError,
             encryption: None,
         }
+    }
+
+    #[test]
+    fn destination_update_is_durable_atomic_and_preserves_inflight_and_retry_state() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.kiro/localcloud-tmp/firehose-update-tests")
+            .join(Uuid::new_v4().to_string());
+        let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+        let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        let scope = Scope {
+            account_id: "000000000000".into(),
+            region: "us-east-1".into(),
+        };
+        let key = StreamKey::new(&scope, "update");
+        let now = Instant::now();
+        let mut original = stream(now);
+        original.pending.clear();
+        original.buffered_bytes = 0;
+        original
+            .destination
+            .iceberg_delivery
+            .as_mut()
+            .unwrap()
+            .interval_seconds = 0;
+        handler.inner.persist_create(&key, &original).unwrap();
+        handler
+            .inner
+            .append_pending(&key, &mut original, vec![b"inflight".to_vec()])
+            .unwrap();
+        let generation = original.generation;
+        handler
+            .inner
+            .lock_streams()
+            .unwrap()
+            .insert(key.clone(), original);
+        let batch = handler
+            .inner
+            .take_batches_at(now + Duration::from_secs(1))
+            .pop()
+            .unwrap();
+        let token = batch.token;
+        {
+            let mut streams = handler.inner.lock_streams().unwrap();
+            let stream = streams.get_mut(&key).unwrap();
+            handler
+                .inner
+                .append_pending(&key, stream, vec![b"pending".to_vec()])
+                .unwrap();
+            stream.delivery_attempts = 2;
+            stream.retry_started = Some(StartedAt::at(now).unwrap());
+            stream.retry_at = Some(now + Duration::from_secs(15));
+            handler.inner.persist_create(&key, stream).unwrap();
+        }
+        let records = || {
+            state.connection().unwrap().query_row(
+            "SELECT group_concat(state || ':' || coalesce(token,'') || ':' || hex(payload)) FROM firehose_records ORDER BY id",[],|r|r.get::<_,String>(0)).unwrap()
+        };
+        let before_records = records();
+        let update = |version: &str| UpdateDestinationRequest {
+            delivery_stream_name: "update".into(),
+            current_delivery_stream_version_id: version.into(),
+            destination_id: DESTINATION_ID.into(),
+            iceberg_destination_update: IcebergBufferingUpdate {
+                buffering_hints: Some(BufferingHints {
+                    size_in_m_bs: Some(128),
+                    interval_in_seconds: Some(120),
+                }),
+            },
+        };
+        handler.update_destination(update("1"), &scope).unwrap();
+        assert_eq!(records(), before_records);
+        {
+            let streams = handler.inner.lock_streams().unwrap();
+            let stream = &streams[&key];
+            assert_eq!(stream.generation, generation);
+            assert_eq!(stream.version, 2);
+            assert_eq!(stream.in_flight.as_ref().unwrap().token, token);
+            assert_eq!(stream.pending, [b"pending".to_vec()]);
+            assert_eq!(stream.delivery_attempts, 2);
+            assert_eq!(stream.retry_at, Some(now + Duration::from_secs(15)));
+            assert_eq!(stream.retry_started.unwrap().monotonic, now);
+        }
+        assert!(matches!(
+            handler.update_destination(update("1"), &scope),
+            Err(FirehoseError::ConcurrentModification)
+        ));
+        state.connection().unwrap().execute_batch("CREATE TRIGGER fail_destination_update BEFORE UPDATE ON firehose_streams BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        assert!(matches!(
+            handler.update_destination(
+                {
+                    let mut request = update("2");
+                    request
+                        .iceberg_destination_update
+                        .buffering_hints
+                        .as_mut()
+                        .unwrap()
+                        .interval_in_seconds = Some(121);
+                    request
+                },
+                &scope
+            ),
+            Err(FirehoseError::Persistence)
+        ));
+        assert_eq!(handler.inner.lock_streams().unwrap()[&key].version, 2);
+        state
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_destination_update;")
+            .unwrap();
+        // Completion of the pre-update batch must still be recognized and retain the new policy.
+        handler
+            .inner
+            .complete_batch_at(batch, true, now + Duration::from_secs(1));
+        let streams = handler.inner.lock_streams().unwrap();
+        let stream = &streams[&key];
+        assert_eq!(stream.version, 2);
+        assert_eq!(stream.iceberg_policy().unwrap().interval_seconds, 120);
+        assert!(stream.in_flight.is_none());
+        assert_eq!(stream.pending, [b"pending".to_vec()]);
+        drop(streams);
+        let restored = persistence::load(&state).unwrap().remove(&key).unwrap();
+        assert_eq!(restored.version, 2);
+        assert_eq!(restored.iceberg_policy().unwrap().interval_seconds, 120);
+        assert_eq!(restored.pending, [b"pending".to_vec()]);
+        assert!(restored.retained.is_empty());
+        // Old persisted streams start at version 1; all later writes persist the actual version.
+        let connection = state.connection().unwrap();
+        let config: String = connection
+            .query_row("SELECT config FROM firehose_streams", [], |r| r.get(0))
+            .unwrap();
+        let mut config: Value = serde_json::from_str(&config).unwrap();
+        config.as_object_mut().unwrap().remove("version");
+        connection
+            .execute(
+                "UPDATE firehose_streams SET config=?1",
+                [config.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+        assert_eq!(persistence::load(&state).unwrap()[&key].version, 1);
+        drop(handle);
+        drop(handler);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

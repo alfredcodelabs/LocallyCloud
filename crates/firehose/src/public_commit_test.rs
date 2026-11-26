@@ -466,6 +466,109 @@ async fn http_iceberg_schema_width_bounds_return_specific_errors() {
     wire.stop().await;
 }
 
+#[tokio::test]
+async fn http_update_destination_preserves_identity_queues_and_omitted_configuration() {
+    let fixture = Fixture::new().await;
+    let decisions = Arc::new(RoleDecisions::default());
+    fixture
+        .registry
+        .register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            locallycloud_core::registry::ServiceMetadata::new(
+                locallycloud_core::registry::AwsProtocol::Query,
+                None,
+            ),
+            decisions.clone(),
+            decisions.clone(),
+        );
+    let wire = WireServer::start(fixture.registry.clone()).await;
+    let mut config = WireServer::stream_config("update-buffer", 300, 77);
+    config["IcebergDestinationConfiguration"]["BufferingHints"]["SizeInMBs"] = json!(128);
+    wire.call("Firehose_20150804.CreateDeliveryStream", config)
+        .await;
+    wire.put("update-buffer", 1, false).await;
+    let describe = json!({"DeliveryStreamName":"update-buffer"});
+    let before = wire
+        .call("Firehose_20150804.DescribeDeliveryStream", describe.clone())
+        .await;
+    let description = &before["DeliveryStreamDescription"];
+    let update = json!({"DeliveryStreamName":"update-buffer",
+        "CurrentDeliveryStreamVersionId":description["VersionId"],
+        "DestinationId":description["Destinations"][0]["DestinationId"],
+        "IcebergDestinationUpdate":{"BufferingHints":{"IntervalInSeconds":120,"SizeInMBs":128}}});
+    let (status, empty) = wire
+        .send("Firehose_20150804.UpdateDestination", update.clone())
+        .await;
+    assert!(status.is_success(), "{empty}");
+    assert_eq!(empty, json!({}), "successful update has an empty HTTP body");
+    let after = wire
+        .call("Firehose_20150804.DescribeDeliveryStream", describe.clone())
+        .await;
+    let mut expected = before.clone();
+    expected["DeliveryStreamDescription"]["VersionId"] = json!("2");
+    expected["DeliveryStreamDescription"]["Destinations"][0]["IcebergDestinationDescription"]
+        ["BufferingHints"]["IntervalInSeconds"] = json!(120);
+    assert_eq!(
+        after, expected,
+        "only version and requested buffering change"
+    );
+    let (status, stale) = wire
+        .send("Firehose_20150804.UpdateDestination", update.clone())
+        .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(stale["__type"], "ConcurrentModificationException");
+    assert_eq!(
+        wire.call("Firehose_20150804.DescribeDeliveryStream", describe.clone())
+            .await,
+        after
+    );
+    for invalid in [
+        json!({"DestinationId":"missing"}),
+        json!({"IcebergDestinationUpdate":{"BufferingHints":{"IntervalInSeconds":120}}}),
+        json!({"IcebergDestinationUpdate":{"BufferingHints":{"IntervalInSeconds":901,"SizeInMBs":128}}}),
+        json!({"IcebergDestinationUpdate":{"BufferingHints":{"IntervalInSeconds":120,"SizeInMBs":129}}}),
+    ] {
+        let mut request = update.clone();
+        request["CurrentDeliveryStreamVersionId"] = json!("2");
+        for (key, value) in invalid.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        let (status, error) = wire
+            .send("Firehose_20150804.UpdateDestination", request)
+            .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(error["__type"], "InvalidArgumentException");
+        assert_eq!(
+            wire.call("Firehose_20150804.DescribeDeliveryStream", describe.clone())
+                .await,
+            after
+        );
+    }
+    decisions.deny_update.store(true, Ordering::Release);
+    let mut denied = update.clone();
+    denied["CurrentDeliveryStreamVersionId"] = json!("2");
+    let (status, error) = wire
+        .send("Firehose_20150804.UpdateDestination", denied)
+        .await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(error["__type"], "AccessDeniedException");
+    assert_eq!(
+        wire.call("Firehose_20150804.DescribeDeliveryStream", describe)
+            .await,
+        after
+    );
+    decisions.deny_update.store(false, Ordering::Release);
+    let mut flush = update;
+    flush["CurrentDeliveryStreamVersionId"] = json!("2");
+    flush["IcebergDestinationUpdate"]["BufferingHints"]["IntervalInSeconds"] = json!(0);
+    wire.call("Firehose_20150804.UpdateDestination", flush)
+        .await;
+    wire.wait_rows(&[(0, "row-0".into()), (1, "row-1".into())])
+        .await;
+    wire.drain_delete("update-buffer").await;
+    wire.stop().await;
+}
+
 struct HoldFailure {
     inner: Arc<dyn NativeHandler>,
     ready: Notify,
@@ -1432,6 +1535,7 @@ async fn http_preflight_denial_does_not_create_a_stream() {
 #[derive(Default)]
 struct RoleDecisions {
     deny_primary_put: AtomicBool,
+    deny_update: AtomicBool,
     resource_requests: Mutex<Vec<AuthorizationRequest>>,
     role_requests: Mutex<Vec<ServiceRoleAuthorizationRequest>>,
     failures: Mutex<std::collections::VecDeque<(&'static str, usize, AuthorizationError)>>,
@@ -1459,7 +1563,12 @@ impl AuthorizationEvaluator for RoleDecisions {
         true
     }
 
-    fn authorize(&self, _: AuthorizationRequest) -> Result<(), AuthorizationError> {
+    fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError> {
+        if request.action == "firehose:UpdateDestination"
+            && self.deny_update.load(Ordering::Acquire)
+        {
+            return Err(AuthorizationError::Denied);
+        }
         Ok(())
     }
 

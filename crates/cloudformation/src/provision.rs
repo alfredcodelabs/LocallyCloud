@@ -485,10 +485,8 @@ impl Provisioner {
                     .await
             }
             "AWS::KinesisFirehose::DeliveryStream" => {
-                if previous_properties != properties {
-                    return Err(CfnError::ResourceFailed(format!("AWS::KinesisFirehose::DeliveryStream configuration updates are not implemented for {logical_id}")));
-                }
-                Ok(current.clone())
+                self.update_firehose_stream(logical_id, current, previous_properties, properties)
+                    .await
             }
             "AWS::DynamoDB::Table" => {
                 self.update_dynamodb_table(logical_id, current, previous_properties, properties)

@@ -16,6 +16,8 @@ struct SavedIdentity {
 struct SavedStream {
     source: Option<KinesisSource>,
     generation: String,
+    #[serde(default = "initial_version")]
+    version: u64,
     created_at: f64,
     destination: DestinationConfig,
     role_caller: Option<SavedIdentity>,
@@ -47,6 +49,7 @@ impl SavedStream {
         Ok(Self {
             source: stream.source.clone(),
             generation: stream.generation.to_string(),
+            version: stream.version,
             created_at: stream.created_at,
             destination: stream.destination.clone(),
             role_caller: stream.role_caller.as_ref().map(|caller| SavedIdentity {
@@ -73,6 +76,9 @@ impl SavedStream {
     }
 
     fn into_stream(self) -> Result<DeliveryStream, PersistError> {
+        if self.version == 0 {
+            return Err(std::io::Error::other("invalid Firehose stream version").into());
+        }
         if self.phase == DeliveryPhase::Backup && self.destination.error_backup.is_none() {
             return Err(
                 std::io::Error::other("Firehose backup phase has no backup destination").into(),
@@ -113,6 +119,7 @@ impl SavedStream {
                 source
             }),
             generation: Uuid::parse_str(&self.generation)?,
+            version: self.version,
             created_at: self.created_at,
             destination: self.destination,
             role_caller: self.role_caller.map(|caller| RequestIdentity {
