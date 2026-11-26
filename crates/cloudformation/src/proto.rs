@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 /// A parsed Query request: the flat parameter map.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Query {
+    #[serde(default)]
+    pub(crate) documents: BTreeMap<String, String>,
     pub params: BTreeMap<String, String>,
 }
 
 impl Query {
     pub fn parse(body: &[u8]) -> Self {
         Query {
+            documents: Default::default(),
             params: parse_form(body),
         }
     }
@@ -21,6 +24,33 @@ impl Query {
 
     pub fn get(&self, key: &str) -> Option<String> {
         self.params.get(key).cloned().filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn members(&self, name: &str) -> Result<Vec<String>, crate::error::CfnError> {
+        let prefix = format!("{name}.member.");
+        let mut members = BTreeMap::new();
+        for (key, value) in &self.params {
+            if let Some(index) = key.strip_prefix(&prefix) {
+                let index = index
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|index| *index > 0)
+                    .ok_or_else(|| {
+                        crate::error::CfnError::Validation(format!("Invalid {name} member"))
+                    })?;
+                if value.is_empty() || members.insert(index, value.clone()).is_some() {
+                    return Err(crate::error::CfnError::Validation(format!(
+                        "Invalid {name} member"
+                    )));
+                }
+            }
+        }
+        if members.keys().copied().ne(1..=members.len()) {
+            return Err(crate::error::CfnError::Validation(format!(
+                "Invalid {name} member indices"
+            )));
+        }
+        Ok(members.into_values().collect())
     }
 
     /// Stack `Parameters.member.<n>.ParameterKey/ParameterValue`.
@@ -40,6 +70,12 @@ impl Query {
             n += 1;
         }
         out
+    }
+
+    pub(crate) fn tags_specified(&self) -> bool {
+        self.params
+            .keys()
+            .any(|key| key == "Tags" || key.starts_with("Tags.member."))
     }
 
     /// Stack `Tags.member.<n>.Key/Value`.

@@ -1,8 +1,6 @@
 //! Durable continuation of failed update compensation.
 use super::*;
 
-const MAX_CLIENT_TOKEN_BYTES: usize = 128;
-
 pub(super) fn validate_request(q: &Query) -> Result<(), CfnError> {
     if q.params
         .keys()
@@ -10,20 +8,7 @@ pub(super) fn validate_request(q: &Query) -> Result<(), CfnError> {
     {
         return Err(CfnError::Unsupported("ResourcesToSkip is not implemented; repair the failed resource and retry without skipping resources".into()));
     }
-    if let Some(token) = q.params.get("ClientRequestToken") {
-        if token.is_empty()
-            || token.len() > MAX_CLIENT_TOKEN_BYTES
-            || !token
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphanumeric())
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err(CfnError::Validation("Invalid ClientRequestToken".into()));
-        }
-    }
+    tokens::token(q)?;
     Ok(())
 }
 
@@ -114,8 +99,11 @@ impl CfnHandler {
                 )
             })
             .collect::<BTreeMap<_, _>>();
+        let exports = self.store.export_values(account, region);
         let conditions = template.evaluate_conditions(region, account, &stack.parameters)?;
         let ctx = ResolveCtx {
+            template: Some(&template),
+            exports: Some(&exports),
             region,
             account,
             stack_name: &stack.stack_name,
@@ -361,12 +349,7 @@ impl CfnHandler {
             stack.status.as_str(),
             (!failures.is_empty()).then(|| failures.join("; ")),
         ));
-        let store = self.store.clone();
-        let account = account.to_owned();
-        let region = region.to_owned();
-        tokio::task::spawn_blocking(move || store.put(&account, &region, stack))
-            .await
-            .map_err(|_| CfnError::Internal)??;
+        self.store.save(account, region, stack).await?;
         Ok(String::new())
     }
 }

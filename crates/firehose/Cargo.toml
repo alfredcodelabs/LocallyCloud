@@ -19,7 +19,7 @@ http.workspace = true
 libc = "0.2"
 sha2.workspace = true
 iceberg = { git = "https://github.com/apache/iceberg-rust.git", rev = "f64575819ec5d61a1d8ffd7740831a2cb64df5cd" }
-parquet = { version = "=59.3.0", default-features = false, features = ["snap", "zstd", "flate2-zlib-rs"] }
+parquet = { version = "=59.3.3", default-features = false, features = ["snap", "zstd", "flate2-zlib-rs"] }
 serde.workspace = true
 serde_json.workspace = true
 quick-xml = "=0.42.0"

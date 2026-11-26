@@ -1,5 +1,8 @@
 //! CloudFormation template parsing, dependency ordering, and intrinsic-function resolution.
 
+mod parameters;
+mod validation;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -66,6 +69,8 @@ pub struct ResolvedResource {
 
 /// Context for intrinsic-function resolution.
 pub struct ResolveCtx<'a> {
+    pub template: Option<&'a Template>,
+    pub exports: Option<&'a BTreeMap<String, String>>,
     pub region: &'a str,
     pub account: &'a str,
     pub stack_name: &'a str,
@@ -177,7 +182,9 @@ impl Template {
             .get("Transform")
             .and_then(Value::as_str)
             .map(str::to_string);
+        validation::validate_shape(&raw)?;
         crate::sam::transform(&mut raw)?;
+        validation::validate_shape(&raw)?;
         validate_resources(&raw)?;
         if let Some(params) = raw.get("Parameters") {
             let definitions = params
@@ -198,6 +205,7 @@ impl Template {
             raw,
             declared_transform,
         };
+        template.validate_parameter_definitions()?;
         template.validate_condition_names()?;
         template.validate_dependency_names()?;
         if template.raw.get("Conditions").is_none() {
@@ -513,6 +521,7 @@ impl Template {
                     &parameters,
                     &mut evaluated,
                     &mut BTreeSet::new(),
+                    0,
                 )?;
             }
         }
@@ -742,6 +751,7 @@ fn validate_condition_expr(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_condition_named(
     name: &str,
     definitions: &serde_json::Map<String, Value>,
@@ -750,7 +760,13 @@ fn eval_condition_named(
     parameters: &BTreeMap<String, String>,
     evaluated: &mut BTreeMap<String, bool>,
     visiting: &mut BTreeSet<String>,
+    depth: usize,
 ) -> Result<bool, CfnError> {
+    if depth > validation::MAX_DOCUMENT_DEPTH {
+        return Err(CfnError::Validation(
+            "Condition evaluation is too deep".into(),
+        ));
+    }
     if let Some(value) = evaluated.get(name) {
         return Ok(*value);
     }
@@ -768,12 +784,14 @@ fn eval_condition_named(
         parameters,
         evaluated,
         visiting,
+        depth + 1,
     )?;
     visiting.remove(name);
     evaluated.insert(name.to_string(), value);
     Ok(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_condition_expr(
     expr: &Value,
     definitions: &serde_json::Map<String, Value>,
@@ -782,7 +800,13 @@ fn eval_condition_expr(
     parameters: &BTreeMap<String, String>,
     evaluated: &mut BTreeMap<String, bool>,
     visiting: &mut BTreeSet<String>,
+    depth: usize,
 ) -> Result<bool, CfnError> {
+    if depth > validation::MAX_DOCUMENT_DEPTH {
+        return Err(CfnError::Validation(
+            "Condition evaluation is too deep".into(),
+        ));
+    }
     let map = expr
         .as_object()
         .filter(|m| m.len() == 1)
@@ -801,6 +825,7 @@ fn eval_condition_expr(
                 parameters,
                 evaluated,
                 visiting,
+                depth + 1,
             )
         }
         "Fn::Equals" => {
@@ -824,6 +849,7 @@ fn eval_condition_expr(
                 parameters,
                 evaluated,
                 visiting,
+                depth + 1,
             )?)
         }
         "Fn::And" | "Fn::Or" => {
@@ -842,6 +868,7 @@ fn eval_condition_expr(
                         parameters,
                         evaluated,
                         visiting,
+                        depth + 1,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1045,6 +1072,20 @@ fn resolve_value(value: &Value, ctx: &ResolveCtx) -> Result<Resolved, CfnError> 
                 "Fn::Sub" => Resolved::Value(resolve_sub(value, ctx)?),
                 "Fn::Select" => Resolved::Value(resolve_select(value, ctx)?),
                 "Fn::Split" => Resolved::Value(resolve_split(value, ctx)?),
+                "Fn::FindInMap" => Resolved::Value(resolve_mapping(value, ctx)?),
+                "Fn::ImportValue" => {
+                    let name = resolve(value, ctx)?;
+                    let name = name.as_str().ok_or_else(|| {
+                        CfnError::Validation("ImportValue name must resolve to a string".into())
+                    })?;
+                    let value = ctx
+                        .exports
+                        .and_then(|exports| exports.get(name))
+                        .ok_or_else(|| {
+                            CfnError::Validation(format!("No export named {name} found"))
+                        })?;
+                    Resolved::Value(Value::String(value.clone()))
+                }
                 "Fn::If" => {
                     let args =
                         value
@@ -1062,6 +1103,11 @@ fn resolve_value(value: &Value, ctx: &ResolveCtx) -> Result<Resolved, CfnError> 
                             CfnError::Validation("Fn::If references an unknown condition".into())
                         })?;
                     resolve_value(&args[if *condition { 1 } else { 2 }], ctx)?
+                }
+                _ if key.starts_with("Fn::") => {
+                    return Err(CfnError::Unsupported(format!(
+                        "Intrinsic function {key} is not implemented"
+                    )))
                 }
                 _ => {
                     let mut result = serde_json::Map::new();
@@ -1107,6 +1153,41 @@ fn value_to_string(value: &Value) -> String {
     }
 }
 
+fn resolve_mapping(value: &Value, ctx: &ResolveCtx) -> Result<Value, CfnError> {
+    let args = value
+        .as_array()
+        .filter(|args| matches!(args.len(), 3 | 4))
+        .ok_or_else(|| {
+            CfnError::Validation("FindInMap requires three keys and an optional default".into())
+        })?;
+    let keys = args[..3]
+        .iter()
+        .map(|value| {
+            resolve(value, ctx)?
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    CfnError::Validation("FindInMap keys must resolve to strings".into())
+                })
+        })
+        .collect::<Result<Vec<_>, CfnError>>()?;
+    if let Some(mapped) = ctx
+        .template
+        .and_then(|template| template.raw.get("Mappings"))
+        .and_then(|mappings| mappings.get(&keys[0]))
+        .and_then(|mapping| mapping.get(&keys[1]))
+        .and_then(|mapping| mapping.get(&keys[2]))
+    {
+        return Ok(mapped.clone());
+    }
+    if let Some(default) = args.get(3).and_then(|value| value.get("DefaultValue")) {
+        return resolve(default, ctx);
+    }
+    Err(CfnError::Validation(
+        "FindInMap references an unavailable mapping key".into(),
+    ))
+}
+
 fn resolve_ref(name: &str, ctx: &ResolveCtx) -> Result<Value, CfnError> {
     Ok(match name {
         "AWS::Region" => Value::String(ctx.region.into()),
@@ -1116,17 +1197,20 @@ fn resolve_ref(name: &str, ctx: &ResolveCtx) -> Result<Value, CfnError> {
         "AWS::URLSuffix" => Value::String("amazonaws.com".into()),
         "AWS::NoValue" => Value::Null,
         "AWS::NotificationARNs" => Value::Array(vec![]),
-        name => Value::String(
-            ctx.resources
-                .get(name)
-                .map(|resource| resource.ref_value.clone())
-                .or_else(|| ctx.parameters.get(name).cloned())
-                .ok_or_else(|| {
-                    CfnError::Validation(format!(
-                        "Ref references unavailable resource or parameter {name}"
-                    ))
-                })?,
-        ),
+        name => {
+            if let Some(resource) = ctx.resources.get(name) {
+                Value::String(resource.ref_value.clone())
+            } else if let Some(value) = ctx.parameters.get(name) {
+                match ctx.template {
+                    Some(template) => template.parameter_ref(name, value)?,
+                    None => Value::String(value.clone()),
+                }
+            } else {
+                return Err(CfnError::Validation(format!(
+                    "Ref references unavailable resource or parameter {name}"
+                )));
+            }
+        }
     })
 }
 
@@ -1297,8 +1381,9 @@ fn yaml_to_json(value: serde_yaml_ng::Value) -> Result<Value, CfnError> {
         Yaml::Tagged(tagged) => {
             let tag = tagged.tag.to_string();
             let name = match tag.trim_start_matches('!') {
-                "Ref" => "Ref".to_string(),
-                "GetAtt" | "Sub" | "Join" | "If" | "Select" | "Split" => {
+                "Ref" | "Condition" => tag.trim_start_matches('!').to_string(),
+                "GetAtt" | "Sub" | "Join" | "If" | "Select" | "Split" | "FindInMap"
+                | "ImportValue" | "Equals" | "Not" | "And" | "Or" => {
                     format!("Fn::{}", tag.trim_start_matches('!'))
                 }
                 _ => return Err(CfnError::Validation(format!("Unsupported YAML tag {tag}"))),
@@ -1314,6 +1399,60 @@ fn yaml_to_json(value: serde_yaml_ng::Value) -> Result<Value, CfnError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn named_condition_chains_have_a_cumulative_evaluation_bound() {
+        let conditions = (0..192)
+            .map(|index| {
+                let value = if index == 191 {
+                    json!({"Fn::Equals": [1, 1]})
+                } else {
+                    json!({"Fn::Not": [{"Condition": format!("C{:03}", index + 1)}]})
+                };
+                (format!("C{index:03}"), value)
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let template = Template::parse(
+            &json!({
+                "Conditions": conditions,
+                "Resources": {"Queue": {"Type": "AWS::SQS::Queue"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error = template
+            .evaluate_conditions("us-east-1", "000000000000", &BTreeMap::new())
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Condition evaluation is too deep"));
+    }
+
+    #[test]
+    fn yaml_short_intrinsics_share_the_json_evaluator() {
+        let template = Template::parse("Mappings:\n  Values:\n    Region:\n      Value: mapped\nResources:\n  Queue:\n    Type: AWS::SQS::Queue\nOutputs:\n  Imported:\n    Value: !ImportValue Shared\n  Mapped:\n    Value: !FindInMap [Values, Region, Value]\n").unwrap();
+        let empty = BTreeMap::new();
+        let exports = BTreeMap::from([("Shared".into(), "imported".into())]);
+        let ctx = ResolveCtx {
+            template: Some(&template),
+            exports: Some(&exports),
+            region: "us-east-1",
+            account: "000000000000",
+            stack_name: "Yaml",
+            partition: "aws",
+            resources: &empty,
+            parameters: &BTreeMap::new(),
+            conditions: &BTreeMap::new(),
+        };
+        assert_eq!(
+            resolve(&template.raw["Outputs"]["Imported"]["Value"], &ctx).unwrap(),
+            json!("imported")
+        );
+        assert_eq!(
+            resolve(&template.raw["Outputs"]["Mapped"]["Value"], &ctx).unwrap(),
+            json!("mapped")
+        );
+    }
     static EMPTY_CONDITIONS: std::sync::LazyLock<BTreeMap<String, bool>> =
         std::sync::LazyLock::new(BTreeMap::new);
 
@@ -1328,6 +1467,8 @@ mod tests {
         parameters: &'a BTreeMap<String, String>,
     ) -> ResolveCtx<'a> {
         ResolveCtx {
+            template: None,
+            exports: None,
             region: "us-east-1",
             account: "000000000000",
             stack_name: "lc-compat-dev",
@@ -1589,6 +1730,8 @@ mod tests {
         let parameters = BTreeMap::new();
         let conditions = BTreeMap::from([("Disabled".to_string(), false)]);
         let ctx = ResolveCtx {
+            template: None,
+            exports: None,
             region: "us-east-1",
             account: "000000000000",
             stack_name: "test",
@@ -1664,6 +1807,8 @@ mod tests {
         let params = BTreeMap::new();
         let conditions = BTreeMap::from([("Enabled".to_string(), true)]);
         let c = ResolveCtx {
+            template: None,
+            exports: None,
             region: "us-east-1",
             account: "000000000000",
             stack_name: "lc-compat-dev",
@@ -1683,6 +1828,8 @@ mod tests {
 
         let conditions = BTreeMap::from([("Enabled".to_string(), false)]);
         let c = ResolveCtx {
+            template: None,
+            exports: None,
             conditions: &conditions,
             ..c
         };

@@ -552,7 +552,8 @@ proptest! {
             ] {
                 let received = call_ok(&sqs, sqs_request("ReceiveMessage", json!({
                     "QueueUrl":format!("https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/{queue}"),
-                    "MaxNumberOfMessages":10
+                    "MaxNumberOfMessages":10,
+                    "WaitTimeSeconds":if should_receive { 1 } else { 0 }
                 }))).await;
                 let messages = received["Messages"].as_array().map_or(0, Vec::len);
                 prop_assert_eq!(messages, usize::from(should_receive));

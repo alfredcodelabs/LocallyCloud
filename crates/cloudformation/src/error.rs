@@ -9,6 +9,10 @@ pub const CFN_XMLNS: &str = "http://cloudformation.amazonaws.com/doc/2010-05-15/
 pub enum CfnError {
     #[error("{0}")]
     AccessDenied(String),
+    #[error("{0}")]
+    TokenAlreadyExists(String),
+    #[error("{0}")]
+    ChangeSetNotFound(String),
     /// Client validation failure (missing/invalid parameters, stack-does-not-exist, …).
     #[error("{0}")]
     Validation(String),
@@ -34,6 +38,8 @@ impl CfnError {
     pub fn code(&self) -> &'static str {
         match self {
             CfnError::AccessDenied(_) => "AccessDenied",
+            CfnError::TokenAlreadyExists(_) => "TokenAlreadyExistsException",
+            CfnError::ChangeSetNotFound(_) => "ChangeSetNotFound",
             CfnError::Validation(_) => "ValidationError",
             CfnError::AlreadyExists(_) => "AlreadyExistsException",
             CfnError::ResourceFailed(_) => "ResourceFailed",
@@ -47,6 +53,8 @@ impl CfnError {
     pub fn http_status(&self) -> u16 {
         match self {
             CfnError::AccessDenied(_) => 403,
+            CfnError::TokenAlreadyExists(_) => 400,
+            CfnError::ChangeSetNotFound(_) => 404,
             CfnError::AlreadyExists(_) => 400,
             CfnError::Validation(_) => 400,
             CfnError::Unsupported(_) => 400,

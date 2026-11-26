@@ -145,6 +145,8 @@ pub struct StackResource {
 /// A recorded stack event (surfaced by `DescribeStackEvents`).
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct StackEvent {
+    #[serde(default)]
+    pub client_request_token: Option<String>,
     pub event_id: String,
     pub logical_id: String,
     pub resource_type: String,
@@ -161,9 +163,35 @@ pub struct Output {
     pub export_name: Option<String>,
 }
 
+/// Persisted cross-stack references, including reservations during admitted operations.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
+pub struct StackLinks {
+    pub exports: std::collections::BTreeSet<String>,
+    pub imports: std::collections::BTreeSet<String>,
+}
+
+/// Receipt for an admitted public lifecycle request; fingerprints never retain request secrets.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct RequestReceipt {
+    pub operation: String,
+    pub fingerprint: String,
+    pub response: String,
+    pub start_event_id: String,
+}
+
 /// A CloudFormation stack.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct Stack {
+    #[serde(default)]
+    pub request_tokens: BTreeMap<String, RequestReceipt>,
+    #[serde(default)]
+    pub current_token: Option<String>,
+    #[serde(default)]
+    pub links: StackLinks,
+    #[serde(default)]
+    pub termination_protection: bool,
+    #[serde(default)]
+    pub stack_policy: Option<serde_json::Value>,
     #[serde(default)]
     pub rollback_token: Option<String>,
     #[serde(default)]
@@ -184,6 +212,27 @@ pub struct Stack {
 }
 
 impl Stack {
+    pub(crate) fn label_events(&mut self) {
+        let Some(token) = &self.current_token else {
+            return;
+        };
+        let Some(receipt) = self.request_tokens.get(token) else {
+            return;
+        };
+        let Some(start) = self
+            .events
+            .iter()
+            .position(|event| event.event_id == receipt.start_event_id)
+        else {
+            return;
+        };
+        for event in &mut self.events[start..] {
+            if event.client_request_token.is_none() {
+                event.client_request_token = Some(token.clone());
+            }
+        }
+    }
+
     pub fn resource(&self, logical_id: &str) -> Option<&StackResource> {
         self.resources.iter().find(|r| r.logical_id == logical_id)
     }

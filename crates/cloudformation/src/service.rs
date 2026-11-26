@@ -2,7 +2,14 @@
 //! and XML responses. Registered `Native` in the Core registry.
 
 mod change_sets;
+#[cfg(test)]
+mod contract_tests;
+mod cross_stack;
+mod documents;
+mod pagination;
+mod protection;
 mod rollback;
+mod tokens;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -222,12 +229,28 @@ impl CfnHandler {
             self
         };
         match op {
+            "GetStackPolicy" => self.get_stack_policy(q, region, account).await,
+            "SetStackPolicy" => {
+                self.clone()
+                    .set_stack_control(q, region, account, protection::StackControl::Policy)
+                    .await
+            }
+            "UpdateTerminationProtection" => {
+                self.clone()
+                    .set_stack_control(
+                        q,
+                        region,
+                        account,
+                        protection::StackControl::TerminationProtection,
+                    )
+                    .await
+            }
             "CreateStack" => handler.create_stack(q, region, account, None).await,
             "CreateChangeSet" => self.create_change_set(q, region, account).await,
             "DescribeChangeSet" => self.describe_change_set(q, region, account),
             "ListChangeSets" => self.list_change_sets(q, region, account),
             "ExecuteChangeSet" => self.execute_change_set(q, region, account).await,
-            "DeleteChangeSet" => self.delete_change_set(q, region, account),
+            "DeleteChangeSet" => self.delete_change_set(q, region, account).await,
             "UpdateStack" => handler.update_stack(q, region, account).await,
             "ContinueUpdateRollback" => handler.continue_update_rollback(q, region, account).await,
             "DeleteStack" => handler.delete_stack(q, region, account).await,
@@ -239,7 +262,9 @@ impl CfnHandler {
             "GetTemplate" => self.get_template(q, region, account),
             "ValidateTemplate" => self.validate_template(q, region, account).await,
             "GetTemplateSummary" => self.get_template_summary(q, region, account).await,
-            "ListStacks" => Ok(self.list_stacks(q, region, account)),
+            "ListStacks" => self.list_stacks(q, region, account),
+            "ListExports" => self.list_exports(q, region, account),
+            "ListImports" => self.list_imports(q, region, account),
             other => Err(CfnError::Unsupported(format!(
                 "operation {other} is not supported"
             ))),
@@ -254,6 +279,8 @@ impl CfnHandler {
         region: &str,
         account: &str,
     ) -> Result<String, CfnError> {
+        let token = tokens::token(q)?;
+        let fingerprint = tokens::fingerprint(q)?;
         let change = if op == "ExecuteChangeSet" {
             Some(self.lookup_change_set(q, region, account)?)
         } else {
@@ -272,6 +299,12 @@ impl CfnHandler {
             if q.params.contains_key("RoleARN") {
                 return Err(CfnError::Validation("ExecuteChangeSet does not accept RoleARN; specify it when creating the change set".into()));
             }
+            request.params.remove("ClientRequestToken");
+            if let Some(value) = &token {
+                request
+                    .params
+                    .insert("ClientRequestToken".into(), value.clone());
+            }
             if let Some(value) = q.params.get("DisableRollback") {
                 request
                     .params
@@ -287,6 +320,11 @@ impl CfnHandler {
             .get("StackName")
             .ok_or_else(|| CfnError::Validation("StackName is required".into()))?;
         let existing = self.store.find(account, region, &requested_name);
+        if let Some(response) =
+            tokens::replay(existing.as_ref(), token.as_deref(), op, &fingerprint)?
+        {
+            return Ok(response);
+        }
         if operation == "DeleteStack"
             && existing
                 .as_ref()
@@ -302,7 +340,8 @@ impl CfnHandler {
         if operation == "ContinueUpdateRollback" {
             rollback::validate_request(&request)?;
             if existing.as_ref().is_some_and(|stack| {
-                stack.rollback_token.is_some()
+                stack.request_tokens.is_empty()
+                    && stack.rollback_token.is_some()
                     && stack.rollback_token.as_ref() == request.params.get("ClientRequestToken")
             }) {
                 return Ok(String::new());
@@ -312,6 +351,11 @@ impl CfnHandler {
         // Re-read after taking ownership: a previous operation may have completed
         // between the initial ARN/name lookup and this permit acquisition.
         let existing = self.store.get(account, region, &name);
+        if let Some(response) =
+            tokens::replay(existing.as_ref(), token.as_deref(), op, &fingerprint)?
+        {
+            return Ok(response);
+        }
         if operation == "DeleteStack" && existing.is_none() {
             return Ok(String::new());
         }
@@ -366,8 +410,43 @@ impl CfnHandler {
                 "ContinueUpdateRollback requires UPDATE_ROLLBACK_FAILED".into(),
             ));
         }
+        if operation == "DeleteStack"
+            && existing
+                .as_ref()
+                .is_some_and(|stack| stack.termination_protection)
+        {
+            return Err(CfnError::Validation(format!(
+                "Stack [{name}] cannot be deleted while termination protection is enabled"
+            )));
+        }
+        if operation == "DeleteStack" {
+            let retained = request.members("RetainResources")?;
+            if !retained.is_empty()
+                && existing
+                    .as_ref()
+                    .is_none_or(|stack| stack.status != StackStatus::DeleteFailed)
+            {
+                return Err(CfnError::Validation(
+                    "RetainResources can only be specified for a stack in DELETE_FAILED".into(),
+                ));
+            }
+            if retained.iter().any(|id| {
+                existing
+                    .as_ref()
+                    .is_none_or(|stack| stack.resource(id).is_none())
+            }) {
+                return Err(CfnError::Validation(
+                    "RetainResources contains an unknown logical resource ID".into(),
+                ));
+            }
+        }
         let mut stack = if operation == "CreateStack" {
             Stack {
+                termination_protection: false,
+                stack_policy: None,
+                links: Default::default(),
+                request_tokens: Default::default(),
+                current_token: None,
                 rollback_token: None,
                 role_arn: None,
                 stack_id: change
@@ -407,6 +486,30 @@ impl CfnHandler {
             current_role.as_deref(),
         )?;
         stack.role_arn = self.execution_role.clone();
+        let desired_policy = self
+            .policy_document(&request, region, account, documents::PolicySlot::Permanent)
+            .await?;
+        let temporary_policy = self
+            .policy_document(
+                &request,
+                region,
+                account,
+                documents::PolicySlot::DuringUpdate,
+            )
+            .await?;
+        for (key, value) in [
+            ("StackPolicyBody", desired_policy.as_ref()),
+            ("StackPolicyDuringUpdateBody", temporary_policy.as_ref()),
+        ] {
+            if let Some(value) = value {
+                request.documents.insert(key.into(), value.to_string());
+            }
+        }
+        if operation == "CreateStack" {
+            stack.termination_protection =
+                documents::boolean(&request, "EnableTerminationProtection", false)?;
+            stack.stack_policy = desired_policy.clone();
+        }
         if !matches!(operation, "DeleteStack" | "ContinueUpdateRollback") {
             let body = self
                 .resolve_template_body(&request, region, account)
@@ -417,6 +520,7 @@ impl CfnHandler {
             let conditions = template.evaluate_conditions(region, account, &parameters)?;
             let active = template.active_resources(&conditions)?;
             template.active_outputs(&conditions, &active)?;
+            stack.links = cross_stack::links(&template, &parameters, region, account, &name)?;
             if operation == "UpdateStack"
                 && !matches!(
                     stack.status,
@@ -427,7 +531,10 @@ impl CfnHandler {
                     .is_some_and(|old| old.role_arn == stack.role_arn)
                 && stack.template_body == body
                 && stack.parameters == parameters
-                && (request.tags().is_empty() || stack.tags == request.tags())
+                && (!request.tags_specified() || stack.tags == request.tags())
+                && desired_policy
+                    .as_ref()
+                    .is_none_or(|policy| stack.stack_policy.as_ref() == Some(policy))
             {
                 return Err(CfnError::Validation(
                     "No updates are to be performed.".into(),
@@ -435,7 +542,10 @@ impl CfnHandler {
             }
             // Snapshot TemplateURL once. The worker must not fetch a different template later.
             request.params.remove("TemplateURL");
-            request.params.insert("TemplateBody".into(), body.clone());
+            request.params.remove("TemplateBody");
+            request
+                .documents
+                .insert("TemplateBody".into(), body.clone());
             if operation == "CreateStack" {
                 stack.template_body = body;
                 stack.parameters = parameters;
@@ -462,12 +572,31 @@ impl CfnHandler {
             .events
             .push(event(&name, STACK_TYPE, stack.status.as_str(), None));
         let stack_id = stack.stack_id.clone();
-        self.store.admit(account, region, stack, change.as_ref())?;
         let response = if op == "CreateStack" || op == "UpdateStack" {
             text_el("StackId", &stack_id)
         } else {
             String::new()
         };
+        stack.current_token = token.clone();
+        if let Some(token) = token {
+            let start_event_id = stack
+                .events
+                .last()
+                .map(|event| event.event_id.clone())
+                .ok_or(CfnError::Internal)?;
+            stack.request_tokens.insert(
+                token,
+                crate::model::RequestReceipt {
+                    operation: op.into(),
+                    fingerprint,
+                    response: response.clone(),
+                    start_event_id,
+                },
+            );
+        }
+        self.store
+            .admit_operation(account, region, stack, change.clone())
+            .await?;
         let operation = operation.to_owned();
         let region = region.to_owned();
         let account = account.to_owned();
@@ -501,7 +630,7 @@ impl CfnHandler {
                         stack.status.as_str(),
                         Some(error.to_string()),
                     ));
-                    if self.store.put(&account, &region, stack).is_err() {
+                    if self.store.save(&account, &region, stack).await.is_err() {
                         tracing::error!(
                             service = "cloudformation",
                             cause_code = "background_failure_persistence_failed",
@@ -512,42 +641,6 @@ impl CfnHandler {
             }
         });
         Ok(response)
-    }
-
-    async fn resolve_template_body(
-        &self,
-        q: &Query,
-        region: &str,
-        account: &str,
-    ) -> Result<String, CfnError> {
-        if let Some(body) = q.get("TemplateBody") {
-            return Ok(body);
-        }
-        if let Some(url) = q.get("TemplateURL") {
-            let (bucket, key) = parse_s3_url(&url)
-                .ok_or_else(|| CfnError::Validation(format!("unsupported TemplateURL: {url}")))?;
-            let mut headers = http::HeaderMap::new();
-            headers.insert("host", http::HeaderValue::from_static("localhost:4566"));
-            let (status, bytes) = self
-                .provisioner(region, account)
-                .call(
-                    "s3",
-                    Method::GET,
-                    &format!("/{bucket}/{key}"),
-                    headers,
-                    Bytes::new(),
-                )
-                .await?;
-            if !(200..300).contains(&status) {
-                return Err(CfnError::Validation(format!(
-                    "could not fetch TemplateURL {url} ({status})"
-                )));
-            }
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        Err(CfnError::Validation(
-            "Either TemplateBody or TemplateURL must be specified".into(),
-        ))
     }
 
     async fn create_change_set(
@@ -656,6 +749,7 @@ impl CfnHandler {
             old.template_body == body
                 && old.parameters == params
                 && old.role_arn == execution.execution_role
+                && (!q.tags_specified() || old.tags == q.tags())
         });
         let id = format!(
             "arn:aws:cloudformation:{region}:{account}:changeSet/{name}/{}",
@@ -666,7 +760,19 @@ impl CfnHandler {
             request.params.insert("RoleARN".into(), role.clone());
         }
         request.params.insert("StackName".into(), stack.clone());
-        request.params.insert("TemplateBody".into(), body);
+        request
+            .documents
+            .insert("TemplateBody".into(), body.clone());
+        request.params.remove("TemplateBody");
+        for slot in [
+            documents::PolicySlot::Permanent,
+            documents::PolicySlot::DuringUpdate,
+        ] {
+            if let Some(policy) = execution.policy_document(q, region, account, slot).await? {
+                let key = slot.fields().0;
+                request.documents.insert(key.into(), policy.to_string());
+            }
+        }
         request.params.remove("TemplateURL");
         request
             .params
@@ -681,30 +787,33 @@ impl CfnHandler {
                 value.clone(),
             );
         }
-        let inserted = self.store.insert_change_set(
-            account,
-            region,
-            ChangeSet {
-                validated_role_arn: execution.execution_role.clone(),
-                id: id.clone(),
-                name: name.clone(),
-                stack_name: stack,
-                stack_id: stack_id.clone(),
-                change_type,
-                status: if unchanged {
-                    "FAILED"
-                } else {
-                    "CREATE_COMPLETE"
-                }
-                .into(),
-                reason: unchanged
-                    .then(|| "The submitted information didn't contain changes.".into()),
-                executed: false,
-                creation_time: Some(now_iso()),
-                request,
-                changes,
-            },
-        )?;
+        let inserted = self
+            .store
+            .insert_change(
+                account,
+                region,
+                ChangeSet {
+                    validated_role_arn: execution.execution_role.clone(),
+                    id: id.clone(),
+                    name: name.clone(),
+                    stack_name: stack,
+                    stack_id: stack_id.clone(),
+                    change_type,
+                    status: if unchanged {
+                        "FAILED"
+                    } else {
+                        "CREATE_COMPLETE"
+                    }
+                    .into(),
+                    reason: unchanged
+                        .then(|| "The submitted information didn't contain changes.".into()),
+                    executed: false,
+                    creation_time: Some(now_iso()),
+                    request,
+                    changes,
+                },
+            )
+            .await?;
         if !inserted {
             return Err(CfnError::AlreadyExists(format!(
                 "ChangeSet [{name}] already exists"
@@ -729,7 +838,9 @@ impl CfnHandler {
         let stack = q.get("StackName").unwrap_or_default();
         self.store
             .find_change_set(account, region, &stack, &name)
-            .ok_or_else(|| CfnError::Validation(format!("ChangeSet [{name}] does not exist")))
+            .ok_or_else(|| {
+                CfnError::ChangeSetNotFound(format!("ChangeSet [{name}] does not exist"))
+            })
     }
 
     fn describe_change_set(
@@ -744,15 +855,24 @@ impl CfnHandler {
             .as_deref()
             .map(|s| text_el("StatusReason", s))
             .unwrap_or_default();
-        let changes = cs.changes.iter().map(|change| {
+        let entries = cs.changes.iter().map(|change| {
             let physical = change.physical_id.as_deref()
                 .map(|id| text_el("PhysicalResourceId", id)).unwrap_or_default();
-            format!("<member><Type>Resource</Type><ResourceChange>{}{}{}<Action>{}</Action></ResourceChange></member>",
+            (change.logical_id.clone(),format!("<member><Type>Resource</Type><ResourceChange>{}{}{}<Action>{}</Action></ResourceChange></member>",
                 text_el("LogicalResourceId", &change.logical_id),
-                text_el("ResourceType", &change.resource_type), physical, change.action)
-        }).collect::<String>();
+                text_el("ResourceType", &change.resource_type), physical, change.action))
+        });
+        let changes = pagination::page(
+            q,
+            account,
+            region,
+            "DescribeChangeSet",
+            &cs.id,
+            entries,
+            "Changes",
+        )?;
         Ok(format!(
-            "{}{}{}{}{}{}{}{}{}<Changes>{changes}</Changes>",
+            "{}{}{}{}{}{}{}{}{}{changes}",
             text_el("ChangeSetId", &cs.id),
             text_el("ChangeSetName", &cs.name),
             text_el("StackId", &cs.stack_id),
@@ -797,7 +917,7 @@ impl CfnHandler {
             &cs.stack_id,
             saved_role.as_deref(),
         )?;
-        if !self.store.claim_change_set(account, region, &cs)? {
+        if !self.store.claim_change(account, region, cs.clone()).await? {
             return Err(CfnError::Validation(format!(
                 "ChangeSet [{}] is not executable",
                 cs.name
@@ -813,14 +933,14 @@ impl CfnHandler {
         Ok(String::new())
     }
 
-    fn delete_change_set(
+    async fn delete_change_set(
         &self,
         q: &Query,
         region: &str,
         account: &str,
     ) -> Result<String, CfnError> {
         let cs = self.lookup_change_set(q, region, account)?;
-        self.store.remove_change_set(account, region, &cs)?;
+        self.store.delete_change(account, region, cs).await?;
         Ok(String::new())
     }
 
@@ -876,6 +996,7 @@ impl CfnHandler {
                 &conditions,
                 &active,
                 &outputs,
+                None,
             )
             .await?;
 
@@ -890,6 +1011,18 @@ impl CfnHandler {
             events = recorded;
         }
         let stack = Stack {
+            termination_protection: documents::boolean(q, "EnableTerminationProtection", false)?,
+            stack_policy: self
+                .policy_document(q, region, account, documents::PolicySlot::Permanent)
+                .await?,
+            links: cross_stack::links(&template, &parameters, region, account, &name)?,
+            request_tokens: admission
+                .as_ref()
+                .map(|stack| stack.request_tokens.clone())
+                .unwrap_or_default(),
+            current_token: admission
+                .as_ref()
+                .and_then(|stack| stack.current_token.clone()),
             rollback_token: None,
             role_arn: self.execution_role.clone(),
             stack_id: stack_id.clone(),
@@ -905,7 +1038,7 @@ impl CfnHandler {
             last_updated_time: None,
             disable_rollback: action == FailureAction::DoNothing,
         };
-        self.store.put(account, region, stack)?;
+        self.store.save(account, region, stack).await?;
         if action == FailureAction::Delete && status == StackStatus::CreateFailed {
             self.delete_stack(q, region, account).await?;
         }
@@ -934,6 +1067,38 @@ impl CfnHandler {
         let conditions = template.evaluate_conditions(region, account, &parameters)?;
         let active = template.active_resources(&conditions)?;
         let output_exprs = template.active_outputs(&conditions, &active)?;
+        let desired_policy = self
+            .policy_document(q, region, account, documents::PolicySlot::Permanent)
+            .await?;
+        let effective_policy = self
+            .policy_document(q, region, account, documents::PolicySlot::DuringUpdate)
+            .await?
+            .or_else(|| existing.stack_policy.clone());
+        let policy = effective_policy
+            .as_ref()
+            .map(protection::Policy::parse)
+            .transpose()?;
+        if let Some(policy) = &policy {
+            for resource in &existing.resources {
+                match active
+                    .iter()
+                    .find(|decl| decl.logical_id == resource.logical_id)
+                {
+                    None => policy.authorize(
+                        &resource.logical_id,
+                        &resource.resource_type,
+                        protection::UpdateKind::Delete,
+                    )?,
+                    Some(decl) if decl.resource_type != resource.resource_type => policy
+                        .authorize(
+                            &resource.logical_id,
+                            &resource.resource_type,
+                            protection::UpdateKind::Replace,
+                        )?,
+                    _ => {}
+                }
+            }
+        }
 
         if existing
             .resources
@@ -949,7 +1114,7 @@ impl CfnHandler {
                 Some((&self.store, account, region, &existing.stack_name)),
             )
             .await?;
-            self.store.put(account, region, existing.clone())?;
+            self.store.save(account, region, existing.clone()).await?;
             if failed {
                 return Err(CfnError::Validation(
                     "Previous network replacement cleanup is still pending; inspect stack events"
@@ -973,6 +1138,7 @@ impl CfnHandler {
                 &conditions,
                 &active,
                 &output_exprs,
+                policy.as_ref(),
             )
             .await?;
 
@@ -1003,6 +1169,25 @@ impl CfnHandler {
                     | StackStatus::UpdateRollbackFailed
             );
         let stack = Stack {
+            termination_protection: existing.termination_protection,
+            stack_policy: if update_failed {
+                existing.stack_policy.clone()
+            } else {
+                desired_policy.or_else(|| existing.stack_policy.clone())
+            },
+            links: if update_failed {
+                cross_stack::links(
+                    &previous_template,
+                    &existing.parameters,
+                    region,
+                    account,
+                    &name,
+                )?
+            } else {
+                cross_stack::links(&template, &parameters, region, account, &name)?
+            },
+            request_tokens: existing.request_tokens.clone(),
+            current_token: existing.current_token.clone(),
             rollback_token: None,
             role_arn: self.execution_role.clone(),
             stack_id: existing.stack_id.clone(),
@@ -1025,7 +1210,7 @@ impl CfnHandler {
                 outputs
             },
             events: all_events,
-            tags: if update_failed || q.tags().is_empty() {
+            tags: if update_failed || !q.tags_specified() {
                 existing.tags.clone()
             } else {
                 q.tags()
@@ -1035,7 +1220,7 @@ impl CfnHandler {
             disable_rollback: action == FailureAction::DoNothing,
         };
         let stack_id = stack.stack_id.clone();
-        self.store.put(account, region, stack)?;
+        self.store.save(account, region, stack).await?;
         Ok(format!("<StackId>{}</StackId>", xml_escape(&stack_id)))
     }
 
@@ -1048,9 +1233,15 @@ impl CfnHandler {
         let name = q
             .get("StackName")
             .ok_or_else(|| CfnError::Validation("StackName is required".into()))?;
+        let retained: BTreeSet<_> = q.members("RetainResources")?.into_iter().collect();
         if let Some(mut stack) = self.store.find(account, region, &name) {
             if stack.status == StackStatus::DeleteComplete {
                 return Ok(String::new());
+            }
+            if stack.termination_protection {
+                return Err(CfnError::Validation(
+                    "Stack cannot be deleted while termination protection is enabled".into(),
+                ));
             }
             let provisioner = self
                 .provisioner(region, account)
@@ -1074,8 +1265,11 @@ impl CfnHandler {
                     )
                 })
                 .collect();
+            let exports = self.store.export_values(account, region);
             let conditions = template.evaluate_conditions(region, account, &stack.parameters)?;
             let ctx = ResolveCtx {
+                template: Some(&template),
+                exports: Some(&exports),
                 region,
                 account,
                 stack_name: &stack.stack_name,
@@ -1143,7 +1337,8 @@ impl CfnHandler {
                 }
                 // A failed custom-resource deletion must keep its provider and that
                 // provider's dependencies available for a subsequent DeleteStack retry.
-                let blocked = has_failed_dependent(&resource.logical_id, &remaining, &declarations);
+                let blocked = !retained.contains(&resource.logical_id)
+                    && has_failed_dependent(&resource.logical_id, &remaining, &declarations);
                 if blocked {
                     if let Some(candidate) = remaining
                         .iter_mut()
@@ -1169,7 +1364,8 @@ impl CfnHandler {
                     .await?;
                     continue;
                 }
-                if !resource.pending_cleanup.is_empty() {
+                if !resource.pending_cleanup.is_empty() && !retained.contains(&resource.logical_id)
+                {
                     failures.push(format!(
                         "{}: retired replacement cleanup is pending",
                         resource.logical_id
@@ -1184,14 +1380,16 @@ impl CfnHandler {
                     .await?;
                     continue;
                 }
-                if resource.lifecycle.as_ref().map_or_else(
-                    || {
-                        declarations
-                            .get(&resource.logical_id)
-                            .is_some_and(|decl| decl.deletion_policy.retains_on_delete())
-                    },
-                    |lifecycle| lifecycle.retain_on_delete,
-                ) {
+                if retained.contains(&resource.logical_id)
+                    || resource.lifecycle.as_ref().map_or_else(
+                        || {
+                            declarations
+                                .get(&resource.logical_id)
+                                .is_some_and(|decl| decl.deletion_policy.retains_on_delete())
+                        },
+                        |lifecycle| lifecycle.retain_on_delete,
+                    )
+                {
                     if let Some(candidate) = remaining
                         .iter_mut()
                         .find(|candidate| candidate.logical_id == resource.logical_id)
@@ -1202,7 +1400,14 @@ impl CfnHandler {
                         &resource.logical_id,
                         &resource.resource_type,
                         "DELETE_SKIPPED",
-                        Some("retained by DeletionPolicy".into()),
+                        Some(
+                            if retained.contains(&resource.logical_id) {
+                                "retained by RetainResources"
+                            } else {
+                                "retained by DeletionPolicy"
+                            }
+                            .into(),
+                        ),
                     ));
                     checkpoint(
                         remaining
@@ -1351,7 +1556,7 @@ impl CfnHandler {
                     "DELETE_COMPLETE",
                     None,
                 ));
-                self.store.archive(account, region, stack)?;
+                self.store.archive_stack(account, region, stack).await?;
             } else {
                 let reason = failures.join("; ");
                 stack.status = StackStatus::DeleteFailed;
@@ -1362,7 +1567,7 @@ impl CfnHandler {
                     "DELETE_FAILED",
                     Some(reason),
                 ));
-                self.store.put(account, region, stack)?;
+                self.store.save(account, region, stack).await?;
             }
         }
         // Deleting a non-existent stack is a no-op success in AWS.
@@ -1385,6 +1590,7 @@ impl CfnHandler {
         conditions: &BTreeMap<String, bool>,
         active: &[crate::template::ResourceDecl],
         output_exprs: &[(String, Value, Option<Value>)],
+        policy: Option<&protection::Policy>,
     ) -> Result<
         (
             StackStatus,
@@ -1397,6 +1603,7 @@ impl CfnHandler {
         let provisioner = self
             .provisioner(region, account)
             .with_stack(stack_id, &self.response_endpoint);
+        let exports = self.store.export_values(account, region);
         let previous_resolved: BTreeMap<String, ResolvedResource> = existing
             .iter()
             .map(|resource| {
@@ -1427,7 +1634,9 @@ impl CfnHandler {
                     .ok()
             })
             .unwrap_or_default();
-        let previous_ctx = previous.map(|(_, previous_parameters)| ResolveCtx {
+        let previous_ctx = previous.map(|(template, previous_parameters)| ResolveCtx {
+            template: Some(template),
+            exports: Some(&exports),
             region,
             account,
             stack_name,
@@ -1644,6 +1853,8 @@ impl CfnHandler {
                     ("CREATE_IN_PROGRESS", "CREATE_COMPLETE", "CREATE_FAILED")
                 };
             let ctx = ResolveCtx {
+                template: Some(_template),
+                exports: Some(&exports),
                 region,
                 account,
                 stack_name,
@@ -1691,6 +1902,28 @@ impl CfnHandler {
                     }
                     continue;
                 }
+                if let Some(error) = policy.and_then(|policy| {
+                    policy
+                        .authorize(
+                            &decl.logical_id,
+                            &decl.resource_type,
+                            protection::update_kind(
+                                &decl.resource_type,
+                                &previous_properties,
+                                &props,
+                            ),
+                        )
+                        .err()
+                }) {
+                    events.push(event(
+                        &decl.logical_id,
+                        &decl.resource_type,
+                        resource_failed,
+                        Some(error.to_string()),
+                    ));
+                    failure_reason = Some(error.to_string());
+                    break;
+                }
                 events.push(event(
                     &decl.logical_id,
                     &decl.resource_type,
@@ -1735,6 +1968,21 @@ impl CfnHandler {
                     .await
                 {
                     Ok(updated) => {
+                        let replacement_failure = if current.ref_value != updated.ref_value {
+                            policy
+                                .and_then(|policy| {
+                                    policy
+                                        .authorize(
+                                            &decl.logical_id,
+                                            &decl.resource_type,
+                                            protection::UpdateKind::Replace,
+                                        )
+                                        .err()
+                                })
+                                .map(|error| error.to_string())
+                        } else {
+                            None
+                        };
                         let deferred = (matches!(
                             decl.resource_type.as_str(),
                             "AWS::SES::EmailIdentity"
@@ -1750,7 +1998,12 @@ impl CfnHandler {
                         {
                             resource.physical_id = updated.ref_value.clone();
                             resource.attributes = updated.attributes.clone();
-                            resource.status = resource_complete.to_string();
+                            resource.status = if replacement_failure.is_some() {
+                                resource_failed
+                            } else {
+                                resource_complete
+                            }
+                            .to_string();
                             resource.lifecycle = Some(lifecycle);
                             if deferred && decl.update_replace_policy != ResourcePolicy::Retain {
                                 resource
@@ -1783,8 +2036,12 @@ impl CfnHandler {
                         events.push(event(
                             &decl.logical_id,
                             &decl.resource_type,
-                            resource_complete,
-                            None,
+                            if replacement_failure.is_some() {
+                                resource_failed
+                            } else {
+                                resource_complete
+                            },
+                            replacement_failure.clone(),
                         ));
                         record(
                             &decl.logical_id,
@@ -1792,6 +2049,10 @@ impl CfnHandler {
                             &events,
                         )
                         .await?;
+                        if let Some(reason) = replacement_failure {
+                            failure_reason = Some(reason);
+                            break;
+                        }
                     }
                     Err(error) => {
                         let mut reason = error.to_string();
@@ -1950,6 +2211,8 @@ impl CfnHandler {
 
         // Resolve outputs before retiring old dependencies, so failures use the same rollback.
         let ctx = ResolveCtx {
+            template: Some(_template),
+            exports: Some(&exports),
             region,
             account,
             stack_name,
@@ -1970,7 +2233,12 @@ impl CfnHandler {
                         .transpose()?,
                 })
             })
-            .collect::<Result<Vec<_>, CfnError>>();
+            .collect::<Result<Vec<_>, CfnError>>()
+            .and_then(|outputs| {
+                self.store
+                    .validate_exports(account, region, stack_id, &outputs)?;
+                Ok(outputs)
+            });
         let outputs = match outputs {
             Ok(outputs) => outputs,
             Err(error) => {
@@ -2277,7 +2545,7 @@ impl CfnHandler {
     }
 
     fn describe_stacks(&self, q: &Query, region: &str, account: &str) -> Result<String, CfnError> {
-        let members = if let Some(name) = q.get("StackName") {
+        let entries = if let Some(name) = q.get("StackName") {
             let stack = self
                 .store
                 .find(account, region, &name)
@@ -2289,15 +2557,23 @@ impl CfnHandler {
                 .ok_or_else(|| {
                     CfnError::Validation(format!("Stack with id {name} does not exist"))
                 })?;
-            render_stack(&stack)
+            vec![(stack.stack_id.clone(), render_stack(&stack))]
         } else {
             self.store
                 .list(account, region)
                 .iter()
-                .map(render_stack)
-                .collect::<String>()
+                .map(|stack| (stack.stack_id.clone(), render_stack(stack)))
+                .collect::<Vec<_>>()
         };
-        Ok(format!("<Stacks>{members}</Stacks>"))
+        pagination::page(
+            q,
+            account,
+            region,
+            "DescribeStacks",
+            q.get("StackName").as_deref().unwrap_or(""),
+            entries,
+            "Stacks",
+        )
     }
 
     fn describe_stack_events(
@@ -2318,14 +2594,49 @@ impl CfnHandler {
                     .map(|cs| review_stack(&cs))
             })
             .ok_or_else(|| CfnError::Validation(format!("Stack with id {name} does not exist")))?;
-        // Newest first, as AWS returns.
-        let members: String = stack
+        let entries = stack
             .events
             .iter()
-            .rev()
-            .map(|e| render_event(&stack, e))
-            .collect();
-        Ok(format!("<StackEvents>{members}</StackEvents>"))
+            .map(|event| {
+                let timestamp = time::OffsetDateTime::parse(
+                    &event.timestamp,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .map_err(|_| CfnError::Internal)?
+                .unix_timestamp_nanos();
+                Ok((
+                    format!("{:039}:{}", i128::MAX - timestamp, event.event_id),
+                    render_event(&stack, event),
+                ))
+            })
+            .collect::<Result<Vec<_>, CfnError>>()?;
+        pagination::page(
+            q,
+            account,
+            region,
+            "DescribeStackEvents",
+            &stack.stack_id,
+            entries,
+            "StackEvents",
+        )
+    }
+
+    fn stack_resources_target(
+        &self,
+        q: &Query,
+        region: &str,
+        account: &str,
+    ) -> Result<Stack, CfnError> {
+        match (q.get("StackName"), q.get("PhysicalResourceId")) {
+            (Some(name), None) => self.store.find(account, region, &name),
+            (None, Some(physical)) => self.store.find_by_physical_id(account, region, &physical),
+            _ => {
+                return Err(CfnError::Validation(
+                    "Specify either StackName or PhysicalResourceId, but not both".into(),
+                ))
+            }
+        }
+        .ok_or_else(|| CfnError::Validation("Stack or physical resource does not exist".into()))
     }
 
     fn describe_stack_resources(
@@ -2334,18 +2645,15 @@ impl CfnHandler {
         region: &str,
         account: &str,
     ) -> Result<String, CfnError> {
-        let name = q
-            .get("StackName")
-            .ok_or_else(|| CfnError::Validation("StackName is required".into()))?;
-        let stack = self
-            .store
-            .find(account, region, &name)
-            .ok_or_else(|| CfnError::Validation(format!("Stack with id {name} does not exist")))?;
-        let stack = resource_view(stack);
+        const MAX_DESCRIBED_RESOURCES: usize = 100;
+        let stack = resource_view(self.stack_resources_target(q, region, account)?);
+        let logical = q.get("LogicalResourceId");
         let members: String = stack
             .resources
             .iter()
-            .map(|r| render_resource_detail(&stack, r))
+            .filter(|resource| logical.as_ref().is_none_or(|id| id == &resource.logical_id))
+            .take(MAX_DESCRIBED_RESOURCES)
+            .map(|resource| render_resource_detail(&stack, resource))
             .collect();
         Ok(format!("<StackResources>{members}</StackResources>"))
     }
@@ -2392,10 +2700,9 @@ impl CfnHandler {
             .find(account, region, &name)
             .ok_or_else(|| CfnError::Validation(format!("Stack with id {name} does not exist")))?;
         let stack = resource_view(stack);
-        let members: String = stack
-            .resources
-            .iter()
-            .map(|r| {
+        let entries = stack.resources.iter().map(|r| {
+            (
+                r.logical_id.clone(),
                 format!(
                     "<member>{}{}{}{}{}<LastUpdatedTimestamp>{}</LastUpdatedTimestamp></member>",
                     text_el("LogicalResourceId", &r.logical_id),
@@ -2404,32 +2711,51 @@ impl CfnHandler {
                     text_el("ResourceStatus", &r.status),
                     resource_status_reason(&stack, r),
                     xml_escape(&stack.creation_time),
-                )
-            })
-            .collect();
-        Ok(format!(
-            "<StackResourceSummaries>{members}</StackResourceSummaries>"
-        ))
+                ),
+            )
+        });
+        pagination::page(
+            q,
+            account,
+            region,
+            "ListStackResources",
+            &stack.stack_id,
+            entries,
+            "StackResourceSummaries",
+        )
     }
 
     fn get_template(&self, q: &Query, region: &str, account: &str) -> Result<String, CfnError> {
-        let name = q
-            .get("StackName")
-            .ok_or_else(|| CfnError::Validation("StackName is required".into()))?;
-        let stack = self
-            .store
-            .find(account, region, &name)
-            .ok_or_else(|| CfnError::Validation(format!("Stack with id {name} does not exist")))?;
-        match q.get("TemplateStage").as_deref() {
-            None | Some("Original") => Ok(text_el("TemplateBody", &stack.template_body)),
-            Some("Processed") => Ok(text_el(
-                "TemplateBody",
-                &Template::parse(&stack.template_body)?.processed_body()?,
-            )),
-            Some(other) => Err(CfnError::Validation(format!(
-                "Invalid TemplateStage {other}"
-            ))),
-        }
+        let body = if q.get("ChangeSetName").is_some() {
+            let change = self.lookup_change_set(q, region, account)?;
+            change
+                .request
+                .documents
+                .get("TemplateBody")
+                .cloned()
+                .or_else(|| change.request.get("TemplateBody"))
+                .ok_or(CfnError::Internal)?
+        } else {
+            let name = q.get("StackName").ok_or_else(|| {
+                CfnError::Validation("StackName or ChangeSetName is required".into())
+            })?;
+            self.store
+                .find(account, region, &name)
+                .ok_or_else(|| {
+                    CfnError::Validation(format!("Stack with id {name} does not exist"))
+                })?
+                .template_body
+        };
+        let body = match q.get("TemplateStage").as_deref() {
+            Some("Original") => body,
+            None | Some("Processed") => Template::parse(&body)?.processed_body()?,
+            Some(other) => {
+                return Err(CfnError::Validation(format!(
+                    "Invalid TemplateStage {other}"
+                )))
+            }
+        };
+        Ok(format!("{}<StagesAvailable><member>Original</member><member>Processed</member></StagesAvailable>", text_el("TemplateBody", &body)))
     }
 
     async fn validate_template(
@@ -2463,29 +2789,35 @@ impl CfnHandler {
         Ok(render_template_summary(&template, true))
     }
 
-    fn list_stacks(&self, q: &Query, region: &str, account: &str) -> String {
-        let filters: Vec<_> = q
-            .params
+    fn list_stacks(&self, q: &Query, region: &str, account: &str) -> Result<String, CfnError> {
+        let filters = q.members("StackStatusFilter")?;
+        let stacks = self.store.list_with_deleted(account, region);
+        let entries = stacks
             .iter()
-            .filter(|(key, _)| key.starts_with("StackStatusFilter.member."))
-            .map(|(_, value)| value.as_str())
-            .collect();
-        let members: String = self
-            .store
-            .list_with_deleted(account, region)
-            .iter()
-            .filter(|s| filters.is_empty() || filters.contains(&s.status.as_str()))
-            .map(|s| {
-                format!(
-                    "<member>{}{}{}<CreationTime>{}</CreationTime></member>",
-                    text_el("StackId", &s.stack_id),
-                    text_el("StackName", &s.stack_name),
-                    text_el("StackStatus", s.status.as_str()),
-                    xml_escape(&s.creation_time),
-                )
+            .filter(|stack| {
+                filters.is_empty() || filters.iter().any(|status| status == stack.status.as_str())
             })
-            .collect();
-        format!("<StackSummaries>{members}</StackSummaries>")
+            .map(|stack| {
+                (
+                    stack.stack_id.clone(),
+                    format!(
+                        "<member>{}{}{}<CreationTime>{}</CreationTime></member>",
+                        text_el("StackId", &stack.stack_id),
+                        text_el("StackName", &stack.stack_name),
+                        text_el("StackStatus", stack.status.as_str()),
+                        xml_escape(&stack.creation_time)
+                    ),
+                )
+            });
+        pagination::page(
+            q,
+            account,
+            region,
+            "ListStacks",
+            &filters.join(","),
+            entries,
+            "StackSummaries",
+        )
     }
 }
 
@@ -2506,7 +2838,10 @@ impl NativeHandler for CfnHandler {
         };
         if matches!(
             op.as_str(),
-            "CreateStack"
+            "GetStackPolicy"
+                | "SetStackPolicy"
+                | "UpdateTerminationProtection"
+                | "CreateStack"
                 | "UpdateStack"
                 | "ContinueUpdateRollback"
                 | "DeleteStack"
@@ -2514,6 +2849,8 @@ impl NativeHandler for CfnHandler {
                 | "ExecuteChangeSet"
                 | "DeleteChangeSet"
                 | "ValidateTemplate"
+                | "ListExports"
+                | "ListImports"
                 | "ListStacks"
                 | "DescribeStacks"
                 | "DescribeStackEvents"
@@ -2526,15 +2863,21 @@ impl NativeHandler for CfnHandler {
                 | "ListChangeSets"
         ) {
             let stack_name = q.get("StackName");
-            let resource = if matches!(
-                op.as_str(),
-                "DescribeChangeSet" | "ExecuteChangeSet" | "DeleteChangeSet"
-            ) {
-                self.lookup_change_set(&q, &request.region, &request.account_id)
+            let resource = match op.as_str() {
+                "ListStacks" | "ListExports" | "ListImports" | "ValidateTemplate" => None,
+                "DescribeChangeSet" | "ExecuteChangeSet" | "DeleteChangeSet" => self
+                    .lookup_change_set(&q, &request.region, &request.account_id)
                     .ok()
-                    .map(|change| change.stack_id)
-            } else {
-                stack_name
+                    .map(|change| change.stack_id),
+                "GetTemplate" if q.get("ChangeSetName").is_some() => self
+                    .lookup_change_set(&q, &request.region, &request.account_id)
+                    .ok()
+                    .map(|change| change.stack_id),
+                "DescribeStackResources" => self
+                    .stack_resources_target(&q, &request.region, &request.account_id)
+                    .ok()
+                    .map(|stack| stack.stack_id),
+                _ => stack_name
                     .as_deref()
                     .and_then(|name| {
                         self.store
@@ -2545,7 +2888,7 @@ impl NativeHandler for CfnHandler {
                                     .map(|change| review_stack(&change))
                             })
                     })
-                    .map(|stack| stack.stack_id)
+                    .map(|stack| stack.stack_id),
             }
             .or_else(|| {
                 stack_name
@@ -2932,6 +3275,7 @@ fn effective_parameters(
             )));
         }
     }
+    template.validate_parameters(&parameters)?;
     Ok(parameters)
 }
 
@@ -3009,6 +3353,11 @@ fn change_set_changes(
 
 fn review_stack(cs: &ChangeSet) -> Stack {
     Stack {
+        termination_protection: false,
+        stack_policy: None,
+        links: Default::default(),
+        request_tokens: Default::default(),
+        current_token: None,
         rollback_token: None,
         role_arn: cs.request.get("RoleARN"),
         stack_id: cs.stack_id.clone(),
@@ -3102,7 +3451,7 @@ fn render_stack(stack: &Stack) -> String {
         .map(|role| text_el("RoleARN", role))
         .unwrap_or_default();
     format!(
-        "<member>{}{}{}<CreationTime>{}</CreationTime>{}{}{role}<Outputs>{}</Outputs><Parameters>{}</Parameters><Tags>{}</Tags><DisableRollback>{}</DisableRollback><EnableTerminationProtection>false</EnableTerminationProtection></member>",
+        "<member>{}{}{}<CreationTime>{}</CreationTime>{}{}{role}<Outputs>{}</Outputs><Parameters>{}</Parameters><Tags>{}</Tags><DisableRollback>{}</DisableRollback><EnableTerminationProtection>{}</EnableTerminationProtection></member>",
         text_el("StackId", &stack.stack_id),
         text_el("StackName", &stack.stack_name),
         text_el("StackStatus", stack.status.as_str()),
@@ -3113,6 +3462,7 @@ fn render_stack(stack: &Stack) -> String {
         params,
         tags,
         stack.disable_rollback,
+        stack.termination_protection,
     )
 }
 
@@ -3130,7 +3480,7 @@ fn render_event(stack: &Stack, e: &StackEvent) -> String {
             .map(|r| r.physical_id.as_str())
     };
     format!(
-        "<member>{}{}{}{}{}{}{}<Timestamp>{}</Timestamp>{}</member>",
+        "<member>{}{}{}{}{}{}{}<Timestamp>{}</Timestamp>{}{}</member>",
         text_el("StackId", &stack.stack_id),
         text_el("StackName", &stack.stack_name),
         text_el("EventId", &e.event_id),
@@ -3142,10 +3492,13 @@ fn render_event(stack: &Stack, e: &StackEvent) -> String {
         text_el("ResourceStatus", &e.status),
         xml_escape(&e.timestamp),
         reason,
+        e.client_request_token
+            .as_ref()
+            .map(|token| text_el("ClientRequestToken", token))
+            .unwrap_or_default(),
     )
 }
 
-/// Project current operation events for readers without inventing provider ownership.
 fn resource_view(mut stack: Stack) -> Stack {
     let start = stack
         .events
@@ -3265,6 +3618,7 @@ fn event(
     reason: Option<String>,
 ) -> StackEvent {
     StackEvent {
+        client_request_token: None,
         event_id: uuid::Uuid::new_v4().to_string(),
         logical_id: logical_id.to_string(),
         resource_type: resource_type.to_string(),
@@ -3485,6 +3839,11 @@ mod tests {
     #[test]
     fn pending_resources_are_read_views_without_physical_ownership_or_stale_epochs() {
         let mut stack = Stack {
+            termination_protection: false,
+            stack_policy: None,
+            links: Default::default(),
+            request_tokens: Default::default(),
+            current_token: None,
             rollback_token: None,
             role_arn: None,
             stack_id: "arn:stack:view".into(),
@@ -3727,6 +4086,7 @@ mod tests {
             serde_json::json!({"Resources":{"Bucket":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":format!("async-{name}"),"VersioningConfiguration":{"Status":if enabled {"Enabled"} else {"Suspended"}}}}}}).to_string()
         };
         let query = |name: &str, enabled: bool| Query {
+            documents: Default::default(),
             params: [
                 ("StackName".into(), name.into()),
                 ("TemplateBody".into(), template(name, enabled)),
@@ -3926,6 +4286,7 @@ mod tests {
             "Outputs":{"QueueUrl":{"Value":{"Ref":"Queue"},"Export":{"Name":"DurableOrdersQueue"}}}
         });
         let mut query = Query {
+            documents: Default::default(),
             params: [
                 ("StackName".into(), "orders".into()),
                 ("TemplateBody".into(), template.to_string()),
@@ -4354,6 +4715,7 @@ mod tests {
                 "NumberDefault":{"Value":{"Ref":"Count"}}}
         });
         let query = Query {
+            documents: Default::default(),
             params: BTreeMap::from([
                 ("StackName".into(), "noecho-stack".into()),
                 ("TemplateBody".into(), raw.to_string()),
@@ -4463,6 +4825,7 @@ mod tests {
     #[test]
     fn failure_options_validate_without_inheriting_previous_stack_flags() {
         let q = |pairs: &[(&str, &str)]| Query {
+            documents: Default::default(),
             params: pairs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -4513,7 +4876,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
             });
             let (_registry, handler) = handler_with_s3(s3.clone());
-            let mut query = Query { params: [
+            let mut query = Query { documents: Default::default(), params: [
                 ("StackName".into(), "stack".into()),
                 ("TemplateBody".into(), r#"{"Resources":{"First":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"first"}},"Second":{"Type":"AWS::S3::Bucket","DependsOn":"First","Properties":{"BucketName":"second"}}}}"#.into()),
             ].into() };
@@ -4571,6 +4934,7 @@ mod tests {
             let (_registry, handler) = handler_with_s3(s3);
             let initial = serde_json::json!({"Parameters":{"Marker":{"Type":"String","Default":"old"}},"Resources":{"First":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"first"}}},"Outputs":{"Marker":{"Value":{"Ref":"Marker"}}}});
             let mut query = Query {
+                documents: Default::default(),
                 params: [
                     ("StackName".into(), "stack".into()),
                     ("TemplateBody".into(), initial.to_string()),
@@ -4668,6 +5032,7 @@ mod tests {
                 &conditions,
                 &active,
                 &output_exprs,
+                None,
             )
             .await
             .unwrap();
@@ -4713,6 +5078,7 @@ mod tests {
                 &conditions,
                 &active,
                 &output_exprs,
+                None,
             )
             .await
             .unwrap();
@@ -4753,6 +5119,11 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    termination_protection: false,
+                    stack_policy: None,
+                    links: Default::default(),
+                    request_tokens: Default::default(),
+                    current_token: None,
                     rollback_token: None,
                     role_arn: None,
                     stack_id: "stack-id".into(),
@@ -4885,6 +5256,7 @@ mod tests {
                 &conditions,
                 &active,
                 &output_exprs,
+                None,
             )
             .await
             .unwrap()
@@ -5260,6 +5632,11 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    termination_protection: false,
+                    stack_policy: None,
+                    links: Default::default(),
+                    request_tokens: Default::default(),
+                    current_token: None,
                     rollback_token: None,
                     role_arn: None,
                     stack_id: "drain-stack-id".into(),
@@ -5345,6 +5722,11 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    termination_protection: false,
+                    stack_policy: None,
+                    links: Default::default(),
+                    request_tokens: Default::default(),
+                    current_token: None,
                     rollback_token: None,
                     role_arn: None,
                     stack_id: "stack-id".into(),
@@ -5439,6 +5821,7 @@ mod tests {
                 "us-east-1",
                 "000000000000"
             )
+            .unwrap()
             .contains("stack-id"));
         assert!(!handler
             .list_stacks(
@@ -5446,6 +5829,7 @@ mod tests {
                 "us-east-1",
                 "000000000000"
             )
+            .unwrap()
             .contains("stack-id"));
         // Repeated deletion by archived ID cannot delete retained physical resources.
         handler
@@ -5622,6 +6006,7 @@ mod tests {
             }}}
         });
         let mut query = Query {
+            documents: Default::default(),
             params: [
                 ("StackName".into(), "traced".into()),
                 ("TemplateBody".into(), template.to_string()),
@@ -5864,6 +6249,11 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    termination_protection: false,
+                    stack_policy: None,
+                    links: Default::default(),
+                    request_tokens: Default::default(),
+                    current_token: None,
                     rollback_token: None,
                     role_arn: None,
                     stack_id:
@@ -6033,6 +6423,7 @@ mod interrupted_progress_tests {
                 observer
                     .create_stack(
                         &Query {
+                            documents: Default::default(),
                             params: [
                                 ("StackName".into(), name.into()),
                                 ("TemplateBody".into(), baseline.to_string()),
@@ -6049,6 +6440,7 @@ mod interrupted_progress_tests {
                 desired["Resources"]["Added"]["DependsOn"] = serde_json::json!("Existing");
             }
             let query = Query {
+                documents: Default::default(),
                 params: [
                     ("StackName".into(), name.into()),
                     ("TemplateBody".into(), desired.to_string()),
@@ -6058,6 +6450,11 @@ mod interrupted_progress_tests {
             let mut admission = store
                 .get("000000000000", "us-east-1", name)
                 .unwrap_or_else(|| Stack {
+                    termination_protection: false,
+                    stack_policy: None,
+                    links: Default::default(),
+                    request_tokens: Default::default(),
+                    current_token: None,
                     rollback_token: None,
                     role_arn: None,
                     stack_id: make_stack_id("us-east-1", "000000000000", name),

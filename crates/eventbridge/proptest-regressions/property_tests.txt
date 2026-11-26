@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 5b33fe3c5d14deea246d6b8ca6f361c974b91a52d0fd43cc2f0e924169bd35ea # shrinks to service_index = 0, error_index = 0, missing = "a"
+cc bd99abab29f22208b533318a344ad2ee568f5f26a45e102bac4384bc454db1c9 # shrinks to source = "rrbsyu", matches_dispatch = true, detail = {"beis": 1884660525, "gvcy": 1360753061, "qy": 830746573, "rdjtif": 491574879, "yhwmki": 936605657}, target_flags = {"t3": true, "t7": false, "t8": false, "t87": true, "t92": true}, supplied_tags = {"ki": "r", "kkiia": "cYC6o9VZ", "ktzigt": "3M", "kva": "KnKzCm57", "kx": "zUl9Soi", "kyi": "467h"}

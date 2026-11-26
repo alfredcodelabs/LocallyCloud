@@ -91,6 +91,93 @@ pub(crate) struct ChangeSetSummary {
 }
 
 impl CfnStore {
+    async fn write<T, F>(
+        self: &Arc<Self>,
+        account: &str,
+        region: &str,
+        operation: F,
+    ) -> Result<T, CfnError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self, &str, &str) -> Result<T, CfnError> + Send + 'static,
+    {
+        if self.persistence.is_none() {
+            return operation(self, account, region);
+        }
+        let store = self.clone();
+        let account = account.to_owned();
+        let region = region.to_owned();
+        tokio::task::spawn_blocking(move || operation(&store, &account, &region))
+            .await
+            .map_err(|_| CfnError::Internal)?
+    }
+    pub(crate) async fn save(
+        self: &Arc<Self>,
+        account: &str,
+        region: &str,
+        stack: Stack,
+    ) -> Result<(), CfnError> {
+        self.write(account, region, move |store, account, region| {
+            store.put(account, region, stack)
+        })
+        .await
+    }
+    pub(crate) async fn admit_operation(
+        self: &Arc<Self>,
+        account: &str,
+        region: &str,
+        stack: Stack,
+        change: Option<ChangeSet>,
+    ) -> Result<(), CfnError> {
+        self.write(account, region, move |store, account, region| {
+            store.admit(account, region, stack, change.as_ref())
+        })
+        .await
+    }
+    pub(crate) async fn archive_stack(
+        self: &Arc<Self>,
+        account: &str,
+        region: &str,
+        stack: Stack,
+    ) -> Result<(), CfnError> {
+        self.write(account, region, move |store, account, region| {
+            store.archive(account, region, stack)
+        })
+        .await
+    }
+    pub(crate) async fn insert_change(
+        self: &Arc<Self>,
+        account: &str,
+        region: &str,
+        change: ChangeSet,
+    ) -> Result<bool, CfnError> {
+        self.write(account, region, move |store, account, region| {
+            store.insert_change_set(account, region, change)
+        })
+        .await
+    }
+    pub(crate) async fn claim_change(
+        self: &Arc<Self>,
+        account: &str,
+        region: &str,
+        change: ChangeSet,
+    ) -> Result<bool, CfnError> {
+        self.write(account, region, move |store, account, region| {
+            store.claim_change_set(account, region, &change)
+        })
+        .await
+    }
+    pub(crate) async fn delete_change(
+        self: &Arc<Self>,
+        account: &str,
+        region: &str,
+        change: ChangeSet,
+    ) -> Result<(), CfnError> {
+        self.write(account, region, move |store, account, region| {
+            store.remove_change_set(account, region, &change)
+        })
+        .await
+    }
     pub(crate) fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
         Ok(self
             .stacks
@@ -192,7 +279,8 @@ impl CfnStore {
                 .status
                 .interrupted_failure()
                 .ok_or(CfnError::Internal)?;
-            stack.events.push(crate::model::StackEvent { event_id: uuid::Uuid::new_v4().to_string(), logical_id: stack.stack_name.clone(), resource_type: "AWS::CloudFormation::Stack".into(), status: stack.status.as_str().into(), reason: Some("LocallyCloud stopped during this operation; only recorded resource ownership is available".into()), timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).map_err(|_| CfnError::Internal)? });
+            stack.events.push(crate::model::StackEvent { client_request_token: None, event_id: uuid::Uuid::new_v4().to_string(), logical_id: stack.stack_name.clone(), resource_type: "AWS::CloudFormation::Stack".into(), status: stack.status.as_str().into(), reason: Some("LocallyCloud stopped during this operation; only recorded resource ownership is available".into()), timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).map_err(|_| CfnError::Internal)? });
+            stack.label_events();
             store
                 .persistence
                 .as_ref()
@@ -236,10 +324,16 @@ impl CfnStore {
         &self,
         account: &str,
         region: &str,
-        stack: Stack,
+        mut stack: Stack,
         change: Option<&ChangeSet>,
     ) -> Result<(), CfnError> {
         let _guard = self.mutation.lock().map_err(|_| CfnError::Internal)?;
+        self.validate_link_admission(account, region, &stack)?;
+        if let Some(previous) = self.get(account, region, &stack.stack_name) {
+            stack.links.exports.extend(previous.links.exports);
+            stack.links.imports.extend(previous.links.imports);
+        }
+        stack.label_events();
         let stack_key = Self::key(account, region, &stack.stack_name);
         let claim = if let Some(change) = change {
             let key = Self::key(
@@ -287,6 +381,40 @@ impl CfnStore {
             .map(|s| s.clone())
     }
 
+    pub(crate) fn find_by_physical_id(
+        &self,
+        account: &str,
+        region: &str,
+        physical: &str,
+    ) -> Option<Stack> {
+        let prefix = format!("{account}:{region}:");
+        self.stacks
+            .iter()
+            .find(|entry| {
+                entry.key().starts_with(&prefix)
+                    && entry
+                        .resources
+                        .iter()
+                        .any(|resource| resource.physical_id == physical)
+            })
+            .map(|entry| entry.value().clone())
+            .or_else(|| {
+                self.deleted
+                    .iter()
+                    .find(|entry| {
+                        entry.key().starts_with(&prefix)
+                            && entry.value().0 > now() - RETENTION_SECONDS
+                            && entry
+                                .value()
+                                .1
+                                .resources
+                                .iter()
+                                .any(|resource| resource.physical_id == physical)
+                    })
+                    .map(|entry| entry.value().1.clone())
+            })
+    }
+
     /// Look up a stack by name or by full stack id.
     pub fn find(&self, account: &str, region: &str, name_or_id: &str) -> Option<Stack> {
         if let Some(s) = self.get(account, region, name_or_id) {
@@ -307,13 +435,203 @@ impl CfnStore {
             })
     }
 
-    pub fn put(&self, account: &str, region: &str, stack: Stack) -> Result<(), CfnError> {
+    pub fn put(&self, account: &str, region: &str, mut stack: Stack) -> Result<(), CfnError> {
         let _guard = self.mutation.lock().map_err(|_| CfnError::Internal)?;
+        stack.label_events();
+        self.validate_exports(account, region, &stack.stack_id, &stack.outputs)?;
         let key = Self::key(account, region, &stack.stack_name);
         if let Some(persistence) = &self.persistence {
             persistence.put("stack", &key, &stack)?;
         }
         self.stacks.insert(key, stack);
+        Ok(())
+    }
+
+    pub(crate) fn export_details(
+        &self,
+        account: &str,
+        region: &str,
+    ) -> std::collections::BTreeMap<String, (String, String)> {
+        let prefix = format!("{account}:{region}:");
+        self.stacks
+            .iter()
+            .filter(|entry| entry.key().starts_with(&prefix))
+            .flat_map(|entry| {
+                entry
+                    .outputs
+                    .iter()
+                    .filter_map(|output| {
+                        output.export_name.as_ref().map(|name| {
+                            (name.clone(), (output.value.clone(), entry.stack_id.clone()))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+    pub(crate) fn export_values(
+        &self,
+        account: &str,
+        region: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        self.export_details(account, region)
+            .into_iter()
+            .map(|(name, (value, _))| (name, value))
+            .collect()
+    }
+    pub(crate) fn importers(
+        &self,
+        account: &str,
+        region: &str,
+        name: &str,
+    ) -> std::collections::BTreeSet<String> {
+        let prefix = format!("{account}:{region}:");
+        self.stacks
+            .iter()
+            .filter(|entry| entry.key().starts_with(&prefix) && entry.links.imports.contains(name))
+            .map(|entry| entry.stack_name.clone())
+            .collect()
+    }
+    pub(crate) fn validate_exports(
+        &self,
+        account: &str,
+        region: &str,
+        id: &str,
+        outputs: &[crate::model::Output],
+    ) -> Result<(), CfnError> {
+        let mut proposed = std::collections::BTreeMap::new();
+        for output in outputs {
+            if let Some(name) = &output.export_name {
+                if proposed
+                    .insert(name.as_str(), output.value.as_str())
+                    .is_some()
+                {
+                    return Err(CfnError::Validation(format!("Export {name} is duplicated")));
+                }
+            }
+        }
+        let prefix = format!("{account}:{region}:");
+        let imported = self
+            .stacks
+            .iter()
+            .filter(|entry| entry.key().starts_with(&prefix) && entry.stack_id != id)
+            .flat_map(|entry| entry.links.imports.iter().cloned().collect::<Vec<_>>())
+            .collect::<std::collections::BTreeSet<_>>();
+        for entry in self
+            .stacks
+            .iter()
+            .filter(|entry| entry.key().starts_with(&prefix))
+        {
+            if entry.stack_id != id {
+                for name in &entry.links.exports {
+                    if proposed.contains_key(name.as_str()) {
+                        return Err(CfnError::Validation(format!(
+                            "Export {name} is already owned by another stack"
+                        )));
+                    }
+                }
+                for output in &entry.outputs {
+                    if output
+                        .export_name
+                        .as_deref()
+                        .is_some_and(|name| proposed.contains_key(name))
+                    {
+                        return Err(CfnError::Validation(
+                            "Export is already owned by another stack".into(),
+                        ));
+                    }
+                }
+            } else {
+                for output in &entry.outputs {
+                    if let Some(name) = &output.export_name {
+                        if proposed.get(name.as_str()).copied() != Some(output.value.as_str())
+                            && imported.contains(name)
+                        {
+                            return Err(CfnError::Validation(format!(
+                                "Export {name} cannot be changed or removed while it is imported"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_link_admission(
+        &self,
+        account: &str,
+        region: &str,
+        stack: &Stack,
+    ) -> Result<(), CfnError> {
+        let prefix = format!("{account}:{region}:");
+        let previous = self.get(account, region, &stack.stack_name);
+        for other in self
+            .stacks
+            .iter()
+            .filter(|entry| entry.key().starts_with(&prefix) && entry.stack_id != stack.stack_id)
+        {
+            let names = other
+                .links
+                .exports
+                .iter()
+                .cloned()
+                .chain(
+                    other
+                        .outputs
+                        .iter()
+                        .filter_map(|output| output.export_name.clone()),
+                )
+                .collect::<std::collections::BTreeSet<_>>();
+            if let Some(name) = names
+                .intersection(&stack.links.exports)
+                .find(|_| stack.status != crate::model::StackStatus::DeleteInProgress)
+            {
+                return Err(CfnError::Validation(format!(
+                    "Export {name} is already owned by another stack"
+                )));
+            }
+            for name in &stack.links.imports {
+                if stack.status != crate::model::StackStatus::DeleteInProgress
+                    && names.contains(name)
+                    && other.status.is_in_progress()
+                {
+                    return Err(CfnError::Validation(format!(
+                        "Export {name} is being updated; retry after its stack operation completes"
+                    )));
+                }
+            }
+            for name in &other.links.imports {
+                let owned = previous.as_ref().is_some_and(|previous| {
+                    previous
+                        .outputs
+                        .iter()
+                        .any(|output| output.export_name.as_ref() == Some(name))
+                });
+                if owned
+                    && (stack.status == crate::model::StackStatus::DeleteInProgress
+                        || !stack.links.exports.contains(name))
+                {
+                    return Err(CfnError::Validation(format!(
+                        "Export {name} cannot be removed while it is imported by {}",
+                        other.stack_name
+                    )));
+                }
+            }
+        }
+        if stack.status != crate::model::StackStatus::DeleteInProgress {
+            let values = self.export_values(account, region);
+            if let Some(name) = stack
+                .links
+                .imports
+                .iter()
+                .find(|name| !values.contains_key(*name))
+            {
+                return Err(CfnError::Validation(format!(
+                    "No export named {name} found"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -340,11 +658,25 @@ impl CfnStore {
         if !self.stacks.contains_key(&key) {
             return Err(CfnError::Internal);
         }
+        let token = self
+            .stacks
+            .get(&key)
+            .and_then(|stack| stack.current_token.clone());
+        let events = events
+            .iter()
+            .cloned()
+            .map(|mut event| {
+                if event.client_request_token.is_none() {
+                    event.client_request_token = token.clone();
+                }
+                event
+            })
+            .collect::<Vec<_>>();
         let persisted = self.persistence.as_ref().map_or(Ok(()), |persistence| {
-            persistence.progress(&key, &(logical_id, resource, events))
+            persistence.progress(&key, &(logical_id, resource, &events))
         });
         let mut stack = self.stacks.get_mut(&key).ok_or(CfnError::Internal)?;
-        apply_progress(&mut stack, logical_id, resource, events);
+        apply_progress(&mut stack, logical_id, resource, &events);
         persisted
     }
 
@@ -386,8 +718,9 @@ impl CfnStore {
             .retain(|_, (deleted_at, _)| *deleted_at > now() - RETENTION_SECONDS);
     }
 
-    pub fn archive(&self, account: &str, region: &str, stack: Stack) -> Result<(), CfnError> {
+    pub fn archive(&self, account: &str, region: &str, mut stack: Stack) -> Result<(), CfnError> {
         let _guard = self.mutation.lock().map_err(|_| CfnError::Internal)?;
+        stack.label_events();
         let active_key = Self::key(account, region, &stack.stack_name);
         let archive_key = Self::key(account, region, &stack.stack_id);
         let prefix = format!("{account}:{region}:");
@@ -602,6 +935,11 @@ mod tests {
     fn stack_arn_lookup_is_exact_scoped_and_preserves_deleted_generations() {
         let store = CfnStore::new();
         let mut stack = Stack {
+            termination_protection: false,
+            stack_policy: None,
+            links: Default::default(),
+            request_tokens: Default::default(),
+            current_token: None,
             rollback_token: None,
             role_arn: None,
             stack_id: "arn:aws:cloudformation:us-east-1:111:stack/orders/first".into(),
@@ -710,6 +1048,11 @@ mod tests {
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[47; 32])).unwrap();
         let store = reopen();
         let stack = Stack {
+            termination_protection: false,
+            stack_policy: None,
+            links: Default::default(),
+            request_tokens: Default::default(),
+            current_token: None,
             rollback_token: None,
             role_arn: None,
             stack_id: "arn:stack:progress".into(),
@@ -748,6 +1091,7 @@ mod tests {
             lifecycle: None,
         };
         let event = StackEvent {
+            client_request_token: None,
             event_id: "created".into(),
             logical_id: resource.logical_id.clone(),
             resource_type: resource.resource_type.clone(),
@@ -827,6 +1171,11 @@ mod tests {
                 "owner",
                 "us-east-1",
                 Stack {
+                    termination_protection: false,
+                    stack_policy: None,
+                    links: Default::default(),
+                    request_tokens: Default::default(),
+                    current_token: None,
                     rollback_token: None,
                     role_arn: None,
                     status: crate::model::StackStatus::DeleteInProgress,
@@ -868,6 +1217,7 @@ mod tests {
             live.status = crate::model::StackStatus::CreateInProgress;
             store.put("owner", "us-east-1", live).unwrap();
             let phase_event = StackEvent {
+                client_request_token: None,
                 event_id: uuid::Uuid::new_v4().to_string(),
                 logical_id: "progress".into(),
                 resource_type: "AWS::CloudFormation::Stack".into(),
@@ -905,6 +1255,11 @@ mod tests {
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[31; 32])).unwrap();
         let store = reopen();
         let stack = Stack {
+            termination_protection: false,
+            stack_policy: None,
+            links: Default::default(),
+            request_tokens: Default::default(),
+            current_token: None,
             rollback_token: None,
             role_arn: None,
             stack_id: "arn:stack:original".into(),
@@ -931,6 +1286,7 @@ mod tests {
                 export_name: Some("OrdersQueue".into()),
             }],
             events: vec![crate::model::StackEvent {
+                client_request_token: None,
                 event_id: "event".into(),
                 logical_id: "Queue".into(),
                 resource_type: "AWS::SQS::Queue".into(),
@@ -967,6 +1323,7 @@ mod tests {
             executed: false,
             creation_time: None,
             request: Query {
+                documents: Default::default(),
                 params: [("TemplateBody".into(), "private-change-template".into())].into(),
             },
             changes: vec![ChangeSetChange {
@@ -1159,6 +1516,11 @@ mod tests {
     fn deleted_history_is_scoped_expires_and_does_not_occupy_the_name() {
         let store = CfnStore::new();
         let mut stack = Stack {
+            termination_protection: false,
+            stack_policy: None,
+            links: Default::default(),
+            request_tokens: Default::default(),
+            current_token: None,
             rollback_token: None,
             role_arn: None,
             stack_id: "arn:stack:old".into(),
@@ -1211,6 +1573,7 @@ mod tests {
             executed: false,
             creation_time: None,
             request: Query {
+                documents: Default::default(),
                 params: Default::default(),
             },
             changes: Vec::new(),

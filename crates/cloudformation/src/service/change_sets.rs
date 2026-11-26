@@ -197,6 +197,7 @@ mod tests {
             executed: false,
             creation_time: Some("2026-11-13T00:00:00Z".into()),
             request: Query {
+                documents: Default::default(),
                 params: [("Description".into(), "<review> & retain".into())].into(),
             },
             changes: Vec::new(),
@@ -220,6 +221,7 @@ mod tests {
                 .unwrap();
         }
         let query = Query {
+            documents: Default::default(),
             params: [("StackName".into(), "stack-id".into())].into(),
         };
         let result = handler
@@ -236,12 +238,14 @@ mod tests {
         assert!(!result.contains("foreign"));
         assert!(!result.contains("old-stack"));
         let empty = Query {
+            documents: Default::default(),
             params: Default::default(),
         };
         assert!(handler
             .list_change_sets(&empty, "us-east-1", "owner")
             .is_err());
         let unknown = Query {
+            documents: Default::default(),
             params: [("StackName".into(), "missing".into())].into(),
         };
         assert!(handler
