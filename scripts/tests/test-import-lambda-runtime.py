@@ -192,6 +192,33 @@ class ArtifactTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             image.path("escape/probe")
 
+    def test_posix_backslashes_remain_literal_in_files_and_links(self):
+        name = r"usr/lib/systemd/system/system-systemd\x2dcryptsetup.slice"
+        layer = self.layer([(name, b"unit content")])
+        links = self.work / "links.tgz"
+        with tarfile.open(links, "w:gz") as archive:
+            for alias, kind, target in [
+                (r"hard\link", tarfile.LNKTYPE, name),
+                (r"symbolic\link", tarfile.SYMTYPE, "/" + name),
+            ]:
+                entry = tarfile.TarInfo(alias)
+                entry.type, entry.linkname = kind, target
+                archive.addfile(entry)
+        image = artifact.ImageRoot(self.root)
+        image.apply(layer, 100000, 20)
+        image.apply(links, 100000, 20)
+        for path in [name, r"hard\link", r"symbolic\link"]:
+            self.assertEqual(image.path(path).read_bytes(), b"unit content")
+        self.assertEqual((self.root / name).stat().st_ino,
+                         (self.root / r"hard\link").stat().st_ino)
+        self.assertFalse((self.root / name.replace(r"\x2d", "-")).exists())
+        (self.root / "escape").symlink_to(r"guest\name/../../outside")
+        with self.assertRaises(ValueError):
+            image.path("escape/probe")
+        with self.assertRaises(ValueError):
+            image.apply(self.layer([(r"guest\name/../../outside", b"bad")]), 100000, 20)
+        self.assertFalse((self.work / "outside").exists())
+
     def test_whiteouts_apply_to_lower_layer_not_same_layer_files(self):
         image = artifact.ImageRoot(self.root)
         image.apply(self.layer([("data/old", b"old"), ("gone", b"old")]), 100000, 20)

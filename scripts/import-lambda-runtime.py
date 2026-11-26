@@ -149,7 +149,8 @@ def download_layer(registry, layer, blobs):
 
 
 def member_path(name):
-    if not name or "\x00" in name or "\\" in name or len(name) > 4096:
+    # OCI paths use POSIX semantics, where backslashes are literal filename characters.
+    if not name or "\x00" in name or len(name) > 4096:
         raise ValueError("Unsafe archive path")
     path = PurePosixPath(name)
     if path.is_absolute() or ".." in path.parts:
@@ -200,7 +201,7 @@ class ImageRoot:
                 if links > 40:
                     raise ValueError("Archive symlink cycle")
                 target = PurePosixPath(os.readlink(candidate))
-                if len(str(target)) > 4096 or "\\" in str(target):
+                if len(str(target)) > 4096:
                     raise ValueError("Unsafe link target")
                 if target.is_absolute():
                     resolved = []
@@ -267,7 +268,7 @@ class ImageRoot:
                     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                     self.remove(destination)
                     if entry.issym():
-                        if len(entry.linkname) > 4096 or "\x00" in entry.linkname or "\\" in entry.linkname:
+                        if len(entry.linkname) > 4096 or "\x00" in entry.linkname:
                             raise ValueError("Unsafe symlink")
                         destination.symlink_to(entry.linkname)
                         self.path(str(name))  # Validate target with guest-root semantics.
