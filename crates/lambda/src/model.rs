@@ -513,6 +513,21 @@ pub struct FunctionStore {
 }
 
 impl FunctionStore {
+    /// Manifest digests of every Image function and published version.
+    pub(crate) fn image_digests(&self) -> std::collections::HashSet<String> {
+        self.records
+            .iter()
+            .flat_map(|entry| {
+                let record = entry.value();
+                std::iter::once(&record.latest)
+                    .chain(record.versions.values())
+                    .filter_map(|function| function.image.as_ref())
+                    .map(|image| image.manifest_digest.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     pub(crate) fn account_usage(&self, account: &str, region: &str) -> (u32, u64) {
         self.records
             .iter()

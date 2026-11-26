@@ -60,6 +60,7 @@ async fn oci_runtime_runs_hello_task_and_captures_output() {
     }
 
     let spec = TaskSpec {
+        working_dir: None,
         mounts: Vec::new(),
         user: None,
         name: "hello".into(),
@@ -117,6 +118,7 @@ async fn oci_runtime_reports_failed_guest_process() {
         return;
     }
     let spec = TaskSpec {
+        working_dir: None,
         mounts: Vec::new(),
         user: None,
         name: "failed".into(),

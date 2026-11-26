@@ -476,8 +476,9 @@ impl RuntimePacks {
     }
 }
 
-/// Resolve absolute symlinks as guest paths, never as paths in the host filesystem.
-fn guest_path(root: &Path, path: &Path) -> io::Result<PathBuf> {
+/// Resolve a guest path inside a materialized root, following symlinks (absolute ones as
+/// guest paths, never host paths) without leaving the root.
+pub fn guest_path(root: &Path, path: &Path) -> io::Result<PathBuf> {
     use std::collections::VecDeque;
     let mut pending: VecDeque<_> = path
         .components()

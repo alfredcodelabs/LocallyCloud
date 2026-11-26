@@ -484,6 +484,7 @@ fn freeze(root: &Path) -> io::Result<()> {
 }
 
 /// Unpacked image roots keyed by manifest digest, shared read-only by environments.
+#[derive(Debug, Clone)]
 pub struct ImageRootfsCache {
     directory: PathBuf,
 }
@@ -575,6 +576,7 @@ fn discard(path: &Path) {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct ImageRootfs {
     root: PathBuf,
 }

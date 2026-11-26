@@ -134,6 +134,7 @@ impl InstanceRuntime for Ec2OciRuntime {
         }
         let runtime = self.runtime()?;
         let task = TaskSpec {
+            working_dir: None,
             mounts: Vec::new(),
             user: None,
             name: spec.instance_id.clone(),

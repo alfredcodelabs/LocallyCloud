@@ -441,6 +441,7 @@ impl Engine {
         .await
         .map_err(|e| e.to_string())??;
         Ok(TaskSpec {
+            working_dir: None,
             mounts,
             user: Some(user),
             name: "rds-postgresql".into(),

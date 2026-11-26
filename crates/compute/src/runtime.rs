@@ -34,6 +34,8 @@ pub struct TaskSpec {
     pub image: String,
     /// Command to execute.
     pub command: Vec<String>,
+    /// Absolute guest working directory. None keeps the runtime default.
+    pub working_dir: Option<String>,
     /// Environment variables injected into the task.
     pub env: HashMap<String, String>,
     /// Memory limit in MB.

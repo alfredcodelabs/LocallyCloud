@@ -657,6 +657,52 @@ pub(crate) fn build_rootfs_with_pack(
     })
 }
 
+/// Build an environment rootfs from an unpacked container image. The host writes the
+/// readiness gate, resolver and extension supervisor below `/etc` and `/var/runtime`, so
+/// those paths (and `/opt/extensions`) must be real directories, never image symlinks.
+pub(crate) fn build_image_rootfs(
+    dest: &Path,
+    image: &locallycloud_compute::oci_image::ImageRootfs,
+    command: Vec<String>,
+) -> Result<Rootfs, LambdaError> {
+    let _ = fs::remove_dir_all(dest);
+    image.install(dest).map_err(io("install container image"))?;
+    for directory in ["etc", "var", "var/runtime", "opt", "opt/extensions"] {
+        let path = dest.join(directory);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(LambdaError::InvalidParameterValue(format!(
+                    "the container image path /{directory} must be a directory"
+                )))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if directory != "opt/extensions" {
+                    fs::create_dir(&path).map_err(io("create image runtime directory"))?;
+                }
+            }
+            Err(error) => return Err(io("inspect container image")(error)),
+        }
+    }
+    let extension_names = discover_extensions(dest)?;
+    let entrypoint = if extension_names.is_empty() {
+        command
+    } else {
+        install_extension_supervisor(dest, true)?;
+        let mut wrapped = vec![
+            "/bin/bash".to_string(),
+            "/var/runtime/extension-supervisor".to_string(),
+        ];
+        wrapped.extend(command);
+        wrapped
+    };
+    Ok(Rootfs {
+        path: dest.to_path_buf(),
+        entrypoint,
+        extension_names,
+    })
+}
+
 const EXTENSION_SUPERVISOR: &str = r#"#!/bin/bash
 set -u
 extension_pids=()
@@ -772,6 +818,12 @@ fn install_extension_supervisor(dest: &Path, official: bool) -> Result<(), Lambd
         copy_dynamic_dependencies(&shell, dest, &mut Default::default())?;
     }
     let path = dest.join("var/runtime/extension-supervisor");
+    // Replace rather than rewrite: the guest file may share an inode with a cached image.
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io("replace extension supervisor")(error)),
+    }
     fs::write(&path, EXTENSION_SUPERVISOR).map_err(io("write extension supervisor"))?;
     make_executable(&path);
     Ok(())

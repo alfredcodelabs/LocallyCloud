@@ -15,6 +15,7 @@ pub mod exec_env;
 pub mod executor;
 pub mod function_url;
 pub mod image;
+mod image_rootfs;
 mod logging;
 mod metrics;
 pub mod model;

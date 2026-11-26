@@ -525,6 +525,8 @@ pub struct Executor {
     install_host_runtime: bool,
     runtime_packs: Option<Arc<crate::runtime_pack::RuntimePacks>>,
     environment_runtime_packs: DashMap<String, Arc<crate::runtime_pack::RuntimePack>>,
+    /// Unpacked container images of Image package functions, by manifest digest.
+    images: crate::image_rootfs::ImageRoots,
     guest_tls: tokio::sync::OnceCell<Arc<locallycloud_core::tls::GuestCallbackTls>>,
     rootfs_workers: DashMap<String, tokio::sync::watch::Receiver<()>>,
     /// Per-environment stream identity and cumulative-output cursor.
@@ -717,6 +719,36 @@ enum ColdStartError {
     Init(InitFailure),
 }
 
+/// The deployment package an environment starts from.
+enum CodeSource<'a> {
+    Zip(&'a [u8]),
+    Image(&'a crate::image::FunctionImage),
+}
+
+/// A package ready to install into an environment rootfs.
+enum PreparedCode<'a> {
+    Zip(&'a [u8]),
+    Image(PreparedImage),
+}
+
+/// A package staged on disk for the rootfs build.
+enum StagedCode {
+    Zip(crate::code_store::StoredCode),
+    Image(PreparedImage),
+}
+
+struct PreparedImage {
+    lease: crate::image_rootfs::ImageLease,
+    process: crate::image_rootfs::ImageProcess,
+}
+
+fn host_architecture() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
 /// How long a failed Init with extensions waits for the supervisor's exit report.
 const SUPERVISOR_REPORT_GRACE: Duration = Duration::from_secs(2);
 
@@ -840,14 +872,18 @@ impl Executor {
         access_key_id: impl Into<String>,
         secret_access_key: impl Into<String>,
     ) -> Self {
+        let rootfs_root: PathBuf = rootfs_root.into();
         Executor {
+            images: crate::image_rootfs::ImageRoots::new(
+                rootfs_root.with_file_name("image-rootfs"),
+            ),
             broker,
             self_ref: OnceLock::new(),
             function_store: Mutex::new(Weak::new()),
             concurrency: Mutex::new(None),
             code_store,
             layers: Arc::new(LayerStore::new()),
-            rootfs_root: rootfs_root.into(),
+            rootfs_root,
             runtime,
             ec2: Mutex::new(None),
             private_connections: Mutex::new(None),
@@ -1050,14 +1086,15 @@ impl Executor {
                 })
             })
             .transpose()?;
-        if func.package_type != "Zip" {
-            return Err(LambdaError::NotImplemented(
-                "image-package invocation is not yet supported".into(),
-            ));
-        }
-        let code = func.code_zip.as_ref().ok_or_else(|| {
-            LambdaError::InvalidParameterValue("function has no executable code package".into())
-        })?;
+        let code = match (&func.image, &func.code_zip) {
+            (Some(image), _) => CodeSource::Image(image),
+            (None, Some(code)) => CodeSource::Zip(code),
+            (None, None) => {
+                return Err(LambdaError::InvalidParameterValue(
+                    "function has no executable code package".into(),
+                ))
+            }
+        };
 
         let pool_key = format!("{}:{}", func.function_arn, func.version);
         self.evict_expired(&pool_key).await;
@@ -1092,7 +1129,7 @@ impl Executor {
         };
         let (env_key, init) = match warm_env {
             Some(key) => (key, None),
-            None => match self.cold_start(account, region, func, code).await {
+            None => match self.cold_start(account, region, func, &code).await {
                 Ok(cold) => (cold.env_key, Some(cold.init)),
                 Err(ColdStartError::Failed(e @ LambdaError::LocalCapacityExceeded(_))) => {
                     self.metrics.recorder().record_host_capacity(
@@ -1998,7 +2035,7 @@ impl Executor {
         account: &str,
         region: &str,
         func: &LambdaFunction,
-        code: &[u8],
+        code: &CodeSource<'_>,
     ) -> Result<ColdStart, ColdStartError> {
         let env_key = format!("{}-{}", sanitize(&func.function_arn), Uuid::new_v4());
         self.reserve_memory(&env_key, u64::from(func.memory_size))
@@ -2009,10 +2046,21 @@ impl Executor {
             crate::model::function_arn(region, account, &func.function_name),
         );
         let mut lease = self.environment_lease(&env_key);
-        let result = match self
-            .cold_start_inner(account, region, func, code, env_key.clone())
-            .await
-        {
+        let prepared = match code {
+            CodeSource::Zip(code) => Ok(PreparedCode::Zip(code)),
+            CodeSource::Image(image) => self
+                .prepare_image(account, region, func, image)
+                .await
+                .map(PreparedCode::Image),
+        };
+        let launch = match prepared {
+            Ok(prepared) => self
+                .cold_start_inner(account, region, func, prepared, env_key.clone())
+                .await
+                .map_err(|error| ColdStartError::Failed(LambdaError::InternalError(error))),
+            Err(error) => Err(error),
+        };
+        let result = match launch {
             Ok(launched) => self
                 .complete_init(func, &env_key, launched)
                 .await
@@ -2020,7 +2068,7 @@ impl Executor {
                     env_key: env_key.clone(),
                     init,
                 }),
-            Err(error) => Err(ColdStartError::Failed(LambdaError::InternalError(error))),
+            Err(error) => Err(error),
         };
         if result.is_ok() {
             lease.armed = false;
@@ -2032,16 +2080,81 @@ impl Executor {
         result
     }
 
+    /// Unpack (or reuse) the function's image and resolve its process. Image errors that
+    /// Lambda reports during Init fail the invocation the same way.
+    async fn prepare_image(
+        &self,
+        account: &str,
+        region: &str,
+        func: &LambdaFunction,
+        image: &crate::image::FunctionImage,
+    ) -> Result<PreparedImage, ColdStartError> {
+        use crate::image_rootfs::ImageStartError;
+        let failed = |message: String| ColdStartError::Failed(LambdaError::InternalError(message));
+        let init_failed = |error: ImageStartError| match error {
+            ImageStartError::Init {
+                error_type,
+                message,
+            } => ColdStartError::Init(InitFailure {
+                report: InitReport {
+                    duration_us: 0,
+                    status: InitStatus::Error(error_type.to_owned()),
+                },
+                payload: init_error_payload(error_type, &message),
+                logs: format!("{message}\n"),
+                log_stream_name: new_log_stream_name(&func.version),
+            }),
+            ImageStartError::Unsupported(message) => failed(message),
+        };
+        let architecture = func
+            .architectures
+            .first()
+            .map(String::as_str)
+            .unwrap_or("x86_64");
+        crate::image_rootfs::check_architecture(image, architecture).map_err(init_failed)?;
+        let host = host_architecture();
+        if architecture != host {
+            return Err(failed(format!(
+                "Lambda architecture {architecture} does not match host {host}"
+            )));
+        }
+        let api = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.ecr_image_api(&ServiceName::new("ecr")))
+            .ok_or_else(|| failed("the local ECR service is unavailable".into()))?;
+        let in_use = self
+            .function_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .upgrade()
+            .map(|store| store.image_digests())
+            .unwrap_or_default();
+        let lease = self
+            .images
+            .acquire(api, account, region, image, in_use)
+            .await
+            .map_err(failed)?;
+        let root = lease.rootfs.path().to_path_buf();
+        let planned = image.clone();
+        let process =
+            tokio::task::spawn_blocking(move || crate::image_rootfs::plan_process(&planned, &root))
+                .await
+                .map_err(|error| failed(error.to_string()))?
+                .map_err(init_failed)?;
+        Ok(PreparedImage { lease, process })
+    }
+
     async fn cold_start_inner(
         &self,
         account: &str,
         region: &str,
         func: &LambdaFunction,
-        code: &[u8],
+        prepared: PreparedCode<'_>,
         env_key: String,
     ) -> Result<Instant, String> {
-        let pack = match &self.runtime_packs {
-            Some(packs) => {
+        let pack = match (&self.runtime_packs, &prepared) {
+            (Some(packs), PreparedCode::Zip(_)) => {
                 let architecture = func
                     .architectures
                     .first()
@@ -2067,12 +2180,16 @@ impl Executor {
                         .await?,
                 )
             }
-            None => None,
+            _ => None,
         };
-        let stored = self
-            .code_store
-            .store_zip(account, region, &func.function_name, code)
-            .map_err(|e| e.to_string())?;
+        let staged = match prepared {
+            PreparedCode::Zip(code) => StagedCode::Zip(
+                self.code_store
+                    .store_zip(account, region, &func.function_name, code)
+                    .map_err(|e| e.to_string())?,
+            ),
+            PreparedCode::Image(image) => StagedCode::Image(image),
+        };
         let rootfs_path = self.rootfs_root.join(&env_key);
         self.reserve_rootfs(&env_key)
             .map_err(|error| format!("rootfs ownership failed: {error}"))?;
@@ -2113,36 +2230,57 @@ impl Executor {
             for dir in &layer_dirs {
                 let _ = std::fs::remove_dir_all(dir);
             }
-            let _ = std::fs::remove_dir_all(&stored.dir);
+            if let StagedCode::Zip(stored) = &staged {
+                let _ = std::fs::remove_dir_all(&stored.dir);
+            }
             self.cleanup_owned_rootfs(&env_key);
             return Err(error);
         }
-        let rootfs = if let Some(pack) = pack.clone() {
-            let path = rootfs_path.clone();
-            let runtime = func.runtime.clone();
-            let handler = func.handler.clone();
-            let code = stored.dir.clone();
-            let layers = layer_dirs.clone();
-            self.rootfs_worker(&env_key, move || {
-                crate::rootfs::build_rootfs_with_pack(
-                    &path,
-                    runtime.as_deref(),
-                    &code,
-                    &layers,
-                    Some(&pack),
-                    handler.as_deref(),
-                )
-            })
-            .await?
-        } else {
-            build_rootfs(
-                &rootfs_path,
-                func.runtime.as_deref(),
-                &stored.dir,
-                &layer_dirs,
-            )
+        let mut image_process = None;
+        let rootfs = match staged {
+            StagedCode::Image(image) => {
+                let path = rootfs_path.clone();
+                let command = image.process.command.clone();
+                let lease = image.lease;
+                image_process = Some(image.process);
+                self.rootfs_worker(&env_key, move || {
+                    // The lease keeps the cached root from being pruned until it is linked.
+                    let built = crate::rootfs::build_image_rootfs(&path, &lease.rootfs, command);
+                    drop(lease);
+                    built
+                })
+                .await?
+            }
+            StagedCode::Zip(stored) => {
+                let built = if let Some(pack) = pack.clone() {
+                    let path = rootfs_path.clone();
+                    let runtime = func.runtime.clone();
+                    let handler = func.handler.clone();
+                    let code = stored.dir.clone();
+                    let layers = layer_dirs.clone();
+                    self.rootfs_worker(&env_key, move || {
+                        crate::rootfs::build_rootfs_with_pack(
+                            &path,
+                            runtime.as_deref(),
+                            &code,
+                            &layers,
+                            Some(&pack),
+                            handler.as_deref(),
+                        )
+                    })
+                    .await
+                } else {
+                    Ok(build_rootfs(
+                        &rootfs_path,
+                        func.runtime.as_deref(),
+                        &stored.dir,
+                        &layer_dirs,
+                    ))
+                };
+                let _ = std::fs::remove_dir_all(&stored.dir);
+                built?
+            }
         };
-        let _ = std::fs::remove_dir_all(&stored.dir);
         for dir in &layer_dirs {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -2153,7 +2291,9 @@ impl Executor {
                 return Err(error.to_string());
             }
         };
-        if self.install_host_runtime {
+        // Official runtime packs and container images run the same isolated guest launch.
+        let official = pack.is_some() || image_process.is_some();
+        if self.install_host_runtime && image_process.is_none() {
             let cache_root = self.rootfs_root.with_file_name("runtime-cache");
             if let Err(error) = crate::rootfs::install_managed_runtime_with_cache(
                 &rootfs.path,
@@ -2202,7 +2342,7 @@ impl Executor {
                 let etc = rootfs.path.join("etc");
                 std::fs::create_dir_all(&etc)
                     .map_err(|e| format!("creating VPC guest DNS directory: {e}"))?;
-                if pack.is_some() {
+                if official {
                     std::fs::remove_file(etc.join("hosts"))
                         .or_else(|error| {
                             if error.kind() == io::ErrorKind::NotFound {
@@ -2234,7 +2374,7 @@ impl Executor {
                 if runtime_port == aws_port {
                     return Err("Runtime API and AWS endpoint must use different ports".into());
                 }
-                if pack.is_none() {
+                if !official {
                     crate::rootfs::install_vpc_wait_tools(&rootfs.path)
                         .map_err(|e| e.to_string())?;
                 }
@@ -2268,9 +2408,9 @@ impl Executor {
             return Err(format!("extension discovery failed: {error}"));
         }
 
-        let runtime_api = match &pack {
-            Some(_) => self.runtime_api_base.clone(),
-            None => format!("{}/e/{}", self.runtime_api_base, env_key),
+        let runtime_api = match official {
+            true => self.runtime_api_base.clone(),
+            false => format!("{}/e/{}", self.runtime_api_base, env_key),
         };
         let log_stream = new_log_stream_name(&func.version);
         let role_credentials = self
@@ -2319,7 +2459,12 @@ impl Executor {
                 env_map.entry(name.clone()).or_insert_with(|| value.clone());
             }
         }
-        let guest_tls = if pack.is_some() {
+        if let Some(process) = &image_process {
+            for (name, value) in &process.env {
+                env_map.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        let guest_tls = if official {
             let tls = self
                 .guest_tls
                 .get_or_try_init(|| async {
@@ -2360,7 +2505,7 @@ impl Executor {
         // the host netns, a fixed address inside the isolated netns of VPC guests (bound once
         // that netns exists).
         let mut xray_socket = None;
-        let xray_endpoint = if vpc_launch.is_some() || pack.is_some() {
+        let xray_endpoint = if vpc_launch.is_some() || official {
             SocketAddr::V4(VPC_XRAY_DAEMON)
         } else {
             let socket = match tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await {
@@ -2382,7 +2527,7 @@ impl Executor {
         };
         crate::exec_env::insert_xray_daemon_env(&mut env_map, xray_endpoint);
         let mut command = rootfs.entrypoint.clone();
-        if pack.is_some() && vpc_launch.is_none() {
+        if official && vpc_launch.is_none() {
             let runtime_port = loopback_port(&format!("http://{}", self.runtime_api_base))?;
             let aws_port = loopback_port(&self.aws_endpoint_url)?;
             env_map.insert(
@@ -2410,6 +2555,7 @@ impl Executor {
             command.splice(0..0, ["/bin/bash".into(), "/var/runtime/vpc-wait".into()]);
         }
         let spec = TaskSpec {
+            working_dir: image_process.map(|process| process.working_dir),
             mounts: Vec::new(),
             user: None,
             name: func.function_name.clone(),
@@ -2527,7 +2673,7 @@ impl Executor {
                 source_ip: lease.private_ip,
                 source_group_ids: lease.security_group_ids.clone(),
             };
-            if pack.is_some() {
+            if official {
                 let app = crate::runtime_api_server::environment_router(
                     self.broker.clone(),
                     env_key.clone(),
@@ -3884,7 +4030,7 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 &invalid,
-                invalid.code_zip.as_ref().unwrap()
+                &CodeSource::Zip(invalid.code_zip.as_ref().unwrap())
             )
             .await
             .is_err());
@@ -4355,7 +4501,7 @@ mod tests {
             f.function_name = name.into();
             f.function_arn = format!("arn:aws:lambda:us-east-1:000000000000:function:{name}");
             let env = exec
-                .cold_start("000000000000", "us-east-1", &f, &code)
+                .cold_start("000000000000", "us-east-1", &f, &CodeSource::Zip(&code))
                 .await
                 .unwrap()
                 .env_key;
@@ -4436,7 +4582,7 @@ mod tests {
             "000000000000",
             "us-east-1",
             &f,
-            f.code_zip.as_ref().unwrap(),
+            &CodeSource::Zip(f.code_zip.as_ref().unwrap()),
         )
         .await
         .unwrap();
@@ -4455,7 +4601,7 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 &f,
-                f.code_zip.as_ref().unwrap(),
+                &CodeSource::Zip(f.code_zip.as_ref().unwrap()),
             )
             .await
             .unwrap_err();
@@ -6785,6 +6931,7 @@ mod tests {
         let task_id = format!("public-deny-{}", Uuid::new_v4().simple());
         let port = 39000;
         let spec = TaskSpec {
+            working_dir: None,
             mounts: Vec::new(),
             user: None,
             name: task_id.clone(),

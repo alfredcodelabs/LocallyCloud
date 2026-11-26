@@ -547,6 +547,7 @@ impl TaskRuntime for EcsOciRuntime {
             }
         };
         let spec = TaskSpec {
+            working_dir: None,
             mounts: Vec::new(),
             user: None,
             name: task_id.clone(),

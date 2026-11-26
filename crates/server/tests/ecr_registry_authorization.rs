@@ -1032,15 +1032,4 @@ async fn lambda_image_functions_resolve_local_ecr_images_as_the_caller() {
         )),
         "{resolved}"
     );
-
-    let (status, body) = lambda(
-        Method::POST,
-        "/2015-03-31/functions/img/invocations",
-        json!({}),
-    )
-    .await;
-    assert!(
-        status >= 400,
-        "Image invocation stays unsupported until the executor stage: {body}"
-    );
 }

@@ -236,7 +236,14 @@ impl YoukiRuntime {
         config["process"]["terminal"] = serde_json::Value::Bool(false);
         config["process"]["args"] = serde_json::Value::Array(args);
         config["process"]["env"] = serde_json::Value::Array(env);
-        let cwd = if spec.env.get("LAMBDA_TASK_ROOT").map(String::as_str) == Some("/var/task")
+        let cwd = if let Some(directory) = &spec.working_dir {
+            if !directory.starts_with('/') || directory.contains('\0') {
+                return Err(exec_failed(
+                    "OCI working directory must be an absolute path",
+                ));
+            }
+            directory.as_str()
+        } else if spec.env.get("LAMBDA_TASK_ROOT").map(String::as_str) == Some("/var/task")
             && tokio::fs::symlink_metadata(rootfs.join("var"))
                 .await
                 .is_ok_and(|metadata| metadata.is_dir())
@@ -1497,6 +1504,7 @@ mod tests {
 
     fn spec() -> TaskSpec {
         TaskSpec {
+            working_dir: None,
             mounts: Vec::new(),
             user: None,
             name: "hello".into(),
@@ -1704,6 +1712,19 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
         assert_eq!(value["process"]["cwd"], "/");
+        task.working_dir = Some("/srv/app".into());
+        rt.write_bundle_config(&root, &task, &root, false, 1024, None)
+            .await
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
+        assert_eq!(value["process"]["cwd"], "/srv/app");
+        task.working_dir = Some("srv/app".into());
+        assert!(rt
+            .write_bundle_config(&root, &task, &root, false, 1024, None)
+            .await
+            .is_err());
+        task.working_dir = None;
         for units in [0, 1, 10] {
             assert!(rt
                 .write_bundle_config(&root, &task, &root, false, units, None)
