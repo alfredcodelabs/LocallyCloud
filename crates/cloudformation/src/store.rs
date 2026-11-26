@@ -602,6 +602,7 @@ mod tests {
     fn stack_arn_lookup_is_exact_scoped_and_preserves_deleted_generations() {
         let store = CfnStore::new();
         let mut stack = Stack {
+            rollback_token: None,
             role_arn: None,
             stack_id: "arn:aws:cloudformation:us-east-1:111:stack/orders/first".into(),
             stack_name: "orders".into(),
@@ -709,6 +710,7 @@ mod tests {
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[47; 32])).unwrap();
         let store = reopen();
         let stack = Stack {
+            rollback_token: None,
             role_arn: None,
             stack_id: "arn:stack:progress".into(),
             stack_name: "progress".into(),
@@ -733,6 +735,7 @@ mod tests {
         };
         let original_snapshot = snapshot();
         let mut resource = StackResource {
+            rollback: None,
             logical_id: "Function".into(),
             physical_id: "owned-function".into(),
             resource_type: "AWS::Lambda::Function".into(),
@@ -824,6 +827,7 @@ mod tests {
                 "owner",
                 "us-east-1",
                 Stack {
+                    rollback_token: None,
                     role_arn: None,
                     status: crate::model::StackStatus::DeleteInProgress,
                     ..recovered
@@ -901,6 +905,7 @@ mod tests {
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[31; 32])).unwrap();
         let store = reopen();
         let stack = Stack {
+            rollback_token: None,
             role_arn: None,
             stack_id: "arn:stack:original".into(),
             stack_name: "orders".into(),
@@ -908,6 +913,7 @@ mod tests {
             template_body: "private-template-NoEcho-token".into(),
             parameters: [("Password".into(), "secret-password".into())].into(),
             resources: vec![crate::model::StackResource {
+                rollback: None,
                 logical_id: "Queue".into(),
                 physical_id: "queue-url".into(),
                 resource_type: "AWS::SQS::Queue".into(),
@@ -1153,6 +1159,7 @@ mod tests {
     fn deleted_history_is_scoped_expires_and_does_not_occupy_the_name() {
         let store = CfnStore::new();
         let mut stack = Stack {
+            rollback_token: None,
             role_arn: None,
             stack_id: "arn:stack:old".into(),
             stack_name: "stack".into(),

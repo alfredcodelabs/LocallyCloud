@@ -2,6 +2,7 @@
 //! and XML responses. Registered `Native` in the Core registry.
 
 mod change_sets;
+mod rollback;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -17,7 +18,9 @@ use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
 use crate::error::CfnError;
-use crate::model::{Output, Stack, StackEvent, StackResource, StackStatus};
+use crate::model::{
+    Output, PendingRollback, ReconcileAction, Stack, StackEvent, StackResource, StackStatus,
+};
 use crate::proto::Query;
 use crate::provision::{Provisioner, Replacement};
 use crate::store::{CfnStore, ChangeSet, ChangeSetChange};
@@ -193,7 +196,10 @@ impl CfnHandler {
         account: &str,
     ) -> Result<String, CfnError> {
         let scoped;
-        let handler = if matches!(op, "CreateStack" | "UpdateStack" | "DeleteStack") {
+        let handler = if matches!(
+            op,
+            "CreateStack" | "UpdateStack" | "DeleteStack" | "ContinueUpdateRollback"
+        ) {
             let name = q
                 .get("StackName")
                 .ok_or_else(|| CfnError::Validation("StackName is required".into()))?;
@@ -223,6 +229,7 @@ impl CfnHandler {
             "ExecuteChangeSet" => self.execute_change_set(q, region, account).await,
             "DeleteChangeSet" => self.delete_change_set(q, region, account),
             "UpdateStack" => handler.update_stack(q, region, account).await,
+            "ContinueUpdateRollback" => handler.continue_update_rollback(q, region, account).await,
             "DeleteStack" => handler.delete_stack(q, region, account).await,
             "DescribeStacks" => self.describe_stacks(q, region, account),
             "DescribeStackEvents" => self.describe_stack_events(q, region, account),
@@ -292,6 +299,15 @@ impl CfnHandler {
             .map(|s| s.stack_name.clone())
             .unwrap_or(requested_name);
         request.params.insert("StackName".into(), name.clone());
+        if operation == "ContinueUpdateRollback" {
+            rollback::validate_request(&request)?;
+            if existing.as_ref().is_some_and(|stack| {
+                stack.rollback_token.is_some()
+                    && stack.rollback_token.as_ref() == request.params.get("ClientRequestToken")
+            }) {
+                return Ok(String::new());
+            }
+        }
         let permit = self.store.operation(account, region, &name)?;
         // Re-read after taking ownership: a previous operation may have completed
         // between the initial ARN/name lookup and this permit acquisition.
@@ -341,8 +357,18 @@ impl CfnHandler {
                 "A preserved failed stack must be retried with DisableRollback=true".into(),
             ));
         }
+        if operation == "ContinueUpdateRollback"
+            && existing
+                .as_ref()
+                .is_none_or(|stack| stack.status != StackStatus::UpdateRollbackFailed)
+        {
+            return Err(CfnError::Validation(
+                "ContinueUpdateRollback requires UPDATE_ROLLBACK_FAILED".into(),
+            ));
+        }
         let mut stack = if operation == "CreateStack" {
             Stack {
+                rollback_token: None,
                 role_arn: None,
                 stack_id: change
                     .as_ref()
@@ -381,7 +407,7 @@ impl CfnHandler {
             current_role.as_deref(),
         )?;
         stack.role_arn = self.execution_role.clone();
-        if operation != "DeleteStack" {
+        if !matches!(operation, "DeleteStack" | "ContinueUpdateRollback") {
             let body = self
                 .resolve_template_body(&request, region, account)
                 .await?;
@@ -420,9 +446,13 @@ impl CfnHandler {
         stack.status = match operation {
             "CreateStack" => StackStatus::CreateInProgress,
             "UpdateStack" => StackStatus::UpdateInProgress,
+            "ContinueUpdateRollback" => StackStatus::UpdateRollbackInProgress,
             _ => StackStatus::DeleteInProgress,
         };
-        if operation != "DeleteStack" {
+        if operation == "ContinueUpdateRollback" {
+            stack.rollback_token = request.params.get("ClientRequestToken").cloned();
+        }
+        if !matches!(operation, "DeleteStack" | "ContinueUpdateRollback") {
             stack.disable_rollback = failure_action == FailureAction::DoNothing;
         }
         if operation == "UpdateStack" {
@@ -449,6 +479,10 @@ impl CfnHandler {
                         .await
                 }
                 "UpdateStack" => self.update_stack(&request, &region, &account).await,
+                "ContinueUpdateRollback" => {
+                    self.continue_update_rollback(&request, &region, &account)
+                        .await
+                }
                 _ => self.delete_stack(&request, &region, &account).await,
             };
             if let Err(error) = result {
@@ -457,6 +491,7 @@ impl CfnHandler {
                         match operation.as_str() {
                             "CreateStack" => StackStatus::CreateFailed,
                             "UpdateStack" => StackStatus::UpdateFailed,
+                            "ContinueUpdateRollback" => StackStatus::UpdateRollbackFailed,
                             _ => StackStatus::DeleteFailed,
                         }
                     });
@@ -855,6 +890,7 @@ impl CfnHandler {
             events = recorded;
         }
         let stack = Stack {
+            rollback_token: None,
             role_arn: self.execution_role.clone(),
             stack_id: stack_id.clone(),
             stack_name: name.clone(),
@@ -967,6 +1003,7 @@ impl CfnHandler {
                     | StackStatus::UpdateRollbackFailed
             );
         let stack = Stack {
+            rollback_token: None,
             role_arn: self.execution_role.clone(),
             stack_id: existing.stack_id.clone(),
             stack_name: name.clone(),
@@ -1357,21 +1394,6 @@ impl CfnHandler {
         ),
         CfnError,
     > {
-        enum ReconcileAction {
-            Created {
-                logical_id: String,
-                resource_type: String,
-                properties: Value,
-            },
-            Updated {
-                logical_id: String,
-                resource_type: String,
-                applied_properties: Value,
-                previous_properties: Value,
-                deferred_previous: Option<ResolvedResource>,
-            },
-        }
-
         let provisioner = self
             .provisioner(region, account)
             .with_stack(stack_id, &self.response_endpoint);
@@ -1681,8 +1703,26 @@ impl CfnHandler {
                     resource_type: decl.resource_type.clone(),
                     applied_properties: props.clone(),
                     previous_properties: previous_properties.clone(),
+                    previous_lifecycle: existing
+                        .iter()
+                        .find(|r| r.logical_id == decl.logical_id)
+                        .and_then(|r| r.lifecycle.clone())
+                        .map(Box::new),
                     deferred_previous: None,
                 });
+                if let Some(resource) = resources
+                    .iter_mut()
+                    .find(|r| r.logical_id == decl.logical_id)
+                {
+                    resource.rollback = Some(PendingRollback {
+                        sequence: reconciliation_actions.len() - 1,
+                        action: reconciliation_actions
+                            .last()
+                            .ok_or(CfnError::Internal)?
+                            .clone(),
+                    });
+                    record(&decl.logical_id, Some(resource), &events).await?;
+                }
                 match provisioner
                     .update(
                         &decl.logical_id,
@@ -1726,6 +1766,18 @@ impl CfnHandler {
                         }) = reconciliation_actions.last_mut()
                         {
                             *deferred_previous = deferred.then_some(current);
+                        }
+                        if let Some(resource) = resources
+                            .iter_mut()
+                            .find(|r| r.logical_id == decl.logical_id)
+                        {
+                            resource.rollback = Some(PendingRollback {
+                                sequence: reconciliation_actions.len() - 1,
+                                action: reconciliation_actions
+                                    .last()
+                                    .ok_or(CfnError::Internal)?
+                                    .clone(),
+                            });
                         }
                         resolved.insert(decl.logical_id.clone(), updated);
                         events.push(event(
@@ -1786,6 +1838,7 @@ impl CfnHandler {
                                         .iter_mut()
                                         .find(|r| r.logical_id == decl.logical_id)
                                     {
+                                        resource.rollback = None;
                                         resource.physical_id = restored.ref_value.clone();
                                         resource.attributes = restored.attributes.clone();
                                         resource.lifecycle = Some(existing.iter()
@@ -1848,6 +1901,7 @@ impl CfnHandler {
             {
                 Ok(rr) => {
                     resources.push(StackResource {
+                        rollback: None,
                         logical_id: decl.logical_id.clone(),
                         physical_id: rr.ref_value.clone(),
                         resource_type: decl.resource_type.clone(),
@@ -1862,12 +1916,22 @@ impl CfnHandler {
                         resource_complete,
                         None,
                     ));
-                    record(&decl.logical_id, resources.last(), &events).await?;
                     reconciliation_actions.push(ReconcileAction::Created {
                         logical_id: decl.logical_id.clone(),
                         resource_type: decl.resource_type.clone(),
                         properties: props.clone(),
+                        retain: decl.deletion_policy.retains_on_rollback(),
                     });
+                    if let Some(resource) = resources.last_mut() {
+                        resource.rollback = Some(PendingRollback {
+                            sequence: reconciliation_actions.len() - 1,
+                            action: reconciliation_actions
+                                .last()
+                                .ok_or(CfnError::Internal)?
+                                .clone(),
+                        });
+                        record(&decl.logical_id, Some(resource), &events).await?;
+                    }
                     resolved.insert(decl.logical_id.clone(), rr);
                 }
                 Err(error) => {
@@ -1959,6 +2023,7 @@ impl CfnHandler {
                         logical_id,
                         resource_type,
                         properties,
+                        ..
                     } => {
                         let Some(resource) = resources
                             .iter()
@@ -2047,9 +2112,7 @@ impl CfnHandler {
                     ReconcileAction::Updated {
                         logical_id,
                         resource_type,
-                        applied_properties,
-                        previous_properties,
-                        deferred_previous,
+                        ..
                     } => {
                         events.push(event(
                             logical_id,
@@ -2069,28 +2132,8 @@ impl CfnHandler {
                             cleanup_failures.push(format!("{logical_id}: {reason}"));
                             continue;
                         };
-                        let restore = if let Some(previous) = deferred_previous {
-                            provisioner
-                                .deprovision_named(
-                                    logical_id,
-                                    resource_type,
-                                    &current.ref_value,
-                                    applied_properties,
-                                )
-                                .await
-                                .map(|()| previous.clone())
-                        } else {
-                            provisioner
-                                .update(
-                                    logical_id,
-                                    resource_type,
-                                    &current,
-                                    applied_properties,
-                                    previous_properties,
-                                    Replacement::Rollback,
-                                )
-                                .await
-                        };
+                        let restore =
+                            rollback::restore_updated(&provisioner, action, &current).await;
                         match restore {
                             Ok(restored) => {
                                 if let Some(resource) = resources
@@ -2100,6 +2143,7 @@ impl CfnHandler {
                                     resource.physical_id = restored.ref_value.clone();
                                     resource.attributes = restored.attributes.clone();
                                     resource.status = "UPDATE_ROLLBACK_COMPLETE".into();
+                                    resource.rollback = None;
                                     resource.pending_cleanup.retain(|retired| {
                                         retired.physical_id != restored.ref_value
                                     });
@@ -2225,6 +2269,9 @@ impl CfnHandler {
         } else {
             StackStatus::UpdateComplete
         };
+        for resource in &mut resources {
+            resource.rollback = None;
+        }
         events.push(event(stack_name, STACK_TYPE, status.as_str(), None));
         Ok((status, resources, outputs, events))
     }
@@ -2461,6 +2508,7 @@ impl NativeHandler for CfnHandler {
             op.as_str(),
             "CreateStack"
                 | "UpdateStack"
+                | "ContinueUpdateRollback"
                 | "DeleteStack"
                 | "CreateChangeSet"
                 | "ExecuteChangeSet"
@@ -2568,7 +2616,11 @@ impl NativeHandler for CfnHandler {
         };
         let result = if matches!(
             op.as_str(),
-            "CreateStack" | "UpdateStack" | "DeleteStack" | "ExecuteChangeSet"
+            "CreateStack"
+                | "UpdateStack"
+                | "DeleteStack"
+                | "ExecuteChangeSet"
+                | "ContinueUpdateRollback"
         ) {
             execution
                 .admit_public(&op, &q, &request.region, &request.account_id)
@@ -2957,6 +3009,7 @@ fn change_set_changes(
 
 fn review_stack(cs: &ChangeSet) -> Stack {
     Stack {
+        rollback_token: None,
         role_arn: cs.request.get("RoleARN"),
         stack_id: cs.stack_id.clone(),
         stack_name: cs.stack_name.clone(),
@@ -3152,6 +3205,7 @@ fn resource_view(mut stack: Stack) -> Stack {
         })
         .filter(|event| event.resource_type != STACK_TYPE && known.insert(event.logical_id.clone()))
         .map(|event| StackResource {
+            rollback: None,
             logical_id: event.logical_id.clone(),
             physical_id: String::new(),
             resource_type: event.resource_type.clone(),
@@ -3431,6 +3485,7 @@ mod tests {
     #[test]
     fn pending_resources_are_read_views_without_physical_ownership_or_stale_epochs() {
         let mut stack = Stack {
+            rollback_token: None,
             role_arn: None,
             stack_id: "arn:stack:view".into(),
             stack_name: "view".into(),
@@ -3484,6 +3539,7 @@ mod tests {
             "old operation events are not current resources"
         );
         stack.resources.push(StackResource {
+            rollback: None,
             logical_id: "Function".into(),
             physical_id: "real-function".into(),
             resource_type: "AWS::Lambda::Function".into(),
@@ -3536,6 +3592,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, kind)| StackResource {
+            rollback: None,
             logical_id: id.into(),
             physical_id: id.into(),
             resource_type: kind.into(),
@@ -4696,6 +4753,7 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    rollback_token: None,
                     role_arn: None,
                     stack_id: "stack-id".into(),
                     stack_name: "stack".into(),
@@ -4703,6 +4761,7 @@ mod tests {
                     template_body,
                     parameters: BTreeMap::new(),
                     resources: vec![StackResource {
+                        rollback: None,
                         logical_id: "Bucket".into(),
                         physical_id: "bucket".into(),
                         resource_type: "AWS::S3::Bucket".into(),
@@ -5185,6 +5244,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(logical_id, physical_id, resource_type)| StackResource {
+            rollback: None,
             logical_id: logical_id.into(),
             physical_id: physical_id.into(),
             resource_type: resource_type.into(),
@@ -5200,6 +5260,7 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    rollback_token: None,
                     role_arn: None,
                     stack_id: "drain-stack-id".into(),
                     stack_name: "drain-stack".into(),
@@ -5284,6 +5345,7 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    rollback_token: None,
                     role_arn: None,
                     stack_id: "stack-id".into(),
                     stack_name: "stack".into(),
@@ -5292,6 +5354,7 @@ mod tests {
                     parameters: BTreeMap::new(),
                     resources: vec![
                         StackResource {
+                            rollback: None,
                             logical_id: "Kept".into(),
                             physical_id: "kept".into(),
                             resource_type: "AWS::S3::Bucket".into(),
@@ -5301,6 +5364,7 @@ mod tests {
                             lifecycle: None,
                         },
                         StackResource {
+                            rollback: None,
                             logical_id: "Eph".into(),
                             physical_id: "eph".into(),
                             resource_type: "AWS::S3::Bucket".into(),
@@ -5800,6 +5864,7 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    rollback_token: None,
                     role_arn: None,
                     stack_id:
                         "arn:aws:cloudformation:us-east-1:000000000000:stack/replacement-stack/id"
@@ -5993,6 +6058,7 @@ mod interrupted_progress_tests {
             let mut admission = store
                 .get("000000000000", "us-east-1", name)
                 .unwrap_or_else(|| Stack {
+                    rollback_token: None,
                     role_arn: None,
                     stack_id: make_stack_id("us-east-1", "000000000000", name),
                     stack_name: name.into(),

@@ -2,6 +2,87 @@
 use super::*;
 
 impl Provisioner {
+    /// Recover pre-journal Iceberg buffering rollbacks using the actual service configuration.
+    pub(crate) async fn restore_firehose_buffering(
+        &self,
+        logical: &str,
+        current: &ResolvedResource,
+        previous: &Value,
+    ) -> Result<ResolvedResource, CfnError> {
+        let described = self
+            .call_aws_json_11(
+                "firehose",
+                "Firehose_20150804.DescribeDeliveryStream",
+                json!({"DeliveryStreamName":current.ref_value}),
+                logical,
+            )
+            .await?;
+        let destination = described["DeliveryStreamDescription"]["Destinations"]
+            .as_array()
+            .and_then(|values| values.first())
+            .ok_or(CfnError::Internal)?;
+        let actual = destination["IcebergDestinationDescription"]
+            .get("BufferingHints")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| {
+                CfnError::Validation(
+                    "Legacy rollback recovery requires an Iceberg buffering destination".into(),
+                )
+            })?;
+        let normalized = firehose_api_properties(previous)?;
+        let expected = normalized
+            .get("IcebergDestinationConfiguration")
+            .and_then(Value::as_object)
+            .ok_or(CfnError::Internal)?;
+        for (field, value) in expected {
+            if field == "BufferingHints" {
+                continue;
+            }
+            let matches = if field == "DestinationTableConfigurationList" {
+                let mut actual = destination["IcebergDestinationDescription"][field].clone();
+                if let Some(tables) = actual.as_array_mut() {
+                    for table in tables {
+                        if table.get("PartitionSpec").is_some_and(Value::is_null) {
+                            if let Some(table) = table.as_object_mut() {
+                                table.remove("PartitionSpec");
+                            }
+                        }
+                    }
+                }
+                actual == *value
+            } else if field == "S3Configuration" {
+                value.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(key, value)| {
+                        let actual = &destination["IcebergDestinationDescription"]
+                            ["S3DestinationDescription"][key];
+                        // Legacy Iceberg descriptions omitted the only supported compression format.
+                        actual == value
+                            || (key == "CompressionFormat"
+                                && value == "UNCOMPRESSED"
+                                && actual.is_null())
+                    })
+                })
+            } else {
+                destination["IcebergDestinationDescription"][field] == *value
+            };
+            if !matches {
+                return Err(CfnError::Validation(format!("Legacy rollback cannot verify the prior Iceberg {field}; refusing an incomplete restoration")));
+            }
+        }
+        if previous["IcebergDestinationConfiguration"]
+            .get("BufferingHints")
+            .is_none()
+        {
+            return Err(CfnError::Validation(
+                "Previous Iceberg BufferingHints are unavailable".into(),
+            ));
+        }
+        let mut applied = previous.clone();
+        applied["IcebergDestinationConfiguration"]["BufferingHints"] = actual.clone();
+        self.update_firehose_stream(logical, current, &applied, previous)
+            .await
+    }
+
     pub(super) async fn firehose_stream(
         &self,
         logical: &str,

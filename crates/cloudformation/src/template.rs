@@ -58,7 +58,7 @@ impl ResourcePolicy {
 }
 
 /// The provisioned facts of a resource, used to resolve `Ref`/`Fn::GetAtt` elsewhere.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedResource {
     pub ref_value: String,
     pub attributes: BTreeMap<String, String>,

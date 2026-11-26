@@ -101,10 +101,37 @@ pub struct ResourceLifecycle {
     pub retain_on_delete: bool,
 }
 
+/// Durable compensation recorded before a resource update.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub enum ReconcileAction {
+    Created {
+        logical_id: String,
+        resource_type: String,
+        properties: serde_json::Value,
+        retain: bool,
+    },
+    Updated {
+        logical_id: String,
+        resource_type: String,
+        applied_properties: serde_json::Value,
+        previous_properties: serde_json::Value,
+        previous_lifecycle: Option<Box<ResourceLifecycle>>,
+        deferred_previous: Option<crate::template::ResolvedResource>,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct PendingRollback {
+    pub sequence: usize,
+    pub action: ReconcileAction,
+}
+
 /// A provisioned stack resource.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct StackResource {
     pub logical_id: String,
+    #[serde(default)]
+    pub rollback: Option<PendingRollback>,
     pub physical_id: String,
     pub resource_type: String,
     pub status: String,
@@ -137,6 +164,8 @@ pub struct Output {
 /// A CloudFormation stack.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct Stack {
+    #[serde(default)]
+    pub rollback_token: Option<String>,
     #[serde(default)]
     pub role_arn: Option<String>,
     pub stack_id: String,
