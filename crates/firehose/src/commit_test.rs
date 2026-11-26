@@ -131,7 +131,7 @@ impl Fixture {
         bytes
     }
 
-    async fn replace_metadata(&self, metadata: &Value) -> Value {
+    pub(super) async fn replace_metadata(&self, metadata: &Value) -> Value {
         let location = format!(
             "s3://ack-loss-lake/events/metadata/{}.metadata.json",
             Uuid::new_v4()

@@ -300,6 +300,172 @@ impl WireServer {
     }
 }
 
+#[tokio::test]
+async fn http_accounting_ledger_schema_delivers_all_33_columns_to_athena() {
+    let fixture = Fixture::new().await;
+    let wire = WireServer::start(fixture.registry.clone()).await;
+    // Accounting's ledger schema, including its original field IDs and partition source.
+    let columns = [
+        ("phase_id", "string"),
+        ("mode", "string"),
+        ("phase_type", "string"),
+        ("transaction_id", "string"),
+        ("transaction_type", "string"),
+        ("parent_transaction_id", "string"),
+        ("entry_id", "string"),
+        ("journal_id", "string"),
+        ("order", "int"),
+        ("payment_id", "string"),
+        ("payment_code", "string"),
+        ("company_id", "string"),
+        ("card_brand", "string"),
+        ("type", "string"),
+        ("card_type", "string"),
+        ("issuer_tax_id", "string"),
+        ("financing_data", "string"),
+        ("flow_id", "string"),
+        ("flow_version", "string"),
+        ("account", "string"),
+        ("branch_code", "string"),
+        ("side", "string"),
+        ("amount_minor", "long"),
+        ("operation_date", "date"),
+        ("accounting_date", "date"),
+        ("installments", "int"),
+        ("installment_number", "int"),
+        ("created_at", "timestamp"),
+        ("date", "string"),
+        ("entry_count", "int"),
+        ("source_key", "string"),
+        ("mapping_version", "int"),
+        ("journal_type", "string"),
+    ];
+    let fields = columns.iter().enumerate().map(|(index, (name, kind))| {
+        json!({"Id":index+1,"Name":name,"Type":kind,"Required":matches!(index+1, 1|2|7|8)})
+    }).collect::<Vec<_>>();
+    wire.call("AWSGlue.CreateTable", json!({"DatabaseName":"lake","Name":"ledger",
+        "OpenTableFormatInput":{"IcebergInput":{"MetadataOperation":"CREATE","Version":"2",
+        "CreateIcebergTableInput":{"Location":"s3://ack-loss-lake/ledger/",
+            "Schema":{"Type":"struct","SchemaId":0,"IdentifierFieldIds":[2,1,8,7],"Fields":fields},
+            "PartitionSpec":{"SpecId":0,"Fields":[{"SourceId":29,"Transform":"identity","Name":"date","FieldId":1000}]}
+        }}}})).await;
+    let mut config = WireServer::stream_config("ledger", 0, 300);
+    config["IcebergDestinationConfiguration"]["DestinationTableConfigurationList"][0]
+        ["DestinationTableName"] = json!("ledger");
+    wire.call("Firehose_20150804.CreateDeliveryStream", config)
+        .await;
+    let record = columns
+        .iter()
+        .map(|(name, kind)| {
+            let value = match *kind {
+                "int" | "long" => json!(42),
+                "date" => json!("2026-11-26"),
+                "timestamp" => json!("2026-11-26T12:34:56Z"),
+                "string" => json!(format!("value_{name}")),
+                _ => unreachable!(),
+            };
+            (name.to_string(), value)
+        })
+        .collect::<serde_json::Map<_, _>>();
+    wire.call("Firehose_20150804.PutRecord", json!({"DeliveryStreamName":"ledger","Record":{
+        "Data":base64::engine::general_purpose::STANDARD.encode(Value::Object(record).to_string())
+    }})).await;
+    wire.drain_delete("ledger").await;
+    let id = wire.call("AmazonAthena.StartQueryExecution", json!({
+        "QueryString":"SELECT * FROM lake.ledger", "QueryExecutionContext":{"Database":"lake"},
+        "ResultConfiguration":{"OutputLocation":"s3://ack-loss-lake/results/"}
+    })).await["QueryExecutionId"].as_str().unwrap().to_owned();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let execution = wire
+                .call(
+                    "AmazonAthena.GetQueryExecution",
+                    json!({"QueryExecutionId":id}),
+                )
+                .await;
+            match execution["QueryExecution"]["Status"]["State"]
+                .as_str()
+                .unwrap()
+            {
+                "SUCCEEDED" => break,
+                "FAILED" | "CANCELLED" => panic!("ledger query failed: {execution}"),
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let result = wire
+        .call(
+            "AmazonAthena.GetQueryResults",
+            json!({"QueryExecutionId":id}),
+        )
+        .await;
+    let info = result["ResultSet"]["ResultSetMetadata"]["ColumnInfo"]
+        .as_array()
+        .unwrap();
+    assert_eq!(info.len(), 33);
+    for (column, (name, _)) in info.iter().zip(&columns) {
+        assert_eq!(column["Name"], *name);
+    }
+    let rows = result["ResultSet"]["Rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "one header and one committed record");
+    let data = rows[1]["Data"].as_array().unwrap();
+    assert_eq!(data.len(), 33);
+    for (value, (name, kind)) in data.iter().zip(&columns) {
+        let expected = match *kind {
+            "int" | "long" => "42".to_owned(),
+            "date" => "2026-11-26".to_owned(),
+            "timestamp" => "2026-11-26T12:34:56Z".to_owned(),
+            "string" => format!("value_{name}"),
+            _ => unreachable!(),
+        };
+        assert_eq!(value["VarCharValue"], expected, "column {name}");
+    }
+    wire.stop().await;
+}
+
+#[tokio::test]
+async fn http_iceberg_schema_width_bounds_return_specific_errors() {
+    let fixture = Fixture::new().await;
+    let wire = WireServer::start(fixture.registry.clone()).await;
+    let table = wire.table().await;
+    let mut metadata: Value = serde_json::from_slice(&wire.get(pointer(&table)).await).unwrap();
+    let max = crate::iceberg::MAX_SCHEMA_FIELDS;
+    for count in [0, 32, 33, max, max + 1] {
+        metadata["schemas"][0]["fields"] = (1..=count)
+            .map(|id| json!({"id":id,"name":format!("column_{id}"),"type":"string","required":false}))
+            .collect::<Vec<_>>().into();
+        metadata["last-column-id"] = json!(count);
+        fixture.replace_metadata(&metadata).await;
+        let name = format!("width-{count}");
+        let (status, result) = wire
+            .send(
+                "Firehose_20150804.CreateDeliveryStream",
+                WireServer::stream_config(&name, 0, 300),
+            )
+            .await;
+        if count == 0 || count > max {
+            assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{result}");
+            assert_eq!(result["__type"], "InvalidArgumentException");
+            assert_eq!(result["message"], format!(
+                "Local Iceberg writer supports between 1 and {max} columns; table schema has {count}"
+            ));
+            let (_, missing) = wire
+                .send(
+                    "Firehose_20150804.DescribeDeliveryStream",
+                    json!({"DeliveryStreamName":name}),
+                )
+                .await;
+            assert_eq!(missing["__type"], "ResourceNotFoundException");
+        } else {
+            assert!(status.is_success(), "{count}: {result}");
+            wire.drain_delete(&name).await;
+        }
+    }
+    wire.stop().await;
+}
+
 struct HoldFailure {
     inner: Arc<dyn NativeHandler>,
     ready: Notify,

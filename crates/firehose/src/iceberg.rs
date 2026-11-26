@@ -35,6 +35,8 @@ const COMMITTED_TOKENS: &str = "locallycloud.firehose.committed-batch-tokens";
 const MAX_REPLAY_TOKENS: usize = 256;
 const MERGE_MANIFEST_COUNT: usize = 16;
 const MAX_COMPACTED_FILES: usize = 4096;
+/// Local bound on flat writer schemas, independent of AWS service quotas.
+pub(super) const MAX_SCHEMA_FIELDS: usize = 1000;
 
 // Only opted-in maintenance rewrites current manifests; historical objects remain immutable.
 async fn compacted_entries(
@@ -127,6 +129,7 @@ pub(super) struct Context<'a> {
 #[derive(Debug)]
 pub(super) enum Error {
     Unsupported,
+    SchemaFieldCount(usize),
     Transient,
     NoSuchTable,
     GlueAccessDenied,
@@ -636,8 +639,8 @@ fn validate_metadata(raw: &Value, metadata: &TableMetadata, bucket: &str) -> Res
     }
     partition_column(raw)?;
     let fields = schema_fields(raw)?;
-    if fields.is_empty() || fields.len() > 32 {
-        return Err(Error::Unsupported);
+    if fields.is_empty() || fields.len() > MAX_SCHEMA_FIELDS {
+        return Err(Error::SchemaFieldCount(fields.len()));
     }
     for field in fields {
         if field.get("initial-default").is_some_and(|v| !v.is_null())
@@ -1368,5 +1371,32 @@ mod tests {
         assert!(s3_uri("s3://lake/table/metadata.json", "lake").is_ok());
         assert!(s3_uri("s3://other/table/metadata.json", "lake").is_err());
         assert!(s3_uri("s3://lake-other/table/metadata.json", "lake").is_err());
+    }
+
+    #[test]
+    fn parquet_writer_preserves_the_last_column_at_the_schema_limit() {
+        use super::{parquet_rows, MAX_SCHEMA_FIELDS};
+        use bytes::Bytes;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::record::RowAccessor;
+        use serde_json::json;
+
+        let fields = (1..=MAX_SCHEMA_FIELDS)
+            .map(|id| json!({"id":id,"name":format!("column_{id}"),"type":"string","required":false}))
+            .collect::<Vec<_>>();
+        let record = json!({format!("column_{MAX_SCHEMA_FIELDS}"):"last"});
+        let parquet = parquet_rows(&[record.to_string().into_bytes()], &fields).unwrap();
+        let reader = SerializedFileReader::new(Bytes::from(parquet)).unwrap();
+        assert_eq!(
+            reader
+                .metadata()
+                .file_metadata()
+                .schema_descr()
+                .num_columns(),
+            MAX_SCHEMA_FIELDS
+        );
+        let row = reader.get_row_iter(None).unwrap().next().unwrap().unwrap();
+        assert_eq!(row.len(), MAX_SCHEMA_FIELDS);
+        assert_eq!(row.get_string(MAX_SCHEMA_FIELDS - 1).unwrap(), "last");
     }
 }

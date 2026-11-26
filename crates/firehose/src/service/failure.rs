@@ -91,7 +91,9 @@ impl From<iceberg::Error> for FailureCode {
             iceberg::Error::NoSuchTable => Self::NoSuchTable,
             iceberg::Error::GlueAccessDenied => Self::GlueAccessDenied,
             iceberg::Error::S3AccessDenied => Self::S3AccessDenied,
-            iceberg::Error::Unsupported | iceberg::Error::Transient => Self::InternalError,
+            iceberg::Error::Unsupported
+            | iceberg::Error::SchemaFieldCount(_)
+            | iceberg::Error::Transient => Self::InternalError,
         }
     }
 }

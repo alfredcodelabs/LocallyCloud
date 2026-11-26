@@ -515,6 +515,10 @@ impl FirehoseHandler {
             )
             .await
             .map_err(|error| match error {
+                iceberg::Error::SchemaFieldCount(count) => FirehoseError::InvalidArgument(format!(
+                    "Local Iceberg writer supports between 1 and {} columns; table schema has {count}",
+                    iceberg::MAX_SCHEMA_FIELDS
+                )),
                 iceberg::Error::Unsupported | iceberg::Error::NoSuchTable => {
                     FirehoseError::InvalidArgument(
                         "Iceberg table metadata is unsupported or unavailable".into(),
