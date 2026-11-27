@@ -193,10 +193,11 @@ These survive a restart with the same database and master key:
 - RDS instances, clusters, and snapshots, stored with their PostgreSQL data directories.
 - Glue catalog databases and tables.
 - ECR repositories and stored images, EC2/VPC topology, ECS clusters/task definitions/services, and ALB configuration.
+- WAF v2 IP sets, web ACLs, and their API Gateway stage associations, so a protected stage stays protected.
 
 Interrupted Step Functions executions become `ABORTED`; they are not automatically replayed. ECS desired services reconcile with new processes and rebuilt network leases; interrupted standalone tasks are not replayed. EC2 instances that were not terminated restore as stopped, retaining their configured primary ENI and private IP. Use `StartInstances` with one instance ID per request to start them explicitly; `StopInstances` is not implemented. ALB listeners and target health are rebuilt.
 
-Cognito user pools, Route 53, CloudFront, WAF v2, X-Ray, Athena, and ARC topology
+Cognito user pools, Route 53, CloudFront, X-Ray, Athena, and ARC topology
 and routing controls remain process-local. CloudTrail event history and its
 undelivered event queue also remain in memory. Recreate or reconcile these after
 a restart before using resources that depend on them. A restored Region Switch
@@ -216,6 +217,16 @@ before upgrading: older binaries cannot read the upgraded execution format.
 Updated ECR repository metadata also uses a new authenticated format. Legacy
 repositories restore automatically; older binaries cannot read records written
 by the updated emulator and cannot silently ignore their repository policies.
+
+S3 object files and ECR layers live beside the database in
+`<state-db>.s3-blobs-v2/` and `<state-db>.ecr-blobs-v1/`. For a consistent backup,
+stop the emulator and copy the state directory with the original master key.
+Include the RDS and ExtendDB data directories for the services you use, including
+any paths outside that directory.
+
+New ECR layers are encrypted files. Layers pushed by earlier versions stay in the
+database and remain readable; older binaries cannot read layers pushed by the
+updated emulator.
 
 ### How can I tell whether the server is reachable?
 

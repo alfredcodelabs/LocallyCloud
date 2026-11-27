@@ -85,7 +85,7 @@ They do not fall back to the unqualified function or silently widen a grant.
 Tags apply to an unqualified function ARN. Qualified tag mutations return an
 invalid-parameter error; listing tags through a version or alias ARN is unsupported.
 
-### EventBridge and ECR authorization
+### EventBridge authorization
 
 In strict mode, EventBridge applies supported event-bus policies to `PutEvents`.
 Caller-published sources beginning with `aws.` fail per entry; the verified native
@@ -99,6 +99,8 @@ API destinations do not follow redirects, including OAuth token endpoint redirec
 Destination requests time out after five seconds. Delivery retries `401`, `407`,
 `409`, `429` and `5xx`; other `3xx` and `4xx` responses are terminal.
 
+### ECR authorization and upload limits
+
 ECR registry tokens retain their issuing identity. Registry operations recheck
 repository permissions, identity denies, boundaries and session limits. Repository
 policy APIs support the shared policy evaluator. As a conservative limitation, a
@@ -107,7 +109,31 @@ longer be resolved, even before the token's advertised twelve-hour expiration.
 Aborting a registry upload has no mapped IAM operation and is unsupported in strict
 mode. These limits prevent a token from bypassing permissions.
 
+Each layer is limited to 52,000 MiB. Pending uploads also share local safeguards of
+64 GiB of layer content and 256 sessions across all accounts, regions and repositories,
+with at most 32 sessions per repository. Completed blobs do not count toward this
+pending-upload budget.
+
+Starting or continuing an upload reclaims sessions idle for an hour; a stalled body
+also times out after an hour. Capacity rejections return registry
+`429 TOOMANYREQUESTS` and roll back that request's bytes. Retry after other uploads
+finish or expired sessions are reclaimed.
+
+### WAF v2
+
+Supported control-plane operations enforce strict IAM. IP sets, web ACLs and their
+API Gateway stage associations survive restarts.
+
+`Rules` is optional on `CreateWebACL` and `UpdateWebACL`. An update replaces the rule
+list; omitting `Rules` clears it.
+
 ### CloudFormation
+
+Termination protection, stack policies, retention retries, scoped exports/imports,
+parameter constraints and lifecycle request tokens are persisted. Supported read
+operations paginate and validate their cursors. See the
+[CloudFormation AWS alignment backlog](CLOUDFORMATION_AWS_ALIGNMENT.md) for tested
+behavior and remaining native limits.
 
 Supports Lambda `Architectures`, [logging](LAMBDA.md#logging), Lambda-backed custom
 resources, rollback, live resource progress and paginated `ListChangeSets`.
@@ -115,7 +141,29 @@ Install custom-resource runtimes before deployment; missing callbacks wait until
 `ServiceTimeout`.
 
 IAM role creation forwards `PermissionsBoundary` and `Tags` in the same authorized
-`CreateRole` call. Updating either property on an existing role is currently rejected.
+`CreateRole` call. Updates change the boundary, tags, description and maximum
+session duration in place; a failed step reverts the steps already applied.
+
+Changing a create-only property (for example a queue name or a role path) replaces
+the resource. The previous resource is deleted only after the update succeeds, so a
+rollback keeps it and its data. A custom name that stays the same cannot be replaced.
+See the [resource update matrix](CLOUDFORMATION_AWS_ALIGNMENT.md#resource-update-matrix).
+
+Firehose Iceberg `BufferingHints` can be updated in place through CloudFormation
+or `UpdateDestination`. The API checks and increments the persisted stream version;
+omitted destination settings, buffered records and delivery retries are preserved.
+Other Firehose destination updates remain unsupported.
+
+`ContinueUpdateRollback` retries persisted resource compensation after
+`UPDATE_ROLLBACK_FAILED`, including after a restart. Legacy Iceberg buffer
+rollbacks can recover their prior configuration from the stack template and
+Firehose readback. `ResourcesToSkip` accepts only resources whose rollback failed.
+`RollbackStack` returns a stack that failed without rollback to its last stable
+template, or deletes the resources of a failed creation. `CancelUpdateStack` stops a
+running update at the next resource and rolls it back.
+
+Stack timeouts, notification ARNs and rollback triggers are rejected with
+`UnsupportedOperation` instead of being ignored.
 
 A stack's `RoleARN` is persisted and used for creation, updates and deletion.
 Assigning a role requires `iam:PassRole` and trust for `cloudformation.amazonaws.com`.
@@ -126,8 +174,15 @@ activating a role that earlier versions ignored.
 
 `Code.ZipFile` accepts Node.js/Python source in `index.js`/`index.py`, with an
 `index.<export>` handler. Source and ZIP are each limited to 4 MiB;
-`cfn-response` is not bundled. Historical change-set execution status is inferred
-from the current stack state.
+`cfn-response` is not bundled. A change set keeps its execution outcome after later
+updates; executing one deletes the stack's other change sets, and a change set
+created before a later update is `OBSOLETE` and cannot run.
+
+### Firehose Iceberg schemas
+
+The local Iceberg writer accepts 1–1,000 flat columns. Empty or wider schemas fail
+`CreateDeliveryStream` with `InvalidArgumentException`; the message includes the
+supported range and actual column count. This is a local safety bound, not an AWS quota.
 
 ### Athena and DuckDB
 

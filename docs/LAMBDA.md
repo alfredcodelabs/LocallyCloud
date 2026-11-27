@@ -58,6 +58,36 @@ host certificate trust is unchanged. Custom CA paths must be absolute guest
 paths. The isolated non-VPC path exposes the local AWS endpoint, not general
 outbound Internet access.
 
+## Container image functions
+
+Functions with `PackageType=Image` run images pushed to the local ECR. Build them
+`FROM public.ecr.aws/lambda/<runtime>` or with the Lambda Runtime Interface Client.
+No runtime pack is needed, and nothing is downloaded at creation or invocation.
+
+```sh
+aws ecr create-repository --repository-name app
+aws ecr get-login-password | docker login -u AWS --password-stdin 127.0.0.1:4566
+docker build --provenance=false -t 127.0.0.1:4566/app:v1 .
+docker push 127.0.0.1:4566/app:v1
+aws lambda create-function --function-name app --package-type Image \
+  --code ImageUri=000000000000.dkr.ecr.us-east-1.localhost:4566/app:v1 \
+  --role arn:aws:iam::000000000000:role/lambda
+```
+
+- In permissive IAM mode any credentials work, including `test`/`test`. Docker reaches
+  `127.0.0.1` over HTTPS without installing the local CA.
+- Push a single-platform manifest (`--provenance=false`); an image index is rejected.
+- Supports `ImageConfig` (`EntryPoint`, `Command`, `WorkingDirectory`) and
+  `UpdateFunctionCode --image-uri`. The function is `Active` after creation; the first
+  cold start unpacks the image once and later starts reuse it.
+- The image architecture must match the function and the host CPU. The image needs
+  `/bin/bash`.
+- Use the Lambda API or the CLI. CloudFormation, SAM and Terraform support for
+  `PackageType: Image` is not available yet.
+
+See [ECR upload limits](SERVICES.md#ecr-authorization-and-upload-limits) for pending
+upload capacity and session expiry.
+
 ## Logging
 
 Lambda APIs and CloudFormation accept `LoggingConfig`: `LogGroup` defaults to
