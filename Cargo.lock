@@ -3142,7 +3142,11 @@ dependencies = [
  "base64 0.22.1",
  "http",
  "locallycloud-core",
+ "locallycloud-state",
+ "rusqlite",
+ "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 

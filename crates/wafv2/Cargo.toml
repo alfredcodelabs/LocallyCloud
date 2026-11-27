@@ -9,6 +9,10 @@ description = "Partial native AWS WAFv2 REGIONAL control plane and request evalu
 
 [dependencies]
 locallycloud-core.workspace = true
+locallycloud-state.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+tokio.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true

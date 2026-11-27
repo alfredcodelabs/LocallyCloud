@@ -858,7 +858,14 @@ impl InternalDispatcher {
         // Rejected requests retain the configured/scoped audit account and never reach a handler.
         let account_id = admitted_account.unwrap_or(scope_account);
         let response = if signature_rejected {
-            invalid_signature(request_id, protocol)
+            rejected_credentials(
+                evaluator.as_deref(),
+                decision.service_name.as_str(),
+                headers,
+                uri,
+                request_id,
+                protocol,
+            )
         } else {
             match decision.disposition {
                 RouteDisposition::ProxiedToLegacy => {
@@ -1248,6 +1255,76 @@ fn credential_account(
         .ok()
         .flatten()
         .filter(|account| account.len() == 12 && account.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+const SIGNATURE_MISMATCH_MESSAGE: &str = "The request signature we calculated does not match the signature you provided. Check your AWS Secret Access Key and signing method. Consult the service documentation for details.";
+
+fn rejected_credentials(
+    evaluator: Option<&dyn authorization::AuthorizationEvaluator>,
+    service: &str,
+    headers: &HeaderMap,
+    uri: &Uri,
+    request_id: &str,
+    protocol: AwsProtocol,
+) -> Response {
+    use authorization::CredentialFailure;
+    let key = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(RequestIdentity::access_key_from_authorization)
+        .or_else(|| sigv4::query_access_key(uri));
+    let token = headers
+        .get("x-amz-security-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| sigv4::query_security_token(uri));
+    let failure = evaluator
+        .and_then(|evaluator| evaluator.credential_failure(key.as_deref()?, token.as_deref()));
+    let (code, message, status) = match (service, failure) {
+        ("sts", Some(failure)) => (
+            "InvalidClientTokenId",
+            match failure {
+                CredentialFailure::UnknownAccessKey => {
+                    "The security token included in the request is invalid."
+                }
+                CredentialFailure::InvalidToken => {
+                    "The security token included in the request is invalid"
+                }
+            },
+            403,
+        ),
+        ("dynamodb" | "streams.dynamodb", Some(failure)) => (
+            "UnrecognizedClientException",
+            match failure {
+                CredentialFailure::UnknownAccessKey => {
+                    "The security token included in the request is invalid."
+                }
+                CredentialFailure::InvalidToken => {
+                    "The security token included in the request is invalid"
+                }
+            },
+            400,
+        ),
+        ("s3", Some(CredentialFailure::UnknownAccessKey)) => (
+            "InvalidAccessKeyId",
+            "The AWS Access Key Id you provided does not exist in our records.",
+            403,
+        ),
+        ("s3", Some(CredentialFailure::InvalidToken)) => (
+            "InvalidToken",
+            "The provided token is malformed or otherwise invalid.",
+            400,
+        ),
+        ("dynamodb" | "streams.dynamodb",None) if key.is_some() => ("InvalidSignatureException",SIGNATURE_MISMATCH_MESSAGE,400),
+        ("sts",None) if key.is_some() => ("SignatureDoesNotMatch",SIGNATURE_MISMATCH_MESSAGE,403),
+        ("s3",None) if key.is_some() => ("SignatureDoesNotMatch","The request signature we calculated does not match the signature you provided. Check your key and signing method.",403),
+        _ => return invalid_signature(request_id, protocol),
+    };
+    render(
+        AwsError::new(code, message, status)
+            .with_request_id(request_id.to_owned())
+            .render(protocol),
+    )
 }
 
 fn invalid_signature(request_id: &str, protocol: AwsProtocol) -> Response {
@@ -1713,6 +1790,95 @@ mod tests {
             403,
             "WebSocket management requires a verified caller"
         );
+    }
+
+    #[tokio::test]
+    async fn credential_failures_use_the_measured_aws_service_codes_and_statuses() {
+        use authorization::{
+            AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, CredentialFailure,
+        };
+        struct Reject(Option<CredentialFailure>);
+        impl AuthorizationEvaluator for Reject {
+            fn authorize(&self, _request: AuthorizationRequest) -> Result<(), AuthorizationError> {
+                Err(AuthorizationError::Denied)
+            }
+            fn credential_failure(
+                &self,
+                _key: &str,
+                _token: Option<&str>,
+            ) -> Option<CredentialFailure> {
+                self.0
+            }
+        }
+        for (service, protocol, expected) in [
+            (
+                "sts",
+                AwsProtocol::Query,
+                [
+                    (
+                        Some(CredentialFailure::UnknownAccessKey),
+                        "InvalidClientTokenId",
+                        403,
+                    ),
+                    (
+                        Some(CredentialFailure::InvalidToken),
+                        "InvalidClientTokenId",
+                        403,
+                    ),
+                    (None, "SignatureDoesNotMatch", 403),
+                ],
+            ),
+            (
+                "dynamodb",
+                AwsProtocol::Json10,
+                [
+                    (
+                        Some(CredentialFailure::UnknownAccessKey),
+                        "UnrecognizedClientException",
+                        400,
+                    ),
+                    (
+                        Some(CredentialFailure::InvalidToken),
+                        "UnrecognizedClientException",
+                        400,
+                    ),
+                    (None, "InvalidSignatureException", 400),
+                ],
+            ),
+            (
+                "s3",
+                AwsProtocol::RestXml,
+                [
+                    (
+                        Some(CredentialFailure::UnknownAccessKey),
+                        "InvalidAccessKeyId",
+                        403,
+                    ),
+                    (Some(CredentialFailure::InvalidToken), "InvalidToken", 400),
+                    (None, "SignatureDoesNotMatch", 403),
+                ],
+            ),
+        ] {
+            for (failure, code, status) in expected {
+                let headers = [(http::header::AUTHORIZATION, auth(service).parse().unwrap())]
+                    .into_iter()
+                    .collect();
+                let response = rejected_credentials(
+                    Some(&Reject(failure)),
+                    service,
+                    &headers,
+                    &"/".parse().unwrap(),
+                    "contract",
+                    protocol,
+                );
+                assert_eq!(response.status(), status);
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8(bytes.to_vec()).unwrap();
+                assert!(body.contains(code), "{body}");
+            }
+        }
     }
 
     #[tokio::test]

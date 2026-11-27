@@ -69,6 +69,9 @@ impl ApiGatewayWafBinding {
 
 impl StageResolver for ApiGatewayWafBinding {
     fn stage_exists(&self, account_id: &str, region: &str, stage_arn: &str) -> bool {
+        let Ok(_configuration) = self.handler.configuration_gate.try_read() else {
+            return false;
+        };
         let prefix = format!("arn:aws:apigateway:{region}::/restapis/");
         let Some((api_id, stage)) = stage_arn
             .strip_prefix(&prefix)
@@ -93,6 +96,80 @@ impl StageResolver for ApiGatewayWafBinding {
 }
 
 impl ApiGwHandler {
+    async fn detach_stage_binding(
+        &self,
+        request: &ServiceRequest,
+        arn: &str,
+    ) -> Result<(), ApiGwError> {
+        let evaluator = {
+            let binding = self
+                .waf
+                .read()
+                .map_err(|_| ApiGwError::Internal("WAF evaluator unavailable".into()))?;
+            binding
+                .as_ref()
+                .map(|evaluator| {
+                    evaluator
+                        .upgrade()
+                        .ok_or_else(|| ApiGwError::Internal("WAF evaluator unavailable".into()))
+                })
+                .transpose()?
+        };
+        if let Some(evaluator) = evaluator {
+            evaluator
+                .detach_stage(&request.account_id, &request.region, arn)
+                .await
+                .map_err(|_| ApiGwError::Internal("WAF association cleanup failed".into()))?;
+        }
+        Ok(())
+    }
+
+    async fn new_stage_arn(
+        &self,
+        request: &ServiceRequest,
+        segments: &[&str],
+        body: &Value,
+    ) -> Option<String> {
+        if request.method != Method::POST {
+            return None;
+        }
+        let ["restapis", api_id, "stages" | "deployments"] = segments else {
+            return None;
+        };
+        let stage = body
+            .get("stageName")?
+            .as_str()
+            .filter(|name| !name.is_empty())?;
+        let api = self
+            .store
+            .rest(&request.account_id, &request.region, api_id)?;
+        let exists = api.read().await.stages.contains_key(stage);
+        (!exists).then(|| {
+            format!(
+                "arn:aws:apigateway:{}::/restapis/{api_id}/stages/{stage}",
+                request.region
+            )
+        })
+    }
+
+    async fn detach_deleted_stage(
+        &self,
+        request: &ServiceRequest,
+        segments: &[&str],
+    ) -> Result<(), ApiGwError> {
+        if request.method != Method::DELETE {
+            return Ok(());
+        }
+        let ["restapis", api_id, "stages", stage] = segments else {
+            return Ok(());
+        };
+        let arn = format!(
+            "arn:aws:apigateway:{}::/restapis/{api_id}/stages/{stage}",
+            request.region
+        );
+        self.detach_stage_binding(request, &arn).await
+    }
+
     fn authorize_roles(
         &self,
         request: &ServiceRequest,
@@ -1374,6 +1451,13 @@ impl ApiGwHandler {
                 .map(|transaction| &transaction.staged)
                 .unwrap_or(&self.domains),
         };
+        // An interrupted deletion can leave an orphan association. Remove it while
+        // the old stage is absent, before making a replacement with the same name visible.
+        if let Some(arn) = self.new_stage_arn(&request, &segs, &body).await {
+            if let Err(error) = self.detach_stage_binding(&request, &arn).await {
+                return error.into_response(&request.request_id, None);
+            }
+        }
         let (operation, result) = self
             .route(&request.method, &segs, request.uri.query(), &ctx, &body)
             .await;
@@ -1407,6 +1491,10 @@ impl ApiGwHandler {
                             return error.into_response(&request.request_id, operation);
                         }
                     }
+                }
+                // A failed API Gateway commit must leave the existing stage protected.
+                if let Err(error) = self.detach_deleted_stage(&request, &segs).await {
+                    return error.into_response(&request.request_id, operation);
                 }
                 json_response(status, value)
             }
@@ -2310,10 +2398,181 @@ mod tests {
         (status, value)
     }
 
+    struct DetachFault {
+        inner: Arc<locallycloud_wafv2::WafHandler>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait]
+    impl WafEvaluator for DetachFault {
+        fn evaluate(
+            &self,
+            request: &locallycloud_wafv2::WafRequest<'_>,
+        ) -> Result<locallycloud_wafv2::WafDecision, locallycloud_wafv2::WafEvaluationError>
+        {
+            self.inner.evaluate(request)
+        }
+        async fn detach_stage(
+            &self,
+            account: &str,
+            region: &str,
+            arn: &str,
+        ) -> Result<(), locallycloud_wafv2::WafEvaluationError> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(locallycloud_wafv2::WafEvaluationError::StateUnavailable);
+            }
+            self.inner.detach_stage(account, region, arn).await
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_stage_commit_keeps_protection_and_failed_detach_is_cleaned_before_name_reuse() {
+        use super::aws_proxy_e2e::waf_call;
+        use locallycloud_wafv2::{WafDecision, WafRequest};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.kiro/localcloud-tmp/waf-stage-recovery")
+            .join(uuid::Uuid::new_v4().to_string());
+        let db = Arc::new(locallycloud_state::StateDb::open(root.join("state.sqlite3")).unwrap());
+        let mut handler = test_handler(Weak::new());
+        let persistence = crate::store::Persistence::new(
+            db.clone(),
+            locallycloud_state::StateCipher::with_key(&[7; 32]),
+        )
+        .unwrap();
+        persistence.restore(&handler.store).unwrap();
+        handler.persistence = Some(persistence);
+        let handler = Arc::new(handler);
+        let binding = ApiGatewayWafBinding {
+            handler: handler.clone(),
+        };
+        let waf =
+            locallycloud_wafv2::WafHandler::new_with_stage_resolver(Arc::new(binding.clone()));
+        let fault = Arc::new(DetachFault {
+            inner: waf.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        binding.set_waf_evaluator(fault.clone());
+        let (_, api) = call(
+            &handler,
+            Method::POST,
+            "/restapis",
+            json!({"name":"stage-recovery"}),
+        )
+        .await;
+        let id = api["id"].as_str().unwrap();
+        let (_, deployment) = call(
+            &handler,
+            Method::POST,
+            &format!("/restapis/{id}/deployments"),
+            json!({"stageName":"prod"}),
+        )
+        .await;
+        let stage_path = format!("/restapis/{id}/stages/prod");
+        let stage_arn = format!("arn:aws:apigateway:us-east-1::/restapis/{id}/stages/prod");
+        let acl=waf_call(&waf,"CreateWebACL",json!({"Name":"protected","Scope":"REGIONAL","DefaultAction":{"Block":{}},"Rules":[],"VisibilityConfig":{"CloudWatchMetricsEnabled":false,"SampledRequestsEnabled":false,"MetricName":"recovery"}})).await;
+        waf_call(
+            &waf,
+            "AssociateWebACL",
+            json!({"WebACLArn":acl["Summary"]["ARN"],"ResourceArn":stage_arn}),
+        )
+        .await;
+        let headers = HeaderMap::new();
+        let evaluation = WafRequest {
+            account_id: "000000000000",
+            region: "us-east-1",
+            resource_arn: &stage_arn,
+            source_ip: "127.0.0.1",
+            method: "GET",
+            uri_path: "/",
+            headers: &headers,
+        };
+        db.connection().unwrap().execute_batch("CREATE TRIGGER fail_stage_commit BEFORE UPDATE ON apigateway_scopes BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+        assert_eq!(
+            call(&handler, Method::DELETE, &stage_path, Value::Null)
+                .await
+                .0,
+            500
+        );
+        assert_eq!(
+            call(&handler, Method::GET, &stage_path, Value::Null)
+                .await
+                .0,
+            200
+        );
+        assert_eq!(waf.evaluate(&evaluation), Ok(WafDecision::Block));
+        db.connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_stage_commit")
+            .unwrap();
+        fault.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            call(&handler, Method::DELETE, &stage_path, Value::Null)
+                .await
+                .0,
+            500
+        );
+        assert_eq!(
+            call(&handler, Method::GET, &stage_path, Value::Null)
+                .await
+                .0,
+            404
+        );
+        let create = json!({"stageName":"prod","deploymentId":deployment["id"]});
+        assert_eq!(
+            call(
+                &handler,
+                Method::POST,
+                &format!("/restapis/{id}/stages"),
+                create.clone()
+            )
+            .await
+            .0,
+            500
+        );
+        assert_eq!(
+            call(&handler, Method::GET, &stage_path, Value::Null)
+                .await
+                .0,
+            404
+        );
+        fault.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            call(
+                &handler,
+                Method::POST,
+                &format!("/restapis/{id}/stages"),
+                create
+            )
+            .await
+            .0,
+            201
+        );
+        assert_eq!(waf.evaluate(&evaluation), Ok(WafDecision::Unassociated));
+        waf_call(
+            &waf,
+            "AssociateWebACL",
+            json!({"WebACLArn":acl["Summary"]["ARN"],"ResourceArn":stage_arn}),
+        )
+        .await;
+        assert_eq!(
+            call(
+                &handler,
+                Method::POST,
+                &format!("/restapis/{id}/deployments"),
+                json!({"stageName":"prod"})
+            )
+            .await
+            .0,
+            201
+        );
+        assert_eq!(waf.evaluate(&evaluation), Ok(WafDecision::Block));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     struct PeerProbe(std::sync::Mutex<Vec<(String, bool)>>);
 
+    #[async_trait]
     impl WafEvaluator for PeerProbe {
-        fn detach_stage(
+        async fn detach_stage(
             &self,
             _account_id: &str,
             _region: &str,
@@ -3854,7 +4113,11 @@ mod aws_proxy_e2e {
         }
     }
 
-    async fn waf_call(waf: &locallycloud_wafv2::WafHandler, operation: &str, body: Value) -> Value {
+    pub(super) async fn waf_call(
+        waf: &locallycloud_wafv2::WafHandler,
+        operation: &str,
+        body: Value,
+    ) -> Value {
         let mut headers = HeaderMap::new();
         headers.insert(
             "content-type",

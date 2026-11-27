@@ -950,8 +950,15 @@ async fn main() {
     };
     gateway_waf.set_cognito_jwks(cognito);
     locallycloud_cloudfront::register(&registry);
-    let waf =
-        locallycloud_wafv2::WafHandler::new_with_stage_resolver(Arc::new(gateway_waf.clone()));
+    let waf = {
+        let state = state.clone();
+        let resolver = Arc::new(gateway_waf.clone());
+        let registry = Arc::downgrade(&registry);
+        initialize_persistent_service("wafv2", move || {
+            locallycloud_wafv2::WafHandler::with_state(state, resolver, registry)
+        })
+        .await
+    };
     gateway_waf.set_waf_evaluator(waf.clone());
     registry.register_native(
         ServiceName::new("wafv2"),

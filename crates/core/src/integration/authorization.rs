@@ -108,6 +108,13 @@ pub enum ResourcePolicyError {
     Unsupported(String),
 }
 
+/// Classify a rejected request without returning any signing material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialFailure {
+    UnknownAccessKey,
+    InvalidToken,
+}
+
 pub trait AuthorizationEvaluator: Send + Sync {
     /// Filter access through this endpoint document alone, independent of identity grants.
     fn evaluate_endpoint_policy(
@@ -216,6 +223,14 @@ pub trait AuthorizationEvaluator: Send + Sync {
         _access_key_id: &str,
     ) -> Result<Option<String>, AuthorizationError> {
         Ok(None)
+    }
+
+    fn credential_failure(
+        &self,
+        _access_key: &str,
+        _session_token: Option<&str>,
+    ) -> Option<CredentialFailure> {
+        None
     }
 
     /// Verify a request using an active, account-scoped key without exposing secret material.

@@ -37,6 +37,10 @@ fn parameters(uri: &Uri) -> Option<BTreeMap<String, String>> {
     Some(parameters)
 }
 
+pub fn query_security_token(uri: &Uri) -> Option<String> {
+    parameters(uri)?.remove("X-Amz-Security-Token")
+}
+
 pub fn query_access_key(uri: &Uri) -> Option<String> {
     let params = parameters(uri)?;
     let credential = params.get("X-Amz-Credential")?;

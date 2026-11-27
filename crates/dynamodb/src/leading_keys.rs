@@ -92,6 +92,7 @@ pub(crate) async fn values(
     body: &Value,
     action: &str,
     table: &str,
+    parsed: Option<&crate::partiql::Authorization>,
 ) -> Result<Vec<String>, DdbError> {
     let Some(source) = source(op) else {
         return Ok(Vec::new());
@@ -103,7 +104,9 @@ pub(crate) async fn values(
     let partition = keys.partition_key(request, table, index).await?;
     let values = match source {
         Source::Query => vec![crate::ops::query_partition_value(body, &partition)?],
-        Source::PartiQl => crate::partiql::leading_key_values(op, body, action, table, &partition)?,
+        Source::PartiQl => parsed
+            .ok_or_else(|| DdbError::Internal("PartiQL authorization was not prepared".into()))?
+            .leading_key_values(action, table, &partition)?,
         Source::Single => vec![key_value(body, key_member(op), &partition)?],
         Source::BatchGet => field(body, "RequestItems")?
             .get(table)

@@ -281,8 +281,9 @@ async fn strict_iam_dashboard_reads_are_signed_audited_and_bounded() {
         &[],
     )
     .await;
-    assert_eq!(status, 403, "{body}");
-    assert!(body.contains("SignatureDoesNotMatch"), "{body}");
+    // DynamoDB reports a wrong secret as `InvalidSignatureException` 400, as in AWS.
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("InvalidSignatureException"), "{body}");
     assert_eq!(recorder.calls.lock().unwrap().len(), 1);
 
     // 5.1: the unsigned `instance` profile gets an actionable error, not an exception.

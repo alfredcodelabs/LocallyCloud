@@ -6,7 +6,7 @@
 mod presign;
 #[cfg(test)]
 mod streaming_tests;
-pub use presign::{presign_s3_put, query_access_key};
+pub use presign::{presign_s3_put, query_access_key, query_security_token};
 
 use hmac::{Hmac, Mac};
 use http::{HeaderMap, Method, Uri};

@@ -16,6 +16,7 @@
 
 use base64::Engine;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 use crate::error::DdbError;
 use crate::ops::{self, Ctx};
@@ -47,7 +48,7 @@ fn bounded_statement(statement: &str) -> Result<&str, DdbError> {
 pub async fn execute_statement(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
     let statement = statement_field(req)?;
     let params = parse_parameters(req)?;
-    let stmt = parse(statement, &params)?;
+    let stmt = parse(statement, params)?;
     run(ctx, stmt, req).await
 }
 
@@ -57,7 +58,7 @@ pub async fn execute_transaction(ctx: &Ctx<'_>, req: &Value) -> Result<Value, Dd
     for entry in statements {
         let statement = statement_field(entry)?;
         let params = parse_parameters(entry)?;
-        actions.push(parse(statement, &params)?.into_transact_action()?);
+        actions.push(parse(statement, params)?.into_transact_action()?);
     }
     let mut transaction = json!({ "TransactItems": actions });
     if let Some(token) = req.get("ClientRequestToken") {
@@ -74,7 +75,7 @@ pub async fn batch_execute_statement(ctx: &Ctx<'_>, req: &Value) -> Result<Value
     for entry in statements {
         let statement = batch_statement(entry)?;
         let params = parse_parameters(entry)?;
-        parsed.push(parse(statement, &params));
+        parsed.push(parse(statement, params));
     }
     let reads = parsed
         .iter()
@@ -223,20 +224,40 @@ async fn batch_select(
     }
 }
 
-fn parse_parameters(req: &Value) -> Result<Vec<Value>, DdbError> {
+// A valid 400KiB attribute fits even with JSON escaping and type descriptors.
+const MAX_PARAMETER_JSON_BYTES: usize = crate::value::MAX_ITEM_SIZE * 16;
+
+struct ParameterBudget(usize);
+impl std::io::Write for ParameterBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("parameter too large"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn parse_parameters(req: &Value) -> Result<&[Value], DdbError> {
     match req.get("Parameters") {
         Some(Value::Array(arr)) => {
             for p in arr {
-                if !p.is_object() {
+                serde_json::to_writer(&mut ParameterBudget(MAX_PARAMETER_JSON_BYTES), p).map_err(
+                    |_| DdbError::Validation("Parameter exceeds the maximum attribute size".into()),
+                )?;
+                if AttributeValue::from_json(p)?.size() > crate::value::MAX_ITEM_SIZE {
                     return Err(DdbError::Validation(
-                        "each Parameter must be an AttributeValue".into(),
+                        "Parameter exceeds the maximum attribute size".into(),
                     ));
                 }
             }
-            Ok(arr.clone())
+            Ok(arr)
         }
         Some(_) => Err(DdbError::Validation("Parameters must be an array".into())),
-        None => Ok(Vec::new()),
+        None => Ok(&[]),
     }
 }
 
@@ -263,17 +284,24 @@ enum Stmt {
     },
 }
 
-/// Parse once for IAM before any statement in a batch can mutate data.
-fn authorization_statements(op: &str, request: &Value) -> Result<Vec<Stmt>, DdbError> {
+/// Parsed once per request and grouped without copying parameter payloads per IAM target.
+pub(crate) struct Authorization {
+    statements: BTreeMap<(String, String), Vec<Stmt>>,
+}
+
+pub(crate) fn prepare_authorization(
+    op: &str,
+    request: &Value,
+) -> Result<Option<Authorization>, DdbError> {
     let entries: Vec<&Value> = match op {
         "ExecuteStatement" => vec![request],
         "ExecuteTransaction" => ops::transact_items(request, "TransactStatements")?
             .iter()
             .collect(),
         "BatchExecuteStatement" => batch_entries(request)?.iter().collect(),
-        _ => return Ok(Vec::new()),
+        _ => return Ok(None),
     };
-    let mut statements = Vec::new();
+    let mut statements = BTreeMap::<_, Vec<_>>::new();
     for entry in entries {
         let statement = if op == "BatchExecuteStatement" {
             batch_statement(entry)?
@@ -281,60 +309,64 @@ fn authorization_statements(op: &str, request: &Value) -> Result<Vec<Stmt>, DdbE
             statement_field(entry)?
         };
         let params = parse_parameters(entry)?;
-        match parse(statement, &params) {
-            Ok(parsed) => statements.push(parsed),
+        match parse(statement, params) {
+            Ok(parsed) => statements
+                .entry((parsed.action().to_string(), parsed.table().to_string()))
+                .or_default()
+                .push(parsed),
             Err(_) if op == "BatchExecuteStatement" => continue,
             Err(error) => return Err(error),
         }
     }
-    Ok(statements)
+    Ok(Some(Authorization { statements }))
 }
 
 pub(crate) fn authorization_targets(
     op: &str,
     request: &Value,
 ) -> Result<Vec<(String, String)>, DdbError> {
-    Ok(authorization_statements(op, request)?
-        .iter()
-        .map(|statement| {
-            (
-                statement.action().to_string(),
-                statement.table().to_string(),
-            )
-        })
-        .collect())
+    Ok(prepare_authorization(op, request)?
+        .map(|parsed| parsed.targets())
+        .unwrap_or_default())
 }
 
-/// Partition values the statements for one `(action, table)` target name. A SELECT without
-/// partition equality is a scan, for which AWS supplies no leading key.
-pub(crate) fn leading_key_values(
-    op: &str,
-    request: &Value,
-    action: &str,
-    table: &str,
-    partition: &str,
-) -> Result<Vec<AttributeValue>, DdbError> {
-    let mut values = Vec::new();
-    for statement in authorization_statements(op, request)? {
-        if statement.action() != action || statement.table() != table {
-            continue;
-        }
-        let value = match &statement {
-            Stmt::Insert { item: key, .. }
-            | Stmt::Delete { key, .. }
-            | Stmt::Update { key, .. } => Some(key.get(partition).ok_or_else(|| {
-                DdbError::Validation("The provided key element does not match the schema".into())
-            })?),
-            Stmt::Select { wheres, .. } => wheres
-                .iter()
-                .find(|(attribute, operator, _)| attribute == partition && operator == "=")
-                .map(|(_, _, value)| value),
-        };
-        if let Some(value) = value {
-            values.push(AttributeValue::from_json(value)?);
-        }
+impl Authorization {
+    pub(crate) fn targets(&self) -> Vec<(String, String)> {
+        self.statements.keys().cloned().collect()
     }
-    Ok(values)
+
+    pub(crate) fn leading_key_values(
+        &self,
+        action: &str,
+        table: &str,
+        partition: &str,
+    ) -> Result<Vec<AttributeValue>, DdbError> {
+        let mut values = Vec::new();
+        for statement in self
+            .statements
+            .get(&(action.to_owned(), table.to_owned()))
+            .into_iter()
+            .flatten()
+        {
+            let value = match statement {
+                Stmt::Insert { item: key, .. }
+                | Stmt::Delete { key, .. }
+                | Stmt::Update { key, .. } => Some(key.get(partition).ok_or_else(|| {
+                    DdbError::Validation(
+                        "The provided key element does not match the schema".into(),
+                    )
+                })?),
+                Stmt::Select { wheres, .. } => wheres
+                    .iter()
+                    .find(|(attribute, operator, _)| attribute == partition && operator == "=")
+                    .map(|(_, _, value)| value),
+            };
+            if let Some(value) = value {
+                values.push(AttributeValue::from_json(value)?);
+            }
+        }
+        Ok(values)
+    }
 }
 
 impl Stmt {
@@ -679,7 +711,12 @@ impl<'a> Parser<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! { static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn parse(statement: &str, params: &[Value]) -> Result<Stmt, DdbError> {
+    #[cfg(test)]
+    PARSED.with(|count| count.set(count.get() + 1));
     let toks = lex(statement)?;
     let mut p = Parser {
         toks,
@@ -876,6 +913,49 @@ fn decode_token(token: &str) -> Result<Value, DdbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authorization_parses_each_statement_once_independent_of_target_count() {
+        let request = json!({"TransactStatements":(0..100).map(|n|json!({"Statement":format!("INSERT INTO table{n} VALUE {{'pk': ?, 'payload': ?}}"),"Parameters":[{"S":"a"},{"S":"x".repeat(4096)}]})).collect::<Vec<_>>()});
+        PARSED.with(|count| count.set(0));
+        let parsed = prepare_authorization("ExecuteTransaction", &request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.targets().len(), 100);
+        for (action, table) in parsed.targets() {
+            assert_eq!(
+                parsed.leading_key_values(&action, &table, "pk").unwrap(),
+                vec![AttributeValue::S("a".into())]
+            );
+        }
+        assert_eq!(PARSED.with(std::cell::Cell::get), 100);
+    }
+
+    #[test]
+    fn parameters_are_borrowed_and_attribute_bounds_precede_sql_parsing() {
+        let small = json!({"Parameters":[{"S":"x".repeat(crate::value::MAX_ITEM_SIZE)}]});
+        let borrowed = parse_parameters(&small).unwrap();
+        assert!(std::ptr::eq(
+            borrowed.as_ptr(),
+            small["Parameters"].as_array().unwrap().as_ptr()
+        ));
+        for parameter in [
+            json!({"S":"x".repeat(crate::value::MAX_ITEM_SIZE+1)}),
+            json!({"B":base64::engine::general_purpose::STANDARD.encode(vec![0;crate::value::MAX_ITEM_SIZE+1])}),
+            json!({"M":{"large":{"S":"x".repeat(crate::value::MAX_ITEM_SIZE)}}}),
+            json!({"S":"x".repeat(MAX_PARAMETER_JSON_BYTES+1)}),
+        ] {
+            PARSED.with(|count| count.set(0));
+            assert!(matches!(
+                prepare_authorization(
+                    "ExecuteStatement",
+                    &json!({"Statement":"SELECT * FROM tenants WHERE pk=?","Parameters":[parameter]})
+                ),
+                Err(DdbError::Validation(_))
+            ));
+            assert_eq!(PARSED.with(std::cell::Cell::get), 0);
+        }
+    }
 
     #[tokio::test]
     async fn batch_statement_count_is_validated_before_any_write() {

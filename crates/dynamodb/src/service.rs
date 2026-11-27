@@ -222,11 +222,16 @@ pub(crate) async fn authorize(
         return Ok(());
     }
     crate::ops::check_entry_limits(op, body)?;
-    let mut targets = authorization_targets(op, body)?;
+    let parsed = partiql::prepare_authorization(op, body)?;
+    let mut targets = match &parsed {
+        Some(parsed) => parsed.targets(),
+        None => authorization_targets(op, body)?,
+    };
     let mut seen = std::collections::HashSet::new();
     targets.retain(|target| seen.insert(target.clone()));
     for (action, table) in targets {
-        let leading_keys = leading_keys::values(keys, request, op, body, &action, &table).await;
+        let leading_keys =
+            leading_keys::values(keys, request, op, body, &action, &table, parsed.as_ref()).await;
         let resource = if table == "*" {
             table
         } else {

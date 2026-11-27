@@ -21,7 +21,7 @@ fn registry() -> Arc<ServiceRegistry> {
     let store = Arc::new(IamStore::new());
     let policy = json!({"Version":"2012-10-17","Statement":[{
         "Effect":"Allow",
-        "Action":["dynamodb:GetItem","dynamodb:PutItem","dynamodb:Query","dynamodb:BatchGetItem"],
+        "Action":["dynamodb:GetItem","dynamodb:PutItem","dynamodb:Query","dynamodb:BatchGetItem","dynamodb:PartiQLSelect","dynamodb:PartiQLInsert"],
         "Resource":"*",
         "Condition":{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["a"]}}
     }]});
@@ -238,4 +238,22 @@ async fn oversized_transactions_fail_validation_before_authorization() {
             .is_some_and(|kind| kind.ends_with("ValidationException")),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn partiql_uses_all_statement_keys_and_denies_the_batch_before_any_write() {
+    let registry = registry();
+    table(&registry).await;
+    let batch = json!({"Statements":[
+        {"Statement":"INSERT INTO tenants VALUE {'pk': ?, 'sk': ?}","Parameters":[{"S":"a"},{"S":"first"}]},
+        {"Statement":"INSERT INTO tenants VALUE {'pk': ?, 'sk': ?}","Parameters":[{"S":"b"},{"S":"second"}]}
+    ]});
+    assert_denied(call(&registry, true, "BatchExecuteStatement", batch.clone()).await);
+    let (_, scan) = call(&registry, false, "Scan", json!({"TableName":"tenants"})).await;
+    assert_eq!(scan["Count"], 0);
+    let allowed = json!({"Statements":[batch["Statements"][0].clone()]});
+    let (status, result) = call(&registry, true, "BatchExecuteStatement", allowed).await;
+    assert_eq!(status, 200, "{result}");
+    assert!(result["Responses"][0].get("Error").is_none(), "{result}");
+    assert_denied(call(&registry,true,"ExecuteStatement",json!({"Statement":"SELECT * FROM tenants WHERE pk=? AND sk=?","Parameters":[{"S":"b"},{"S":"second"}]})).await);
 }

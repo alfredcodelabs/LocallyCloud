@@ -1527,23 +1527,6 @@ pub async fn delete_stage(ctx: &Ctx<'_>, api_id: &str, stage_name: &str) -> Out 
             "Invalid stage identifier specified: {stage_name}"
         )));
     }
-    if let Some(binding) = ctx.waf {
-        let guard = binding
-            .read()
-            .map_err(|_| ApiGwError::Internal("WAF evaluator unavailable".into()))?;
-        if let Some(evaluator) = guard.as_ref() {
-            let evaluator = evaluator
-                .upgrade()
-                .ok_or_else(|| ApiGwError::Internal("WAF evaluator unavailable".into()))?;
-            let arn = format!(
-                "arn:aws:apigateway:{}::/restapis/{api_id}/stages/{stage_name}",
-                ctx.region
-            );
-            evaluator
-                .detach_stage(ctx.account, ctx.region, &arn)
-                .map_err(|_| ApiGwError::Internal("WAF association cleanup failed".into()))?;
-        }
-    }
     record.stages.remove(stage_name);
     Ok((202, json!({})))
 }

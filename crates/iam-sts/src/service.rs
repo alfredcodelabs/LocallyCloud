@@ -780,6 +780,22 @@ impl AuthorizationEvaluator for IamStsState {
         self.mode == EnforcementMode::Strict
     }
 
+    fn credential_failure(
+        &self,
+        access_key: &str,
+        session_token: Option<&str>,
+    ) -> Option<locallycloud_core::integration::authorization::CredentialFailure> {
+        use locallycloud_core::integration::authorization::CredentialFailure;
+        let Some(account) = self.credential_account(access_key).ok().flatten() else {
+            return Some(CredentialFailure::UnknownAccessKey);
+        };
+        let Some(credentials) = self.signing_credentials(&account, access_key) else {
+            return Some(CredentialFailure::UnknownAccessKey);
+        };
+        (credentials.session_token.as_deref() != session_token)
+            .then_some(CredentialFailure::InvalidToken)
+    }
+
     fn verify_sigv4(
         &self,
         account: &str,
@@ -2161,6 +2177,59 @@ mod tests {
                 ..identity
             })
             .is_err());
+    }
+
+    #[test]
+    fn rejected_credentials_distinguish_unknown_keys_and_invalid_or_missing_tokens() {
+        use locallycloud_core::integration::authorization::CredentialFailure;
+        let store = Arc::new(IamStore::new());
+        let sessions = Arc::new(SessionStore::new());
+        let state = IamStsState::new(store.clone(), sessions.clone());
+        seed_bootstrap_user(
+            &store,
+            "000000000000",
+            BootstrapCredentials {
+                access_key_id: "static-key".into(),
+                secret_access_key: "synthetic-secret".into(),
+            },
+        );
+        assert_eq!(
+            state.credential_failure("unknown", None),
+            Some(CredentialFailure::UnknownAccessKey)
+        );
+        assert_eq!(state.credential_failure("static-key", None), None);
+        assert_eq!(
+            state.credential_failure("static-key", Some("invalid-token")),
+            Some(CredentialFailure::InvalidToken)
+        );
+        sessions
+            .register(
+                "temporary-key",
+                sts::Session {
+                    account: "000000000000".into(),
+                    secret_access_key: "synthetic-secret".into(),
+                    session_token: "synthetic-token".into(),
+                    arn: "arn:aws:sts::000000000000:assumed-role/worker/test".into(),
+                    user_id: "AROA:test".into(),
+                    root_account: false,
+                    role_arn: Some("arn:aws:iam::000000000000:role/worker".into()),
+                    session_policy: None,
+                    expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            state.credential_failure("temporary-key", None),
+            Some(CredentialFailure::InvalidToken)
+        );
+        assert_eq!(
+            state.credential_failure("temporary-key", Some("wrong")),
+            Some(CredentialFailure::InvalidToken)
+        );
+        assert_eq!(
+            state.credential_failure("temporary-key", Some("synthetic-token")),
+            None
+        );
     }
 
     #[test]

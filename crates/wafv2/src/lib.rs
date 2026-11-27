@@ -1,9 +1,14 @@
 //! REGIONAL WAFv2 control plane and a typed API Gateway evaluation boundary.
 //! Unsupported scopes, statements, actions, and association targets fail before mutation.
 
+mod persistence;
+use locallycloud_state::{StateCipher, StateDb};
+use persistence::Persistence;
+use serde::{Deserialize, Serialize};
+
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -11,7 +16,7 @@ use axum::response::Response;
 use base64::Engine;
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::registry::AwsProtocol;
+use locallycloud_core::registry::{AwsProtocol, ServiceRegistry};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -45,9 +50,10 @@ pub struct WafRequest<'a> {
     pub headers: &'a http::HeaderMap,
 }
 
+#[async_trait]
 pub trait WafEvaluator: Send + Sync {
     fn evaluate(&self, request: &WafRequest<'_>) -> Result<WafDecision, WafEvaluationError>;
-    fn detach_stage(
+    async fn detach_stage(
         &self,
         account_id: &str,
         region: &str,
@@ -60,7 +66,7 @@ pub trait StageResolver: Send + Sync {
     fn stage_exists(&self, account_id: &str, region: &str, stage_arn: &str) -> bool;
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct IpSet {
     id: String,
     name: String,
@@ -72,7 +78,7 @@ struct IpSet {
     cidrs: Vec<Cidr>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct WebAcl {
     id: String,
     name: String,
@@ -84,7 +90,7 @@ struct WebAcl {
     visibility: Value,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Rule {
     priority: u64,
     action: Action,
@@ -92,7 +98,7 @@ struct Rule {
     wire: Value,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Statement {
     IpSet(String),
     ByteMatch {
@@ -102,25 +108,25 @@ enum Statement {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Field {
     UriPath,
     Header(String),
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 enum Position {
     Exact,
     StartsWith,
     EndsWith,
     Contains,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 enum Action {
     Allow,
     Block,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Cidr {
     ip: IpAddr,
     prefix: u8,
@@ -133,24 +139,79 @@ struct State {
     associations: HashMap<(String, String, String), String>,
 }
 
+#[derive(Clone)]
 pub struct WafHandler {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    persistence: Option<Arc<Persistence>>,
     stage_resolver: Option<Arc<dyn StageResolver>>,
+    registry: Weak<ServiceRegistry>,
 }
 
 impl WafHandler {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
+            persistence: None,
             stage_resolver: None,
+            registry: Weak::new(),
         })
     }
 
     pub fn new_with_stage_resolver(resolver: Arc<dyn StageResolver>) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
+            persistence: None,
             stage_resolver: Some(resolver),
+            registry: Weak::new(),
         })
+    }
+
+    pub fn with_state(
+        db: Arc<StateDb>,
+        resolver: Arc<dyn StageResolver>,
+        registry: Weak<ServiceRegistry>,
+    ) -> Result<Arc<Self>, String> {
+        Self::with_cipher(
+            db,
+            resolver,
+            registry,
+            StateCipher::from_env().map_err(|_| "WAF state key is unavailable")?,
+        )
+        .map_err(|_| "WAF durable state could not be loaded".into())
+    }
+
+    fn with_cipher(
+        db: Arc<StateDb>,
+        resolver: Arc<dyn StageResolver>,
+        registry: Weak<ServiceRegistry>,
+        cipher: StateCipher,
+    ) -> Result<Arc<Self>, WafError> {
+        let persistence = Arc::new(Persistence::new(db, cipher)?);
+        let state = persistence.restore()?;
+        Ok(Arc::new(Self {
+            state: Arc::new(Mutex::new(state)),
+            persistence: Some(persistence),
+            stage_resolver: Some(resolver),
+            registry,
+        }))
+    }
+
+    fn save<T: Serialize>(
+        &self,
+        kind: &str,
+        key: &(String, String, String),
+        value: &T,
+    ) -> Result<(), WafError> {
+        if let Some(persistence) = &self.persistence {
+            persistence.save(kind, key, value)?;
+        }
+        Ok(())
+    }
+    fn remove(&self, kind: &str, key: &(String, String, String)) -> Result<(), WafError> {
+        if let Some(persistence) = &self.persistence {
+            persistence.remove(kind, key)?;
+        }
+        Ok(())
     }
 
     fn execute(
@@ -223,6 +284,7 @@ impl WafHandler {
             cidrs,
         };
         let result = json!({"Summary": ip_summary(&set)});
+        self.save("ipset", &key(req, &id), &set)?;
         state.ipsets.insert(key(req, &id), set);
         Ok(result)
     }
@@ -268,7 +330,7 @@ impl WafHandler {
         let mut state = self.state.lock().map_err(|_| WafError::internal())?;
         let set = state
             .ipsets
-            .get_mut(&key(req, id))
+            .get(&key(req, id))
             .filter(|set| set.name == name)
             .ok_or_else(WafError::not_found)?;
         if lock != set.lock {
@@ -276,11 +338,15 @@ impl WafHandler {
         }
         let (addresses, cidrs) = addresses(body, &set.version)?;
         let description = optional_string(body, "Description", 256)?;
+        let mut set = set.clone();
         set.addresses = addresses;
         set.cidrs = cidrs;
         set.description = description;
         set.lock = token();
-        Ok(json!({"NextLockToken": set.lock}))
+        self.save("ipset", &key(req, id), &set)?;
+        let result = json!({"NextLockToken": set.lock});
+        state.ipsets.insert(key(req, id), set);
+        Ok(result)
     }
 
     fn delete_ipset(
@@ -312,6 +378,7 @@ impl WafHandler {
         }) {
             return Err(WafError::associated());
         }
+        self.remove("ipset", &key(req, id))?;
         state.ipsets.remove(&key(req, id));
         Ok(json!({}))
     }
@@ -385,6 +452,7 @@ impl WafHandler {
             visibility,
         };
         let result = json!({"Summary": web_summary(&acl)});
+        self.save("webacl", &key(req, &id), &acl)?;
         state.webacls.insert(key(req, &id), acl);
         Ok(result)
     }
@@ -437,18 +505,22 @@ impl WafHandler {
         validate_references(&state, req, &rules)?;
         let acl = state
             .webacls
-            .get_mut(&key(req, id))
+            .get(&key(req, id))
             .filter(|acl| acl.name == name)
             .ok_or_else(WafError::not_found)?;
         if lock != acl.lock {
             return Err(WafError::stale());
         }
+        let mut acl = acl.clone();
         acl.default = default;
         acl.visibility = visibility;
         acl.rules = rules;
         acl.description = description;
         acl.lock = token();
-        Ok(json!({"NextLockToken": acl.lock}))
+        self.save("webacl", &key(req, id), &acl)?;
+        let result = json!({"NextLockToken": acl.lock});
+        state.webacls.insert(key(req, id), acl);
+        Ok(result)
     }
 
     fn delete_webacl(
@@ -479,6 +551,7 @@ impl WafHandler {
         {
             return Err(WafError::associated());
         }
+        self.remove("webacl", &key(req, id))?;
         state.webacls.remove(&key(req, id));
         Ok(json!({}))
     }
@@ -521,9 +594,8 @@ impl WafHandler {
             .stage_resolver
             .as_ref()
             .ok_or_else(WafError::unavailable)?;
-        // Hold the WAF lock across stage validation and insertion. DeleteStage holds the
-        // stage write lock while detaching, so an in-flight associate cannot leave a
-        // stale association after the stage is removed.
+        // StageResolver rejects associations during API Gateway configuration changes.
+        // Its write gate remains held through committed stage removal and detachment.
         let mut state = self.state.lock().map_err(|_| WafError::internal())?;
         if !resolver.stage_exists(&req.account_id, &req.region, resource) {
             return Err(WafError::unavailable());
@@ -533,10 +605,9 @@ impl WafHandler {
         }) {
             return Err(WafError::not_found());
         }
-        state.associations.insert(
-            (req.account_id.clone(), req.region.clone(), resource.into()),
-            acl_arn.into(),
-        );
+        let key = key(req, resource);
+        self.save("association", &key, &acl_arn)?;
+        state.associations.insert(key, acl_arn.into());
         Ok(json!({}))
     }
 
@@ -549,13 +620,12 @@ impl WafHandler {
         let resource = string(body, "ResourceArn")?;
         stage_arn(req, resource)?;
         let mut state = self.state.lock().map_err(|_| WafError::internal())?;
-        if state
-            .associations
-            .remove(&(req.account_id.clone(), req.region.clone(), resource.into()))
-            .is_none()
-        {
+        let key = key(req, resource);
+        if !state.associations.contains_key(&key) {
             return Err(WafError::not_found());
         }
+        self.remove("association", &key)?;
+        state.associations.remove(&key);
         Ok(json!({}))
     }
 
@@ -612,29 +682,39 @@ impl WafHandler {
     }
 }
 
+#[async_trait]
 impl WafEvaluator for WafHandler {
-    fn detach_stage(
+    async fn detach_stage(
         &self,
         account_id: &str,
         region: &str,
         resource_arn: &str,
     ) -> Result<(), WafEvaluationError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WafEvaluationError::StateUnavailable)?;
-        state.associations.remove(&(
+        let handler = self.clone();
+        let key = (
             account_id.to_owned(),
             region.to_owned(),
             resource_arn.to_owned(),
-        ));
-        Ok(())
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut state = handler
+                .state
+                .lock()
+                .map_err(|_| WafEvaluationError::StateUnavailable)?;
+            handler
+                .remove("association", &key)
+                .map_err(|_| WafEvaluationError::StateUnavailable)?;
+            state.associations.remove(&key);
+            Ok(())
+        })
+        .await
+        .map_err(|_| WafEvaluationError::StateUnavailable)?
     }
 
     fn evaluate(&self, req: &WafRequest<'_>) -> Result<WafDecision, WafEvaluationError> {
         let state = self
             .state
-            .lock()
+            .try_lock()
             .map_err(|_| WafEvaluationError::StateUnavailable)?;
         let key = (
             req.account_id.into(),
@@ -674,7 +754,10 @@ impl WafEvaluator for WafHandler {
 #[async_trait]
 impl NativeHandler for WafHandler {
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
-        let state = self.state.lock().map_err(|_| "WAF inventory unavailable")?;
+        let state = self
+            .state
+            .try_lock()
+            .map_err(|_| "WAF inventory unavailable")?;
         Ok(state
             .ipsets
             .keys()
@@ -721,7 +804,29 @@ impl NativeHandler for WafHandler {
         let Some(body) = body.as_object() else {
             return WafError::invalid().render(&request.request_id);
         };
-        match self.execute(operation, &request, body) {
+        let Some(resource) = authorization_resource(operation, &request, body) else {
+            return WafError::unsupported().render(&request.request_id);
+        };
+        if locallycloud_core::integration::authorization::authorize_native_read(
+            &self.registry,
+            &request,
+            "wafv2",
+            &format!("wafv2:{operation}"),
+            &resource,
+        )
+        .is_err()
+        {
+            return WafError::access_denied().render(&request.request_id);
+        }
+        let handler = self.clone();
+        let operation = operation.to_owned();
+        let owned_request = request.clone();
+        let body = body.clone();
+        let result =
+            tokio::task::spawn_blocking(move || handler.execute(&operation, &owned_request, &body))
+                .await
+                .unwrap_or_else(|_| Err(WafError::internal()));
+        match result {
             Ok(value) => Response::builder()
                 .status(200)
                 .header("content-type", "application/x-amz-json-1.1")
@@ -731,6 +836,26 @@ impl NativeHandler for WafHandler {
             Err(error) => error.render(&request.request_id),
         }
     }
+}
+
+/// IAM resource of each supported operation; `None` for an unsupported operation.
+fn authorization_resource(
+    operation: &str,
+    req: &ServiceRequest,
+    body: &Map<String, Value>,
+) -> Option<String> {
+    let text = |name: &str| body.get(name).and_then(Value::as_str).unwrap_or("*");
+    let named = |kind: &str, id: &str| arn(req, kind, text("Name"), id);
+    Some(match operation {
+        "CreateIPSet" => named("ipset", "*"),
+        "GetIPSet" | "UpdateIPSet" | "DeleteIPSet" => named("ipset", text("Id")),
+        "CreateWebACL" => named("webacl", "*"),
+        "GetWebACL" | "UpdateWebACL" | "DeleteWebACL" => named("webacl", text("Id")),
+        "ListIPSets" | "ListWebACLs" => "*".into(),
+        "AssociateWebACL" | "ListResourcesForWebACL" => text("WebACLArn").into(),
+        "DisassociateWebACL" | "GetWebACLForResource" => text("ResourceArn").into(),
+        _ => return None,
+    })
 }
 
 fn fields(body: &Map<String, Value>, accepted: &[&str]) -> Result<(), WafError> {
@@ -1181,6 +1306,13 @@ impl WafError {
     fn internal() -> Self {
         Self::new("WAFInternalErrorException", "WAF state is unavailable", 500)
     }
+    fn access_denied() -> Self {
+        Self::new(
+            "AccessDeniedException",
+            "Not authorized for this WAFV2 operation",
+            400,
+        )
+    }
     fn render(self, request_id: &str) -> Response {
         AwsError::new(self.code, self.message, self.status)
             .with_request_id(request_id)
@@ -1190,18 +1322,20 @@ impl WafError {
 }
 
 #[cfg(test)]
+mod persistence_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Bytes;
 
-    struct ExistingStage;
+    pub(super) struct ExistingStage;
     impl StageResolver for ExistingStage {
         fn stage_exists(&self, account: &str, region: &str, arn: &str) -> bool {
             account == "111111111111" && region == "us-east-1" && arn.ends_with("/stages/prod")
         }
     }
 
-    fn request(account: &str, region: &str) -> ServiceRequest {
+    pub(super) fn request(account: &str, region: &str) -> ServiceRequest {
         ServiceRequest {
             method: http::Method::POST,
             uri: "/".parse().unwrap(),
@@ -1212,11 +1346,124 @@ mod tests {
             request_id: "test-request".into(),
         }
     }
-    fn object(value: Value) -> Map<String, Value> {
+    pub(super) fn object(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
     }
-    fn visibility() -> Value {
+    pub(super) fn visibility() -> Value {
         json!({"CloudWatchMetricsEnabled":false,"SampledRequestsEnabled":false,"MetricName":"test"})
+    }
+
+    struct OnlyListing(Mutex<Vec<(String, String)>>);
+    impl locallycloud_core::integration::authorization::AuthorizationEvaluator for OnlyListing {
+        fn strict_sigv4_required(&self) -> bool {
+            true
+        }
+        fn authorize(
+            &self,
+            request: locallycloud_core::integration::authorization::AuthorizationRequest,
+        ) -> Result<(), locallycloud_core::integration::authorization::AuthorizationError> {
+            let allowed = request.action == "wafv2:ListIPSets";
+            self.0
+                .lock()
+                .unwrap()
+                .push((request.action, request.resource));
+            if allowed {
+                Ok(())
+            } else {
+                Err(locallycloud_core::integration::authorization::AuthorizationError::Denied)
+            }
+        }
+    }
+
+    async fn call(waf: &WafHandler, operation: &str, body: Value, verified: bool) -> (u16, Value) {
+        let mut req = request("111111111111", "us-east-1");
+        req.body = Bytes::from(body.to_string());
+        req.headers.insert(
+            "content-type",
+            http::HeaderValue::from_static("application/x-amz-json-1.1"),
+        );
+        req.headers.insert(
+            "x-amz-target",
+            format!("{PREFIX}{operation}").parse().unwrap(),
+        );
+        req.headers.insert(http::header::AUTHORIZATION, "AWS4-HMAC-SHA256 Credential=AKIDNOPOLICY/20261126/us-east-1/wafv2/aws4_request, SignedHeaders=host, Signature=not-a-transport-signature".parse().unwrap());
+        if verified {
+            req.headers.insert(
+                "x-locallycloud-verified-external-sigv4",
+                http::HeaderValue::from_static("1"),
+            );
+        }
+        let response = waf.handle(req).await;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn strict_iam_denies_control_plane_before_mutation() {
+        use locallycloud_core::registry::{ServiceMetadata, ServiceName};
+        let registry = Arc::new(ServiceRegistry::new());
+        let evaluator = Arc::new(OnlyListing(Mutex::new(Vec::new())));
+        registry.register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            WafHandler::new(),
+            evaluator.clone(),
+        );
+        let waf = WafHandler {
+            state: Arc::new(Mutex::new(State::default())),
+            persistence: None,
+            stage_resolver: None,
+            registry: Arc::downgrade(&registry),
+        };
+        let create = json!({"Name":"blocked","Scope":"REGIONAL","IPAddressVersion":"IPV4","Addresses":["192.0.2.0/24"]});
+        let (status, error) = call(&waf, "CreateIPSet", create.clone(), true).await;
+        assert_eq!(
+            (status, error["__type"].as_str()),
+            (400, Some("AccessDeniedException"))
+        );
+        assert!(waf.state.lock().unwrap().ipsets.is_empty());
+        assert_eq!(
+            call(&waf, "ListIPSets", json!({"Scope":"REGIONAL"}), false)
+                .await
+                .1["__type"],
+            "AccessDeniedException"
+        );
+        let (status, listed) = call(&waf, "ListIPSets", json!({"Scope":"REGIONAL"}), true).await;
+        assert_eq!((status, &listed["IPSets"]), (200, &json!([])));
+        let stage = "arn:aws:apigateway:us-east-1::/restapis/abc/stages/prod";
+        call(
+            &waf,
+            "DeleteIPSet",
+            json!({"Name":"blocked","Scope":"REGIONAL","Id":"abc","LockToken":"t"}),
+            true,
+        )
+        .await;
+        call(
+            &waf,
+            "GetWebACLForResource",
+            json!({"ResourceArn":stage}),
+            true,
+        )
+        .await;
+        assert_eq!(
+            *evaluator.0.lock().unwrap(),
+            [
+                (
+                    "wafv2:CreateIPSet",
+                    "arn:aws:wafv2:us-east-1:111111111111:regional/ipset/blocked/*"
+                ),
+                ("wafv2:ListIPSets", "*"),
+                (
+                    "wafv2:DeleteIPSet",
+                    "arn:aws:wafv2:us-east-1:111111111111:regional/ipset/blocked/abc"
+                ),
+                ("wafv2:GetWebACLForResource", stage),
+            ]
+            .map(|(action, resource)| (action.to_owned(), resource.to_owned()))
+        );
     }
 
     #[test]
