@@ -92,15 +92,22 @@ impl ControlPlaneResolver {
 impl TlsIdentityResolver for ControlPlaneResolver {
     async fn resolve(&self, server_name: &str) -> Option<TlsIdentity> {
         if locallycloud_core::tls::endpoint_hostname_matches(server_name, &self.hostname) {
-            return Some(TlsIdentity {
-                certificate_der: self.identity.certificate_der.clone(),
-                private_key_der: self.identity.private_key_der.clone(),
-            });
+            return self.resolve_without_sni().await;
         }
         match &self.domains {
             Some(domains) => domains.resolve(server_name).await,
             None => None,
         }
+    }
+
+    /// IP-literal clients (Docker's insecure-registry probe, `curl -k https://127.0.0.1`) send
+    /// no SNI. They get the control-plane identity; custom domains still require SNI, and Host
+    /// validation is unchanged because such requests carry no server name, like plain HTTP.
+    async fn resolve_without_sni(&self) -> Option<TlsIdentity> {
+        Some(TlsIdentity {
+            certificate_der: self.identity.certificate_der.clone(),
+            private_key_der: self.identity.private_key_der.clone(),
+        })
     }
 }
 
@@ -151,7 +158,7 @@ mod tests {
                         >| async move {
                             assert!(info.peer.ip().is_loopback());
                             if info.secure_transport {
-                                info.server_name.unwrap()
+                                info.server_name.unwrap_or_else(|| "no-sni".into())
                             } else {
                                 "plain-http".into()
                             }
@@ -206,6 +213,23 @@ mod tests {
                     .send()
                     .await
                     .is_err());
+                let unverified = reqwest::Client::builder()
+                    .no_proxy()
+                    .danger_accept_invalid_certs(true)
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .unwrap();
+                assert_eq!(
+                    unverified
+                        .get(format!("https://{addr}/"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .text()
+                        .await
+                        .unwrap(),
+                    "no-sni"
+                );
                 server.abort();
             });
         std::fs::remove_dir_all(directory).unwrap();

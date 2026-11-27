@@ -1049,14 +1049,15 @@ fn upload_step(request: &ServiceRequest) -> Result<UploadStep, UploadError> {
     match request.method {
         Method::PATCH if request.uri.query().is_none_or(str::is_empty) => Ok(UploadStep::Append),
         Method::PATCH => Err(UploadError::UnsupportedQuery),
-        Method::PUT => match request
-            .uri
-            .query()
-            .and_then(|query| query.strip_prefix("digest="))
-        {
+        // Clients encode the digest as a query parameter (`sha256%3A...` from containerd).
+        Method::PUT => match request.uri.query().and_then(|query| {
+            form_urlencoded::parse(query.as_bytes())
+                .find(|(name, _)| name == "digest")
+                .map(|(_, digest)| digest.into_owned())
+        }) {
             None => Err(UploadError::DigestRequired),
-            Some(digest) if !valid_digest(digest) => Err(UploadError::DigestUnsupported),
-            Some(digest) => Ok(UploadStep::Complete(digest.to_owned())),
+            Some(digest) if !valid_digest(&digest) => Err(UploadError::DigestUnsupported),
+            Some(digest) => Ok(UploadStep::Complete(digest)),
         },
         _ => Err(UploadError::UnsupportedOperation),
     }
@@ -1737,6 +1738,34 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("session was not restored after the dropped request");
+    }
+
+    #[test]
+    fn completion_digest_is_a_decoded_query_parameter() {
+        let digest = sha256(b"layer");
+        let encoded = digest.replace(':', "%3A");
+        for query in [
+            format!("digest={digest}"),
+            format!("digest={encoded}"),
+            format!("_state=opaque&digest={encoded}"),
+        ] {
+            let path = format!("/v2/team/app/blobs/uploads/id?{query}");
+            match upload_step(&request(Method::PUT, &path, b"", "111111111111", None)) {
+                Ok(UploadStep::Complete(found)) => assert_eq!(found, digest, "{query}"),
+                _ => panic!("{query} was not accepted"),
+            }
+        }
+        let missing = request(
+            Method::PUT,
+            "/v2/team/app/blobs/uploads/id?state=x",
+            b"",
+            "111111111111",
+            None,
+        );
+        assert!(matches!(
+            upload_step(&missing),
+            Err(UploadError::DigestRequired)
+        ));
     }
 
     #[test]

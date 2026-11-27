@@ -37,8 +37,8 @@ pub struct TlsIdentity {
 #[async_trait::async_trait]
 pub trait TlsIdentityResolver: Send + Sync {
     async fn resolve(&self, server_name: &str) -> Option<TlsIdentity>;
-    /// Isolated guest listeners can serve an IP certificate without SNI.
-    /// Public/domain listeners require SNI unless explicitly overridden.
+    /// Identity for ClientHellos without SNI (IP-literal hosts). Guest listeners serve their
+    /// IP certificate and the control plane its default identity; domain resolvers require SNI.
     async fn resolve_without_sni(&self) -> Option<TlsIdentity> {
         None
     }

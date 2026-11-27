@@ -403,7 +403,7 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_UI` | Dashboard: `on` or `off`. `off` returns 404 for the dashboard and its read endpoints, which sign reads with your local AWS profiles; health and status stay available | `on` |
 | `LOCALLYCLOUD_ENDPOINT_URL` | Endpoint that Lambda, ECS and EC2 guests use to call back into the emulator. `AWS_ENDPOINT_URL` takes priority when set | Derived from the listen address; a wildcard bind becomes `127.0.0.1` |
 | `LOCALLYCLOUD_LEGACY_BACKEND_URL` | Optional external backend for services without a native handler | `http://localhost:4567` |
-| `LOCALLYCLOUD_MAX_REQUEST_BODY_BYTES` | Maximum request body size in bytes | `134217728` (128 MiB) |
+| `LOCALLYCLOUD_MAX_REQUEST_BODY_BYTES` | Maximum buffered request body size in bytes. ECR registry layer uploads stream to disk and are bounded by the 52,000 MiB layer quota instead | `134217728` (128 MiB) |
 | `LOCALLYCLOUD_SHUTDOWN_GRACE_PERIOD_SECS` | Seconds to finish in-flight requests on shutdown | `5` |
 | `LOCALLYCLOUD_TLS_HOSTNAME`, `LOCALLYCLOUD_TLS_CERT_PATH`, `LOCALLYCLOUD_TLS_KEY_PATH` | Override automatic HTTPS with a DNS hostname, PEM certificate and PKCS#8 key. Set all three or none | Automatic local CA and `aws.localhost` certificate |
 | `LOCALLYCLOUD_ALLOW_HTTP` | Also accept plaintext HTTP. Explicit compatibility mode; IAM observes it as insecure transport | `false` |
@@ -432,6 +432,11 @@ LocallyCloud creates the IAM user `locallycloud-bootstrap` with an inline
 those keys in a separate AWS profile to create the users and roles you want to
 test. In strict mode, missing or malformed bootstrap credentials stop startup;
 error messages never include the values.
+
+ECR registry tokens (`aws ecr get-login-password`) follow the same mode. In
+permissive mode any SigV4-signed request, including `test`/`test`, receives a
+token for the configured account. In strict mode the signature must verify
+against IAM credentials, so use the bootstrap keys or another IAM user.
 
 The root variables follow the same format, provision the account's root user,
 and must not reuse the bootstrap access key ID. Both are optional in permissive
@@ -468,6 +473,11 @@ prefixes without service-specific endpoint overrides. Guests receive a private C
 the canonical endpoint and local DNS automatically. Their CA private key stays in
 the host process. VPC route, endpoint and security-group checks still apply.
 Guests reserve the canonical endpoint port; choose a different ECS application port.
+
+Clients that connect by IP address (for example `https://127.0.0.1:4566`) send no TLS
+server name and receive the same endpoint certificate. It does not name the IP, so
+verification fails unless the client skips it; Docker does this for loopback insecure
+registries. Custom API Gateway domains still require the client to send their name.
 
 On the host, check `getent hosts aws.localhost bucket.aws.localhost sync-aws.localhost`
 if DNS fails. Some Linux resolvers already map `.localhost` to loopback; others need

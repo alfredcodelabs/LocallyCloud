@@ -2657,6 +2657,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "dashmap",
+ "form_urlencoded",
  "futures-util",
  "http",
  "locallycloud-core",

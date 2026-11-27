@@ -889,7 +889,7 @@ impl RdsHandler {
         let runtime = self
             .resolve_runtime()
             .await
-            .map_err(|error| Error::internal(error.to_string()))?;
+            .map_err(Error::runtime_unavailable)?;
         let preparing_cluster = self
             .clusters
             .lock()
@@ -913,7 +913,10 @@ impl RdsHandler {
             .map(str::parse::<EngineVersion>)
             .transpose()
             .map_err(Error::invalid)?;
-        let engine_version = runtime.prepare(requested).await.map_err(Error::internal)?;
+        let engine_version = runtime
+            .prepare(requested)
+            .await
+            .map_err(Error::runtime_unavailable)?;
         if writer_version.is_some_and(|version| !version.matches(engine_version)) {
             return Err(Error::invalid(
                 "Writer EngineVersion must match its DB cluster",
@@ -1118,6 +1121,14 @@ impl RdsHandler {
         if client_port == 0 {
             return Err(Error::invalid("Port must be 1..65535"));
         }
+        let runtime = self
+            .resolve_runtime()
+            .await
+            .map_err(Error::runtime_unavailable)?;
+        let engine_version = runtime
+            .prepare(requested)
+            .await
+            .map_err(Error::runtime_unavailable)?;
         let mut lease = None;
         let mut vpc = None;
         if let Some(group_name) = input.get("DBSubnetGroupName") {
@@ -1189,11 +1200,6 @@ impl RdsHandler {
                 "VpcSecurityGroupIds requires DBSubnetGroupName",
             ));
         }
-        let runtime = self
-            .resolve_runtime()
-            .await
-            .map_err(|error| Error::internal(error.to_string()))?;
-        let engine_version = runtime.prepare(requested).await.map_err(Error::internal)?;
         validate_scope(&req.account_id, &req.region)?;
         let key = (req.account_id.clone(), req.region.clone(), id.to_owned());
         let port = free_port().await.map_err(Error::internal)?;
@@ -1326,7 +1332,7 @@ impl RdsHandler {
         let runtime = self
             .resolve_runtime()
             .await
-            .map_err(|error| Error::internal(error.to_string()))?;
+            .map_err(Error::runtime_unavailable)?;
         let preparing_source = self
             .instances
             .lock()
@@ -1350,7 +1356,10 @@ impl RdsHandler {
             oci::instance_version(&self.directory(&preparing_source), &preparing_source)
                 .await
                 .map_err(Error::internal)?;
-        let engine_version = runtime.prepare(requested).await.map_err(Error::internal)?;
+        let engine_version = runtime
+            .prepare(requested)
+            .await
+            .map_err(Error::runtime_unavailable)?;
         let port = free_port().await.map_err(Error::internal)?;
         let (instance, source) = {
             let mut state = self.instances.lock().await;
@@ -1444,7 +1453,7 @@ impl RdsHandler {
         let runtime = self
             .resolve_runtime()
             .await
-            .map_err(|error| Error::internal(error.to_string()))?;
+            .map_err(Error::runtime_unavailable)?;
         let directory = self.directory(&instance);
         let data = directory.join("data");
         command(
@@ -1639,7 +1648,7 @@ impl RdsHandler {
             Ok(runtime) => runtime,
             Err(error) => {
                 self.instances.lock().await.insert(key.clone(), instance);
-                return Err(Error::internal(error.to_string()));
+                return Err(Error::runtime_unavailable(error));
             }
         };
         let directory = self.directory(&instance);
@@ -1748,7 +1757,7 @@ impl RdsHandler {
         let runtime = self
             .resolve_runtime()
             .await
-            .map_err(|error| Error::internal(error.to_string()))?;
+            .map_err(Error::runtime_unavailable)?;
         let source = {
             let mut instances = self.instances.lock().await;
             let instance = instances
@@ -1970,12 +1979,15 @@ impl RdsHandler {
         let runtime = self
             .resolve_runtime()
             .await
-            .map_err(|error| Error::internal(error.to_string()))?;
+            .map_err(Error::runtime_unavailable)?;
         let requested =
             oci::instance_version(&self.snapshot_directory(&snapshot), &snapshot.source)
                 .await
                 .map_err(Error::internal)?;
-        let engine_version = runtime.prepare(requested).await.map_err(Error::internal)?;
+        let engine_version = runtime
+            .prepare(requested)
+            .await
+            .map_err(Error::runtime_unavailable)?;
         let key = (req.account_id.clone(), req.region.clone(), id.to_owned());
         let mut instance = snapshot.source.clone();
         instance.engine_version = Some(engine_version);
@@ -3288,6 +3300,12 @@ impl Error {
     fn internal(message: impl Into<String>) -> Self {
         Self::new("InternalFailure", message, 500)
     }
+    /// A missing or mismatched PostgreSQL pack/toolchain is a terminal configuration
+    /// problem: a 5xx would make SDKs and Terraform retry for minutes. AWS answers an
+    /// unavailable engine version with InvalidParameterCombination 400.
+    fn runtime_unavailable(message: impl Into<String>) -> Self {
+        Self::invalid(message)
+    }
     fn response(self, request_id: &str) -> Response {
         AwsError::new(self.code, self.message, self.status)
             .with_request_id(request_id.to_owned())
@@ -4342,6 +4360,57 @@ mod auto_minor_version_upgrade_tests {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("<AutoMinorVersionUpgrade>false</AutoMinorVersionUpgrade>"));
         assert!(!handler.instances.lock().await[&key].auto_minor_version_upgrade);
+        drop(handler);
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod runtime_unavailable_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn create_without_a_matching_runtime_is_a_terminal_client_error() {
+        let root =
+            std::env::temp_dir().join(format!("rds-runtime-missing-{}", uuid::Uuid::new_v4()));
+        let opening = root.join("rds");
+        let host = PostgresRuntime {
+            bin_dir: root.join("bin"),
+            version: "16.4".into(),
+        };
+        let handler = tokio::task::spawn_blocking(move || RdsHandler::with_postgres(opening, host))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = handler
+            .handle(ServiceRequest {
+                method: axum::http::Method::POST,
+                uri: "/".parse().unwrap(),
+                headers: Default::default(),
+                body: "Action=CreateDBInstance&DBInstanceIdentifier=ledger&Engine=postgres\
+                    &EngineVersion=17&MasterUsername=app&MasterUserPassword=secret123"
+                    .into(),
+                account_id: "000000000000".into(),
+                region: "us-east-1".into(),
+                request_id: "runtime-missing".into(),
+            })
+            .await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("<Code>InvalidParameterCombination</Code>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("install a matching postgres17 pack"),
+            "{body}"
+        );
+        assert!(handler.instances.lock().await.is_empty());
+        let instances = root.join("rds/000000000000/us-east-1/instances/ledger");
+        assert!(!tokio::fs::try_exists(&instances).await.unwrap());
         drop(handler);
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }

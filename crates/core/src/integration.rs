@@ -883,10 +883,16 @@ impl InternalDispatcher {
             && x_amz_target.as_deref()
                 == Some("AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken");
         let evaluator = registry.authorization_evaluator(&ServiceName::new("iam"));
-        let strict_external = scope.is_none()
-            && evaluator
-                .as_ref()
-                .is_some_and(|evaluator| evaluator.strict_sigv4_required());
+        let strict_sigv4 = evaluator
+            .as_ref()
+            .is_some_and(|evaluator| evaluator.strict_sigv4_required());
+        let strict_external = scope.is_none() && strict_sigv4;
+        // Registry tokens are credentials: strict mode verifies the signature against IAM,
+        // permissive mode accepts any SigV4 identity, like every other service.
+        let verify_ecr_token = ecr_token_request && strict_sigv4;
+        let attest_ecr_token = ecr_token_request
+            && (strict_sigv4
+                || claims_sigv4_identity(authorization.as_deref(), x_amz_credential.as_deref()));
         let public_request = (private_ingress.is_some()
             || public_invoke
             || unsigned_public_request(
@@ -907,7 +913,7 @@ impl InternalDispatcher {
             && private_ingress.is_none()
             && (!public_request
                 || claims_sigv4_identity(authorization.as_deref(), x_amz_credential.as_deref()));
-        let admitted_account = if ecr_token_request || verify_external {
+        let admitted_account = if verify_ecr_token || verify_external {
             let signing_service = match decision.service_name.as_str() {
                 "streams.dynamodb" => "dynamodb",
                 service => service,
@@ -1058,7 +1064,7 @@ impl InternalDispatcher {
                                     }
                                 }
                             }
-                            if ecr_token_request {
+                            if attest_ecr_token {
                                 native_headers.insert(
                                     "x-locallycloud-verified-ecr-sigv4",
                                     HeaderValue::from_static("1"),
@@ -2451,16 +2457,42 @@ mod tests {
         assert_eq!(resp.status(), 200);
     }
 
-    #[tokio::test]
-    async fn forged_ecr_identity_cannot_reach_token_handler() {
+    /// Echoes whether Core attested the ECR token request.
+    struct EcrAttestationHandler;
+
+    #[async_trait::async_trait]
+    impl NativeHandler for EcrAttestationHandler {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            let attested = request
+                .headers
+                .get("x-locallycloud-verified-ecr-sigv4")
+                .is_some_and(|value| value == "1");
+            Response::new(Body::from(format!("attested={attested}")))
+        }
+    }
+
+    /// Dispatches `GetAuthorizationToken` with an optional IAM mode and returns status and body.
+    async fn dispatch_ecr_token(
+        verifier: Option<ModeVerifier>,
+        signed: bool,
+        forged_attestation: bool,
+    ) -> (u16, String) {
         let registry = ServiceRegistry::with_known_services();
+        if let Some(verifier) = verifier {
+            registry.register_native_with_authorization_evaluator(
+                ServiceName::new("iam"),
+                ServiceMetadata::new(AwsProtocol::Query, None),
+                Arc::new(OkHandler),
+                Arc::new(verifier),
+            );
+        }
         registry.register_native(
             ServiceName::new("ecr"),
             ServiceMetadata::new(
                 AwsProtocol::Json11,
                 Some("AmazonEC2ContainerRegistry_V20150921"),
             ),
-            Arc::new(OkHandler),
+            Arc::new(EcrAttestationHandler),
         );
         let dispatcher = InternalDispatcher::new(
             registry,
@@ -2479,7 +2511,12 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        headers.insert("authorization", "AWS4-HMAC-SHA256 Credential=AKIAFORGED/20260101/us-east-1/ecr/aws4_request, SignedHeaders=host;x-amz-date;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000".parse().unwrap());
+        if signed {
+            headers.insert("authorization", "AWS4-HMAC-SHA256 Credential=AKIAFORGED/20260101/us-east-1/ecr/aws4_request, SignedHeaders=host;x-amz-date;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000".parse().unwrap());
+        }
+        if forged_attestation {
+            headers.insert("x-locallycloud-verified-ecr-sigv4", "1".parse().unwrap());
+        }
         headers.insert("x-amz-date", "20260101T000000Z".parse().unwrap());
         headers.insert("host", "localhost".parse().unwrap());
         let response = dispatcher
@@ -2491,13 +2528,66 @@ mod tests {
                 "rid",
             )
             .await;
-        assert_eq!(response.status(), 403);
+        let status = response.status().as_u16();
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
-        assert!(std::str::from_utf8(&body)
-            .unwrap()
-            .contains("SignatureDoesNotMatch"));
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn strict_mode_rejects_forged_ecr_token_signature() {
+        let strict = ModeVerifier {
+            strict: true,
+            accepts_signature: false,
+        };
+        let (status, body) = dispatch_ecr_token(Some(strict), true, true).await;
+        assert_eq!(status, 403);
+        assert!(body.contains("SignatureDoesNotMatch"));
+    }
+
+    #[tokio::test]
+    async fn strict_mode_attests_verified_ecr_token_request() {
+        let strict = ModeVerifier {
+            strict: true,
+            accepts_signature: true,
+        };
+        assert_eq!(
+            dispatch_ecr_token(Some(strict), true, false).await,
+            (200, "attested=true".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn permissive_mode_attests_any_sigv4_ecr_token_request() {
+        let permissive = ModeVerifier {
+            strict: false,
+            accepts_signature: false,
+        };
+        assert_eq!(
+            dispatch_ecr_token(Some(permissive), true, false).await,
+            (200, "attested=true".into())
+        );
+        assert_eq!(
+            dispatch_ecr_token(None, true, false).await,
+            (200, "attested=true".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn forged_ecr_attestation_is_stripped_from_unsigned_request() {
+        let permissive = ModeVerifier {
+            strict: false,
+            accepts_signature: false,
+        };
+        assert_eq!(
+            dispatch_ecr_token(Some(permissive), false, true).await,
+            (200, "attested=false".into())
+        );
+        assert_eq!(
+            dispatch_ecr_token(None, false, true).await,
+            (200, "attested=false".into())
+        );
     }
 
     /// Streams `PATCH /v2/...` bodies and reports how many bytes it read.
