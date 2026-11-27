@@ -249,3 +249,72 @@ async fn rejected_registry_tokens_never_reach_the_upload() {
     );
     server.assert_blob(&digest, &content).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transport_truncation_rolls_back_fixed_and_chunked_uploads() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = Server::start().await;
+    let lost = vec![b'x'; 2 * BODY_LIMIT + 17];
+    for (framing, partial) in [
+        (format!("Content-Length: {}", lost.len() + 1), lost.clone()),
+        (
+            "Transfer-Encoding: chunked".into(),
+            [format!("{:x}\r\n", lost.len() + 1).as_bytes(), &lost].concat(),
+        ),
+        (
+            "Transfer-Encoding: chunked".into(),
+            [format!("{:x}\r\n", lost.len()).as_bytes(), &lost, b"\r\n"].concat(),
+        ),
+    ] {
+        let upload = server.begin().await;
+        assert_eq!(
+            server
+                .registry(Method::PATCH, &upload, b"kept".to_vec())
+                .await
+                .status(),
+            202
+        );
+        let host = server.base.strip_prefix("http://").unwrap();
+        let mut socket = tokio::net::TcpStream::connect(host).await.unwrap();
+        let request = format!("PATCH {upload} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {}\r\n{framing}\r\nExpect: 100-continue\r\n\r\n", server.basic);
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut interim = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !interim.ends_with(b"\r\n\r\n") {
+                assert!(interim.len() < 1024);
+                interim.push(socket.read_u8().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(interim.starts_with(b"HTTP/1.1 100"));
+        socket.write_all(&partial).await.unwrap();
+        socket.shutdown().await.unwrap();
+        drop(socket);
+        let content = b"kepttail";
+        let digest = format!("sha256:{:x}", Sha256::digest(content));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = server
+                    .registry(
+                        Method::PUT,
+                        &format!("{upload}?digest={digest}"),
+                        b"tail".to_vec(),
+                    )
+                    .await;
+                if response.status() == 201 {
+                    break;
+                }
+                assert_eq!(
+                    response.status(),
+                    404,
+                    "only a busy upload may refuse the retry ({framing})"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        server.assert_blob(&digest, content).await;
+    }
+}

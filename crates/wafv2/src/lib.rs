@@ -1082,9 +1082,11 @@ impl Cidr {
     }
 }
 fn parse_rules(value: Option<&Value>) -> Result<Vec<Rule>, WafError> {
-    let values = value
-        .and_then(Value::as_array)
-        .ok_or_else(WafError::invalid)?;
+    // Rules is optional on both CreateWebACL and UpdateWebACL (AWS WAF API reference).
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let values = value.as_array().ok_or_else(WafError::invalid)?;
     if values.len() > MAX_RULES {
         return Err(WafError::limit());
     }
@@ -1544,6 +1546,31 @@ mod tests {
             )
             .is_err());
         assert!(waf.create_ipset(&req, &object(json!({"Name":"other","Scope":"CLOUDFRONT","IPAddressVersion":"IPV4","Addresses":[]}))).is_err());
+    }
+
+    #[test]
+    fn optional_rules_are_empty_on_create_and_replace_on_update() {
+        // https://docs.aws.amazon.com/waf/latest/APIReference/API_CreateWebACL.html
+        // https://docs.aws.amazon.com/waf/latest/APIReference/API_UpdateWebACL.html
+        let waf = WafHandler::new();
+        let req = request("111111111111", "us-east-1");
+        let mut input = object(json!({"Name":"optional-rules", "Scope":"REGIONAL",
+            "DefaultAction":{"Allow":{}}, "VisibilityConfig":visibility()}));
+        let created = waf.create_webacl(&req, &input).unwrap();
+        let summary = &created["Summary"];
+        input.insert("Id".into(), summary["Id"].clone());
+        input.insert("LockToken".into(), summary["LockToken"].clone());
+        waf.update_webacl(&req, &input).unwrap();
+        let found = waf
+            .get_webacl(
+                &req,
+                &object(json!({"Name":"optional-rules", "Scope":"REGIONAL", "Id":summary["Id"]})),
+            )
+            .unwrap();
+        assert_eq!(found["WebACL"]["Rules"], json!([]));
+        assert!(parse_rules(Some(&Value::Null)).is_err());
+        assert!(parse_rules(Some(&json!({}))).is_err());
+        assert!(parse_rules(Some(&json!([]))).unwrap().is_empty());
     }
 
     #[test]

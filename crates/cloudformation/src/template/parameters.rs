@@ -264,6 +264,33 @@ mod tests {
     }
 
     #[test]
+    fn maximum_parameter_lists_bound_aggregate_pattern_work() {
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/cloudformation-limits.html
+        // Exercise successful backtracking before a fallback, across every list member.
+        for (pattern, part) in [(r"(?=a)(a)\1?", "a"), (r"(?:(a|aa)+b|a+)", "aaaaaaaaaaaa")] {
+            let value = std::iter::repeat_n(part, (MAX_PARAMETER_BYTES + 1) / (part.len() + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let definitions: serde_json::Map<String, Value> = (0..MAX_PARAMETERS)
+                .map(|i| {
+                    (
+                        format!("Param{i}"),
+                        serde_json::json!({"Type":"CommaDelimitedList", "AllowedPattern":pattern}),
+                    )
+                })
+                .collect();
+            let values = definitions
+                .keys()
+                .map(|key| (key.clone(), value.clone()))
+                .collect();
+            let started = std::time::Instant::now();
+            let template = Template::parse(&serde_json::json!({"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}}, "Parameters": definitions}).to_string()).unwrap();
+            template.validate_parameters(&values).unwrap();
+            eprintln!("aggregate AllowedPattern: {MAX_PARAMETERS} parameters, {} bytes each, pattern {pattern:?}, elapsed {:?}", value.len(), started.elapsed());
+        }
+    }
+
+    #[test]
     fn pathological_backtracking_fails_with_a_bounded_validation_error() {
         let definition = serde_json::json!({"Type":"String","AllowedPattern":r"(a|aa)+\1"});
         let err =

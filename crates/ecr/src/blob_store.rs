@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use locallycloud_state::StateCipher;
@@ -19,7 +20,25 @@ pub(crate) const CHUNK: usize = 1024 * 1024;
 const SEAL_OVERHEAD: u64 = 1 + 12 + 16;
 /// AWS ECR quota: maximum layer size (52,000 MiB).
 pub(crate) const MAX_LAYER_BYTES: u64 = 52_000 * 1024 * 1024;
+/// Emulator safeguards across all repositories, separate from the AWS per-layer quota.
+const MAX_PENDING_UPLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_PENDING_UPLOADS: usize = 256;
 const DIRECTORY_SUFFIX: &str = ".ecr-blobs-v1";
+
+struct UploadBudget {
+    bytes: AtomicU64,
+    sessions: AtomicUsize,
+    limit: u64,
+}
+impl Default for UploadBudget {
+    fn default() -> Self {
+        Self {
+            bytes: AtomicU64::new(0),
+            sessions: AtomicUsize::new(0),
+            limit: MAX_PENDING_UPLOAD_BYTES,
+        }
+    }
+}
 
 /// Random identity of one blob file; it binds every chunk to that file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,6 +81,7 @@ pub(crate) fn sealed_len(size: u64) -> Option<u64> {
 pub(crate) struct BlobStore {
     root: PathBuf,
     cipher: Arc<StateCipher>,
+    budget: Arc<UploadBudget>,
     _temporary: Option<tempfile::TempDir>,
 }
 
@@ -73,6 +93,7 @@ impl BlobStore {
         let store = Self {
             root: PathBuf::from(root),
             cipher,
+            budget: Arc::default(),
             _temporary: None,
         };
         store.prepare()?;
@@ -89,6 +110,7 @@ impl BlobStore {
             cipher: Arc::new(
                 StateCipher::ephemeral().map_err(|_| io::Error::other("cipher unavailable"))?,
             ),
+            budget: Arc::default(),
             _temporary: Some(temporary),
         };
         store.prepare()?;
@@ -140,17 +162,32 @@ impl BlobStore {
     pub(crate) fn begin(&self, key: &RepoKey) -> io::Result<Spool> {
         let id = FileId::random()?;
         let path = self.uploads().join(id.hex());
+        self.budget
+            .sessions
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_PENDING_UPLOADS).then_some(count + 1)
+            })
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "local registry upload capacity exceeded",
+                )
+            })?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)?;
+            .open(&path)
+            .inspect_err(|_| {
+                self.budget.sessions.fetch_sub(1, Ordering::AcqRel);
+            })?;
         Ok(Spool {
             key: key.clone(),
             id,
             path,
             file,
             cipher: self.cipher.clone(),
+            budget: self.budget.clone(),
             pending: Zeroizing::new(Vec::with_capacity(CHUNK)),
             chunks: 0,
             size: 0,
@@ -268,6 +305,7 @@ pub(crate) struct Spool {
     path: PathBuf,
     file: File,
     cipher: Arc<StateCipher>,
+    budget: Arc<UploadBudget>,
     pending: Zeroizing<Vec<u8>>,
     chunks: u64,
     size: u64,
@@ -305,6 +343,18 @@ impl Spool {
             .filter(|size| *size <= MAX_LAYER_BYTES)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::FileTooLarge, "blob size limit exceeded")
+            })?;
+        self.budget
+            .bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes.len() as u64)
+                    .filter(|total| *total <= self.budget.limit)
+            })
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "local registry upload capacity exceeded",
+                )
             })?;
         self.hasher.update(bytes);
         self.size = size;
@@ -348,6 +398,9 @@ impl Spool {
         self.file.seek(SeekFrom::Start(checkpoint.file_len))?;
         self.pending = checkpoint.pending;
         self.chunks = checkpoint.chunks;
+        self.budget
+            .bytes
+            .fetch_sub(self.size - checkpoint.size, Ordering::AcqRel);
         self.size = checkpoint.size;
         self.hasher = checkpoint.hasher;
         Ok(())
@@ -372,6 +425,8 @@ impl Spool {
 impl Drop for Spool {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        self.budget.bytes.fetch_sub(self.size, Ordering::AcqRel);
+        self.budget.sessions.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -472,6 +527,46 @@ mod tests {
         assert!(spool.seal(last, &digest(&content)).is_ok());
         store.publish(&spool).unwrap();
         (spool.id(), spool.size())
+    }
+
+    #[test]
+    fn upload_budget_is_shared_and_released_by_rollback_and_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = store(directory.path());
+        store.budget = Arc::new(UploadBudget {
+            limit: 8,
+            ..UploadBudget::default()
+        });
+        let mut first = store.begin(&key()).unwrap();
+        let mut other = key();
+        other.account = "222222222222".into();
+        let mut second = store.begin(&other).unwrap();
+        let checkpoint = first.checkpoint().unwrap();
+        first.append(b"123456").unwrap();
+        assert_eq!(
+            second.append(b"789").unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert_eq!(second.size(), 0);
+        first.rollback(checkpoint).unwrap();
+        second.append(b"12345678").unwrap();
+        assert_eq!(
+            first.append(b"x").unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        drop(second);
+        first.append(b"12345678").unwrap();
+        drop(first);
+        assert_eq!(store.budget.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(store.budget.sessions.load(Ordering::Acquire), 0);
+        let mut sessions: Vec<_> = (0..MAX_PENDING_UPLOADS)
+            .map(|_| store.begin(&key()).unwrap())
+            .collect();
+        assert!(
+            matches!(store.begin(&other), Err(error) if error.kind() == io::ErrorKind::StorageFull)
+        );
+        sessions.pop();
+        assert!(store.begin(&other).is_ok());
     }
 
     #[test]

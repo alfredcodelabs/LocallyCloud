@@ -6,6 +6,7 @@ use crate::blob_store::{BlobReader, BlobStore, Checkpoint, FileId, SealError, Sp
 use crate::persistence::{EcrStateError, Persistence};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -24,6 +25,8 @@ use zeroize::Zeroizing;
 
 pub(super) const MAX_MANIFEST: usize = 4 * 1024 * 1024;
 const MAX_UPLOADS: usize = 32;
+/// Expired sessions are reclaimed on upload admission/access; no idle background task.
+const UPLOAD_IDLE_LIMIT: Duration = Duration::from_secs(3600);
 /// Streamed blob responses keep at most this many decrypted chunks in flight.
 const STREAM_CHUNKS_IN_FLIGHT: usize = 2;
 pub(super) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -524,8 +527,9 @@ impl RegistryV2Handler {
     }
 
     fn upload(&self, key: &RepoKey, id: &str) -> Result<UploadSlot, BlobFailure> {
-        let repos = self.repos.lock().map_err(|_| BlobFailure::Unavailable)?;
-        let repo = repos.get(key).ok_or(BlobFailure::RepositoryUnknown)?;
+        let mut repos = self.repos.lock().map_err(|_| BlobFailure::Unavailable)?;
+        let repo = repos.get_mut(key).ok_or(BlobFailure::RepositoryUnknown)?;
+        expire_uploads(repo);
         repo.uploads
             .get(id)
             .cloned()
@@ -596,11 +600,11 @@ impl RegistryV2Handler {
     fn claim_upload(&self, key: &RepoKey, id: &str) -> Result<Claim, BlobFailure> {
         let slot = self.upload(key, id)?;
         let mut session = slot.lock().map_err(|_| BlobFailure::Unavailable)?;
-        let spool = session.take().ok_or(BlobFailure::UploadUnknown)?;
+        let spool = session.spool.take().ok_or(BlobFailure::UploadUnknown)?;
         let checkpoint = match spool.checkpoint() {
             Ok(checkpoint) => checkpoint,
             Err(_) => {
-                *session = Some(spool);
+                session.spool = Some(spool);
                 return Err(BlobFailure::Unavailable);
             }
         };
@@ -778,6 +782,11 @@ impl RegistryV2Handler {
                 "Registry state unavailable",
             );
         };
+        if matches!(action, Action::Upload("")) && request.method == Method::POST {
+            for repo in repos.values_mut() {
+                expire_uploads(repo);
+            }
+        }
         let Some(repo) = repos.get_mut(&key) else {
             return error(
                 StatusCode::NOT_FOUND,
@@ -796,11 +805,16 @@ impl RegistryV2Handler {
                 }
                 let spool = match self.blob_store().and_then(|store| store.begin(&key)) {
                     Ok(spool) => spool,
-                    Err(_) => return unavailable(),
+                    Err(error) => return append_failure(&error),
                 };
                 let id = Uuid::new_v4().to_string();
-                repo.uploads
-                    .insert(id.clone(), Arc::new(Mutex::new(Some(spool))));
+                repo.uploads.insert(
+                    id.clone(),
+                    Arc::new(Mutex::new(UploadSession {
+                        spool: Some(spool),
+                        touched: Instant::now(),
+                    })),
+                );
                 let location = format!("/v2/{name}/blobs/uploads/{id}");
                 response(
                     StatusCode::ACCEPTED,
@@ -1063,8 +1077,20 @@ fn upload_step(request: &ServiceRequest) -> Result<UploadStep, UploadError> {
     }
 }
 
-type UploadSlot = Arc<Mutex<Option<Spool>>>;
+struct UploadSession {
+    spool: Option<Spool>,
+    touched: Instant,
+}
+type UploadSlot = Arc<Mutex<UploadSession>>;
 type Claim = (UploadSlot, Spool, Checkpoint);
+
+fn expire_uploads(repo: &mut Repository) {
+    repo.uploads.retain(|_, slot| {
+        slot.lock().is_ok_and(|session| {
+            session.spool.is_none() || session.touched.elapsed() < UPLOAD_IDLE_LIMIT
+        })
+    });
+}
 
 struct Finish<'a> {
     key: &'a RepoKey,
@@ -1079,7 +1105,8 @@ struct Finish<'a> {
 /// Return a spool to its session for the next request.
 fn release(slot: &UploadSlot, spool: Spool) {
     if let Ok(mut session) = slot.lock() {
-        *session = Some(spool);
+        session.spool = Some(spool);
+        session.touched = Instant::now();
     }
 }
 
@@ -1155,16 +1182,17 @@ async fn receive(
     let mut frames = body.into_data_stream();
     let mut batch = Zeroizing::new(Vec::with_capacity(CHUNK));
     loop {
-        let end = match frames.next().await {
-            Some(Ok(bytes)) if !data_allowed && !bytes.is_empty() => {
+        let end = match tokio::time::timeout(UPLOAD_IDLE_LIMIT, frames.next()).await {
+            Err(_) => return (Some(spool), Err(UploadError::Interrupted)),
+            Ok(Some(Ok(bytes))) if !data_allowed && !bytes.is_empty() => {
                 return (Some(spool), Err(UploadError::UndeclaredContent));
             }
-            Some(Ok(bytes)) => {
+            Ok(Some(Ok(bytes))) => {
                 batch.extend_from_slice(&bytes);
                 false
             }
-            Some(Err(_)) => return (Some(spool), Err(UploadError::Interrupted)),
-            None => true,
+            Ok(Some(Err(_))) => return (Some(spool), Err(UploadError::Interrupted)),
+            Ok(None) => true,
         };
         if batch.len() >= CHUNK || (end && !batch.is_empty()) {
             let data = std::mem::replace(&mut batch, Zeroizing::new(Vec::with_capacity(CHUNK)));
@@ -1342,7 +1370,13 @@ impl BlobFailure {
     }
 }
 fn append_failure(failure: &std::io::Error) -> Response {
-    if failure.kind() == std::io::ErrorKind::FileTooLarge {
+    if failure.kind() == std::io::ErrorKind::StorageFull {
+        error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "TOOMANYREQUESTS",
+            "Local registry upload capacity exceeded",
+        )
+    } else if failure.kind() == std::io::ErrorKind::FileTooLarge {
         error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "BLOB_UPLOAD_INVALID",
@@ -1522,6 +1556,71 @@ mod tests {
         assert!(!execution_blob_budget(&manifest));
         manifest["config"]["size"] = serde_json::Value::Null;
         assert!(!execution_blob_budget(&manifest));
+    }
+
+    #[tokio::test]
+    async fn expired_idle_uploads_release_their_files_and_capacity() {
+        let handler = RegistryV2Handler::new();
+        let account = "111111111111";
+        handler.provision_repository(account, "us-east-1", "team/app", false);
+        let key = RepoKey {
+            account: account.into(),
+            region: "us-east-1".into(),
+            name: "team/app".into(),
+        };
+        let mut paths = Vec::new();
+        for _ in 0..MAX_UPLOADS {
+            let response = handler
+                .handle(request(
+                    Method::POST,
+                    "/v2/team/app/blobs/uploads/",
+                    b"",
+                    account,
+                    None,
+                ))
+                .await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            paths.push(
+                response.headers()[http::header::LOCATION]
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        assert_eq!(
+            handler
+                .handle(request(
+                    Method::POST,
+                    "/v2/team/app/blobs/uploads/",
+                    b"",
+                    account,
+                    None
+                ))
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        {
+            let repos = handler.repos.lock().unwrap();
+            for slot in repos[&key].uploads.values() {
+                slot.lock().unwrap().touched = Instant::now() - UPLOAD_IDLE_LIMIT;
+            }
+        }
+        let expired = handler
+            .handle(request(Method::PATCH, &paths[0], b"data", account, None))
+            .await;
+        assert_eq!(expired.status(), StatusCode::NOT_FOUND);
+        assert!(handler.repos.lock().unwrap()[&key].uploads.is_empty());
+        let next = handler
+            .handle(request(
+                Method::POST,
+                "/v2/team/app/blobs/uploads/",
+                b"",
+                account,
+                None,
+            ))
+            .await;
+        assert_eq!(next.status(), StatusCode::ACCEPTED);
     }
 
     #[tokio::test]

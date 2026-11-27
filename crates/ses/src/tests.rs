@@ -313,7 +313,7 @@ async fn fixture_send(
 }
 use axum::response::Response;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn provider_retry_keeps_payload_and_idempotency_and_changed_credentials_block_jobs() {
+async fn provider_retry_keeps_payload_and_idempotency() {
     let f = Fixture::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -332,7 +332,6 @@ async fn provider_retry_keeps_payload_and_idempotency_and_changed_credentials_bl
     let credentials =
         SesCredentials::from_lookup(&config, &|_| Some("re_fixture_secret".into())).unwrap();
     let delivery = Delivery::fixture(&config, credentials, &origin);
-    let binding = delivery.binding.clone();
     let h = Handler::with_delivery(f.store.clone(), config.clone(), delivery, Weak::new());
     identity(&h, "example.com").await;
     let (_, value) = call(&h, "POST", "/v2/email/outbound-emails", mail()).await;
@@ -350,17 +349,24 @@ async fn provider_retry_keeps_payload_and_idempotency_and_changed_credentials_bl
     assert_eq!(observed[0].1["from"], "Sender <sender@example.com>");
     assert_eq!(observed[0].1["bcc"], json!(["hidden@example.net"]));
     assert_eq!(observed[0].1["reply_to"], json!(["reply@example.com"]));
+    server.abort();
+}
+
+#[test]
+fn changed_credentials_block_jobs_and_capture_stays_captured() {
+    let f = Fixture::new();
+    f.store
+        .create(ACCOUNT, "us-east-1", &verified("example.com"), false)
+        .unwrap();
+    let config = SesConfig {
+        provider: Provider::Resend,
+        ..SesConfig::default()
+    };
+    let binding = "original-credential-binding";
     let input = crate::model::Mail::parse(&mail()).unwrap();
     let id = f
         .store
-        .accept(
-            ACCOUNT,
-            "us-east-1",
-            input,
-            &config,
-            &binding,
-            "example.com",
-        )
+        .accept(ACCOUNT, "us-east-1", input, &config, binding, "example.com")
         .unwrap();
     assert!(f
         .store
@@ -381,9 +387,8 @@ async fn provider_retry_keeps_payload_and_idempotency_and_changed_credentials_bl
             "example.com",
         )
         .unwrap();
-    assert!(f.store.claim(&binding, 1).unwrap().is_none());
+    assert!(f.store.claim(binding, 1).unwrap().is_none());
     assert_eq!(f.state(&capture_id), "captured");
-    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
