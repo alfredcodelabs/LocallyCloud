@@ -6,6 +6,7 @@
 //! requests whose disposition is `Native`, so adding a service does not change the router.
 
 use async_trait::async_trait;
+use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -43,6 +44,24 @@ pub struct ServiceRequest {
 #[async_trait]
 pub trait NativeHandler: Send + Sync {
     async fn handle(&self, request: ServiceRequest) -> Response;
+
+    /// Whether this request's body goes to [`Self::handle_streaming`] unbuffered instead of
+    /// being read whole first. Decided from the head alone, so the handler must authenticate
+    /// the request without its body; Core never streams a body it must verify a signature over.
+    fn streams_request_body(&self, _method: &Method, _uri: &Uri, _headers: &HeaderMap) -> bool {
+        false
+    }
+
+    /// Handle a request accepted by [`Self::streams_request_body`]; `request.body` is empty.
+    async fn handle_streaming(&self, _request: ServiceRequest, _body: Body) -> Response {
+        crate::error_mapping::AwsError::new(
+            "InternalFailure",
+            "request body streaming is not implemented by this service",
+            500,
+        )
+        .render(crate::registry::AwsProtocol::RestJson)
+        .into_response()
+    }
 
     async fn handle_private(
         &self,

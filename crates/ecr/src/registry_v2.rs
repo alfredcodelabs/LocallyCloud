@@ -2,7 +2,7 @@
 //!
 //! The control plane shares this repository state. Only EcrHandler may pass external
 //! requests here after validating a scoped, unexpired Basic token.
-use crate::blob_store::{BlobReader, BlobStore, FileId, SealError, Spool};
+use crate::blob_store::{BlobReader, BlobStore, Checkpoint, FileId, SealError, Spool, CHUNK};
 use crate::persistence::{EcrStateError, Persistence};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::response::Response;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::ecr::{
@@ -102,7 +103,7 @@ struct Repository {
     blobs: BTreeMap<String, Blob>,
     manifests: BTreeMap<String, (Bytes, &'static str)>,
     tags: BTreeMap<String, String>,
-    uploads: BTreeMap<String, Arc<Mutex<Option<Spool>>>>,
+    uploads: BTreeMap<String, UploadSlot>,
     immutable_tags: bool,
 }
 #[derive(Clone, Default)]
@@ -522,7 +523,7 @@ impl RegistryV2Handler {
         }
     }
 
-    fn upload(&self, key: &RepoKey, id: &str) -> Result<Arc<Mutex<Option<Spool>>>, BlobFailure> {
+    fn upload(&self, key: &RepoKey, id: &str) -> Result<UploadSlot, BlobFailure> {
         let repos = self.repos.lock().map_err(|_| BlobFailure::Unavailable)?;
         let repo = repos.get(key).ok_or(BlobFailure::RepositoryUnknown)?;
         repo.uploads
@@ -539,120 +540,148 @@ impl RegistryV2Handler {
         }
     }
 
-    fn append_upload(&self, request: &ServiceRequest, key: &RepoKey, id: &str) -> Response {
-        if !request.uri.query().is_none_or(str::is_empty) {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "UNSUPPORTED",
-                "Upload query is unsupported",
-            );
-        }
-        let upload = match self.upload(key, id) {
-            Ok(upload) => upload,
+    /// Receive a `PATCH`/`PUT` upload body as it arrives; nothing is buffered beyond one
+    /// sealing batch. The session's spool is held by this request until it finishes, and
+    /// any failure restores it to where the request started so the client can retry.
+    pub(super) async fn receive_upload(&self, request: ServiceRequest, body: Body) -> Response {
+        let (name, id) = match route(request.uri.path()) {
+            Ok((name, Action::Upload(id))) if !id.is_empty() => (name, id.to_owned()),
+            Ok(_) => return RegistryError::UnsupportedOperation.into_response(),
+            Err(error) => return error.into_response(),
+        };
+        let step = match upload_step(&request) {
+            Ok(step) => step,
             Err(failure) => return failure.into_response(),
         };
-        let Ok(mut spool) = upload.lock() else {
-            return unavailable();
-        };
-        let Some(active) = spool.as_mut() else {
-            return upload_unknown();
-        };
-        if let Err(failure) = active.append(&request.body) {
-            // A partially written chunk cannot be resumed; the session ends here.
-            *spool = None;
-            drop(spool);
-            self.forget_upload(key, id);
-            return append_failure(&failure);
-        }
-        let mut result = response(
-            StatusCode::ACCEPTED,
-            Bytes::new(),
-            None,
-            Some(&format!("/v2/{}/blobs/uploads/{id}", key.name)),
-            Some(id),
-        );
-        if let Some(last) = active.size().checked_sub(1) {
-            if let Ok(range) = format!("0-{last}").parse() {
-                result.headers_mut().insert(http::header::RANGE, range);
-            }
-        }
-        result
+        // A completion authorized without UploadLayerPart must not carry layer data.
+        let data_allowed = matches!(step, UploadStep::Append) || declares_body(&request);
+        let key = RepoKey::new(&request, name);
+        // Detached: if the connection drops and the request future with it, the task still
+        // sees the body fail and rolls the session back instead of losing its spool.
+        let handler = self.clone();
+        tokio::spawn(async move {
+            let claim = {
+                let (handler, key, id) = (handler.clone(), key.clone(), id.clone());
+                tokio::task::spawn_blocking(move || handler.claim_upload(&key, &id)).await
+            };
+            let (slot, spool, checkpoint) = match claim {
+                Ok(Ok(claim)) => claim,
+                Ok(Err(failure)) => return failure.into_response(),
+                Err(_) => return unavailable(),
+            };
+            let (spool, received) = receive(spool, body, data_allowed).await;
+            tokio::task::spawn_blocking(move || {
+                let Some(spool) = spool else {
+                    handler.forget_upload(&key, &id);
+                    return unavailable();
+                };
+                handler.finish_upload(Finish {
+                    key: &key,
+                    id: &id,
+                    slot: &slot,
+                    spool,
+                    checkpoint,
+                    received,
+                    step,
+                })
+            })
+            .await
+            .unwrap_or_else(|_| unavailable())
+        })
+        .await
+        .unwrap_or_else(|_| unavailable())
     }
 
-    fn complete_upload(&self, request: &ServiceRequest, key: &RepoKey, id: &str) -> Response {
-        let Some(digest) = request
-            .uri
-            .query()
-            .and_then(|query| query.strip_prefix("digest="))
-        else {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "DIGEST_INVALID",
-                "digest is required",
-            );
-        };
-        if !valid_digest(digest) {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "DIGEST_INVALID",
-                "Only sha256 digest is supported",
-            );
-        }
-        let upload = match self.upload(key, id) {
-            Ok(upload) => upload,
-            Err(failure) => return failure.into_response(),
-        };
-        let Ok(mut session) = upload.lock() else {
-            return unavailable();
-        };
-        let Some(spool) = session.as_mut() else {
-            return upload_unknown();
-        };
-        let Ok(store) = self.blob_store() else {
-            return unavailable();
-        };
-        let Ok(checkpoint) = spool.checkpoint() else {
-            return unavailable();
-        };
-        // Every failure restores the checkpoint so the client can retry the completion.
-        let failure = match spool.seal(&request.body, digest) {
-            Ok(()) => self
-                .commit_blob(&store, spool, key, digest)
-                .err()
-                .map(BlobFailure::into_response),
-            Err(SealError::TooLarge) => Some(error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "BLOB_UPLOAD_INVALID",
-                "Blob size limit exceeded",
-            )),
-            Err(SealError::DigestMismatch) => Some(error(
-                StatusCode::BAD_REQUEST,
-                "DIGEST_INVALID",
-                "Blob digest mismatch",
-            )),
-            Err(SealError::Io(failure)) => {
-                tracing::warn!(error = %failure, "ECR blob upload could not be sealed");
-                Some(unavailable())
+    /// Take the session's spool; a concurrent request on the same session finds it absent.
+    fn claim_upload(&self, key: &RepoKey, id: &str) -> Result<Claim, BlobFailure> {
+        let slot = self.upload(key, id)?;
+        let mut session = slot.lock().map_err(|_| BlobFailure::Unavailable)?;
+        let spool = session.take().ok_or(BlobFailure::UploadUnknown)?;
+        let checkpoint = match spool.checkpoint() {
+            Ok(checkpoint) => checkpoint,
+            Err(_) => {
+                *session = Some(spool);
+                return Err(BlobFailure::Unavailable);
             }
         };
-        if let Some(response) = failure {
-            if spool.rollback(checkpoint).is_err() {
-                *session = None;
-                drop(session);
+        drop(session);
+        Ok((slot, spool, checkpoint))
+    }
+
+    fn finish_upload(&self, finish: Finish<'_>) -> Response {
+        let Finish {
+            key,
+            id,
+            slot,
+            mut spool,
+            checkpoint,
+            received,
+            step,
+        } = finish;
+        let outcome = received.and_then(|()| match &step {
+            UploadStep::Append => Ok(()),
+            UploadStep::Complete(digest) => self.seal_and_commit(&mut spool, key, digest),
+        });
+        if let Err(failure) = outcome {
+            if spool.rollback(checkpoint).is_ok() {
+                release(slot, spool);
+            } else {
                 self.forget_upload(key, id);
             }
-            return response;
+            return failure.into_response();
         }
-        *session = None;
-        drop(session);
-        self.forget_upload(key, id);
-        response(
-            StatusCode::CREATED,
-            Bytes::new(),
-            Some(digest),
-            Some(&format!("/v2/{}/blobs/{digest}", key.name)),
-            None,
-        )
+        match step {
+            UploadStep::Append => {
+                let size = spool.size();
+                release(slot, spool);
+                let mut result = response(
+                    StatusCode::ACCEPTED,
+                    Bytes::new(),
+                    None,
+                    Some(&format!("/v2/{}/blobs/uploads/{id}", key.name)),
+                    Some(id),
+                );
+                if let Some(last) = size.checked_sub(1) {
+                    if let Ok(range) = format!("0-{last}").parse() {
+                        result.headers_mut().insert(http::header::RANGE, range);
+                    }
+                }
+                result
+            }
+            UploadStep::Complete(digest) => {
+                drop(spool);
+                self.forget_upload(key, id);
+                response(
+                    StatusCode::CREATED,
+                    Bytes::new(),
+                    Some(&digest),
+                    Some(&format!("/v2/{}/blobs/{digest}", key.name)),
+                    None,
+                )
+            }
+        }
+    }
+
+    fn seal_and_commit(
+        &self,
+        spool: &mut Spool,
+        key: &RepoKey,
+        digest: &str,
+    ) -> Result<(), UploadError> {
+        let store = self
+            .blob_store()
+            .map_err(|_| UploadError::Blob(BlobFailure::Unavailable))?;
+        match spool.seal(&[], digest) {
+            Ok(()) => self
+                .commit_blob(&store, spool, key, digest)
+                .map_err(UploadError::Blob),
+            Err(SealError::TooLarge) => Err(UploadError::TooLarge),
+            Err(SealError::DigestMismatch) => Err(UploadError::DigestMismatch),
+            Err(SealError::Io(failure)) => {
+                tracing::warn!(error = %failure, "ECR blob upload could not be sealed");
+                Err(UploadError::Blob(BlobFailure::Unavailable))
+            }
+        }
     }
 
     /// Publish and index a sealed spool; on error nothing is committed.
@@ -738,11 +767,9 @@ impl RegistryV2Handler {
         };
         let key = RepoKey::new(request, name);
         // Blob content is written and read outside the registry lock.
-        match (&action, &request.method) {
-            (Action::Upload(id), &Method::PATCH) => return self.append_upload(request, &key, id),
-            (Action::Upload(id), &Method::PUT) => return self.complete_upload(request, &key, id),
-            (Action::Blob(digest), &Method::GET) => return self.get_blob(&key, digest),
-            _ => {}
+        // Upload bodies arrive through `receive_upload`, never buffered here.
+        if let (Action::Blob(digest), &Method::GET) = (&action, &request.method) {
+            return self.get_blob(&key, digest);
         }
         let Ok(mut repos) = self.repos.lock() else {
             return error(
@@ -992,6 +1019,173 @@ impl RegistryError {
     }
 }
 
+/// Registry requests whose body is layer content, received by `receive_upload`.
+pub(crate) fn streams_upload(method: &Method, path: &str) -> bool {
+    matches!(*method, Method::PATCH | Method::PUT)
+        && matches!(route(path), Ok((_, Action::Upload(id))) if !id.is_empty())
+}
+
+/// Whether the request carries content: buffered bytes or a streamed body announced by
+/// its framing headers.
+fn declares_body(request: &ServiceRequest) -> bool {
+    !request.body.is_empty()
+        || request
+            .headers
+            .contains_key(http::header::TRANSFER_ENCODING)
+        || request
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .is_some_and(|length| length.as_bytes() != b"0")
+}
+
+enum UploadStep {
+    Append,
+    /// Seal and commit under this validated digest.
+    Complete(String),
+}
+
+/// Validate an upload's query before any of its body is read.
+fn upload_step(request: &ServiceRequest) -> Result<UploadStep, UploadError> {
+    match request.method {
+        Method::PATCH if request.uri.query().is_none_or(str::is_empty) => Ok(UploadStep::Append),
+        Method::PATCH => Err(UploadError::UnsupportedQuery),
+        Method::PUT => match request
+            .uri
+            .query()
+            .and_then(|query| query.strip_prefix("digest="))
+        {
+            None => Err(UploadError::DigestRequired),
+            Some(digest) if !valid_digest(digest) => Err(UploadError::DigestUnsupported),
+            Some(digest) => Ok(UploadStep::Complete(digest.to_owned())),
+        },
+        _ => Err(UploadError::UnsupportedOperation),
+    }
+}
+
+type UploadSlot = Arc<Mutex<Option<Spool>>>;
+type Claim = (UploadSlot, Spool, Checkpoint);
+
+struct Finish<'a> {
+    key: &'a RepoKey,
+    id: &'a str,
+    slot: &'a UploadSlot,
+    spool: Spool,
+    checkpoint: Checkpoint,
+    received: Result<(), UploadError>,
+    step: UploadStep,
+}
+
+/// Return a spool to its session for the next request.
+fn release(slot: &UploadSlot, spool: Spool) {
+    if let Ok(mut session) = slot.lock() {
+        *session = Some(spool);
+    }
+}
+
+/// Why an upload request failed.
+enum UploadError {
+    UnsupportedQuery,
+    DigestRequired,
+    DigestUnsupported,
+    UnsupportedOperation,
+    Interrupted,
+    UndeclaredContent,
+    Write(std::io::Error),
+    TooLarge,
+    DigestMismatch,
+    Blob(BlobFailure),
+}
+
+impl UploadError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = match self {
+            Self::UnsupportedQuery => (
+                StatusCode::BAD_REQUEST,
+                "UNSUPPORTED",
+                "Upload query is unsupported",
+            ),
+            Self::DigestRequired => (
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+                "digest is required",
+            ),
+            Self::DigestUnsupported => (
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+                "Only sha256 digest is supported",
+            ),
+            Self::UnsupportedOperation => {
+                return RegistryError::UnsupportedOperation.into_response()
+            }
+            Self::Interrupted => (
+                StatusCode::BAD_REQUEST,
+                "BLOB_UPLOAD_INVALID",
+                "Upload body was interrupted",
+            ),
+            Self::UndeclaredContent => (
+                StatusCode::BAD_REQUEST,
+                "BLOB_UPLOAD_INVALID",
+                "Upload content requires a Content-Length or Transfer-Encoding header",
+            ),
+            Self::Write(failure) => return append_failure(&failure),
+            Self::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "BLOB_UPLOAD_INVALID",
+                "Blob size limit exceeded",
+            ),
+            Self::DigestMismatch => (
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+                "Blob digest mismatch",
+            ),
+            Self::Blob(failure) => return failure.into_response(),
+        };
+        error(status, code, message)
+    }
+}
+
+/// Append the body to the spool in `CHUNK` batches on a blocking worker. Returns the spool
+/// unless a worker failed, which drops it and its file.
+async fn receive(
+    mut spool: Spool,
+    body: Body,
+    data_allowed: bool,
+) -> (Option<Spool>, Result<(), UploadError>) {
+    let mut frames = body.into_data_stream();
+    let mut batch = Zeroizing::new(Vec::with_capacity(CHUNK));
+    loop {
+        let end = match frames.next().await {
+            Some(Ok(bytes)) if !data_allowed && !bytes.is_empty() => {
+                return (Some(spool), Err(UploadError::UndeclaredContent));
+            }
+            Some(Ok(bytes)) => {
+                batch.extend_from_slice(&bytes);
+                false
+            }
+            Some(Err(_)) => return (Some(spool), Err(UploadError::Interrupted)),
+            None => true,
+        };
+        if batch.len() >= CHUNK || (end && !batch.is_empty()) {
+            let data = std::mem::replace(&mut batch, Zeroizing::new(Vec::with_capacity(CHUNK)));
+            match tokio::task::spawn_blocking(move || {
+                let appended = spool.append(&data);
+                (spool, appended)
+            })
+            .await
+            {
+                Ok((returned, Ok(()))) => spool = returned,
+                Ok((returned, Err(failure))) => {
+                    return (Some(returned), Err(UploadError::Write(failure)));
+                }
+                Err(_) => return (None, Err(UploadError::Blob(BlobFailure::Unavailable))),
+            }
+        }
+        if end {
+            return (Some(spool), Ok(()));
+        }
+    }
+}
+
 fn route(path: &str) -> Result<(&str, Action<'_>), RegistryError> {
     let Some(path) = path.strip_prefix("/v2/") else {
         return Err(RegistryError::UnsupportedPath);
@@ -1032,7 +1226,7 @@ pub(super) fn authorization(
     let actions: &'static [&'static str] = match (action, &request.method) {
         (Action::Upload(""), &Method::POST) => &["InitiateLayerUpload"],
         (Action::Upload(_), &Method::PATCH) => &["UploadLayerPart"],
-        (Action::Upload(_), &Method::PUT) if request.body.is_empty() => &["CompleteLayerUpload"],
+        (Action::Upload(_), &Method::PUT) if !declares_body(request) => &["CompleteLayerUpload"],
         (Action::Upload(_), &Method::PUT) => &["UploadLayerPart", "CompleteLayerUpload"],
         (Action::Upload(_), &Method::DELETE) => {
             return Err(RegistryError::UnsupportedCancellation);
@@ -1235,6 +1429,10 @@ pub(super) fn error(status: StatusCode, code: &str, message: &str) -> Response {
 #[async_trait]
 impl NativeHandler for RegistryV2Handler {
     async fn handle(&self, request: ServiceRequest) -> Response {
+        if streams_upload(&request.method, request.uri.path()) {
+            let body = Body::from(request.body.clone());
+            return self.receive_upload(request, body).await;
+        }
         let handler = self.clone();
         match tokio::task::spawn_blocking(move || handler.process(&request)).await {
             Ok(response) => response,
@@ -1396,6 +1594,172 @@ mod tests {
             .await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
+    fn streamed(chunks: Vec<Result<&'static [u8], &'static str>>) -> Body {
+        Body::from_stream(futures_util::stream::iter(chunks.into_iter().map(
+            |chunk| chunk.map(Bytes::from_static).map_err(std::io::Error::other),
+        )))
+    }
+
+    #[tokio::test]
+    async fn interrupted_or_undeclared_upload_bodies_leave_the_session_retryable() {
+        let handler = RegistryV2Handler::new();
+        let account = "111111111111";
+        assert!(handler.provision_repository(account, "us-east-1", "team/app", false));
+        let start = handler
+            .handle(request(
+                Method::POST,
+                "/v2/team/app/blobs/uploads/",
+                b"",
+                account,
+                None,
+            ))
+            .await;
+        let location = start.headers()[http::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let first = handler
+            .receive_upload(
+                request(Method::PATCH, &location, b"", account, None),
+                streamed(vec![Ok(b"kept ")]),
+            )
+            .await;
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        assert_eq!(first.headers()[http::header::RANGE], "0-4");
+        // A client disconnect mid-body discards only that request's bytes.
+        let interrupted = handler
+            .receive_upload(
+                request(Method::PATCH, &location, b"", account, None),
+                streamed(vec![Ok(b"lost"), Err("connection reset")]),
+            )
+            .await;
+        assert_eq!(interrupted.status(), StatusCode::BAD_REQUEST);
+        // A completion without framing headers was authorized without UploadLayerPart.
+        let digest = sha256(b"kept layer");
+        let undeclared = handler
+            .receive_upload(
+                request(
+                    Method::PUT,
+                    &format!("{location}?digest={digest}"),
+                    b"",
+                    account,
+                    None,
+                ),
+                streamed(vec![Ok(b"layer")]),
+            )
+            .await;
+        assert_eq!(undeclared.status(), StatusCode::BAD_REQUEST);
+        let mut declared = request(
+            Method::PUT,
+            &format!("{location}?digest={digest}"),
+            b"",
+            account,
+            None,
+        );
+        declared.headers.insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_static("5"),
+        );
+        let completed = handler
+            .receive_upload(declared, streamed(vec![Ok(b"lay"), Ok(b"er")]))
+            .await;
+        assert_eq!(completed.status(), StatusCode::CREATED);
+        let found = handler
+            .handle(request(
+                Method::GET,
+                &format!("/v2/team/app/blobs/{digest}"),
+                b"",
+                account,
+                None,
+            ))
+            .await;
+        assert_eq!(body(found).await, b"kept layer");
+    }
+
+    #[tokio::test]
+    async fn dropped_request_still_rolls_the_session_back() {
+        let handler = RegistryV2Handler::new();
+        let account = "111111111111";
+        assert!(handler.provision_repository(account, "us-east-1", "team/app", false));
+        let start = handler
+            .handle(request(
+                Method::POST,
+                "/v2/team/app/blobs/uploads/",
+                b"",
+                account,
+                None,
+            ))
+            .await;
+        let location = start.headers()[http::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let frames = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|frame| (frame, receiver))
+        });
+        let upload = handler.clone();
+        let patch = request(Method::PATCH, &location, b"", account, None);
+        let dropped = tokio::spawn(async move {
+            upload
+                .receive_upload(patch, Body::from_stream(frames))
+                .await
+        });
+        sender.send(Ok(Bytes::from_static(b"par"))).await.unwrap();
+        // With capacity 1, this send completes only once the receiver took the first frame.
+        sender.send(Ok(Bytes::from_static(b"tial"))).await.unwrap();
+        dropped.abort();
+        // The connection closing surfaces as a body error to the detached receiver.
+        sender
+            .send(Err(std::io::Error::other("connection closed")))
+            .await
+            .unwrap();
+        drop(sender);
+        let digest = sha256(b"layer");
+        for _ in 0..100 {
+            let retried = handler
+                .handle(request(
+                    Method::PUT,
+                    &format!("{location}?digest={digest}"),
+                    b"layer",
+                    account,
+                    None,
+                ))
+                .await;
+            if retried.status() == StatusCode::CREATED {
+                return;
+            }
+            assert_eq!(
+                retried.status(),
+                StatusCode::NOT_FOUND,
+                "only a busy session may refuse"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("session was not restored after the dropped request");
+    }
+
+    #[test]
+    fn completion_with_content_requires_upload_permission() {
+        let account = "111111111111";
+        let path = format!("/v2/team/app/blobs/uploads/id?digest={}", sha256(b""));
+        let actions =
+            |request: &ServiceRequest| authorization(request).ok().flatten().unwrap().actions;
+        assert_eq!(
+            actions(&request(Method::PUT, &path, b"", account, None)),
+            ["CompleteLayerUpload"]
+        );
+        let mut announced = request(Method::PUT, &path, b"", account, None);
+        announced.headers.insert(
+            http::header::TRANSFER_ENCODING,
+            http::HeaderValue::from_static("chunked"),
+        );
+        assert_eq!(
+            actions(&announced),
+            ["UploadLayerPart", "CompleteLayerUpload"]
+        );
+    }
+
     #[tokio::test]
     async fn manifest_requires_blobs_and_immutable_tag_preserves_original() {
         let handler = RegistryV2Handler::new();

@@ -24,6 +24,7 @@ use axum::response::Response;
 use base64::Engine;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use http::{HeaderMap, Method, Uri};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -260,28 +261,37 @@ impl EcrHandler {
         }]}))
     }
 
-    async fn handle_registry(&self, request: ServiceRequest) -> Response {
+    /// Authenticate and authorize a Registry request from its head, then serve it. Upload
+    /// bodies (`stream`, or the buffered bytes) are read only after admission.
+    async fn handle_registry(&self, request: ServiceRequest, stream: Option<Body>) -> Response {
         let handler = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let Some(scope) = handler.basic_scope(&request) else {
-                return registry_unauthorized();
-            };
+        let admitted = tokio::task::spawn_blocking(move || {
+            let scope = handler
+                .basic_scope(&request)
+                .ok_or(RegistryRejection::Unauthenticated)?;
             let mut request = request;
             request.account_id = scope.account.clone();
             request.region = scope.region.clone();
-            if let Err(error) = handler.authorize_registry(&scope, &request) {
-                return error.into_response();
-            }
-            handler.registry_v2.process(&request)
+            handler
+                .authorize_registry(&scope, &request)
+                .map_err(RegistryRejection::Denied)?;
+            Ok(request)
         })
-        .await
-        .unwrap_or_else(|_| {
-            registry_v2::error(
-                http::StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                "Registry state unavailable",
-            )
-        })
+        .await;
+        let request = match admitted {
+            Ok(Ok(request)) => request,
+            Ok(Err(RegistryRejection::Unauthenticated)) => return registry_unauthorized(),
+            Ok(Err(RegistryRejection::Denied(error))) => return error.into_response(),
+            Err(_) => return registry_state_unavailable(),
+        };
+        if registry_v2::streams_upload(&request.method, request.uri.path()) {
+            let body = stream.unwrap_or_else(|| Body::from(request.body.clone()));
+            return self.registry_v2.receive_upload(request, body).await;
+        }
+        let handler = self.clone();
+        tokio::task::spawn_blocking(move || handler.registry_v2.process(&request))
+            .await
+            .unwrap_or_else(|_| registry_state_unavailable())
     }
 
     fn basic_scope(&self, request: &ServiceRequest) -> Option<RegistryToken> {
@@ -1020,8 +1030,35 @@ fn now_epoch() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Why a Registry request was not admitted before its body is read.
+enum RegistryRejection {
+    Unauthenticated,
+    Denied(registry_v2::RegistryError),
+}
+
+fn registry_state_unavailable() -> Response {
+    registry_v2::error(
+        http::StatusCode::INTERNAL_SERVER_ERROR,
+        "UNKNOWN",
+        "Registry state unavailable",
+    )
+}
+
 #[async_trait]
 impl NativeHandler for EcrHandler {
+    /// Layer uploads authenticate with a Basic registry token, which covers no body bytes.
+    fn streams_request_body(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+        headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("Basic "))
+            && registry_v2::streams_upload(method, uri.path())
+    }
+
+    async fn handle_streaming(&self, request: ServiceRequest, body: Body) -> Response {
+        self.handle_registry(request, Some(body)).await
+    }
+
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
         Ok(self
             .repos
@@ -1036,7 +1073,7 @@ impl NativeHandler for EcrHandler {
 
     async fn handle(&self, request: ServiceRequest) -> Response {
         if request.uri.path() == "/v2" || request.uri.path().starts_with("/v2/") {
-            return self.handle_registry(request).await;
+            return self.handle_registry(request, None).await;
         }
         let handler = self.clone();
         let operation_request = request.clone();

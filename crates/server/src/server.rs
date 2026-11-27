@@ -1044,6 +1044,26 @@ async fn dispatch_handler(State(state): State<AppState>, req: Request) -> Respon
             .await;
     }
 
+    // Uploads that authenticate from the head (registry layers) stream past the body limit.
+    if state
+        .dispatcher
+        .streams_body(&parts.method, &parts.uri, &parts.headers)
+    {
+        let connection = peer
+            .as_ref()
+            .map(|ConnectInfo(info)| (info.peer.ip(), info.secure_transport));
+        return state
+            .dispatcher
+            .dispatch_streaming(
+                &parts.method,
+                &parts.uri,
+                &parts.headers,
+                body,
+                &new_request_id(),
+                connection,
+            )
+            .await;
+    }
     let body_bytes = match axum::body::to_bytes(body, state.max_request_body_bytes).await {
         Ok(bytes) => bytes,
         Err(_) => {

@@ -457,7 +457,16 @@ impl InternalDispatcher {
         request_id: &str,
     ) -> Response {
         self.dispatch_in_scope(
-            method, uri, headers, body, request_id, None, false, None, None, None,
+            method,
+            uri,
+            headers,
+            body.into(),
+            request_id,
+            None,
+            false,
+            None,
+            None,
+            None,
         )
         .await
     }
@@ -488,7 +497,7 @@ impl InternalDispatcher {
                 method,
                 uri,
                 headers,
-                body,
+                body.into(),
                 &crate::observability::new_request_id(),
                 None,
                 false,
@@ -530,7 +539,7 @@ impl InternalDispatcher {
             method,
             uri,
             headers,
-            body,
+            body.into(),
             request_id,
             None,
             false,
@@ -556,7 +565,7 @@ impl InternalDispatcher {
             method,
             uri,
             headers,
-            body,
+            body.into(),
             request_id,
             None,
             false,
@@ -583,7 +592,7 @@ impl InternalDispatcher {
             method,
             uri,
             headers,
-            body,
+            body.into(),
             request_id,
             Some((account_id, region)),
             false,
@@ -610,11 +619,71 @@ impl InternalDispatcher {
             method,
             uri,
             headers,
-            body,
+            body.into(),
             request_id,
             Some((account_id, region)),
             true,
             None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Whether the front door streams this request's body instead of buffering it: it claims
+    /// no SigV4 identity, so no signature covers the body, and it resolves to a native
+    /// handler that accepts it unbuffered ([`NativeHandler::streams_request_body`]).
+    ///
+    /// [`NativeHandler::streams_request_body`]: crate::handler::NativeHandler::streams_request_body
+    pub fn streams_body(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+        let authorization = header_str(headers, "authorization");
+        let x_amz_credential = uri.query().and_then(extract_x_amz_credential);
+        if claims_sigv4_identity(authorization.as_deref(), x_amz_credential.as_deref()) {
+            return false;
+        }
+        let Some(registry) = self.registry.upgrade() else {
+            return false;
+        };
+        let x_amz_target = header_str(headers, "x-amz-target");
+        let host = header_str(headers, "host");
+        let input = RouteInput {
+            authorization: authorization.as_deref(),
+            x_amz_credential: None,
+            x_amz_target: x_amz_target.as_deref(),
+            host: host.as_deref(),
+            path: uri.path(),
+            body: &[],
+        };
+        resolve_with_endpoint(&registry, &input, self.endpoint_host.as_deref())
+            .ok()
+            .filter(|decision| {
+                matches!(decision.disposition, RouteDisposition::HandledNatively)
+                    && crate::router::permits_method(decision, method)
+            })
+            .and_then(|decision| registry.native_handler(&decision.service_name))
+            .is_some_and(|handler| handler.streams_request_body(method, uri, headers))
+    }
+
+    /// Dispatch an external request accepted by [`Self::streams_body`]; the handler reads
+    /// the body as it arrives. Routing, audit and metering see an empty body.
+    pub async fn dispatch_streaming(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: axum::body::Body,
+        request_id: &str,
+        connection: Option<(IpAddr, bool)>,
+    ) -> Response {
+        self.dispatch_in_scope(
+            method,
+            uri,
+            headers,
+            RequestBody::Streaming(body),
+            request_id,
+            None,
+            false,
+            connection,
             None,
             None,
         )
@@ -627,7 +696,7 @@ impl InternalDispatcher {
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
-        body: Bytes,
+        body: RequestBody,
         request_id: &str,
         scope: Option<(&str, &str)>,
         suppressed: bool,
@@ -662,7 +731,7 @@ impl InternalDispatcher {
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
-        body: Bytes,
+        body: RequestBody,
         request_id: &str,
         scope: Option<(&str, &str)>,
         suppressed: bool,
@@ -671,6 +740,10 @@ impl InternalDispatcher {
         private_ingress: Option<PrivateApiIngress>,
     ) -> Response {
         let started_at = SystemTime::now();
+        let (body, stream) = match body {
+            RequestBody::Buffered(body) => (body, None),
+            RequestBody::Streaming(stream) => (Bytes::new(), Some(stream)),
+        };
         let authorization = header_str(headers, "authorization");
         let x_amz_target = header_str(headers, "x-amz-target");
         let host = header_str(headers, "host");
@@ -778,7 +851,11 @@ impl InternalDispatcher {
             .unwrap_or(scope_region);
         log_routing_decision(&decision, request_id);
         if let Some(meter) = &self.meter {
-            meter.record(decision.service_name.as_str(), body.len() as u64);
+            let bytes_in = match stream.as_ref() {
+                Some(_) => declared_content_length(headers),
+                None => body.len() as u64,
+            };
+            meter.record(decision.service_name.as_str(), bytes_in);
         }
         let protocol = registry
             .lookup(&decision.service_name)
@@ -856,6 +933,15 @@ impl InternalDispatcher {
             Some(scope_account.clone())
         };
         let signature_rejected = admitted_account.is_none();
+        // Reached only through `streams_body`; this re-check keeps an unverified body from
+        // reaching a handler if routing resolved differently with the full request context.
+        let stream_rejected = stream.is_some()
+            && (verify_external
+                || private_ingress.is_some()
+                || !matches!(decision.disposition, RouteDisposition::HandledNatively)
+                || !registry
+                    .native_handler(&decision.service_name)
+                    .is_some_and(|handler| handler.streams_request_body(method, uri, headers)));
         // Rejected requests retain the configured/scoped audit account and never reach a handler.
         let account_id = admitted_account.unwrap_or(scope_account);
         let response = if signature_rejected {
@@ -866,6 +952,16 @@ impl InternalDispatcher {
                 uri,
                 request_id,
                 protocol,
+            )
+        } else if stream_rejected {
+            render(
+                AwsError::new(
+                    "InvalidRequest",
+                    "the request body cannot be streamed to the resolved service",
+                    400,
+                )
+                .with_request_id(request_id.to_string())
+                .render(protocol),
             )
         } else {
             match decision.disposition {
@@ -977,9 +1073,14 @@ impl InternalDispatcher {
                                 account_id: account_id.clone(),
                                 request_id: request_id.to_string(),
                             };
-                            match private_ingress {
-                                Some(ingress) => handler.handle_private(request, ingress).await,
-                                None => handler.handle(request).await,
+                            match (private_ingress, stream) {
+                                (Some(ingress), _) => {
+                                    handler.handle_private(request, ingress).await
+                                }
+                                (None, Some(stream)) => {
+                                    handler.handle_streaming(request, stream).await
+                                }
+                                (None, None) => handler.handle(request).await,
                             }
                         }
                         None => render(
@@ -1494,6 +1595,28 @@ fn safe_operation(
 
 pub fn render(r: RenderedError) -> Response {
     r.into_response()
+}
+
+/// A request body as the dispatcher receives it.
+enum RequestBody {
+    Buffered(Bytes),
+    /// Read by the handler as it arrives; see [`InternalDispatcher::streams_body`].
+    Streaming(axum::body::Body),
+}
+
+impl From<Bytes> for RequestBody {
+    fn from(body: Bytes) -> Self {
+        Self::Buffered(body)
+    }
+}
+
+/// Bytes a streamed request announces, for metering only; never trusted for bounds.
+fn declared_content_length(headers: &HeaderMap) -> u64 {
+    headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
 }
 
 pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -2375,6 +2498,105 @@ mod tests {
         assert!(std::str::from_utf8(&body)
             .unwrap()
             .contains("SignatureDoesNotMatch"));
+    }
+
+    /// Streams `PATCH /v2/...` bodies and reports how many bytes it read.
+    struct StreamingHandler;
+
+    #[async_trait::async_trait]
+    impl NativeHandler for StreamingHandler {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            Response::new(format!("buffered {}", request.body.len()).into())
+        }
+
+        fn streams_request_body(&self, method: &Method, uri: &Uri, _: &HeaderMap) -> bool {
+            *method == Method::PATCH && uri.path().starts_with("/v2/")
+        }
+
+        async fn handle_streaming(
+            &self,
+            request: ServiceRequest,
+            body: axum::body::Body,
+        ) -> Response {
+            let read = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            Response::new(format!("streamed {} after {}", read.len(), request.body.len()).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_opted_in_unsigned_requests_stream_their_body() {
+        let registry = ServiceRegistry::with_known_services();
+        registry.register_native(
+            ServiceName::new("ecr"),
+            ServiceMetadata::new(
+                AwsProtocol::Json11,
+                Some("AmazonEC2ContainerRegistry_V20150921"),
+            ),
+            Arc::new(StreamingHandler),
+        );
+        let dispatcher = InternalDispatcher::new(
+            registry,
+            ProxyConfig {
+                backend_url: "http://127.0.0.1:1".into(),
+                upstream_timeout: Duration::from_secs(2),
+            },
+            LegacyHealth::new(false),
+            "us-east-1".into(),
+            "000000000000".into(),
+        );
+        let upload: Uri = "/v2/team/app/blobs/uploads/id".parse().unwrap();
+        let mut basic = HeaderMap::new();
+        basic.insert("host", "localhost".parse().unwrap());
+        basic.insert("authorization", "Basic QVdTOnRva2Vu".parse().unwrap());
+        assert!(dispatcher.streams_body(&Method::PATCH, &upload, &basic));
+        // Not opted in by the handler.
+        assert!(!dispatcher.streams_body(&Method::PUT, &upload, &basic));
+        // A SigV4 claim needs the body for signature verification.
+        let mut signed = basic.clone();
+        signed.insert(
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=AKIA/20260101/us-east-1/ecr/aws4_request"
+                .parse()
+                .unwrap(),
+        );
+        assert!(!dispatcher.streams_body(&Method::PATCH, &upload, &signed));
+        let presigned: Uri = "/v2/team/app/blobs/uploads/id?X-Amz-Credential=AKIA%2F20260101%2Fus-east-1%2Fecr%2Faws4_request"
+            .parse()
+            .unwrap();
+        assert!(!dispatcher.streams_body(&Method::PATCH, &presigned, &basic));
+
+        let body = |response: Response| async move {
+            String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let streamed = dispatcher
+            .dispatch_streaming(
+                &Method::PATCH,
+                &upload,
+                &basic,
+                axum::body::Body::from(vec![7u8; 3000]),
+                "rid",
+                None,
+            )
+            .await;
+        assert_eq!(body(streamed).await, "streamed 3000 after 0");
+        // A stream that the full routing context does not accept never reaches a handler.
+        let refused = dispatcher
+            .dispatch_streaming(
+                &Method::PUT,
+                &upload,
+                &basic,
+                axum::body::Body::from(vec![7u8; 3000]),
+                "rid",
+                None,
+            )
+            .await;
+        assert_eq!(refused.status(), 400);
     }
 
     #[tokio::test]
