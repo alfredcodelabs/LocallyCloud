@@ -487,3 +487,61 @@ async fn large_archive_replay_uses_sql_snapshot_without_loading_events_at_startu
         1_999
     );
 }
+
+#[tokio::test]
+async fn failed_commit_rolls_back_mutation_and_keeps_service_available() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let db = Arc::new(StateDb::open(root.path().join("state.sqlite3")).unwrap());
+    let store = Arc::new(EbStore::with_state(db.clone()).unwrap());
+    let service = EventsService::new(
+        store.clone(),
+        Weak::new(),
+        Arc::new(SystemClock),
+        Arc::new(CurlHttpClient::default()),
+    );
+    let ctx = RequestContext {
+        account: "000000000001",
+        region: "us-west-2",
+        request_id: "r",
+    };
+    let target = json!({"Rule":"orders","EventBusName":"orders-bus",
+        "Targets":[{"Id":"events","Arn":"arn:aws:sqs:us-west-2:000000000001:events"}]});
+    let targets = json!({"Rule":"orders","EventBusName":"orders-bus"});
+    service
+        .dispatch("CreateEventBus", &ctx, &json!({"Name":"orders-bus"}))
+        .await
+        .unwrap();
+    service
+        .dispatch(
+            "PutRule",
+            &ctx,
+            &json!({"Name":"orders","EventBusName":"orders-bus","EventPattern":"{\"source\":[\"app\"]}"}),
+        )
+        .await
+        .unwrap();
+    let sql = db.connection().unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER fail_update BEFORE UPDATE ON events_buses BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        service.dispatch("PutTargets", &ctx, &target).await,
+        Err(crate::error::EventsError::Internal(_))
+    ));
+    let listed = service
+        .dispatch("ListTargetsByRule", &ctx, &targets)
+        .await
+        .unwrap();
+    assert_eq!(listed["Targets"], json!([]));
+    sql.execute_batch("DROP TRIGGER fail_update;").unwrap();
+    service.dispatch("PutTargets", &ctx, &target).await.unwrap();
+    drop(service);
+    drop(store);
+    let reopened = EbStore::with_state(db).unwrap();
+    let scope = reopened.scope(ctx.account, ctx.region).await;
+    assert_eq!(
+        scope.read().await.buses["orders-bus"].rules["orders"].targets[0].id,
+        "events"
+    );
+}

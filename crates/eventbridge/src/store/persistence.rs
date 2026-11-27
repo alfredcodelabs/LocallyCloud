@@ -633,12 +633,9 @@ impl EbStore {
         let mut connections = Vec::with_capacity(guard.connections.len());
         for item in guard.connections.values() {
             let crypto = self.connection_crypto.as_ref().ok_or_else(|| {
-                self.poisoned.store(true, Ordering::Release);
                 "LOCALLYCLOUD_KMS_MASTER_KEY is required for EventBridge Connections".to_string()
             })?;
-            let sealed = crypto.seal(account, region, item).inspect_err(|_| {
-                self.poisoned.store(true, Ordering::Release);
-            })?;
+            let sealed = crypto.seal(account, region, item)?;
             connections.push((item.name.clone(), sealed));
         }
         let destinations: Vec<_> = guard
@@ -665,8 +662,7 @@ impl EbStore {
         let account = account.to_string();
         let region = region.to_string();
         let cursor = now.unix_timestamp_nanos() as i64;
-        let result =
-            tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
                 let mut connection = db.connection().map_err(|error| error.to_string())?;
                 let transaction = connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -728,11 +724,32 @@ impl EbStore {
             })
             .await
             .map_err(|error| error.to_string())
-            .and_then(|result| result);
-        if result.is_err() {
-            self.poisoned.store(true, Ordering::Release);
+            .and_then(|result| result)
+    }
+
+    /// Copy of the collections `persist_buses_at` commits, taken before a control-plane mutation.
+    pub(crate) async fn bus_snapshot(&self, account: &str, region: &str) -> BusSnapshot {
+        let scope = self.scope(account, region).await;
+        let state = scope.read().await;
+        BusSnapshot {
+            buses: state.buses.clone(),
+            connections: state.connections.clone(),
+            api_destinations: state.api_destinations.clone(),
         }
-        result
+    }
+
+    /// Undo a mutation whose commit failed, so memory matches the unchanged database again.
+    pub(crate) async fn restore_bus_snapshot(
+        &self,
+        account: &str,
+        region: &str,
+        snapshot: BusSnapshot,
+    ) {
+        let scope = self.scope(account, region).await;
+        let mut state = scope.write().await;
+        state.buses = snapshot.buses;
+        state.connections = snapshot.connections;
+        state.api_destinations = snapshot.api_destinations;
     }
 
     pub async fn enqueue_fanout(&self, fanout: PendingFanout) -> Result<(), String> {

@@ -58,6 +58,24 @@ struct Instance {
     socket_token: String,
     #[serde(default)]
     dbi_resource_id: String,
+    #[serde(default = "enabled")]
+    auto_minor_version_upgrade: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+/// `AutoMinorVersionUpgrade` is recorded and reported; the emulator never upgrades by itself.
+fn auto_minor_version_upgrade(input: &Input) -> Result<Option<bool>, Error> {
+    match input.get("AutoMinorVersionUpgrade") {
+        None => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(_) => Err(Error::invalid(
+            "AutoMinorVersionUpgrade must be true or false",
+        )),
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -821,6 +839,7 @@ impl RdsHandler {
         req: &ServiceRequest,
         input: &Input,
     ) -> Result<String, Error> {
+        let auto_upgrade = auto_minor_version_upgrade(input)?.unwrap_or(true);
         let id = input.required("DBInstanceIdentifier")?;
         validate_id(id)?;
         let cluster_id = input.required("DBClusterIdentifier")?;
@@ -960,6 +979,7 @@ impl RdsHandler {
             vpc: None,
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
+            auto_minor_version_upgrade: auto_upgrade,
         };
         let directory = self.directory(&instance);
         {
@@ -1047,6 +1067,7 @@ impl RdsHandler {
         if engine == "aurora-postgresql" {
             return self.create_aurora_writer(req, input).await;
         }
+        let auto_upgrade = auto_minor_version_upgrade(input)?.unwrap_or(true);
         if engine != "postgres" {
             return Err(Error::invalid("Only Engine=postgres is supported"));
         }
@@ -1193,6 +1214,7 @@ impl RdsHandler {
             vpc,
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
+            auto_minor_version_upgrade: auto_upgrade,
         };
         {
             let mut state = self.instances.lock().await;
@@ -2102,7 +2124,13 @@ impl RdsHandler {
             }
             updated.storage = storage;
         }
-        if updated.class == original.class && updated.storage == original.storage {
+        if let Some(enabled) = auto_minor_version_upgrade(input)? {
+            updated.auto_minor_version_upgrade = enabled;
+        }
+        if updated.class == original.class
+            && updated.storage == original.storage
+            && updated.auto_minor_version_upgrade == original.auto_minor_version_upgrade
+        {
             return Err(Error::invalid("No supported modification requested"));
         }
         {
@@ -2113,6 +2141,7 @@ impl RdsHandler {
             if current.status != "available"
                 || current.class != original.class
                 || current.storage != original.storage
+                || current.auto_minor_version_upgrade != original.auto_minor_version_upgrade
             {
                 return Err(Error::new(
                     "InvalidDBInstanceState",
@@ -3113,8 +3142,9 @@ fn instance_xml(instance: &Instance) -> String {
         ));
     }
     xml.push_str(&format!(
-        "<DbiResourceId>{}</DbiResourceId>",
-        escape(&instance.dbi_resource_id)
+        "<DbiResourceId>{}</DbiResourceId><AutoMinorVersionUpgrade>{}</AutoMinorVersionUpgrade>",
+        escape(&instance.dbi_resource_id),
+        instance.auto_minor_version_upgrade
     ));
     xml.push_str(&format!(
         "<DBInstanceArn>arn:aws:rds:{}:{}:db:{}</DBInstanceArn>",
@@ -3417,6 +3447,7 @@ mod process_status_tests {
             vpc: None,
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
+            auto_minor_version_upgrade: true,
         };
         let key = (
             instance.account.clone(),
@@ -3540,6 +3571,7 @@ mod ownership_tests {
                 vpc: None,
                 socket_token: new_socket_token(),
                 dbi_resource_id: new_dbi_resource_id(),
+                auto_minor_version_upgrade: true,
             },
             status: "creating".into(),
             error: None,
@@ -3988,6 +4020,7 @@ mod vpc_tests {
             vpc: None,
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
+            auto_minor_version_upgrade: true,
         };
         let socket = prepare_socket_dir(&instance).await.unwrap();
         assert!(socket.as_os_str().len() < 80);
@@ -4148,6 +4181,7 @@ mod inventory_tests {
                 vpc: None,
                 socket_token: new_socket_token(),
                 dbi_resource_id: new_dbi_resource_id(),
+                auto_minor_version_upgrade: true,
             },
             status: "failed".into(),
             error: Some("backup interrupted".into()),
@@ -4224,5 +4258,91 @@ mod inventory_tests {
         assert!(deleted.expect("inventory held an unrelated lock").is_ok());
         assert!(inventory.await.unwrap().is_empty());
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod auto_minor_version_upgrade_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    fn instance() -> Instance {
+        Instance {
+            engine_version: None,
+            id: "ledger".into(),
+            account: "000000000000".into(),
+            region: "us-east-1".into(),
+            username: "app".into(),
+            db_name: "app".into(),
+            class: "db.t3.micro".into(),
+            storage: 20,
+            port: 12345,
+            status: "available".into(),
+            error: None,
+            replica_source: None,
+            cluster_id: None,
+            vpc: None,
+            socket_token: new_socket_token(),
+            dbi_resource_id: new_dbi_resource_id(),
+            auto_minor_version_upgrade: true,
+        }
+    }
+
+    #[test]
+    fn records_without_the_flag_restore_with_the_aws_default() {
+        let mut record = serde_json::to_value(instance()).unwrap();
+        record
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_minor_version_upgrade");
+        let restored: Instance = serde_json::from_value(record).unwrap();
+        assert!(restored.auto_minor_version_upgrade);
+        assert!(instance_xml(&restored)
+            .contains("<AutoMinorVersionUpgrade>true</AutoMinorVersionUpgrade>"));
+    }
+
+    #[tokio::test]
+    async fn modify_records_the_flag_and_rejects_invalid_values() {
+        let root = std::env::temp_dir().join(format!("rds-auto-minor-{}", uuid::Uuid::new_v4()));
+        let opening = root.join("rds");
+        let handler = tokio::task::spawn_blocking(move || RdsHandler::new(opening))
+            .await
+            .unwrap()
+            .unwrap();
+        let instance = instance();
+        let key = (
+            instance.account.clone(),
+            instance.region.clone(),
+            instance.id.clone(),
+        );
+        tokio::fs::create_dir_all(handler.directory(&instance))
+            .await
+            .unwrap();
+        handler.instances.lock().await.insert(key.clone(), instance);
+        let modify = |value: &str| {
+            ServiceRequest {
+            method: axum::http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: Default::default(),
+            body: format!(
+                "Action=ModifyDBInstance&DBInstanceIdentifier=ledger&ApplyImmediately=true&AutoMinorVersionUpgrade={value}"
+            )
+            .into(),
+            account_id: key.0.clone(),
+            region: key.1.clone(),
+            request_id: "auto-minor".into(),
+        }
+        };
+        let response = handler.handle(modify("maybe")).await;
+        assert_eq!(response.status(), 400);
+        let response = handler.handle(modify("false")).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<AutoMinorVersionUpgrade>false</AutoMinorVersionUpgrade>"));
+        assert!(!handler.instances.lock().await[&key].auto_minor_version_upgrade);
+        drop(handler);
+        tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 }

@@ -24,6 +24,12 @@ use crypto::ConnectionCrypto;
 
 type ScopeKey = (String, String);
 
+pub(crate) struct BusSnapshot {
+    buses: BTreeMap<String, EventBus>,
+    connections: BTreeMap<String, Connection>,
+    api_destinations: BTreeMap<String, ApiDestination>,
+}
+
 #[derive(Default)]
 pub struct AccountState {
     pub buses: BTreeMap<String, EventBus>,

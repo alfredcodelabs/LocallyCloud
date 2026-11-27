@@ -136,6 +136,11 @@ impl EventsService {
                 "durable EventBridge state is unavailable".into(),
             ));
         }
+        let snapshot = if mutation {
+            Some(self.store.bus_snapshot(ctx.account, ctx.region).await)
+        } else {
+            None
+        };
         let result = match operation {
             "CreateEventBus" => self.create_event_bus(ctx, body).await,
             "DeleteEventBus" => self.delete_event_bus(ctx, body).await,
@@ -183,11 +188,20 @@ impl EventsService {
                 "unsupported operation {other}"
             ))),
         }?;
-        if mutation {
-            self.store
+        if let Some(snapshot) = snapshot {
+            if let Err(error) = self
+                .store
                 .persist_buses_at(ctx.account, ctx.region, self.clock.now())
                 .await
-                .map_err(EventsError::Internal)?;
+            {
+                tracing::warn!(operation, %error, "EventBridge commit failed; mutation rolled back");
+                self.store
+                    .restore_bus_snapshot(ctx.account, ctx.region, snapshot)
+                    .await;
+                return Err(EventsError::Internal(
+                    "EventBridge state could not be saved; retry the request".into(),
+                ));
+            }
         }
         self.reconcile_worker(operation, ctx, body).await;
         self.reap_finished_workers();
