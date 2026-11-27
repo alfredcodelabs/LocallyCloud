@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -132,16 +132,45 @@ struct Cidr {
     prefix: u8,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     ipsets: HashMap<(String, String, String), IpSet>,
     webacls: HashMap<(String, String, String), WebAcl>,
     associations: HashMap<(String, String, String), String>,
 }
 
+struct StateWriter<'a> {
+    guard: MutexGuard<'a, State>,
+    published: &'a RwLock<Arc<State>>,
+}
+
+impl std::ops::Deref for StateWriter<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for StateWriter<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.guard
+    }
+}
+
+impl Drop for StateWriter<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut published) = self.published.write() {
+            *published = Arc::new(self.guard.clone());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WafHandler {
     state: Arc<Mutex<State>>,
+    /// Read copy for request-path evaluation, replaced after each write. Evaluation never
+    /// waits on a write, which holds `state` while it persists.
+    published: Arc<RwLock<Arc<State>>>,
     persistence: Option<Arc<Persistence>>,
     stage_resolver: Option<Arc<dyn StageResolver>>,
     registry: Weak<ServiceRegistry>,
@@ -151,6 +180,7 @@ impl WafHandler {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(Mutex::new(State::default())),
+            published: Arc::default(),
             persistence: None,
             stage_resolver: None,
             registry: Weak::new(),
@@ -160,6 +190,7 @@ impl WafHandler {
     pub fn new_with_stage_resolver(resolver: Arc<dyn StageResolver>) -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(Mutex::new(State::default())),
+            published: Arc::default(),
             persistence: None,
             stage_resolver: Some(resolver),
             registry: Weak::new(),
@@ -189,11 +220,24 @@ impl WafHandler {
         let persistence = Arc::new(Persistence::new(db, cipher)?);
         let state = persistence.restore()?;
         Ok(Arc::new(Self {
+            published: Arc::new(RwLock::new(Arc::new(state.clone()))),
             state: Arc::new(Mutex::new(state)),
             persistence: Some(persistence),
             stage_resolver: Some(resolver),
             registry,
         }))
+    }
+
+    /// Exclusive access for a mutation; the read copy is republished when it is released.
+    fn write(&self) -> Option<StateWriter<'_>> {
+        Some(StateWriter {
+            guard: self.state.lock().ok()?,
+            published: &self.published,
+        })
+    }
+
+    fn snapshot(&self) -> Option<Arc<State>> {
+        self.published.read().ok().map(|state| Arc::clone(&state))
     }
 
     fn save<T: Serialize>(
@@ -262,7 +306,7 @@ impl WafHandler {
         }
         let (addresses, cidrs) = addresses(body, version)?;
         let description = optional_string(body, "Description", 256)?;
-        let mut state = self.state.lock().map_err(|_| WafError::internal())?;
+        let mut state = self.write().ok_or_else(WafError::internal)?;
         if state.ipsets.iter().any(|((account, region, _), item)| {
             account == &req.account_id && region == &req.region && item.name == name
         }) {
@@ -327,7 +371,7 @@ impl WafHandler {
         let id = string(body, "Id")?;
         let name = name(body)?;
         let lock = string(body, "LockToken")?;
-        let mut state = self.state.lock().map_err(|_| WafError::internal())?;
+        let mut state = self.write().ok_or_else(WafError::internal)?;
         let set = state
             .ipsets
             .get(&key(req, id))
@@ -359,7 +403,7 @@ impl WafHandler {
         let id = string(body, "Id")?;
         let name = name(body)?;
         let lock = string(body, "LockToken")?;
-        let mut state = self.state.lock().map_err(|_| WafError::internal())?;
+        let mut state = self.write().ok_or_else(WafError::internal)?;
         let set = state
             .ipsets
             .get(&key(req, id))
@@ -430,7 +474,7 @@ impl WafHandler {
         let visibility = visibility(body.get("VisibilityConfig"))?;
         let rules = parse_rules(body.get("Rules"))?;
         let description = optional_string(body, "Description", 256)?;
-        let mut state = self.state.lock().map_err(|_| WafError::internal())?;
+        let mut state = self.write().ok_or_else(WafError::internal)?;
         validate_references(&state, req, &rules)?;
         if state.webacls.iter().any(|((account, region, _), item)| {
             account == &req.account_id && region == &req.region && item.name == name
@@ -501,7 +545,7 @@ impl WafHandler {
         let visibility = visibility(body.get("VisibilityConfig"))?;
         let rules = parse_rules(body.get("Rules"))?;
         let description = optional_string(body, "Description", 256)?;
-        let mut state = self.state.lock().map_err(|_| WafError::internal())?;
+        let mut state = self.write().ok_or_else(WafError::internal)?;
         validate_references(&state, req, &rules)?;
         let acl = state
             .webacls
@@ -533,7 +577,7 @@ impl WafHandler {
         let id = string(body, "Id")?;
         let name = name(body)?;
         let lock = string(body, "LockToken")?;
-        let mut state = self.state.lock().map_err(|_| WafError::internal())?;
+        let mut state = self.write().ok_or_else(WafError::internal)?;
         let acl = state
             .webacls
             .get(&key(req, id))
@@ -596,7 +640,7 @@ impl WafHandler {
             .ok_or_else(WafError::unavailable)?;
         // StageResolver rejects associations during API Gateway configuration changes.
         // Its write gate remains held through committed stage removal and detachment.
-        let mut state = self.state.lock().map_err(|_| WafError::internal())?;
+        let mut state = self.write().ok_or_else(WafError::internal)?;
         if !resolver.stage_exists(&req.account_id, &req.region, resource) {
             return Err(WafError::unavailable());
         }
@@ -619,7 +663,7 @@ impl WafHandler {
         fields(body, &["ResourceArn"])?;
         let resource = string(body, "ResourceArn")?;
         stage_arn(req, resource)?;
-        let mut state = self.state.lock().map_err(|_| WafError::internal())?;
+        let mut state = self.write().ok_or_else(WafError::internal)?;
         let key = key(req, resource);
         if !state.associations.contains_key(&key) {
             return Err(WafError::not_found());
@@ -698,9 +742,8 @@ impl WafEvaluator for WafHandler {
         );
         tokio::task::spawn_blocking(move || {
             let mut state = handler
-                .state
-                .lock()
-                .map_err(|_| WafEvaluationError::StateUnavailable)?;
+                .write()
+                .ok_or(WafEvaluationError::StateUnavailable)?;
             handler
                 .remove("association", &key)
                 .map_err(|_| WafEvaluationError::StateUnavailable)?;
@@ -713,9 +756,8 @@ impl WafEvaluator for WafHandler {
 
     fn evaluate(&self, req: &WafRequest<'_>) -> Result<WafDecision, WafEvaluationError> {
         let state = self
-            .state
-            .try_lock()
-            .map_err(|_| WafEvaluationError::StateUnavailable)?;
+            .snapshot()
+            .ok_or(WafEvaluationError::StateUnavailable)?;
         let key = (
             req.account_id.into(),
             req.region.into(),
@@ -754,10 +796,7 @@ impl WafEvaluator for WafHandler {
 #[async_trait]
 impl NativeHandler for WafHandler {
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
-        let state = self
-            .state
-            .try_lock()
-            .map_err(|_| "WAF inventory unavailable")?;
+        let state = self.snapshot().ok_or("WAF inventory unavailable")?;
         Ok(state
             .ipsets
             .keys()
@@ -1414,6 +1453,7 @@ mod tests {
         );
         let waf = WafHandler {
             state: Arc::new(Mutex::new(State::default())),
+            published: Arc::default(),
             persistence: None,
             stage_resolver: None,
             registry: Arc::downgrade(&registry),
@@ -1541,6 +1581,11 @@ mod tests {
             headers: &headers,
         };
         assert_eq!(waf.evaluate(&eval), Ok(WafDecision::Block));
+        {
+            // A write in progress (persisting under the state lock) never fails evaluation.
+            let _writing = waf.write().unwrap();
+            assert_eq!(waf.evaluate(&eval), Ok(WafDecision::Block));
+        }
         eval.source_ip = "198.51.100.3";
         assert_eq!(waf.evaluate(&eval), Ok(WafDecision::Allow));
         assert!(waf
