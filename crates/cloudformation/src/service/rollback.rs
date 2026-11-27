@@ -1,14 +1,44 @@
-//! Durable continuation of failed update compensation.
+//! Stack recovery: durable continuation of failed update compensation, `RollbackStack`
+//! and `CancelUpdateStack`.
 use super::*;
 
+pub(super) const SKIPPED_REASON: &str = "Resource skipped during UpdateRollback";
+
 pub(super) fn validate_request(q: &Query) -> Result<(), CfnError> {
-    if q.params
-        .keys()
-        .any(|key| key.starts_with("ResourcesToSkip"))
+    if q.members("ResourcesToSkip")?
+        .iter()
+        .any(|logical_id| logical_id.contains('.'))
     {
-        return Err(CfnError::Unsupported("ResourcesToSkip is not implemented; repair the failed resource and retry without skipping resources".into()));
+        return Err(CfnError::Unsupported(
+            "ResourcesToSkip entries for nested stacks are not supported".into(),
+        ));
     }
     tokens::token(q)?;
+    Ok(())
+}
+
+/// `ResourcesToSkip` may name only resources whose rollback failed and that the restored
+/// template still declares.
+pub(super) fn validate_skips(q: &Query, stack: &Stack) -> Result<(), CfnError> {
+    let template = Template::parse(&stack.template_body)?;
+    let declared: BTreeSet<_> = template
+        .resources()
+        .into_iter()
+        .map(|decl| decl.logical_id)
+        .collect();
+    for logical_id in q.members("ResourcesToSkip")? {
+        let skippable = stack.resource(&logical_id).is_some_and(|resource| {
+            matches!(
+                resource.status.as_str(),
+                "UPDATE_FAILED" | "UPDATE_ROLLBACK_FAILED"
+            ) && declared.contains(&logical_id)
+        });
+        if !skippable {
+            return Err(CfnError::Validation(format!(
+                "Resource [{logical_id}] cannot be skipped: only resources whose update rollback failed can be skipped"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -117,9 +147,38 @@ impl CfnHandler {
             .into_iter()
             .map(|decl| (decl.logical_id.clone(), decl))
             .collect::<BTreeMap<_, _>>();
+        let skipped: BTreeSet<String> = q.members("ResourcesToSkip")?.into_iter().collect();
+        let delete_retained = documents::boolean(q, "RetainExceptOnCreate", false)?;
         let mut pending = Vec::new();
         let mut failures = Vec::new();
+        for index in 0..stack.resources.len() {
+            if skipped.contains(&stack.resources[index].logical_id) {
+                let resource = &mut stack.resources[index];
+                resource.rollback = None;
+                resource.status = "UPDATE_COMPLETE".into();
+                let completed = event(
+                    &resource.logical_id,
+                    &resource.resource_type,
+                    "UPDATE_COMPLETE",
+                    Some(SKIPPED_REASON.into()),
+                );
+                self.store
+                    .record_progress(
+                        account,
+                        region,
+                        &stack.stack_name,
+                        &resource.logical_id,
+                        Some(resource),
+                        std::slice::from_ref(&completed),
+                    )
+                    .await?;
+                stack.events.push(completed);
+            }
+        }
         for (index, resource) in stack.resources.iter().enumerate() {
+            if skipped.contains(&resource.logical_id) {
+                continue;
+            }
             if let Some(rollback) = &resource.rollback {
                 pending.push((rollback.sequence, index, rollback.action.clone()));
             } else if matches!(
@@ -192,7 +251,7 @@ impl CfnHandler {
             }
         }
         pending.sort_by_key(|(sequence, _, _)| *sequence);
-        if pending.is_empty() && failures.is_empty() {
+        if pending.is_empty() && failures.is_empty() && skipped.is_empty() {
             return Err(CfnError::Validation(
                 "No recoverable rollback actions are recorded; refusing to mark resources restored"
                     .into(),
@@ -243,7 +302,7 @@ impl CfnHandler {
                     });
                     if dependent_failed {
                         Err(CfnError::Validation("Dependency retained because a dependent resource could not be restored".into()))
-                    } else if *retain {
+                    } else if *retain && !delete_retained {
                         removed = true;
                         Ok(current.clone())
                     } else {
@@ -285,7 +344,9 @@ impl CfnHandler {
                     }
                     resource.rollback = None;
                     (
-                        if matches!(action, ReconcileAction::Created { retain: true, .. }) {
+                        if matches!(action, ReconcileAction::Created { retain: true, .. })
+                            && !delete_retained
+                        {
                             "DELETE_SKIPPED"
                         } else if removed {
                             "DELETE_COMPLETE"
@@ -342,6 +403,205 @@ impl CfnHandler {
             StackStatus::UpdateRollbackComplete
         } else {
             StackStatus::UpdateRollbackFailed
+        };
+        stack.events.push(event(
+            &stack.stack_name,
+            STACK_TYPE,
+            stack.status.as_str(),
+            (!failures.is_empty()).then(|| failures.join("; ")),
+        ));
+        self.store.save(account, region, stack).await?;
+        Ok(String::new())
+    }
+}
+
+impl CfnHandler {
+    /// Stops a running update at its next resource boundary; the update then rolls back
+    /// through the same compensation as a failed resource.
+    pub(super) fn cancel_update_stack(
+        &self,
+        q: &Query,
+        region: &str,
+        account: &str,
+    ) -> Result<String, CfnError> {
+        tokens::token(q)?;
+        let name = q
+            .get("StackName")
+            .ok_or_else(|| CfnError::Validation("StackName is required".into()))?;
+        let stack = self
+            .store
+            .find(account, region, &name)
+            .filter(|stack| stack.status != StackStatus::DeleteComplete)
+            .ok_or_else(|| CfnError::Validation(format!("Stack [{name}] does not exist")))?;
+        if stack.status != StackStatus::UpdateInProgress {
+            return Err(CfnError::Validation(
+                "CancelUpdateStack cannot be called from current stack status".into(),
+            ));
+        }
+        self.store
+            .request_cancel(account, region, &stack.stack_name);
+        Ok(String::new())
+    }
+
+    /// Worker for an admitted `RollbackStack`: a failed update returns to its last stable
+    /// template; a failed creation has none, so its resources are deleted.
+    pub(super) async fn rollback_stack(
+        &self,
+        q: &Query,
+        region: &str,
+        account: &str,
+    ) -> Result<String, CfnError> {
+        let name = q
+            .get("StackName")
+            .ok_or_else(|| CfnError::Validation("StackName is required".into()))?;
+        let stack = self
+            .store
+            .find(account, region, &name)
+            .ok_or_else(|| CfnError::Validation(format!("Stack [{name}] does not exist")))?;
+        match stack.status {
+            StackStatus::UpdateRollbackInProgress => {
+                self.continue_update_rollback(q, region, account).await
+            }
+            StackStatus::RollbackInProgress => {
+                self.rollback_failed_create(q, stack, region, account).await
+            }
+            _ => Err(CfnError::Internal),
+        }
+    }
+
+    async fn rollback_failed_create(
+        &self,
+        q: &Query,
+        mut stack: Stack,
+        region: &str,
+        account: &str,
+    ) -> Result<String, CfnError> {
+        let delete_retained = documents::boolean(q, "RetainExceptOnCreate", false)?;
+        let provisioner = self
+            .provisioner(region, account)
+            .with_stack(&stack.stack_id, &self.response_endpoint);
+        let template = Template::parse(&stack.template_body)?;
+        let declarations: BTreeMap<_, _> = template
+            .resources()
+            .into_iter()
+            .map(|decl| (decl.logical_id.clone(), decl))
+            .collect();
+        let mut failures = Vec::new();
+        for index in (0..stack.resources.len()).rev() {
+            let mut resource = stack.resources[index].clone();
+            let retained = !delete_retained
+                && declarations
+                    .get(&resource.logical_id)
+                    .is_some_and(|decl| decl.deletion_policy.retains_on_rollback());
+            let dependent_kept = stack.resources.iter().any(|candidate| {
+                candidate.status == "DELETE_FAILED"
+                    && candidate.lifecycle.as_ref().is_some_and(|lifecycle| {
+                        lifecycle.depends_on.contains(&resource.logical_id)
+                    })
+            });
+            let (status, reason) = if retained {
+                (
+                    "DELETE_SKIPPED",
+                    Some("retained by DeletionPolicy".to_owned()),
+                )
+            } else if dependent_kept {
+                (
+                    "DELETE_FAILED",
+                    Some("Dependency retained because a dependent resource failed deletion".into()),
+                )
+            } else if resource.physical_id.is_empty() {
+                ("DELETE_COMPLETE", None)
+            } else {
+                let started = event(
+                    &resource.logical_id,
+                    &resource.resource_type,
+                    "DELETE_IN_PROGRESS",
+                    None,
+                );
+                self.store
+                    .record_progress(
+                        account,
+                        region,
+                        &stack.stack_name,
+                        "",
+                        None,
+                        std::slice::from_ref(&started),
+                    )
+                    .await?;
+                stack.events.push(started);
+                let properties = resource
+                    .lifecycle
+                    .as_ref()
+                    .map_or(Value::Null, |lifecycle| lifecycle.properties.clone());
+                match provisioner
+                    .deprovision_named(
+                        &resource.logical_id,
+                        &resource.resource_type,
+                        &resource.physical_id,
+                        &properties,
+                    )
+                    .await
+                {
+                    Ok(()) => ("DELETE_COMPLETE", None),
+                    Err(error) => ("DELETE_FAILED", Some(error.to_string())),
+                }
+            };
+            if let Some(reason) = reason.as_ref().filter(|_| status == "DELETE_FAILED") {
+                failures.push(format!("{}: {reason}", resource.logical_id));
+            }
+            resource.status = status.into();
+            let completed = event(
+                &resource.logical_id,
+                &resource.resource_type,
+                status,
+                reason,
+            );
+            let kept = status == "DELETE_FAILED";
+            self.store
+                .record_progress(
+                    account,
+                    region,
+                    &stack.stack_name,
+                    &resource.logical_id,
+                    kept.then_some(&resource),
+                    std::slice::from_ref(&completed),
+                )
+                .await?;
+            stack.events.push(completed);
+            stack.resources[index] = resource;
+        }
+        stack
+            .resources
+            .retain(|resource| resource.status == "DELETE_FAILED");
+        // Resources that failed before AWS assigned them an identity also report deletion.
+        let mut latest = BTreeMap::new();
+        for event in stack
+            .events
+            .iter()
+            .filter(|event| event.resource_type != STACK_TYPE)
+        {
+            latest.insert(event.logical_id.clone(), event.clone());
+        }
+        let identityless: Vec<_> = latest
+            .into_values()
+            .filter(|event| {
+                event.status == "CREATE_FAILED" && stack.resource(&event.logical_id).is_none()
+            })
+            .map(|failed| {
+                event(
+                    &failed.logical_id,
+                    &failed.resource_type,
+                    "DELETE_COMPLETE",
+                    None,
+                )
+            })
+            .collect();
+        stack.events.extend(identityless);
+        stack.outputs.clear();
+        stack.status = if failures.is_empty() {
+            StackStatus::RollbackComplete
+        } else {
+            StackStatus::RollbackFailed
         };
         stack.events.push(event(
             &stack.stack_name,

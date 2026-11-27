@@ -50,7 +50,7 @@ impl Fixture {
     }
     async fn call(&self, action: &str, pairs: &[(&str, String)]) -> (http::StatusCode, String) {
         let mut fields = vec![("Action", action.to_owned())];
-        if !pairs.iter().any(|(key, _)| *key == "StackName") {
+        if action != "GetTemplateSummary" && !pairs.iter().any(|(key, _)| *key == "StackName") {
             fields.push(("StackName", "contract".into()));
         }
         fields.extend_from_slice(pairs);
@@ -853,6 +853,462 @@ async fn validate_template_counts_unicode_characters_at_the_measured_aws_boundar
             }
         }
     }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn change_set_history_survives_later_updates_and_stale_previews_cannot_run() {
+    let mut f = Fixture::new();
+    f.ok("CreateStack", &[body(&queue(30))]).await;
+    assert_eq!(f.terminal().await.status, StackStatus::CreateComplete);
+    for (name, timeout) in [("First", 40), ("Second", 50)] {
+        f.ok(
+            "CreateChangeSet",
+            &[("ChangeSetName", name.into()), body(&queue(timeout))],
+        )
+        .await;
+    }
+    f.ok("ExecuteChangeSet", &[("ChangeSetName", "First".into())])
+        .await;
+    assert_eq!(f.terminal().await.status, StackStatus::UpdateComplete);
+    let first = ("ChangeSetName", "First".to_owned());
+    assert!(f
+        .ok("DescribeChangeSet", std::slice::from_ref(&first))
+        .await
+        .contains("<ExecutionStatus>EXECUTE_COMPLETE</ExecutionStatus>"));
+    let (status, xml) = f
+        .call("DescribeChangeSet", &[("ChangeSetName", "Second".into())])
+        .await;
+    assert_eq!(
+        status, 404,
+        "executing a change set deletes the others: {xml}"
+    );
+    f.ok(
+        "CreateChangeSet",
+        &[("ChangeSetName", "Stale".into()), body(&queue(60))],
+    )
+    .await;
+    f.ok("UpdateStack", &[body(&queue(70))]).await;
+    assert_eq!(f.terminal().await.status, StackStatus::UpdateComplete);
+    f.restart();
+    let stale = ("ChangeSetName", "Stale".to_owned());
+    assert!(f
+        .ok("DescribeChangeSet", std::slice::from_ref(&stale))
+        .await
+        .contains("<ExecutionStatus>OBSOLETE</ExecutionStatus>"));
+    let (status, xml) = f.call("ExecuteChangeSet", &[stale]).await;
+    assert_eq!(status, 400, "{xml}");
+    assert!(xml.contains("<Code>InvalidChangeSetStatus</Code>"), "{xml}");
+    assert!(f
+        .ok("DescribeChangeSet", &[first])
+        .await
+        .contains("<ExecutionStatus>EXECUTE_COMPLETE</ExecutionStatus>"));
+    let stack = f.terminal().await;
+    assert_eq!(stack.status, StackStatus::UpdateComplete);
+    assert_eq!(stack.revision, 3);
+    f.finish().await;
+}
+
+fn failing_update(timeout: u32) -> Value {
+    serde_json::json!({"Resources":{
+        "Queue":{"Type":"AWS::SQS::Queue","Properties":{"VisibilityTimeout":timeout}},
+        "Other":{"Type":"AWS::SQS::Queue"},
+        "Bad":{"Type":"AWS::SQS::Queue","DependsOn":"Queue","Properties":{"VisibilityTimeout":99999}}}})
+}
+
+#[tokio::test]
+async fn rollback_stack_restores_a_failed_update_and_removes_a_failed_creation() {
+    let f = Fixture::new();
+    f.ok("CreateStack", &[body(&queue(30))]).await;
+    let created = f.terminal().await;
+    let url = created.resource("Queue").unwrap().physical_id.clone();
+    f.ok(
+        "UpdateStack",
+        &[
+            body(&failing_update(40)),
+            ("DisableRollback", "true".into()),
+        ],
+    )
+    .await;
+    assert_eq!(f.terminal().await.status, StackStatus::UpdateFailed);
+    assert_eq!(f.queue_visibility(&url).await, "40");
+    let response = f.ok("RollbackStack", &[]).await;
+    assert!(response.contains(&created.stack_id), "{response}");
+    let restored = f.terminal().await;
+    assert_eq!(
+        restored.status,
+        StackStatus::UpdateRollbackComplete,
+        "{:?}",
+        restored.events.last()
+    );
+    assert_eq!(f.queue_visibility(&url).await, "30");
+    assert_eq!(restored.template_body, created.template_body);
+    assert!(restored.resource("Bad").is_none());
+    let (status, xml) = f.call("RollbackStack", &[]).await;
+    assert_eq!(status, 400, "{xml}");
+
+    let fresh = ("StackName", "fresh".to_owned());
+    f.ok(
+        "CreateStack",
+        &[
+            fresh.clone(),
+            body(&failing_update(30)),
+            ("DisableRollback", "true".into()),
+        ],
+    )
+    .await;
+    let failed = f.terminal_named("fresh").await;
+    assert_eq!(failed.status, StackStatus::CreateFailed);
+    let orphan = failed.resource("Queue").unwrap().physical_id.clone();
+    assert_eq!(f.queue_visibility(&orphan).await, "30");
+    f.ok("RollbackStack", std::slice::from_ref(&fresh)).await;
+    let rolled_back = f.terminal_named("fresh").await;
+    assert_eq!(rolled_back.status, StackStatus::RollbackComplete);
+    assert!(rolled_back.resources.is_empty());
+    assert!(!f
+        .ok("DescribeStackResources", std::slice::from_ref(&fresh))
+        .await
+        .contains("<member>"));
+    let headers = [(
+        http::header::HeaderName::from_static("x-amz-target"),
+        http::HeaderValue::from_static("AmazonSQS.GetQueueAttributes"),
+    )]
+    .into_iter()
+    .collect();
+    let (status, _) = f
+        .handler
+        .provisioner(REGION, ACCOUNT)
+        .call(
+            "sqs",
+            Method::POST,
+            "/",
+            headers,
+            Bytes::from(serde_json::json!({"QueueUrl":orphan}).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 400, "the created queue must be deleted");
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_update_stack_rolls_back_through_resource_compensation() {
+    let f = Fixture::new();
+    f.ok("CreateStack", &[body(&queue(30))]).await;
+    let created = f.terminal().await;
+    let url = created.resource("Queue").unwrap().physical_id.clone();
+    let (status, xml) = f.call("CancelUpdateStack", &[]).await;
+    assert_eq!(status, 400, "{xml}");
+    assert!(xml.contains("<Code>ValidationError</Code>"), "{xml}");
+    let mut running = created.clone();
+    running.status = StackStatus::UpdateInProgress;
+    f.handler.store.put(ACCOUNT, REGION, running).unwrap();
+    f.ok("CancelUpdateStack", &[]).await;
+    let update = Query::parse(
+        format!(
+            "StackName=contract&TemplateBody={}",
+            queue(45)
+                .to_string()
+                .bytes()
+                .map(|byte| format!("%{byte:02X}"))
+                .collect::<String>()
+        )
+        .as_bytes(),
+    );
+    f.handler
+        .update_stack(&update, REGION, ACCOUNT)
+        .await
+        .unwrap();
+    let stack = f.terminal().await;
+    assert_eq!(stack.status, StackStatus::UpdateRollbackComplete);
+    assert_eq!(stack.template_body, created.template_body);
+    assert!(stack
+        .events
+        .iter()
+        .any(|event| event.reason.as_deref() == Some("Stack update cancelled")));
+    assert_eq!(f.queue_visibility(&url).await, "30");
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn resources_to_skip_accepts_only_resources_whose_rollback_failed() {
+    let f = Fixture::new();
+    f.ok("CreateStack", &[body(&queue(30))]).await;
+    let mut stuck = f.terminal().await;
+    stuck.status = StackStatus::UpdateRollbackFailed;
+    for resource in &mut stuck.resources {
+        resource.rollback = None;
+        if resource.logical_id == "Queue" {
+            resource.status = "UPDATE_ROLLBACK_FAILED".into();
+        }
+    }
+    f.handler.store.put(ACCOUNT, REGION, stuck).unwrap();
+    let (status, xml) = f
+        .call(
+            "ContinueUpdateRollback",
+            &[("ResourcesToSkip.member.1", "Other".into())],
+        )
+        .await;
+    assert_eq!(status, 400, "{xml}");
+    f.ok(
+        "ContinueUpdateRollback",
+        &[("ResourcesToSkip.member.1", "Queue".into())],
+    )
+    .await;
+    let recovered = f.terminal().await;
+    assert_eq!(recovered.status, StackStatus::UpdateRollbackComplete);
+    assert_eq!(
+        recovered.resource("Queue").unwrap().status,
+        "UPDATE_COMPLETE"
+    );
+    assert!(recovered.events.iter().any(|event| {
+        event.logical_id == "Queue" && event.reason.as_deref() == Some(rollback::SKIPPED_REASON)
+    }));
+    f.finish().await;
+}
+
+async fn kinesis(f: &Fixture, operation: &str, body: Value) -> (u16, Value) {
+    let headers = [
+        (
+            http::header::HeaderName::from_static("x-amz-target"),
+            http::HeaderValue::from_str(&format!("Kinesis_20131202.{operation}")).unwrap(),
+        ),
+        (
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/x-amz-json-1.1"),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let (status, bytes) = f
+        .handler
+        .provisioner(REGION, ACCOUNT)
+        .call(
+            "kinesis",
+            Method::POST,
+            "/",
+            headers,
+            Bytes::from(body.to_string()),
+        )
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn kinesis_name_change_replaces_the_stream_and_rollback_keeps_its_records() {
+    let f = Fixture::new();
+    locallycloud_kinesis::register(&f.registry);
+    let stream = |name: &str, shards: u32, bad: bool| {
+        let mut template = serde_json::json!({"Resources":{"Stream":{"Type":"AWS::Kinesis::Stream",
+            "Properties":{"Name":name,"ShardCount":shards}}}});
+        if bad {
+            template["Resources"]["Bad"] = serde_json::json!({"Type":"AWS::SQS::Queue",
+                "DependsOn":"Stream","Properties":{"VisibilityTimeout":99999}});
+        }
+        template
+    };
+    f.ok("CreateStack", &[body(&stream("first", 1, false))])
+        .await;
+    assert_eq!(f.terminal().await.status, StackStatus::CreateComplete);
+    f.ok("UpdateStack", &[body(&stream("second", 1, false))])
+        .await;
+    let updated = f.terminal().await;
+    assert_eq!(updated.status, StackStatus::UpdateComplete);
+    assert_eq!(updated.resource("Stream").unwrap().physical_id, "second");
+    let summary = |name: &str| serde_json::json!({"StreamName":name});
+    assert_eq!(
+        kinesis(&f, "DescribeStreamSummary", summary("first"))
+            .await
+            .0,
+        400
+    );
+    let (status, reply) = kinesis(
+        &f,
+        "PutRecord",
+        serde_json::json!({"StreamName":"second","Data":"aGVsbG8=","PartitionKey":"k"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    f.ok("UpdateStack", &[body(&stream("third", 1, true))])
+        .await;
+    let rolled_back = f.terminal().await;
+    assert_eq!(rolled_back.status, StackStatus::UpdateRollbackComplete);
+    assert_eq!(
+        rolled_back.resource("Stream").unwrap().physical_id,
+        "second"
+    );
+    assert_eq!(
+        kinesis(&f, "DescribeStreamSummary", summary("third"))
+            .await
+            .0,
+        400
+    );
+    let (_, shards) = kinesis(&f, "ListShards", summary("second")).await;
+    let shard = shards["Shards"][0]["ShardId"].as_str().unwrap().to_owned();
+    let (_, iterator) = kinesis(
+        &f,
+        "GetShardIterator",
+        serde_json::json!({"StreamName":"second","ShardId":shard,"ShardIteratorType":"TRIM_HORIZON"}),
+    )
+    .await;
+    let (_, records) = kinesis(
+        &f,
+        "GetRecords",
+        serde_json::json!({"ShardIterator":iterator["ShardIterator"]}),
+    )
+    .await;
+    assert_eq!(records["Records"].as_array().unwrap().len(), 1);
+    let (status, xml) = f
+        .call("UpdateStack", &[body(&stream("second", 2, false))])
+        .await;
+    assert!(status.is_success(), "{xml}");
+    let denied = f.terminal().await;
+    assert_eq!(denied.status, StackStatus::UpdateRollbackComplete);
+    assert!(denied.events.iter().any(|event| event
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("resharding"))));
+    f.finish().await;
+}
+
+async fn sqs(f: &Fixture, operation: &str, body: Value) -> (u16, Value) {
+    let headers = [(
+        http::header::HeaderName::from_static("x-amz-target"),
+        http::HeaderValue::from_str(&format!("AmazonSQS.{operation}")).unwrap(),
+    )]
+    .into_iter()
+    .collect();
+    let (status, bytes) = f
+        .handler
+        .provisioner(REGION, ACCOUNT)
+        .call(
+            "sqs",
+            Method::POST,
+            "/",
+            headers,
+            Bytes::from(body.to_string()),
+        )
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn create_only_changes_replace_resources_and_rollback_keeps_the_original() {
+    let f = Fixture::new();
+    let named = |name: &str, fifo: bool, bad: bool| {
+        let mut queue =
+            serde_json::json!({"Type":"AWS::SQS::Queue","Properties":{"QueueName":name}});
+        if fifo {
+            queue["Properties"]["FifoQueue"] = Value::Bool(true);
+        }
+        let mut template = serde_json::json!({"Resources":{"Queue":queue}});
+        if bad {
+            template["Resources"]["Bad"] = serde_json::json!({"Type":"AWS::SQS::Queue",
+                "DependsOn":"Queue","Properties":{"VisibilityTimeout":99999}});
+        }
+        template
+    };
+    let url = |stack: &Stack| stack.resource("Queue").unwrap().physical_id.clone();
+    f.ok("CreateStack", &[body(&named("first", false, false))])
+        .await;
+    let first = url(&f.terminal().await);
+    f.ok("UpdateStack", &[body(&named("second", false, false))])
+        .await;
+    let updated = f.terminal().await;
+    assert_eq!(updated.status, StackStatus::UpdateComplete);
+    let second = url(&updated);
+    assert!(second.ends_with("/second"), "{second}");
+    assert_eq!(
+        sqs(&f, "GetQueueUrl", serde_json::json!({"QueueName":"first"}))
+            .await
+            .0,
+        400
+    );
+    let (status, _) = sqs(
+        &f,
+        "SendMessage",
+        serde_json::json!({"QueueUrl":second,"MessageBody":"kept"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_ne!(first, second);
+
+    f.ok("UpdateStack", &[body(&named("third", false, true))])
+        .await;
+    let rolled_back = f.terminal().await;
+    assert_eq!(rolled_back.status, StackStatus::UpdateRollbackComplete);
+    assert_eq!(url(&rolled_back), second);
+    assert_eq!(
+        sqs(&f, "GetQueueUrl", serde_json::json!({"QueueName":"third"}))
+            .await
+            .0,
+        400
+    );
+    let (_, received) = sqs(
+        &f,
+        "ReceiveMessage",
+        serde_json::json!({"QueueUrl":second,"MaxNumberOfMessages":1}),
+    )
+    .await;
+    assert_eq!(received["Messages"][0]["Body"], "kept");
+
+    f.ok("UpdateStack", &[body(&named("second", true, false))])
+        .await;
+    let kept_name = f.terminal().await;
+    assert_eq!(kept_name.status, StackStatus::UpdateRollbackComplete);
+    assert!(kept_name.events.iter().any(|event| event
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("custom-named resource requires replacing"))));
+    assert_eq!(url(&kept_name), second);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn missing_iam_capability_uses_the_sdk_modeled_error_code_before_effects() {
+    let f = Fixture::new();
+    let role = serde_json::json!({"Resources":{"Role":{"Type":"AWS::IAM::Role","Properties":{
+        "AssumeRolePolicyDocument":{"Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}}}}});
+    let (status, xml) = f.call("CreateStack", &[body(&role)]).await;
+    assert_eq!(status, 400, "{xml}");
+    assert!(
+        xml.contains("<Code>InsufficientCapabilitiesException</Code>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("Requires capabilities : [CAPABILITY_IAM]"),
+        "{xml}"
+    );
+    assert!(f
+        .handler
+        .store
+        .list_with_deleted(ACCOUNT, REGION)
+        .is_empty());
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn get_template_summary_accepts_bodies_beyond_the_validate_template_limit() {
+    let f = Fixture::new();
+    for (symbol, characters) in [("x", 240_000), ("😀", documents::INLINE_TEMPLATE_LIMIT + 1)] {
+        let mut template = serde_json::json!({"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}},"Metadata":{"Padding":""}});
+        let overhead = template.to_string().chars().count();
+        template["Metadata"]["Padding"] = Value::String(symbol.repeat(characters - overhead));
+        let (status, xml) = f.call("GetTemplateSummary", &[body(&template)]).await;
+        assert!(status.is_success(), "{symbol}: {xml}");
+    }
+    let oversized = serde_json::json!({"Resources":{"Queue":{"Type":"AWS::SQS::Queue"}},
+        "Metadata":{"Padding":"x".repeat(documents::SUMMARY_TEMPLATE_BYTES)}});
+    let (status, xml) = f.call("GetTemplateSummary", &[body(&oversized)]).await;
+    assert!(status.is_client_error(), "{xml}");
     f.finish().await;
 }
 

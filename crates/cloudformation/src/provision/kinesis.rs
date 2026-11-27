@@ -62,10 +62,27 @@ impl Provisioner {
     ) -> Result<ResolvedResource, CfnError> {
         let (old_shards, old_hours, old_tags) = stream_properties(logical_id, previous)?;
         let (shards, hours, tags) = stream_properties(logical_id, props)?;
-        if previous.get("Name") != props.get("Name") || old_shards != shards {
-            return Err(CfnError::ResourceFailed(format!("AWS::Kinesis::Stream {logical_id} Name replacement and shard-count updates are not supported by the native backend")));
+        if previous.get("Name") != props.get("Name") {
+            // Replacement: the stack removes the previous stream after the update succeeds,
+            // so a rollback re-adopts it with its records.
+            return self
+                .kinesis_stream(logical_id, &self.stack_name(), props)
+                .await;
         }
         let name = &current.ref_value;
+        if old_shards != shards {
+            // Compare with the stream itself: restoring a denied change is a no-op.
+            let summary = self
+                .call_kinesis(
+                    "DescribeStreamSummary",
+                    json!({"StreamName":name}),
+                    logical_id,
+                )
+                .await?;
+            if summary["StreamDescriptionSummary"]["OpenShardCount"].as_u64() != Some(shards) {
+                return Err(CfnError::ResourceFailed(format!("AWS::Kinesis::Stream {logical_id} ShardCount updates require resharding, which the native Kinesis backend does not implement")));
+            }
+        }
         // The failing resource never reaches the stack's completed-update journal. Compensate
         // successful native steps here, using actual prior state rather than template defaults.
         let mut steps = Vec::new();

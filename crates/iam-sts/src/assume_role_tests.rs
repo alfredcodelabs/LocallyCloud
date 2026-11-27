@@ -260,6 +260,28 @@ fn role_max_session_duration_is_validated_before_mutating() {
     }
 }
 
+#[test]
+fn role_description_is_bounded_and_an_empty_value_clears_it() {
+    let state = fixture(trust(USER), None);
+    let update = |description: &str| {
+        iam::update_role(
+            &state.store,
+            ACCOUNT,
+            &QueryRequest::parse(format!("RoleName=target&Description={description}").as_bytes()),
+        )
+    };
+    let description = || state.store.get_role(ACCOUNT, "target").unwrap().description;
+    update("kept").unwrap();
+    assert!(matches!(
+        update(&"x".repeat(1001)),
+        Err(IamStsError::ValidationError(_))
+    ));
+    assert_eq!(description().as_deref(), Some("kept"));
+    update(&"x".repeat(1000)).unwrap();
+    update("").unwrap();
+    assert_eq!(description(), None);
+}
+
 #[tokio::test]
 async fn direct_role_trust_allows_without_identity_allow_but_respects_boundary() {
     let state = fixture(trust(TARGET), None);

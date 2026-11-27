@@ -815,3 +815,76 @@ async fn current_sdk_list_route_paginates_and_validates_json() {
         );
     }
 }
+
+#[tokio::test]
+async fn identity_tags_are_added_overwritten_and_removed_by_arn() {
+    let f = Fixture::new();
+    let h = f.handler(SesConfig::default());
+    let (status, _) = call(
+        &h,
+        "POST",
+        "/v2/email/identities",
+        json!({"EmailIdentity":"tags.example.com","Tags":[{"Key":"kept","Value":"1"},{"Key":"changed","Value":"old"}]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let arn = format!("arn:aws:ses:us-east-1:{ACCOUNT}:identity/tags.example.com");
+    let (status, _) = call(
+        &h,
+        "POST",
+        "/v2/email/tags",
+        json!({"ResourceArn":arn,"Tags":[{"Key":"changed","Value":"new"},{"Key":"added","Value":"2"}]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = call(
+        &h,
+        "DELETE",
+        &format!(
+            "/v2/email/tags?ResourceArn={}&TagKeys=kept",
+            urlencoding(&arn)
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, identity) = call(
+        &h,
+        "GET",
+        "/v2/email/identities/tags.example.com",
+        Value::Null,
+    )
+    .await;
+    let mut tags: Vec<(String, String)> = identity["Tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| {
+            (
+                tag["Key"].as_str().unwrap().to_owned(),
+                tag["Value"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    tags.sort();
+    assert_eq!(
+        tags,
+        [
+            ("added".into(), "2".into()),
+            ("changed".into(), "new".into())
+        ]
+    );
+    let foreign = "arn:aws:ses:us-east-1:111111111111:identity/tags.example.com";
+    let (status, _) = call(
+        &h,
+        "POST",
+        "/v2/email/tags",
+        json!({"ResourceArn":foreign,"Tags":[{"Key":"x","Value":"y"}]}),
+    )
+    .await;
+    assert_eq!(status, 404);
+}
+
+fn urlencoding(value: &str) -> String {
+    value.bytes().map(|byte| format!("%{byte:02X}")).collect()
+}

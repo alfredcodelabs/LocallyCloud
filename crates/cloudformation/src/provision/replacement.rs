@@ -1,0 +1,196 @@
+//! Create-only properties (AWS resource schemas): changing one replaces the resource. The
+//! stack keeps the previous physical resource until the update succeeds, so a rollback
+//! re-adopts it unchanged.
+
+use super::*;
+
+struct Rule {
+    resource_type: &'static str,
+    /// Physical name property; a custom name that does not change cannot be replaced.
+    name: Option<&'static str>,
+    /// JSON pointers of create-only properties, with the value an absent property means.
+    create_only: &'static [(&'static str, Option<&'static str>)],
+}
+
+const RULES: [Rule; 16] = [
+    Rule {
+        resource_type: "AWS::SQS::Queue",
+        name: Some("/QueueName"),
+        create_only: &[("/QueueName", None), ("/FifoQueue", None)],
+    },
+    Rule {
+        resource_type: "AWS::SNS::Topic",
+        name: Some("/TopicName"),
+        create_only: &[("/TopicName", None), ("/FifoTopic", None)],
+    },
+    Rule {
+        resource_type: "AWS::SNS::Subscription",
+        name: None,
+        create_only: &[
+            ("/TopicArn", None),
+            ("/Protocol", None),
+            ("/Endpoint", None),
+            ("/Region", None),
+        ],
+    },
+    Rule {
+        resource_type: "AWS::Events::Rule",
+        name: Some("/Name"),
+        create_only: &[("/Name", None), ("/EventBusName", Some("default"))],
+    },
+    Rule {
+        resource_type: "AWS::Events::EventBus",
+        name: Some("/Name"),
+        create_only: &[("/Name", None), ("/EventSourceName", None)],
+    },
+    Rule {
+        resource_type: "AWS::Pipes::Pipe",
+        name: Some("/Name"),
+        create_only: &[("/Name", None), ("/Source", None)],
+    },
+    Rule {
+        resource_type: "AWS::Scheduler::Schedule",
+        name: Some("/Name"),
+        create_only: &[("/Name", None)],
+    },
+    Rule {
+        resource_type: "AWS::KMS::Alias",
+        name: Some("/AliasName"),
+        create_only: &[("/AliasName", None)],
+    },
+    Rule {
+        resource_type: "AWS::Glue::Database",
+        name: Some("/DatabaseInput/Name"),
+        create_only: &[("/CatalogId", None), ("/DatabaseInput/Name", None)],
+    },
+    Rule {
+        resource_type: "AWS::Glue::Table",
+        name: Some("/TableInput/Name"),
+        create_only: &[
+            ("/CatalogId", None),
+            ("/DatabaseName", None),
+            ("/TableInput/Name", None),
+        ],
+    },
+    Rule {
+        resource_type: "AWS::IAM::Role",
+        name: Some("/RoleName"),
+        create_only: &[("/RoleName", None), ("/Path", Some("/"))],
+    },
+    Rule {
+        resource_type: "AWS::Lambda::EventSourceMapping",
+        name: None,
+        create_only: &[
+            ("/EventSourceArn", None),
+            ("/StartingPosition", None),
+            ("/StartingPositionTimestamp", None),
+        ],
+    },
+    Rule {
+        resource_type: "AWS::CloudWatch::Alarm",
+        name: Some("/AlarmName"),
+        create_only: &[("/AlarmName", None)],
+    },
+    Rule {
+        resource_type: "AWS::ApiGateway::Authorizer",
+        name: None,
+        create_only: &[("/RestApiId", None)],
+    },
+    Rule {
+        resource_type: "AWS::EC2::SecurityGroupIngress",
+        name: None,
+        create_only: &[
+            ("/GroupId", None),
+            ("/GroupName", None),
+            ("/IpProtocol", None),
+            ("/FromPort", None),
+            ("/ToPort", None),
+            ("/CidrIp", None),
+            ("/CidrIpv6", None),
+            ("/SourcePrefixListId", None),
+            ("/SourceSecurityGroupId", None),
+            ("/SourceSecurityGroupName", None),
+            ("/SourceSecurityGroupOwnerId", None),
+        ],
+    },
+    Rule {
+        resource_type: "AWS::EC2::SecurityGroupEgress",
+        name: None,
+        create_only: &[
+            ("/GroupId", None),
+            ("/IpProtocol", None),
+            ("/FromPort", None),
+            ("/ToPort", None),
+            ("/CidrIp", None),
+            ("/CidrIpv6", None),
+            ("/DestinationPrefixListId", None),
+            ("/DestinationSecurityGroupId", None),
+        ],
+    },
+];
+
+fn rule(resource_type: &str) -> Option<&'static Rule> {
+    RULES
+        .iter()
+        .find(|rule| rule.resource_type == resource_type)
+}
+
+/// Types whose replaced physical resource is deleted only after the update succeeds.
+pub(crate) fn defers_replacement(resource_type: &str) -> bool {
+    matches!(
+        resource_type,
+        "AWS::SES::EmailIdentity"
+            | "AWS::EC2::NatGateway"
+            | "AWS::EC2::Route"
+            | "AWS::EC2::VPCGatewayAttachment"
+            | "AWS::Kinesis::Stream"
+    ) || is_custom_resource(resource_type)
+        || rule(resource_type).is_some()
+}
+
+fn effective(props: &Value, pointer: &str, default: Option<&str>) -> Option<Value> {
+    props
+        .pointer(pointer)
+        .cloned()
+        .or_else(|| default.map(Value::from))
+}
+
+impl Provisioner {
+    /// `Some` when a create-only property changed: a forward update creates the replacement;
+    /// a rollback has nothing to undo because the stack still owns the previous resource.
+    pub(super) async fn replace_if_required(
+        &self,
+        logical_id: &str,
+        resource_type: &str,
+        current: &ResolvedResource,
+        previous: &Value,
+        props: &Value,
+        replacement: Replacement,
+    ) -> Option<Result<ResolvedResource, CfnError>> {
+        let rule = rule(resource_type)?;
+        let changed = rule.create_only.iter().any(|(pointer, default)| {
+            effective(previous, pointer, *default) != effective(props, pointer, *default)
+        });
+        if !changed {
+            return None;
+        }
+        if matches!(replacement, Replacement::Rollback) {
+            return Some(Ok(current.clone()));
+        }
+        let kept_name = rule.name.and_then(|pointer| {
+            props
+                .pointer(pointer)
+                .filter(|name| previous.pointer(pointer) == Some(*name))
+        });
+        if let Some(name) = kept_name {
+            return Some(Err(CfnError::ResourceFailed(format!(
+                "CloudFormation cannot update a stack when a custom-named resource requires replacing. Rename {} and update the stack again.",
+                name.as_str().unwrap_or(logical_id)
+            ))));
+        }
+        Some(
+            self.provision(logical_id, &self.stack_name(), resource_type, props)
+                .await,
+        )
+    }
+}

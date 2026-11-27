@@ -34,6 +34,7 @@ pub mod delivery;
 pub mod dynamodb;
 pub mod ecr;
 pub mod guest;
+pub mod iam;
 pub mod identity;
 pub mod kms;
 pub mod lambda;

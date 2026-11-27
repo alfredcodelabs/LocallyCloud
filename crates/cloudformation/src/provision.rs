@@ -7,6 +7,7 @@
 //! provisioned through the registered native CloudWatch Logs handler so stack status always
 //! reflects owning-service state.
 
+use std::collections::BTreeMap;
 use std::sync::Weak;
 
 use base64::Engine;
@@ -36,6 +37,8 @@ mod kinesis;
 #[cfg(test)]
 mod kms_rotation_tests;
 mod monitoring;
+mod replacement;
+pub(crate) use replacement::defers_replacement;
 mod s3_configuration;
 mod scheduler;
 mod ses;
@@ -157,6 +160,16 @@ impl Provisioner {
     ) -> Self {
         self.permissive_s3_sources = sources;
         self
+    }
+
+    /// Stack name for generated physical names, from the `with_stack` ARN.
+    pub(crate) fn stack_name(&self) -> String {
+        self.stack_id
+            .as_deref()
+            .and_then(|arn| arn.split_once(":stack/"))
+            .and_then(|(_, resource)| resource.split('/').next())
+            .unwrap_or_default()
+            .to_string()
     }
 
     pub(crate) fn with_stack(mut self, stack_id: &str, endpoint: &str) -> Self {
@@ -353,6 +366,19 @@ impl Provisioner {
         if previous_properties == properties {
             return Ok(current.clone());
         }
+        if let Some(replaced) = self
+            .replace_if_required(
+                logical_id,
+                resource_type,
+                current,
+                previous_properties,
+                properties,
+                replacement,
+            )
+            .await
+        {
+            return replaced;
+        }
         match resource_type {
             kind if is_custom_resource(kind) => {
                 self.custom_resource(
@@ -534,9 +560,13 @@ impl Provisioner {
                 if previous_properties.get("EmailIdentity") != properties.get("EmailIdentity") {
                     self.ses_identity(logical_id, properties).await
                 } else {
-                    Err(CfnError::ResourceFailed(
-                        "SES identity attribute updates are not implemented".into(),
-                    ))
+                    self.update_ses_identity_tags(
+                        logical_id,
+                        current,
+                        previous_properties,
+                        properties,
+                    )
+                    .await
                 }
             }
             "AWS::SNS::Topic" => {
@@ -3919,6 +3949,9 @@ impl Provisioner {
         if let Some(path) = props.get("Path").and_then(Value::as_str) {
             form.push_str(&format!("&Path={}", enc(path)));
         }
+        for (key, value) in iam_role_settings(props) {
+            form.push_str(&format!("&{key}={}", enc(&value)));
+        }
         form.push_str(&iam_role_security_parameters(
             logical_id,
             props,
@@ -4022,8 +4055,13 @@ impl Provisioner {
                 "AssumeRolePolicyDocument",
                 "Policies",
                 "ManagedPolicyArns",
+                "PermissionsBoundary",
+                "Tags",
+                "Description",
+                "MaxSessionDuration",
             ],
         )?;
+        iam_role_security_parameters(logical_id, next, &self.account)?;
         let path = |props: &Value| effective_property(props, "Path", json!("/"));
         if previous.get("RoleName") != next.get("RoleName") || path(previous) != path(next) {
             return Err(CfnError::ResourceFailed(format!(
@@ -4044,11 +4082,11 @@ impl Provisioner {
             steps.push((
                 (
                     "UpdateAssumeRolePolicy",
-                    vec![("PolicyDocument", new_trust)],
+                    vec![("PolicyDocument".into(), new_trust)],
                 ),
                 (
                     "UpdateAssumeRolePolicy",
-                    vec![("PolicyDocument", old_trust)],
+                    vec![("PolicyDocument".into(), old_trust)],
                 ),
             ));
         }
@@ -4060,8 +4098,8 @@ impl Provisioner {
                 (
                     "PutRolePolicy",
                     vec![
-                        ("PolicyName", name.clone()),
-                        ("PolicyDocument", document.to_string()),
+                        ("PolicyName".into(), name.clone()),
+                        ("PolicyDocument".into(), document.to_string()),
                     ],
                 )
             };
@@ -4070,7 +4108,10 @@ impl Provisioner {
                 Some(old) => steps.push((put(document), put(old))),
                 None => steps.push((
                     put(document),
-                    ("DeleteRolePolicy", vec![("PolicyName", name.clone())]),
+                    (
+                        "DeleteRolePolicy",
+                        vec![("PolicyName".into(), name.clone())],
+                    ),
                 )),
             }
         }
@@ -4078,7 +4119,7 @@ impl Provisioner {
         let old_managed = iam_managed_policies(previous);
         let new_managed = iam_managed_policies(next);
         let attachment =
-            |action: &'static str, arn: &str| (action, vec![("PolicyArn", arn.into())]);
+            |action: &'static str, arn: &str| (action, vec![("PolicyArn".into(), arn.into())]);
         for arn in new_managed.iter().filter(|arn| !old_managed.contains(arn)) {
             steps.push((
                 attachment("AttachRolePolicy", arn),
@@ -4090,12 +4131,15 @@ impl Provisioner {
             .filter(|(name, _)| !new_inline.contains_key(*name))
         {
             steps.push((
-                ("DeleteRolePolicy", vec![("PolicyName", name.clone())]),
+                (
+                    "DeleteRolePolicy",
+                    vec![("PolicyName".into(), name.clone())],
+                ),
                 (
                     "PutRolePolicy",
                     vec![
-                        ("PolicyName", name.clone()),
-                        ("PolicyDocument", document.clone()),
+                        ("PolicyName".into(), name.clone()),
+                        ("PolicyDocument".into(), document.clone()),
                     ],
                 ),
             ));
@@ -4105,6 +4149,60 @@ impl Provisioner {
                 attachment("DetachRolePolicy", arn),
                 attachment("AttachRolePolicy", arn),
             ));
+        }
+
+        let (old_settings, new_settings) = (iam_role_settings(previous), iam_role_settings(next));
+        if old_settings != new_settings {
+            steps.push((("UpdateRole", new_settings), ("UpdateRole", old_settings)));
+        }
+        let boundary = |props: &Value| {
+            props
+                .get("PermissionsBoundary")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let set_boundary = |boundary: Option<String>| match boundary {
+            Some(arn) => (
+                "PutRolePermissionsBoundary",
+                vec![("PermissionsBoundary".into(), arn)],
+            ),
+            None => ("DeleteRolePermissionsBoundary", Vec::new()),
+        };
+        let (old_boundary, new_boundary) = (boundary(previous), boundary(next));
+        if old_boundary != new_boundary {
+            steps.push((set_boundary(new_boundary), set_boundary(old_boundary)));
+        }
+        let (old_tags, new_tags) = (iam_role_tags(previous), iam_role_tags(next));
+        let pick =
+            |tags: &BTreeMap<String, String>, keys: &[&String]| -> BTreeMap<String, String> {
+                keys.iter()
+                    .filter_map(|key| tags.get(*key).map(|value| ((*key).clone(), value.clone())))
+                    .collect()
+            };
+        let added: Vec<&String> = new_tags
+            .keys()
+            .filter(|key| !old_tags.contains_key(*key))
+            .collect();
+        let modified: Vec<&String> = new_tags
+            .iter()
+            .filter(|(key, value)| old_tags.get(*key).is_some_and(|old| old != *value))
+            .map(|(key, _)| key)
+            .collect();
+        let removed: Vec<&String> = old_tags
+            .keys()
+            .filter(|key| !new_tags.contains_key(*key))
+            .collect();
+        if !added.is_empty() {
+            steps.push((tag_role(&pick(&new_tags, &added)), untag_role(&added)));
+        }
+        if !modified.is_empty() {
+            steps.push((
+                tag_role(&pick(&new_tags, &modified)),
+                tag_role(&pick(&old_tags, &modified)),
+            ));
+        }
+        if !removed.is_empty() {
+            steps.push((untag_role(&removed), tag_role(&pick(&old_tags, &removed))));
         }
 
         let mut applied = Vec::new();
@@ -7855,6 +7953,68 @@ fn iam_created_role_attributes(
     Ok(attributes)
 }
 
+/// `UpdateRole` settings; an absent property restores the IAM default.
+fn iam_role_settings(props: &Value) -> Vec<(String, String)> {
+    let max_session = props
+        .get("MaxSessionDuration")
+        .map(|value| match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_else(|| {
+            locallycloud_core::integration::iam::DEFAULT_ROLE_MAX_SESSION_SECONDS.to_string()
+        });
+    vec![
+        (
+            "Description".into(),
+            props
+                .get("Description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
+        ("MaxSessionDuration".into(), max_session),
+    ]
+}
+
+fn iam_role_tags(props: &Value) -> BTreeMap<String, String> {
+    props
+        .get("Tags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| {
+            Some((
+                tag.get("Key")?.as_str()?.to_string(),
+                tag.get("Value")?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+fn tag_role(tags: &BTreeMap<String, String>) -> IamRoleCall {
+    let params = tags
+        .iter()
+        .enumerate()
+        .flat_map(|(index, (key, value))| {
+            [
+                (format!("Tags.member.{}.Key", index + 1), key.clone()),
+                (format!("Tags.member.{}.Value", index + 1), value.clone()),
+            ]
+        })
+        .collect();
+    ("TagRole", params)
+}
+
+fn untag_role(keys: &[&String]) -> IamRoleCall {
+    let params = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (format!("TagKeys.member.{}", index + 1), (*key).clone()))
+        .collect();
+    ("UntagRole", params)
+}
+
 /// Validate create-time security properties before IAM can publish the role.
 fn iam_role_security_parameters(
     logical_id: &str,
@@ -7932,7 +8092,7 @@ fn iam_role_security_parameters(
 }
 
 /// An IAM role-scoped Query action and its parameters besides `RoleName`.
-type IamRoleCall = (&'static str, Vec<(&'static str, String)>);
+type IamRoleCall = (&'static str, Vec<(String, String)>);
 
 /// Inline role policies as `PolicyName` → serialized document, read like `iam_role` does.
 fn iam_inline_policies(props: &Value) -> std::collections::BTreeMap<String, String> {
@@ -10777,20 +10937,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iam_role_security_updates_are_rejected_before_dispatch() {
-        let provisioner = Provisioner::new(Weak::new(), "us-east-1".into(), "000000000000".into());
-        let previous = json!({"RoleName":"role","PermissionsBoundary":"arn:aws:iam::000000000000:policy/old","Tags":[{"Key":"env","Value":"prod"}]});
-        for property in ["PermissionsBoundary", "Tags"] {
-            let mut next = previous.clone();
-            next.as_object_mut().unwrap().remove(property);
-            let error = provisioner
-                .update_iam_role("Role", "role", &previous, &next)
-                .await
-                .unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("changed properties that are not supported"));
+    async fn iam_role_boundary_tags_and_settings_update_in_native_iam() {
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_iam_sts::register(&registry);
+        let p = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "000000000000".into(),
+        );
+        let trust = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+            "Principal":{"Service":["lambda.amazonaws.com"]},"Action":["sts:AssumeRole"]}]});
+        let initial = json!({
+            "RoleName": "bounded", "AssumeRolePolicyDocument": trust,
+            "PermissionsBoundary": "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+            "Description": "before",
+            "Tags": [{"Key":"kept","Value":"1"},{"Key":"changed","Value":"old"},{"Key":"removed","Value":"x"}]
+        });
+        p.iam_role("Role", "stack", &initial).await.unwrap();
+        let next = json!({
+            "RoleName": "bounded", "AssumeRolePolicyDocument": trust,
+            "PermissionsBoundary": "arn:aws:iam::aws:policy/AWSXrayWriteOnlyAccess",
+            "MaxSessionDuration": 7200,
+            "Tags": [{"Key":"kept","Value":"1"},{"Key":"changed","Value":"new"},{"Key":"added","Value":"y"}]
+        });
+        p.update_iam_role("Role", "bounded", &initial, &next)
+            .await
+            .unwrap();
+        let read = |action: &'static str| {
+            let p = &p;
+            async move {
+                let form = format!("Action={action}&Version=2010-05-08&RoleName=bounded");
+                let (status, body) = p
+                    .call("iam", Method::POST, "/", form_host(), Bytes::from(form))
+                    .await
+                    .unwrap();
+                assert_eq!(status, 200, "{action}");
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+        let role = read("GetRole").await;
+        assert!(role.contains("policy/AWSXrayWriteOnlyAccess"), "{role}");
+        assert!(
+            role.contains("<MaxSessionDuration>7200</MaxSessionDuration>"),
+            "{role}"
+        );
+        assert!(
+            !role.contains("<Description>before</Description>"),
+            "{role}"
+        );
+        let tags = read("ListRoleTags").await;
+        for expected in ["<Key>kept</Key>", "<Value>new</Value>", "<Key>added</Key>"] {
+            assert!(tags.contains(expected), "{tags}");
         }
+        assert!(!tags.contains("<Key>removed</Key>") && !tags.contains("<Value>old</Value>"));
+        let without_boundary = json!({"RoleName": "bounded", "AssumeRolePolicyDocument": trust});
+        p.update_iam_role("Role", "bounded", &next, &without_boundary)
+            .await
+            .unwrap();
+        assert!(!read("GetRole").await.contains("PermissionsBoundary"));
+        assert!(!read("ListRoleTags").await.contains("<Key>"));
+        let foreign = json!({"RoleName": "bounded", "AssumeRolePolicyDocument": trust,
+            "PermissionsBoundary": "arn:aws:iam::111111111111:policy/foreign"});
+        assert!(p
+            .update_iam_role("Role", "bounded", &without_boundary, &foreign)
+            .await
+            .is_err());
     }
 
     #[test]
@@ -10945,28 +11156,41 @@ mod tests {
             .await
             .contains("DeleteMessage"));
 
-        // Identity and unsupported property changes are rejected before any IAM call.
-        for (key, value) in [
-            ("RoleName", json!("renamed-role")),
-            ("Path", json!("/service/")),
-            ("MaxSessionDuration", json!(7200)),
-        ] {
-            let mut changed = next.clone();
-            changed[key] = value;
-            let error = p
-                .update(
-                    "Role",
-                    "AWS::IAM::Role",
-                    &role,
-                    &next,
-                    &changed,
-                    Replacement::Update(ResourcePolicy::Delete),
-                )
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("Role"), "{key}: {error}");
-        }
+        // RoleName and Path are create-only: a rename creates the replacement role; a new
+        // Path under the same custom name cannot be replaced, as in CloudFormation.
+        let mut renamed = next.clone();
+        renamed["RoleName"] = json!("renamed-role");
+        let replaced = p
+            .update(
+                "Role",
+                "AWS::IAM::Role",
+                &role,
+                &next,
+                &renamed,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced.ref_value, "renamed-role");
+        assert!(query("GetRole", "").await.contains("cfn-updated-role"));
+        let mut moved = next.clone();
+        moved["Path"] = json!("/service/");
+        let error = p
+            .update(
+                "Role",
+                "AWS::IAM::Role",
+                &role,
+                &next,
+                &moved,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("custom-named resource requires replacing"),
+            "{error}"
+        );
         let mut explicit_default_path = next.clone();
         explicit_default_path["Path"] = json!("/");
         p.update(

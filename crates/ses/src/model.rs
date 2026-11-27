@@ -38,19 +38,7 @@ impl Identity {
             }
             "DOMAIN"
         };
-        if tags.len() > 50
-            || tags.iter().any(|tag| {
-                tag.get("Key")
-                    .and_then(Value::as_str)
-                    .is_none_or(|k| k.is_empty() || k.len() > 128)
-                    || tag
-                        .get("Value")
-                        .and_then(Value::as_str)
-                        .is_none_or(|v| v.len() > 256)
-            })
-        {
-            return Err(Error::BadRequest("Invalid identity tags"));
-        }
+        validate_tags(&tags)?;
         Ok(Self {
             name: if kind == "DOMAIN" {
                 name.to_ascii_lowercase()
@@ -62,6 +50,18 @@ impl Identity {
             verified: false,
             dkim_tokens: Vec::new(),
         })
+    }
+    /// `TagResource`/`UntagResource`: remove keys, then add or overwrite by key.
+    pub fn retag(&mut self, add: Vec<Value>, remove: &[String]) -> Result<(), Error> {
+        let key = |tag: &Value| tag.get("Key").and_then(Value::as_str).map(str::to_owned);
+        self.tags
+            .retain(|tag| key(tag).is_none_or(|key| !remove.contains(&key)));
+        for tag in add {
+            let new_key = key(&tag);
+            self.tags.retain(|current| key(current) != new_key);
+            self.tags.push(tag);
+        }
+        validate_tags(&self.tags)
     }
     pub fn created_output(&self) -> Value {
         let mut output = json!({"IdentityType":self.kind,"VerifiedForSendingStatus":self.verified});
@@ -252,4 +252,24 @@ impl Mail {
             html,
         })
     }
+}
+
+/// Tags per SES identity.
+pub(crate) const MAX_IDENTITY_TAGS: usize = 50;
+
+fn validate_tags(tags: &[Value]) -> Result<(), Error> {
+    if tags.len() > MAX_IDENTITY_TAGS
+        || tags.iter().any(|tag| {
+            tag.get("Key")
+                .and_then(Value::as_str)
+                .is_none_or(|k| k.is_empty() || k.len() > 128)
+                || tag
+                    .get("Value")
+                    .and_then(Value::as_str)
+                    .is_none_or(|v| v.len() > 256)
+        })
+    {
+        return Err(Error::BadRequest("Invalid identity tags"));
+    }
+    Ok(())
 }

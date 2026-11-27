@@ -4,7 +4,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 
 use super::*;
-use crate::store::ChangeSetSummary;
+use crate::store::{ChangeSetSummary, ExecutionOutcome, ExecutionRecord};
 
 // Leave room for the Query envelope and a maximum-sized continuation token.
 const PAGE_BYTES: usize = 1024 * 1024 - 2048;
@@ -37,7 +37,7 @@ impl CfnHandler {
             self.store
                 .change_set_summaries(account, region, &stack.stack_id),
             after.as_deref(),
-            Some(stack.status),
+            Some((stack.status, stack.revision)),
             PAGE_BYTES,
         )?;
         let next = next
@@ -64,34 +64,36 @@ impl CfnHandler {
         execution_status(
             change.executed,
             &change.status,
+            &change.execution,
             self.store
                 .find(account, region, &change.stack_id)
-                .map(|stack| stack.status),
+                .map(|stack| (stack.status, stack.revision)),
         )
     }
 }
 
-fn execution_status(executed: bool, status: &str, stack: Option<StackStatus>) -> &'static str {
+/// An executed change set reports its own frozen outcome, or the running operation it
+/// started; a pending one is obsolete once the stack moved past its base revision.
+fn execution_status(
+    executed: bool,
+    status: &str,
+    record: &ExecutionRecord,
+    stack: Option<(StackStatus, u64)>,
+) -> &'static str {
     if !executed {
-        return if status == "CREATE_COMPLETE" {
-            "AVAILABLE"
-        } else {
-            "UNAVAILABLE"
+        return match (status, record.base_revision, stack) {
+            ("CREATE_COMPLETE", Some(base), Some((_, revision))) if base != revision => "OBSOLETE",
+            ("CREATE_COMPLETE", _, _) => "AVAILABLE",
+            _ => "UNAVAILABLE",
         };
     }
-    match stack {
-        Some(status) if status.is_in_progress() => "EXECUTE_IN_PROGRESS",
-        Some(
-            StackStatus::CreateFailed
-            | StackStatus::UpdateFailed
-            | StackStatus::DeleteFailed
-            | StackStatus::RollbackComplete
-            | StackStatus::RollbackFailed
-            | StackStatus::UpdateRollbackComplete
-            | StackStatus::UpdateRollbackFailed,
-        )
-        | None => "EXECUTE_FAILED",
-        Some(_) => "EXECUTE_COMPLETE",
+    if let Some(outcome) = record.outcome {
+        return outcome.as_str();
+    }
+    match stack.map(|(status, _)| ExecutionOutcome::of(status)) {
+        Some(None) => "EXECUTE_IN_PROGRESS",
+        Some(Some(outcome)) => outcome.as_str(),
+        None => "EXECUTE_FAILED",
     }
 }
 
@@ -114,7 +116,7 @@ fn decode_cursor(
     Ok(after)
 }
 
-fn summary_xml(summary: &ChangeSetSummary, stack: Option<StackStatus>) -> String {
+fn summary_xml(summary: &ChangeSetSummary, stack: Option<(StackStatus, u64)>) -> String {
     let mut body = String::from("<member>");
     for (key, value) in [
         ("ChangeSetId", summary.id.as_str()),
@@ -124,7 +126,7 @@ fn summary_xml(summary: &ChangeSetSummary, stack: Option<StackStatus>) -> String
         ("Status", summary.status.as_str()),
         (
             "ExecutionStatus",
-            execution_status(summary.executed, &summary.status, stack),
+            execution_status(summary.executed, &summary.status, &summary.execution, stack),
         ),
     ] {
         body.push_str(&text_el(key, value));
@@ -145,7 +147,7 @@ fn summary_xml(summary: &ChangeSetSummary, stack: Option<StackStatus>) -> String
 fn summary_page(
     summaries: impl Iterator<Item = ChangeSetSummary>,
     after: Option<&str>,
-    stack: Option<StackStatus>,
+    stack: Option<(StackStatus, u64)>,
     limit: usize,
 ) -> Result<(String, Option<String>), CfnError> {
     let mut page = BTreeMap::new();
@@ -186,6 +188,7 @@ mod tests {
 
     fn change(id: &str, stack_id: &str) -> ChangeSet {
         ChangeSet {
+            execution: Default::default(),
             validated_role_arn: None,
             id: id.into(),
             name: id.into(),
@@ -297,21 +300,57 @@ mod tests {
         }
         assert!(decode_cursor("", "owner", "region", "stack").is_err());
         assert!(decode_cursor("malformed", "owner", "region", "stack").is_err());
+        let record = ExecutionRecord::default();
         assert_eq!(
-            execution_status(false, "CREATE_PENDING", None),
+            execution_status(false, "CREATE_PENDING", &record, None),
             "UNAVAILABLE"
         );
         assert_eq!(
             execution_status(
                 true,
                 "CREATE_COMPLETE",
-                Some(StackStatus::UpdateRollbackComplete)
+                &record,
+                Some((StackStatus::UpdateRollbackComplete, 1))
             ),
             "EXECUTE_FAILED"
         );
         assert_eq!(
-            execution_status(true, "CREATE_COMPLETE", Some(StackStatus::UpdateInProgress)),
+            execution_status(
+                true,
+                "CREATE_COMPLETE",
+                &record,
+                Some((StackStatus::UpdateInProgress, 1))
+            ),
             "EXECUTE_IN_PROGRESS"
         );
+        let frozen = ExecutionRecord {
+            execution_revision: Some(1),
+            outcome: Some(ExecutionOutcome::Complete),
+            ..record
+        };
+        assert_eq!(
+            execution_status(
+                true,
+                "CREATE_COMPLETE",
+                &frozen,
+                Some((StackStatus::UpdateRollbackComplete, 2))
+            ),
+            "EXECUTE_COMPLETE"
+        );
+        let pending = ExecutionRecord {
+            base_revision: Some(1),
+            ..record
+        };
+        for (revision, expected) in [(1, "AVAILABLE"), (2, "OBSOLETE")] {
+            assert_eq!(
+                execution_status(
+                    false,
+                    "CREATE_COMPLETE",
+                    &pending,
+                    Some((StackStatus::UpdateComplete, revision))
+                ),
+                expected
+            );
+        }
     }
 }

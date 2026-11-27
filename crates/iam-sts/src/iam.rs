@@ -25,7 +25,7 @@ const MAX_POLICY_VERSIONS: usize = 5;
 /// Maximum access keys per user (AWS limit).
 const MAX_ACCESS_KEYS: usize = 2;
 /// Default role max session duration (seconds).
-const DEFAULT_MAX_SESSION_DURATION: u32 = 3600;
+use locallycloud_core::integration::iam::DEFAULT_ROLE_MAX_SESSION_SECONDS as DEFAULT_MAX_SESSION_DURATION;
 
 fn no_such_entity(what: &str) -> IamStsError {
     IamStsError::NoSuchEntity(format!("{what} cannot be found"))
@@ -308,6 +308,20 @@ fn max_session_duration(q: &QueryRequest) -> Result<Option<u32>, IamStsError> {
         .transpose()
 }
 
+const MAX_ROLE_DESCRIPTION_CHARS: usize = 1000;
+
+/// `Description` as sent: absent is `None`; an empty value clears it on update.
+fn role_description(q: &QueryRequest) -> Result<Option<&str>, IamStsError> {
+    match q.get_raw("Description") {
+        Some(description) if description.chars().count() > MAX_ROLE_DESCRIPTION_CHARS => {
+            Err(IamStsError::ValidationError(format!(
+                "Description must contain at most {MAX_ROLE_DESCRIPTION_CHARS} characters"
+            )))
+        }
+        description => Ok(description),
+    }
+}
+
 pub fn create_role(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult {
     let boundary = q
         .get("PermissionsBoundary")
@@ -325,7 +339,9 @@ pub fn create_role(store: &IamStore, account: &str, q: &QueryRequest) -> OpResul
         path,
         create_date: now_iso8601(),
         assume_role_policy_document: trust.to_string(),
-        description: q.get("Description").map(str::to_string),
+        description: role_description(q)?
+            .filter(|description| !description.is_empty())
+            .map(str::to_string),
         max_session_duration: max_session,
         tags: tags_map(q.tags("Tags.member")),
         attached_policies: Vec::new(),
@@ -364,11 +380,13 @@ pub fn list_roles(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult
 
 pub fn update_role(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult {
     let name = q.require("RoleName")?;
-    let description = q.get("Description").map(str::to_string);
+    // A present but empty Description clears it, as in IAM.
+    let description = role_description(q)?
+        .map(|description| (!description.is_empty()).then(|| description.to_string()));
     let max_session = max_session_duration(q)?;
     if !store.update_role(account, name, |r| {
-        if let Some(d) = description {
-            r.description = Some(d);
+        if let Some(description) = description {
+            r.description = description;
         }
         if let Some(m) = max_session {
             r.max_session_duration = m;

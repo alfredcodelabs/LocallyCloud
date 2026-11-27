@@ -12,6 +12,7 @@ mod rollback;
 mod summary;
 use summary::render_template_summary;
 mod tokens;
+mod unsupported_inputs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -207,7 +208,11 @@ impl CfnHandler {
         let scoped;
         let handler = if matches!(
             op,
-            "CreateStack" | "UpdateStack" | "DeleteStack" | "ContinueUpdateRollback"
+            "CreateStack"
+                | "UpdateStack"
+                | "DeleteStack"
+                | "ContinueUpdateRollback"
+                | "RollbackStack"
         ) {
             let name = q
                 .get("StackName")
@@ -251,10 +256,11 @@ impl CfnHandler {
             "CreateChangeSet" => self.create_change_set(q, region, account).await,
             "DescribeChangeSet" => self.describe_change_set(q, region, account),
             "ListChangeSets" => self.list_change_sets(q, region, account),
-            "ExecuteChangeSet" => self.execute_change_set(q, region, account).await,
             "DeleteChangeSet" => self.delete_change_set(q, region, account).await,
             "UpdateStack" => handler.update_stack(q, region, account).await,
             "ContinueUpdateRollback" => handler.continue_update_rollback(q, region, account).await,
+            "RollbackStack" => handler.rollback_stack(q, region, account).await,
+            "CancelUpdateStack" => self.cancel_update_stack(q, region, account),
             "DeleteStack" => handler.delete_stack(q, region, account).await,
             "DescribeStacks" => self.describe_stacks(q, region, account),
             "DescribeStackEvents" => self.describe_stack_events(q, region, account),
@@ -313,7 +319,7 @@ impl CfnHandler {
                     .insert("DisableRollback".into(), value.clone());
             }
         }
-        let failure_action = if operation == "DeleteStack" {
+        let failure_action = if matches!(operation, "DeleteStack" | "RollbackStack") {
             FailureAction::Rollback
         } else {
             failure_action(&request, operation == "CreateStack")?
@@ -412,6 +418,24 @@ impl CfnHandler {
                 "ContinueUpdateRollback requires UPDATE_ROLLBACK_FAILED".into(),
             ));
         }
+        if let Some(stack) = existing
+            .as_ref()
+            .filter(|_| operation == "ContinueUpdateRollback")
+        {
+            rollback::validate_skips(&request, stack)?;
+        }
+        if let Some(stack) = existing.as_ref().filter(|stack| {
+            operation == "RollbackStack"
+                && !matches!(
+                    stack.status,
+                    StackStatus::CreateFailed | StackStatus::UpdateFailed
+                )
+        }) {
+            return Err(CfnError::Validation(format!(
+                "Stack [{name}] is in {} state and can not be rolled back",
+                stack.status.as_str()
+            )));
+        }
         if operation == "DeleteStack"
             && existing
                 .as_ref()
@@ -444,6 +468,8 @@ impl CfnHandler {
         }
         let mut stack = if operation == "CreateStack" {
             Stack {
+                revision: 0,
+                last_stable: None,
                 termination_protection: false,
                 stack_policy: None,
                 links: Default::default(),
@@ -512,7 +538,10 @@ impl CfnHandler {
                 documents::boolean(&request, "EnableTerminationProtection", false)?;
             stack.stack_policy = desired_policy.clone();
         }
-        if !matches!(operation, "DeleteStack" | "ContinueUpdateRollback") {
+        if !matches!(
+            operation,
+            "DeleteStack" | "ContinueUpdateRollback" | "RollbackStack"
+        ) {
             let body = self
                 .resolve_template_body(&request, region, account)
                 .await?;
@@ -555,16 +584,30 @@ impl CfnHandler {
         } else {
             Template::parse(&stack.template_body)?;
         }
-        stack.status = match operation {
-            "CreateStack" => StackStatus::CreateInProgress,
-            "UpdateStack" => StackStatus::UpdateInProgress,
-            "ContinueUpdateRollback" => StackStatus::UpdateRollbackInProgress,
+        stack.status = match (operation, stack.status) {
+            ("CreateStack", _) => StackStatus::CreateInProgress,
+            ("UpdateStack", _) => StackStatus::UpdateInProgress,
+            ("ContinueUpdateRollback", _) | ("RollbackStack", StackStatus::UpdateFailed) => {
+                StackStatus::UpdateRollbackInProgress
+            }
+            ("RollbackStack", _) => StackStatus::RollbackInProgress,
             _ => StackStatus::DeleteInProgress,
         };
         if operation == "ContinueUpdateRollback" {
             stack.rollback_token = request.params.get("ClientRequestToken").cloned();
         }
-        if !matches!(operation, "DeleteStack" | "ContinueUpdateRollback") {
+        if let Some(stable) = stack
+            .last_stable
+            .take()
+            .filter(|_| stack.status == StackStatus::UpdateRollbackInProgress)
+        {
+            stack.template_body = stable.template_body;
+            stack.parameters = stable.parameters;
+        }
+        if !matches!(
+            operation,
+            "DeleteStack" | "ContinueUpdateRollback" | "RollbackStack"
+        ) {
             stack.disable_rollback = failure_action == FailureAction::DoNothing;
         }
         if operation == "UpdateStack" {
@@ -574,7 +617,7 @@ impl CfnHandler {
             .events
             .push(event(&name, STACK_TYPE, stack.status.as_str(), None));
         let stack_id = stack.stack_id.clone();
-        let response = if op == "CreateStack" || op == "UpdateStack" {
+        let response = if matches!(op, "CreateStack" | "UpdateStack" | "RollbackStack") {
             text_el("StackId", &stack_id)
         } else {
             String::new()
@@ -614,6 +657,7 @@ impl CfnHandler {
                     self.continue_update_rollback(&request, &region, &account)
                         .await
                 }
+                "RollbackStack" => self.rollback_stack(&request, &region, &account).await,
                 _ => self.delete_stack(&request, &region, &account).await,
             };
             if let Err(error) = result {
@@ -813,6 +857,10 @@ impl CfnHandler {
                     creation_time: Some(now_iso()),
                     request,
                     changes,
+                    execution: crate::store::ExecutionRecord {
+                        base_revision: existing.as_ref().map(|stack| stack.revision),
+                        ..Default::default()
+                    },
                 },
             )
             .await?;
@@ -893,48 +941,6 @@ impl CfnHandler {
         ))
     }
 
-    async fn execute_change_set(
-        &self,
-        q: &Query,
-        region: &str,
-        account: &str,
-    ) -> Result<String, CfnError> {
-        if q.params.contains_key("RoleARN") {
-            return Err(CfnError::Validation(
-                "ExecuteChangeSet does not accept RoleARN".into(),
-            ));
-        }
-        let cs = self.lookup_change_set(q, region, account)?;
-        let current = self.store.find(account, region, &cs.stack_id);
-        let saved_role = cs
-            .validated_role_arn
-            .as_ref()
-            .filter(|role| cs.request.params.get("RoleARN") == Some(*role))
-            .cloned()
-            .or_else(|| current.as_ref().and_then(|stack| stack.role_arn.clone()));
-        let execution = self.stack_execution(
-            &cs.request,
-            region,
-            account,
-            &cs.stack_id,
-            saved_role.as_deref(),
-        )?;
-        if !self.store.claim_change(account, region, cs.clone()).await? {
-            return Err(CfnError::Validation(format!(
-                "ChangeSet [{}] is not executable",
-                cs.name
-            )));
-        }
-        if cs.change_type == "CREATE" {
-            execution
-                .create_stack(&cs.request, region, account, Some(&cs.stack_id))
-                .await?;
-        } else {
-            execution.update_stack(&cs.request, region, account).await?;
-        }
-        Ok(String::new())
-    }
-
     async fn delete_change_set(
         &self,
         q: &Query,
@@ -1013,6 +1019,8 @@ impl CfnHandler {
             events = recorded;
         }
         let stack = Stack {
+            revision: 0,
+            last_stable: None,
             termination_protection: documents::boolean(q, "EnableTerminationProtection", false)?,
             stack_policy: self
                 .policy_document(q, region, account, documents::PolicySlot::Permanent)
@@ -1170,7 +1178,20 @@ impl CfnHandler {
                     | StackStatus::UpdateRollbackComplete
                     | StackStatus::UpdateRollbackFailed
             );
+        let last_stable = (status == StackStatus::UpdateFailed
+            && action == FailureAction::DoNothing)
+            .then(|| {
+                existing
+                    .last_stable
+                    .clone()
+                    .unwrap_or_else(|| crate::model::StableTemplate {
+                        template_body: existing.template_body.clone(),
+                        parameters: existing.parameters.clone(),
+                    })
+            });
         let stack = Stack {
+            revision: 0,
+            last_stable,
             termination_protection: existing.termination_protection,
             stack_policy: if update_failed {
                 existing.stack_policy.clone()
@@ -1847,7 +1868,13 @@ impl CfnHandler {
             return Ok((status, resources, Vec::new(), events));
         }
 
+        let mut cancelled = false;
         for decl in active {
+            if !creating && self.store.cancel_requested(account, region, stack_name) {
+                cancelled = true;
+                failure_reason = Some("Stack update cancelled".into());
+                break;
+            }
             let (resource_in_progress, resource_complete, resource_failed) =
                 if resolved.contains_key(&decl.logical_id) {
                     ("UPDATE_IN_PROGRESS", "UPDATE_COMPLETE", "UPDATE_FAILED")
@@ -1985,15 +2012,8 @@ impl CfnHandler {
                         } else {
                             None
                         };
-                        let deferred = (matches!(
-                            decl.resource_type.as_str(),
-                            "AWS::SES::EmailIdentity"
-                                | "AWS::EC2::NatGateway"
-                                | "AWS::EC2::Route"
-                                | "AWS::EC2::VPCGatewayAttachment"
-                        ) || crate::provision::is_custom_resource(
-                            &decl.resource_type,
-                        )) && current.ref_value != updated.ref_value;
+                        let deferred = crate::provision::defers_replacement(&decl.resource_type)
+                            && current.ref_value != updated.ref_value;
                         if let Some(resource) = resources
                             .iter_mut()
                             .find(|resource| resource.logical_id == decl.logical_id)
@@ -2251,8 +2271,12 @@ impl CfnHandler {
 
         record("", None, &events).await?;
         if let Some(provisioning_failure) = failure_reason {
-            let mut stack_reason = format!("resource provisioning failed: {provisioning_failure}");
-            if !rollback_on_failure {
+            let mut stack_reason = if cancelled {
+                provisioning_failure
+            } else {
+                format!("resource provisioning failed: {provisioning_failure}")
+            };
+            if !rollback_on_failure && !cancelled {
                 let status = if creating {
                     StackStatus::CreateFailed
                 } else {
@@ -2846,6 +2870,8 @@ impl NativeHandler for CfnHandler {
                 | "CreateStack"
                 | "UpdateStack"
                 | "ContinueUpdateRollback"
+                | "RollbackStack"
+                | "CancelUpdateStack"
                 | "DeleteStack"
                 | "CreateChangeSet"
                 | "ExecuteChangeSet"
@@ -2959,13 +2985,16 @@ impl NativeHandler for CfnHandler {
                     locallycloud_core::integration::RequestIdentity::access_key_from_authorization,
                 ),
         };
-        let result = if matches!(
+        let result = if let Err(error) = unsupported_inputs::reject(&op, &q) {
+            Err(error)
+        } else if matches!(
             op.as_str(),
             "CreateStack"
                 | "UpdateStack"
                 | "DeleteStack"
                 | "ExecuteChangeSet"
                 | "ContinueUpdateRollback"
+                | "RollbackStack"
         ) {
             execution
                 .admit_public(&op, &q, &request.region, &request.account_id)
@@ -3274,6 +3303,8 @@ fn change_set_changes(
 
 fn review_stack(cs: &ChangeSet) -> Stack {
     Stack {
+        revision: 0,
+        last_stable: None,
         termination_protection: false,
         stack_policy: None,
         links: Default::default(),
@@ -3760,6 +3791,8 @@ mod tests {
     #[test]
     fn pending_resources_are_read_views_without_physical_ownership_or_stale_epochs() {
         let mut stack = Stack {
+            revision: 0,
+            last_stable: None,
             termination_protection: false,
             stack_policy: None,
             links: Default::default(),
@@ -5040,6 +5073,8 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    revision: 0,
+                    last_stable: None,
                     termination_protection: false,
                     stack_policy: None,
                     links: Default::default(),
@@ -5553,6 +5588,8 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    revision: 0,
+                    last_stable: None,
                     termination_protection: false,
                     stack_policy: None,
                     links: Default::default(),
@@ -5643,6 +5680,8 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    revision: 0,
+                    last_stable: None,
                     termination_protection: false,
                     stack_policy: None,
                     links: Default::default(),
@@ -6170,6 +6209,8 @@ mod tests {
                 "000000000000",
                 "us-east-1",
                 Stack {
+                    revision: 0,
+                    last_stable: None,
                     termination_protection: false,
                     stack_policy: None,
                     links: Default::default(),
@@ -6371,6 +6412,8 @@ mod interrupted_progress_tests {
             let mut admission = store
                 .get("000000000000", "us-east-1", name)
                 .unwrap_or_else(|| Stack {
+                    revision: 0,
+                    last_stable: None,
                     termination_protection: false,
                     stack_policy: None,
                     links: Default::default(),

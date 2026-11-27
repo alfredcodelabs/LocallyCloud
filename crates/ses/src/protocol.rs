@@ -1,4 +1,7 @@
-use crate::{error::Error, model::Mail};
+use crate::{
+    error::Error,
+    model::{Mail, MAX_IDENTITY_TAGS},
+};
 use locallycloud_core::handler::ServiceRequest;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -32,6 +35,11 @@ pub(crate) enum Operation {
         kind: Option<String>,
     },
     Send(Mail),
+    Retag {
+        name: String,
+        add: Vec<Value>,
+        remove: Vec<String>,
+    },
 }
 pub(crate) struct Call {
     pub operation: Operation,
@@ -80,7 +88,7 @@ pub(crate) fn decode(request: &ServiceRequest) -> Result<Call, Error> {
             }
             let tags = match v.get("Tags") {
                 None => Vec::new(),
-                Some(Value::Array(v)) if v.len() <= 50 => v.clone(),
+                Some(Value::Array(v)) if v.len() <= MAX_IDENTITY_TAGS => v.clone(),
                 _ => return Err(Error::BadRequest("Invalid tags")),
             };
             (
@@ -144,6 +152,48 @@ pub(crate) fn decode(request: &ServiceRequest) -> Result<Call, Error> {
                 },
             )
         }
+        ("POST", "/v2/email/tags") => {
+            let v = json_body(request)?;
+            let tags = match v.get("Tags") {
+                Some(Value::Array(tags)) if !tags.is_empty() && tags.len() <= MAX_IDENTITY_TAGS => {
+                    tags.clone()
+                }
+                _ => return Err(Error::BadRequest("Invalid tags")),
+            };
+            (
+                "TagResource",
+                Operation::Retag {
+                    name: tagged_identity(request, &string(&v, "ResourceArn")?)?,
+                    add: tags,
+                    remove: Vec::new(),
+                },
+            )
+        }
+        ("DELETE", "/v2/email/tags") => {
+            let mut arn = None;
+            let mut keys = Vec::new();
+            for (key, value) in
+                form_urlencoded::parse(request.uri.query().unwrap_or("").as_bytes()).into_owned()
+            {
+                match key.as_str() {
+                    "ResourceArn" if arn.is_none() => arn = Some(value),
+                    "TagKeys" => keys.push(value),
+                    _ => return Err(Error::BadRequest("Invalid UntagResource parameter")),
+                }
+            }
+            if keys.is_empty() || keys.len() > MAX_IDENTITY_TAGS {
+                return Err(Error::BadRequest("Invalid TagKeys"));
+            }
+            let arn = arn.ok_or(Error::BadRequest("ResourceArn is required"))?;
+            (
+                "UntagResource",
+                Operation::Retag {
+                    name: tagged_identity(request, &arn)?,
+                    add: Vec::new(),
+                    remove: keys,
+                },
+            )
+        }
         (method, path) if path.starts_with("/v2/email/identities/") => {
             let raw = path
                 .strip_prefix("/v2/email/identities/")
@@ -166,6 +216,17 @@ pub(crate) fn decode(request: &ServiceRequest) -> Result<Call, Error> {
         operation,
         protocol: WireProtocol::RestJson,
     })
+}
+/// Identity named by a same-account, same-region SES identity ARN.
+fn tagged_identity(request: &ServiceRequest, arn: &str) -> Result<String, Error> {
+    let prefix = format!(
+        "arn:aws:ses:{}:{}:identity/",
+        request.region, request.account_id
+    );
+    arn.strip_prefix(&prefix)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or(Error::Missing)
 }
 fn query(request: &ServiceRequest) -> Result<Call, Error> {
     if request.method != http::Method::POST {

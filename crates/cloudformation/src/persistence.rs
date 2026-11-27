@@ -147,22 +147,25 @@ impl Persistence {
             .map_err(|_| CfnError::Internal)
     }
 
+    /// Stack admission and its change-set effects commit together.
     pub(crate) fn admit(
         &self,
         key: &str,
         stack: &crate::model::Stack,
-        change: Option<(&str, &crate::store::ChangeSet)>,
+        changes: &[(&str, &crate::store::ChangeSet)],
+        removals: &[String],
     ) -> Result<(), CfnError> {
         let payload = self.encode("stack", key, stack)?;
-        let claim = change
-            .map(|(key, change)| Ok::<_, CfnError>((key, self.encode("change", key, change)?)))
-            .transpose()?;
+        let changes = changes
+            .iter()
+            .map(|(key, change)| Ok::<_, CfnError>((*key, self.encode("change", key, change)?)))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut connection = self.connection.lock().map_err(|_| CfnError::Internal)?;
         let tx = connection.transaction().map_err(|_| CfnError::Internal)?;
         tx.execute("INSERT INTO cfn_metadata_v1(kind,scope_key,payload) VALUES('stack',?1,?2) ON CONFLICT(kind,scope_key) DO UPDATE SET payload=excluded.payload", params![key,payload]).map_err(|_| CfnError::Internal)?;
         tx.execute("DELETE FROM cfn_progress_v1 WHERE scope_key=?1", [key])
             .map_err(|_| CfnError::Internal)?;
-        if let Some((key, payload)) = claim {
+        for (key, payload) in changes {
             let changed = tx
                 .execute(
                     "UPDATE cfn_metadata_v1 SET payload=?2 WHERE kind='change' AND scope_key=?1",
@@ -172,6 +175,13 @@ impl Persistence {
             if changed != 1 {
                 return Err(CfnError::Internal);
             }
+        }
+        for key in removals {
+            tx.execute(
+                "DELETE FROM cfn_metadata_v1 WHERE kind='change' AND scope_key=?1",
+                [key],
+            )
+            .map_err(|_| CfnError::Internal)?;
         }
         tx.commit().map_err(|_| CfnError::Internal)
     }

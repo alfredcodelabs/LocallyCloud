@@ -2,6 +2,9 @@
 use super::*;
 
 pub(super) const INLINE_TEMPLATE_LIMIT: usize = 51_200;
+/// Measured on AWS: `GetTemplateSummary` has no body limit of its own; only the
+/// 251,904-byte HTTP request ceiling of the endpoint bounds it.
+pub(super) const SUMMARY_TEMPLATE_BYTES: usize = 251_904;
 const URL_TEMPLATE_BYTES: usize = 1024 * 1024;
 const POLICY_BYTES: usize = 16 * 1024;
 const DOCUMENT_URL_BYTES: usize = 5120;
@@ -87,6 +90,7 @@ impl CfnHandler {
             "TemplateURL",
             match q.action().as_deref() {
                 Some("ValidateTemplate") => InlineLimit::Characters(INLINE_TEMPLATE_LIMIT),
+                Some("GetTemplateSummary") => InlineLimit::Bytes(SUMMARY_TEMPLATE_BYTES),
                 _ => InlineLimit::Bytes(INLINE_TEMPLATE_LIMIT),
             },
             URL_TEMPLATE_BYTES,

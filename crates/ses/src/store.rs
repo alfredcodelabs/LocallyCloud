@@ -129,6 +129,35 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_tags(
+        &self,
+        account: &str,
+        region: &str,
+        name: &str,
+        add: Vec<serde_json::Value>,
+        remove: &[String],
+    ) -> Result<(), Error> {
+        let mut connection = self.db.connection().map_err(|_| Error::Storage)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let data: Vec<u8> = tx
+            .query_row(
+                "SELECT payload FROM ses_identities WHERE account=?1 AND region=?2 AND name=?3",
+                params![account, region, name],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        let mut identity: Identity = self.decode(account, region, "identity", name, &data)?;
+        identity.retag(add, remove)?;
+        let data = self.seal(account, region, "identity", name, &identity)?;
+        tx.execute(
+            "UPDATE ses_identities SET payload=?4 WHERE account=?1 AND region=?2 AND name=?3",
+            params![account, region, name, data],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn identity(&self, account: &str, region: &str, name: &str) -> Result<Identity, Error> {
         let data: Option<Vec<u8>> = self
             .db

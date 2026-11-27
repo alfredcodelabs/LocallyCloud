@@ -209,6 +209,18 @@ pub struct Stack {
     pub last_updated_time: Option<String>,
     #[serde(default)]
     pub disable_rollback: bool,
+    /// Lifecycle operations admitted so far; owned by store admission.
+    #[serde(default)]
+    pub revision: u64,
+    /// Template and parameters to return to after an update failed without rollback.
+    #[serde(default)]
+    pub last_stable: Option<StableTemplate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StableTemplate {
+    pub template_body: String,
+    pub parameters: BTreeMap<String, String>,
 }
 
 impl Stack {

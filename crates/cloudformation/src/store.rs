@@ -8,7 +8,7 @@ use locallycloud_state::{StateCipher, StateDb};
 
 use dashmap::DashMap;
 
-use crate::model::{Stack, StackEvent, StackResource};
+use crate::model::{Stack, StackEvent, StackResource, StackStatus};
 use crate::proto::Query;
 
 /// Concurrent store of stacks keyed by `"{account}:{region}:{stack_name}"`.
@@ -20,6 +20,8 @@ pub struct CfnStore {
     mutation: Mutex<()>,
     operations: Mutex<std::collections::BTreeSet<String>>,
     operation_limit: Arc<tokio::sync::Semaphore>,
+    /// Stacks whose running update was asked to stop (`CancelUpdateStack`).
+    cancellations: dashmap::DashSet<String>,
 }
 
 impl Default for CfnStore {
@@ -31,6 +33,7 @@ impl Default for CfnStore {
             persistence: None,
             mutation: Mutex::new(()),
             operations: Mutex::new(Default::default()),
+            cancellations: dashmap::DashSet::new(),
             operation_limit: Arc::new(tokio::sync::Semaphore::new(
                 crate::CloudFormationConfig::default().operation_capacity,
             )),
@@ -75,6 +78,61 @@ pub struct ChangeSet {
     pub creation_time: Option<String>,
     pub request: Query,
     pub changes: Vec<ChangeSetChange>,
+    #[serde(default)]
+    pub(crate) execution: ExecutionRecord,
+}
+
+/// Change sets to write and keys to delete in one admission.
+type ChangeSetWrites = (Vec<(String, ChangeSet)>, Vec<String>);
+
+/// Revision facts that keep a change set's execution status independent of later updates.
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ExecutionRecord {
+    /// Stack revision an UPDATE change set was computed against.
+    pub base_revision: Option<u64>,
+    /// Stack revision of the operation its execution started.
+    pub execution_revision: Option<u64>,
+    /// Terminal outcome, frozen when the stack's next lifecycle operation is admitted.
+    pub outcome: Option<ExecutionOutcome>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ExecutionOutcome {
+    Complete,
+    Failed,
+}
+
+impl ExecutionOutcome {
+    /// Outcome of a finished stack operation; `None` while it is still running.
+    pub(crate) fn of(status: StackStatus) -> Option<Self> {
+        match status {
+            StackStatus::ReviewInProgress
+            | StackStatus::CreateInProgress
+            | StackStatus::UpdateInProgress
+            | StackStatus::DeleteInProgress
+            | StackStatus::RollbackInProgress
+            | StackStatus::UpdateRollbackInProgress => None,
+            StackStatus::CreateFailed
+            | StackStatus::UpdateFailed
+            | StackStatus::DeleteFailed
+            | StackStatus::RollbackComplete
+            | StackStatus::RollbackFailed
+            | StackStatus::UpdateRollbackComplete
+            | StackStatus::UpdateRollbackFailed => Some(Self::Failed),
+            // The update finished; only the cleanup of replaced resources is pending.
+            StackStatus::UpdateCompleteCleanupInProgress
+            | StackStatus::CreateComplete
+            | StackStatus::UpdateComplete
+            | StackStatus::DeleteComplete => Some(Self::Complete),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "EXECUTE_COMPLETE",
+            Self::Failed => "EXECUTE_FAILED",
+        }
+    }
 }
 
 /// Read projection: listing never clones templates or full resource-change vectors.
@@ -88,6 +146,7 @@ pub(crate) struct ChangeSetSummary {
     pub executed: bool,
     pub creation_time: Option<String>,
     pub description: Option<String>,
+    pub execution: ExecutionRecord,
 }
 
 impl CfnStore {
@@ -134,6 +193,14 @@ impl CfnStore {
         })
         .await
     }
+    /// Ask the running update of a stack to stop at its next resource boundary.
+    pub(crate) fn request_cancel(&self, account: &str, region: &str, name: &str) {
+        self.cancellations.insert(Self::key(account, region, name));
+    }
+    pub(crate) fn cancel_requested(&self, account: &str, region: &str, name: &str) -> bool {
+        self.cancellations
+            .contains(&Self::key(account, region, name))
+    }
     pub(crate) async fn archive_stack(
         self: &Arc<Self>,
         account: &str,
@@ -153,17 +220,6 @@ impl CfnStore {
     ) -> Result<bool, CfnError> {
         self.write(account, region, move |store, account, region| {
             store.insert_change_set(account, region, change)
-        })
-        .await
-    }
-    pub(crate) async fn claim_change(
-        self: &Arc<Self>,
-        account: &str,
-        region: &str,
-        change: ChangeSet,
-    ) -> Result<bool, CfnError> {
-        self.write(account, region, move |store, account, region| {
-            store.claim_change_set(account, region, &change)
         })
         .await
     }
@@ -335,40 +391,106 @@ impl CfnStore {
         }
         stack.label_events();
         let stack_key = Self::key(account, region, &stack.stack_name);
-        let claim = if let Some(change) = change {
-            let key = Self::key(
-                account,
-                region,
-                &format!("{}:{}", change.stack_name, change.name),
-            );
-            let mut current = self
-                .change_sets
-                .get(&key)
-                .map(|entry| entry.clone())
-                .ok_or_else(|| CfnError::Validation("ChangeSet does not exist".into()))?;
-            if current.id != change.id || current.executed || current.status != "CREATE_COMPLETE" {
-                return Err(CfnError::Validation(format!(
-                    "ChangeSet [{}] is not executable",
-                    change.name
-                )));
-            }
-            current.executed = true;
-            Some((key, current))
-        } else {
-            None
-        };
+        self.cancellations.remove(&stack_key);
+        let previous = self
+            .stacks
+            .get(&stack_key)
+            .map(|entry| entry.value().clone());
+        let previous_revision = previous.as_ref().map_or(0, |stack| stack.revision);
+        stack.revision = previous_revision + 1;
+        let (updates, removals) =
+            self.change_set_admission(account, region, &stack, previous.as_ref(), change)?;
         if let Some(persistence) = &self.persistence {
             persistence.admit(
                 &stack_key,
                 &stack,
-                claim.as_ref().map(|(key, change)| (key.as_str(), change)),
+                &updates
+                    .iter()
+                    .map(|(key, change)| (key.as_str(), change))
+                    .collect::<Vec<_>>(),
+                &removals,
             )?;
         }
         self.stacks.insert(stack_key, stack);
-        if let Some((key, change)) = claim {
+        for (key, change) in updates {
             self.change_sets.insert(key, change);
         }
+        for key in removals {
+            self.change_sets.remove(&key);
+        }
         Ok(())
+    }
+
+    /// Change-set effects of admitting a lifecycle operation, as in AWS: the previous
+    /// execution's outcome is frozen; executing a change set marks it and deletes every
+    /// other change set of the stack; a change set computed against an older revision is
+    /// obsolete and cannot run.
+    fn change_set_admission(
+        &self,
+        account: &str,
+        region: &str,
+        stack: &Stack,
+        previous: Option<&Stack>,
+        executing: Option<&ChangeSet>,
+    ) -> Result<ChangeSetWrites, CfnError> {
+        let prefix = format!("{account}:{region}:");
+        let previous_revision = previous.map_or(0, |stack| stack.revision);
+        let frozen = previous.and_then(|stack| ExecutionOutcome::of(stack.status));
+        let mut updates = Vec::new();
+        let mut removals = Vec::new();
+        let mut claimed = false;
+        for entry in self
+            .change_sets
+            .iter()
+            .filter(|entry| entry.key().starts_with(&prefix) && entry.stack_id == stack.stack_id)
+        {
+            let mut current = entry.value().clone();
+            match executing {
+                Some(change) if current.id == change.id => {
+                    if current.executed || current.status != "CREATE_COMPLETE" {
+                        return Err(CfnError::InvalidChangeSetStatus(format!(
+                            "ChangeSet [{}] cannot be executed in its current status of [{}]",
+                            change.name,
+                            if current.executed {
+                                "EXECUTE_COMPLETE"
+                            } else {
+                                "UNAVAILABLE"
+                            }
+                        )));
+                    }
+                    if current
+                        .execution
+                        .base_revision
+                        .is_some_and(|base| base != previous_revision)
+                    {
+                        return Err(CfnError::InvalidChangeSetStatus(format!(
+                            "ChangeSet [{}] cannot be executed in its current execution status of [OBSOLETE]",
+                            change.name
+                        )));
+                    }
+                    current.executed = true;
+                    current.execution.execution_revision = Some(stack.revision);
+                    updates.push((entry.key().clone(), current));
+                    claimed = true;
+                }
+                Some(_) => removals.push(entry.key().clone()),
+                None if current.executed
+                    && current.execution.outcome.is_none()
+                    && current.execution.execution_revision == Some(previous_revision) =>
+                {
+                    current.execution.outcome = frozen;
+                    updates.push((entry.key().clone(), current));
+                }
+                None => {}
+            }
+        }
+        if let Some(change) = executing.filter(|_| !claimed) {
+            return Err(CfnError::ChangeSetNotFound(format!(
+                "ChangeSet [{}] does not exist",
+                change.name
+            )));
+        }
+        Ok((updates, removals))
     }
 
     fn key(account: &str, region: &str, name: &str) -> String {
@@ -440,6 +562,9 @@ impl CfnStore {
         stack.label_events();
         self.validate_exports(account, region, &stack.stack_id, &stack.outputs)?;
         let key = Self::key(account, region, &stack.stack_name);
+        if let Some(current) = self.stacks.get(&key) {
+            stack.revision = current.revision;
+        }
         if let Some(persistence) = &self.persistence {
             persistence.put("stack", &key, &stack)?;
         }
@@ -786,32 +911,6 @@ impl CfnStore {
         Ok(true)
     }
 
-    pub fn claim_change_set(
-        &self,
-        account: &str,
-        region: &str,
-        change: &ChangeSet,
-    ) -> Result<bool, CfnError> {
-        let _guard = self.mutation.lock().map_err(|_| CfnError::Internal)?;
-        let key = Self::key(
-            account,
-            region,
-            &format!("{}:{}", change.stack_name, change.name),
-        );
-        let Some(mut next) = self.change_sets.get(&key).map(|entry| entry.clone()) else {
-            return Ok(false);
-        };
-        if next.status != "CREATE_COMPLETE" || next.executed {
-            return Ok(false);
-        }
-        next.executed = true;
-        if let Some(persistence) = &self.persistence {
-            persistence.put("change", &key, &next)?;
-        }
-        self.change_sets.insert(key, next);
-        Ok(true)
-    }
-
     pub(crate) fn change_set_summaries<'a>(
         &'a self,
         account: &str,
@@ -833,6 +932,7 @@ impl CfnStore {
                 executed: entry.executed,
                 creation_time: entry.creation_time.clone(),
                 description: entry.request.get("Description"),
+                execution: entry.execution,
             })
     }
 
@@ -935,6 +1035,8 @@ mod tests {
     fn stack_arn_lookup_is_exact_scoped_and_preserves_deleted_generations() {
         let store = CfnStore::new();
         let mut stack = Stack {
+            revision: 0,
+            last_stable: None,
             termination_protection: false,
             stack_policy: None,
             links: Default::default(),
@@ -1048,6 +1150,8 @@ mod tests {
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[47; 32])).unwrap();
         let store = reopen();
         let stack = Stack {
+            revision: 0,
+            last_stable: None,
             termination_protection: false,
             stack_policy: None,
             links: Default::default(),
@@ -1171,6 +1275,8 @@ mod tests {
                 "owner",
                 "us-east-1",
                 Stack {
+                    revision: 0,
+                    last_stable: None,
                     termination_protection: false,
                     stack_policy: None,
                     links: Default::default(),
@@ -1255,6 +1361,8 @@ mod tests {
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[31; 32])).unwrap();
         let store = reopen();
         let stack = Stack {
+            revision: 0,
+            last_stable: None,
             termination_protection: false,
             stack_policy: None,
             links: Default::default(),
@@ -1312,11 +1420,12 @@ mod tests {
             )
             .unwrap();
         let change = ChangeSet {
+            execution: Default::default(),
             validated_role_arn: None,
             id: "change-id".into(),
             name: "update".into(),
-            stack_name: "orders".into(),
-            stack_id: stack.stack_id.clone(),
+            stack_name: "billing".into(),
+            stack_id: "arn:stack:billing".into(),
             change_type: "UPDATE".into(),
             status: "CREATE_COMPLETE".into(),
             reason: None,
@@ -1336,12 +1445,11 @@ mod tests {
         store
             .insert_change_set("owner", "us-east-1", change.clone())
             .unwrap();
-        assert!(store
-            .claim_change_set("owner", "us-east-1", &change)
-            .unwrap());
         let mut admission = change.clone();
         admission.id = "admission-id".into();
         admission.name = "admission".into();
+        admission.stack_name = "orders".into();
+        admission.stack_id = stack.stack_id.clone();
         store
             .insert_change_set("owner", "us-east-1", admission.clone())
             .unwrap();
@@ -1401,18 +1509,17 @@ mod tests {
         assert!(CfnStore::with_cipher(&db, StateCipher::with_key(&[32; 32])).is_err());
         let store = reopen();
         let restored = store.find("owner", "us-east-1", "orders").unwrap();
+        let mut expected = stack.clone();
+        expected.revision = 1;
         assert_eq!(
             serde_json::to_value(&restored).unwrap(),
-            serde_json::to_value(&stack).unwrap()
+            serde_json::to_value(&expected).unwrap()
         );
         assert!(store.find("other", "us-east-1", "orders").is_none());
         assert!(store.find("owner", "eu-west-1", "orders").is_none());
-        assert!(!store
-            .claim_change_set("owner", "us-east-1", &change)
-            .unwrap());
         assert_eq!(
             store
-                .find_change_set("owner", "us-east-1", "orders", "change-id")
+                .find_change_set("owner", "us-east-1", "billing", "change-id")
                 .unwrap()
                 .changes[0]
                 .action,
@@ -1437,7 +1544,7 @@ mod tests {
         assert!(store.get("owner", "us-east-1", "orders").is_some());
         assert!(reopen().get("owner", "us-east-1", "orders").is_some());
         assert!(reopen()
-            .find_change_set("owner", "us-east-1", "orders", "update")
+            .find_change_set("owner", "us-east-1", "orders", "admission")
             .is_some());
         sql.execute_batch("DROP TRIGGER cfn_reject_archive;")
             .unwrap();
@@ -1457,7 +1564,7 @@ mod tests {
             crate::model::StackStatus::DeleteComplete
         );
         assert!(store
-            .find_change_set("owner", "us-east-1", "orders", "update")
+            .find_change_set("owner", "us-east-1", "orders", "admission")
             .is_none());
         let unchanged: Vec<u8> = sql
             .query_row(
@@ -1516,6 +1623,8 @@ mod tests {
     fn deleted_history_is_scoped_expires_and_does_not_occupy_the_name() {
         let store = CfnStore::new();
         let mut stack = Stack {
+            revision: 0,
+            last_stable: None,
             termination_protection: false,
             stack_policy: None,
             links: Default::default(),
@@ -1562,6 +1671,7 @@ mod tests {
     fn change_set_is_claimed_once_under_contention() {
         let store = CfnStore::new();
         let change = ChangeSet {
+            execution: Default::default(),
             validated_role_arn: None,
             id: "id".into(),
             name: "change".into(),
@@ -1581,14 +1691,38 @@ mod tests {
         assert!(store
             .insert_change_set("account", "region", change.clone())
             .unwrap());
+        let stack = Stack {
+            revision: 0,
+            last_stable: None,
+            termination_protection: false,
+            stack_policy: None,
+            links: Default::default(),
+            request_tokens: Default::default(),
+            current_token: None,
+            rollback_token: None,
+            role_arn: None,
+            stack_id: "stack-id".into(),
+            stack_name: "stack".into(),
+            status: StackStatus::CreateInProgress,
+            template_body: String::new(),
+            parameters: Default::default(),
+            resources: Vec::new(),
+            outputs: Vec::new(),
+            events: Vec::new(),
+            tags: Vec::new(),
+            creation_time: String::new(),
+            last_updated_time: None,
+            disable_rollback: false,
+        };
         let workers = (0..8)
             .map(|_| {
                 let store = store.clone();
                 let change = change.clone();
+                let stack = stack.clone();
                 std::thread::spawn(move || {
                     store
-                        .claim_change_set("account", "region", &change)
-                        .unwrap()
+                        .admit("account", "region", stack, Some(&change))
+                        .is_ok()
                 })
             })
             .collect::<Vec<_>>();

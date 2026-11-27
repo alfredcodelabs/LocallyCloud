@@ -36,10 +36,34 @@ pub enum ResourcePolicy {
     RetainExceptOnCreate,
 }
 
+/// Types for which AWS takes a snapshot before deletion (DeletionPolicy reference).
+/// Their `Snapshot` policy must be implemented, never downgraded to `Delete`.
+const SNAPSHOT_TYPES: [&str; 8] = [
+    "AWS::DocDB::DBCluster",
+    "AWS::EC2::Volume",
+    "AWS::ElastiCache::CacheCluster",
+    "AWS::ElastiCache::ReplicationGroup",
+    "AWS::Neptune::DBCluster",
+    "AWS::RDS::DBCluster",
+    "AWS::RDS::DBInstance",
+    "AWS::Redshift::Cluster",
+];
+
 impl ResourcePolicy {
-    fn parse(value: Option<&Value>, logical_id: &str, field: &str) -> Result<Self, CfnError> {
+    /// `Snapshot` on a type without snapshots reverts to `Delete`, as AWS documents.
+    fn parse(
+        value: Option<&Value>,
+        logical_id: &str,
+        field: &str,
+        resource_type: &str,
+    ) -> Result<Self, CfnError> {
         match value.and_then(Value::as_str) {
             None if value.is_none() => Ok(Self::Delete),
+            Some("Snapshot") if SNAPSHOT_TYPES.contains(&resource_type) => {
+                Err(CfnError::Unsupported(format!(
+                    "{field} Snapshot for {resource_type} resource {logical_id} is not supported"
+                )))
+            }
             Some("Delete" | "Snapshot") => Ok(Self::Delete),
             Some("Retain") => Ok(Self::Retain),
             Some("RetainExceptOnCreate") if field == "DeletionPolicy" => {
@@ -151,11 +175,13 @@ fn validate_resources(raw: &Value) -> Result<(), CfnError> {
             declaration.get("DeletionPolicy"),
             logical_id,
             "DeletionPolicy",
+            resource_type,
         )?;
         ResourcePolicy::parse(
             declaration.get("UpdateReplacePolicy"),
             logical_id,
             "UpdateReplacePolicy",
+            resource_type,
         )?;
         if declaration
             .get("Condition")
@@ -377,6 +403,20 @@ impl Template {
                         .collect(),
                     _ => Vec::new(),
                 };
+                let deletion_policy = ResourcePolicy::parse(
+                    decl.get("DeletionPolicy"),
+                    logical_id,
+                    "DeletionPolicy",
+                    &resource_type,
+                )
+                .expect("template validated");
+                let update_replace_policy = ResourcePolicy::parse(
+                    decl.get("UpdateReplacePolicy"),
+                    logical_id,
+                    "UpdateReplacePolicy",
+                    &resource_type,
+                )
+                .expect("template validated");
                 ResourceDecl {
                     logical_id: logical_id.clone(),
                     resource_type,
@@ -386,18 +426,8 @@ impl Template {
                         .get("Condition")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    deletion_policy: ResourcePolicy::parse(
-                        decl.get("DeletionPolicy"),
-                        logical_id,
-                        "DeletionPolicy",
-                    )
-                    .expect("template validated"),
-                    update_replace_policy: ResourcePolicy::parse(
-                        decl.get("UpdateReplacePolicy"),
-                        logical_id,
-                        "UpdateReplacePolicy",
-                    )
-                    .expect("template validated"),
+                    deletion_policy,
+                    update_replace_policy,
                 }
             })
             .collect()
@@ -1838,6 +1868,20 @@ mod tests {
         // and omits that key.
         let resolved = resolve(&value, &c).unwrap();
         assert_eq!(resolved, json!({ "Off": "keep", "List": [1, 2, 3] }));
+    }
+
+    #[test]
+    fn snapshot_policy_reverts_to_delete_only_for_types_without_snapshots() {
+        let snapshot = json!("Snapshot");
+        for field in ["DeletionPolicy", "UpdateReplacePolicy"] {
+            assert_eq!(
+                ResourcePolicy::parse(Some(&snapshot), "Q", field, "AWS::SQS::Queue").unwrap(),
+                ResourcePolicy::Delete
+            );
+            let error = ResourcePolicy::parse(Some(&snapshot), "Db", field, "AWS::RDS::DBInstance")
+                .unwrap_err();
+            assert_eq!(error.code(), "UnsupportedOperation");
+        }
     }
 
     #[test]

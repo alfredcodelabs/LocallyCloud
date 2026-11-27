@@ -481,21 +481,27 @@ mod tests {
                 .is_err());
             assert_eq!(monitoring.calls.lock().unwrap().len(), before);
         }
+        // AlarmName is create-only: a rename creates the replacement alarm; the stack
+        // deletes the previous one only after the update succeeds.
         let mut renamed = props.clone();
         renamed["AlarmName"] = json!("replacement");
-        let before = monitoring.calls.lock().unwrap().len();
-        assert!(provisioner
+        let replaced = provisioner
             .update(
                 "Backlog",
                 "AWS::CloudWatch::Alarm",
                 &resource,
                 &props,
                 &renamed,
-                Replacement::Update(ResourcePolicy::Delete)
+                Replacement::Update(ResourcePolicy::Delete),
             )
             .await
-            .is_err());
-        assert_eq!(monitoring.calls.lock().unwrap().len(), before);
+            .unwrap();
+        assert_eq!(replaced.ref_value, "replacement");
+        let calls = monitoring.calls.lock().unwrap().clone();
+        assert!(calls.last().unwrap().contains("AlarmName=replacement"));
+        assert!(!calls
+            .iter()
+            .any(|call| call.contains("Action=DeleteAlarms")));
         provisioner
             .deprovision("AWS::CloudWatch::Alarm", &resource.ref_value, &props)
             .await

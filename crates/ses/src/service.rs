@@ -210,7 +210,7 @@ impl Handler {
     ) -> Result<Value, Error> {
         match &mut call.operation {
             Operation::Create { name, tags, .. } => *name = Identity::new(name, tags.clone())?.name,
-            Operation::Get(name) | Operation::Delete(name) => {
+            Operation::Get(name) | Operation::Delete(name) | Operation::Retag { name, .. } => {
                 *name = Identity::new(name, Vec::new())?.name
             }
             Operation::List { .. } | Operation::Send(_) => {}
@@ -226,9 +226,10 @@ impl Handler {
             None
         };
         let target = match &call.operation {
-            Operation::Create { name, .. } | Operation::Get(name) | Operation::Delete(name) => {
-                Some(name.as_str())
-            }
+            Operation::Create { name, .. }
+            | Operation::Get(name)
+            | Operation::Delete(name)
+            | Operation::Retag { name, .. } => Some(name.as_str()),
             Operation::Send(mail) => Some(verified_identity.as_deref().unwrap_or(&mail.sender)),
             Operation::List { .. } => None,
         };
@@ -254,6 +255,14 @@ impl Handler {
                 self.store.run(move|s|{s.create(&account,&region,&identity,idempotent)?;Ok(identity.created_output())}).await
             }
             Operation::Get(name)=>self.store.run(move|s|Ok(s.identity(&account,&region,&name)?.output())).await,
+            Operation::Retag { name, add, remove } => {
+                self.store
+                    .run(move |s| {
+                        s.update_tags(&account, &region, &name, add, &remove)?;
+                        Ok(json!({}))
+                    })
+                    .await
+            }
             Operation::Delete(name)=>self.store.run(move|s|{s.delete(&account,&region,&name,call.protocol == protocol::WireProtocol::Query)?;Ok(json!({}))}).await,
             Operation::List {after,limit,kind}=>{
                 self.store.run(move|s| {

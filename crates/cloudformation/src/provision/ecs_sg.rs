@@ -200,15 +200,48 @@ mod tests {
             .ecs_sg_rule("Duplicate", "AWS::EC2::SecurityGroupIngress", &props, false)
             .await
             .is_err());
-        provisioner
-            .ecs_sg_rule(
-                &rule.ref_value,
+        // A changed port is create-only: the update adds the replacement rule; the stack
+        // revokes the previous one after the update succeeds. Description stays unsupported.
+        let mut widened = props.clone();
+        widened["FromPort"] = json!(8090);
+        widened["ToPort"] = json!(8090);
+        let replaced = provisioner
+            .update(
+                "Ingress",
                 "AWS::EC2::SecurityGroupIngress",
+                &rule,
                 &props,
-                true,
+                &widened,
+                Replacement::Update(crate::template::ResourcePolicy::Delete),
             )
             .await
             .unwrap();
+        assert!(replaced.ref_value.starts_with("sgr-") && replaced.ref_value != rule.ref_value);
+        let mut described_again = props.clone();
+        described_again["Description"] = json!("renamed");
+        assert!(provisioner
+            .update(
+                "Ingress",
+                "AWS::EC2::SecurityGroupIngress",
+                &rule,
+                &props,
+                &described_again,
+                Replacement::Update(crate::template::ResourcePolicy::Delete),
+            )
+            .await
+            .is_err());
+        for (ref_value, rule_props) in [(&replaced.ref_value, &widened), (&rule.ref_value, &props)]
+        {
+            provisioner
+                .ecs_sg_rule(
+                    ref_value,
+                    "AWS::EC2::SecurityGroupIngress",
+                    rule_props,
+                    true,
+                )
+                .await
+                .unwrap();
+        }
         // Remove the inline reference before deleting the referenced SG.
         provisioner
             .delete_ec2("DeleteSecurityGroup", "GroupId", &b.ref_value)

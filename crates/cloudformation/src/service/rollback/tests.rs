@@ -345,7 +345,7 @@ async fn legacy_firehose_rollback_reads_actual_buffer_and_reuses_the_saved_execu
             retain_on_delete: false,
         }),
     };
-    let stack=Stack{termination_protection: false,
+    let stack=Stack{revision: 0, last_stable: None, termination_protection: false,
 stack_policy: None,
 links: Default::default(),
 request_tokens: Default::default(),

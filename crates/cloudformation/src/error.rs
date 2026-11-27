@@ -25,6 +25,9 @@ pub enum CfnError {
     /// The caller did not acknowledge IAM resources in the template.
     #[error("{0}")]
     InsufficientCapabilities(String),
+    /// The change set cannot run in its current status.
+    #[error("{0}")]
+    InvalidChangeSetStatus(String),
     /// An unsupported operation was requested.
     #[error("{0}")]
     Unsupported(String),
@@ -43,7 +46,8 @@ impl CfnError {
             CfnError::Validation(_) => "ValidationError",
             CfnError::AlreadyExists(_) => "AlreadyExistsException",
             CfnError::ResourceFailed(_) => "ResourceFailed",
-            CfnError::InsufficientCapabilities(_) => "InsufficientCapabilities",
+            CfnError::InsufficientCapabilities(_) => "InsufficientCapabilitiesException",
+            CfnError::InvalidChangeSetStatus(_) => "InvalidChangeSetStatus",
             CfnError::Unsupported(_) => "UnsupportedOperation",
             CfnError::LimitExceeded(_) => "LimitExceededException",
             CfnError::Internal => "InternalFailure",
@@ -57,6 +61,7 @@ impl CfnError {
             CfnError::ChangeSetNotFound(_) => 404,
             CfnError::AlreadyExists(_) => 400,
             CfnError::Validation(_) => 400,
+            CfnError::InvalidChangeSetStatus(_) => 400,
             CfnError::Unsupported(_) => 400,
             CfnError::ResourceFailed(_) => 400,
             CfnError::InsufficientCapabilities(_) => 400,
