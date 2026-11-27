@@ -89,7 +89,8 @@ impl Template {
             }
             parameter_pattern(&name, &definition)?;
             if let Some(default) = definition.get("Default") {
-                if !default.is_string() && !(kind.number() && default.is_number()) {
+                let typed_default = default.is_string() || (kind.number() && default.is_number());
+                if !typed_default {
                     return Err(CfnError::Validation(format!(
                         "Invalid default type for parameter {name}"
                     )));
