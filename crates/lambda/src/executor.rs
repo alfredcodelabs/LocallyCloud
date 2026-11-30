@@ -2185,11 +2185,13 @@ impl Executor {
                 }
                 Some(
                     packs
-                        .load(
+                        .load_colocated(
                             func.runtime
                                 .as_deref()
                                 .ok_or("ZIP function runtime missing")?,
                             host,
+                            &self.rootfs_root,
+                            &self.rootfs_root.with_file_name("runtime-pack-mirrors"),
                         )
                         .await?,
                 )

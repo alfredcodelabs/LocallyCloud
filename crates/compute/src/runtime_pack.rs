@@ -419,6 +419,7 @@ impl RuntimePack {
 pub struct RuntimePacks {
     directory: PathBuf,
     verified: Mutex<HashMap<PathBuf, Weak<RuntimePack>>>,
+    mirrors: Mutex<HashMap<PathBuf, Weak<RuntimePack>>>,
 }
 
 impl RuntimePacks {
@@ -426,7 +427,93 @@ impl RuntimePacks {
         Self {
             directory,
             verified: Mutex::new(HashMap::new()),
+            mirrors: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Load a pack whose files can be hard-linked under `destination`. Hard links cannot
+    /// cross filesystems, and copying the pack into every environment saturates the disk
+    /// under concurrent cold starts, so a pack on another filesystem is snapshotted once
+    /// under `mirrors` and re-verified from there.
+    pub async fn load_colocated(
+        self: &Arc<Self>,
+        runtime: &str,
+        architecture: &str,
+        destination: &Path,
+        mirrors: &Path,
+    ) -> Result<Arc<RuntimePack>, String> {
+        let pack = self.load(runtime, architecture).await?;
+        let loader = self.clone();
+        let destination = destination.to_path_buf();
+        let mirrors = mirrors.to_path_buf();
+        let shown = mirrors.display().to_string();
+        tokio::task::spawn_blocking(move || loader.colocate(pack, &destination, &mirrors))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|error| {
+                format!(
+                    "Runtime pack mirror unavailable under {shown}: {error}. Runtime packs and the Lambda work directory are on different filesystems; free space there or place both on one filesystem"
+                )
+            })
+    }
+
+    fn colocate(
+        &self,
+        pack: Arc<RuntimePack>,
+        destination: &Path,
+        mirrors: &Path,
+    ) -> io::Result<Arc<RuntimePack>> {
+        fs::create_dir_all(destination)?;
+        if fs::metadata(&pack.root)?.dev() == fs::metadata(destination)?.dev() {
+            return Ok(pack);
+        }
+        self.mirror(&pack, mirrors)
+    }
+
+    fn mirror(&self, pack: &RuntimePack, mirrors: &Path) -> io::Result<Arc<RuntimePack>> {
+        let version = pack
+            .root
+            .parent()
+            .and_then(Path::file_name)
+            .ok_or_else(|| invalid("runtime pack version has no name"))?;
+        let mirror = mirrors
+            .join(&pack.runtime)
+            .join(&pack.architecture)
+            .join(version);
+        let mut cache = self
+            .mirrors
+            .lock()
+            .map_err(|_| invalid("runtime pack mirror lock poisoned"))?;
+        if let Some(found) = cache.get(&mirror).and_then(Weak::upgrade) {
+            return Ok(found);
+        }
+        if !mirror.join("manifest.json").is_file() {
+            let parent = mirror
+                .parent()
+                .ok_or_else(|| invalid("runtime pack mirror has no parent"))?;
+            fs::create_dir_all(parent)?;
+            let staging = parent.join(format!(".staging-{}", std::process::id()));
+            match fs::remove_dir_all(&staging) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            pack.snapshot(&staging)?;
+            if let Err(error) = fs::rename(&staging, &mirror) {
+                let _ = fs::remove_dir_all(&staging);
+                if !mirror.join("manifest.json").is_file() {
+                    return Err(error);
+                }
+            }
+        }
+        let mirrored = Arc::new(RuntimePack::load_snapshot(
+            &mirror,
+            &pack.runtime,
+            &pack.architecture,
+        )?);
+        cache.retain(|_, pack| pack.strong_count() != 0);
+        cache.insert(mirror, Arc::downgrade(&mirrored));
+        Ok(mirrored)
     }
 
     pub async fn load(
@@ -798,6 +885,56 @@ mod tests {
             0
         );
         drop(inherited_lease);
+    }
+
+    #[tokio::test]
+    async fn packs_on_another_filesystem_are_mirrored_once_and_reused() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("packs");
+        let version = root.join(".versions/python3.13/x86_64/digest");
+        fs::create_dir_all(&version).unwrap();
+        for name in ["rootfs", "manifest.json", "inventory.json"] {
+            fs::rename(fixture.0.join(name), version.join(name)).unwrap();
+        }
+        fs::create_dir(root.join("python3.13")).unwrap();
+        symlink(
+            "../.versions/python3.13/x86_64/digest",
+            root.join("python3.13/x86_64"),
+        )
+        .unwrap();
+        let loader = Arc::new(RuntimePacks::new(root));
+        let destination = fixture.0.join("rootfs-root");
+        let mirrors = fixture.0.join("mirrors");
+        let local = loader
+            .load_colocated("python3.13", "x86_64", &destination, &mirrors)
+            .await
+            .unwrap();
+        assert_eq!(
+            local.root,
+            fs::canonicalize(&version).unwrap().join("rootfs")
+        );
+        assert!(!mirrors.exists());
+
+        let mirrored = loader.mirror(&local, &mirrors).unwrap();
+        let mirror = mirrors.join("python3.13/x86_64/digest");
+        assert_eq!(mirrored.root, mirror.join("rootfs"));
+        assert!(Arc::ptr_eq(
+            &mirrored,
+            &loader.mirror(&local, &mirrors).unwrap()
+        ));
+        let staged: Vec<_> = fs::read_dir(mirror.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(staged, [std::ffi::OsString::from("digest")]);
+        mirrored.install(&destination.join("guest")).unwrap();
+        assert_eq!(
+            fs::read(destination.join("guest/etc/trust.pem")).unwrap(),
+            b"original"
+        );
+        drop(mirrored);
+        let reloaded = loader.mirror(&local, &mirrors).unwrap();
+        assert_eq!(reloaded.root, mirror.join("rootfs"));
     }
 
     #[tokio::test]
