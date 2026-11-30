@@ -58,6 +58,11 @@ host certificate trust is unchanged. Custom CA paths must be absolute guest
 paths. The isolated non-VPC path exposes the local AWS endpoint, not general
 outbound Internet access.
 
+As in AWS, `HOME` is not set unless the function or its image defines it. Libraries
+that need a home directory (for example DuckDB) must be configured with a writable
+path such as `/tmp`. The guest still runs as UID 0 inside its user namespace, whereas
+AWS runs functions as an unprivileged user.
+
 ## Container image functions
 
 Functions with `PackageType=Image` run images pushed to the local ECR. Build them

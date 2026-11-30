@@ -7,7 +7,7 @@
 //! bounded by the function timeout. The environment is ephemeral (stopped after the invoke);
 //! warm pooling and snapshot reuse layer on top later (task 12).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -440,6 +440,10 @@ for ((attempt=0; attempt<500; attempt++)); do
     if [[ -e /tmp/locallycloud-vpc-ready ]] &&
        (: > "/dev/tcp/127.0.0.1/$LOCALLYCLOUD_VPC_RUNTIME_PORT") 2>/dev/null &&
        (: > "/dev/tcp/127.0.0.1/$LOCALLYCLOUD_VPC_AWS_PORT") 2>/dev/null; then
+        if [[ "${LOCALLYCLOUD_GUEST_HOME:-}" == unset ]]; then
+            unset HOME
+        fi
+        unset LOCALLYCLOUD_GUEST_HOME LOCALLYCLOUD_VPC_RUNTIME_PORT LOCALLYCLOUD_VPC_AWS_PORT
         exec "$@"
     fi
     /bin/sleep 0.02
@@ -447,6 +451,16 @@ done
 printf 'LocallyCloud VPC endpoint readiness timed out\n' >&2
 exit 111
 "#;
+
+/// AWS does not define `HOME` for Lambda functions (not in the runtime environment variable
+/// list, and DuckDB on `nodejs22.x` reports "Can't find the home directory at ''"). The OCI
+/// runtime fills a missing `HOME` from the guest `/etc/passwd`, so the guest wrapper removes
+/// it unless the function or its image defines one.
+fn mark_guest_home_unset(env: &mut BTreeMap<String, String>) {
+    if !env.contains_key("HOME") {
+        env.insert("LOCALLYCLOUD_GUEST_HOME".into(), "unset".into());
+    }
+}
 
 fn flock(file: &File, flags: libc::c_int) -> io::Result<()> {
     loop {
@@ -2526,6 +2540,9 @@ impl Executor {
             address
         };
         crate::exec_env::insert_xray_daemon_env(&mut env_map, xray_endpoint);
+        if official || vpc_launch.is_some() {
+            mark_guest_home_unset(&mut env_map);
+        }
         let mut command = rootfs.entrypoint.clone();
         if official && vpc_launch.is_none() {
             let runtime_port = loopback_port(&format!("http://{}", self.runtime_api_base))?;
@@ -3462,8 +3479,62 @@ mod tests {
     use locallycloud_core::integration::metrics::{
         EmitOutcome, MetricObservation, MetricOrigin, MetricSink, MetricUnit,
     };
-    use std::collections::BTreeMap;
     use std::io::Write;
+
+    fn run_guest_wrapper(env: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let dir = std::env::temp_dir().join(format!("lc-guest-wrapper-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = dir.join("ready");
+        std::fs::write(&ready, b"").unwrap();
+        let script = dir.join("vpc-wait");
+        std::fs::write(
+            &script,
+            VPC_WAIT_SCRIPT.replace("/tmp/locallycloud-vpc-ready", &ready.display().to_string()),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let output = std::process::Command::new("/bin/bash")
+            .arg(&script)
+            .arg("/usr/bin/env")
+            .env_clear()
+            .env("HOME", "/root")
+            .env("LOCALLYCLOUD_VPC_RUNTIME_PORT", &port)
+            .env("LOCALLYCLOUD_VPC_AWS_PORT", &port)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn guest_wrapper_drops_runtime_home_and_internal_variables() {
+        let mut env = BTreeMap::new();
+        mark_guest_home_unset(&mut env);
+        let marker: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let guest = run_guest_wrapper(&marker);
+        assert!(!guest.contains_key("HOME"), "{guest:?}");
+        assert!(
+            guest.keys().all(|name| !name.starts_with("LOCALLYCLOUD_")),
+            "{guest:?}"
+        );
+    }
+
+    #[test]
+    fn guest_wrapper_keeps_home_defined_by_the_function() {
+        let mut env = BTreeMap::from([("HOME".to_owned(), "/tmp".to_owned())]);
+        mark_guest_home_unset(&mut env);
+        assert!(!env.contains_key("LOCALLYCLOUD_GUEST_HOME"));
+        let guest = run_guest_wrapper(&[("HOME", "/tmp")]);
+        assert_eq!(guest.get("HOME").map(String::as_str), Some("/tmp"));
+    }
 
     #[tokio::test]
     async fn vpc_endpoint_errors_follow_registered_service_protocol() {
