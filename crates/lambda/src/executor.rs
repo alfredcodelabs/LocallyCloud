@@ -109,6 +109,34 @@ fn vpc_endpoint_error(
     .into_response()
 }
 
+/// Requests that reach the endpoint on its default HTTPS port name the endpoint host
+/// without a port. They are dispatched as requests to the canonical endpoint authority,
+/// which is the host that SigV4 and presigned URLs issued to the guest were signed for.
+fn default_port_router(router: Router, authority: http::uri::Authority) -> Router {
+    router.layer(axum::middleware::map_request(
+        move |mut request: Request| {
+            let authority = authority.clone();
+            async move {
+                let default_port_host = request
+                    .headers()
+                    .get(http::header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|host| host.parse::<http::uri::Authority>().ok())
+                    .is_some_and(|host| {
+                        host.host().eq_ignore_ascii_case(authority.host())
+                            && matches!(host.port_u16(), None | Some(GUEST_DEFAULT_HTTPS_PORT))
+                    });
+                if default_port_host {
+                    if let Ok(value) = http::HeaderValue::from_str(authority.as_str()) {
+                        request.headers_mut().insert(http::header::HOST, value);
+                    }
+                }
+                request
+            }
+        },
+    ))
+}
+
 fn proxy_router(
     backend_url: String,
     policy: Option<VpcProxyPolicy>,
@@ -434,6 +462,7 @@ fn unix_ms() -> i64 {
 const ROOTFS_BUILDING: &[u8] = b"locallycloud-rootfs-v1 building\n";
 const ROOTFS_STARTING: &[u8] = b"locallycloud-rootfs-v1 starting\n";
 const ROOTFS_RUNNING: &[u8] = b"locallycloud-rootfs-v1 running\n";
+const GUEST_DEFAULT_HTTPS_PORT: u16 = 443;
 const VPC_WAIT_SCRIPT: &str = r#"#!/bin/bash
 set -eu
 for ((attempt=0; attempt<500; attempt++)); do
@@ -2747,9 +2776,15 @@ impl Executor {
                 self.cleanup_owned_rootfs(&env_key);
                 return Err("official runtime guest listener ports must be distinct".into());
             }
-            let (_, mut listeners) = match self
+            // AWS endpoints listen on the default HTTPS port, and helpers such as
+            // `cfn-response` send to it regardless of the port in the URL they were given.
+            let mut ports = vec![runtime_port, aws_port];
+            if !ports.contains(&GUEST_DEFAULT_HTTPS_PORT) {
+                ports.push(GUEST_DEFAULT_HTTPS_PORT);
+            }
+            let (_, listeners) = match self
                 .runtime
-                .start_task_isolated_with_loopback(&env_key, &spec, &[runtime_port, aws_port])
+                .start_task_isolated_with_loopback(&env_key, &spec, &ports)
                 .await
             {
                 Ok(value) => value,
@@ -2758,30 +2793,40 @@ impl Executor {
                     return Err(format!("official runtime guest start failed: {error}"));
                 }
             };
-            let aws_listener = listeners.pop().ok_or("guest AWS listener missing")?;
+            let mut listeners = listeners.into_iter();
             let runtime_listener = listeners
-                .pop()
+                .next()
                 .ok_or("guest Runtime API listener missing")?;
             let app =
                 crate::runtime_api_server::environment_router(self.broker.clone(), env_key.clone());
-            self.vpc_proxies.insert(
-                env_key.clone(),
-                vec![
-                    tokio::spawn(async move {
-                        let _ = axum::serve(runtime_listener, app).await;
-                    }),
-                    tls.spawn(
-                        aws_listener,
-                        proxy_router(
-                            self.aws_endpoint_url.clone(),
-                            None,
-                            None,
-                            Some(self.registry.clone()),
-                        ),
-                        self.aws_endpoint_url.starts_with("http://"),
-                    ),
-                ],
-            );
+            let mut proxies = vec![tokio::spawn(async move {
+                let _ = axum::serve(runtime_listener, app).await;
+            })];
+            let endpoint_authority = self
+                .aws_endpoint_url
+                .parse::<Uri>()
+                .ok()
+                .and_then(|uri| uri.authority().cloned())
+                .ok_or("invalid guest endpoint authority")?;
+            for (index, aws_listener) in listeners.enumerate() {
+                let router = proxy_router(
+                    self.aws_endpoint_url.clone(),
+                    None,
+                    None,
+                    Some(self.registry.clone()),
+                );
+                let router = if index == 0 {
+                    router
+                } else {
+                    default_port_router(router, endpoint_authority.clone())
+                };
+                proxies.push(tls.clone().spawn(
+                    aws_listener,
+                    router,
+                    self.aws_endpoint_url.starts_with("http://"),
+                ));
+            }
+            self.vpc_proxies.insert(env_key.clone(), proxies);
             let (dns_udp, dns_tcp) = match self.runtime.bind_isolated_dns(&env_key).await {
                 Ok(sockets) => sockets,
                 Err(error) => {
@@ -3514,6 +3559,42 @@ mod tests {
             .filter_map(|line| line.split_once('='))
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn default_port_listener_dispatches_to_the_canonical_endpoint_authority() {
+        use tower::ServiceExt;
+        let authority: http::uri::Authority = "aws.localhost:4566".parse().unwrap();
+        let echo = Router::new().fallback(any(|request: Request| async move {
+            request.headers()[http::header::HOST]
+                .to_str()
+                .unwrap()
+                .to_owned()
+        }));
+        let router = default_port_router(echo, authority);
+        for (sent, received) in [
+            ("aws.localhost", "aws.localhost:4566"),
+            ("AWS.localhost:443", "aws.localhost:4566"),
+            ("aws.localhost:4566", "aws.localhost:4566"),
+            ("aws.localhost:8443", "aws.localhost:8443"),
+            ("other.localhost", "other.localhost"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .uri("/bucket/key")
+                        .header(http::header::HOST, sent)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body, received.as_bytes(), "{sent}");
+        }
     }
 
     #[test]

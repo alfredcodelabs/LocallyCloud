@@ -2629,9 +2629,11 @@ impl Provisioner {
                 "KmsMasterKeyId",
                 "SignatureVersion",
                 "DeliveryPolicy",
+                "Subscription",
                 "Tags",
             ],
         )?;
+        let subscriptions = sns_topic_subscriptions(props, logical_id)?;
         let fifo = props
             .get("FifoTopic")
             .and_then(Value::as_bool)
@@ -2665,6 +2667,14 @@ impl Provisioner {
             )
             .await?;
         let arn = required_response_string(&response, "TopicArn", logical_id)?;
+        for subscription in &subscriptions {
+            if let Err(primary) = self.subscribe_topic(&arn, subscription, logical_id).await {
+                return Err(match self.delete_sns_topic(&arn).await {
+                    Ok(()) => primary,
+                    Err(cleanup) => with_cleanup_failure(primary, cleanup),
+                });
+            }
+        }
         let mut attributes = std::collections::BTreeMap::new();
         attributes.insert("Arn".into(), arn.clone());
         attributes.insert("TopicName".into(), name);
@@ -2694,6 +2704,7 @@ impl Provisioner {
                 "KmsMasterKeyId",
                 "SignatureVersion",
                 "DeliveryPolicy",
+                "Subscription",
                 "Tags",
             ],
         )?;
@@ -2703,6 +2714,22 @@ impl Provisioner {
             return Err(CfnError::ResourceFailed(format!(
                 "AWS::SNS::Topic name and FIFO mode require replacement for {logical_id}"
             )));
+        }
+        let previous_subscriptions = sns_topic_subscriptions(previous, logical_id)?;
+        let next_subscriptions = sns_topic_subscriptions(props, logical_id)?;
+        for subscription in &next_subscriptions {
+            if !previous_subscriptions.contains(subscription) {
+                self.subscribe_topic(&current.ref_value, subscription, logical_id)
+                    .await?;
+            }
+        }
+        let removed: Vec<_> = previous_subscriptions
+            .iter()
+            .filter(|subscription| !next_subscriptions.contains(subscription))
+            .collect();
+        if !removed.is_empty() {
+            self.unsubscribe_topic_endpoints(&current.ref_value, &removed, logical_id)
+                .await?;
         }
         let previous_attributes = sns_topic_attributes(previous);
         let next_attributes = sns_topic_attributes(props);
@@ -2760,6 +2787,82 @@ impl Provisioner {
             }
         }
         Ok(current.clone())
+    }
+
+    async fn subscribe_topic(
+        &self,
+        topic_arn: &str,
+        subscription: &SnsTopicSubscription,
+        logical_id: &str,
+    ) -> Result<(), CfnError> {
+        self.call_aws_json(
+            "sns",
+            "AmazonSimpleNotificationService.Subscribe",
+            json!({
+                "TopicArn": topic_arn,
+                "Protocol": subscription.protocol,
+                "Endpoint": subscription.endpoint,
+                "ReturnSubscriptionArn": "true"
+            }),
+            logical_id,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn unsubscribe_topic_endpoints(
+        &self,
+        topic_arn: &str,
+        removed: &[&SnsTopicSubscription],
+        logical_id: &str,
+    ) -> Result<(), CfnError> {
+        let mut next_token: Option<String> = None;
+        let mut arns = Vec::new();
+        loop {
+            let mut body = json!({"TopicArn": topic_arn});
+            if let Some(token) = &next_token {
+                body["NextToken"] = Value::String(token.clone());
+            }
+            let page = self
+                .call_aws_json(
+                    "sns",
+                    "AmazonSimpleNotificationService.ListSubscriptionsByTopic",
+                    body,
+                    logical_id,
+                )
+                .await?;
+            for listed in page
+                .get("Subscriptions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let matches = removed.iter().any(|subscription| {
+                    listed.get("Protocol").and_then(Value::as_str)
+                        == Some(subscription.protocol.as_str())
+                        && listed.get("Endpoint").and_then(Value::as_str)
+                            == Some(subscription.endpoint.as_str())
+                });
+                if let Some(arn) = listed
+                    .get("SubscriptionArn")
+                    .and_then(Value::as_str)
+                    .filter(|arn| matches && arn.starts_with("arn:"))
+                {
+                    arns.push(arn.to_owned());
+                }
+            }
+            next_token = page
+                .get("NextToken")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if next_token.is_none() {
+                break;
+            }
+        }
+        for arn in arns {
+            self.delete_sns_subscription(&arn).await?;
+        }
+        Ok(())
     }
 
     async fn sns_subscription(
@@ -7456,6 +7559,52 @@ fn pipe_resolution(
     })
 }
 
+#[derive(Debug, PartialEq)]
+struct SnsTopicSubscription {
+    protocol: String,
+    endpoint: String,
+}
+
+/// `AWS::SNS::Topic.Subscription`: a list of `{Endpoint, Protocol}`, both required strings.
+fn sns_topic_subscriptions(
+    props: &Value,
+    logical_id: &str,
+) -> Result<Vec<SnsTopicSubscription>, CfnError> {
+    let Some(value) = props.get("Subscription") else {
+        return Ok(Vec::new());
+    };
+    let invalid = || {
+        CfnError::ResourceFailed(format!(
+            "AWS::SNS::Topic Subscription for {logical_id} must be a list of objects with string Endpoint and Protocol"
+        ))
+    };
+    let mut subscriptions = Vec::new();
+    for item in value.as_array().ok_or_else(invalid)? {
+        let object = item.as_object().ok_or_else(invalid)?;
+        if object
+            .keys()
+            .any(|key| key != "Endpoint" && key != "Protocol")
+        {
+            return Err(invalid());
+        }
+        let field = |name: &str| {
+            object
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(invalid)
+        };
+        let subscription = SnsTopicSubscription {
+            protocol: field("Protocol")?,
+            endpoint: field("Endpoint")?,
+        };
+        if !subscriptions.contains(&subscription) {
+            subscriptions.push(subscription);
+        }
+    }
+    Ok(subscriptions)
+}
+
 fn sns_topic_attributes(props: &Value) -> serde_json::Map<String, Value> {
     let mut attributes = serde_json::Map::new();
     for (source, target) in [
@@ -9472,6 +9621,129 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("403"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn sns_topic_subscription_property_subscribes_updates_and_compensates() {
+        use locallycloud_core::integration::InternalDispatcher;
+        use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_iam_sts::register(&registry);
+        locallycloud_sqs::register(&registry);
+        locallycloud_sns::register(&registry).unwrap();
+        registry.set_internal_dispatcher(Arc::new(InternalDispatcher::new_shared(
+            &registry,
+            ProxyConfig {
+                backend_url: "http://127.0.0.1:1".into(),
+                upstream_timeout: std::time::Duration::from_secs(1),
+            },
+            LegacyHealth::new(false),
+            "us-east-1".into(),
+            "000000000000".into(),
+        )));
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "000000000000".into(),
+        )
+        .with_caller_access_key(Some("test".into()));
+        let mut queues = Vec::new();
+        for name in ["first", "second"] {
+            let queue = provisioner
+                .provision(name, "topic-subs", "AWS::SQS::Queue", &json!({}))
+                .await
+                .unwrap();
+            queues.push(queue.attributes["Arn"].clone());
+        }
+        let endpoints = |topic: &str| {
+            let provisioner = &provisioner;
+            let topic = topic.to_owned();
+            async move {
+                let listed = provisioner
+                    .call_aws_json(
+                        "sns",
+                        "AmazonSimpleNotificationService.ListSubscriptionsByTopic",
+                        json!({"TopicArn": topic}),
+                        "Topic",
+                    )
+                    .await
+                    .unwrap();
+                let mut endpoints: Vec<String> = listed["Subscriptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["Endpoint"].as_str().unwrap().to_owned())
+                    .collect();
+                endpoints.sort();
+                endpoints
+            }
+        };
+        let first = json!({"TopicName": "subs", "Subscription": [
+            {"Protocol": "sqs", "Endpoint": queues[0]}
+        ]});
+        let topic = provisioner
+            .provision("Topic", "topic-subs", "AWS::SNS::Topic", &first)
+            .await
+            .unwrap();
+        assert_eq!(endpoints(&topic.ref_value).await, [queues[0].clone()]);
+
+        let second = json!({"TopicName": "subs", "Subscription": [
+            {"Protocol": "sqs", "Endpoint": queues[1]}
+        ]});
+        provisioner
+            .update(
+                "Topic",
+                "AWS::SNS::Topic",
+                &topic,
+                &first,
+                &second,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endpoints(&topic.ref_value).await, [queues[1].clone()]);
+
+        for invalid in [
+            json!({"TopicName": "bad", "Subscription": {"Protocol": "sqs"}}),
+            json!({"TopicName": "bad", "Subscription": [{"Protocol": "sqs"}]}),
+            json!({"TopicName": "bad", "Subscription": [{"Protocol": "sqs", "Endpoint": queues[0], "Extra": 1}]}),
+        ] {
+            assert!(provisioner
+                .provision("Bad", "topic-subs", "AWS::SNS::Topic", &invalid)
+                .await
+                .is_err());
+        }
+        let rejected = json!({"TopicName": "email", "Subscription": [
+            {"Protocol": "sqs", "Endpoint": queues[0]},
+            {"Protocol": "email", "Endpoint": "ops@example.invalid"}
+        ]});
+        assert!(provisioner
+            .provision("Email", "topic-subs", "AWS::SNS::Topic", &rejected)
+            .await
+            .is_err());
+        let topics = provisioner
+            .call_aws_json(
+                "sns",
+                "AmazonSimpleNotificationService.ListTopics",
+                json!({}),
+                "Topic",
+            )
+            .await
+            .unwrap();
+        let names: Vec<_> = topics["Topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|topic| {
+                topic["TopicArn"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit(':')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(names, ["subs"]);
     }
 
     #[tokio::test]

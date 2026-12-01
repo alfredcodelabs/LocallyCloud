@@ -2437,6 +2437,7 @@ dependencies = [
  "locallycloud-kinesis",
  "locallycloud-lambda",
  "locallycloud-s3",
+ "locallycloud-sns",
  "locallycloud-sqs",
  "locallycloud-state",
  "locallycloud-stepfunctions",
