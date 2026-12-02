@@ -49,6 +49,79 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.1.5 release
+
+Proposed tag: `v0.1.5`; packaging revision: 1. Publish after the candidate checks
+and release gates below pass.
+
+### SNS email subscriptions
+
+- `email` and `email-json` subscriptions deliver through the SES provider: `capture`
+  keeps messages locally, `resend` sends them. Confirmation emails link back to the
+  local endpoint; set `sns.auto_confirm_email_subscriptions` to skip confirmation
+  with `capture`. See [SNS email setup](../docs/SETUP.md#ses-configuration).
+- New settings `sns.email_sender` and `sns.auto_confirm_email_subscriptions`, with
+  their `LOCALLYCLOUD_SNS_*` environment variables. Both are optional.
+
+### CloudFormation
+
+- `AWS::SNS::Topic.Subscription` creates, adds and removes the topic's subscriptions.
+- Lambda-backed custom resources complete when their helper posts to the `ResponseURL`
+  host without a port, as `cfn-response` does.
+
+### Strict IAM messages
+
+Access-denied errors now use the AWS message format in every service that evaluates
+strict IAM, including KMS key policies: the caller ARN, the action, the resource
+and why it was denied. See [strict IAM](../docs/SERVICES.md#tool-compatibility).
+Error codes and HTTP statuses are unchanged.
+
+### Lambda
+
+- `HOME` is unset in guests unless the function or its image defines it, as in AWS.
+- Runtime packs on a different filesystem from the Lambda work directory are copied
+  once per pack version instead of into every environment, which filled the disk
+  under concurrent cold starts. See [runtime packs](../docs/LAMBDA.md#install-only-what-you-use).
+
+### Known limitations
+
+- SNS `Publish` accepts a `Subject` that AWS rejects (line breaks, control
+  characters or 100 characters or more). Email subscribers do not receive such a
+  message; the email is dropped without injecting headers.
+- In strict IAM, unsigned `ConfirmSubscription` links return 403. Use
+  `sns.auto_confirm_email_subscriptions` for email subscriptions in strict mode.
+
+### Upgrading from v0.1.4
+
+No migration is needed. Tests that match the old generic strict-mode denial text
+must expect the AWS message. Back up state as described in the
+[state backup guidance](../docs/FAQ.md#will-my-resources-survive-a-restart).
+
+### Candidate verification
+
+The Rust source at `95bbae3` plus the version update passed local formatting,
+workspace Clippy and the full workspace suite: 2,488 tests passed, with four ignored.
+The dependency check passed for both shipped Rust graphs, with the existing
+maintenance warnings for `chrono` and `unsafe-libyaml`. The server SBOM was
+regenerated; the ExtendDB worker graph is unchanged and its SBOM comes from CI.
+
+The [private-state upgrade probe](#local-release-checks) passed from the published
+0.1.4 package (SHA-256 `f92a1265…6fda`) to the candidate, including a restart.
+Startup took 0.10 s and peak memory stayed near 50 MiB.
+
+The locally tested binary's SHA-256 was
+`92e996f2cb0de6ba1736ded616a71a560a2ab3d2be0f30fa610495c566afc8b5`.
+Final package assets receive their own build hashes.
+
+The security audit covered the diff from `v0.1.4`: the whitebox review of all 173
+crate and slice steps, the dependency check above and strict-mode SDK checks of
+unsigned SNS links, denial messages and log secrets. It found no vulnerability; its
+two AWS-contract findings are the known limitations above. No threat model covers
+this scope.
+
+Pending before the tag: the VM/WSL install and Lambda/OCI checks on Ubuntu 24.04,
+and the CI and packages workflow on the release commit.
+
 ## 0.1.4 release
 
 Proposed tag: `v0.1.4`; packaging revision: 1. Publish after the candidate checks
@@ -72,7 +145,7 @@ and release gates below pass.
 - Change sets keep their execution outcome across later updates; executing one deletes the
   stack's other change sets, and stale change sets are `OBSOLETE`.
 - Changing a create-only property replaces the resource for
-  [supported types](../docs/CLOUDFORMATION_AWS_ALIGNMENT.md#resource-update-matrix),
+  [supported types](../docs/SERVICES.md#resource-update-matrix),
   keeping the old one until the update succeeds. IAM roles update boundaries, tags,
   description and session duration in place.
 - Unsupported request options now fail with `UnsupportedOperation` instead of being

@@ -45,6 +45,16 @@ IAM defaults to permissive mode. To test permissions, enable `LOCALLYCLOUD_IAM_E
 Strict IAM supports `ForAnyValue`/`ForAllValues` for supported operators and
 `kms:ResourceAliases` in native integrations. Unsupported operators are rejected.
 
+Strict-mode denials follow the AWS access-denied message format:
+`User: <caller ARN> is not authorized to perform: <action> on resource: <ARN> because no identity-based policy allows the <action> action`.
+The resource is left out when it is `*`. An explicit deny ends in
+`with an explicit deny in an identity-based policy`, and a
+KMS key policy that excludes the caller in `because no resource-based policy allows
+the <action> action`. Assumed roles show the session ARN. Calls that a service makes
+on its own behalf with a role keep the short generic message. S3 follows its own
+format. EC2 returns `UnauthorizedOperation` without AWS's encoded authorization
+message.
+
 STS `AssumeRole` checks the role's trust policy, caller permissions and conditions,
 including `ExternalId`, before issuing credentials. Session duration respects the
 role limit and the one-hour role-chaining limit. Inline session policies are supported;
@@ -131,9 +141,8 @@ list; omitting `Rules` clears it.
 
 Termination protection, stack policies, retention retries, scoped exports/imports,
 parameter constraints and lifecycle request tokens are persisted. Supported read
-operations paginate and validate their cursors. See the
-[CloudFormation AWS alignment backlog](CLOUDFORMATION_AWS_ALIGNMENT.md) for tested
-behavior and remaining native limits.
+operations paginate and validate their cursors. See the [limits](#cloudformation-limits)
+for what fails before any resource changes.
 
 Supports Lambda `Architectures`, [logging](LAMBDA.md#logging), Lambda-backed custom
 resources, rollback, live resource progress and paginated `ListChangeSets`.
@@ -147,7 +156,7 @@ session duration in place; a failed step reverts the steps already applied.
 Changing a create-only property (for example a queue name or a role path) replaces
 the resource. The previous resource is deleted only after the update succeeds, so a
 rollback keeps it and its data. A custom name that stays the same cannot be replaced.
-See the [resource update matrix](CLOUDFORMATION_AWS_ALIGNMENT.md#resource-update-matrix).
+See the [resource update matrix](#resource-update-matrix).
 
 Firehose Iceberg `BufferingHints` can be updated in place through CloudFormation
 or `UpdateDestination`. The API checks and increments the persisted stream version;
@@ -174,9 +183,70 @@ activating a role that earlier versions ignored.
 
 `Code.ZipFile` accepts Node.js/Python source in `index.js`/`index.py`, with an
 `index.<export>` handler. Source and ZIP are each limited to 4 MiB;
-`cfn-response` is not bundled. A change set keeps its execution outcome after later
-updates; executing one deletes the stack's other change sets, and a change set
-created before a later update is `OBSOLETE` and cannot run.
+`cfn-response` is not bundled. Lambda guests reach the local endpoint on port 443
+too, so helpers that post to the `ResponseURL` host without a port, as
+`cfn-response` does, complete the custom resource.
+
+`AWS::SNS::Topic.Subscription` creates, adds and removes the topic's subscriptions.
+`email` and `email-json` go through the [SES provider](SES.md). Protocols without a
+local delivery backend (`sms`, `firehose`, `application`) fail the resource and
+delete the topic it created.
+
+A change set keeps its execution outcome after later updates. Executing one deletes
+the stack's other change sets, and a change set created before a later update is
+`OBSOLETE` and cannot run.
+
+#### Resource update matrix
+
+Create-only properties come from the AWS resource schemas. Changing one replaces the
+resource; the previous one is deleted after the update succeeds, unless
+`UpdateReplacePolicy` is `Retain`. Types not listed update in place, or reject
+changes their handler does not support before any effect.
+
+| Type | Replaced when these change | Rejected changes |
+| --- | --- | --- |
+| `AWS::SQS::Queue` | `QueueName`, `FifoQueue` | — |
+| `AWS::SNS::Topic` | `TopicName`, `FifoTopic` | — |
+| `AWS::SNS::Subscription` | `TopicArn`, `Protocol`, `Endpoint`, `Region` | — |
+| `AWS::Events::Rule` | `Name`, `EventBusName` | — |
+| `AWS::Events::EventBus` | `Name`, `EventSourceName` | — |
+| `AWS::Pipes::Pipe` | `Name`, `Source` | — |
+| `AWS::Scheduler::Schedule` | `Name` | — |
+| `AWS::KMS::Alias` | `AliasName` | — |
+| `AWS::Glue::Database` | `CatalogId`, `DatabaseInput.Name` | — |
+| `AWS::Glue::Table` | `CatalogId`, `DatabaseName`, `TableInput.Name` | Iceberg metadata changes |
+| `AWS::IAM::Role` | `RoleName`, `Path` | — |
+| `AWS::Lambda::EventSourceMapping` | `EventSourceArn`, `StartingPosition`, `StartingPositionTimestamp` | `FunctionName` |
+| `AWS::CloudWatch::Alarm` | `AlarmName` | — |
+| `AWS::ApiGateway::Authorizer` | `RestApiId` | — |
+| `AWS::EC2::SecurityGroupIngress` / `Egress` | every rule property except `Description` | `Description` |
+| `AWS::Kinesis::Stream` | `Name` | `ShardCount` (native Kinesis has no resharding) |
+| `AWS::S3::Bucket` | `BucketName` | — |
+| `AWS::SES::EmailIdentity` | `EmailIdentity` | — |
+| `AWS::Route53::HealthCheck` | — | any configuration change |
+| ECS and ELBv2 resources | — | replacement |
+
+`DeletionPolicy` and `UpdateReplacePolicy` `Snapshot` fall back to `Delete` for types
+without snapshots, as AWS documents. No snapshot-capable type is supported yet.
+
+#### CloudFormation limits
+
+These fail with an actionable error before any resource changes:
+
+- Nested stacks, drift detection, resource imports, StackSets, registry and hooks,
+  and generated templates return `UnsupportedOperation`.
+- AWS-specific and SSM parameter types are unsupported. `String`, `Number`,
+  `CommaDelimitedList` and `List<Number>` are supported.
+- Change-set `ClientToken` is rejected. Lifecycle request tokens prevent repeated
+  stack operations, but do not make downstream service changes crash-atomic.
+- Template nesting and cumulative condition evaluation stop at a depth of 128. This
+  is a local safeguard, not an AWS quota.
+- Inline templates for `CreateStack`/`UpdateStack` are limited to 51,200 bytes;
+  `GetTemplateSummary` accepts up to 251,904 bytes, as measured against AWS.
+
+Pagination reads the live inventory, so resources added before a cursor during
+paging may be missing from later pages. An import that arrives while its producer
+stack is changing fails validation; retry it.
 
 ### Firehose Iceberg schemas
 

@@ -125,6 +125,10 @@ configuration. Blocked-job administration is pending; do not rotate a provider k
 with outstanding jobs expecting automatic rebinding. Previously captured messages
 never become real deliveries when switching to Resend.
 
+SNS `email` and `email-json` subscriptions use the same provider. Their messages
+are sent from `sns.email_sender` as service-owned mail: they need no SES identity,
+and otherwise follow the same capture, encryption, capacity and retry rules.
+
 Provider tests use local HTTP fixtures and synthetic credentials. Real Resend
 sending requires user-supplied credentials and an explicitly requested recipient;
 no real provider email is required for the local test suite.

@@ -2128,32 +2128,31 @@ fn parse_s3_location(value: &str) -> Result<S3Location, String> {
     })
 }
 
+/// S3 general purpose bucket naming rules.
+const BUCKET_NAME_LENGTH: std::ops::RangeInclusive<usize> = 3..=63;
+const RESERVED_BUCKET_PREFIXES: [&str; 3] = ["xn--", "sthree-", "amzn-s3-demo-"];
+const RESERVED_BUCKET_SUFFIXES: [&str; 2] = ["-s3alias", "--ol-s3"];
+const FORBIDDEN_BUCKET_SEQUENCES: [&str; 3] = ["..", ".-", "-."];
+
 fn valid_bucket_name(name: &str) -> bool {
-    let length = name.len();
-    if !(3..=63).contains(&length)
-        || !name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
-        })
-    {
-        return false;
-    }
-    let first = name.as_bytes()[0];
-    let last = name.as_bytes()[length - 1];
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit())
-        || !(last.is_ascii_lowercase() || last.is_ascii_digit())
-        || name.contains("..")
-        || name.contains(".-")
-        || name.contains("-.")
-        || looks_like_ipv4(name)
-        || ["xn--", "sthree-", "amzn-s3-demo-"]
+    let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let bytes = name.as_bytes();
+    BUCKET_NAME_LENGTH.contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| alphanumeric(byte) || matches!(byte, b'.' | b'-'))
+        && bytes.first().is_some_and(alphanumeric)
+        && bytes.last().is_some_and(alphanumeric)
+        && !FORBIDDEN_BUCKET_SEQUENCES
+            .iter()
+            .any(|sequence| name.contains(sequence))
+        && !looks_like_ipv4(name)
+        && !RESERVED_BUCKET_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
-        || name.ends_with("-s3alias")
-        || name.ends_with("--ol-s3")
-    {
-        return false;
-    }
-    true
+        && !RESERVED_BUCKET_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
 }
 
 fn looks_like_ipv4(name: &str) -> bool {
@@ -2640,6 +2639,33 @@ mod tests {
 
     const ACCOUNT_ID: &str = "000000000000";
     const REGION: &str = "us-east-1";
+
+    #[test]
+    fn bucket_names_follow_s3_general_purpose_rules() {
+        for name in ["abc", "my-bucket.logs", "1bucket9", &"a".repeat(63)] {
+            assert!(valid_bucket_name(name), "{name} should be valid");
+        }
+        for name in [
+            "",
+            "ab",
+            &"a".repeat(64),
+            "My-bucket",
+            "bucket_name",
+            "-bucket",
+            "bucket.",
+            "a..b",
+            "a.-b",
+            "a-.b",
+            "192.168.5.4",
+            "xn--bucket",
+            "sthree-bucket",
+            "amzn-s3-demo-bucket",
+            "bucket-s3alias",
+            "bucket--ol-s3",
+        ] {
+            assert!(!valid_bucket_name(name), "{name} should be invalid");
+        }
+    }
 
     #[test]
     fn missing_iam_evaluator_does_not_downgrade_authenticated_query() {

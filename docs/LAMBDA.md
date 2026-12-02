@@ -36,6 +36,12 @@ Use `--json` for automation, `--directory PATH` to select another store, or
 through `LOCALLYCLOUD_RUNTIME_PACKS_DIR`; the default is
 `<Lambda work directory>/runtime-packs`.
 
+Guests share pack files through hard links. If the pack store and the Lambda work
+directory are on different filesystems, the first cold start of each pack version
+copies it once into `runtime-pack-mirrors/` next to the work directory and verifies
+it; later environments link to that copy. Keep both on one filesystem to avoid the
+extra copy, and delete old mirrors only while LocallyCloud is stopped.
+
 ## Function packages and SDKs
 
 | Function | Runtime preparation | Application package |

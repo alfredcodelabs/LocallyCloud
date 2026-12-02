@@ -408,7 +408,13 @@ impl InternalEmailSender for EmailSender {
             .map_err(|error| match error {
                 Error::BadRequest(_) => EmailError::InvalidMessage,
                 Error::Capacity => EmailError::Capacity,
-                _ => EmailError::Unavailable,
+                Error::Rejected(_)
+                | Error::Missing
+                | Error::Exists
+                | Error::AccessDenied
+                | Error::AccessDeniedExplained(_)
+                | Error::Storage
+                | Error::Unsupported => EmailError::Unavailable,
             })?;
         if resend {
             handler.start();

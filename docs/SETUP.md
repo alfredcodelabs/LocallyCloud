@@ -34,7 +34,7 @@ Choose `amd64` or `arm64` from [GitHub Releases](https://github.com/alfredcodela
 and glibc baseline](PLATFORMS.md#support-levels). Install the downloaded file:
 
 ```sh
-sudo apt install ./locallycloud_0.1.4-1_amd64.deb
+sudo apt install ./locallycloud_0.1.5-1_amd64.deb
 ```
 
 The package bundles SQLite and resolves system dependencies through `apt`. Rust is
@@ -45,7 +45,7 @@ not required. For compute, check the [optional runtime requirements](#optional-r
 When a tagged release is available, download its `.pkg.tar.zst` for Arch Linux `x86_64`:
 
 ```sh
-sudo pacman -U ./locallycloud-0.1.4-1-x86_64.pkg.tar.zst
+sudo pacman -U ./locallycloud-0.1.5-1-x86_64.pkg.tar.zst
 ```
 
 Arch uses SQLite from its repositories. For Arch Linux ARM, build with `makepkg`
@@ -91,7 +91,7 @@ Alternatively, on a supported Debian or Ubuntu host with the required system lib
 
 ```sh
 mkdir -p "$HOME/.local/opt/locallycloud" "$HOME/.local/bin"
-dpkg-deb --extract ./locallycloud_0.1.4-1_amd64.deb "$HOME/.local/opt/locallycloud"
+dpkg-deb --extract ./locallycloud_0.1.5-1_amd64.deb "$HOME/.local/opt/locallycloud"
 ln -s "$HOME/.local/opt/locallycloud/usr/bin/locallycloud" "$HOME/.local/bin/locallycloud"
 export PATH="$HOME/.local/bin:$PATH"
 ```
@@ -246,7 +246,7 @@ use the environment variables below.
 | `dynamodb` | `engine`: `native` (default) or `extenddb`; `simulate_write_limits` (default false, native only); `kms_timeout_secs` (3, range 1–300; encrypted-table KMS broker) |
 | `eventbridge` | `retry_time_scale` (default 1, range 0.000001–1), `pending_retry_poll_interval_ms` (25, range 1–10000), `http_connect_timeout_secs` (5, range 1–300), `http_request_timeout_secs` (30, range 1–300), `http_response_body_limit_bytes` (10485760, range 1–10485760), `http_local_origins` (exact HTTPS origins allowed to reach host/private destinations; default `[]`), `http_client_cache_capacity` (16, range 1–256) |
 | `stepfunctions` | `execution_poll_interval_ms` (default 10, range 1–10000), `athena_poll_interval_ms` (50, range 1–10000), `athena_cancel_timeout_secs` (5, range 1–300) |
-| `sns` | `http_local_origins` (exact HTTP(S) origins permitted for local subscribers; default `[]`), `http_client_cache_capacity` (16, range 1–256), `http_timeout_secs` (5, range 1–300), `outbox_retry_initial_secs` (1, range 1–300), `outbox_retry_max_secs` (30, range 1–3600; at least the initial delay) |
+| `sns` | `http_local_origins` (exact HTTP(S) origins permitted for local subscribers; default `[]`), `http_client_cache_capacity` (16, range 1–256), `http_timeout_secs` (5, range 1–300), `outbox_retry_initial_secs` (1, range 1–300), `outbox_retry_max_secs` (30, range 1–3600; at least the initial delay), `email_sender` (`no-reply@sns.amazonaws.com`), `auto_confirm_email_subscriptions` (false) |
 | `kinesis` | `max_buffered_bytes` (67108864, range 1–1073741824, in-memory backend only), `simulate_write_limits` (false) |
 | `firehose` | `source_poll_interval_ms` (1000, range 1–60000), `s3_dispatch_timeout_secs` (10, range 1–300), `max_retry_delay_secs` (30, range 1–3600) |
 | `cognito` | `mailbox_dir` (optional absolute path to the local confirmation mailbox; disabled when omitted) |
@@ -299,6 +299,13 @@ SNS HTTP(S) subscribers use the same destination policy through
 are not followed, and metadata and the emulator listener remain blocked. Failed
 confirmation delivery leaves the subscription pending and emits a safe diagnostic.
 The confirmation URL uses the startup-resolved endpoint.
+
+SNS `email` and `email-json` subscriptions are delivered through the SES provider
+([SES configuration](#ses-configuration)): `capture` stores the messages locally and
+`resend` sends them. Subscriptions start pending, and the confirmation email links to
+this endpoint. With `capture` there is no inbox to open it, so set
+`sns.auto_confirm_email_subscriptions` to `true`. Keep `capture` when testing
+templates that subscribe real addresses.
 
 Kinesis's byte budget applies to its in-memory backend; persisted records use the
 SQLite backend. Write-limit simulation keeps the existing supported quota subset.
@@ -391,6 +398,8 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_SNS_HTTP_TIMEOUT_SECS` | Subscriber connection/request deadline; 1–300 seconds | `5` |
 | `LOCALLYCLOUD_SNS_OUTBOX_RETRY_INITIAL_SECS` | Initial publication retry delay; 1–300 seconds | `1` |
 | `LOCALLYCLOUD_SNS_OUTBOX_RETRY_MAX_SECS` | Maximum retry delay; 1–3600 seconds, at least the initial delay | `30` |
+| `LOCALLYCLOUD_SNS_EMAIL_SENDER` | Sender address of SNS `email`/`email-json` messages (`sns.email_sender`); with the `resend` SES provider it must use a domain verified at Resend | `no-reply@sns.amazonaws.com` |
+| `LOCALLYCLOUD_SNS_AUTO_CONFIRM_EMAIL_SUBSCRIPTIONS` | `true` confirms `email`/`email-json` subscriptions on creation instead of mailing a confirmation link (`sns.auto_confirm_email_subscriptions`) | `false` |
 | `LOCALLYCLOUD_FIREHOSE_SOURCE_POLL_INTERVAL_MS` | Kinesis source poll interval; 1–60000 milliseconds | `1000` |
 | `LOCALLYCLOUD_FIREHOSE_S3_DISPATCH_TIMEOUT_SECS` | Internal S3 dispatch deadline; 1–300 seconds | `10` |
 | `LOCALLYCLOUD_FIREHOSE_MAX_RETRY_DELAY_SECS` | Maximum delivery retry delay; 1–3600 seconds | `30` |
