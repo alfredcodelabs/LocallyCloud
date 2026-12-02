@@ -16,7 +16,20 @@ use std::sync::Arc;
 use locallycloud_core::integration::RequestIdentity;
 
 use crate::error::IamStsError;
-use crate::policy::{evaluate, Decision, EvalRequest, PolicyDocument};
+use crate::policy::{denial_reason, evaluate, Decision, EvalRequest, PolicyDocument};
+use locallycloud_core::integration::authorization::Denial;
+
+/// Why `check_explained` refused a request.
+pub(crate) enum CheckFailure {
+    Denied(Denial),
+    Error(IamStsError),
+}
+
+impl From<IamStsError> for CheckFailure {
+    fn from(error: IamStsError) -> Self {
+        Self::Error(error)
+    }
+}
 use crate::store::IamStore;
 use crate::sts::SessionStore;
 
@@ -199,6 +212,22 @@ impl EnforcementFilter {
         resource: &str,
         context: &BTreeMap<String, Vec<String>>,
     ) -> Result<(), IamStsError> {
+        self.check_explained(mode, identity, action, resource, context)
+            .map_err(|failure| match failure {
+                CheckFailure::Denied(denial) => IamStsError::AccessDenied(denial.message()),
+                CheckFailure::Error(error) => error,
+            })
+    }
+
+    /// `check_with_context`, keeping a policy denial structured for the caller's service.
+    pub(crate) fn check_explained(
+        &self,
+        mode: EnforcementMode,
+        identity: &RequestIdentity,
+        action: &str,
+        resource: &str,
+        context: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), CheckFailure> {
         if mode == EnforcementMode::Permissive {
             return Ok(());
         }
@@ -213,7 +242,7 @@ impl EnforcementFilter {
                 || (action.starts_with("sts:")
                     && !matches!(action, "sts:AssumeRole" | "sts:GetCallerIdentity")))
         {
-            return Err(IamStsError::AccessDenied("session credentials cannot perform this IAM/STS operation without supported MFA context".into()));
+            return Err(IamStsError::AccessDenied("session credentials cannot perform this IAM/STS operation without supported MFA context".into()).into());
         }
         let caller = self.resolve_caller(&identity.account_id, access_key_id)?;
         let mut context = context.clone();
@@ -223,17 +252,40 @@ impl EnforcementFilter {
             resource: resource.to_string(),
             context,
         };
-        match evaluate(
+        let Some(reason) = denial_reason(
             &caller.identity,
             caller.boundary.as_deref(),
             caller.session.as_deref(),
             &req,
-        ) {
-            Decision::Allowed => Ok(()),
-            Decision::ImplicitDeny | Decision::ExplicitDeny => Err(IamStsError::AccessDenied(
-                format!("User is not authorized to perform: {action} on resource: {resource}"),
-            )),
+        ) else {
+            return Ok(());
+        };
+        match self.caller_display_arn(&identity.account_id, access_key_id) {
+            Some(principal_arn) => Err(CheckFailure::Denied(Denial {
+                principal_arn,
+                action: action.to_string(),
+                resource: resource.to_string(),
+                reason,
+            })),
+            None => Err(IamStsError::AccessDenied(format!(
+                "User is not authorized to perform: {action} on resource: {resource}"
+            ))
+            .into()),
         }
+    }
+
+    /// The caller ARN AWS prints in access-denied messages: the session ARN for
+    /// assumed roles rather than the role ARN policies match.
+    pub(crate) fn caller_display_arn(&self, account: &str, access_key_id: &str) -> Option<String> {
+        if let Some(root) = self.store.root_for_key(account, access_key_id) {
+            return Some(root.arn());
+        }
+        if let Some(session) = self.sessions.resolve(access_key_id) {
+            return (session.account == account).then_some(session.arn);
+        }
+        self.store
+            .user_for_key(account, access_key_id)
+            .map(|user| user.arn)
     }
 
     /// Resource/key policies may provide a direct Allow, but cannot override denies or limits.

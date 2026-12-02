@@ -100,6 +100,93 @@ pub enum AuthorizationError {
     Internal,
 }
 
+/// The policy that decided an IAM denial, named as AWS access-denied messages name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialReason {
+    NoIdentityAllow,
+    IdentityExplicitDeny,
+    NoBoundaryAllow,
+    BoundaryExplicitDeny,
+    NoSessionAllow,
+    SessionExplicitDeny,
+    NoResourceAllow,
+    ResourceExplicitDeny,
+}
+
+/// An authenticated, same-account denial that AWS explains to the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denial {
+    pub principal_arn: String,
+    pub action: String,
+    pub resource: String,
+    pub reason: DenialReason,
+}
+
+impl Denial {
+    /// The IAM access-denied message most services return.
+    pub fn message(&self) -> String {
+        format!(
+            "User: {} is not authorized to perform: {} on resource: {} {}",
+            self.principal_arn,
+            self.action,
+            self.resource,
+            self.clause()
+        )
+    }
+
+    /// Amazon S3 quotes the resource in its access-denied message.
+    pub fn s3_message(&self) -> String {
+        format!(
+            "User: {} is not authorized to perform: {} on resource: \"{}\" {}",
+            self.principal_arn,
+            self.action,
+            self.resource,
+            self.clause()
+        )
+    }
+
+    fn clause(&self) -> String {
+        let implicit =
+            |policy: &str| format!("because no {policy} allows the {} action", self.action);
+        let explicit = |policy: &str| format!("with an explicit deny in {policy}");
+        match self.reason {
+            DenialReason::NoIdentityAllow => implicit("identity-based policy"),
+            DenialReason::IdentityExplicitDeny => explicit("an identity-based policy"),
+            DenialReason::NoBoundaryAllow => implicit("permissions boundary"),
+            DenialReason::BoundaryExplicitDeny => explicit("a permissions boundary"),
+            DenialReason::NoSessionAllow => implicit("session policy"),
+            DenialReason::SessionExplicitDeny => explicit("a session policy"),
+            DenialReason::NoResourceAllow => implicit("resource-based policy"),
+            DenialReason::ResourceExplicitDeny => explicit("a resource-based policy"),
+        }
+    }
+}
+
+/// An authorization failure, with the AWS explanation when the caller may receive one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub error: AuthorizationError,
+    pub denial: Option<Box<Denial>>,
+}
+
+impl From<AuthorizationError> for Refusal {
+    fn from(error: AuthorizationError) -> Self {
+        Self {
+            error,
+            denial: None,
+        }
+    }
+}
+
+impl Refusal {
+    pub fn denied(denial: Denial) -> Self {
+        Self {
+            error: AuthorizationError::Denied,
+            denial: Some(Box::new(denial)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResourcePolicyError {
     #[error("malformed resource policy: {0}")]
@@ -141,6 +228,11 @@ pub trait AuthorizationEvaluator: Send + Sync {
 
     fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError>;
 
+    /// `authorize`, explaining an IAM denial the way AWS reports it to the caller.
+    fn authorize_explained(&self, request: AuthorizationRequest) -> Result<(), Refusal> {
+        self.authorize(request).map_err(Refusal::from)
+    }
+
     fn validate_resource_policy(&self, _document: &str) -> Result<(), ResourcePolicyError> {
         Err(ResourcePolicyError::Unsupported(
             "resource policies unavailable".into(),
@@ -169,6 +261,18 @@ pub trait AuthorizationEvaluator: Send + Sync {
         _owner_account: &str,
     ) -> Result<(), AuthorizationError> {
         Err(AuthorizationError::Denied)
+    }
+
+    /// `authorize_resource_policy`, explaining a same-account denial as AWS does.
+    /// Cross-account denials carry no explanation.
+    fn authorize_resource_policy_explained(
+        &self,
+        request: AuthorizationRequest,
+        document: Option<&str>,
+        owner_account: &str,
+    ) -> Result<(), Refusal> {
+        self.authorize_resource_policy(request, document, owner_account)
+            .map_err(Refusal::from)
     }
 
     /// Check caller PassRole, role trust, and the role's action/resource policy.

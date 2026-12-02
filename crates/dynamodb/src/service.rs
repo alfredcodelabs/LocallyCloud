@@ -261,7 +261,7 @@ pub(crate) async fn authorize(
             context.insert(leading_keys::CONTEXT_KEY.into(), values.clone());
         }
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: RequestIdentity {
                     account_id: request.account_id.clone(),
                     access_key_id: access_key.clone(),
@@ -273,8 +273,11 @@ pub(crate) async fn authorize(
                 resource,
                 context,
             })
-            .map_err(|_| {
-                DdbError::AccessDenied(format!("not authorized to perform dynamodb:{action}"))
+            .map_err(|refusal| {
+                DdbError::AccessDenied(refusal.denial.map_or_else(
+                    || format!("User is not authorized to perform: dynamodb:{action}"),
+                    |denial| denial.message(),
+                ))
             })?;
         // Never run a request whose leading keys IAM could not see.
         leading_keys?;

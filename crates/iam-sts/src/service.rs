@@ -16,9 +16,10 @@ use axum::response::Response;
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::{
-    AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, ResourcePolicyDecision,
-    ResourcePolicyError, ResourcePolicyEvaluationRequest, S3PutPresignRequest,
-    ServiceRoleAuthorizationRequest, ServiceRoleCredentials, SigningCredentials,
+    AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, Denial, DenialReason,
+    Refusal, ResourcePolicyDecision, ResourcePolicyError, ResourcePolicyEvaluationRequest,
+    S3PutPresignRequest, ServiceRoleAuthorizationRequest, ServiceRoleCredentials,
+    SigningCredentials,
 };
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
@@ -584,14 +585,24 @@ impl AuthorizationEvaluator for IamStsState {
 
     fn authorize_resource_policy(
         &self,
-        mut request: AuthorizationRequest,
+        request: AuthorizationRequest,
         document: Option<&str>,
         owner_account: &str,
     ) -> Result<(), AuthorizationError> {
-        use crate::policy::{evaluate, Decision, EvalRequest, PolicyDocument};
+        self.authorize_resource_policy_explained(request, document, owner_account)
+            .map_err(|refusal| refusal.error)
+    }
+
+    fn authorize_resource_policy_explained(
+        &self,
+        mut request: AuthorizationRequest,
+        document: Option<&str>,
+        owner_account: &str,
+    ) -> Result<(), Refusal> {
+        use crate::policy::{denial_reason, evaluate, Decision, EvalRequest, PolicyDocument};
         use locallycloud_core::integration::identity::CallerIdentity;
         if request.action.is_empty() || request.resource.is_empty() || owner_account.is_empty() {
-            return Err(AuthorizationError::InvalidRequest);
+            return Err(AuthorizationError::InvalidRequest.into());
         }
         crate::enforcement::strip_principal_attributes(&mut request.context);
         let account = request.request_identity.account_id.clone();
@@ -619,7 +630,7 @@ impl AuthorizationEvaluator for IamStsState {
                 None,
                 "AWSService",
             ),
-            Some(CallerIdentity::Default) => return Err(AuthorizationError::Denied),
+            Some(CallerIdentity::Default) => return Err(AuthorizationError::Denied.into()),
             None => match request.request_identity.access_key_id.as_deref() {
                 Some(key) => {
                     // The current session engine has no inherited user context for these
@@ -630,7 +641,7 @@ impl AuthorizationEvaluator for IamStsState {
                             .resolve(key)
                             .is_some_and(|session| session.role_arn.is_none())
                     {
-                        return Err(AuthorizationError::Denied);
+                        return Err(AuthorizationError::Denied.into());
                     }
                     let caller = self
                         .enforcement
@@ -672,10 +683,28 @@ impl AuthorizationEvaluator for IamStsState {
         } else {
             crate::enforcement::apply_time_attributes(&mut request.context);
         }
+        // AWS explains only same-account denials of a signed, non-delegated caller.
+        let display_arn = request
+            .request_identity
+            .access_key_id
+            .as_deref()
+            .filter(|_| {
+                arn.is_some() && account == owner_account && request.delegated_identity.is_none()
+            })
+            .and_then(|key| self.enforcement.caller_display_arn(&account, key));
         let evaluation = EvalRequest {
             action: request.action,
             resource: request.resource,
             context: request.context,
+        };
+        let refuse = |reason| match &display_arn {
+            Some(principal_arn) => Refusal::denied(Denial {
+                principal_arn: principal_arn.clone(),
+                action: evaluation.action.clone(),
+                resource: evaluation.resource.clone(),
+                reason,
+            }),
+            None => AuthorizationError::Denied.into(),
         };
         let mut resource_allow = false;
         let mut direct_allow = false;
@@ -698,7 +727,9 @@ impl AuthorizationEvaluator for IamStsState {
                     None,
                     &evaluation,
                 ) {
-                    Decision::ExplicitDeny => return Err(AuthorizationError::Denied),
+                    Decision::ExplicitDeny => {
+                        return Err(refuse(DenialReason::ResourceExplicitDeny))
+                    }
                     Decision::Allowed => {
                         resource_allow = true;
                         direct_allow |= direct;
@@ -708,6 +739,14 @@ impl AuthorizationEvaluator for IamStsState {
                 }
             }
         }
+        let identity_reason = caller.as_ref().and_then(|caller| {
+            denial_reason(
+                &caller.identity,
+                caller.boundary.as_deref(),
+                caller.session.as_deref(),
+                &evaluation,
+            )
+        });
         let (identity_allow, limits_allow) = match caller {
             Some(caller) => {
                 let decision = evaluate(
@@ -717,7 +756,9 @@ impl AuthorizationEvaluator for IamStsState {
                     &evaluation,
                 );
                 if decision == Decision::ExplicitDeny {
-                    return Err(AuthorizationError::Denied);
+                    return Err(refuse(
+                        identity_reason.unwrap_or(DenialReason::IdentityExplicitDeny),
+                    ));
                 }
                 let limits_allow = caller.boundary.as_ref().is_none_or(|policies| {
                     evaluate(policies, None, None, &evaluation) == Decision::Allowed
@@ -741,7 +782,9 @@ impl AuthorizationEvaluator for IamStsState {
         if allowed {
             Ok(())
         } else {
-            Err(AuthorizationError::Denied)
+            Err(refuse(
+                identity_reason.unwrap_or(DenialReason::NoIdentityAllow),
+            ))
         }
     }
 
@@ -818,31 +861,40 @@ impl AuthorizationEvaluator for IamStsState {
     }
 
     fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError> {
+        self.authorize_explained(request)
+            .map_err(|refusal| refusal.error)
+    }
+
+    fn authorize_explained(&self, request: AuthorizationRequest) -> Result<(), Refusal> {
+        use crate::enforcement::CheckFailure;
         if request.source_service.is_empty()
             || request.action.is_empty()
             || request.resource.is_empty()
             || request.request_identity.account_id.is_empty()
         {
-            return Err(AuthorizationError::InvalidRequest);
+            return Err(AuthorizationError::InvalidRequest.into());
         }
         if self.mode == EnforcementMode::Strict && request.delegated_identity.is_some() {
             return if self.identity_policy_allows(request) {
                 Ok(())
             } else {
-                Err(AuthorizationError::Denied)
+                Err(AuthorizationError::Denied.into())
             };
         }
         self.enforcement
-            .check_with_context(
+            .check_explained(
                 self.mode,
                 &request.request_identity,
                 &request.action,
                 &request.resource,
                 &request.context,
             )
-            .map_err(|error| match error {
-                IamStsError::AccessDenied(_) => AuthorizationError::Denied,
-                _ => AuthorizationError::Internal,
+            .map_err(|failure| match failure {
+                CheckFailure::Denied(denial) => Refusal::denied(denial),
+                CheckFailure::Error(IamStsError::AccessDenied(_)) => {
+                    AuthorizationError::Denied.into()
+                }
+                CheckFailure::Error(_) => AuthorizationError::Internal.into(),
             })
     }
 
@@ -2458,6 +2510,116 @@ mod tests {
             state.authorize_resource_policy(request, Some(&direct), account),
             Err(AuthorizationError::Denied)
         );
+    }
+
+    #[test]
+    fn same_account_denials_explain_the_deciding_policy_like_aws() {
+        use locallycloud_core::integration::authorization::{Denial, DenialReason};
+        let account = "000000000000";
+        let store = Arc::new(IamStore::new());
+        seed_bootstrap_user(
+            &store,
+            account,
+            BootstrapCredentials {
+                access_key_id: "explain-key".into(),
+                secret_access_key: "secret".into(),
+            },
+        );
+        store.update_user(account, "locallycloud-bootstrap", |user| {
+            user.inline_policies.clear()
+        });
+        let mut state = IamStsState::new(store.clone(), Arc::new(SessionStore::new()));
+        state.mode = EnforcementMode::Strict;
+        let user = format!("arn:aws:iam::{account}:user/locallycloud-bootstrap");
+        let table = format!("arn:aws:dynamodb:us-east-1:{account}:table/Orders");
+        let request = |action: &str, resource: &str| AuthorizationRequest {
+            request_identity: RequestIdentity {
+                account_id: account.into(),
+                access_key_id: Some("explain-key".into()),
+                arn: None,
+            },
+            delegated_identity: None,
+            source_service: "test".into(),
+            action: action.into(),
+            resource: resource.into(),
+            context: BTreeMap::new(),
+        };
+        let denial = |refusal: Refusal| *refusal.denial.expect("same-account denial is explained");
+
+        let implicit = denial(
+            state
+                .authorize_explained(request("dynamodb:GetItem", &table))
+                .unwrap_err(),
+        );
+        assert_eq!(
+            implicit,
+            Denial {
+                principal_arn: user.clone(),
+                action: "dynamodb:GetItem".into(),
+                resource: table.clone(),
+                reason: DenialReason::NoIdentityAllow,
+            }
+        );
+        assert_eq!(
+            implicit.message(),
+            format!("User: {user} is not authorized to perform: dynamodb:GetItem on resource: {table} because no identity-based policy allows the dynamodb:GetItem action")
+        );
+
+        let object = "arn:aws:s3:::bucket/key";
+        let s3 = denial(
+            state
+                .authorize_resource_policy_explained(request("s3:GetObject", object), None, account)
+                .unwrap_err(),
+        );
+        assert_eq!(
+            s3.s3_message(),
+            format!("User: {user} is not authorized to perform: s3:GetObject on resource: \"{object}\" because no identity-based policy allows the s3:GetObject action")
+        );
+        let bucket_deny =
+            r#"{"Statement":{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":"*"}}"#;
+        assert_eq!(
+            denial(
+                state
+                    .authorize_resource_policy_explained(
+                        request("s3:GetObject", object),
+                        Some(bucket_deny),
+                        account
+                    )
+                    .unwrap_err()
+            )
+            .reason,
+            DenialReason::ResourceExplicitDeny
+        );
+        // Cross-account callers receive S3's generic message.
+        assert_eq!(
+            state
+                .authorize_resource_policy_explained(
+                    request("s3:GetObject", object),
+                    None,
+                    "111111111111"
+                )
+                .unwrap_err(),
+            Refusal::from(AuthorizationError::Denied)
+        );
+
+        store.update_user(account, "locallycloud-bootstrap", |user| {
+            user.inline_policies.insert(
+                "deny".into(),
+                r#"{"Statement":[{"Effect":"Allow","Action":"*","Resource":"*"},{"Effect":"Deny","Action":"dynamodb:DeleteTable","Resource":"*"}]}"#.into(),
+            );
+        });
+        let explicit = denial(
+            state
+                .authorize_explained(request("dynamodb:DeleteTable", &table))
+                .unwrap_err(),
+        );
+        assert_eq!(
+            explicit.message(),
+            format!("User: {user} is not authorized to perform: dynamodb:DeleteTable on resource: {table} with an explicit deny in an identity-based policy")
+        );
+        assert!(state
+            .authorize_explained(request("dynamodb:GetItem", &table))
+            .is_ok());
     }
 
     #[test]

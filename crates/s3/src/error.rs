@@ -96,6 +96,9 @@ pub enum S3Error {
     AccessForbidden,
     #[error("Access Denied")]
     AccessDenied,
+    /// A same-account IAM denial with the explanation S3 returns since its enhanced messages.
+    #[error("{0}")]
+    AccessDeniedExplained(String),
     #[error("Legacy SSE-KMS data requires offline migrate-s3-encryption before authorized reads")]
     LegacyKmsMigrationRequired,
     #[error("The specified KMS key is not enabled")]
@@ -155,7 +158,9 @@ impl S3Error {
             S3Error::AuthorizationQueryParametersError => "AuthorizationQueryParametersError",
             S3Error::InvalidTag => "InvalidTag",
             S3Error::AccessForbidden => "AccessForbidden",
-            S3Error::AccessDenied | S3Error::LegacyKmsMigrationRequired => "AccessDenied",
+            S3Error::AccessDenied
+            | S3Error::AccessDeniedExplained(_)
+            | S3Error::LegacyKmsMigrationRequired => "AccessDenied",
             S3Error::KmsDisabled => "KMS.DisabledException",
             S3Error::KmsInvalidState => "KMS.KMSInvalidStateException",
             S3Error::KmsNotFound => "KMS.NotFoundException",
@@ -208,6 +213,7 @@ impl S3Error {
             S3Error::MethodNotAllowed | S3Error::DeleteMarkerVersion(_) => 405,
             S3Error::AccessForbidden
             | S3Error::AccessDenied
+            | S3Error::AccessDeniedExplained(_)
             | S3Error::LegacyKmsMigrationRequired => 403,
             S3Error::NotImplemented(_) => 501,
             S3Error::InternalError => 500,

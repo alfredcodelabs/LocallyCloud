@@ -1046,7 +1046,7 @@ impl S3Handler {
             }
         }
         evaluator
-            .authorize_resource_policy(
+            .authorize_resource_policy_explained(
                 AuthorizationRequest {
                     request_identity: identity,
                     delegated_identity: delegated,
@@ -1058,7 +1058,10 @@ impl S3Handler {
                 policy.as_deref(),
                 &owner,
             )
-            .map_err(|_| S3Error::AccessDenied)?;
+            .map_err(|refusal| match refusal.denial {
+                Some(denial) => S3Error::AccessDeniedExplained(denial.s3_message()),
+                None => S3Error::AccessDenied,
+            })?;
         if owner != req.account_id
             && matches!(
                 action,
