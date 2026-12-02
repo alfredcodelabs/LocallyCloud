@@ -9,7 +9,6 @@ use serde_json::{Map, Value};
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::InternalDispatcher;
-use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
 use crate::error::{EventsError, PipesError, SchedulerError};
@@ -459,22 +458,6 @@ mod query_tests {
     }
 }
 
-fn ensure_dispatcher(registry: &Arc<ServiceRegistry>) {
-    if registry.internal_dispatcher().is_none() {
-        let dispatcher = Arc::new(InternalDispatcher::new_shared(
-            registry,
-            ProxyConfig {
-                backend_url: "http://127.0.0.1:1".into(),
-                upstream_timeout: Duration::from_secs(2),
-            },
-            LegacyHealth::new(false),
-            "us-east-1".into(),
-            "000000000000".into(),
-        ));
-        registry.set_internal_dispatcher(dispatcher);
-    }
-}
-
 fn register_services(registry: &Arc<ServiceRegistry>, services: Arc<Services>) {
     registry.register_native(
         ServiceName::new("events"),
@@ -497,7 +480,7 @@ pub fn register(registry: &Arc<ServiceRegistry>) {
     register_with_clock(registry, Arc::new(SystemClock));
 }
 pub fn register_with_clock(registry: &Arc<ServiceRegistry>, clock: Arc<dyn Clock>) {
-    ensure_dispatcher(registry);
+    InternalDispatcher::ensure_standalone(registry);
     let services = Arc::new(Services::new(Arc::downgrade(registry), clock));
     register_services(registry, services);
 }
@@ -507,7 +490,7 @@ pub fn register_with_config(
 ) -> Result<(), String> {
     config.validate()?;
     let http = Arc::new(CurlHttpClient::with_config(&config, &[])?);
-    ensure_dispatcher(registry);
+    InternalDispatcher::ensure_standalone(registry);
     let mut store = EbStore::new();
     store.retry_second = Some(config.retry_second());
     store.config = config;
@@ -569,7 +552,7 @@ pub fn register_with_state_config_and_network(
 ) -> Result<(), String> {
     config.validate()?;
     let http = Arc::new(CurlHttpClient::with_config(&config, listeners)?);
-    ensure_dispatcher(registry);
+    InternalDispatcher::ensure_standalone(registry);
     let mut store = EbStore::with_state(state)?;
     store.retry_second = Some(config.retry_second());
     store.config = config;

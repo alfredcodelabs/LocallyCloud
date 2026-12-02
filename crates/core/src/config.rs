@@ -142,8 +142,8 @@ const DEFAULT_HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
 const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
 /// Settings that no longer change behavior: compute selection was removed with Firecracker.
 const RETIRED_SETTINGS: &[&str] = &["LOCALLYCLOUD_RUNTIME", "LOCALSTACK_RUNTIME"];
-const DEFAULT_ACCOUNT_ID: &str = "000000000000";
-const DEFAULT_REGION: &str = "us-east-1";
+pub(crate) const DEFAULT_ACCOUNT_ID: &str = "000000000000";
+pub(crate) const DEFAULT_REGION: &str = "us-east-1";
 
 impl LocallyCloudConfig {
     /// Resolve configuration from the process environment.

@@ -35,6 +35,24 @@ pub enum IamStsError {
 }
 
 impl IamStsError {
+    pub(crate) fn unresolvable_access_key() -> Self {
+        IamStsError::AccessDenied("request has no resolvable access key".into())
+    }
+
+    pub(crate) fn session_requires_mfa() -> Self {
+        IamStsError::AccessDenied(
+            "session credentials cannot perform this IAM/STS operation without supported MFA context"
+                .into(),
+        )
+    }
+
+    /// A policy denial whose caller ARN cannot be shown.
+    pub(crate) fn unexplained_denial(action: &str, resource: &str) -> Self {
+        IamStsError::AccessDenied(format!(
+            "User is not authorized to perform: {action} on resource: {resource}"
+        ))
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             IamStsError::InternalFailure(_) => "InternalFailure",

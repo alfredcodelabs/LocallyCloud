@@ -6,6 +6,7 @@
 
 use axum::body::Body;
 use axum::response::Response;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::observability::log_service_error;
 
 use crate::xml::escape;
@@ -111,6 +112,16 @@ pub enum S3Error {
     NotImplemented(String),
     #[error("We encountered an internal error. Please try again.")]
     InternalError,
+}
+
+/// S3 explains same-account IAM denials; other refusals stay the generic `Access Denied`.
+impl From<Refusal> for S3Error {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => S3Error::AccessDeniedExplained(denial.s3_message()),
+            None => S3Error::AccessDenied,
+        }
+    }
 }
 
 impl S3Error {

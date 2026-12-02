@@ -866,7 +866,6 @@ impl AuthorizationEvaluator for IamStsState {
     }
 
     fn authorize_explained(&self, request: AuthorizationRequest) -> Result<(), Refusal> {
-        use crate::enforcement::CheckFailure;
         if request.source_service.is_empty()
             || request.action.is_empty()
             || request.resource.is_empty()
@@ -889,13 +888,7 @@ impl AuthorizationEvaluator for IamStsState {
                 &request.resource,
                 &request.context,
             )
-            .map_err(|failure| match failure {
-                CheckFailure::Denied(denial) => Refusal::denied(denial),
-                CheckFailure::Error(IamStsError::AccessDenied(_)) => {
-                    AuthorizationError::Denied.into()
-                }
-                CheckFailure::Error(_) => AuthorizationError::Internal.into(),
-            })
+            .map_err(Refusal::from)
     }
 
     fn authorize_service_role(

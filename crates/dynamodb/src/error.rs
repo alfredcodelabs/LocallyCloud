@@ -5,6 +5,7 @@
 //! additionally serializes ordered `CancellationReasons`.
 
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::observability::log_service_error;
 use locallycloud_core::registry::AwsProtocol;
 
@@ -72,6 +73,14 @@ impl CancellationReason {
 }
 
 impl DdbError {
+    /// IAM refused `dynamodb:<action>`; delegated callers carry no AWS explanation.
+    pub(crate) fn denied(action: &str, refusal: Refusal) -> Self {
+        DdbError::AccessDenied(refusal.denial.map_or_else(
+            || format!("User is not authorized to perform: dynamodb:{action}"),
+            |denial| denial.message(),
+        ))
+    }
+
     fn exception(&self) -> &'static str {
         match self {
             DdbError::AccessDenied(_) => "AccessDeniedException",

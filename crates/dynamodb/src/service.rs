@@ -273,12 +273,7 @@ pub(crate) async fn authorize(
                 resource,
                 context,
             })
-            .map_err(|refusal| {
-                DdbError::AccessDenied(refusal.denial.map_or_else(
-                    || format!("User is not authorized to perform: dynamodb:{action}"),
-                    |denial| denial.message(),
-                ))
-            })?;
+            .map_err(|refusal| DdbError::denied(&action, refusal))?;
         // Never run a request whose leading keys IAM could not see.
         leading_keys?;
     }

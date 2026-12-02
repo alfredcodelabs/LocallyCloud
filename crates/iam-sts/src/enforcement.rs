@@ -17,7 +17,7 @@ use locallycloud_core::integration::RequestIdentity;
 
 use crate::error::IamStsError;
 use crate::policy::{denial_reason, evaluate, Decision, EvalRequest, PolicyDocument};
-use locallycloud_core::integration::authorization::Denial;
+use locallycloud_core::integration::authorization::{AuthorizationError, Denial, Refusal};
 
 /// Why `check_explained` refused a request.
 pub(crate) enum CheckFailure {
@@ -28,6 +28,17 @@ pub(crate) enum CheckFailure {
 impl From<IamStsError> for CheckFailure {
     fn from(error: IamStsError) -> Self {
         Self::Error(error)
+    }
+}
+
+/// Other services receive policy denials explained and IAM's own refusals as plain denials.
+impl From<CheckFailure> for Refusal {
+    fn from(failure: CheckFailure) -> Self {
+        match failure {
+            CheckFailure::Denied(denial) => Refusal::denied(denial),
+            CheckFailure::Error(IamStsError::AccessDenied(_)) => AuthorizationError::Denied.into(),
+            CheckFailure::Error(_) => AuthorizationError::Internal.into(),
+        }
     }
 }
 use crate::store::IamStore;
@@ -231,9 +242,10 @@ impl EnforcementFilter {
         if mode == EnforcementMode::Permissive {
             return Ok(());
         }
-        let access_key_id = identity.access_key_id.as_deref().ok_or_else(|| {
-            IamStsError::AccessDenied("request has no resolvable access key".into())
-        })?;
+        let access_key_id = identity
+            .access_key_id
+            .as_deref()
+            .ok_or_else(IamStsError::unresolvable_access_key)?;
         if self
             .sessions
             .resolve(access_key_id)
@@ -242,7 +254,7 @@ impl EnforcementFilter {
                 || (action.starts_with("sts:")
                     && !matches!(action, "sts:AssumeRole" | "sts:GetCallerIdentity")))
         {
-            return Err(IamStsError::AccessDenied("session credentials cannot perform this IAM/STS operation without supported MFA context".into()).into());
+            return Err(IamStsError::session_requires_mfa().into());
         }
         let caller = self.resolve_caller(&identity.account_id, access_key_id)?;
         let mut context = context.clone();
@@ -267,10 +279,7 @@ impl EnforcementFilter {
                 resource: resource.to_string(),
                 reason,
             })),
-            None => Err(IamStsError::AccessDenied(format!(
-                "User is not authorized to perform: {action} on resource: {resource}"
-            ))
-            .into()),
+            None => Err(IamStsError::unexplained_denial(action, resource).into()),
         }
     }
 

@@ -11,7 +11,6 @@ use serde_json::Value;
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::InternalDispatcher;
-use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
 use crate::authorization;
@@ -226,24 +225,8 @@ fn json_response(value: Value) -> Response {
 }
 
 /// Register Step Functions (`states`) as a `Native` JSON 1.0 service.
-fn ensure_dispatcher(registry: &Arc<ServiceRegistry>) {
-    if registry.internal_dispatcher().is_none() {
-        let dispatcher = Arc::new(InternalDispatcher::new_shared(
-            registry,
-            ProxyConfig {
-                backend_url: "http://127.0.0.1:1".into(),
-                upstream_timeout: std::time::Duration::from_secs(2),
-            },
-            LegacyHealth::new(false),
-            "us-east-1".into(),
-            "000000000000".into(),
-        ));
-        registry.set_internal_dispatcher(dispatcher);
-    }
-}
-
 pub fn register(registry: &Arc<ServiceRegistry>) {
-    ensure_dispatcher(registry);
+    InternalDispatcher::ensure_standalone(registry);
     register_handler(registry, SfnHandler::new(Arc::downgrade(registry)));
 }
 
@@ -252,7 +235,7 @@ pub fn register_with_config(
     config: crate::StepFunctionsConfig,
 ) -> Result<(), String> {
     let store = Arc::new(SfnStore::with_config(config)?);
-    ensure_dispatcher(registry);
+    InternalDispatcher::ensure_standalone(registry);
     register_handler(
         registry,
         SfnHandler {
@@ -280,7 +263,7 @@ pub fn register_with_state_and_config(
         locallycloud_state::StateCipher::from_env().map_err(|e| e.to_string())?,
         config,
     )?;
-    ensure_dispatcher(registry);
+    InternalDispatcher::ensure_standalone(registry);
     register_handler(
         registry,
         SfnHandler {

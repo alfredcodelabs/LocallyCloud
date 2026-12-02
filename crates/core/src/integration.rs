@@ -27,6 +27,10 @@ use crate::router::{
     RouteDisposition, RouteInput,
 };
 
+/// Standalone registrations have no fallback backend; this address refuses connections.
+const STANDALONE_BACKEND_URL: &str = "http://127.0.0.1:1";
+const STANDALONE_UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub mod arn;
 pub mod authorization;
 pub mod correlation;
@@ -127,6 +131,24 @@ impl InternalDispatcher {
             meter: None,
             kms_blocking_slots: Arc::new(Semaphore::new(32)),
         }
+    }
+
+    /// Install a dispatcher with the documented defaults when a service is registered
+    /// without the server; the server replaces it with the resolved configuration.
+    pub fn ensure_standalone(registry: &Arc<ServiceRegistry>) {
+        if registry.internal_dispatcher().is_some() {
+            return;
+        }
+        registry.set_internal_dispatcher(Arc::new(Self::new_shared(
+            registry,
+            ProxyConfig {
+                backend_url: STANDALONE_BACKEND_URL.into(),
+                upstream_timeout: STANDALONE_UPSTREAM_TIMEOUT,
+            },
+            LegacyHealth::new(false),
+            crate::config::DEFAULT_REGION.into(),
+            crate::config::DEFAULT_ACCOUNT_ID.into(),
+        )));
     }
 
     /// Configure the advertised endpoint host used by native wire-protocol addressing.
