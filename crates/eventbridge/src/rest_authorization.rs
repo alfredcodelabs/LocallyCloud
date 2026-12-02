@@ -5,7 +5,7 @@ use std::sync::Weak;
 
 use locallycloud_core::handler::ServiceRequest;
 use locallycloud_core::integration::authorization::{
-    AuthorizationRequest, ServiceRoleAuthorizationRequest,
+    AuthorizationError, AuthorizationRequest, Refusal, ServiceRoleAuthorizationRequest,
 };
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
@@ -18,8 +18,8 @@ pub(super) fn check(
     operation: &str,
     path_value: Option<&str>,
     body: &Value,
-) -> Result<(), ()> {
-    let registry = registry.upgrade().ok_or(())?;
+) -> Result<(), Refusal> {
+    let registry = registry.upgrade().ok_or(AuthorizationError::Denied)?;
     let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
         return Ok(());
     };
@@ -36,14 +36,14 @@ pub(super) fn check(
             .get("x-locallycloud-verified-external-sigv4")
             .is_none_or(|value| value != "1")
     {
-        return Err(());
+        return Err(AuthorizationError::Denied.into());
     }
     let key = request
         .headers
         .get(http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(RequestIdentity::access_key_from_authorization)
-        .ok_or(())?;
+        .ok_or(AuthorizationError::Denied)?;
     let identity = RequestIdentity {
         account_id: request.account_id.clone(),
         access_key_id: Some(key),
@@ -53,16 +53,14 @@ pub(super) fn check(
         context.extend(
             locallycloud_core::integration::request_context::verified_request_context(request),
         );
-        evaluator
-            .authorize(AuthorizationRequest {
-                request_identity: identity.clone(),
-                delegated_identity: locallycloud_core::integration::identity::trusted_role(request),
-                source_service: service.into(),
-                action: action.into(),
-                resource,
-                context,
-            })
-            .map_err(|_| ())
+        evaluator.authorize_explained(AuthorizationRequest {
+            request_identity: identity.clone(),
+            delegated_identity: locallycloud_core::integration::identity::trusted_role(request),
+            source_service: service.into(),
+            action: action.into(),
+            resource,
+            context,
+        })
     };
     let name = path_value.filter(|value| !value.is_empty());
     let resource = match service {
@@ -75,13 +73,13 @@ pub(super) fn check(
             | "UntagResource"
             | "ListTagsForResource" => {
                 if operation.ends_with("Resource") {
-                    name.ok_or(())?.into()
+                    name.ok_or(AuthorizationError::Denied)?.into()
                 } else {
                     format!(
                         "arn:aws:scheduler:{}:{}:schedule-group/{}",
                         request.region,
                         request.account_id,
-                        name.ok_or(())?
+                        name.ok_or(AuthorizationError::Denied)?
                     )
                 }
             }
@@ -95,24 +93,26 @@ pub(super) fn check(
                     "arn:aws:scheduler:{}:{}:schedule/{group}/{}",
                     request.region,
                     request.account_id,
-                    name.ok_or(())?
+                    name.ok_or(AuthorizationError::Denied)?
                 )
             }
-            _ => return Err(()),
+            _ => return Err(AuthorizationError::Denied.into()),
         },
         "pipes" => match operation {
             "ListPipes" => "*".into(),
-            "TagResource" | "UntagResource" | "ListTagsForResource" => name.ok_or(())?.into(),
+            "TagResource" | "UntagResource" | "ListTagsForResource" => {
+                name.ok_or(AuthorizationError::Denied)?.into()
+            }
             "CreatePipe" | "DescribePipe" | "UpdatePipe" | "DeletePipe" | "StartPipe"
             | "StopPipe" => format!(
                 "arn:aws:pipes:{}:{}:pipe/{}",
                 request.region,
                 request.account_id,
-                name.ok_or(())?
+                name.ok_or(AuthorizationError::Denied)?
             ),
-            _ => return Err(()),
+            _ => return Err(AuthorizationError::Denied.into()),
         },
-        _ => return Err(()),
+        _ => return Err(AuthorizationError::Denied.into()),
     };
     authorize(
         &format!("{service}:{operation}"),
@@ -126,7 +126,7 @@ pub(super) fn check(
                 "arn:aws:scheduler:{}:{}:schedule/{}/*",
                 request.region,
                 request.account_id,
-                name.ok_or(())?
+                name.ok_or(AuthorizationError::Denied)?
             ),
             BTreeMap::new(),
         )?;
@@ -179,7 +179,7 @@ pub(super) fn check(
                 action: "iam:PassRole".into(),
                 resource: role.into(),
             })
-            .map_err(|_| ())?;
+            .map_err(Refusal::from)?;
     }
     Ok(())
 }

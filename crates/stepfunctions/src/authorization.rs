@@ -248,8 +248,8 @@ fn authorize_with_context(
         let mut tagging = authorization.clone();
         tagging.action = "states:TagResource".into();
         evaluator
-            .authorize(tagging)
-            .map_err(|_| SfnError::AccessDenied)?;
+            .authorize_explained(tagging)
+            .map_err(SfnError::from)?;
     }
     if matches!(op, "CreateStateMachine" | "UpdateStateMachine")
         && body.get("publish").and_then(Value::as_bool) == Some(true)
@@ -257,12 +257,12 @@ fn authorize_with_context(
         let mut publication = authorization.clone();
         publication.action = "states:PublishStateMachineVersion".into();
         evaluator
-            .authorize(publication)
-            .map_err(|_| SfnError::AccessDenied)?;
+            .authorize_explained(publication)
+            .map_err(SfnError::from)?;
     }
     evaluator
-        .authorize(authorization)
-        .map_err(|_| SfnError::AccessDenied)
+        .authorize_explained(authorization)
+        .map_err(SfnError::from)
 }
 
 pub fn authorize_role_assignment(

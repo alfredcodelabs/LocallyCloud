@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::response::Response;
 use http::{Method, StatusCode};
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::authorization::{AuthorizationRequest, Refusal};
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 use locallycloud_state::StateDb;
@@ -32,22 +32,31 @@ pub(crate) enum SchemasError {
     NotFound(String),
     Conflict(String),
     Internal(String),
-    AccessDenied,
+    AccessDenied(String),
+}
+
+const UNEXPLAINED_DENIAL: &str = "User is not authorized to perform this operation";
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for SchemasError {
+    fn from(refusal: Refusal) -> Self {
+        Self::AccessDenied(refusal.message_or(UNEXPLAINED_DENIAL))
+    }
 }
 
 pub(crate) type SchemaResult = Result<(StatusCode, Value), SchemasError>;
 
 impl SchemasError {
+    fn unexplained_denial() -> Self {
+        Self::AccessDenied(UNEXPLAINED_DENIAL.into())
+    }
+
     fn response(self, request_id: &str) -> Response {
         let (status, code, message) = match self {
             Self::Validation(m) => (StatusCode::BAD_REQUEST, "BadRequestException", m),
             Self::NotFound(m) => (StatusCode::NOT_FOUND, "NotFoundException", m),
             Self::Conflict(m) => (StatusCode::CONFLICT, "ConflictException", m),
-            Self::AccessDenied => (
-                StatusCode::FORBIDDEN,
-                "ForbiddenException",
-                "User is not authorized to perform this operation".into(),
-            ),
+            Self::AccessDenied(m) => (StatusCode::FORBIDDEN, "ForbiddenException", m),
             Self::Internal(m) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "InternalServerErrorException",
@@ -167,7 +176,10 @@ impl NativeHandler for SchemasService {
 
 impl SchemasService {
     fn authorize(&self, request: &ServiceRequest, parts: &[&str]) -> Result<(), SchemasError> {
-        let registry = self.registry.upgrade().ok_or(SchemasError::AccessDenied)?;
+        let registry = self
+            .registry
+            .upgrade()
+            .ok_or_else(SchemasError::unexplained_denial)?;
         let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
             return Ok(());
         };
@@ -190,16 +202,16 @@ impl SchemasService {
             .get("x-locallycloud-verified-external-sigv4")
             .is_none_or(|value| value != "1")
         {
-            return Err(SchemasError::AccessDenied);
+            return Err(SchemasError::unexplained_denial());
         }
         let access_key_id = request
             .headers
             .get(http::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(RequestIdentity::access_key_from_authorization)
-            .ok_or(SchemasError::AccessDenied)?;
+            .ok_or_else(SchemasError::unexplained_denial)?;
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: RequestIdentity {
                     account_id: request.account_id.clone(),
                     access_key_id: Some(access_key_id),
@@ -211,7 +223,7 @@ impl SchemasService {
                 resource,
                 context: BTreeMap::new(),
             })
-            .map_err(|_| SchemasError::AccessDenied)
+            .map_err(SchemasError::from)
     }
 
     // Action/resource pairs follow the AWS EventBridge Schemas IAM reference.
@@ -928,7 +940,11 @@ mod tests {
                 500,
                 "InternalServerErrorException",
             ),
-            (SchemasError::AccessDenied, 403, "ForbiddenException"),
+            (
+                SchemasError::unexplained_denial(),
+                403,
+                "ForbiddenException",
+            ),
         ] {
             let response = error.response("owned-schema-request");
             assert_eq!(response.status(), status);

@@ -208,21 +208,20 @@ impl NativeHandler for SnsHandler {
                     .unwrap_or_default(),
                 _ => "*".into(),
             };
-            if locallycloud_core::integration::authorization::authorize_native_read(
-                &self.registry,
-                &request,
-                "sns",
-                &format!("sns:{op}"),
-                &resource,
-            )
-            .is_err()
+            if let Err(refusal) =
+                locallycloud_core::integration::authorization::authorize_native_read_explained(
+                    &self.registry,
+                    &request,
+                    "sns",
+                    &format!("sns:{op}"),
+                    &resource,
+                )
             {
-                return SnsError::AuthorizationError("Not authorized to read SNS resources".into())
-                    .into_response_for_operation(
-                        protocol.aws(),
-                        &request.request_id,
-                        diagnostic_operation,
-                    );
+                return SnsError::from(refusal).into_response_for_operation(
+                    protocol.aws(),
+                    &request.request_id,
+                    diagnostic_operation,
+                );
             }
         }
         let ctx = Ctx {

@@ -22,9 +22,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
         .headers
         .get("x-locallycloud-verified-internal-scope")
         .is_some_and(|v| v == "1");
-    let denied = || {
-        LambdaError::AccessDenied("User is not authorized to perform this Lambda operation".into())
-    };
+    let denied = LambdaError::unexplained_denial;
     let external = req
         .headers
         .get("x-locallycloud-verified-external-sigv4")
@@ -115,7 +113,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
     };
     let authorize = |action: &str, resource: String, context: BTreeMap<String, Vec<String>>| {
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: identity.clone(),
                 delegated_identity: delegated_identity.clone(),
                 source_service: "lambda".into(),
@@ -123,7 +121,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
                 resource,
                 context,
             })
-            .map_err(|_| denied())
+            .map_err(LambdaError::from)
     };
     context.insert("aws:requestedregion".into(), vec![req.region.clone()]);
     if action == "CreateEventSourceMapping" || action == "TagResource" {
@@ -206,7 +204,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
             }
         }
         evaluator
-            .authorize_resource_policy(
+            .authorize_resource_policy_explained(
                 AuthorizationRequest {
                     request_identity: identity.clone(),
                     delegated_identity: delegated_identity.clone(),
@@ -218,7 +216,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
                 document.as_deref(),
                 &req.account_id,
             )
-            .map_err(|_| denied())?;
+            .map_err(LambdaError::from)?;
     } else {
         if matches!(
             delegated_identity,

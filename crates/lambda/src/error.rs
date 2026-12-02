@@ -1,6 +1,7 @@
 //! Lambda control-plane errors mapped to the AWS REST-JSON error shape.
 
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::registry::AwsProtocol;
 
 /// A Lambda API error. Rendered as REST-JSON (`{"Message": ...}` body +
@@ -33,7 +34,20 @@ pub enum LambdaError {
     NotImplemented(String),
 }
 
+const UNEXPLAINED_DENIAL: &str = "User is not authorized to perform this Lambda operation";
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for LambdaError {
+    fn from(refusal: Refusal) -> Self {
+        LambdaError::AccessDenied(refusal.message_or(UNEXPLAINED_DENIAL))
+    }
+}
+
 impl LambdaError {
+    pub(crate) fn unexplained_denial() -> Self {
+        LambdaError::AccessDenied(UNEXPLAINED_DENIAL.into())
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             LambdaError::AccessDenied(_) => "AccessDeniedException",

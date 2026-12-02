@@ -1,6 +1,12 @@
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 
-#[derive(Debug, Clone, Copy)]
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "The caller is not authorized to use this key";
+/// KMS reports AccessDeniedException with HTTP 400.
+const ACCESS_DENIED_STATUS: u16 = 400;
+
+#[derive(Debug, Clone)]
 pub(crate) enum KmsError {
     Serialization,
     Validation,
@@ -15,12 +21,24 @@ pub(crate) enum KmsError {
     Disabled,
     InvalidCiphertext,
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    AccessDeniedExplained(String),
     PolicyLockout,
     Unsupported,
     Internal,
     MissingMasterKey,
     InvalidMasterKey,
     StoredKeyUnavailable,
+}
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for KmsError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => KmsError::AccessDeniedExplained(denial.message()),
+            None => KmsError::AccessDenied,
+        }
+    }
 }
 
 impl KmsError {
@@ -92,11 +110,10 @@ impl KmsError {
                 "The new key policy will not allow you to update the key policy in the future",
                 400,
             ),
-            Self::AccessDenied => (
-                "AccessDeniedException",
-                "The caller is not authorized to use this key",
-                400,
-            ),
+            Self::AccessDenied => (ACCESS_DENIED, UNEXPLAINED_DENIAL, ACCESS_DENIED_STATUS),
+            Self::AccessDeniedExplained(message) => {
+                return AwsError::new(ACCESS_DENIED, message, ACCESS_DENIED_STATUS);
+            }
             Self::Unsupported => (
                 "UnsupportedOperationException",
                 "This KMS operation or parameter is not supported by this milestone",

@@ -165,20 +165,15 @@ impl NativeHandler for SchedulerHandler {
             }
         };
         merge_query(&mut body, request.uri.query());
-        if rest_authorization::check(
+        if let Err(refusal) = rest_authorization::check(
             &self.0.registry,
             &request,
             "scheduler",
             operation,
             path_value.as_deref(),
             &body,
-        )
-        .is_err()
-        {
-            return SchedulerError::AccessDenied(
-                "User is not authorized to perform this Scheduler operation".into(),
-            )
-            .into_response(&request.request_id, None);
+        ) {
+            return SchedulerError::from(refusal).into_response(&request.request_id, None);
         }
         // A disconnected client must not cancel an in-flight SQLite commit.
         let services = self.0.clone();
@@ -221,20 +216,15 @@ impl NativeHandler for PipesHandler {
             }
         };
         merge_query(&mut body, request.uri.query());
-        if rest_authorization::check(
+        if let Err(refusal) = rest_authorization::check(
             &self.0.registry,
             &request,
             "pipes",
             operation,
             path_value.as_deref(),
             &body,
-        )
-        .is_err()
-        {
-            return PipesError::AccessDenied(
-                "User is not authorized to perform this Pipes operation".into(),
-            )
-            .into_response(&request.request_id, None);
+        ) {
+            return PipesError::from(refusal).into_response(&request.request_id, None);
         }
         match self
             .0

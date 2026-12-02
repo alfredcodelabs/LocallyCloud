@@ -190,7 +190,7 @@ impl KmsService {
             .upgrade()
             .and_then(|registry| registry.internal_dispatcher())
             .ok_or(KmsError::AccessDenied)?
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: request_identity(request),
                 delegated_identity: trusted_role(request),
                 source_service: "kms".into(),
@@ -198,7 +198,7 @@ impl KmsService {
                 resource,
                 context: verified_request_context(request),
             })
-            .map_err(|_| KmsError::AccessDenied)
+            .map_err(KmsError::from)
     }
 
     fn authorize_key_operation(
@@ -567,7 +567,9 @@ fn map_internal_error(error: KmsError) -> KmsInternalError {
         KmsError::InvalidState => KmsInternalError::InvalidState,
         KmsError::Disabled => KmsInternalError::Disabled,
         KmsError::InvalidCiphertext => KmsInternalError::InvalidCiphertext,
-        KmsError::AccessDenied => KmsInternalError::AccessDenied,
+        KmsError::AccessDenied | KmsError::AccessDeniedExplained(_) => {
+            KmsInternalError::AccessDenied
+        }
         KmsError::Internal
         | KmsError::MissingMasterKey
         | KmsError::InvalidMasterKey

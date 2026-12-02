@@ -15,10 +15,6 @@ use serde_json::Value;
 
 use crate::error::EventsError;
 
-fn denied() -> EventsError {
-    EventsError::AccessDenied("User is not authorized to perform this EventBridge operation".into())
-}
-
 fn required<'a>(body: &'a Value, key: &str) -> Result<&'a str, EventsError> {
     body.get(key)
         .and_then(Value::as_str)
@@ -83,16 +79,16 @@ fn verified_s3_source<'a>(
         .headers
         .get("x-locallycloud-source-arn")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(denied)?;
+        .ok_or_else(EventsError::unexplained_denial)?;
     let owner = req
         .headers
         .get("x-locallycloud-source-account")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(denied)?;
+        .ok_or_else(EventsError::unexplained_denial)?;
     let bucket = source
         .strip_prefix("arn:aws:s3:::")
         .filter(|bucket| !bucket.is_empty() && !bucket.contains(['/', ':', '*', '?']))
-        .ok_or_else(denied)?;
+        .ok_or_else(EventsError::unexplained_denial)?;
     let selected = entry
         .get("EventBusName")
         .and_then(Value::as_str)
@@ -109,7 +105,7 @@ fn verified_s3_source<'a>(
             })
         || bucket.len() > 63
     {
-        return Err(denied());
+        return Err(EventsError::unexplained_denial());
     }
     Ok((source, owner))
 }
@@ -123,7 +119,7 @@ pub(super) async fn check(
 ) -> Result<crate::events::ProducerScope, EventsError> {
     let producer = if is_s3_producer(req) {
         if operation != "PutEvents" {
-            return Err(denied());
+            return Err(EventsError::unexplained_denial());
         }
         for entry in crate::events::event_entries(body)? {
             verified_s3_source(req, entry)?;
@@ -133,7 +129,7 @@ pub(super) async fn check(
         crate::events::ProducerScope::Untrusted
     };
     let Some(registry) = registry.upgrade() else {
-        return Err(denied());
+        return Err(EventsError::unexplained_denial());
     };
     let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
         return Ok(producer);
@@ -144,7 +140,7 @@ pub(super) async fn check(
     let internal_s3 = matches!(producer, crate::events::ProducerScope::S3);
     let (identity, delegated_identity) = if internal_s3 {
         if operation != "PutEvents" {
-            return Err(denied());
+            return Err(EventsError::unexplained_denial());
         }
         (
             RequestIdentity {
@@ -157,7 +153,7 @@ pub(super) async fn check(
             }),
         )
     } else {
-        verified_caller(evaluator.as_ref(), req).map_err(|_| denied())?
+        verified_caller(evaluator.as_ref(), req).map_err(|_| EventsError::unexplained_denial())?
     };
     let authorize_action = |action: &str,
                             resource: String,
@@ -165,7 +161,7 @@ pub(super) async fn check(
         context
             .extend(locallycloud_core::integration::request_context::verified_request_context(req));
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: identity.clone(),
                 delegated_identity: delegated_identity.clone(),
                 source_service: "events".into(),
@@ -173,7 +169,7 @@ pub(super) async fn check(
                 resource,
                 context,
             })
-            .map_err(|_| denied())
+            .map_err(EventsError::from)
     };
     let authorize = |resource: String, context: BTreeMap<String, Vec<String>>| {
         authorize_action(&format!("events:{operation}"), resource, context)
@@ -205,7 +201,7 @@ pub(super) async fn check(
                 .and_then(Value::as_str)
                 .is_some_and(|name| name.starts_with("arn:") && name != resource)
             {
-                return Err(denied());
+                return Err(EventsError::unexplained_denial());
             }
             let scope = store.scope(&req.account_id, &req.region).await;
             let mut policy = scope
@@ -225,17 +221,21 @@ pub(super) async fn check(
                     "Condition":{"ArnEquals":{"aws:SourceArn":source},"StringEquals":{"aws:SourceAccount":owner,"events:source":"aws.s3"}}});
                 let document =
                     policy.get_or_insert_with(|| json!({"Version":"2012-10-17","Statement":[]}));
-                let object = document.as_object_mut().ok_or_else(denied)?;
-                let statements = object.get_mut("Statement").ok_or_else(denied)?;
+                let object = document
+                    .as_object_mut()
+                    .ok_or_else(EventsError::unexplained_denial)?;
+                let statements = object
+                    .get_mut("Statement")
+                    .ok_or_else(EventsError::unexplained_denial)?;
                 match statements {
                     Value::Array(statements) => statements.push(grant),
                     Value::Object(_) => *statements = Value::Array(vec![statements.clone(), grant]),
-                    _ => return Err(denied()),
+                    _ => return Err(EventsError::unexplained_denial()),
                 }
             }
             let document = policy.as_ref().map(Value::to_string);
             evaluator
-                .authorize_resource_policy(
+                .authorize_resource_policy_explained(
                     AuthorizationRequest {
                         request_identity: identity.clone(),
                         delegated_identity: delegated_identity.clone(),
@@ -247,7 +247,7 @@ pub(super) async fn check(
                     document.as_deref(),
                     &req.account_id,
                 )
-                .map_err(|_| denied())?;
+                .map_err(EventsError::from)?;
         }
         return Ok(producer);
     }
@@ -313,7 +313,7 @@ pub(super) async fn check(
         | "ListConnections"
         | "ListApiDestinations"
         | "TestEventPattern" => "*".into(),
-        _ => return Err(denied()),
+        _ => return Err(EventsError::unexplained_denial()),
     };
     authorize(resource, BTreeMap::new())?;
     if matches!(operation, "CreateEventBus" | "PutRule")
@@ -349,7 +349,7 @@ pub(super) async fn check(
 
                     resource: role.into(),
                 })
-                .map_err(|_| denied())?;
+                .map_err(|_| EventsError::unexplained_denial())?;
         }
     }
     if operation == "PutTargets" {
@@ -375,7 +375,7 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
 
                         resource: role.into(),
                     })
-                    .map_err(|_| denied())?;
+                    .map_err(|_| EventsError::unexplained_denial())?;
             }
         }
     }

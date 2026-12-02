@@ -338,7 +338,7 @@ impl SqsHandler {
                 None
             };
             return evaluator
-                .authorize_resource_policy(
+                .authorize_resource_policy_explained(
                     AuthorizationRequest {
                         request_identity: RequestIdentity {
                             account_id: request.account_id.clone(),
@@ -359,7 +359,7 @@ impl SqsHandler {
                     arn.as_ref()
                         .map_or(request.account_id.as_str(), |queue| queue.account.as_str()),
                 )
-                .map_err(|_| SqsError::AccessDenied);
+                .map_err(SqsError::from);
         }
         let same_account_iam = arn.as_ref().is_some_and(|queue| {
             if external || internal {

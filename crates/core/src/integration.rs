@@ -169,6 +169,15 @@ impl InternalDispatcher {
         &self,
         request: authorization::AuthorizationRequest,
     ) -> Result<(), authorization::AuthorizationError> {
+        self.authorize_explained(request)
+            .map_err(|refusal| refusal.error)
+    }
+
+    /// `authorize`, explaining an IAM denial the way AWS reports it.
+    pub fn authorize_explained(
+        &self,
+        request: authorization::AuthorizationRequest,
+    ) -> Result<(), authorization::Refusal> {
         let registry = self
             .registry
             .upgrade()
@@ -176,7 +185,7 @@ impl InternalDispatcher {
         let evaluator = registry
             .authorization_evaluator(&ServiceName::new("iam"))
             .ok_or(authorization::AuthorizationError::Unavailable)?;
-        evaluator.authorize(self.kms_identity_context(request)?)
+        evaluator.authorize_explained(self.kms_identity_context(request)?)
     }
 
     /// Validate a service role through the registered IAM capability.

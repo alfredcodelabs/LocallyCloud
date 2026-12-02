@@ -4,6 +4,7 @@
 //! AWS-faithful HTTP status via the Core error mapper.
 
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::observability::log_service_error;
 use locallycloud_core::registry::AwsProtocol;
 
@@ -53,10 +54,23 @@ pub enum SqsError {
     OverLimit(String),
     #[error("Access to the specified resource is denied.")]
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    #[error("{0}")]
+    AccessDeniedExplained(String),
     #[error("The request must use HTTPS and Signature Version 4.")]
     InvalidSecurity,
     #[error("The caller does not have the required AWS KMS access for this queue.")]
     KmsAccessDenied,
+}
+
+/// AWS explains same-account IAM denials; other refusals stay the generic message.
+impl From<Refusal> for SqsError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => SqsError::AccessDeniedExplained(denial.message()),
+            None => SqsError::AccessDenied,
+        }
+    }
 }
 
 impl SqsError {
@@ -82,7 +96,7 @@ impl SqsError {
             SqsError::PurgeQueueInProgress => "PurgeQueueInProgress",
             SqsError::UnsupportedOperation(_) => "UnsupportedOperation",
             SqsError::OverLimit(_) => "OverLimit",
-            SqsError::AccessDenied => "AccessDenied",
+            SqsError::AccessDenied | SqsError::AccessDeniedExplained(_) => "AccessDenied",
             SqsError::InvalidSecurity => "InvalidSecurity",
             SqsError::KmsAccessDenied => "KMS.AccessDeniedException",
         }
@@ -92,7 +106,7 @@ impl SqsError {
         match self {
             SqsError::StorageUnavailable => 500,
             SqsError::QueueDoesNotExist => 400,
-            SqsError::AccessDenied => 403,
+            SqsError::AccessDenied | SqsError::AccessDeniedExplained(_) => 403,
             SqsError::QueueNameExists
             | SqsError::QueueDeletedRecently
             | SqsError::ResourceNotFound(_)
@@ -143,7 +157,7 @@ impl SqsError {
             SqsError::ReceiptHandleIsInvalid => "ReceiptHandleIsInvalid",
             SqsError::InvalidMessageContents => "InvalidMessageContents",
             SqsError::OverLimit(_) => "OverLimit",
-            SqsError::AccessDenied => "AccessDenied",
+            SqsError::AccessDenied | SqsError::AccessDeniedExplained(_) => "AccessDenied",
             SqsError::InvalidSecurity => "InvalidSecurity",
             SqsError::KmsAccessDenied => "KMS.AccessDeniedException",
         }

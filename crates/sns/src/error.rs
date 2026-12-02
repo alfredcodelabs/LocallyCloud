@@ -1,6 +1,7 @@
 //! SNS error model rendered in the request's protocol (XML for Query, JSON for JSON).
 
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::registry::AwsProtocol;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,6 +24,15 @@ pub enum SnsError {
     UnsupportedOperation(String),
     #[error("Internal error.")]
     InternalError,
+}
+
+const UNEXPLAINED_READ_DENIAL: &str = "Not authorized to read SNS resources";
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for SnsError {
+    fn from(refusal: Refusal) -> Self {
+        SnsError::AuthorizationError(refusal.message_or(UNEXPLAINED_READ_DENIAL))
+    }
 }
 
 impl SnsError {

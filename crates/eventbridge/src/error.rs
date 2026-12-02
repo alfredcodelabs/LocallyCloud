@@ -1,4 +1,5 @@
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::{AuthorizationError, Refusal};
 use locallycloud_core::observability::log_service_error;
 use locallycloud_core::registry::AwsProtocol;
 
@@ -62,6 +63,36 @@ error_type!(PipesError, "pipes", AwsProtocol::RestJson, {
     Throttling => ("ThrottlingException", 429),
     Internal => ("InternalException", 500),
 });
+/// AWS explains same-account IAM denials; other refusals keep the service's generic text.
+macro_rules! access_denied {
+    ($name:ident, $unexplained:literal) => {
+        impl From<Refusal> for $name {
+            fn from(refusal: Refusal) -> Self {
+                Self::AccessDenied(refusal.message_or($unexplained))
+            }
+        }
+    };
+}
+
+impl EventsError {
+    pub(crate) fn unexplained_denial() -> Self {
+        Refusal::from(AuthorizationError::Denied).into()
+    }
+}
+
+access_denied!(
+    EventsError,
+    "User is not authorized to perform this EventBridge operation"
+);
+access_denied!(
+    SchedulerError,
+    "User is not authorized to perform this Scheduler operation"
+);
+access_denied!(
+    PipesError,
+    "User is not authorized to perform this Pipes operation"
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

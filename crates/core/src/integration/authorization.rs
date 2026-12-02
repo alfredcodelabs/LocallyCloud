@@ -179,6 +179,13 @@ impl From<AuthorizationError> for Refusal {
 }
 
 impl Refusal {
+    /// The AWS access-denied message, or the service's generic text when unexplained.
+    pub fn message_or(&self, unexplained: &str) -> String {
+        self.denial
+            .as_ref()
+            .map_or_else(|| unexplained.into(), |denial| denial.message())
+    }
+
     pub fn denied(denial: Denial) -> Self {
         Self {
             error: AuthorizationError::Denied,
@@ -527,6 +534,18 @@ pub fn authorize_native_read(
     action: &str,
     resource: &str,
 ) -> Result<(), AuthorizationError> {
+    authorize_native_read_explained(registry, request, service, action, resource)
+        .map_err(|refusal| refusal.error)
+}
+
+/// `authorize_native_read`, explaining an IAM denial the way AWS reports it.
+pub fn authorize_native_read_explained(
+    registry: &std::sync::Weak<crate::registry::ServiceRegistry>,
+    request: &crate::handler::ServiceRequest,
+    service: &str,
+    action: &str,
+    resource: &str,
+) -> Result<(), Refusal> {
     // Standalone native handlers can run without IAM; Core rejects a missing registry
     // before external dispatch, so this does not bypass configured ingress enforcement.
     let Some(registry) = registry.upgrade() else {
@@ -541,7 +560,7 @@ pub fn authorize_native_read(
         return Ok(());
     }
     let (request_identity, delegated_identity) = verified_caller(evaluator.as_ref(), request)?;
-    evaluator.authorize(AuthorizationRequest {
+    evaluator.authorize_explained(AuthorizationRequest {
         request_identity,
         delegated_identity,
         source_service: service.into(),
@@ -570,6 +589,22 @@ mod caller_tests {
                 .then(|| "arn:aws:iam::000000000000:user/operator".into()))
         }
     }
+    #[test]
+    fn refusals_use_the_aws_message_only_when_explained() {
+        let unexplained = Refusal::from(AuthorizationError::Denied);
+        assert_eq!(unexplained.message_or("generic"), "generic");
+        let explained = Refusal::denied(Denial {
+            principal_arn: "arn:aws:iam::000000000000:user/reader".into(),
+            action: "kms:ListKeys".into(),
+            resource: "*".into(),
+            reason: DenialReason::SessionExplicitDeny,
+        });
+        assert_eq!(
+            explained.message_or("generic"),
+            "User: arn:aws:iam::000000000000:user/reader is not authorized to perform: kms:ListKeys on resource: * with an explicit deny in a session policy"
+        );
+    }
+
     #[test]
     fn attested_invocation_still_requires_execute_api_signing_scope() {
         let mut request = ServiceRequest {
