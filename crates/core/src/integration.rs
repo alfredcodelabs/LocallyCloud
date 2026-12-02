@@ -267,6 +267,18 @@ impl InternalDispatcher {
             .is_none_or(|evaluator| evaluator.identity_policy_denies(request))
     }
 
+    /// Explain a KMS key-policy denial the way AWS reports it, when the caller may see it.
+    pub fn explain_resource_policy_denial(
+        &self,
+        request: authorization::AuthorizationRequest,
+    ) -> Option<authorization::Denial> {
+        let request = self.kms_identity_context(request).ok()?;
+        self.registry
+            .upgrade()?
+            .authorization_evaluator(&ServiceName::new("iam"))?
+            .explain_resource_policy_denial(&request)
+    }
+
     pub fn identity_policy_allows(&self, request: authorization::AuthorizationRequest) -> bool {
         let Ok(request) = self.kms_identity_context(request) else {
             return false;

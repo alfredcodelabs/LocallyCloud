@@ -1027,6 +1027,21 @@ impl AuthorizationEvaluator for IamStsState {
             .map(|user| user.arn))
     }
 
+    fn explain_resource_policy_denial(&self, request: &AuthorizationRequest) -> Option<Denial> {
+        if request.delegated_identity.is_some() || request.action.is_empty() {
+            return None;
+        }
+        let key = request.request_identity.access_key_id.as_deref()?;
+        Some(Denial {
+            principal_arn: self
+                .enforcement
+                .caller_display_arn(&request.request_identity.account_id, key)?,
+            action: request.action.clone(),
+            resource: request.resource.clone(),
+            reason: DenialReason::NoResourceAllow,
+        })
+    }
+
     fn identity_policy_denies(&self, request: AuthorizationRequest) -> bool {
         if let Some(locallycloud_core::integration::identity::CallerIdentity::AssumedRole {
             role_arn,
@@ -2557,6 +2572,24 @@ mod tests {
             implicit.message(),
             format!("User: {user} is not authorized to perform: dynamodb:GetItem on resource: {table} because no identity-based policy allows the dynamodb:GetItem action")
         );
+
+        let key = format!("arn:aws:kms:us-east-1:{account}:key/1234");
+        assert_eq!(
+            state
+                .explain_resource_policy_denial(&request("kms:Decrypt", &key))
+                .map(|denial| denial.message()),
+            Some(format!("User: {user} is not authorized to perform: kms:Decrypt on resource: {key} because no resource-based policy allows the kms:Decrypt action"))
+        );
+        let delegated = AuthorizationRequest {
+            delegated_identity: Some(
+                locallycloud_core::integration::identity::CallerIdentity::AssumedRole {
+                    role_arn: format!("arn:aws:iam::{account}:role/any"),
+                    session_name: "worker".into(),
+                },
+            ),
+            ..request("kms:Decrypt", &key)
+        };
+        assert_eq!(state.explain_resource_policy_denial(&delegated), None);
 
         let object = "arn:aws:s3:::bucket/key";
         let s3 = denial(

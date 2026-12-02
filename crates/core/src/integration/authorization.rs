@@ -389,6 +389,12 @@ pub trait AuthorizationEvaluator: Send + Sync {
         Ok(false)
     }
 
+    /// Explain a denial decided by a service-owned resource policy, such as a KMS key
+    /// policy. Delegated and cross-account callers receive no explanation.
+    fn explain_resource_policy_denial(&self, _request: &AuthorizationRequest) -> Option<Denial> {
+        None
+    }
+
     /// Key-policy direct grants cannot override explicit IAM Deny, boundaries or session limits.
     /// Unknown evaluators fail closed.
     fn identity_policy_denies(&self, _request: AuthorizationRequest) -> bool {

@@ -15,7 +15,7 @@ use axum::body::Body;
 use axum::response::Response;
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::authorization::{AuthorizationRequest, Refusal};
 use locallycloud_core::integration::identity::{trusted_role, CallerIdentity};
 use locallycloud_core::integration::kms::{
     KmsDecryptOutput, KmsDecryptRequest, KmsEncryptOutput, KmsEncryptRequest,
@@ -297,7 +297,10 @@ impl KmsService {
             context: context.clone(),
         };
         if dispatcher.identity_policy_denies(authorization.clone()) {
-            return Err(KmsError::AccessDenied);
+            return Err(dispatcher
+                .authorize_explained(authorization)
+                .err()
+                .map_or(KmsError::AccessDenied, KmsError::from));
         }
         if principal.is_none() {
             return if !explicit_policy && !dispatcher.strict_sigv4_required() {
@@ -306,7 +309,7 @@ impl KmsService {
                 Err(KmsError::AccessDenied)
             };
         }
-        let iam_allowed = dispatcher.identity_policy_allows(authorization);
+        let iam_allowed = dispatcher.identity_policy_allows(authorization.clone());
         if policy.allows_in_context(
             principal.as_deref(),
             &format!("kms:{operation}"),
@@ -316,7 +319,11 @@ impl KmsService {
         ) {
             Ok(())
         } else {
-            Err(KmsError::AccessDenied)
+            Err(dispatcher
+                .explain_resource_policy_denial(authorization)
+                .map_or(KmsError::AccessDenied, |denial| {
+                    Refusal::denied(denial).into()
+                }))
         }
     }
 
@@ -366,7 +373,9 @@ impl KmsService {
             (resource, policy, true),
             body,
         ) {
-            Err(KmsError::AccessDenied) => Err(KmsError::PolicyLockout),
+            Err(KmsError::AccessDenied | KmsError::AccessDeniedExplained(_)) => {
+                Err(KmsError::PolicyLockout)
+            }
             result => result,
         }
     }
