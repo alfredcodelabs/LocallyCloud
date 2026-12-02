@@ -16,6 +16,15 @@ pub(crate) fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
+/// Who vouches for a message's sender address.
+#[derive(Clone, Copy)]
+pub(crate) enum Sender<'a> {
+    /// A verified SES identity of the sending account (`SendEmail`).
+    Identity(&'a str),
+    /// A notification sent by another LocallyCloud service from its configured address.
+    ServiceOwned,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Envelope {
     pub mail: Mail,
@@ -240,10 +249,47 @@ impl Store {
         mail: Mail,
         config: &SesConfig,
         binding: &str,
-        identity_name: &str,
+        sender: Sender<'_>,
     ) -> Result<String, Error> {
         let mut connection = self.db.connection().map_err(|_| Error::Storage)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Sender::Identity(identity_name) = sender {
+            self.verify_sender_identity(&tx, account, region, &mail, identity_name)?;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let created = now();
+        let envelope = Envelope {
+            mail,
+            provider: config.provider.name().into(),
+            binding: binding.into(),
+            created,
+        };
+        let payload = self.seal(account, region, "message", &id, &envelope)?;
+        if config.provider != Provider::Capture {
+            let (count,bytes):(i64,i64)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM ses_messages WHERE status IN ('queued','sending','blocked','uncertain')",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            if count >= config.max_pending_messages as i64
+                || bytes.saturating_add(payload.len() as i64) > config.max_pending_bytes as i64
+            {
+                return Err(Error::Capacity);
+            }
+        }
+        let status = if config.provider == Provider::Capture {
+            "captured"
+        } else {
+            "queued"
+        };
+        tx.execute("INSERT INTO ses_messages(id,account,region,status,provider,binding,payload,bytes,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,account,region,status,envelope.provider,binding,payload,payload.len() as i64,created])?;
+        tx.commit()?;
+        Ok(id)
+    }
+    fn verify_sender_identity(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        account: &str,
+        region: &str,
+        mail: &Mail,
+        identity_name: &str,
+    ) -> Result<(), Error> {
         let domain = mail
             .sender
             .rsplit_once('@')
@@ -278,31 +324,7 @@ impl Store {
         if identity.name != identity_name {
             return Err(Error::Storage);
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        let created = now();
-        let envelope = Envelope {
-            mail,
-            provider: config.provider.name().into(),
-            binding: binding.into(),
-            created,
-        };
-        let payload = self.seal(account, region, "message", &id, &envelope)?;
-        if config.provider != Provider::Capture {
-            let (count,bytes):(i64,i64)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM ses_messages WHERE status IN ('queued','sending','blocked','uncertain')",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            if count >= config.max_pending_messages as i64
-                || bytes.saturating_add(payload.len() as i64) > config.max_pending_bytes as i64
-            {
-                return Err(Error::Capacity);
-            }
-        }
-        let status = if config.provider == Provider::Capture {
-            "captured"
-        } else {
-            "queued"
-        };
-        tx.execute("INSERT INTO ses_messages(id,account,region,status,provider,binding,payload,bytes,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,account,region,status,envelope.provider,binding,payload,payload.len() as i64,created])?;
-        tx.commit()?;
-        Ok(id)
+        Ok(())
     }
     pub fn has_pending(&self) -> Result<bool, Error> {
         Ok(self

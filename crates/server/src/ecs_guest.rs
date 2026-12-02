@@ -639,6 +639,7 @@ impl GuestState {
                 .get(http::header::HOST)
                 .and_then(|v| v.to_str().ok()),
             path: parts.uri.path(),
+            query: parts.uri.query(),
             body: &bytes,
         };
         let decision = match resolve(&registry, &input) {

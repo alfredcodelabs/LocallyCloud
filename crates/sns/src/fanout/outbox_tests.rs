@@ -124,6 +124,7 @@ async fn fixture(fifo: bool, endpoints: &[&str]) -> Fixture {
             region: arn.region.clone(),
             account: arn.account.clone(),
             request_id: "outbox-test".into(),
+            display_name: None,
         },
     };
     let saved = crate::persistence::SavedTopic::from_state(&*topic.read().await);

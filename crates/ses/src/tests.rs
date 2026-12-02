@@ -37,6 +37,8 @@ fn verified(name: &str) -> Identity {
 fn mail() -> Value {
     json!({"FromEmailAddress":"Sender <sender@example.com>","Destination":{"ToAddresses":["recipient@example.net"],"BccAddresses":["hidden@example.net"]},"ReplyToAddresses":["reply@example.com"],"Content":{"Simple":{"Subject":{"Data":"A subject"},"Body":{"Text":{"Data":"sensitive message body"},"Html":{"Data":"<p>HTML</p>"}}}}})
 }
+const DOMAIN_SENDER: crate::store::Sender<'static> = crate::store::Sender::Identity("example.com");
+
 struct Fixture {
     root: std::path::PathBuf,
     db: Arc<StateDb>,
@@ -366,7 +368,7 @@ fn changed_credentials_block_jobs_and_capture_stays_captured() {
     let input = crate::model::Mail::parse(&mail()).unwrap();
     let id = f
         .store
-        .accept(ACCOUNT, "us-east-1", input, &config, binding, "example.com")
+        .accept(ACCOUNT, "us-east-1", input, &config, binding, DOMAIN_SENDER)
         .unwrap();
     assert!(f
         .store
@@ -384,7 +386,7 @@ fn changed_credentials_block_jobs_and_capture_stays_captured() {
             capture,
             &SesConfig::default(),
             "capture",
-            "example.com",
+            DOMAIN_SENDER,
         )
         .unwrap();
     assert!(f.store.claim(binding, 1).unwrap().is_none());
@@ -413,7 +415,7 @@ async fn pending_admission_is_atomic_under_concurrent_writers() {
                 crate::model::Mail::parse(&mail()).unwrap(),
                 &config,
                 "binding",
-                "example.com",
+                DOMAIN_SENDER,
             )
         }));
     }
@@ -615,7 +617,7 @@ fn durable_leases_resume_the_same_job_and_expired_retry_windows_stay_uncertain()
             crate::model::Mail::parse(&mail()).unwrap(),
             &config,
             "binding",
-            "example.com",
+            DOMAIN_SENDER,
         )
         .unwrap();
     let first = f.store.claim("binding", 1).unwrap().unwrap();
@@ -689,7 +691,7 @@ async fn provider_rejections_redirects_and_oversized_responses_are_bounded() {
                 crate::model::Mail::parse(&mail()).unwrap(),
                 &config,
                 &delivery.binding,
-                "example.com",
+                DOMAIN_SENDER,
             )
             .unwrap();
         let job = f.store.claim(&delivery.binding, 1).unwrap().unwrap();
@@ -892,4 +894,46 @@ async fn identity_tags_are_added_overwritten_and_removed_by_arn() {
 
 fn urlencoding(value: &str) -> String {
     value.bytes().map(|byte| format!("%{byte:02X}")).collect()
+}
+
+#[tokio::test]
+async fn service_owned_email_needs_no_identity_and_is_captured_encrypted() {
+    use locallycloud_core::integration::email::{EmailError, InternalEmailSender, ServiceEmail};
+    let f = Fixture::new();
+    let sender = crate::service::EmailSender(f.handler(SesConfig::default()));
+    let email = |to: &str, subject: &str| ServiceEmail {
+        account_id: "000000000000".into(),
+        region: "us-east-1".into(),
+        source_service: "sns".into(),
+        from: "AWS Notifications <no-reply@sns.amazonaws.com>".into(),
+        to: to.into(),
+        subject: subject.into(),
+        text: "topic notification body".into(),
+    };
+    let id = sender
+        .send(email("ops@example.test", "AWS Notification Message"))
+        .await
+        .unwrap();
+    assert_eq!(f.state(&id), "captured");
+    let payload: Vec<u8> =
+        f.db.connection()
+            .unwrap()
+            .query_row("SELECT payload FROM ses_messages WHERE id=?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+    for clear in ["topic notification body", "ops@example.test"] {
+        assert!(!payload
+            .windows(clear.len())
+            .any(|part| part == clear.as_bytes()));
+    }
+    for (to, subject) in [
+        ("not an address", "ok"),
+        ("ops@example.test", "a\r\nBcc: x"),
+    ] {
+        assert_eq!(
+            sender.send(email(to, subject)).await,
+            Err(EmailError::InvalidMessage)
+        );
+    }
 }

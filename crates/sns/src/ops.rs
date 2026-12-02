@@ -229,6 +229,7 @@ fn validate_endpoint(protocol: &str, endpoint: &str) -> Result<(), SnsError> {
         "http" | "https" => reqwest::Url::parse(endpoint)
             .map(|url| url.scheme() == protocol && url.host_str().is_some())
             .unwrap_or(false),
+        "email" | "email-json" => crate::config::is_email_address(endpoint),
         _ => false,
     };
     if !valid {
@@ -404,8 +405,9 @@ pub async fn set_topic_attributes(ctx: &Ctx<'_>, input: &Input) -> Result<Reply,
 
 // ============================ subscriptions ====================================
 
-const PENDING_PROTOCOLS: &[&str] = &["http", "https"];
-const SUBSCRIBABLE: &[&str] = &["http", "https", "sqs", "lambda"];
+const PENDING_PROTOCOLS: &[&str] = &["http", "https", "email", "email-json"];
+const SUBSCRIBABLE: &[&str] = &["http", "https", "sqs", "lambda", "email", "email-json"];
+pub(crate) const EMAIL_PROTOCOLS: &[&str] = &["email", "email-json"];
 
 pub async fn subscribe(
     ctx: &Ctx<'_>,
@@ -422,6 +424,16 @@ pub async fn subscribe(
     }
     let endpoint = input.require("Endpoint")?;
     validate_endpoint(&protocol, &endpoint)?;
+    let email = EMAIL_PROTOCOLS.contains(&protocol.as_str());
+    let email_sender = if email {
+        Some(registry.email_sender().ok_or_else(|| {
+            SnsError::UnsupportedOperation(format!(
+                "protocol {protocol} requires the SES email delivery backend"
+            ))
+        })?)
+    } else {
+        None
+    };
     let provided = input.attributes("Attributes");
     validate_subscription_attributes(&protocol, &provided)?;
     let return_real = input
@@ -476,7 +488,8 @@ pub async fn subscribe(
         ));
     }
 
-    let confirmed = !PENDING_PROTOCOLS.contains(&protocol.as_str());
+    let confirmed = !PENDING_PROTOCOLS.contains(&protocol.as_str())
+        || (email && ctx.store.config.auto_confirm_email_subscriptions);
     let pending_token = if confirmed {
         None
     } else {
@@ -496,19 +509,17 @@ pub async fn subscribe(
     };
     let reported = sub.reported_arn(return_real);
     let topic_arn = state.arn.to_arn();
+    let display_name = state.attributes.get("DisplayName").cloned();
     state.subscriptions.push(sub);
     drop(state);
 
     // An http/https subscription is pending until confirmed: POST the confirmation message so
     // the subscriber can confirm via the SubscribeURL (best-effort; never fails Subscribe).
     if (protocol == "http" || protocol == "https") && !endpoint.is_empty() {
-        if let Some(token) = pending_token {
+        if let Some(token) = pending_token.clone() {
             crate::fanout::send_confirmation(
                 http,
-                ctx.store
-                    .confirmation_endpoint
-                    .as_deref()
-                    .unwrap_or("http://localhost:4566"),
+                ctx.store.public_endpoint(),
                 &endpoint,
                 &topic_arn,
                 &token,
@@ -516,6 +527,17 @@ pub async fn subscribe(
             )
             .await;
         }
+    }
+    if let (Some(sender), Some(token)) = (email_sender, pending_token) {
+        crate::fanout::send_email_confirmation(
+            sender.as_ref(),
+            ctx,
+            &display_name,
+            &endpoint,
+            &topic_arn,
+            &token,
+        )
+        .await;
     }
     Ok(Reply::Field("SubscriptionArn", reported))
 }
@@ -907,6 +929,7 @@ async fn do_publish(
                 region: ctx.region.to_string(),
                 account: ctx.account.to_string(),
                 request_id: ctx.request_id.to_string(),
+                display_name: state.attributes.get("DisplayName").cloned(),
             },
         };
         let snapshot = SavedTopic::from_state(&state);
@@ -970,6 +993,7 @@ async fn do_publish(
             region: ctx.region.to_string(),
             account: ctx.account.to_string(),
             request_id: ctx.request_id.to_string(),
+            display_name: state.attributes.get("DisplayName").cloned(),
         },
     };
     let snapshot = SavedTopic::from_state(&state);

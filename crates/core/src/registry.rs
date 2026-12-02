@@ -124,6 +124,7 @@ pub struct ServiceRegistry {
     services: DashMap<ServiceName, ServiceEntry>,
     internal_dispatcher: RwLock<Option<Arc<InternalDispatcher>>>,
     completion_sender: RwLock<Option<mpsc::Sender<DispatchOutcome>>>,
+    email_sender: RwLock<Option<Arc<dyn crate::integration::email::InternalEmailSender>>>,
 }
 
 impl Default for ServiceRegistry {
@@ -140,6 +141,7 @@ impl ServiceRegistry {
             services: DashMap::new(),
             internal_dispatcher: RwLock::new(None),
             completion_sender: RwLock::new(None),
+            email_sender: RwLock::new(None),
         }
     }
 
@@ -626,6 +628,24 @@ impl ServiceRegistry {
         self.internal_dispatcher
             .read()
             .expect("dispatcher lock poisoned")
+            .clone()
+    }
+
+    /// Install the email capability; SES owns it and producers reach it through here.
+    pub fn set_email_sender(
+        &self,
+        sender: Arc<dyn crate::integration::email::InternalEmailSender>,
+    ) {
+        *self
+            .email_sender
+            .write()
+            .expect("email sender lock poisoned") = Some(sender);
+    }
+
+    pub fn email_sender(&self) -> Option<Arc<dyn crate::integration::email::InternalEmailSender>> {
+        self.email_sender
+            .read()
+            .expect("email sender lock poisoned")
             .clone()
     }
 

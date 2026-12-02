@@ -49,6 +49,7 @@ pub fn register_with_state_and_config(
     .collect();
     let native: Arc<dyn NativeHandler> = Arc::new(service::Service(handler.clone()));
     registry.register_native(ServiceName::new("ses"), metadata, native);
+    registry.set_email_sender(Arc::new(service::EmailSender(handler.clone())));
     if pending {
         handler.start();
     }

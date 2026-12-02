@@ -48,6 +48,21 @@ impl Input {
         }
     }
 
+    /// Like [`Input::classify`], but a Query request without a body (a `GET`, such as a
+    /// subscriber following a confirmation link) carries its parameters in the URL query.
+    pub fn classify_request(
+        x_amz_target: Option<&str>,
+        body: &[u8],
+        query: Option<&str>,
+    ) -> (Protocol, Option<String>, Input) {
+        match query {
+            Some(query) if x_amz_target.is_none() && body.is_empty() => {
+                Self::classify(None, query.as_bytes())
+            }
+            _ => Self::classify(x_amz_target, body),
+        }
+    }
+
     /// A scalar string parameter.
     pub fn get(&self, key: &str) -> Option<String> {
         match self {
@@ -373,6 +388,14 @@ mod tests {
         let (p, op, _) = Input::classify(None, b"Action=CreateTopic&Name=t");
         assert_eq!(p, Protocol::Query);
         assert_eq!(op.as_deref(), Some("CreateTopic"));
+        let (p, op, input) =
+            Input::classify_request(None, b"", Some("Action=ConfirmSubscription&Token=abc"));
+        assert_eq!(p, Protocol::Query);
+        assert_eq!(op.as_deref(), Some("ConfirmSubscription"));
+        assert_eq!(input.get("Token").as_deref(), Some("abc"));
+        let (_, op, _) =
+            Input::classify_request(None, b"Action=Publish", Some("Action=Unsubscribe"));
+        assert_eq!(op.as_deref(), Some("Publish"));
 
         let (p, op, _) = Input::classify(
             Some("AmazonSimpleNotificationService.CreateTopic"),

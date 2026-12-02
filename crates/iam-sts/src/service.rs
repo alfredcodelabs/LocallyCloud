@@ -1698,6 +1698,7 @@ mod tests {
             x_amz_target: None,
             host: Some("localhost"),
             path: "/",
+            query: None,
             body: b"Action=GetCallerIdentity&Version=2011-06-15",
         };
         assert_eq!(

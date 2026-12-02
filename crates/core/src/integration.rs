@@ -33,6 +33,7 @@ pub mod correlation;
 pub mod delivery;
 pub mod dynamodb;
 pub mod ecr;
+pub mod email;
 pub mod guest;
 pub mod iam;
 pub mod identity;
@@ -652,6 +653,7 @@ impl InternalDispatcher {
             x_amz_target: x_amz_target.as_deref(),
             host: host.as_deref(),
             path: uri.path(),
+            query: uri.query(),
             body: &[],
         };
         resolve_with_endpoint(&registry, &input, self.endpoint_host.as_deref())
@@ -772,6 +774,7 @@ impl InternalDispatcher {
             x_amz_target: x_amz_target.as_deref(),
             host: host.as_deref(),
             path: &path,
+            query: uri.query(),
             body: &body,
         };
         let Some(registry) = self.registry.upgrade() else {
@@ -1168,6 +1171,7 @@ impl InternalDispatcher {
             x_amz_target: x_amz_target.as_deref(),
             host: host.as_deref(),
             path: &path,
+            query: uri.query(),
             body: &body,
         };
 

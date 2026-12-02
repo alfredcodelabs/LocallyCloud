@@ -19,6 +19,7 @@ use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 use crate::envelope::Notification;
 use crate::filter;
 use crate::model::{MessageAttribute, Subscription};
+use locallycloud_core::integration::email::{EmailError, InternalEmailSender, ServiceEmail};
 
 #[cfg(test)]
 mod outbox_tests;
@@ -38,6 +39,9 @@ pub struct Delivery {
     pub region: String,
     pub account: String,
     pub request_id: String,
+    /// The topic `DisplayName` when published; email uses it as the sender name.
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
 impl Delivery {
@@ -67,6 +71,7 @@ pub enum DeliveryFailure {
     Task,
     HttpRejected(u16),
     Egress(locallycloud_core::egress::EgressError),
+    Email(EmailError),
 }
 impl DeliveryFailure {
     /// SNS retries HTTP/S deliveries only on throttling (429), server errors (5xx) and
@@ -81,6 +86,8 @@ impl DeliveryFailure {
                 | EgressError::DestinationDenied
                 | EgressError::DnsAnswers,
             ) => false,
+            Self::Email(EmailError::InvalidMessage) => false,
+            Self::Email(EmailError::Capacity | EmailError::Unavailable) => true,
             Self::Egress(_) | Self::Subscription | Self::Task => true,
         }
     }
@@ -88,13 +95,21 @@ impl DeliveryFailure {
     /// AWS-managed endpoints (SQS, Lambda) keep being retried long after the subscription
     /// policy, so the publication stays in the outbox; an HTTP/S policy ends the delivery.
     fn replays_from_outbox(self) -> bool {
-        matches!(self, Self::Subscription | Self::Task)
+        matches!(
+            self,
+            Self::Subscription
+                | Self::Task
+                | Self::Email(EmailError::Capacity | EmailError::Unavailable)
+        )
     }
 
     fn diagnostic(self) -> (&'static str, u16) {
         match self {
             Self::Subscription => ("subscription_not_acknowledged", 400),
             Self::Task => ("delivery_task_failed", 500),
+            Self::Email(EmailError::InvalidMessage) => ("email_message_rejected", 400),
+            Self::Email(EmailError::Capacity) => ("email_provider_capacity", 503),
+            Self::Email(EmailError::Unavailable) => ("email_provider_unavailable", 503),
             Self::HttpRejected(status) => ("http_subscriber_rejected", status),
             Self::Egress(error) => {
                 use locallycloud_core::egress::EgressError;
@@ -203,7 +218,9 @@ pub async fn fan_out(
         let delivery = delivery.clone();
         let store = store.clone();
         tasks.spawn(async move {
-            if let Err(failure) = deliver_subscription(&registry, &http, &sub, &delivery).await {
+            if let Err(failure) =
+                deliver_subscription(&registry, &http, &store, &sub, &delivery).await
+            {
                 if failure.replays_from_outbox() {
                     return Err(failure);
                 }
@@ -274,6 +291,7 @@ async fn acknowledge_subscription(
 async fn deliver_subscription(
     registry: &ServiceRegistry,
     http: &Arc<locallycloud_core::egress::EgressClient>,
+    store: &crate::store::SnsStore,
     sub: &Subscription,
     d: &Delivery,
 ) -> Result<(), DeliveryFailure> {
@@ -299,6 +317,7 @@ async fn deliver_subscription(
                 }
             }
             "http" | "https" => deliver_to_http(http, sub, d).await,
+            "email" | "email-json" => deliver_to_email(registry, store, sub, d).await,
             _ => Err(DeliveryFailure::Subscription),
         };
         match delivered {
@@ -725,4 +744,105 @@ fn json_request(
         account_id: account.to_string(),
         request_id: request_id.to_string(),
     }
+}
+
+const EMAIL_CONFIRMATION_SUBJECT: &str = "AWS Notification - Subscription Confirmation";
+const EMAIL_NOTIFICATION_SUBJECT: &str = "AWS Notification Message";
+const EMAIL_DISPLAY_NAME: &str = "AWS Notifications";
+const EMAIL_NO_REPLY: &str = "Please do not reply directly to this email. If you have any questions or comments regarding this email, please contact us at https://aws.amazon.com/support";
+
+/// `Name <sender>`, from the topic `DisplayName` reduced to printable ASCII.
+fn email_from(display_name: Option<&str>, sender: &str) -> String {
+    let name: String = display_name
+        .unwrap_or(EMAIL_DISPLAY_NAME)
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control() && !matches!(c, '<' | '>' | '"'))
+        .collect();
+    match name.trim() {
+        "" => sender.to_owned(),
+        name => format!("{name} <{sender}>"),
+    }
+}
+
+/// Mail the confirmation link of a pending `email`/`email-json` subscription. Like the
+/// HTTP confirmation it is best-effort: a failure leaves the subscription pending.
+pub(crate) async fn send_email_confirmation(
+    sender: &dyn InternalEmailSender,
+    ctx: &crate::ops::Ctx<'_>,
+    display_name: &Option<String>,
+    endpoint: &str,
+    topic_arn: &str,
+    token: &str,
+) {
+    let link = format!(
+        "{}/?Action=ConfirmSubscription&TopicArn={topic_arn}&Token={token}",
+        ctx.store.public_endpoint()
+    );
+    let email = ServiceEmail {
+        account_id: ctx.account.to_owned(),
+        region: ctx.region.to_owned(),
+        source_service: "sns".into(),
+        from: email_from(display_name.as_deref(), &ctx.store.config.email_sender),
+        to: endpoint.to_owned(),
+        subject: EMAIL_CONFIRMATION_SUBJECT.into(),
+        text: format!(
+            "You have chosen to subscribe to the topic:\n{topic_arn}\n\nTo confirm this subscription, click or visit the link below (If this was in error no action is necessary):\n{link}\n\n{EMAIL_NO_REPLY}\n"
+        ),
+    };
+    if let Err(error) = sender.send(email).await {
+        let (cause, status) = DeliveryFailure::Email(error).diagnostic();
+        locallycloud_core::observability::log_service_error(
+            "sns",
+            Some("Subscribe"),
+            ctx.request_id,
+            cause,
+            status,
+        );
+    }
+}
+
+async fn deliver_to_email(
+    registry: &ServiceRegistry,
+    store: &crate::store::SnsStore,
+    sub: &Subscription,
+    d: &Delivery,
+) -> Result<(), DeliveryFailure> {
+    let sender = registry
+        .email_sender()
+        .ok_or(DeliveryFailure::Email(EmailError::Unavailable))?;
+    let text = if sub.protocol == "email-json" {
+        Notification {
+            message_id: &d.message_id,
+            topic_arn: &d.topic_arn,
+            subscription_arn: &sub.arn,
+            message: d.resolve(&sub.protocol),
+            subject: d.subject.as_deref(),
+            timestamp: &d.timestamp,
+            attributes: &d.attributes,
+        }
+        .envelope_string()
+    } else {
+        format!(
+            "{}\n\n--\nIf you wish to stop receiving notifications from this topic, please click or visit the link below to unsubscribe:\n{}/?Action=Unsubscribe&SubscriptionArn={}\n\n{EMAIL_NO_REPLY}\n",
+            d.resolve(&sub.protocol),
+            store.public_endpoint(),
+            sub.arn
+        )
+    };
+    sender
+        .send(ServiceEmail {
+            account_id: d.account.clone(),
+            region: d.region.clone(),
+            source_service: "sns".into(),
+            from: email_from(d.display_name.as_deref(), &store.config.email_sender),
+            to: sub.endpoint.clone(),
+            subject: d
+                .subject
+                .clone()
+                .unwrap_or_else(|| EMAIL_NOTIFICATION_SUBJECT.into()),
+            text,
+        })
+        .await
+        .map(|_| ())
+        .map_err(DeliveryFailure::Email)
 }
