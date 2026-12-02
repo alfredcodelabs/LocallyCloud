@@ -307,17 +307,15 @@ impl LogsApi {
                 )
             ) {
                 let document = self.store.delivery_policy(scope, &resource)?;
-                evaluator.authorize_resource_policy(
+                evaluator.authorize_resource_policy_explained(
                     authorization,
                     document.as_deref(),
                     &scope.account_id,
                 )
             } else {
-                evaluator.authorize(authorization)
+                evaluator.authorize_explained(authorization)
             };
-            result.map_err(|_| {
-                LogsError::AccessDenied("Not authorized for this CloudWatch Logs operation".into())
-            })?;
+            result.map_err(LogsError::from)?;
         }
         Ok(())
     }

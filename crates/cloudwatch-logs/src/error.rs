@@ -1,4 +1,5 @@
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistrationError {
@@ -75,5 +76,14 @@ impl From<LogsError> for AwsError {
                 AwsError::new("ServiceUnavailableException", message, 500)
             }
         }
+    }
+}
+
+const UNEXPLAINED_DENIAL: &str = "Not authorized for this CloudWatch Logs operation";
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for LogsError {
+    fn from(refusal: Refusal) -> Self {
+        LogsError::AccessDenied(refusal.message_or(UNEXPLAINED_DENIAL))
     }
 }

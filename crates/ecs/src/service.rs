@@ -1,3 +1,4 @@
+use locallycloud_core::integration::authorization::Refusal;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -2566,6 +2567,8 @@ impl DesiredTaskStatus {
 #[derive(Debug)]
 enum EcsError {
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    AccessDeniedExplained(String),
     Serialization(String),
     Client(String),
     InvalidParameter(String),
@@ -2573,11 +2576,29 @@ enum EcsError {
     UnknownOperation,
     Internal,
 }
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "Request is not authorized";
+/// ECS reports AccessDeniedException with HTTP 400.
+const ACCESS_DENIED_STATUS: u16 = 400;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for EcsError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => EcsError::AccessDeniedExplained(denial.message()),
+            None => EcsError::AccessDenied,
+        }
+    }
+}
+
 impl From<EcsError> for AwsError {
     fn from(value: EcsError) -> Self {
         match value {
             EcsError::AccessDenied => {
-                AwsError::new("AccessDeniedException", "Request is not authorized", 400)
+                AwsError::new(ACCESS_DENIED, UNEXPLAINED_DENIAL, ACCESS_DENIED_STATUS)
+            }
+            EcsError::AccessDeniedExplained(message) => {
+                AwsError::new(ACCESS_DENIED, message, ACCESS_DENIED_STATUS)
             }
             EcsError::Serialization(message) => {
                 AwsError::new("SerializationException", message, 400)

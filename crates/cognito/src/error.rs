@@ -1,6 +1,7 @@
 //! Cognito User Pools exception contracts, separate from startup and token responses.
 use locallycloud_core::error_mapping::AwsError;
-#[derive(Debug, Clone, Copy)]
+use locallycloud_core::integration::authorization::Refusal;
+#[derive(Debug, Clone)]
 pub(crate) enum CognitoError {
     InvalidParameter,
     CodeMismatch,
@@ -14,9 +15,25 @@ pub(crate) enum CognitoError {
     NotAuthorized,
     UserNotConfirmed,
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    AccessDeniedExplained(String),
     Unsupported,
     UnknownOperation,
     Internal,
+}
+
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "Caller is not authorized for this Cognito operation";
+const ACCESS_DENIED_STATUS: u16 = 403;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for CognitoError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => CognitoError::AccessDeniedExplained(denial.message()),
+            None => CognitoError::AccessDenied,
+        }
+    }
 }
 
 impl CognitoError {
@@ -34,11 +51,10 @@ impl CognitoError {
                 "Too many failed verification attempts",
                 400,
             ),
-            Self::AccessDenied => (
-                "AccessDeniedException",
-                "Caller is not authorized for this Cognito operation",
-                403,
-            ),
+            Self::AccessDenied => (ACCESS_DENIED, UNEXPLAINED_DENIAL, ACCESS_DENIED_STATUS),
+            Self::AccessDeniedExplained(message) => {
+                return AwsError::new(ACCESS_DENIED, message, ACCESS_DENIED_STATUS);
+            }
             Self::UserNotConfirmed => ("UserNotConfirmedException", "User is not confirmed", 400),
             Self::InvalidParameter => (
                 "InvalidParameterException",

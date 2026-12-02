@@ -38,7 +38,7 @@ pub(super) fn check(
         .ok_or(MonitoringError::AccessDenied)?;
     context.insert("aws:requestedregion".into(), vec![request.region.clone()]);
     evaluator
-        .authorize(AuthorizationRequest {
+        .authorize_explained(AuthorizationRequest {
             request_identity: RequestIdentity {
                 account_id: request.account_id.clone(),
                 access_key_id: Some(key),
@@ -50,7 +50,7 @@ pub(super) fn check(
             resource: resource.into(),
             context,
         })
-        .map_err(|_| MonitoringError::AccessDenied)
+        .map_err(MonitoringError::from)
 }
 
 #[cfg(test)]

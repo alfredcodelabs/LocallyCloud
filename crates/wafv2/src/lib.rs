@@ -846,16 +846,16 @@ impl NativeHandler for WafHandler {
         let Some(resource) = authorization_resource(operation, &request, body) else {
             return WafError::unsupported().render(&request.request_id);
         };
-        if locallycloud_core::integration::authorization::authorize_native_read(
-            &self.registry,
-            &request,
-            "wafv2",
-            &format!("wafv2:{operation}"),
-            &resource,
-        )
-        .is_err()
+        if let Err(refusal) =
+            locallycloud_core::integration::authorization::authorize_native_read_explained(
+                &self.registry,
+                &request,
+                "wafv2",
+                &format!("wafv2:{operation}"),
+                &resource,
+            )
         {
-            return WafError::access_denied().render(&request.request_id);
+            return WafError::from(refusal).render(&request.request_id);
         }
         let handler = self.clone();
         let operation = operation.to_owned();
@@ -1289,14 +1289,29 @@ fn list_limit(body: &Map<String, Value>) -> Result<usize, WafError> {
 #[derive(Debug)]
 struct WafError {
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
     status: u16,
+}
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "Not authorized for this WAFV2 operation";
+/// WAFV2 reports AccessDeniedException with HTTP 400.
+const ACCESS_DENIED_STATUS: u16 = 400;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<locallycloud_core::integration::authorization::Refusal> for WafError {
+    fn from(refusal: locallycloud_core::integration::authorization::Refusal) -> Self {
+        Self {
+            code: ACCESS_DENIED,
+            message: refusal.message_or(UNEXPLAINED_DENIAL).into(),
+            status: ACCESS_DENIED_STATUS,
+        }
+    }
 }
 impl WafError {
     fn new(code: &'static str, message: &'static str, status: u16) -> Self {
         Self {
             code,
-            message,
+            message: message.into(),
             status,
         }
     }
@@ -1346,13 +1361,6 @@ impl WafError {
     }
     fn internal() -> Self {
         Self::new("WAFInternalErrorException", "WAF state is unavailable", 500)
-    }
-    fn access_denied() -> Self {
-        Self::new(
-            "AccessDeniedException",
-            "Not authorized for this WAFV2 operation",
-            400,
-        )
     }
     fn render(self, request_id: &str) -> Response {
         AwsError::new(self.code, self.message, self.status)

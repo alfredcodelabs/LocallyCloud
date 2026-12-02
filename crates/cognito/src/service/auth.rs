@@ -48,7 +48,7 @@ impl CognitoHandler {
             })
             .unwrap_or_else(|| "*".into());
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: RequestIdentity {
                     account_id: request.account_id.clone(),
                     access_key_id,
@@ -60,7 +60,7 @@ impl CognitoHandler {
                 resource,
                 context: BTreeMap::new(),
             })
-            .map_err(|_| CognitoError::AccessDenied)
+            .map_err(CognitoError::from)
     }
 
     fn client_pool(

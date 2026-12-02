@@ -186,8 +186,8 @@ impl SecretsManagerHandler {
         resource: &str,
     ) -> Result<(), SecretsError> {
         self.dispatcher()?
-            .authorize(Self::authorization_request(request, operation, resource))
-            .map_err(SecretsError::from_authorization)
+            .authorize_explained(Self::authorization_request(request, operation, resource))
+            .map_err(SecretsError::from_refusal)
     }
 
     fn authorization_request(

@@ -125,7 +125,7 @@ impl AcmHandler {
         req: &ServiceRequest,
         body: &Map<String, Value>,
     ) -> Result<Value, AwsError> {
-        locallycloud_core::integration::authorization::authorize_native_read(
+        locallycloud_core::integration::authorization::authorize_native_read_explained(
             &self.registry,
             req,
             "acm",
@@ -134,13 +134,7 @@ impl AcmHandler {
                 .and_then(Value::as_str)
                 .unwrap_or("*"),
         )
-        .map_err(|_| {
-            AwsError::new(
-                "AccessDeniedException",
-                "Not authorized for this ACM operation",
-                403,
-            )
-        })?;
+        .map_err(refused)?;
         match op {
             "RequestCertificate" => self.request_certificate(req, body),
             "ImportCertificate" => self.import(req, body),
@@ -812,6 +806,19 @@ fn validate_arn(req: &ServiceRequest, arn: &str) -> Result<(), AwsError> {
         return Err(err("InvalidArnException", "Invalid certificate ARN"));
     }
     Ok(())
+}
+
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "Not authorized for this ACM operation";
+const ACCESS_DENIED_STATUS: u16 = 403;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+fn refused(refusal: locallycloud_core::integration::authorization::Refusal) -> AwsError {
+    AwsError::new(
+        ACCESS_DENIED,
+        refusal.message_or(UNEXPLAINED_DENIAL),
+        ACCESS_DENIED_STATUS,
+    )
 }
 
 #[cfg(test)]

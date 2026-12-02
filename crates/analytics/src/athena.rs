@@ -11,7 +11,9 @@ use dashmap::DashMap;
 use http::{HeaderMap, HeaderValue, Method, Uri};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::authorization::{AuthorizationError, AuthorizationRequest};
+use locallycloud_core::integration::authorization::{
+    AuthorizationError, AuthorizationRequest, Refusal,
+};
 use locallycloud_core::integration::identity::{trusted_role, CallerIdentity, IdentityPropagator};
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceName, ServiceRegistry};
@@ -221,7 +223,7 @@ impl AthenaHandler {
             delegated_identity,
         };
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: caller.request_identity.clone(),
                 delegated_identity: caller.delegated_identity.clone(),
                 source_service: "athena".into(),
@@ -232,7 +234,7 @@ impl AthenaHandler {
                 ),
                 context: Default::default(),
             })
-            .map_err(|_| AthenaError::AccessDenied)?;
+            .map_err(AthenaError::from)?;
         Ok(Some(caller))
     }
 
@@ -579,9 +581,29 @@ impl NativeHandler for AthenaHandler {
 #[derive(Debug)]
 enum AthenaError {
     InvalidRequest(String),
-    ModeledInvalidRequest { message: String, code: &'static str },
+    ModeledInvalidRequest {
+        message: String,
+        code: &'static str,
+    },
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    AccessDeniedExplained(String),
     Internal,
+}
+
+const ATHENA_ACCESS_DENIED: &str = "AccessDeniedException";
+const ATHENA_UNEXPLAINED_DENIAL: &str = "Access denied";
+/// Athena reports AccessDeniedException with HTTP 400.
+const ATHENA_ACCESS_DENIED_STATUS: u16 = 400;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for AthenaError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => AthenaError::AccessDeniedExplained(denial.message()),
+            None => AthenaError::AccessDenied,
+        }
+    }
 }
 
 impl From<AthenaError> for AwsError {
@@ -591,8 +613,13 @@ impl From<AthenaError> for AwsError {
             | AthenaError::InvalidRequest(message) => {
                 AwsError::new("InvalidRequestException", message, 400)
             }
-            AthenaError::AccessDenied => {
-                AwsError::new("AccessDeniedException", "Access denied", 400)
+            AthenaError::AccessDenied => AwsError::new(
+                ATHENA_ACCESS_DENIED,
+                ATHENA_UNEXPLAINED_DENIAL,
+                ATHENA_ACCESS_DENIED_STATUS,
+            ),
+            AthenaError::AccessDeniedExplained(message) => {
+                AwsError::new(ATHENA_ACCESS_DENIED, message, ATHENA_ACCESS_DENIED_STATUS)
             }
             AthenaError::Internal => AwsError::new(
                 "InternalServerException",

@@ -1,5 +1,6 @@
 //! Scoped ELBv2 Query API with owned HTTP listeners, periodic health and durable configuration.
 
+use locallycloud_core::integration::authorization::Refusal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -886,9 +887,9 @@ impl Elbv2Handler {
             .any(|header| req.headers.get(*header) == Some(&http::HeaderValue::from_static("1")))
         {
             return Err(Error {
-                code: "AccessDenied",
-                message: "Verified caller identity is required",
-                status: 403,
+                code: ACCESS_DENIED,
+                message: "Verified caller identity is required".into(),
+                status: ACCESS_DENIED_STATUS,
             });
         }
         let resource = match action {
@@ -925,7 +926,7 @@ impl Elbv2Handler {
             );
         }
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: RequestIdentity {
                     account_id: req.account_id.clone(),
                     access_key_id: req
@@ -941,11 +942,7 @@ impl Elbv2Handler {
                 resource: resource.into(),
                 context,
             })
-            .map_err(|_| Error {
-                code: "AccessDenied",
-                message: "Not authorized for this ELBv2 operation",
-                status: 403,
-            })
+            .map_err(Error::from)
     }
 
     fn create_alb(
@@ -2018,14 +2015,29 @@ fn xml(s: &str) -> String {
 #[derive(Debug)]
 struct Error {
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
     status: u16,
+}
+
+const ACCESS_DENIED: &str = "AccessDenied";
+const UNEXPLAINED_DENIAL: &str = "Not authorized for this ELBv2 operation";
+const ACCESS_DENIED_STATUS: u16 = 403;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            code: ACCESS_DENIED,
+            message: refusal.message_or(UNEXPLAINED_DENIAL).into(),
+            status: ACCESS_DENIED_STATUS,
+        }
+    }
 }
 impl Error {
     fn new(code: &'static str, message: &'static str) -> Self {
         Self {
             code,
-            message,
+            message: message.into(),
             status: 400,
         }
     }
@@ -2038,13 +2050,13 @@ impl Error {
     fn internal() -> Self {
         Self {
             code: "InternalFailure",
-            message: "ELBv2 state unavailable",
+            message: "ELBv2 state unavailable".into(),
             status: 500,
         }
     }
     fn xml(&self, id: &str) -> String {
         format!("<ErrorResponse xmlns=\"{XMLNS}\"><Error><Type>Sender</Type><Code>{}</Code><Message>{}</Message></Error><RequestId>{}</RequestId></ErrorResponse>",
-            self.code, xml(self.message), xml(id))
+            self.code, xml(&self.message), xml(id))
     }
 }
 

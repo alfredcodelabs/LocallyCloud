@@ -3,6 +3,7 @@
 
 use axum::http::{header::RETRY_AFTER, HeaderValue};
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::registry::AwsProtocol;
 
 const RETRY_AFTER_SECONDS: &str = "1";
@@ -31,7 +32,18 @@ pub enum ApiGwError {
     PayloadTooLarge(String),
 }
 
+pub(crate) const UNEXPLAINED_RESOURCE_DENIAL: &str =
+    "Not authorized to access API Gateway resources";
+pub(crate) const UNEXPLAINED_POLICY_DENIAL: &str = "Not authorized to update REST API policy";
+pub(crate) const UNEXPLAINED_CONNECTION_DENIAL: &str = "Not authorized to manage this connection";
+pub(crate) const UNEXPLAINED_ROLE_DENIAL: &str = "Not authorized to assign the API Gateway role";
+
 impl ApiGwError {
+    /// AWS explains same-account IAM denials; other refusals keep `unexplained`.
+    pub(crate) fn refused(refusal: Refusal, unexplained: &str) -> Self {
+        ApiGwError::Forbidden(refusal.message_or(unexplained))
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             ApiGwError::NotFound(_) => "NotFoundException",

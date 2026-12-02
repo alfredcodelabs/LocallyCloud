@@ -1,6 +1,7 @@
 //! Native CloudWatch Monitoring subset used by locallycloud service integrations.
 
 mod query;
+use locallycloud_core::integration::authorization::Refusal;
 use query::{text_element, xml_escape, QueryRequest};
 
 mod alarms;
@@ -804,6 +805,9 @@ fn register_domain(
 enum MonitoringError {
     #[error("Access denied for CloudWatch operation")]
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    #[error("{0}")]
+    AccessDeniedExplained(String),
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
@@ -818,9 +822,21 @@ enum MonitoringError {
     Internal(String),
 }
 
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for MonitoringError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => MonitoringError::AccessDeniedExplained(denial.message()),
+            None => MonitoringError::AccessDenied,
+        }
+    }
+}
+
 fn error_response(error: MonitoringError, request_id: &str, protocol: AwsProtocol) -> Response {
     let (code, status) = match error {
-        MonitoringError::AccessDenied => ("AccessDenied", 403),
+        MonitoringError::AccessDenied | MonitoringError::AccessDeniedExplained(_) => {
+            ("AccessDenied", 403)
+        }
         MonitoringError::NotFound(_) => ("ResourceNotFound", 404),
         MonitoringError::ResourceNotFoundException(_) => ("ResourceNotFoundException", 404),
         MonitoringError::InvalidAction(_) => ("InvalidAction", 400),

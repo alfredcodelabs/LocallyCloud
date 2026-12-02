@@ -102,7 +102,7 @@ impl GlueHandler {
         }
         for resource in resources {
             evaluator
-                .authorize(AuthorizationRequest {
+                .authorize_explained(AuthorizationRequest {
                     request_identity: RequestIdentity {
                         account_id: request.account_id.clone(),
                         access_key_id: access_key_id.clone(),
@@ -114,7 +114,7 @@ impl GlueHandler {
                     resource,
                     context: Default::default(),
                 })
-                .map_err(|_| AnalyticsError::AccessDenied)?;
+                .map_err(AnalyticsError::from)?;
         }
         Ok(())
     }

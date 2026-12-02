@@ -150,7 +150,7 @@ impl EcsHandler {
         };
         for resource in resources {
             evaluator
-                .authorize(AuthorizationRequest {
+                .authorize_explained(AuthorizationRequest {
                     request_identity: caller.clone(),
                     delegated_identity: trusted_role(request),
                     source_service: "ecs".into(),
@@ -158,7 +158,7 @@ impl EcsHandler {
                     resource,
                     context: context.clone(),
                 })
-                .map_err(|_| EcsError::AccessDenied)?;
+                .map_err(EcsError::from)?;
         }
         Ok(())
     }

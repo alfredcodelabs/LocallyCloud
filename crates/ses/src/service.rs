@@ -194,7 +194,7 @@ impl Handler {
             }
         }
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity,
                 delegated_identity,
                 source_service: "ses".into(),
@@ -202,7 +202,7 @@ impl Handler {
                 resource: resource.into(),
                 context,
             })
-            .map_err(|_| Error::AccessDenied)
+            .map_err(Error::from)
     }
     async fn execute(
         self: &Arc<Self>,

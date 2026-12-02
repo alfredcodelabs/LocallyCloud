@@ -274,7 +274,7 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
                 continue;
             }
             evaluator
-                .authorize(
+                .authorize_explained(
                     locallycloud_core::integration::authorization::AuthorizationRequest {
                         request_identity: caller.clone(),
                         delegated_identity: locallycloud_core::integration::identity::trusted_role(
@@ -290,8 +290,8 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
                         },
                     },
                 )
-                .map_err(|_| {
-                    ApiGwError::Forbidden("Not authorized to assign the API Gateway role".into())
+                .map_err(|refusal| {
+                    ApiGwError::refused(refusal, crate::error::UNEXPLAINED_ROLE_DENIAL)
                 })?;
         }
         Ok(())
@@ -991,11 +991,11 @@ fn authorize_connection_management(
     if !evaluator.strict_sigv4_required() {
         return Ok(());
     }
-    let denied = || ApiGwError::Forbidden("Not authorized to manage this connection".into());
+    let denied = || ApiGwError::Forbidden(crate::error::UNEXPLAINED_CONNECTION_DENIAL.into());
     let (request_identity, delegated_identity) =
         verified_caller(evaluator.as_ref(), request).map_err(|_| denied())?;
     evaluator
-        .authorize(AuthorizationRequest {
+        .authorize_explained(AuthorizationRequest {
             request_identity,
             delegated_identity,
             source_service: "execute-api".into(),
@@ -1003,7 +1003,9 @@ fn authorize_connection_management(
             resource,
             context: context.clone(),
         })
-        .map_err(|_| denied())
+        .map_err(|refusal| {
+            ApiGwError::refused(refusal, crate::error::UNEXPLAINED_CONNECTION_DENIAL)
+        })
 }
 
 async fn connection_belongs_to_endpoint(
@@ -1367,19 +1369,17 @@ impl ApiGwHandler {
         }
         {
             let resource = format!("arn:aws:apigateway:{}::{}", request.region, path);
-            if locallycloud_core::integration::authorization::authorize_native_read(
-                &self.registry,
-                &request,
-                "apigateway",
-                &format!("apigateway:{}", request.method),
-                &resource,
-            )
-            .is_err()
-            {
-                return ApiGwError::Forbidden(
-                    "Not authorized to access API Gateway resources".into(),
+            if let Err(refusal) =
+                locallycloud_core::integration::authorization::authorize_native_read_explained(
+                    &self.registry,
+                    &request,
+                    "apigateway",
+                    &format!("apigateway:{}", request.method),
+                    &resource,
                 )
-                .into_response(&request.request_id, None);
+            {
+                return ApiGwError::refused(refusal, crate::error::UNEXPLAINED_RESOURCE_DENIAL)
+                    .into_response(&request.request_id, None);
             }
         }
         let changes_policy = request.method == Method::PATCH
@@ -1393,18 +1393,19 @@ impl ApiGwHandler {
                         .iter()
                         .any(|patch| patch.get("path").and_then(Value::as_str) == Some("/policy"))
                 });
-        if changes_policy
-            && locallycloud_core::integration::authorization::authorize_native_read(
-                &self.registry,
-                &request,
-                "apigateway",
-                "apigateway:UpdateRestApiPolicy",
-                &format!("arn:aws:apigateway:{}::{}", request.region, path),
-            )
-            .is_err()
-        {
-            return ApiGwError::Forbidden("Not authorized to update REST API policy".into())
-                .into_response(&request.request_id, None);
+        if changes_policy {
+            if let Err(refusal) =
+                locallycloud_core::integration::authorization::authorize_native_read_explained(
+                    &self.registry,
+                    &request,
+                    "apigateway",
+                    "apigateway:UpdateRestApiPolicy",
+                    &format!("arn:aws:apigateway:{}::{}", request.region, path),
+                )
+            {
+                return ApiGwError::refused(refusal, crate::error::UNEXPLAINED_POLICY_DENIAL)
+                    .into_response(&request.request_id, None);
+            }
         }
         let write = !matches!(request.method, Method::GET | Method::HEAD | Method::OPTIONS);
         let _write = if write {

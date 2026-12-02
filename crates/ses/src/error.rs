@@ -1,5 +1,6 @@
 use axum::response::Response;
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::registry::AwsProtocol;
 
 #[derive(Debug)]
@@ -9,14 +10,45 @@ pub(crate) enum Error {
     Missing,
     Exists,
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    AccessDeniedExplained(String),
     Capacity,
     Storage,
     Unsupported,
 }
+const UNEXPLAINED_DENIAL: &str = "Not authorized to perform this SES operation";
+const ACCESS_DENIED_STATUS: u16 = 403;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => Self::AccessDeniedExplained(denial.message()),
+            None => Self::AccessDenied,
+        }
+    }
+}
+
 impl Error {
+    fn access_denied_code(wire: crate::protocol::WireProtocol) -> &'static str {
+        match wire {
+            crate::protocol::WireProtocol::Query => "AccessDenied",
+            crate::protocol::WireProtocol::RestJson => "AccessDeniedException",
+        }
+    }
+
     pub fn response(self, request_id: &str, wire: crate::protocol::WireProtocol) -> Response {
         use crate::protocol::WireProtocol::{Query, RestJson};
         let (code, message, status) = match (self, wire) {
+            (Self::AccessDeniedExplained(message), _) => {
+                return Self::render(
+                    Self::access_denied_code(wire),
+                    message,
+                    ACCESS_DENIED_STATUS,
+                    request_id,
+                    wire,
+                );
+            }
             (Self::BadRequest(message), Query) => ("InvalidParameterValue", message, 400),
             (Self::BadRequest(message), RestJson) => ("BadRequestException", message, 400),
             (Self::Rejected(message), _) => ("MessageRejected", message, 400),
@@ -35,15 +67,10 @@ impl Error {
                 "The specified resource already exists",
                 400,
             ),
-            (Self::AccessDenied, Query) => (
-                "AccessDenied",
-                "Not authorized to perform this SES operation",
-                403,
-            ),
-            (Self::AccessDenied, RestJson) => (
-                "AccessDeniedException",
-                "Not authorized to perform this SES operation",
-                403,
+            (Self::AccessDenied, _) => (
+                Self::access_denied_code(wire),
+                UNEXPLAINED_DENIAL,
+                ACCESS_DENIED_STATUS,
             ),
             (Self::Capacity, Query) => (
                 "Throttling",
@@ -71,8 +98,18 @@ impl Error {
                 404,
             ),
         };
+        Self::render(code, message, status, request_id, wire)
+    }
+
+    fn render(
+        code: &str,
+        message: impl Into<String>,
+        status: u16,
+        request_id: &str,
+        wire: crate::protocol::WireProtocol,
+    ) -> Response {
         let error = AwsError::new(code, message, status).with_request_id(request_id);
-        if wire == Query {
+        if wire == crate::protocol::WireProtocol::Query {
             error
                 .with_xml_namespace("http://ses.amazonaws.com/doc/2010-12-01/")
                 .render(AwsProtocol::Query)

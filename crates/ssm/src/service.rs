@@ -539,7 +539,7 @@ impl SsmHandler {
             vec![request.account_id.clone()],
         );
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity,
                 delegated_identity,
                 source_service: "ssm".into(),
@@ -547,7 +547,7 @@ impl SsmHandler {
                 resource: resource.into(),
                 context,
             })
-            .map_err(|_| SsmError::AccessDenied)
+            .map_err(SsmError::from)
     }
 
     fn dispatcher(

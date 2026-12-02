@@ -227,19 +227,14 @@ impl Trails {
         op: &str,
         resource: &str,
     ) -> Result<(), Error> {
-        locallycloud_core::integration::authorization::authorize_native_read(
+        locallycloud_core::integration::authorization::authorize_native_read_explained(
             &self.registry,
             request,
             "cloudtrail",
             &format!("cloudtrail:{op}"),
             resource,
         )
-        .map_err(|_| {
-            Error::new(
-                "AccessDeniedException",
-                "CloudTrail operation is not authorized",
-            )
-        })
+        .map_err(Error::from)
     }
     pub async fn execute(
         &self,

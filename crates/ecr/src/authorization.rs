@@ -1,11 +1,23 @@
 //! IAM and repository policies apply to each operation, including an already issued token.
 use super::*;
-use locallycloud_core::integration::authorization::{AuthorizationEvaluator, ResourcePolicyError};
+use locallycloud_core::integration::authorization::{
+    AuthorizationEvaluator, Refusal, ResourcePolicyError,
+};
 use locallycloud_core::integration::identity::{trusted_role, CallerIdentity};
 use locallycloud_core::integration::request_context::verified_request_context;
 
-fn denied() -> AwsError {
-    AwsError::new("AccessDeniedException", "Access denied", 400)
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "Access denied";
+/// ECR reports AccessDeniedException with HTTP 400.
+const ACCESS_DENIED_STATUS: u16 = 400;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+fn refused(refusal: Refusal) -> AwsError {
+    AwsError::new(
+        ACCESS_DENIED,
+        refusal.message_or(UNEXPLAINED_DENIAL),
+        ACCESS_DENIED_STATUS,
+    )
 }
 
 fn unavailable() -> AwsError {
@@ -169,7 +181,7 @@ impl EcrHandler {
             .get(&Self::key(&request.account_id, &request.region, name))
             .and_then(|repository| repository.effective_policy.clone());
         evaluator
-            .authorize_resource_policy(
+            .authorize_resource_policy_explained(
                 Self::authorization_request(
                     request,
                     identity,
@@ -180,7 +192,7 @@ impl EcrHandler {
                 policy.as_deref(),
                 &request.account_id,
             )
-            .map_err(|_| denied())
+            .map_err(refused)
     }
 
     pub(super) fn authorize_control_plane(
@@ -228,26 +240,26 @@ impl EcrHandler {
                     return Ok(());
                 }
                 evaluator
-                    .authorize(Self::authorization_request(
+                    .authorize_explained(Self::authorization_request(
                         request,
                         identity,
                         delegated,
                         operation,
                         "*".into(),
                     ))
-                    .map_err(|_| denied())
+                    .map_err(refused)
             }
             "CreateRepository" => {
                 let name = required_repository_name(body)?;
                 evaluator
-                    .authorize(Self::authorization_request(
+                    .authorize_explained(Self::authorization_request(
                         request,
                         identity,
                         delegated,
                         operation,
                         Self::repository_arn(request, name),
                     ))
-                    .map_err(|_| denied())
+                    .map_err(refused)
             }
             "DeleteRepository"
             | "ListImages"
@@ -277,14 +289,14 @@ impl EcrHandler {
             return Ok(());
         }
         evaluator
-            .authorize(Self::authorization_request(
+            .authorize_explained(Self::authorization_request(
                 request,
                 Self::request_identity(request),
                 trusted_role(request),
                 "GetAuthorizationToken",
                 "*".into(),
             ))
-            .map_err(|_| denied())
+            .map_err(refused)
     }
 
     pub(super) fn authorize_registry(

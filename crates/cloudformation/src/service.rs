@@ -2930,41 +2930,23 @@ impl NativeHandler for CfnHandler {
                     })
             })
             .unwrap_or_else(|| "*".into());
-            let allowed = locallycloud_core::integration::authorization::authorize_native_read(
-                &self.registry,
-                &request,
-                "cloudformation",
-                &format!("cloudformation:{op}"),
-                &resource,
-            )
-            .is_ok();
-            let list_allowed = op != "DescribeStacks"
-                || stack_name.is_some()
-                || locallycloud_core::integration::authorization::authorize_native_read(
+            let read = |action: &str, resource: &str| {
+                locallycloud_core::integration::authorization::authorize_native_read_explained(
                     &self.registry,
                     &request,
                     "cloudformation",
-                    "cloudformation:ListStacks",
-                    "*",
+                    action,
+                    resource,
                 )
-                .is_ok();
-            if !allowed || !list_allowed {
-                locallycloud_core::observability::log_service_error(
-                    "cloudformation",
-                    None,
-                    &request.request_id,
-                    "AccessDenied",
-                    403,
-                );
-                return locallycloud_core::error_mapping::AwsError::new(
-                    "AccessDenied",
-                    "Not authorized to perform this CloudFormation operation",
-                    403,
-                )
-                .with_request_id(request.request_id.clone())
-                .with_xml_namespace(crate::error::CFN_XMLNS)
-                .render(AwsProtocol::Query)
-                .into_response();
+                .err()
+            };
+            let refusal = read(&format!("cloudformation:{op}"), &resource).or_else(|| {
+                (op == "DescribeStacks" && stack_name.is_none())
+                    .then(|| read("cloudformation:ListStacks", "*"))
+                    .flatten()
+            });
+            if let Some(refusal) = refusal {
+                return crate::error::access_denied(&refusal, &request.request_id);
             }
         }
         let execution = Self {

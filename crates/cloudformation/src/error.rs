@@ -1,9 +1,34 @@
 //! CloudFormation error model, rendered as a Query-protocol XML error.
 
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::registry::AwsProtocol;
 
 pub const CFN_XMLNS: &str = "http://cloudformation.amazonaws.com/doc/2010-05-15/";
+
+const ACCESS_DENIED: &str = "AccessDenied";
+const UNEXPLAINED_DENIAL: &str = "Not authorized to perform this CloudFormation operation";
+const ACCESS_DENIED_STATUS: u16 = 403;
+
+/// The Query AccessDenied error; AWS explains same-account IAM denials.
+pub(crate) fn access_denied(refusal: &Refusal, request_id: &str) -> axum::response::Response {
+    locallycloud_core::observability::log_service_error(
+        "cloudformation",
+        None,
+        request_id,
+        ACCESS_DENIED,
+        ACCESS_DENIED_STATUS,
+    );
+    AwsError::new(
+        ACCESS_DENIED,
+        refusal.message_or(UNEXPLAINED_DENIAL),
+        ACCESS_DENIED_STATUS,
+    )
+    .with_request_id(request_id.to_owned())
+    .with_xml_namespace(CFN_XMLNS)
+    .render(AwsProtocol::Query)
+    .into_response()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CfnError {

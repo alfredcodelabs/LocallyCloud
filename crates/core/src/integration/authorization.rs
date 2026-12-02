@@ -113,6 +113,8 @@ pub enum DenialReason {
     ResourceExplicitDeny,
 }
 
+const ANY_RESOURCE: &str = "*";
+
 /// An authenticated, same-account denial that AWS explains to the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Denial {
@@ -125,22 +127,24 @@ pub struct Denial {
 impl Denial {
     /// The IAM access-denied message most services return.
     pub fn message(&self) -> String {
-        format!(
-            "User: {} is not authorized to perform: {} on resource: {} {}",
-            self.principal_arn,
-            self.action,
-            self.resource,
-            self.clause()
-        )
+        self.render(|resource| format!(" on resource: {resource}"))
     }
 
     /// Amazon S3 quotes the resource in its access-denied message.
     pub fn s3_message(&self) -> String {
+        self.render(|resource| format!(" on resource: \"{resource}\""))
+    }
+
+    /// AWS names the resource only when the action targets one.
+    fn render(&self, on_resource: impl Fn(&str) -> String) -> String {
+        let resource = match self.resource.as_str() {
+            ANY_RESOURCE => String::new(),
+            resource => on_resource(resource),
+        };
         format!(
-            "User: {} is not authorized to perform: {} on resource: \"{}\" {}",
+            "User: {} is not authorized to perform: {}{resource} {}",
             self.principal_arn,
             self.action,
-            self.resource,
             self.clause()
         )
     }
@@ -601,7 +605,7 @@ mod caller_tests {
         });
         assert_eq!(
             explained.message_or("generic"),
-            "User: arn:aws:iam::000000000000:user/reader is not authorized to perform: kms:ListKeys on resource: * with an explicit deny in a session policy"
+            "User: arn:aws:iam::000000000000:user/reader is not authorized to perform: kms:ListKeys with an explicit deny in a session policy"
         );
     }
 

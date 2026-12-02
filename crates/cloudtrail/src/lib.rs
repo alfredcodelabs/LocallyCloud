@@ -5,6 +5,7 @@
 
 mod trails;
 
+use locallycloud_core::integration::authorization::Refusal;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -375,11 +376,26 @@ fn render_event(event: &AuditEvent) -> Value {
 #[derive(Debug)]
 struct Error {
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
+}
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "CloudTrail operation is not authorized";
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            code: ACCESS_DENIED,
+            message: refusal.message_or(UNEXPLAINED_DENIAL).into(),
+        }
+    }
 }
 impl Error {
     fn new(code: &'static str, message: &'static str) -> Self {
-        Self { code, message }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
     fn internal() -> Self {
         Self::new(
@@ -390,7 +406,7 @@ impl Error {
     fn render(self, request_id: &str) -> Response {
         let status = if self.code == "CloudTrailServiceException" {
             500
-        } else if self.code == "AccessDeniedException" {
+        } else if self.code == ACCESS_DENIED {
             403
         } else {
             400

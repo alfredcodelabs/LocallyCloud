@@ -1,5 +1,5 @@
 use locallycloud_core::error_mapping::AwsError;
-use locallycloud_core::integration::authorization::AuthorizationError;
+use locallycloud_core::integration::authorization::{AuthorizationError, Refusal};
 use locallycloud_core::integration::kms::KmsInternalError;
 
 #[derive(Debug)]
@@ -12,13 +12,28 @@ pub(crate) enum SecretsError {
     EncryptionFailure,
     DecryptionFailure,
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    AccessDeniedExplained(String),
     UnsupportedOperation,
     UnknownOperation,
     Internal,
     Persistence,
 }
 
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "The request is not authorized";
+/// Secrets Manager reports AccessDeniedException with HTTP 400.
+const ACCESS_DENIED_STATUS: u16 = 400;
+
 impl SecretsError {
+    /// AWS explains same-account IAM denials; other refusals keep the generic message.
+    pub(crate) fn from_refusal(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => Self::AccessDeniedExplained(denial.message()),
+            None => Self::from_authorization(refusal.error),
+        }
+    }
+
     pub(crate) fn from_authorization(error: AuthorizationError) -> Self {
         match error {
             AuthorizationError::Denied => Self::AccessDenied,
@@ -91,11 +106,10 @@ impl From<SecretsError> for AwsError {
                 "Secrets Manager could not decrypt the secret value",
                 400,
             ),
-            SecretsError::AccessDenied => (
-                "AccessDeniedException",
-                "The request is not authorized",
-                400,
-            ),
+            SecretsError::AccessDenied => (ACCESS_DENIED, UNEXPLAINED_DENIAL, ACCESS_DENIED_STATUS),
+            SecretsError::AccessDeniedExplained(message) => {
+                return AwsError::new(ACCESS_DENIED, message, ACCESS_DENIED_STATUS);
+            }
             SecretsError::UnsupportedOperation => (
                 "UnsupportedOperationException",
                 "The requested Secrets Manager operation is not implemented",
