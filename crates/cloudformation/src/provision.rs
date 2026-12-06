@@ -2622,7 +2622,24 @@ impl Provisioner {
                 "AWS::SQS::Queue name and FIFO mode require replacement for {logical_id}"
             )));
         }
-        let attributes = sqs_attributes(props);
+        let mut attributes = sqs_attributes(props);
+        let removed_kms =
+            previous.get("KmsMasterKeyId").is_some() && props.get("KmsMasterKeyId").is_none();
+        if removed_kms {
+            attributes.insert("KmsMasterKeyId".into(), json!(""));
+        }
+        if props.get("SqsManagedSseEnabled").is_none()
+            && (previous.get("SqsManagedSseEnabled").is_some() || removed_kms)
+        {
+            let uses_kms = props
+                .get("KmsMasterKeyId")
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.is_empty());
+            attributes.insert(
+                "SqsManagedSseEnabled".into(),
+                json!((!uses_kms).to_string()),
+            );
+        }
         if !attributes.is_empty() {
             self.call_aws_json(
                 "sqs",
@@ -9608,6 +9625,60 @@ mod tests {
     use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
 
     use super::*;
+
+    #[tokio::test]
+    async fn sqs_encryption_updates_remove_previous_mode_without_replacing_queues() {
+        // CFN encryption updates require no interruption and default to SSE-SQS:
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-sqs-queue.html
+        // SetQueueAttributes is a patch: removing a KMS selector requires an empty string.
+        // https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-java-configure-sse.html
+        let registry = ServiceRegistry::with_known_services();
+        locallycloud_sqs::register(&registry);
+        locallycloud_core::integration::InternalDispatcher::ensure_standalone(&registry);
+        let p = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "000000000000".into(),
+        );
+        for name in ["source", "dlq"] {
+            let mut previous = json!({"QueueName":name,"KmsMasterKeyId":"alias/original"});
+            let queue = p.sqs_queue(name, "encryption", &previous).await.unwrap();
+            for (encryption, expected_key, expected_sse) in [
+                (json!({"SqsManagedSseEnabled":true}), None, "true"),
+                (
+                    json!({"KmsMasterKeyId":"alias/restored"}),
+                    Some("alias/restored"),
+                    "false",
+                ),
+                (json!({}), None, "true"),
+                (json!({"SqsManagedSseEnabled":false}), None, "false"),
+                (json!({}), None, "true"),
+            ] {
+                let mut desired = encryption;
+                desired["QueueName"] = json!(name);
+                let updated = p
+                    .update_sqs_queue(name, &queue.ref_value, &previous, &desired)
+                    .await
+                    .unwrap();
+                assert_eq!(updated.ref_value, queue.ref_value);
+                let response = p
+                    .call_aws_json(
+                        "sqs",
+                        "AmazonSQS.GetQueueAttributes",
+                        json!({"QueueUrl":queue.ref_value,"AttributeNames":["All"]}),
+                        name,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response["Attributes"]["KmsMasterKeyId"].as_str(),
+                    expected_key
+                );
+                assert_eq!(response["Attributes"]["SqsManagedSseEnabled"], expected_sse);
+                previous = desired;
+            }
+        }
+    }
 
     #[test]
     fn dynamodb_sse_maps_customer_key_selectors_and_rejects_invalid_fields() {
