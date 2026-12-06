@@ -1,0 +1,372 @@
+//! Customer-managed table keys for the native row store.
+
+use std::sync::{Arc, Weak};
+
+use locallycloud_core::{
+    handler::ServiceRequest,
+    integration::{kms::KmsInternalError, RequestIdentity},
+    registry::ServiceRegistry,
+};
+use locallycloud_state::StateCipher;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::{
+    encryption::{TableKeyEnvelope, TableKeyScope, TableKeys},
+    error::DdbError,
+    ops,
+    service::authorization_targets,
+    store::{StoredTable, TableData, TableStore},
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeKey {
+    pub scope: TableKeyScope,
+    pub envelope: TableKeyEnvelope,
+    pub arn: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Prepared {
+    pub create: Option<TableData>,
+    targets: Vec<(String, Option<Arc<StoredTable>>)>,
+}
+
+impl Prepared {
+    // Pin the table incarnation between asynchronous KMS checks and the operation gate.
+    pub fn validate(&self, store: &TableStore, request: &ServiceRequest) -> Result<(), DdbError> {
+        for (name, expected) in &self.targets {
+            let current = store.get(&request.account_id, &request.region, name);
+            let same = match (expected, &current) {
+                (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return Err(DdbError::ResourceInUse(
+                    "Table changed during KMS authorization; retry the request".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unavailable() -> DdbError {
+    DdbError::Internal("Encrypted table storage is unavailable".into())
+}
+
+fn kms_error(error: KmsInternalError) -> DdbError {
+    match error {
+        KmsInternalError::AccessDenied
+        | KmsInternalError::Disabled
+        | KmsInternalError::NotFound
+        | KmsInternalError::InvalidState
+        | KmsInternalError::InvalidCiphertext => {
+            DdbError::AccessDenied("KMS key access denied".into())
+        }
+        KmsInternalError::InvalidRequest => DdbError::Validation("Invalid DynamoDB KMS key".into()),
+        KmsInternalError::Unavailable | KmsInternalError::Internal => unavailable(),
+    }
+}
+
+fn keys(store: &TableStore, registry: &Weak<ServiceRegistry>) -> Result<TableKeys, DdbError> {
+    let dispatcher = registry
+        .upgrade()
+        .and_then(|r| r.internal_dispatcher())
+        .ok_or_else(unavailable)?;
+    TableKeys::with_config(
+        dispatcher,
+        store.cipher.clone().ok_or_else(unavailable)?,
+        &store.kms_config,
+    )
+    .map_err(|_| unavailable())
+}
+
+fn identity(request: &ServiceRequest) -> RequestIdentity {
+    RequestIdentity {
+        account_id: request.account_id.clone(),
+        access_key_id: request
+            .headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(RequestIdentity::access_key_from_authorization),
+        arn: None,
+    }
+}
+
+fn selector(body: &Value) -> Result<Option<&str>, DdbError> {
+    let Some(spec) = body.get("SSESpecification") else {
+        return Ok(None);
+    };
+    let Some(key) = spec.get("KMSMasterKeyId") else {
+        return Ok(None);
+    };
+    if spec.get("Enabled").and_then(Value::as_bool) != Some(true)
+        || spec
+            .get("SSEType")
+            .is_some_and(|kind| kind.as_str() != Some("KMS"))
+    {
+        return Err(DdbError::Validation(
+            "Customer-managed keys require Enabled=true and SSEType=KMS".into(),
+        ));
+    }
+    key.as_str()
+        .filter(|key| !key.is_empty())
+        .map(Some)
+        .ok_or_else(|| {
+            DdbError::Validation("KMSMasterKeyId must be a nonempty key ID, ARN or alias".into())
+        })
+}
+
+fn normalize(body: &mut Value) {
+    if let Some(spec) = body
+        .get_mut("SSESpecification")
+        .and_then(Value::as_object_mut)
+    {
+        spec.remove("KMSMasterKeyId");
+    }
+}
+
+fn data_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "PutItem"
+            | "GetItem"
+            | "UpdateItem"
+            | "DeleteItem"
+            | "Query"
+            | "Scan"
+            | "BatchWriteItem"
+            | "BatchGetItem"
+            | "TransactWriteItems"
+            | "TransactGetItems"
+            | "ExecuteStatement"
+            | "ExecuteTransaction"
+            | "BatchExecuteStatement"
+    )
+}
+
+fn supported_integrations(operation: &str, body: &Value) -> Result<(), DdbError> {
+    if matches!(
+        operation,
+        "RestoreTableToPointInTime"
+            | "ExportTableToPointInTime"
+            | "EnableKinesisStreamingDestination"
+            | "TransactWriteItems"
+            | "ExecuteTransaction"
+    ) || body
+        .get("ReplicaUpdates")
+        .and_then(Value::as_array)
+        .is_some_and(|updates| !updates.is_empty())
+        || (operation == "UpdateContinuousBackups"
+            && body
+                .pointer("/PointInTimeRecoverySpecification/PointInTimeRecoveryEnabled")
+                .and_then(Value::as_bool)
+                == Some(true))
+        || body
+            .pointer("/StreamSpecification/StreamEnabled")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return Err(DdbError::Validation("Native customer-managed tables do not support streams, replicas, PITR, exports or write transactions".into()));
+    }
+    Ok(())
+}
+
+pub(crate) async fn prepare(
+    store: &Arc<TableStore>,
+    registry: &Weak<ServiceRegistry>,
+    request: &ServiceRequest,
+    operation: &str,
+    body: &mut Value,
+) -> Result<Prepared, DdbError> {
+    let mut prepared = Prepared::default();
+    if operation == "CreateTable" {
+        let Some(selected) = selector(body)?.map(str::to_owned) else {
+            return Ok(prepared);
+        };
+        normalize(body);
+        let ctx = ops::Ctx {
+            store,
+            region: &request.region,
+            account: &request.account_id,
+        };
+        let mut data = ops::prepare_create_table(&ctx, body)?;
+        supported_integrations(operation, body)?;
+        if store
+            .get(&request.account_id, &request.region, &data.def.name)
+            .is_some()
+        {
+            return Err(DdbError::ResourceInUse("Table already exists".into()));
+        }
+        let keys = keys(store, registry)?;
+        let scope = TableKeyScope::new(
+            &request.account_id,
+            &request.region,
+            &data.def.name,
+            uuid::Uuid::new_v4(),
+        )?;
+        let (call, canonical) = keys
+            .generation_context(
+                &scope,
+                Some(&selected),
+                &request.request_id,
+                identity(request),
+                locallycloud_core::integration::identity::trusted_role(request),
+            )
+            .await
+            .map_err(kms_error)?;
+        let material = keys
+            .generate(&scope, call, Some(&canonical))
+            .await
+            .map_err(kms_error)?;
+        let bytes = material
+            .plaintext
+            .as_slice()
+            .try_into()
+            .map_err(|_| unavailable())?;
+        data.data_cipher = Some(Arc::new(StateCipher::with_key(bytes)));
+        data.cmk = Some(NativeKey {
+            scope,
+            envelope: material.envelope,
+            arn: material.key_arn,
+        });
+        prepared.create = Some(data);
+        return Ok(prepared);
+    }
+    for (_, target) in authorization_targets(operation, body)? {
+        let prefix = format!(
+            "arn:aws:dynamodb:{}:{}:table/",
+            request.region, request.account_id
+        );
+        let name = target.strip_prefix(&prefix).unwrap_or(&target).to_owned();
+        if prepared
+            .targets
+            .iter()
+            .any(|(existing, _)| existing == &name)
+        {
+            continue;
+        }
+        let table = store.get(&request.account_id, &request.region, &name);
+        prepared.targets.push((name, table.clone()));
+        let Some(table) = table else { continue };
+        let (cmk, loaded) = {
+            let data = table.read().await;
+            (data.cmk.clone(), data.data_cipher.is_some())
+        };
+        let Some(cmk) = cmk else { continue };
+        supported_integrations(operation, body)?;
+        if operation == "UpdateTable" && body.get("SSESpecification").is_some() {
+            let selected = selector(body)?.ok_or_else(|| {
+                DdbError::Validation("Changing a native table KMS key is not implemented".into())
+            })?;
+            let (_, canonical) = keys(store, registry)?
+                .generation_context(
+                    &cmk.scope,
+                    Some(selected),
+                    &request.request_id,
+                    identity(request),
+                    locallycloud_core::integration::identity::trusted_role(request),
+                )
+                .await
+                .map_err(kms_error)?;
+            if canonical != cmk.arn {
+                return Err(DdbError::Validation(
+                    "Changing a native table KMS key is not implemented".into(),
+                ));
+            }
+            normalize(body);
+        }
+        if !data_operation(operation) {
+            continue;
+        }
+        let keys = keys(store, registry)?;
+        let call = keys
+            .decryption_context(
+                &cmk.scope,
+                &cmk.envelope,
+                &request.request_id,
+                identity(request),
+                locallycloud_core::integration::identity::trusted_role(request),
+            )
+            .map_err(kms_error)?;
+        if loaded {
+            keys.authorize(&cmk.scope, call, &cmk.envelope)
+                .await
+                .map_err(kms_error)?;
+        } else {
+            let plaintext = keys
+                .open(&cmk.scope, call, &cmk.envelope)
+                .await
+                .map_err(kms_error)?;
+            let bytes = plaintext.as_slice().try_into().map_err(|_| unavailable())?;
+            load(
+                store.clone(),
+                table,
+                Arc::new(StateCipher::with_key(bytes)),
+                cmk,
+            )
+            .await?;
+        }
+    }
+    Ok(prepared)
+}
+
+async fn load(
+    store: Arc<TableStore>,
+    table: Arc<StoredTable>,
+    cipher: Arc<StateCipher>,
+    key: NativeKey,
+) -> Result<(), DdbError> {
+    tokio::task::spawn_blocking(move || {
+        let mut data = table.data.blocking_write();
+        if data.data_cipher.is_some() { return Ok(()); }
+        let state = store.state.as_ref().ok_or_else(unavailable)?;
+        let connection = state.connection().map_err(|_| unavailable())?;
+        let mut query = connection.prepare("SELECT item_key,item FROM dynamodb_items WHERE account=?1 AND region=?2 AND name=?3 ORDER BY item_key")
+            .map_err(|_| unavailable())?;
+        let mut rows = query.query(rusqlite::params![key.scope.account(), key.scope.region(), key.scope.table_name()]).map_err(|_| unavailable())?;
+        // Publish only a complete authenticated load, so a corrupt row never exposes partial data.
+        let mut items = std::collections::BTreeMap::new();
+        while let Some(row) = rows.next().map_err(|_| unavailable())? {
+            let encoded_key: String = row.get(0).map_err(|_| unavailable())?;
+            let encoded_item: String = row.get(1).map_err(|_| unavailable())?;
+            let item = crate::recovery::decode_item(Some(&cipher), &[key.scope.account(), key.scope.region(), key.scope.table_name()], &encoded_key, &encoded_item)?;
+            let item_key = serde_json::from_str(&encoded_key).map_err(|_| unavailable())?;
+            items.insert(item_key, item);
+        }
+        data.items = items;
+        data.data_cipher = Some(cipher);
+        Ok(())
+    }).await.map_err(|_| unavailable())?
+}
+
+pub(crate) async fn describe(
+    store: &TableStore,
+    request: &ServiceRequest,
+    operation: &str,
+    value: &mut Value,
+) {
+    let field = match operation {
+        "DescribeTable" => "Table",
+        "CreateTable" | "UpdateTable" => "TableDescription",
+        _ => return,
+    };
+    let Some(name) = value
+        .get(field)
+        .and_then(|table| table.get("TableName"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let Some(table) = store.get(&request.account_id, &request.region, name) else {
+        return;
+    };
+    let data = table.read().await;
+    if let Some(key) = &data.cmk {
+        value[field]["SSEDescription"] =
+            json!({"Status":"ENABLED","SSEType":"KMS","KMSMasterKeyArn":key.arn});
+    }
+}

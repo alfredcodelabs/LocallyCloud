@@ -250,6 +250,8 @@ fn ttl_instant(deadline_secs: f64) -> tokio::time::Instant {
 
 /// Live table state behind a per-table lock.
 pub struct TableData {
+    pub(crate) cmk: Option<crate::native_encryption::NativeKey>,
+    pub(crate) data_cipher: Option<Arc<StateCipher>>,
     pub def: TableDefinition,
     pub(crate) write_window: crate::capacity::WriteWindow,
     persist_id: String,
@@ -286,6 +288,8 @@ impl TableData {
         pitr_enabled: bool,
     ) -> Self {
         TableData {
+            cmk: None,
+            data_cipher: None,
             def,
             persist_id: uuid::Uuid::new_v4().to_string(),
             persisted: false,
@@ -476,7 +480,7 @@ pub struct TxnOutcome {
 
 /// Table access registers persistence candidates at the mutation boundary.
 pub struct StoredTable {
-    data: Arc<RwLock<TableData>>,
+    pub(crate) data: Arc<RwLock<TableData>>,
     key: ScopedKey,
     pending: Arc<DashSet<ScopedKey>>,
 }
@@ -510,6 +514,7 @@ impl StoredTable {
 /// Region/account-scoped table store.
 #[derive(Default)]
 pub struct TableStore {
+    pub(crate) kms_config: crate::DynamoDbConfig,
     tables: DashMap<ScopedKey, Arc<StoredTable>>,
     pending_tables: Arc<DashSet<ScopedKey>>,
     maintenance_tables: DashSet<ScopedKey>,
@@ -555,6 +560,7 @@ impl TableStore {
         config.validate().map_err(DdbError::Internal)?;
         let mut store = Self::default();
         store.capacity.enabled = config.simulate_write_limits;
+        store.kms_config = config;
         Ok(store)
     }
 
@@ -656,6 +662,16 @@ impl TableStore {
                 )?;
                 let saved: PersistedTable =
                     serde_json::from_str(&metadata).map_err(persist_error)?;
+                if saved.cmk.as_ref().is_some_and(|key| {
+                    key.scope.account() != account
+                        || key.scope.region() != region
+                        || key.scope.table_name() != name
+                        || saved.def.sse_type.as_deref() != Some("KMS")
+                }) {
+                    return Err(DdbError::Internal(
+                        "Encrypted table identity is invalid".into(),
+                    ));
+                }
                 let key = (account, region, name);
                 store.tables.insert(
                     key.clone(),
@@ -683,6 +699,12 @@ impl TableStore {
             .map_err(persist_error)?;
         for row in rows {
             let (account, region, name, key, item) = row.map_err(persist_error)?;
+            if store
+                .get(&account, &region, &name)
+                .is_some_and(|table| table.data.try_read().is_ok_and(|data| data.cmk.is_some()))
+            {
+                continue;
+            }
             let item = crate::recovery::decode_item(
                 store.cipher.as_deref(),
                 &[&account, &region, &name],
@@ -900,6 +922,12 @@ impl TableStore {
             .map_err(persist_error)?;
         for (account, region, table) in &locked {
             let name = &table.def.name;
+            if table.cmk.is_some() && table.data_cipher.is_none() && !table.dirty_keys.is_empty() {
+                return Err(DdbError::Internal(
+                    "Encrypted table key is not available".into(),
+                ));
+            }
+            let data_cipher = table.data_cipher.as_deref().or(self.cipher.as_deref());
             if !table.persisted {
                 // A new incarnation must not inherit the previous table's child rows.
                 transaction
@@ -928,7 +956,7 @@ impl TableStore {
                 let sequence: i64 = record.sequence_number.parse().map_err(persist_error)?;
                 let encoded = serde_json::to_string(record).map_err(persist_error)?;
                 let encoded = crate::recovery::encode(
-                    self.cipher.as_deref(),
+                    data_cipher,
                     table.def.sse_type.is_some(),
                     &[
                         "dynamodb-stream",
@@ -942,7 +970,7 @@ impl TableStore {
                 transaction.execute("INSERT INTO dynamodb_stream_records(account,region,name,sequence,record) VALUES(?1,?2,?3,?4,?5)",
                     params![account,region,name,sequence,encoded]).map_err(persist_error)?;
             }
-            crate::recovery::record(&transaction, account, region, table, self.cipher.as_deref())?;
+            crate::recovery::record(&transaction, account, region, table, data_cipher)?;
             for key in &table.dirty_keys {
                 let encoded_key = serde_json::to_string(key).map_err(persist_error)?;
                 if let Some(version) = table.replica_versions.get(key) {
@@ -953,7 +981,7 @@ impl TableStore {
                 }
                 if let Some(item) = table.items.get(key) {
                     let encoded_item = crate::recovery::encode_item(
-                        self.cipher.as_deref(),
+                        data_cipher,
                         table.def.sse_type.is_some(),
                         &[account, region, name],
                         &encoded_key,
@@ -1800,6 +1828,8 @@ mod tests {
 
 #[derive(Serialize, Deserialize)]
 struct PersistedTable {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cmk: Option<crate::native_encryption::NativeKey>,
     def: TableDefinition,
     #[serde(default)]
     persist_id: String,
@@ -1824,6 +1854,7 @@ impl PersistedTable {
 
     fn from_data(data: &TableData) -> Self {
         Self {
+            cmk: data.cmk.clone(),
             def: data.def.clone(),
             persist_id: data.persist_id.clone(),
             tags: data.tags.clone(),
@@ -1840,6 +1871,8 @@ impl PersistedTable {
     fn into_data(self) -> TableData {
         let persist_id = self.identity();
         TableData {
+            cmk: self.cmk,
+            data_cipher: None,
             def: self.def,
             persist_id,
             persisted: true,

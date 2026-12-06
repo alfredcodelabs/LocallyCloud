@@ -711,6 +711,7 @@ mod tests {
             ("postgres16", "docker/library/postgres", "16-bookworm"),
             ("postgres17", "docker/library/postgres", "17-bookworm"),
             ("postgres18", "docker/library/postgres", "18-bookworm"),
+            ("nodejs26.x", "lambda/nodejs", "26"),
             ("nodejs24.x", "lambda/nodejs", "24"),
             ("python3.14", "lambda/python", "3.14"),
             ("ruby4.0", "lambda/ruby", "4.0"),

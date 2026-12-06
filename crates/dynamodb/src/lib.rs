@@ -12,6 +12,7 @@ pub mod error;
 pub mod expression;
 mod leading_keys;
 pub mod migration;
+mod native_encryption;
 pub mod ops;
 pub mod partiql;
 mod recovery;

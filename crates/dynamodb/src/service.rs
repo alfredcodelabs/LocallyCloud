@@ -431,7 +431,7 @@ impl NativeHandler for DynamoHandler {
                 .into_response(&request.request_id, None)
             }
         };
-        let body = match parse_body(&request) {
+        let mut body = match parse_body(&request) {
             Ok(body) => body,
             Err(err) => return err.into_response(&request.request_id, Some(op.as_str())),
         };
@@ -440,7 +440,22 @@ impl NativeHandler for DynamoHandler {
         {
             return error.into_response(&request.request_id, Some(op.as_str()));
         }
+        let mut prepared = match crate::native_encryption::prepare(
+            &self.store,
+            &self.registry,
+            &request,
+            &op,
+            &mut body,
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => return error.into_response(&request.request_id, Some(op.as_str())),
+        };
         let gate = self.store.operation_gate.clone().lock_owned().await;
+        if let Err(error) = prepared.validate(&self.store, &request) {
+            return error.into_response(&request.request_id, Some(op.as_str()));
+        }
         let gate = if self.store.has_uncommitted() {
             match self.store.persist_locked(gate).await {
                 Ok(gate) => gate,
@@ -474,9 +489,30 @@ impl NativeHandler for DynamoHandler {
         if may_mutate {
             self.store.mark_uncommitted();
         }
-        let result = self
-            .dispatch(&op, &context(&self.store, &request), &body)
-            .await;
+        let mut result = match prepared.create.take() {
+            Some(data) => {
+                let name = data.def.name.clone();
+                match self
+                    .store
+                    .create(&request.account_id, &request.region, data)
+                {
+                    Ok(()) => ops::describe_table(
+                        &context(&self.store, &request),
+                        &serde_json::json!({"TableName":name}),
+                    )
+                    .await
+                    .map(|value| serde_json::json!({"TableDescription":value["Table"]})),
+                    Err(error) => Err(error),
+                }
+            }
+            None => {
+                self.dispatch(&op, &context(&self.store, &request), &body)
+                    .await
+            }
+        };
+        if let Ok(value) = &mut result {
+            crate::native_encryption::describe(&self.store, &request, &op, value).await;
+        }
         if !read_only || self.store.has_dirty_items().await {
             if let Err(err) = self.store.persist_locked(gate).await {
                 return err.into_response(&request.request_id, Some(op.as_str()));

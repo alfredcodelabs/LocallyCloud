@@ -24,7 +24,7 @@ Options:\n\
   --arch x86_64|arm64    Override automatic host architecture selection\n\
   --digest sha256:HEX    Pin install/update to an immutable image digest\n\
   -h, --help            Print this help\n\n\
-Examples: nodejs24.x, python3.14, ruby4.0, dotnet10, provided.al2023, postgres16.\n\
+Examples: nodejs26.x, nodejs24.x, python3.14, ruby4.0, dotnet10, provided.al2023, postgres16.\n\
 Preparation requires Python 3. Listing, rollback and removal do not.\n\
 No server, state database or KMS master key is required.";
 

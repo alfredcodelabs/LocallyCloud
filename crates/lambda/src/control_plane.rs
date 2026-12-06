@@ -1760,6 +1760,49 @@ mod tests {
     }
 
     #[test]
+    fn node26_create_and_upgrade_preserve_code_and_reject_unknown_runtime() {
+        // https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html
+        let store = FunctionStore::new();
+        let (region, account) = ("us-east-1", "000000000000");
+        let mut input = create_input("node26");
+        input["Runtime"] = serde_json::json!("nodejs26.x");
+        let (_, output) = create_function(&store, region, account, &input, None).unwrap();
+        assert_eq!(output.unwrap()["Runtime"], "nodejs26.x");
+        input["FunctionName"] = serde_json::json!("upgrade");
+        input["Runtime"] = serde_json::json!("nodejs24.x");
+        let (_, before) = create_function(&store, region, account, &input, None).unwrap();
+        let before = before.unwrap();
+        let (_, after) = update_function_configuration(
+            &store,
+            region,
+            account,
+            "upgrade",
+            &serde_json::json!({"Runtime":"nodejs26.x"}),
+            None,
+        )
+        .unwrap();
+        let after = after.unwrap();
+        assert_eq!(after["Runtime"], "nodejs26.x");
+        assert_eq!(after["CodeSha256"], before["CodeSha256"]);
+        assert!(update_function_configuration(
+            &store,
+            region,
+            account,
+            "upgrade",
+            &serde_json::json!({"Runtime":"nodejs999.x"}),
+            None
+        )
+        .is_err());
+        assert_eq!(
+            get_function(&store, region, account, "upgrade")
+                .unwrap()
+                .1
+                .unwrap()["Configuration"]["Runtime"],
+            "nodejs26.x"
+        );
+    }
+
+    #[test]
     fn image_functions_report_ecr_code_and_keep_image_config_across_updates() {
         let store = FunctionStore::new();
         let (region, account) = ("us-east-1", "000000000000");

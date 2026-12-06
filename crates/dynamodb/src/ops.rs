@@ -199,6 +199,13 @@ fn parse_indexes(req: &Value, field: &str, global: bool) -> Result<Vec<Secondary
 }
 
 pub async fn create_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
+    let data = prepare_create_table(ctx, req)?;
+    let description = describe(&data.def, 0);
+    ctx.store.create(ctx.account, ctx.region, data)?;
+    Ok(json!({"TableDescription": description}))
+}
+
+pub(crate) fn prepare_create_table(ctx: &Ctx<'_>, req: &Value) -> Result<TableData, DdbError> {
     let name = req_str(req, "TableName")?.to_string();
     crate::store::validate_table_name(&name)?;
     let key_schema = parse_key_schema(
@@ -353,9 +360,7 @@ pub async fn create_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError>
         replicas: Vec::new(),
     };
     let tags = parse_tag_list(req.get("Tags"))?;
-    let data = TableData::new(def.clone(), tags, None, false);
-    ctx.store.create(ctx.account, ctx.region, data)?;
-    Ok(json!({ "TableDescription": describe(&def, 0) }))
+    Ok(TableData::new(def, tags, None, false))
 }
 
 fn describe_warm(warm: WarmThroughput) -> Value {
