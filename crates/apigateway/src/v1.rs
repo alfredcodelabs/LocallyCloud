@@ -15,6 +15,7 @@ use crate::logging::{preflight, rest_stage_logging};
 use crate::store::{gen_id, ApiGwStore, RestApiRecord};
 
 pub struct Ctx<'a> {
+    pub(crate) invoke_endpoint: &'a crate::endpoint::InvokeEndpoint,
     pub store: &'a ApiGwStore,
     pub registry: &'a Weak<ServiceRegistry>,
     pub region: &'a str,
@@ -2626,6 +2627,7 @@ mod tests {
         let store = ApiGwStore::new();
         let registry = Weak::new();
         let ctx = Ctx {
+            invoke_endpoint: &crate::endpoint::InvokeEndpoint::default(),
             store: &store,
             registry: &registry,
             region: "us-east-1",
@@ -2676,6 +2678,7 @@ mod tests {
         let store = ApiGwStore::new();
         let registry = Weak::new();
         let ctx = Ctx {
+            invoke_endpoint: &crate::endpoint::InvokeEndpoint::default(),
             store: &store,
             registry: &registry,
             region: "us-east-1",

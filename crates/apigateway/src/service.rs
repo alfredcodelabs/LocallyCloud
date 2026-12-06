@@ -28,6 +28,7 @@ use crate::v1::Ctx;
 use crate::{v1, v2, websocket};
 
 pub(crate) struct ApiGwHandler {
+    invoke_endpoint: crate::endpoint::InvokeEndpoint,
     store: Arc<ApiGwStore>,
     validator: JwtValidator,
     http: crate::http_integration::HttpIntegrationClient,
@@ -313,6 +314,7 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
             persistence: None,
             configuration_gate: tokio::sync::RwLock::new(()),
             trace_sampler: crate::xray::Sampler::default(),
+            invoke_endpoint: crate::endpoint::InvokeEndpoint::default(),
         }
     }
 
@@ -1441,6 +1443,7 @@ impl ApiGwHandler {
             None
         };
         let ctx = Ctx {
+            invoke_endpoint: &self.invoke_endpoint,
             store: staged.as_ref().unwrap_or(&self.store),
             registry: &self.registry,
             region: &request.region,
@@ -1573,9 +1576,36 @@ pub async fn register_with_state_and_network(
     config: crate::ApiGatewayConfig,
     listeners: &[std::net::SocketAddr],
 ) -> Result<ApiGatewayWafBinding, String> {
+    let listen = listeners.first().copied().unwrap_or_else(|| {
+        locallycloud_core::config::LocallyCloudConfig::resolve(&|_| None)
+            .expect("core defaults are valid")
+            .listen_addr
+    });
+    let endpoint = locallycloud_core::endpoint::EndpointResolver::resolve(None, listen);
+    register_with_state_and_endpoint(
+        registry,
+        state,
+        acm,
+        config,
+        listeners,
+        endpoint.guest_endpoint(),
+    )
+    .await
+}
+
+/// Advertise invocation URLs using the composition root's resolved protocol and port.
+pub async fn register_with_state_and_endpoint(
+    registry: &Arc<ServiceRegistry>,
+    state: Arc<locallycloud_state::StateDb>,
+    acm: Arc<dyn locallycloud_acm::AcmAssociationApi>,
+    config: crate::ApiGatewayConfig,
+    listeners: &[std::net::SocketAddr],
+    endpoint: &str,
+) -> Result<ApiGatewayWafBinding, String> {
     config.validate()?;
     let http = crate::http_integration::HttpIntegrationClient::with_config(&config, listeners)?;
     let mut handler = ApiGwHandler::new(Arc::downgrade(registry));
+    handler.invoke_endpoint = crate::endpoint::InvokeEndpoint::parse(endpoint)?;
     handler.store = Arc::new(ApiGwStore::with_config(config)?);
     handler.http = http;
     handler.domains = DomainBindings::with_acm(acm);
@@ -2804,7 +2834,7 @@ mod tests {
             api["routeSelectionExpression"],
             "$request.method $request.path"
         );
-        assert!(api["apiEndpoint"].as_str().unwrap().starts_with("https://"));
+        assert!(api["apiEndpoint"].as_str().unwrap().starts_with("http://"));
         let api_id = api["apiId"].as_str().unwrap().to_string();
 
         // Integration (default payload format 2.0).
@@ -2862,7 +2892,7 @@ mod tests {
         assert_eq!(s, 201);
         assert_eq!(api["protocolType"], "WEBSOCKET");
         assert_eq!(api["routeSelectionExpression"], "$request.body.action");
-        assert!(api["apiEndpoint"].as_str().unwrap().starts_with("wss://"));
+        assert!(api["apiEndpoint"].as_str().unwrap().starts_with("ws://"));
         let api_id = api["apiId"].as_str().unwrap().to_string();
 
         for key in ["$connect", "$disconnect", "$default", "sendMessage"] {
@@ -3712,6 +3742,89 @@ mod tests {
         let h = test_handler(std::sync::Weak::new());
         let (s, _) = call(&h, Method::GET, "/bogus", Value::Null).await;
         assert_eq!(s, 404);
+    }
+
+    #[tokio::test]
+    async fn api_endpoint_reads_follow_the_current_listener_after_restart_or_reconfiguration() {
+        let mut h = test_handler(std::sync::Weak::new());
+        h.invoke_endpoint =
+            crate::endpoint::InvokeEndpoint::parse("https://aws.localhost:14566").unwrap();
+        let (status, api) = call(
+            &h,
+            Method::POST,
+            "/v2/apis",
+            json!({"name":"local","protocolType":"HTTP"}),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let id = api["apiId"].as_str().unwrap();
+        assert_eq!(
+            api["apiEndpoint"],
+            format!("https://{id}.execute-api.us-east-1.amazonaws.localhost:14566")
+        );
+        h.invoke_endpoint =
+            crate::endpoint::InvokeEndpoint::parse("http://127.0.0.1:24566").unwrap();
+        let expected = format!("http://{id}.execute-api.us-east-1.amazonaws.localhost:24566");
+        let (_, found) = call(&h, Method::GET, &format!("/v2/apis/{id}"), Value::Null).await;
+        assert_eq!(found["apiEndpoint"], expected);
+        let (_, listed) = call(&h, Method::GET, "/v2/apis", Value::Null).await;
+        assert_eq!(listed["items"][0]["apiEndpoint"], expected);
+        let (_, updated) = call(
+            &h,
+            Method::PATCH,
+            &format!("/v2/apis/{id}"),
+            json!({"name":"renamed"}),
+        )
+        .await;
+        assert_eq!(updated["apiEndpoint"], expected);
+    }
+
+    #[tokio::test]
+    async fn route_scope_shape_is_validated_before_creation_or_update() {
+        let h = test_handler(std::sync::Weak::new());
+        let (_, api) = call(
+            &h,
+            Method::POST,
+            "/v2/apis",
+            json!({"name":"scopes","protocolType":"HTTP"}),
+        )
+        .await;
+        let path = format!("/v2/apis/{}/routes", api["apiId"].as_str().unwrap());
+        for invalid in [
+            json!("read"),
+            json!({"read":true}),
+            json!([true]),
+            json!([""]),
+        ] {
+            let (status, _) = call(
+                &h,
+                Method::POST,
+                &path,
+                json!({"routeKey":"GET /health","authorizationScopes":invalid}),
+            )
+            .await;
+            assert_eq!(status, 400);
+        }
+        let (_, routes) = call(&h, Method::GET, &path, Value::Null).await;
+        assert_eq!(routes["items"], json!([]));
+        let (_, route) = call(
+            &h,
+            Method::POST,
+            &path,
+            json!({"routeKey":"GET /health","authorizationScopes":[]}),
+        )
+        .await;
+        let route_path = format!("{path}/{}", route["routeId"].as_str().unwrap());
+        let (status, _) = call(
+            &h,
+            Method::PATCH,
+            &route_path,
+            json!({"authorizationScopes":"read"}),
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (_, observed) = call(&h, Method::GET, &route_path, Value::Null).await;
+        assert_eq!(observed["authorizationScopes"], json!([]));
     }
 
     mod websocket_management_tests {

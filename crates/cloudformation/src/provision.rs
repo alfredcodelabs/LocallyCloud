@@ -117,6 +117,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::ApiGateway::Method",
     "AWS::ApiGateway::Deployment",
     "AWS::ApiGatewayV2::Api",
+    "AWS::ApiGatewayV2::Authorizer",
     "AWS::ApiGatewayV2::Integration",
     "AWS::ApiGatewayV2::Route",
     "AWS::ApiGatewayV2::Stage",
@@ -340,6 +341,9 @@ impl Provisioner {
                 self.apigateway_deployment(logical_id, properties).await
             }
             "AWS::ApiGatewayV2::Api" => self.apigateway_v2_api(logical_id, properties).await,
+            "AWS::ApiGatewayV2::Authorizer" => {
+                self.apigateway_v2_authorizer(logical_id, properties).await
+            }
             "AWS::ApiGatewayV2::Integration" => {
                 self.apigateway_v2_integration(logical_id, properties).await
             }
@@ -760,14 +764,29 @@ impl Provisioner {
                 self.apigateway_deployment(logical_id, properties).await
             }
             "AWS::ApiGatewayV2::Api" => {
-                self.update_apigateway_v2_api(
+                let response = self
+                    .update_apigateway_v2_api(
+                        logical_id,
+                        &current.ref_value,
+                        previous_properties,
+                        properties,
+                    )
+                    .await?;
+                let mut updated = current.clone();
+                updated.attributes.insert(
+                    "ApiEndpoint".into(),
+                    required_response_string(&response, "apiEndpoint", logical_id)?,
+                );
+                Ok(updated)
+            }
+            "AWS::ApiGatewayV2::Authorizer" => {
+                self.update_apigateway_v2_authorizer(
                     logical_id,
-                    &current.ref_value,
+                    current,
                     previous_properties,
                     properties,
                 )
-                .await?;
-                Ok(current.clone())
+                .await
             }
             "AWS::ApiGatewayV2::Integration" => {
                 ensure_only_supported_changes(
@@ -1017,6 +1036,10 @@ impl Provisioner {
                     .await
             }
             "AWS::ApiGatewayV2::Api" => self.delete_apigateway_v2_api(physical_id).await,
+            "AWS::ApiGatewayV2::Authorizer" => {
+                self.delete_apigateway_v2_authorizer(physical_id, properties)
+                    .await
+            }
             "AWS::ApiGatewayV2::Integration" => {
                 self.delete_apigateway_v2_integration(physical_id, properties)
                     .await
@@ -2085,6 +2108,14 @@ impl Provisioner {
                 "SSESpecification",
             ],
         )?;
+        if let Some(specification) = props.get("SSESpecification") {
+            dynamodb_known_object_fields(
+                logical_id,
+                "GlobalTable.SSESpecification",
+                specification,
+                &["SSEEnabled", "SSEType"],
+            )?;
+        }
         if props.get("BillingMode").and_then(Value::as_str) != Some("PAY_PER_REQUEST") {
             return Err(CfnError::Validation(format!(
                 "AWS::DynamoDB::GlobalTable {logical_id} requires PAY_PER_REQUEST billing"
@@ -2191,6 +2222,7 @@ impl Provisioner {
                 "TimeToLiveSpecification",
                 "PointInTimeRecoverySpecification",
                 "Tags",
+                "SSESpecification",
             ],
         )?;
 
@@ -2216,6 +2248,12 @@ impl Provisioner {
             update["StreamSpecification"] = match props.get("StreamSpecification") {
                 Some(value) => dynamodb_stream_specification(logical_id, value)?,
                 None => json!({ "StreamEnabled": false }),
+            };
+        }
+        if previous.get("SSESpecification") != props.get("SSESpecification") {
+            update["SSESpecification"] = match props.get("SSESpecification") {
+                Some(value) => dynamodb_sse_specification(logical_id, value)?,
+                None => json!({"Enabled": false}),
             };
         }
         if update.as_object().is_some_and(|body| body.len() > 1) {
@@ -5252,7 +5290,7 @@ impl Provisioner {
         api_id: &str,
         previous: &Value,
         props: &Value,
-    ) -> Result<(), CfnError> {
+    ) -> Result<Value, CfnError> {
         ensure_only_supported_changes(
             logical_id,
             "AWS::ApiGatewayV2::Api",
@@ -5331,14 +5369,15 @@ impl Provisioner {
             "corsConfiguration",
             Value::Null,
         );
-        self.call_json(
-            "apigatewayv2",
-            Method::PATCH,
-            &format!("/v2/apis/{api_id}"),
-            body,
-            logical_id,
-        )
-        .await?;
+        let response = self
+            .call_json(
+                "apigatewayv2",
+                Method::PATCH,
+                &format!("/v2/apis/{api_id}"),
+                body,
+                logical_id,
+            )
+            .await?;
         if previous.get("Body") != props.get("Body") {
             self.clear_api_body_routes(logical_id, api_id).await?;
             if let Some(routes) = new_routes {
@@ -5356,7 +5395,7 @@ impl Provisioner {
                 }
             }
         }
-        Ok(())
+        Ok(response)
     }
 
     async fn update_apigateway_v2_integration(
@@ -7208,7 +7247,7 @@ fn dynamodb_sse_specification(logical: &str, specification: &Value) -> Result<Va
         logical,
         "SSESpecification",
         specification,
-        &["SSEEnabled", "SSEType"],
+        &["SSEEnabled", "SSEType", "KMSMasterKeyId"],
     )?;
     let enabled = specification
         .get("SSEEnabled")
@@ -7219,6 +7258,10 @@ fn dynamodb_sse_specification(logical: &str, specification: &Value) -> Result<Va
             ))
         })?;
     let mut body = json!({"Enabled":enabled});
+    if specification.get("KMSMasterKeyId").is_some() {
+        body["KMSMasterKeyId"] =
+            json!(required_property(specification, "KMSMasterKeyId", logical)?);
+    }
     if let Some(kind) = specification.get("SSEType") {
         if !matches!(kind.as_str(), Some("AES256" | "KMS")) {
             return Err(CfnError::Validation(format!(
@@ -9566,6 +9609,121 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn dynamodb_sse_maps_customer_key_selectors_and_rejects_invalid_fields() {
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-dynamodb-table-ssespecification.html
+        for key in [
+            "12345678-1234-1234-1234-123456789012",
+            "arn:aws:kms:us-east-1:000000000000:key/example",
+            "alias/table-key",
+            "arn:aws:kms:us-east-1:000000000000:alias/table-key",
+        ] {
+            assert_eq!(
+                dynamodb_sse_specification(
+                    "Table",
+                    &json!({"SSEEnabled":true,"SSEType":"KMS","KMSMasterKeyId":key})
+                )
+                .unwrap(),
+                json!({"Enabled":true,"SSEType":"KMS","KMSMasterKeyId":key})
+            );
+        }
+        for invalid in [json!(null), json!(""), json!(123), json!([])] {
+            assert!(dynamodb_sse_specification(
+                "Table",
+                &json!({"SSEEnabled":true,"KMSMasterKeyId":invalid})
+            )
+            .is_err());
+        }
+        assert!(
+            dynamodb_sse_specification("Table", &json!({"SSEEnabled":true,"Unknown":true}))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamodb_sse_create_and_update_use_native_requests_without_replacing_table() {
+        struct Recorder(Mutex<Vec<(String, Value)>>);
+        #[async_trait]
+        impl NativeHandler for Recorder {
+            async fn handle(&self, request: ServiceRequest) -> axum::response::Response {
+                let operation = request.headers["x-amz-target"].to_str().unwrap().to_owned();
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                self.0.lock().unwrap().push((operation.clone(), body));
+                let response = match operation.as_str() {
+                    "DynamoDB_20120810.CreateTable" | "DynamoDB_20120810.UpdateTable" => json!({}),
+                    "DynamoDB_20120810.DescribeTable" => {
+                        json!({"Table":{"TableName":"encrypted","TableArn":"arn:aws:dynamodb:us-east-1:000000000000:table/encrypted"}})
+                    }
+                    _ => panic!("unexpected operation {operation}"),
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(Body::from(response.to_string()))
+                    .unwrap()
+            }
+        }
+        let registry = Arc::new(ServiceRegistry::new());
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        registry.register_native(
+            ServiceName::new("dynamodb"),
+            ServiceMetadata::new(AwsProtocol::Json10, Some("DynamoDB_20120810")),
+            recorder.clone(),
+        );
+        let p = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "000000000000".into(),
+        );
+        let mut props = json!({"TableName":"encrypted","BillingMode":"PAY_PER_REQUEST","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"SSESpecification":{"SSEEnabled":true,"SSEType":"KMS","KMSMasterKeyId":"alias/table-key"}});
+        let current = p.dynamodb_table("Table", "stack", &props).await.unwrap();
+        assert_eq!(current.ref_value, "encrypted");
+        assert_eq!(
+            recorder.0.lock().unwrap()[0].1["SSESpecification"],
+            json!({"Enabled":true,"SSEType":"KMS","KMSMasterKeyId":"alias/table-key"})
+        );
+        let previous = props.clone();
+        props["SSESpecification"]["KMSMasterKeyId"] =
+            json!("arn:aws:kms:us-east-1:000000000000:key/example");
+        let updated = p
+            .update_dynamodb_table("Table", &current, &previous, &props)
+            .await
+            .unwrap();
+        assert_eq!(updated.ref_value, current.ref_value);
+        let calls = recorder.0.lock().unwrap().clone();
+        let updates: Vec<_> = calls
+            .iter()
+            .filter(|(op, _)| op == "DynamoDB_20120810.UpdateTable")
+            .collect();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].1["SSESpecification"]["KMSMasterKeyId"],
+            props["SSESpecification"]["KMSMasterKeyId"]
+        );
+        let before = calls.len();
+        let mut invalid = props.clone();
+        invalid["SSESpecification"]["KMSMasterKeyId"] = json!(false);
+        assert!(p
+            .update_dynamodb_table("Table", &current, &props, &invalid)
+            .await
+            .is_err());
+        assert_eq!(recorder.0.lock().unwrap().len(), before);
+        let previous = props.clone();
+        props.as_object_mut().unwrap().remove("SSESpecification");
+        p.update_dynamodb_table("Table", &current, &previous, &props)
+            .await
+            .unwrap();
+        let calls = recorder.0.lock().unwrap();
+        let reset = calls
+            .iter()
+            .rev()
+            .find(|(op, _)| op == "DynamoDB_20120810.UpdateTable")
+            .unwrap();
+        assert_eq!(reset.1["SSESpecification"], json!({"Enabled":false}));
+        let mut global = previous;
+        global["Replicas"] = json!([{"Region":"us-east-1"}]);
+        assert!(p.global_table_properties("Global", &global).is_err());
+    }
+
     #[tokio::test]
     async fn permissive_operator_can_remove_eventbridge_queue_policy_but_not_explicit_deny() {
         use locallycloud_core::integration::InternalDispatcher;
@@ -10659,7 +10817,7 @@ mod tests {
             "us-west-2".into(),
             "123456789012".into(),
         );
-        for (protocol, scheme) in [("HTTP", "https"), ("WEBSOCKET", "wss")] {
+        for (protocol, scheme) in [("HTTP", "http"), ("WEBSOCKET", "ws")] {
             let props = json!({"Name": "attributes", "ProtocolType": protocol,
                 "RouteSelectionExpression": if protocol == "HTTP" {
                     "$request.method $request.path"
@@ -10679,7 +10837,7 @@ mod tests {
             assert_eq!(
                 api.attributes["ApiEndpoint"],
                 format!(
-                    "{scheme}://{}.execute-api.us-west-2.amazonaws.com",
+                    "{scheme}://{}.execute-api.us-west-2.amazonaws.localhost:4566",
                     api.ref_value
                 )
             );

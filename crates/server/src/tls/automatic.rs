@@ -47,6 +47,14 @@ pub(super) fn identity(
     state: &StateDb,
     cipher: &StateCipher,
 ) -> io::Result<(TlsIdentity, PathBuf)> {
+    identity_with_names(state, cipher, &[])
+}
+
+fn identity_with_names(
+    state: &StateDb,
+    cipher: &StateCipher,
+    extra_names: &[String],
+) -> io::Result<(TlsIdentity, PathBuf)> {
     let mut connection = state.connection().map_err(|_| invalid())?;
     connection
         .execute_batch(
@@ -120,15 +128,17 @@ pub(super) fn identity(
             "automatic TLS CA has expired; configure an explicit TLS certificate",
         ));
     }
-    let mut leaf = CertificateParams::new(vec![
+    let mut names = vec![
         "aws.localhost".into(),
         "*.aws.localhost".into(),
+        "*.execute-api.localhost".into(),
         "sync-aws.localhost".into(),
         "localhost".into(),
         "127.0.0.1".into(),
         "::1".into(),
-    ])
-    .map_err(|_| invalid())?;
+    ];
+    names.extend_from_slice(extra_names);
+    let mut leaf = CertificateParams::new(names).map_err(|_| invalid())?;
     leaf.distinguished_name = DistinguishedName::new();
     leaf.distinguished_name
         .push(DnType::CommonName, "aws.localhost");
@@ -159,6 +169,84 @@ pub(super) fn identity(
         pem::encode(&pem::Pem::new("CERTIFICATE", certificate)).as_bytes(),
     )?;
     Ok((identity, path))
+}
+
+// Defensive bound on certificates and concurrent issuance, not an AWS region quota.
+const MAX_REGION_IDENTITIES: usize = 64;
+
+type IdentityCell = std::sync::Arc<tokio::sync::OnceCell<std::sync::Arc<TlsIdentity>>>;
+
+pub(super) struct RegionIdentities {
+    state: std::sync::Arc<StateDb>,
+    cipher: std::sync::Arc<StateCipher>,
+    scope: Option<super::InvokeScope>,
+    cache: tokio::sync::Mutex<std::collections::BTreeMap<String, IdentityCell>>,
+}
+
+impl RegionIdentities {
+    pub(super) fn new(
+        state: std::sync::Arc<StateDb>,
+        cipher: StateCipher,
+        scope: Option<super::InvokeScope>,
+    ) -> Self {
+        Self {
+            state,
+            cipher: std::sync::Arc::new(cipher),
+            scope,
+            cache: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    pub(super) async fn get(&self, region: &str) -> Option<TlsIdentity> {
+        let cached = self.cache.lock().await.contains_key(region);
+        if !cached {
+            let (handler, account) = self.scope.as_ref()?;
+            if !handler
+                .resource_regions(account)
+                .await
+                .ok()?
+                .iter()
+                .any(|owned| owned == region)
+            {
+                return None;
+            }
+        }
+        let cell = {
+            let mut cache = self.cache.lock().await;
+            if let Some(cell) = cache.get(region) {
+                cell.clone()
+            } else {
+                if cache.len() >= MAX_REGION_IDENTITIES {
+                    let ready = cache
+                        .iter()
+                        .find(|(_, cell)| cell.initialized())
+                        .map(|(name, _)| name.clone())?;
+                    cache.remove(&ready);
+                }
+                let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                cache.insert(region.to_owned(), cell.clone());
+                cell
+            }
+        };
+        let state = self.state.clone();
+        let cipher = self.cipher.clone();
+        let name = format!("*.execute-api.{region}.amazonaws.localhost");
+        let identity = cell
+            .get_or_try_init(|| async move {
+                tokio::task::spawn_blocking(move || {
+                    identity_with_names(&state, &cipher, &[name])
+                        .map(|(identity, _)| std::sync::Arc::new(identity))
+                })
+                .await
+                .map_err(|_| io::Error::other("API endpoint certificate worker failed"))?
+            })
+            .await
+            .ok()?;
+        Some(TlsIdentity {
+            certificate_der: identity.certificate_der.clone(),
+            private_key_der: Zeroizing::new(identity.private_key_der.to_vec()),
+        })
+    }
 }
 
 fn export_ca(path: &Path, certificate: &[u8]) -> io::Result<()> {
@@ -223,6 +311,22 @@ mod tests {
     use crate::tls::{ConnectionInfo, ControlPlaneResolver, DomainListener};
     use std::{os::unix::fs::DirBuilderExt, sync::Arc};
 
+    struct ApiRegions;
+
+    #[async_trait::async_trait]
+    impl locallycloud_core::handler::NativeHandler for ApiRegions {
+        async fn handle(
+            &self,
+            _: locallycloud_core::handler::ServiceRequest,
+        ) -> axum::response::Response {
+            panic!("region lookup fixture does not dispatch requests")
+        }
+
+        async fn resource_regions(&self, _: &str) -> Result<Vec<String>, &'static str> {
+            Ok(vec!["us-east-1".into(), "us-west-2".into()])
+        }
+    }
+
     fn state() -> (StateDb, PathBuf) {
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../compatibility-tests/.work")
@@ -267,6 +371,8 @@ mod tests {
             .any(|window| window == b"PRIVATE KEY"));
         assert!(identity(&state, &StateCipher::with_key(&[20; 32])).is_err());
         assert_eq!(fs::read(&path).unwrap(), ca);
+        drop(connection);
+        let state = Arc::new(state);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -276,7 +382,18 @@ mod tests {
                     hostname: "aws.localhost".into(),
                     identity: restored,
                     domains: None,
+                    regions: Some(RegionIdentities::new(
+                        state,
+                        cipher,
+                        Some((Arc::new(ApiRegions), "000000000000".into())),
+                    )),
                 });
+                assert!(crate::tls::TlsIdentityResolver::resolve(
+                    resolver.as_ref(),
+                    "example.execute-api.eu-central-1.amazonaws.localhost"
+                )
+                .await
+                .is_none());
                 let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = tcp.local_addr().unwrap();
                 let app = axum::Router::new().route(
@@ -303,6 +420,9 @@ mod tests {
                     .resolve("aws.localhost", address)
                     .resolve("bucket.aws.localhost", address)
                     .resolve("sync-aws.localhost", address)
+                    .resolve("example.execute-api.localhost", address)
+                    .resolve("example.execute-api.us-east-1.amazonaws.localhost", address)
+                    .resolve("example.execute-api.us-west-2.amazonaws.localhost", address)
                     .resolve("foreign.invalid", address)
                     .add_root_certificate(reqwest::Certificate::from_pem(&ca).unwrap())
                     .timeout(std::time::Duration::from_secs(2))
@@ -312,6 +432,9 @@ mod tests {
                     "aws.localhost",
                     "bucket.aws.localhost",
                     "sync-aws.localhost",
+                    "example.execute-api.localhost",
+                    "example.execute-api.us-east-1.amazonaws.localhost",
+                    "example.execute-api.us-west-2.amazonaws.localhost",
                 ] {
                     assert_eq!(
                         client
@@ -337,7 +460,6 @@ mod tests {
                     .is_err());
                 server.abort();
             });
-        drop(connection);
         fs::remove_dir_all(directory).unwrap();
     }
 

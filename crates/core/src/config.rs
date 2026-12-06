@@ -38,7 +38,7 @@ pub struct LocallyCloudConfig {
     pub default_region: String,
     /// Optional explicit AWS TLS identity. None uses the persistent local CA automatically.
     pub tls: Option<ControlPlaneTls>,
-    /// Accept plaintext HTTP in addition to HTTPS. Default: false.
+    /// Accept plaintext HTTP in addition to HTTPS. Default: true.
     pub allow_http: bool,
     /// Serve the embedded dashboard and its `/_locallycloud/explore/*` read path.
     /// `LOCALLYCLOUD_UI=off` removes every dashboard route. Default: on.
@@ -308,8 +308,8 @@ impl LocallyCloudConfig {
         };
 
         let allow_http = match get("LOCALLYCLOUD_ALLOW_HTTP").as_deref() {
-            None | Some("false") => false,
-            Some("true") => true,
+            None | Some("true") => true,
+            Some("false") => false,
             _ => {
                 return Err(ConfigError::new(
                     "LOCALLYCLOUD_ALLOW_HTTP",
@@ -533,8 +533,8 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_http_requires_an_explicit_compatibility_setting() {
-        assert!(!LocallyCloudConfig::resolve(&env(&[])).unwrap().allow_http);
+    fn dual_transport_is_default_and_https_only_is_explicit() {
+        assert!(LocallyCloudConfig::resolve(&env(&[])).unwrap().allow_http);
         assert!(
             LocallyCloudConfig::resolve(&env(&[("LOCALLYCLOUD_ALLOW_HTTP", "true")]))
                 .unwrap()

@@ -6,6 +6,7 @@ mod change_sets;
 mod contract_tests;
 mod cross_stack;
 mod documents;
+mod outputs;
 mod pagination;
 mod protection;
 mod rollback;
@@ -2248,7 +2249,7 @@ impl CfnHandler {
             .map(|(key, value, export)| {
                 Ok(Output {
                     key: key.clone(),
-                    value: crate::template::resolve_to_string(value, &ctx)?,
+                    value: outputs::resolve_value(value, &ctx, &self.response_endpoint)?,
                     export_name: export
                         .as_ref()
                         .map(|value| crate::template::resolve_to_string(value, &ctx))

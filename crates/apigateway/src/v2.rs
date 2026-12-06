@@ -250,18 +250,13 @@ pub async fn create_api(ctx: &Ctx<'_>, body: &Value) -> Out {
         _ => "$request.method $request.path".to_string(),
     };
     let id = gen_id();
-    let scheme = if protocol_type == "WEBSOCKET" {
-        "wss"
-    } else {
-        "https"
-    };
     let mut api = json!({
         "apiId": id,
         "name": name,
         "protocolType": protocol_type,
         "routeSelectionExpression": route_selection,
         "apiKeySelectionExpression": body.get("apiKeySelectionExpression").and_then(Value::as_str).unwrap_or("$request.header.x-api-key"),
-        "apiEndpoint": format!("{scheme}://{id}.execute-api.{}.amazonaws.com", ctx.region),
+        "apiEndpoint": ctx.invoke_endpoint.url(&id, ctx.region, protocol_type == "WEBSOCKET"),
         "description": body.get("description").cloned().unwrap_or(Value::Null),
         "version": body.get("version").cloned().unwrap_or(Value::Null),
         "createdDate": now_iso(),
@@ -283,7 +278,7 @@ pub async fn create_api(ctx: &Ctx<'_>, body: &Value) -> Out {
 pub async fn get_apis(ctx: &Ctx<'_>) -> Out {
     let mut items = Vec::new();
     for record in ctx.store.list_v2(ctx.account, ctx.region) {
-        items.push(record.read().await.api.clone());
+        items.push(api_response(ctx, record.read().await.api.clone()));
     }
     Ok((200, json!({ "items": items })))
 }
@@ -291,7 +286,7 @@ pub async fn get_apis(ctx: &Ctx<'_>) -> Out {
 pub async fn get_api(ctx: &Ctx<'_>, api_id: &str) -> Out {
     let record = api(ctx, api_id).await?;
     let value = record.read().await.api.clone();
-    Ok((200, value))
+    Ok((200, api_response(ctx, value)))
 }
 
 pub async fn update_api(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
@@ -301,7 +296,19 @@ pub async fn update_api(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
     copy_fields(&mut guard.api, body, API_MUTABLE_FIELDS);
     let result = guard.api.clone();
     auto_deploy(&mut guard);
-    Ok((200, result))
+    Ok((200, api_response(ctx, result)))
+}
+
+fn api_response(ctx: &Ctx<'_>, mut value: Value) -> Value {
+    if let Some(id) = value.get("apiId").and_then(Value::as_str) {
+        let endpoint = ctx.invoke_endpoint.url(
+            id,
+            ctx.region,
+            value.get("protocolType").and_then(Value::as_str) == Some("WEBSOCKET"),
+        );
+        value["apiEndpoint"] = json!(endpoint);
+    }
+    value
 }
 
 pub async fn delete_api(ctx: &Ctx<'_>, api_id: &str) -> Out {
@@ -366,10 +373,26 @@ fn validate_route_authorization(
     Ok(())
 }
 
+fn validate_route_scopes(body: &Value) -> Result<(), ApiGwError> {
+    if let Some(scopes) = body.get("authorizationScopes") {
+        if !scopes.as_array().is_some_and(|values| {
+            values
+                .iter()
+                .all(|value| value.as_str().is_some_and(|s| !s.is_empty()))
+        }) {
+            return Err(ApiGwError::BadRequest(
+                "authorizationScopes must be a list of non-empty strings".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_route(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
     let route_key = req_str(body, "routeKey")?.to_string();
     let record = api(ctx, api_id).await?;
     let mut guard = record.write().await;
+    validate_route_scopes(body)?;
     if guard
         .routes
         .values()
@@ -445,6 +468,7 @@ pub async fn get_route(ctx: &Ctx<'_>, api_id: &str, route_id: &str) -> Out {
 pub async fn update_route(ctx: &Ctx<'_>, api_id: &str, route_id: &str, body: &Value) -> Out {
     let record = api(ctx, api_id).await?;
     let mut guard = record.write().await;
+    validate_route_scopes(body)?;
     if let Some(target) = body.get("target") {
         validate_route_target(&guard, target)?;
     }

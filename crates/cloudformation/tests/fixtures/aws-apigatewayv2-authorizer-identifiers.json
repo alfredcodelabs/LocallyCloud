@@ -1,0 +1,6 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-apigatewayv2-authorizer.json",
+  "retrievedAt": "2026-12-06",
+  "typeName": "AWS::ApiGatewayV2::Authorizer",
+  "primaryIdentifier": ["/properties/AuthorizerId", "/properties/ApiId"]
+}

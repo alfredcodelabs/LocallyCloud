@@ -12,7 +12,7 @@ struct Rule {
     create_only: &'static [(&'static str, Option<&'static str>)],
 }
 
-const RULES: [Rule; 16] = [
+const RULES: [Rule; 17] = [
     Rule {
         resource_type: "AWS::SQS::Queue",
         name: Some("/QueueName"),
@@ -95,6 +95,11 @@ const RULES: [Rule; 16] = [
         resource_type: "AWS::ApiGateway::Authorizer",
         name: None,
         create_only: &[("/RestApiId", None)],
+    },
+    Rule {
+        resource_type: "AWS::ApiGatewayV2::Authorizer",
+        name: None,
+        create_only: &[("/ApiId", None)],
     },
     Rule {
         resource_type: "AWS::EC2::SecurityGroupIngress",

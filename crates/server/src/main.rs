@@ -468,8 +468,11 @@ async fn main() {
             .tls
             .as_ref()
             .map_or("aws.localhost", |tls| tls.hostname.as_str());
-        config.external_endpoint =
-            Some(format!("https://{hostname}:{}", config.listen_addr.port()));
+        let scheme = if config.allow_http { "http" } else { "https" };
+        config.external_endpoint = Some(format!(
+            "{scheme}://{hostname}:{}",
+            config.listen_addr.port()
+        ));
     }
     let endpoint =
         EndpointResolver::resolve(config.external_endpoint.as_deref(), config.listen_addr);
@@ -682,12 +685,13 @@ async fn main() {
             std::process::exit(4);
         }
     };
-    let gateway_waf = match locallycloud_apigateway::register_with_state_and_network(
+    let gateway_waf = match locallycloud_apigateway::register_with_state_and_endpoint(
         &registry,
         state.clone(),
         acm.clone(),
         startup.apigateway,
         &[config.listen_addr],
+        endpoint.guest_endpoint(),
     )
     .await
     {

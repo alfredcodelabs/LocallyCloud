@@ -153,6 +153,11 @@ impl LocallyCloudServer {
                             let (resolver, ca_path) = crate::tls::ControlPlaneResolver::automatic(
                                 state,
                                 self.tls_resolver,
+                                self.registry
+                                    .native_handler(&crate::registry::ServiceName::new(
+                                        "execute-api",
+                                    ))
+                                    .map(|handler| (handler, self.config.account_id.clone())),
                             )
                             .await
                             .map_err(ServerError::Tls)?;
@@ -922,11 +927,39 @@ async fn tls_domain_handler(
     if let Err(status) = crate::tls::normalize_http2_authority(&mut req) {
         return status.into_response();
     }
+    let dashboard_path = req.uri().path().starts_with("/_locallycloud")
+        || req.uri().path().starts_with("/_localstack");
+    let host = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let authority = match host.parse::<http::uri::Authority>() {
+        Ok(authority) => {
+            let raw = authority.as_str();
+            if raw.contains('@')
+                || (raw.contains(':') && !raw.ends_with(']') && authority.port_u16().is_none())
+            {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            Some(authority)
+        }
+        Err(_) if host.is_empty() => None,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    if dashboard_path
+        && authority.as_ref().is_some_and(|authority| {
+            locallycloud_core::endpoint::is_local_api_hostname(
+                &authority.host().to_ascii_lowercase(),
+            )
+        })
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let connection = req
         .extensions()
         .get::<ConnectInfo<crate::tls::ConnectionInfo>>();
-    if (req.uri().path().starts_with("/_locallycloud")
-        || req.uri().path().starts_with("/_localstack"))
+    if dashboard_path
         && !dashboard_origin_matches_transport(
             req.headers(),
             connection.is_some_and(|info| info.0.secure_transport),
@@ -941,12 +974,6 @@ async fn tls_domain_handler(
     let Some(server_name) = server_name else {
         return next.run(req).await;
     };
-    let host = req
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let authority = host.parse::<http::uri::Authority>().ok();
     if !authority
         .as_ref()
         .is_some_and(|authority| authority.host().eq_ignore_ascii_case(server_name))
@@ -964,9 +991,7 @@ async fn tls_domain_handler(
             return next.run(req).await;
         }
         // Endpoint subdomains serve AWS protocols without exposing dashboard capabilities.
-        if req.uri().path().starts_with("/_locallycloud")
-            || req.uri().path().starts_with("/_localstack")
-        {
+        if dashboard_path {
             return StatusCode::NOT_FOUND.into_response();
         }
         return dispatch_handler(State(state), req).await;

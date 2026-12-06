@@ -48,6 +48,124 @@ fn derive_from_listen_addr(addr: SocketAddr) -> String {
     format!("http://{host}:{}", addr.port())
 }
 
+/// Whether a normalized DNS name belongs to the local API invocation namespace.
+pub fn is_local_api_hostname(name: &str) -> bool {
+    name.strip_suffix(".execute-api.localhost")
+        .is_some_and(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || local_api_region(name).is_some()
+}
+
+/// Region of an AWS-shaped invocation hostname in the reserved localhost namespace.
+pub fn local_api_region(name: &str) -> Option<&str> {
+    let (api, suffix) = name.split_once(".execute-api.")?;
+    let region = suffix.strip_suffix(".amazonaws.localhost")?;
+    (!api.is_empty()
+        && api.len() <= 63
+        && api.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && valid_api_region(region))
+    .then_some(region)
+}
+
+pub(crate) fn valid_api_region(region: &str) -> bool {
+    region.len() <= 32
+        && region.rsplit_once('-').is_some_and(|(area, number)| {
+            (1..=2).contains(&number.len())
+                && !number.starts_with('0')
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+                && (2..=4).contains(&area.split('-').count())
+                && area.split('-').all(|label| {
+                    (1..=12).contains(&label.len())
+                        && label.bytes().all(|byte| byte.is_ascii_lowercase())
+                })
+        })
+}
+
+/// Advertised invocation origin. Local aliases retain AWS paths without a Host override.
+#[derive(Clone, Debug)]
+pub struct ApiGatewayEndpoint {
+    secure: bool,
+    suffix: String,
+    port: Option<u16>,
+}
+
+impl Default for ApiGatewayEndpoint {
+    fn default() -> Self {
+        let config = crate::config::LocallyCloudConfig::resolve(&|_| None)
+            .expect("core configuration defaults are valid");
+        let endpoint = crate::endpoint::EndpointResolver::resolve(None, config.listen_addr);
+        Self::parse(endpoint.guest_endpoint()).expect("default invocation endpoint is valid")
+    }
+}
+
+impl ApiGatewayEndpoint {
+    pub fn parse(endpoint: &str) -> Result<Self, String> {
+        let uri: http::Uri = endpoint
+            .parse()
+            .map_err(|_| "invalid API Gateway invocation endpoint")?;
+        let host = uri
+            .host()
+            .ok_or("API Gateway invocation endpoint requires a host")?;
+        let authority = uri
+            .authority()
+            .ok_or("API Gateway invocation endpoint requires a host")?
+            .as_str();
+        if authority.contains('@') {
+            return Err("API Gateway invocation endpoint must not contain credentials".into());
+        }
+        if !authority.ends_with(']') {
+            if let Some((_, port)) = authority.rsplit_once(':') {
+                if port.parse::<u16>().ok().filter(|port| *port != 0).is_none() {
+                    return Err(
+                        "API Gateway invocation endpoint requires a valid nonzero port".into(),
+                    );
+                }
+            }
+        }
+        let secure = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => false,
+            _ => return Err("API Gateway invocation endpoint requires HTTP or HTTPS".into()),
+        };
+        let local = host == "localhost"
+            || host.ends_with(".localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok();
+        Ok(Self {
+            secure,
+            suffix: if local {
+                "localhost".into()
+            } else {
+                host.into()
+            },
+            port: uri.port_u16(),
+        })
+    }
+
+    pub fn url(&self, api_id: &str, region: &str, websocket: bool) -> String {
+        let scheme = match (self.secure, websocket) {
+            (true, false) => "https",
+            (false, false) => "http",
+            (true, true) => "wss",
+            (false, true) => "ws",
+        };
+        let port = self.port.map(|port| format!(":{port}")).unwrap_or_default();
+        let suffix = if self.suffix == "localhost" {
+            format!("{region}.amazonaws.localhost")
+        } else {
+            format!("{region}.{}", self.suffix)
+        };
+        format!("{scheme}://{api_id}.execute-api.{suffix}{port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

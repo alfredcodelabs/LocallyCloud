@@ -8,11 +8,16 @@ use zeroize::Zeroizing;
 #[cfg(feature = "services")]
 mod automatic;
 
+#[cfg(feature = "services")]
+type InvokeScope = (Arc<dyn locallycloud_core::handler::NativeHandler>, String);
+
 /// Loaded once at startup. Other SNI names remain owned by the existing domain resolver.
 pub(crate) struct ControlPlaneResolver {
     hostname: String,
     identity: TlsIdentity,
     domains: Option<Arc<dyn TlsIdentityResolver>>,
+    #[cfg(feature = "services")]
+    regions: Option<automatic::RegionIdentities>,
 }
 
 impl ControlPlaneResolver {
@@ -20,11 +25,14 @@ impl ControlPlaneResolver {
     pub async fn automatic(
         state: Arc<locallycloud_state::StateDb>,
         domains: Option<Arc<dyn TlsIdentityResolver>>,
+        invoke_scope: Option<InvokeScope>,
     ) -> io::Result<(Self, std::path::PathBuf)> {
-        let (identity, ca_path) = tokio::task::spawn_blocking(move || {
+        let issuer_state = state.clone();
+        let (identity, ca_path, cipher) = tokio::task::spawn_blocking(move || {
             let cipher = locallycloud_state::StateCipher::from_env()
                 .map_err(|_| io::Error::other("automatic TLS requires the state master key"))?;
-            automatic::identity(&state, &cipher)
+            let (identity, path) = automatic::identity(&state, &cipher)?;
+            Ok::<_, io::Error>((identity, path, cipher))
         })
         .await
         .map_err(|_| io::Error::other("automatic TLS initialization worker failed"))??;
@@ -33,6 +41,11 @@ impl ControlPlaneResolver {
                 hostname: "aws.localhost".into(),
                 identity,
                 domains,
+                regions: Some(automatic::RegionIdentities::new(
+                    issuer_state,
+                    cipher,
+                    invoke_scope,
+                )),
             },
             ca_path,
         ))
@@ -84,6 +97,8 @@ impl ControlPlaneResolver {
             hostname: config.hostname.clone(),
             identity,
             domains,
+            #[cfg(feature = "services")]
+            regions: None,
         })
     }
 }
@@ -91,6 +106,14 @@ impl ControlPlaneResolver {
 #[async_trait::async_trait]
 impl TlsIdentityResolver for ControlPlaneResolver {
     async fn resolve(&self, server_name: &str) -> Option<TlsIdentity> {
+        #[cfg(feature = "services")]
+        let normalized = server_name.to_ascii_lowercase();
+        #[cfg(feature = "services")]
+        if let Some(region) = locallycloud_core::endpoint::local_api_region(&normalized) {
+            if let Some(regions) = &self.regions {
+                return regions.get(region).await;
+            }
+        }
         if locallycloud_core::tls::endpoint_hostname_matches(server_name, &self.hostname) {
             return self.resolve_without_sni().await;
         }

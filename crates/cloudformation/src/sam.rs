@@ -4,6 +4,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::CfnError;
 
+#[path = "sam/authorizers.rs"]
+mod authorizers;
 #[path = "sam/policies.rs"]
 mod policies;
 
@@ -381,6 +383,7 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
     let original = resources.clone();
     let mut generated = Map::new();
     let mut implicit_api = false;
+    let mut http_routes = std::collections::BTreeSet::new();
     for (id, declaration) in &original {
         let kind = declaration
             .get("Type")
@@ -424,7 +427,10 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
             }
             "AWS::Serverless::HttpApi" => {
                 let p = object(&props, id)?;
-                only_keys(p, &["Name", "StageName", "Domain"], id)?;
+                only_keys(p, &["Name", "StageName", "Domain", "Auth"], id)?;
+                if let Some(auth) = p.get("Auth") {
+                    authorizers::configure(&mut generated, id, auth)?;
+                }
                 let mut api = json!({"Body": api_body(p.get("Name").cloned().unwrap_or_else(|| json!({"Ref":"AWS::StackName"})))});
                 if let Some(paths) = resources
                     .get(id)
@@ -542,7 +548,7 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                             event.get("Properties").unwrap_or(&empty),
                             "HttpApi event Properties",
                         )?;
-                        only_keys(ep, &["ApiId", "Path", "Method"], "HttpApi event")?;
+                        only_keys(ep, &["ApiId", "Path", "Method", "Auth"], "HttpApi event")?;
                         let api = if let Some(api_ref) = ep.get("ApiId") {
                             let reference = object(api_ref, "HttpApi event ApiId")?;
                             only_keys(reference, &["Ref"], "HttpApi event ApiId")?;
@@ -585,6 +591,10 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                                 ))
                             }
                         };
+                        if !http_routes.insert((api.to_string(), path.to_string(), method.clone()))
+                        {
+                            return Err(unsupported("duplicate HttpApi route"));
+                        }
                         let api_resource =
                             if api == "ServerlessHttpApi" {
                                 generated.entry(api).or_insert_with(|| json!({
@@ -629,7 +639,30 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                         } else {
                             method.to_ascii_lowercase()
                         };
-                        if methods.insert(method_key, operation).is_some() {
+                        if let Some(mut route) = authorizers::route(api, &original, ep)? {
+                            let integration = format!("{id}{event_id}Integration");
+                            add_generated(
+                                &mut generated,
+                                integration.clone(),
+                                json!({"Type":"AWS::ApiGatewayV2::Integration","Properties":{
+                                    "ApiId":{"Ref":api}, "IntegrationType":"AWS_PROXY", "IntegrationMethod":"POST", "PayloadFormatVersion":"2.0",
+                                    "IntegrationUri":operation["x-amazon-apigateway-integration"]["uri"]
+                                }}),
+                            )?;
+                            route["ApiId"] = json!({"Ref":api});
+                            route["RouteKey"] = json!(if path == "$default" {
+                                "$default".to_string()
+                            } else {
+                                format!("{method} {path}")
+                            });
+                            route["Target"] =
+                                json!({"Fn::Join":["",["integrations/",{"Ref":integration}]]});
+                            add_generated(
+                                &mut generated,
+                                format!("{id}{event_id}Route"),
+                                json!({"Type":"AWS::ApiGatewayV2::Route","Properties":route}),
+                            )?;
+                        } else if methods.insert(method_key, operation).is_some() {
                             return Err(unsupported("duplicate HttpApi route"));
                         }
                         add_generated(

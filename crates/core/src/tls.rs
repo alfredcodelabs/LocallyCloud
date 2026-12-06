@@ -97,20 +97,31 @@ pub struct ConnectionInfo {
     pub secure_transport: bool,
 }
 
-/// Names covered by one endpoint certificate and its single-label wildcard SAN.
+/// Names covered by the endpoint certificate, including local API invocation aliases.
 pub fn endpoint_hostname_matches(name: &str, endpoint: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let endpoint = endpoint.to_ascii_lowercase();
     name == endpoint
+        || (endpoint == "aws.localhost" && crate::endpoint::is_local_api_hostname(&name))
         || name == format!("sync-{endpoint}")
         || name
             .strip_suffix(&format!(".{endpoint}"))
             .is_some_and(|label| {
-                !label.is_empty()
+                let single_label = !label.is_empty()
                     && !label.contains('.')
                     && label
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+                single_label
+                    || label
+                        .split_once(".execute-api.")
+                        .is_some_and(|(api, region)| {
+                            [api, region].iter().all(|part| {
+                                !part.is_empty()
+                                    && part.len() <= 63
+                                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            })
+                        })
             })
 }
 
@@ -284,6 +295,45 @@ impl AsyncWrite for DomainIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_hostname_accepts_only_single_label_local_api_aliases() {
+        assert!(endpoint_hostname_matches(
+            "api123.execute-api.localhost",
+            "aws.localhost"
+        ));
+        for host in [
+            "execute-api.localhost",
+            "api123.execute-api.us-east-1.amazonaws.localhost.evil",
+            "a.b.execute-api.us-east-1.amazonaws.localhost",
+            "api123.execute-api.bad.amazonaws.localhost",
+            "a.b.execute-api.localhost",
+            "api123.execute-api.localhost.evil",
+            "api123.execute-api.amazonaws.com",
+        ] {
+            assert!(!endpoint_hostname_matches(host, "aws.localhost"), "{host}");
+        }
+        assert!(!endpoint_hostname_matches(
+            "api123.execute-api.localhost",
+            "custom.example.test"
+        ));
+        assert!(endpoint_hostname_matches(
+            "api123.execute-api.us-east-1.amazonaws.localhost",
+            "aws.localhost"
+        ));
+        assert!(endpoint_hostname_matches(
+            "api123.execute-api.eu-central-1.amazonaws.localhost",
+            "aws.localhost"
+        ));
+        assert!(endpoint_hostname_matches(
+            "api123.execute-api.us-west-2.custom.example.test",
+            "custom.example.test"
+        ));
+        assert!(!endpoint_hostname_matches(
+            "api123.execute-api.us-west-2.custom.example.test.evil",
+            "custom.example.test"
+        ));
+    }
 
     #[test]
     fn http2_authority_is_normalized_and_conflicting_host_is_rejected() {

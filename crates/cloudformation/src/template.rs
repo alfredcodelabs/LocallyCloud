@@ -380,6 +380,14 @@ impl Template {
     }
 
     /// All resource declarations.
+    pub(crate) fn resource_type(&self, logical_id: &str) -> Option<&str> {
+        self.raw
+            .get("Resources")?
+            .get(logical_id)?
+            .get("Type")?
+            .as_str()
+    }
+
     pub fn resources(&self) -> Vec<ResourceDecl> {
         let Some(map) = self.raw.get("Resources").and_then(Value::as_object) else {
             return Vec::new();

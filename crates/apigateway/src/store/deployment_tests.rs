@@ -79,6 +79,7 @@ async fn deployments_preserve_edits_stage_selection_and_schema_across_restart() 
     let registry = std::sync::Weak::new();
     let domains = crate::domains::DomainBindings::default();
     let ctx = crate::v1::Ctx {
+        invoke_endpoint: &crate::endpoint::InvokeEndpoint::default(),
         store: &store,
         registry: &registry,
         region: "region",

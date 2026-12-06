@@ -1,4 +1,4 @@
-//! Template response fields and resource identifiers observed from AWS.
+//! Template response fields and resource identifiers from AWS responses and public schemas.
 use super::*;
 
 pub(super) fn render_template_summary(template: &Template, include_types: bool) -> String {
@@ -124,6 +124,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::CloudWatch::Alarm" => &["AlarmName"],
         "AWS::KMS::Alias" => &["AliasName"],
         "AWS::ApiGatewayV2::Api" => &["ApiId"],
+        "AWS::ApiGatewayV2::Authorizer" => &["ApiId,AuthorizerId"],
         "AWS::ApiGatewayV2::Integration" => &["ApiId,IntegrationId"],
         "AWS::ApiGatewayV2::Route" => &["ApiId,RouteId"],
         "AWS::ApiGatewayV2::Stage" => &["ApiId,StageName"],
@@ -223,7 +224,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len(),
+            expected.len() + 1, // Authorizer v2 is covered by the public-schema fixture below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -241,9 +242,33 @@ mod tests {
     }
 
     #[test]
-    fn every_native_resource_has_measured_identifiers() {
+    fn every_native_resource_has_measured_or_schema_identifiers() {
         for kind in crate::provision::SUPPORTED_RESOURCE_TYPES {
             assert!(!resource_identifiers(kind).is_empty(), "{kind}");
         }
+    }
+
+    #[test]
+    fn v2_authorizer_identifiers_match_the_public_cloudformation_schema() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/aws-apigatewayv2-authorizer-identifiers.json"
+        ))
+        .unwrap();
+        let kind = schema["typeName"].as_str().unwrap();
+        assert!(crate::provision::is_supported_resource_type(kind));
+        let mut fields = schema["primaryIdentifier"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().strip_prefix("/properties/").unwrap())
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        assert_eq!(resource_identifiers(kind), &[fields.join(",")]);
+        let template =
+            Template::parse(r#"{"Resources":{"Auth":{"Type":"AWS::ApiGatewayV2::Authorizer"}}}"#)
+                .unwrap();
+        assert!(render_template_summary(&template, true).contains(
+            "<ResourceIdentifiers><member>ApiId,AuthorizerId</member></ResourceIdentifiers>"
+        ));
     }
 }
