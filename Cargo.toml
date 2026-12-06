@@ -8,6 +8,7 @@ resolver = "2"
 members = [
     "crates/server",
     "crates/core",
+    "crates/sdk",
     "crates/state",
     "crates/compute",
     "crates/lambda",
@@ -68,8 +69,16 @@ tower-http = { version = "=0.6.11", features = ["trace", "cors"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server-auto", "tokio"] }
 http = "1"
+http-body = "=1.0.1"
 http-body-util = "0.1"
 bytes = "1"
+sync_wrapper = "=1.0.2"
+
+# Optional in-process SDK test transport; not linked by the server.
+aws-smithy-runtime-api = { version = "=1.21.0", features = ["client", "http-1x"] }
+aws-smithy-types = { version = "=1.9.4", features = ["http-body-1-x"] }
+aws-sdk-sqs = { version = "=1.121.0", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-sts = { version = "=1.126.0", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
