@@ -39,6 +39,7 @@ use crate::store::{cache_now_secs as now_secs, ApiGwStore};
 use crate::vtl::{ContextBinding, InputBinding, UtilBinding, VtlContext, VtlEngine, VtlError};
 use crate::xray::{CallOutcome, Sampler, StageTrace, TracedStage};
 
+#[derive(Clone)]
 pub struct ExecuteCtx<'a> {
     pub store: &'a ApiGwStore,
     pub(crate) private_ingress: Option<&'a locallycloud_core::handler::PrivateApiIngress>,
@@ -502,6 +503,12 @@ async fn invoke_inner(
         Some(target) => target,
         None => return plain(404, "Not Found"),
     };
+    let Some(owner) = ctx.store.invocation_owner(ctx.region, target.api_id) else {
+        return plain(404, "Not Found");
+    };
+    let mut owner_ctx = ctx.clone();
+    owner_ctx.account = &owner;
+    let ctx = &owner_ctx;
     let incoming = IncomingRequest {
         method,
         host,

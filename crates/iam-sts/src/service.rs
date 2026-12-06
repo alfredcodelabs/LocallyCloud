@@ -208,7 +208,8 @@ impl IamStsState {
         {
             return Err(denied());
         }
-        let role = sts::resolve_role(&self.store, &request.account_id, query.require("RoleArn")?)?;
+        let (role, target_account) =
+            sts::resolve_target_role(&self.store, query.require("RoleArn")?)?;
         let caller = self.enforcement.resolve_caller(&request.account_id, key)?;
         let principal = caller
             .attribute("aws:principalarn")
@@ -292,7 +293,9 @@ impl IamStsState {
             evaluate(policies, None, None, &evaluation) == Decision::Allowed
         });
         if decision == Decision::Allowed
-            || (direct && (principal.contains(":user/") || limits_allow))
+            || (request.account_id == target_account
+                && direct
+                && (principal.contains(":user/") || limits_allow))
         {
             Ok(())
         } else {
@@ -2149,6 +2152,95 @@ mod tests {
             account_id: "000000000000".to_string(),
             request_id: "rid".to_string(),
         }
+    }
+
+    #[test]
+    fn cross_account_assume_requires_both_grants_and_issues_target_credentials() {
+        use crate::model::IamRole;
+        use serde_json::json;
+        let source = "111111111111";
+        let target = "222222222222";
+        let key = "AKIA1111111111110001";
+        let store = Arc::new(IamStore::new());
+        seed_bootstrap_user(
+            &store,
+            source,
+            BootstrapCredentials {
+                access_key_id: key.into(),
+                secret_access_key: "a".repeat(40),
+            },
+        );
+        store.update_user(source, "locallycloud-bootstrap", |user| {
+            user.inline_policies.clear()
+        });
+        let role_arn = format!("arn:aws:iam::{target}:role/Workload");
+        let trust = json!({"Statement":{"Effect":"Allow","Principal":{"AWS":format!("arn:aws:iam::{source}:user/locallycloud-bootstrap")},"Action":"sts:AssumeRole"}}).to_string();
+        store.create_role(
+            target,
+            IamRole {
+                role_name: "Workload".into(),
+                role_id: "AROATARGET".into(),
+                arn: role_arn.clone(),
+                path: "/".into(),
+                create_date: now_iso8601(),
+                assume_role_policy_document: trust.clone(),
+                description: None,
+                max_session_duration: 3600,
+                tags: BTreeMap::new(),
+                attached_policies: Vec::new(),
+                inline_policies: BTreeMap::new(),
+                permission_boundary: None,
+            },
+        );
+        let sessions = Arc::new(SessionStore::new());
+        let mut state = IamStsState::new(store.clone(), sessions.clone());
+        state.mode = EnforcementMode::Strict;
+        let mut request = request("Action=AssumeRole");
+        request.account_id = source.into();
+        request.headers.insert(
+            http::header::AUTHORIZATION,
+            format!("AWS4-HMAC-SHA256 Credential={key}/20261206/us-east-1/sts/aws4_request")
+                .parse()
+                .unwrap(),
+        );
+        let query = QueryRequest::parse(
+            format!("RoleArn={role_arn}&RoleSessionName=cross-account").as_bytes(),
+        );
+        assert!(state.authorize_assume_role(&request, &query).is_err());
+        store.update_user(source, "locallycloud-bootstrap", |user| {
+            user.inline_policies.insert("AssumeTarget".into(), json!({"Statement":{"Effect":"Allow","Action":"sts:AssumeRole","Resource":role_arn}}).to_string());
+        });
+        state.authorize_assume_role(&request, &query).unwrap();
+        let result = sts::assume_role(&store, &sessions, source, &query).unwrap();
+        let issued = result
+            .split("<AccessKeyId>")
+            .nth(1)
+            .unwrap()
+            .split("</AccessKeyId>")
+            .next()
+            .unwrap();
+        let session = sessions.resolve(issued).unwrap();
+        assert_eq!(session.account, target);
+        assert_eq!(
+            session.arn,
+            format!("arn:aws:sts::{target}:assumed-role/Workload/cross-account")
+        );
+        assert_eq!(session.role_arn.as_deref(), Some(role_arn.as_str()));
+        store.update_role(target, "Workload", |role| {
+            role.assume_role_policy_document = trust.replace("Allow", "Deny")
+        });
+        assert!(state.authorize_assume_role(&request, &query).is_err());
+        store.update_role(target, "Workload", |role| {
+            role.assume_role_policy_document = trust
+        });
+        store.update_user(source, "locallycloud-bootstrap", |user| {
+            user.inline_policies.insert(
+                "ExplicitDeny".into(),
+                json!({"Statement":{"Effect":"Deny","Action":"sts:AssumeRole","Resource":"*"}})
+                    .to_string(),
+            );
+        });
+        assert!(state.authorize_assume_role(&request, &query).is_err());
     }
 
     fn iam_handler() -> IamHandler {

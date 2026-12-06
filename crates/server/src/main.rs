@@ -3,6 +3,7 @@
 //! Wires observability, configuration, endpoint resolution, compute-runtime selection, the
 //! service registry, and the Axum server together, then runs until a shutdown signal.
 
+mod accounts;
 mod cli;
 mod component_catalog;
 mod component_manager;
@@ -383,7 +384,8 @@ async fn main() {
             }
             return;
         }
-        cli::Command::Serve
+        cli::Command::AccountBootstrap
+        | cli::Command::Serve
         | cli::Command::MigrateS3Encryption
         | cli::Command::ApplyDynamoDbMigration(_)
         | cli::Command::InspectDynamoDbMigration => {}
@@ -409,6 +411,13 @@ async fn main() {
         std::process::exit(2);
     }
     match command {
+        cli::Command::AccountBootstrap => {
+            if let Err(error) = accounts::bootstrap(startup).await {
+                tracing::error!(%error, "Account bootstrap failed");
+                std::process::exit(5);
+            }
+            return;
+        }
         cli::Command::ApplyDynamoDbMigration(policy) => {
             if let Err(error) = dynamodb_migration::apply(policy, startup.state.path).await {
                 tracing::error!(%error, "DynamoDB migration failed");

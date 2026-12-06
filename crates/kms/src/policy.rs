@@ -186,15 +186,24 @@ impl KeyPolicy {
         &self,
         principal: Option<&str>,
         action: &str,
-        source_account: &str,
+        owner_account: &str,
         iam_policy_allowed: bool,
         context: &BTreeMap<String, Vec<String>>,
     ) -> bool {
-        let root = format!("arn:aws:iam::{source_account}:root");
-        let same_account = principal.is_some_and(|arn| {
-            arn.starts_with(&format!("arn:aws:iam::{source_account}:"))
-                || arn.starts_with(&format!("arn:aws:sts::{source_account}:"))
-        });
+        let principal_account = principal
+            .and_then(|value| locallycloud_core::integration::arn::Arn::parse(value).ok())
+            .filter(|arn| matches!(arn.service.as_str(), "iam" | "sts"))
+            .map(|arn| arn.account_id);
+        if principal_account
+            .as_deref()
+            .is_some_and(|account| account != owner_account)
+            && !iam_policy_allowed
+        {
+            return false;
+        }
+        let account_root = principal_account
+            .as_ref()
+            .map(|account| format!("arn:aws:iam::{account}:root"));
         let action = action.to_ascii_lowercase();
         let mut allowed = false;
         for statement in self.statements.iter() {
@@ -202,7 +211,12 @@ impl KeyPolicy {
                 .principals
                 .iter()
                 .any(|p| p == "*" || Some(p.as_str()) == principal);
-            let account = same_account && statement.principals.iter().any(|p| p == &root);
+            let account = account_root.as_ref().is_some_and(|root| {
+                statement
+                    .principals
+                    .iter()
+                    .any(|p| p == root || Some(p) == principal_account.as_ref())
+            });
             if !(direct || (account && (statement.deny || iam_policy_allowed)))
                 || !statement
                     .actions

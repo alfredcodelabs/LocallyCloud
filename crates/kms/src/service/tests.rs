@@ -953,3 +953,80 @@ fn every_internal_encrypt_caller_requires_customer_key_policy_permission() {
         }
     }
 }
+
+#[test]
+fn cross_account_customer_keys_require_both_grants_and_managed_keys_stay_private() {
+    let service = test_service();
+    let owner = ACCOUNT;
+    let caller = "111111111111";
+    let role = format!("arn:aws:iam::{caller}:role/Product");
+    let (key, arn) = create_key(&service, owner, REGION);
+    let policy = json!({"Statement":[
+        {"Effect":"Allow","Principal":{"AWS":format!("arn:aws:iam::{owner}:root")},"Action":"kms:*","Resource":"*"},
+        {"Effect":"Allow","Principal":{"AWS":format!("arn:aws:iam::{caller}:root")},"Action":["kms:GenerateDataKey","kms:Decrypt"],"Resource":"*"}
+    ]}).to_string();
+    call_ok(
+        &service,
+        "PutKeyPolicy",
+        json!({"KeyId":key,"Policy":policy}),
+    );
+    let call = KmsCallContext {
+        source_service: "secretsmanager".into(),
+        account_id: caller.into(),
+        region: REGION.into(),
+        request_id: "cross-account".into(),
+        caller_arn: Some(role),
+        iam_policy_allowed: true,
+        iam_policy_denied: false,
+    };
+    let generate = |call| {
+        service.generate_data_key_internal(KmsGenerateDataKeyRequest {
+            call,
+            key_id: arn.clone(),
+            number_of_bytes: 32,
+            encryption_context: BTreeMap::new(),
+        })
+    };
+    assert!(matches!(
+        generate(KmsCallContext {
+            iam_policy_allowed: false,
+            ..call.clone()
+        }),
+        Err(KmsError::AccessDenied)
+    ));
+    assert!(matches!(
+        generate(KmsCallContext {
+            iam_policy_denied: true,
+            ..call.clone()
+        }),
+        Err(KmsError::AccessDenied)
+    ));
+    let data = generate(call.clone()).unwrap();
+    let decrypt = || {
+        service.decrypt_internal(KmsDecryptRequest {
+            call: call.clone(),
+            key_id: Some(arn.clone()),
+            ciphertext: SensitiveBytes::new(data.ciphertext.as_slice().to_vec()),
+            encryption_context: BTreeMap::new(),
+        })
+    };
+    assert_eq!(
+        decrypt().unwrap().plaintext.as_slice(),
+        data.plaintext.as_slice()
+    );
+    call_ok(
+        &service,
+        "PutKeyPolicy",
+        json!({"KeyId":key,"Policy":KeyPolicy::default_for(owner).raw()}),
+    );
+    assert!(matches!(decrypt(), Err(KmsError::AccessDenied)));
+    let before = call_ok(&service, "ListKeys", json!({}));
+    assert!(matches!(
+        service.validate_key_internal(KmsValidateKeyRequest {
+            call,
+            key_id: format!("arn:aws:kms:{REGION}:{owner}:alias/aws/secretsmanager"),
+        }),
+        Err(KmsError::AccessDenied)
+    ));
+    assert_eq!(call_ok(&service, "ListKeys", json!({})), before);
+}

@@ -141,16 +141,20 @@ impl ApiGwStore {
     }
 
     pub(crate) fn install_scope(&self, account: &str, region: &str, snapshot: ScopeSnapshot) {
+        self.invocation_owners.retain(|key, owners| {
+            if key.0 == region {
+                owners.remove(account);
+            }
+            !owners.is_empty()
+        });
         self.rest
             .retain(|key, _| key.0 != account || key.1 != region);
         self.v2.retain(|key, _| key.0 != account || key.1 != region);
         for (id, record) in snapshot.rest {
-            self.rest
-                .insert(key(account, region, &id), Arc::new(RwLock::new(record)));
+            self.insert_rest(account, region, &id, record);
         }
         for (id, record) in snapshot.v2 {
-            self.v2
-                .insert(key(account, region, &id), Arc::new(RwLock::new(record)));
+            self.insert_v2(account, region, &id, record);
         }
         self.shared.insert(
             (account.into(), region.into()),
@@ -187,17 +191,21 @@ impl ApiGwStore {
             snapshot.rest.iter().map(|(id, _)| id.clone()).collect();
         let v2_ids: std::collections::BTreeSet<_> =
             snapshot.v2.iter().map(|(id, _)| id.clone()).collect();
+        self.invocation_owners.retain(|key, owners| {
+            if key.0 == region && !rest_ids.contains(&key.1) && !v2_ids.contains(&key.1) {
+                owners.remove(account);
+            }
+            !owners.is_empty()
+        });
         self.rest
             .retain(|key, _| key.0 != account || key.1 != region || rest_ids.contains(&key.2));
         self.v2
             .retain(|key, _| key.0 != account || key.1 != region || v2_ids.contains(&key.2));
         for (id, record) in snapshot.rest {
-            self.rest
-                .insert(key(account, region, &id), Arc::new(RwLock::new(record)));
+            self.insert_rest(account, region, &id, record);
         }
         for (id, record) in snapshot.v2 {
-            self.v2
-                .insert(key(account, region, &id), Arc::new(RwLock::new(record)));
+            self.insert_v2(account, region, &id, record);
         }
         if shared.is_none() {
             self.shared.insert(

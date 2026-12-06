@@ -10,6 +10,7 @@ Run the LocallyCloud local AWS emulator on one endpoint (default https://aws.loc
 
 Commands:
   (none)                  Start the server
+  account bootstrap       Provision the configured account credentials offline
   migrate-s3-encryption   Encrypt S3 object bodies stored by an earlier version, then exit
   migrate-dynamodb --dry-run  Inspect native DynamoDB migration blockers
   migrate-dynamodb --apply    Verify and migrate supported native DynamoDB state offline
@@ -28,6 +29,7 @@ https://locallycloud.zentostudio.com";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    AccountBootstrap,
     Serve,
     OciSetupGate(String),
     MigrateS3Encryption,
@@ -41,6 +43,9 @@ pub enum Command {
 
 pub fn parse(arguments: &[String]) -> Result<Command, String> {
     match arguments {
+        [group, action] if group == "account" && action == "bootstrap" => {
+            Ok(Command::AccountBootstrap)
+        }
         [group, rest @ ..] if group == "migrate-dynamodb" => match rest {
             [flag] if flag == "--dry-run" => Ok(Command::InspectDynamoDbMigration),
             [flag] if flag == "--apply" => {

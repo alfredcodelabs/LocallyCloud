@@ -269,6 +269,27 @@ pub(crate) fn resolve_role(
     Ok(role)
 }
 
+/// Resolve a public AssumeRole target without changing the authenticated caller's account.
+pub(crate) fn resolve_target_role(
+    store: &IamStore,
+    role_arn: &str,
+) -> Result<(IamRole, String), IamStsError> {
+    let arn = locallycloud_core::integration::arn::Arn::parse(role_arn)
+        .map_err(|_| IamStsError::ValidationError("RoleArn must name an IAM role".into()))?;
+    if arn.partition != "aws"
+        || arn.service != "iam"
+        || !arn.region.is_empty()
+        || arn.account_id.is_empty()
+        || !arn.resource.starts_with("role/")
+    {
+        return Err(IamStsError::ValidationError(
+            "RoleArn must name an IAM role".into(),
+        ));
+    }
+    let role = resolve_role(store, &arn.account_id, role_arn)?;
+    Ok((role, arn.account_id))
+}
+
 /// Internal service execution session; caller authorization and trust are checked by IAM first.
 pub fn issue_service_role_credentials(
     store: &IamStore,
@@ -328,13 +349,14 @@ pub fn assume_role(
 pub(crate) fn assume_role_for_caller(
     store: &IamStore,
     sessions: &SessionStore,
-    account: &str,
+    _account: &str,
     q: &QueryRequest,
     chained: bool,
 ) -> Result<String, IamStsError> {
     let role_arn = q.require("RoleArn")?;
     let session_name = role_session_name(q)?;
-    let role = resolve_role(store, account, role_arn)?;
+    let (role, target_account) = resolve_target_role(store, role_arn)?;
+    let account = target_account.as_str();
     let duration = assume_role_duration(q, &role, chained)?;
     let session_policy = session_policy(q)?;
     let role_name = role_name_from_arn(role_arn);

@@ -352,6 +352,29 @@ fn valid_account(account: &str) -> bool {
     account.len() == 12 && account.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Resolve invocation ownership while retaining the request's authenticated identity.
+pub(crate) fn invocation_account(
+    reference: &str,
+    region: &str,
+    default: &str,
+) -> Result<String, LambdaError> {
+    resolve_function_name(reference, region)?;
+    let owner = if reference.starts_with("arn:") {
+        reference.split(':').nth(4)
+    } else if reference.contains(":function:") {
+        reference.split(':').next()
+    } else {
+        None
+    };
+    match owner {
+        Some(owner) if valid_account(owner) => Ok(owner.to_owned()),
+        Some(_) => Err(LambdaError::InvalidParameterValue(
+            "Invalid function account".into(),
+        )),
+        None => Ok(default.to_owned()),
+    }
+}
+
 /// Cross-account Lambda dispatch must not reinterpret an ARN as a local short name.
 pub(crate) fn validate_function_scope(
     reference: &str,
@@ -1486,6 +1509,43 @@ impl LayerStore {
             Some(record) => record.versions.values().rev().cloned().collect(),
             None => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod cross_account_tests {
+    use super::*;
+
+    #[test]
+    fn invocation_arns_preserve_owner_and_control_plane_scope_stays_local() {
+        let source = "111111111111";
+        let target = "222222222222";
+        for reference in [
+            format!("arn:aws:lambda:us-east-1:{target}:function:handler:live"),
+            format!("{target}:function:handler:live"),
+        ] {
+            assert_eq!(
+                invocation_account(&reference, "us-east-1", source).unwrap(),
+                target
+            );
+            assert!(validate_function_scope(&reference, "us-east-1", source).is_err());
+        }
+        assert_eq!(
+            invocation_account("handler", "us-east-1", source).unwrap(),
+            source
+        );
+        assert!(invocation_account(
+            "arn:aws:lambda:us-west-2:222222222222:function:handler",
+            "us-east-1",
+            source
+        )
+        .is_err());
+        assert!(invocation_account(
+            "arn:aws:lambda:us-east-1:bad:function:handler",
+            "us-east-1",
+            source
+        )
+        .is_err());
     }
 }
 

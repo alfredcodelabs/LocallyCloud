@@ -1235,7 +1235,7 @@ impl NativeHandler for LambdaHandler {
             request.uri.query().unwrap_or(""),
         );
         let operation = route.as_ref().map(authorization::RouteAction::operation);
-        if let Err(error) = validate_function_path(&request) {
+        if let Err(error) = validate_function_path(&request, operation == Some(INVOKE_OPERATION)) {
             return error.into_response(&request.request_id, operation);
         }
         if let Err(error) = authorization::check(self, &request) {
@@ -1252,7 +1252,7 @@ impl NativeHandler for LambdaHandler {
     }
 }
 
-fn validate_function_path(request: &ServiceRequest) -> Result<(), LambdaError> {
+fn validate_function_path(request: &ServiceRequest, invocation: bool) -> Result<(), LambdaError> {
     let mut segments = request.uri.path().trim_matches('/').split('/');
     segments.next();
     if segments.next() != Some("functions") {
@@ -1261,6 +1261,14 @@ fn validate_function_path(request: &ServiceRequest) -> Result<(), LambdaError> {
     let Some(reference) = segments.next() else {
         return Ok(());
     };
+    if invocation {
+        return crate::model::invocation_account(
+            &percent_decode_path(reference),
+            &request.region,
+            &request.account_id,
+        )
+        .map(|_| ());
+    }
     crate::model::validate_function_scope(
         &percent_decode_path(reference),
         &request.region,
@@ -1313,7 +1321,12 @@ impl LambdaHandler {
             }
         };
 
-        let (region, account) = (req.region.as_str(), req.account_id.as_str());
+        let owner = match crate::model::invocation_account(&name_ref, &req.region, &req.account_id)
+        {
+            Ok(owner) => owner,
+            Err(error) => return error.into_response(&req.request_id, Some(INVOKE_OPERATION)),
+        };
+        let (region, account) = (req.region.as_str(), owner.as_str());
         let name = match resolve_function_name(&name_ref, region) {
             Ok(n) => n,
             Err(e) => return e.into_response(&req.request_id, Some(INVOKE_OPERATION)),

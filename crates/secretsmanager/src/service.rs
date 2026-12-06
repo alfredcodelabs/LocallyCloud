@@ -81,71 +81,107 @@ impl SecretsManagerHandler {
         if request.body.len() > protocol::MAX_REQUEST_BODY {
             return Err(SecretsError::InvalidParameter);
         }
-        let operation = protocol::operation(&request.headers)?;
-        let scope = Scope::new(&request.account_id, &request.region);
+        let operation = protocol::parsed_operation(&request.headers)?;
+        let scope = Self::resource_scope(request, operation)?;
         match operation {
-            "CreateSecret" => {
+            protocol::Operation::CreateSecret => {
                 self.create_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "PutSecretValue" => {
+            protocol::Operation::PutSecretValue => {
                 self.put_secret_value(decode(&request.body)?, &scope, request)
                     .await
             }
-            "GetSecretValue" => {
+            protocol::Operation::GetSecretValue => {
                 self.get_secret_value(decode(&request.body)?, &scope, request)
                     .await
             }
-            "UpdateSecret" => {
+            protocol::Operation::UpdateSecret => {
                 self.update_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "UpdateSecretVersionStage" => {
+            protocol::Operation::UpdateSecretVersionStage => {
                 self.update_secret_version_stage(decode(&request.body)?, &scope, request)
                     .await
             }
-            "ListSecretVersionIds" => {
+            protocol::Operation::ListSecretVersionIds => {
                 self.list_secret_version_ids(decode(&request.body)?, &scope, request)
             }
-            "DeleteSecret" => {
+            protocol::Operation::DeleteSecret => {
                 self.delete_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "RestoreSecret" => {
+            protocol::Operation::RestoreSecret => {
                 self.restore_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "DescribeSecret" => self.describe_secret(decode(&request.body)?, &scope, request),
-            "ListSecrets" => self.list_secrets(decode(&request.body)?, &scope, request),
-            "TagResource" => {
+            protocol::Operation::DescribeSecret => {
+                self.describe_secret(decode(&request.body)?, &scope, request)
+            }
+            protocol::Operation::ListSecrets => {
+                self.list_secrets(decode(&request.body)?, &scope, request)
+            }
+            protocol::Operation::TagResource => {
                 self.tag_resource(decode(&request.body)?, &scope, request)
                     .await
             }
-            "UntagResource" => {
+            protocol::Operation::UntagResource => {
                 self.untag_resource(decode(&request.body)?, &scope, request)
                     .await
             }
-            "GetResourcePolicy" => {
+            protocol::Operation::GetResourcePolicy => {
                 self.get_resource_policy(decode(&request.body)?, &scope, request)
             }
-            "PutResourcePolicy" => {
+            protocol::Operation::PutResourcePolicy => {
                 self.put_resource_policy(decode(&request.body)?, &scope, request)
                     .await
             }
-            "DeleteResourcePolicy" => {
+            protocol::Operation::DeleteResourcePolicy => {
                 self.delete_resource_policy(decode(&request.body)?, &scope, request)
                     .await
             }
-            "RotateSecret" => {
+            protocol::Operation::RotateSecret => {
                 self.rotate_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "CancelRotateSecret" => {
+            protocol::Operation::CancelRotateSecret => {
                 self.cancel_rotate_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            _ => Err(SecretsError::UnknownOperation),
         }
+    }
+
+    fn resource_scope(
+        request: &ServiceRequest,
+        operation: protocol::Operation,
+    ) -> Result<Scope, SecretsError> {
+        let scope = Scope::new(&request.account_id, &request.region);
+        if matches!(
+            operation,
+            protocol::Operation::CreateSecret | protocol::Operation::ListSecrets
+        ) {
+            return Ok(scope);
+        }
+        let body: serde_json::Value = decode(&request.body)?;
+        let Some(id) = body
+            .get("SecretId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| id.starts_with("arn:"))
+        else {
+            return Ok(scope);
+        };
+        let arn = locallycloud_core::integration::arn::Arn::parse(id)
+            .map_err(|_| SecretsError::InvalidParameter)?;
+        if arn.partition != "aws"
+            || arn.service != "secretsmanager"
+            || !arn.resource.starts_with("secret:")
+        {
+            return Err(SecretsError::InvalidParameter);
+        }
+        if arn.region != request.region || !arn.has_valid_account() {
+            return Err(SecretsError::ResourceNotFound);
+        }
+        Ok(Scope::new(&arn.account_id, &arn.region))
     }
 
     fn resolve_and_authorize(
@@ -160,7 +196,7 @@ impl SecretsManagerHandler {
             .as_ref()
             .map(|record| (record.arn.clone(), record.resource_policy.clone()))
             .ok_or(SecretsError::ResourceNotFound)?;
-        if let Some(policy) = policy {
+        if policy.is_some() || scope.account_id != request.account_id {
             let evaluator = self
                 .registry
                 .upgrade()
@@ -169,7 +205,7 @@ impl SecretsManagerHandler {
             evaluator
                 .authorize_resource_policy(
                     Self::authorization_request(request, operation, &arn),
-                    Some(&policy),
+                    policy.as_deref(),
                     &scope.account_id,
                 )
                 .map_err(SecretsError::from_authorization)?;
@@ -203,7 +239,9 @@ impl SecretsManagerHandler {
             locallycloud_core::integration::request_context::verified_request_context(request);
         context.insert(
             "aws:ResourceAccount".to_owned(),
-            vec![request.account_id.clone()],
+            vec![locallycloud_core::integration::arn::Arn::parse(resource)
+                .map(|arn| arn.account_id)
+                .unwrap_or_else(|_| request.account_id.clone())],
         );
         AuthorizationRequest {
             request_identity: RequestIdentity {
@@ -626,6 +664,23 @@ mod kms_boundary_tests {
             account_id: "000000000000".into(),
             request_id: "test-request".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_operation_precedes_body_and_owner_resolution() {
+        let (handler, _, _registry) = setup();
+        let mut unknown = request("NotAnOperation", json!({}));
+        unknown.body = Bytes::from_static(b"{");
+        assert!(matches!(
+            handler.process(&unknown).await,
+            Err(SecretsError::UnknownOperation)
+        ));
+        let mut known = request("GetSecretValue", json!({}));
+        known.body = unknown.body;
+        assert!(matches!(
+            handler.process(&known).await,
+            Err(SecretsError::InvalidParameter)
+        ));
     }
 
     fn setup() -> (SecretsManagerHandler, Arc<FaultKms>, Arc<ServiceRegistry>) {

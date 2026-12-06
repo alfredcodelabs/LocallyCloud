@@ -56,8 +56,10 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
     let segments: Vec<&str> = req.uri.path().trim_matches('/').split('/').collect();
     let method = req.method.as_str();
     let function = |name: &str| -> Result<String, LambdaError> {
-        let name = resolve_function_name(&percent_decode_path(name), &req.region)?;
-        Ok(function_arn(&req.region, &req.account_id, &name))
+        let decoded = percent_decode_path(name);
+        let owner = crate::model::invocation_account(&decoded, &req.region, &req.account_id)?;
+        let name = resolve_function_name(&decoded, &req.region)?;
+        Ok(function_arn(&req.region, &owner, &name))
     };
     let event_function = |name: &str| -> Result<String, LambdaError> {
         let reference = crate::event_invoke::reference(
@@ -158,15 +160,14 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
                 ))
             })
             .map(|mapping| mapping.tags)
-    } else if let Some(name) = resource.strip_prefix(&format!(
-        "arn:aws:lambda:{}:{}:function:",
-        req.region, req.account_id
-    )) {
-        handler.store.get_tags(
-            &req.account_id,
-            &req.region,
-            name.split(':').next().unwrap_or(name),
-        )
+    } else if let Ok(arn) = locallycloud_core::integration::arn::Arn::parse(&resource) {
+        arn.resource.strip_prefix("function:").and_then(|name| {
+            handler.store.get_tags(
+                &arn.account_id,
+                &arn.region,
+                name.split(':').next().unwrap_or(name),
+            )
+        })
     } else {
         None
     };
@@ -183,10 +184,12 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
         .map(|(key, value)| (key.to_ascii_lowercase(), value))
         .collect();
     if action == "InvokeFunction" {
+        let owner = resource.split(':').nth(4).ok_or_else(denied)?.to_owned();
+        context.insert("aws:resourceaccount".into(), vec![owner.clone()]);
         let name = resource.split(':').nth(6).ok_or_else(denied)?;
         let document = handler
             .store
-            .permissions_for_resource(&req.account_id, &req.region, name, &resource)
+            .permissions_for_resource(&owner, &req.region, name, &resource)
             .filter(|statements| !statements.is_empty())
             .map(|statements| json!({"Version":"2012-10-17", "Statement":statements}).to_string());
         if internal {
@@ -214,7 +217,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
                     context: context.clone(),
                 },
                 document.as_deref(),
-                &req.account_id,
+                &owner,
             )
             .map_err(LambdaError::from)?;
     } else {

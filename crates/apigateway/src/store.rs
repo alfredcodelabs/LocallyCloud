@@ -1,7 +1,7 @@
 //! Region/account-scoped API Gateway store. Control-plane resources are stored as the JSON
 //! values AWS returns, keyed by id; v1 REST APIs and v2 APIs each hold their child resources.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -126,6 +126,7 @@ pub struct ApiGwStore {
     pub(crate) config: crate::config::ApiGatewayConfig,
     rest: DashMap<Key, Arc<RwLock<RestApiRecord>>>,
     v2: DashMap<Key, Arc<RwLock<ApiV2Record>>>,
+    invocation_owners: DashMap<(String, String), BTreeSet<String>>,
     shared: DashMap<ScopeKey, Arc<RwLock<SharedRecord>>>,
     connection_senders: DashMap<Key, mpsc::Sender<Vec<u8>>>,
 }
@@ -272,6 +273,36 @@ impl ApiGwStore {
         guard.authorizer_cache.insert(key, value);
     }
 
+    /// Public API ids resolve their owner independently of the invoking principal.
+    pub(crate) fn invocation_owner(&self, region: &str, id: &str) -> Option<String> {
+        let owners = self
+            .invocation_owners
+            .get(&(region.to_owned(), id.to_owned()))?;
+        if owners.len() != 1 {
+            return None;
+        }
+        owners.first().cloned()
+    }
+
+    fn index_owner(&self, account: &str, region: &str, id: &str) {
+        self.invocation_owners
+            .entry((region.to_owned(), id.to_owned()))
+            .or_default()
+            .insert(account.to_owned());
+    }
+
+    fn remove_owner(&self, account: &str, region: &str, id: &str) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut entry) = self
+            .invocation_owners
+            .entry((region.to_owned(), id.to_owned()))
+        {
+            entry.get_mut().remove(account);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
     // ---- v1 REST APIs ----
     pub fn insert_rest(
         &self,
@@ -282,6 +313,7 @@ impl ApiGwStore {
     ) -> Arc<RwLock<RestApiRecord>> {
         let handle = Arc::new(RwLock::new(rec));
         self.rest.insert(key(account, region, id), handle.clone());
+        self.index_owner(account, region, id);
         handle
     }
     pub fn rest(
@@ -293,7 +325,11 @@ impl ApiGwStore {
         self.rest.get(&key(account, region, id)).map(|e| e.clone())
     }
     pub fn remove_rest(&self, account: &str, region: &str, id: &str) -> bool {
-        self.rest.remove(&key(account, region, id)).is_some()
+        let removed = self.rest.remove(&key(account, region, id)).is_some();
+        if removed && !self.v2.contains_key(&key(account, region, id)) {
+            self.remove_owner(account, region, id);
+        }
+        removed
     }
     pub fn list_rest(&self, account: &str, region: &str) -> Vec<Arc<RwLock<RestApiRecord>>> {
         self.rest
@@ -313,13 +349,18 @@ impl ApiGwStore {
     ) -> Arc<RwLock<ApiV2Record>> {
         let handle = Arc::new(RwLock::new(rec));
         self.v2.insert(key(account, region, id), handle.clone());
+        self.index_owner(account, region, id);
         handle
     }
     pub fn v2(&self, account: &str, region: &str, id: &str) -> Option<Arc<RwLock<ApiV2Record>>> {
         self.v2.get(&key(account, region, id)).map(|e| e.clone())
     }
     pub fn remove_v2(&self, account: &str, region: &str, id: &str) -> bool {
-        self.v2.remove(&key(account, region, id)).is_some()
+        let removed = self.v2.remove(&key(account, region, id)).is_some();
+        if removed && !self.rest.contains_key(&key(account, region, id)) {
+            self.remove_owner(account, region, id);
+        }
+        removed
     }
     pub fn list_v2(&self, account: &str, region: &str) -> Vec<Arc<RwLock<ApiV2Record>>> {
         self.v2
@@ -606,5 +647,75 @@ mod operational_config_tests {
             ..Default::default()
         })
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod cross_account_tests {
+    use super::*;
+
+    #[test]
+    fn public_ids_keep_owner_across_api_types_and_ambiguous_ids_fail_closed() {
+        let store = ApiGwStore::default();
+        store.insert_rest(
+            "111111111111",
+            "us-east-1",
+            "rest",
+            RestApiRecord::default(),
+        );
+        store.insert_v2("222222222222", "us-east-1", "http", ApiV2Record::default());
+        assert_eq!(
+            store.invocation_owner("us-east-1", "rest").as_deref(),
+            Some("111111111111")
+        );
+        assert_eq!(
+            store.invocation_owner("us-east-1", "http").as_deref(),
+            Some("222222222222")
+        );
+        assert_eq!(store.invocation_owner("us-west-2", "rest"), None);
+        store.remove_rest("111111111111", "us-east-1", "rest");
+        assert_eq!(store.invocation_owner("us-east-1", "rest"), None);
+        store.insert_rest(
+            "333333333333",
+            "us-east-1",
+            "http",
+            RestApiRecord::default(),
+        );
+        assert_eq!(store.invocation_owner("us-east-1", "http"), None);
+        store.remove_rest("333333333333", "us-east-1", "http");
+        assert_eq!(
+            store.invocation_owner("us-east-1", "http").as_deref(),
+            Some("222222222222")
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_and_restore_rebuild_public_owner_index() {
+        let store = ApiGwStore::default();
+        let account = "111111111111";
+        let region = "us-east-1";
+        store.insert_rest(account, region, "rest", RestApiRecord::default());
+        let restored = ApiGwStore::default();
+        restored.install_scope(account, region, store.snapshot_scope(account, region).await);
+        assert_eq!(
+            restored.invocation_owner(region, "rest").as_deref(),
+            Some(account)
+        );
+        let staging = ApiGwStore::default();
+        staging.insert_v2(account, region, "http", ApiV2Record::default());
+        restored
+            .publish_scope(
+                account,
+                region,
+                staging.snapshot_scope(account, region).await,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored.invocation_owner(region, "rest"), None);
+        assert_eq!(
+            restored.invocation_owner(region, "http").as_deref(),
+            Some(account)
+        );
     }
 }

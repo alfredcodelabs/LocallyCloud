@@ -133,13 +133,16 @@ impl KmsService {
         account: &str,
         region: &str,
     ) -> Result<(String, KeyPolicy, bool), KmsError> {
-        let scope = Scope::new(account, region);
+        let scope = Scope::for_key(selector, account, region)?;
         let id = self.resolve_key_selector(selector, &scope)?;
         self.store
             .with_key(&scope, &id, |key| {
-                (scope.key_arn(&id), key.policy.clone(), key.explicit_policy)
+                if scope.account_id != account && key.manager != KeyManager::Customer {
+                    return Err(KmsError::AccessDenied);
+                }
+                Ok((scope.key_arn(&id), key.policy.clone(), key.explicit_policy))
             })
-            .ok_or(KmsError::NotFound)
+            .ok_or(KmsError::NotFound)?
     }
 
     pub(super) fn set_enabled(

@@ -9,6 +9,9 @@ use std::sync::Arc;
 use crate::error_mapping::AwsError;
 use crate::registry::{ServiceName, ServiceRegistry};
 
+/// Number of decimal digits in an AWS account identifier.
+pub const AWS_ACCOUNT_ID_DIGITS: usize = 12;
+
 /// A parsed Amazon Resource Name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arn {
@@ -27,6 +30,12 @@ pub enum ArnError {
 }
 
 impl Arn {
+    /// Whether this ARN names an AWS account, rather than an empty global scope.
+    pub fn has_valid_account(&self) -> bool {
+        self.account_id.len() == AWS_ACCOUNT_ID_DIGITS
+            && self.account_id.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
     /// Parse `arn:partition:service:region:account:resource`. The resource segment retains
     /// any additional `:` (e.g. `function:my-fn`).
     pub fn parse(s: &str) -> Result<Arn, ArnError> {
@@ -135,6 +144,21 @@ mod tests {
             "000000000000".into(),
             "us-east-1".into(),
         )
+    }
+
+    #[test]
+    fn account_scope_requires_exact_decimal_account_id() {
+        for (account, valid) in [
+            ("111111111111", true),
+            ("", false),
+            ("11111111111", false),
+            ("1111111111111", false),
+            ("11111111111a", false),
+            ("１１１１１１１１１１１１", false),
+        ] {
+            let arn = Arn::for_resource("kms", "us-east-1", account, "key/example");
+            assert_eq!(arn.has_valid_account(), valid, "{account}");
+        }
     }
 
     #[test]

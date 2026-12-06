@@ -248,6 +248,16 @@ impl KmsService {
         body: &serde_json::Map<String, Value>,
     ) -> Result<(), KmsError> {
         let (resource, policy, explicit_policy) = key_policy;
+        let owner = crate::model::Scope::for_key(&resource, &request.account_id, &request.region)?;
+        let foreign = owner.account_id != request.account_id;
+        if foreign
+            && !matches!(
+                operation,
+                "DescribeKey" | "Encrypt" | "Decrypt" | "GenerateDataKey" | "GetKeyRotationStatus"
+            )
+        {
+            return Err(KmsError::AccessDenied);
+        }
         let registry = registry.upgrade().ok_or(KmsError::AccessDenied)?;
         let dispatcher = registry
             .internal_dispatcher()
@@ -310,10 +320,13 @@ impl KmsService {
             };
         }
         let iam_allowed = dispatcher.identity_policy_allows(authorization.clone());
+        if foreign && !iam_allowed {
+            return Err(KmsError::AccessDenied);
+        }
         if policy.allows_in_context(
             principal.as_deref(),
             &format!("kms:{operation}"),
-            &request.account_id,
+            &owner.account_id,
             iam_allowed,
             &context,
         ) {
@@ -496,6 +509,16 @@ impl NativeHandler for KmsHandler {
                                 &operation,
                                 planned_key_id.as_deref(),
                             )?;
+                            let target_scope = match body.get("KeyId").and_then(Value::as_str) {
+                                Some(key) => crate::model::Scope::for_key(
+                                    key,
+                                    &request.account_id,
+                                    &request.region,
+                                )?,
+                                None => {
+                                    crate::model::Scope::new(&request.account_id, &request.region)
+                                }
+                            };
                             match planned_key_id {
                                 Some(id) => service.create_key(
                                     &body,
@@ -510,8 +533,8 @@ impl NativeHandler for KmsHandler {
                                 None => service.dispatch(
                                     &operation,
                                     &body,
-                                    &request.account_id,
-                                    &request.region,
+                                    &target_scope.account_id,
+                                    &target_scope.region,
                                 ),
                             }
                         })

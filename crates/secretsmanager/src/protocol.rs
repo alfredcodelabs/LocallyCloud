@@ -8,6 +8,34 @@ pub(crate) const TARGET_PREFIX: &str = "secretsmanager";
 pub(crate) const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 pub(crate) const MAX_REQUEST_BODY: usize = 128 * 1024;
 
+#[derive(Clone, Copy, Deserialize)]
+pub(crate) enum Operation {
+    CreateSecret,
+    PutSecretValue,
+    GetSecretValue,
+    UpdateSecret,
+    UpdateSecretVersionStage,
+    ListSecretVersionIds,
+    DeleteSecret,
+    RestoreSecret,
+    DescribeSecret,
+    ListSecrets,
+    TagResource,
+    UntagResource,
+    GetResourcePolicy,
+    PutResourcePolicy,
+    DeleteResourcePolicy,
+    RotateSecret,
+    CancelRotateSecret,
+}
+
+pub(crate) fn parsed_operation(headers: &HeaderMap) -> Result<Operation, SecretsError> {
+    Operation::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(operation(headers)?),
+    )
+    .map_err(|_| SecretsError::UnknownOperation)
+}
+
 pub(crate) fn validate_content_type(headers: &HeaderMap) -> Result<(), SecretsError> {
     let media_type = headers
         .get(http::header::CONTENT_TYPE)
