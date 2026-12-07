@@ -1223,7 +1223,7 @@ impl EventsService {
         for entry in entries {
             let source = entry.get("Source").and_then(Value::as_str).unwrap_or("");
             if source.starts_with("aws.")
-                && !(source == producer.source() && !matches!(producer, ProducerScope::Untrusted))
+                && (source != producer.source() || matches!(producer, ProducerScope::Untrusted))
                 && !(partner && source.starts_with("aws.partner/"))
             {
                 failed += 1;

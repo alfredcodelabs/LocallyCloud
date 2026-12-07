@@ -49,7 +49,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 rust-version = "1.95.0"
 authors = ["Alfred Rodriguez G"]
@@ -82,7 +82,7 @@ aws-sdk-sts = { version = "=1.126.0", default-features = false, features = ["rt-
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 serde_yaml_ng = "0.10.0"
 
 # Concurrency

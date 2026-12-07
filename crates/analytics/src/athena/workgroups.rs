@@ -205,7 +205,7 @@ fn configure(
             .as_object()
             .ok_or_else(|| invalid("ResultConfiguration must be an object"))?;
         for field in fields.keys() {
-            if field != "OutputLocation" && !(field == "RemoveOutputLocation" && !creating) {
+            if field != "OutputLocation" && (field != "RemoveOutputLocation" || creating) {
                 return Err(unsupported(field));
             }
         }

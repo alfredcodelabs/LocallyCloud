@@ -154,13 +154,18 @@ jobs:
           package="target/debian-package/dist/locallycloud_$(bash scripts/package-version.sh debian)_${{ matrix.arch }}.deb"
           [[ "$(dpkg-deb -f "$package" Version)" == "$(bash scripts/package-version.sh debian)" ]]
           dpkg -i "$package"
-      - name: Test and lint the workspace with packaged SQLite
+      - name: Lint the workspace with packaged SQLite
+        run: |
+          export SQLITE3_LIB_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/lib"
+          export SQLITE3_INCLUDE_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/include"
+          export SQLITE3_STATIC=1
+          cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: Test the workspace with packaged SQLite
         run: |
           export SQLITE3_LIB_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/lib"
           export SQLITE3_INCLUDE_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/include"
           export SQLITE3_STATIC=1
           cargo test --workspace --locked
-          cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: package-extenddb-${{ matrix.arch == 'amd64' && 'x86_64' || 'arm64' }}

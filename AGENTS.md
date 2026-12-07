@@ -338,8 +338,8 @@ Project skills live in `.agents/skills/`:
   changes, and before release tags; connects evidence to the threat modeling MCP when applicable.
 - `whitebox-review` — for code reviews, security audits, and before closing relevant changes
   in `crates/`.
-- `blackbox-validation` — to validate behavior from outside (CLI/SDK/HTTP) before closing a
-  change that affects routes, contracts, state, or integrations.
+- `testing` — to choose tests from contracts, reproduce failures, and verify observable
+  behavior through isolated CLI/SDK/HTTP checks when the change requires them.
 - `docs-writing` — to write or simplify concise, practical repository documentation.
 - `dashboard-ui` — to change or review the embedded dashboard (`/_locallycloud/ui`).
 - `local-agent` — to delegate a bounded task to a local OpenCode worker and audit its result.
