@@ -50,6 +50,10 @@ impl QueryRequest {
             .filter(|v| !v.is_empty())
     }
 
+    pub(crate) fn parameter_names(&self) -> impl Iterator<Item = &str> {
+        self.params.keys().map(String::as_str)
+    }
+
     pub(crate) fn has_parameter_prefix(&self, prefix: &str) -> bool {
         self.params
             .range(prefix.to_owned()..)

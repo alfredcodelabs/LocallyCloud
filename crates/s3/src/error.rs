@@ -43,6 +43,10 @@ pub enum S3Error {
     DeleteMarkerVersion(String),
     #[error("The specified multipart upload does not exist.")]
     NoSuchUpload,
+    #[error("The specified multipart upload part does not exist.")]
+    NoSuchPart,
+    #[error("The operation is not valid for the object storage class.")]
+    InvalidObjectState,
     #[error("Your previous request to create the named bucket succeeded and you already own it.")]
     BucketAlreadyOwnedByYou,
     #[error("The requested bucket name is not available.")]
@@ -143,6 +147,8 @@ impl S3Error {
             S3Error::NoSuchKey | S3Error::NoSuchKeyDeleteMarker => "NoSuchKey",
             S3Error::DeleteMarkerVersion(_) => "MethodNotAllowed",
             S3Error::NoSuchUpload => "NoSuchUpload",
+            S3Error::NoSuchPart => "NoSuchPart",
+            S3Error::InvalidObjectState => "InvalidObjectState",
             S3Error::BucketAlreadyOwnedByYou => "BucketAlreadyOwnedByYou",
             S3Error::BucketAlreadyExists => "BucketAlreadyExists",
             S3Error::BucketNotEmpty => "BucketNotEmpty",
@@ -186,6 +192,7 @@ impl S3Error {
             | S3Error::NoSuchKey
             | S3Error::NoSuchKeyDeleteMarker
             | S3Error::NoSuchUpload
+            | S3Error::NoSuchPart
             | S3Error::NoSuchPublicAccessBlockConfiguration => 404,
             S3Error::NoSuchBucketPolicy
             | S3Error::NoSuchCORSConfiguration
@@ -222,7 +229,8 @@ impl S3Error {
             S3Error::NotModified => 304,
             S3Error::InvalidRange => 416,
             S3Error::MethodNotAllowed | S3Error::DeleteMarkerVersion(_) => 405,
-            S3Error::AccessForbidden
+            S3Error::InvalidObjectState
+            | S3Error::AccessForbidden
             | S3Error::AccessDenied
             | S3Error::AccessDeniedExplained(_)
             | S3Error::LegacyKmsMigrationRequired => 403,

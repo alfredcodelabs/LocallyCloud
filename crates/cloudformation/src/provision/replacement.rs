@@ -12,7 +12,12 @@ struct Rule {
     create_only: &'static [(&'static str, Option<&'static str>)],
 }
 
-const RULES: [Rule; 17] = [
+const RULES: [Rule; 18] = [
+    Rule {
+        resource_type: "AWS::Athena::WorkGroup",
+        name: Some("/Name"),
+        create_only: &[("/Name", None)],
+    },
     Rule {
         resource_type: "AWS::SQS::Queue",
         name: Some("/QueueName"),

@@ -34,6 +34,7 @@ use crate::policy::service_trust_allows;
 use crate::query::{response_envelope, QueryRequest, IAM_XMLNS, STS_XMLNS};
 use crate::store::{AccountRoot, IamStore};
 use crate::sts::{self, SessionStore};
+#[cfg(test)]
 use crate::transaction::ResourceScope;
 use crate::{
     arn::build_iam_arn,
@@ -174,6 +175,11 @@ impl IamStsState {
         query: &QueryRequest,
     ) -> Result<(), IamStsError> {
         use crate::policy::{evaluate, Decision, EvalRequest, PolicyDocument};
+        if query.has_parameter_prefix("ProvidedContexts") {
+            return Err(crate::workload_identity::unsupported(
+                "AssumeRole.ProvidedContexts",
+            ));
+        }
         if self.mode == EnforcementMode::Permissive {
             return Ok(());
         }
@@ -436,6 +442,38 @@ impl IamStsState {
 }
 
 impl AuthorizationEvaluator for IamStsState {
+    fn service_linked_role_exists(
+        &self,
+        account: &str,
+        service: &str,
+    ) -> Result<bool, AuthorizationError> {
+        if account.len() != 12
+            || !account.bytes().all(|b| b.is_ascii_digit())
+            || service != crate::workload_identity::ATHENA_SERVICE
+        {
+            return Err(AuthorizationError::InvalidRequest);
+        }
+        let Some(role) = self
+            .store
+            .get_role(account, crate::workload_identity::ATHENA_ROLE)
+        else {
+            return Ok(false);
+        };
+        if role.arn != crate::workload_identity::slr_arn(account) {
+            return Err(AuthorizationError::Denied);
+        }
+        let valid = crate::policy::service_trust_allows(
+            &role.assume_role_policy_document,
+            service,
+            &role.arn,
+            &BTreeMap::new(),
+        );
+        if !valid {
+            return Err(AuthorizationError::Denied);
+        }
+        Ok(true)
+    }
+
     fn presign_s3_put(&self, request: S3PutPresignRequest) -> Result<String, AuthorizationError> {
         if self.credential_account(&request.access_key)?.as_deref() != Some(&request.account) {
             return Err(AuthorizationError::Denied);
@@ -1148,13 +1186,17 @@ impl NativeHandler for IamHandler {
             let state = self.state.clone();
             let authorization_request = request.clone();
             tokio::task::spawn_blocking(move || {
-                let scope = ResourceScope::for_operation(&account, &operation, &q);
                 let apply = |staged: &IamStore| {
                     // Evaluate the complete committed store while its mutation gate is held.
                     state.authorize_iam(&authorization_request, &operation, &q)?;
                     dispatch_iam_store(staged, &account, &operation, &q)
                 };
-                store.transact_resources(scope, apply)
+                store.transact_resources_with_scope(
+                    |committed| {
+                        crate::workload_identity::resources(committed, &account, &operation, &q)
+                    },
+                    apply,
+                )
             })
             .await
             .unwrap_or_else(|_| {
@@ -1231,6 +1273,10 @@ fn dispatch_iam(state: &IamStsState, account: &str, action: &str, q: &QueryReque
 }
 
 fn dispatch_iam_store(store: &IamStore, account: &str, action: &str, q: &QueryRequest) -> OpResult {
+    if crate::workload_identity::is_operation(action) {
+        return crate::workload_identity::dispatch(store, account, action, q);
+    }
+
     match action {
         // Users
         "CreateUser" => iam::create_user(store, account, q),
@@ -1250,6 +1296,9 @@ fn dispatch_iam_store(store: &IamStore, account: &str, action: &str, q: &QueryRe
         "ListGroupsForUser" => iam::list_groups_for_user(store, account, q),
         "DeleteGroup" => iam::delete_group(store, account, q),
         // Roles
+        "CreateServiceLinkedRole" => {
+            crate::workload_identity::create_service_linked_role(store, account, q)
+        }
         "CreateRole" => iam::create_role(store, account, q),
         "GetRole" => iam::get_role(store, account, q),
         "ListRoles" => iam::list_roles(store, account, q),
@@ -1419,6 +1468,11 @@ fn dispatch_sts(
             sts::get_federation_token(sessions, account, q, root_issuer)
         }
         "DecodeAuthorizationMessage" => sts::decode_authorization_message(q),
+        "IssueWorkloadIdentityContext" | "GetWebIdentityToken" | "GetCertificate" => {
+            Err(crate::workload_identity::unsupported(
+                "STS workload identity issuance requires verified native platform attestation",
+            ))
+        }
         other => Err(IamStsError::InvalidAction(format!(
             "unsupported STS action {other}"
         ))),
@@ -1649,6 +1703,9 @@ fn publish_state(registry: &ServiceRegistry, state: Arc<IamStsState>) {
         "GetSessionToken",
         "GetFederationToken",
         "DecodeAuthorizationMessage",
+        "IssueWorkloadIdentityContext",
+        "GetWebIdentityToken",
+        "GetCertificate",
     ]
     .into_iter()
     .map(str::to_owned)

@@ -27,13 +27,16 @@ use crate::integrity::{
 };
 use crate::notifications::{self, EventType, ObjectEvent};
 use crate::store::{
-    AccountStore, BucketState, CorsRule, DefaultRetention, MultipartUpload,
-    ObjectLockConfiguration, ObjectRetention, PublicAccessBlock, RetentionMode,
-    ServerSideEncryption, SseAlgorithm, StoredBody, StoredObject, StoredObjectPart, StoredPart,
-    StoredVersion, VersionValue, VersioningState,
+    AccountStore, BucketState, CompletedMultipartUpload, CorsRule, DefaultRetention,
+    DefaultStorageClass, MultipartUpload, ObjectLockConfiguration, ObjectRetention,
+    PublicAccessBlock, RetentionMode, ServerSideEncryption, SseAlgorithm, StoredBody, StoredObject,
+    StoredObjectPart, StoredPart, StoredVersion, VersionValue, VersioningState,
 };
-use crate::xml::{escape, text_el, DECL};
+use crate::xml::parse_with_limits as parse_xml_with_limits;
+use crate::xml::{escape, parse as parse_xml, text_el, XmlNode, DECL};
 pub(crate) mod bucket_configuration;
+pub(crate) mod default_storage_class;
+pub(crate) mod multipart_read;
 
 /// Validate the supported lifecycle control-plane configuration without side effects.
 /// Expiration, transitions and multipart cleanup scheduling are not executed here.
@@ -525,128 +528,6 @@ fn copy_source_bucket(ctx: &Ctx<'_>, name: &str) -> Result<Arc<RwLock<BucketStat
     ctx.store
         .get(ctx.copy_source_account.unwrap_or(ctx.account), name)
         .ok_or(S3Error::NoSuchBucket)
-}
-
-#[derive(Debug, Clone)]
-struct XmlNode {
-    name: String,
-    text: String,
-    children: Vec<XmlNode>,
-}
-
-fn parse_xml(body: &[u8]) -> Result<XmlNode, S3Error> {
-    // CompleteMultipartUpload supports 10,000 parts, each with an ETag and checksums.
-    parse_xml_with_limits(body, 16 * 1024 * 1024, 100_001)
-}
-
-fn parse_xml_with_limits(
-    body: &[u8],
-    max_bytes: usize,
-    max_nodes: usize,
-) -> Result<XmlNode, S3Error> {
-    use quick_xml::events::Event;
-    use quick_xml::Reader;
-
-    if body.len() > max_bytes {
-        return Err(S3Error::MalformedXML);
-    }
-    let mut nodes = 0;
-    let mut reader = Reader::from_reader(body);
-    // XML entities split text events; trimming each event corrupts spaces around &amp;.
-    reader.config_mut().trim_text(false);
-    let mut buffer = Vec::new();
-    let mut stack: Vec<XmlNode> = Vec::new();
-    let mut root = None;
-    loop {
-        let node = match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(element)) => {
-                nodes += 1;
-                if stack.len() >= 32 || nodes > max_nodes {
-                    return Err(S3Error::MalformedXML);
-                }
-                for attribute in element.attributes() {
-                    let attribute = attribute.map_err(|_| S3Error::MalformedXML)?;
-                    if attribute.key.as_ref() != "xmlns"
-                        && !attribute.key.as_ref().starts_with("xmlns:")
-                    {
-                        return Err(S3Error::MalformedXML);
-                    }
-                }
-                stack.push(XmlNode {
-                    name: element.local_name().as_ref().to_owned(),
-                    text: String::new(),
-                    children: Vec::new(),
-                });
-                None
-            }
-            Ok(Event::Empty(element)) => {
-                nodes += 1;
-                if nodes > max_nodes || stack.len() >= 32 {
-                    return Err(S3Error::MalformedXML);
-                }
-                for attribute in element.attributes() {
-                    let attribute = attribute.map_err(|_| S3Error::MalformedXML)?;
-                    if attribute.key.as_ref() != "xmlns"
-                        && !attribute.key.as_ref().starts_with("xmlns:")
-                    {
-                        return Err(S3Error::MalformedXML);
-                    }
-                }
-                Some(XmlNode {
-                    name: element.local_name().as_ref().to_owned(),
-                    text: String::new(),
-                    children: Vec::new(),
-                })
-            }
-            Ok(Event::Text(text)) => {
-                let value = quick_xml::escape::unescape(text.as_ref())
-                    .map_err(|_| S3Error::MalformedXML)?;
-                if let Some(node) = stack.last_mut() {
-                    node.text.push_str(&value);
-                } else if !value.trim().is_empty() {
-                    return Err(S3Error::MalformedXML);
-                }
-                None
-            }
-            Ok(Event::GeneralRef(reference)) => {
-                let encoded = format!("&{};", reference.as_ref());
-                let value =
-                    quick_xml::escape::unescape(&encoded).map_err(|_| S3Error::MalformedXML)?;
-                if let Some(node) = stack.last_mut() {
-                    node.text.push_str(&value);
-                } else {
-                    return Err(S3Error::MalformedXML);
-                }
-                None
-            }
-            Ok(Event::End(element)) => {
-                let mut node = stack.pop().ok_or(S3Error::MalformedXML)?;
-                // Indentation belongs to container structure; leaf values retain exact text.
-                if !node.children.is_empty() && node.text.trim().is_empty() {
-                    node.text.clear();
-                }
-                if node.name != element.local_name().as_ref() {
-                    return Err(S3Error::MalformedXML);
-                }
-                Some(node)
-            }
-            Ok(Event::Decl(_)) => None,
-            Ok(Event::Eof) => break,
-            Ok(_) | Err(_) => return Err(S3Error::MalformedXML),
-        };
-        if let Some(node) = node {
-            if let Some(parent) = stack.last_mut() {
-                parent.children.push(node);
-            } else if root.replace(node).is_some() {
-                return Err(S3Error::MalformedXML);
-            }
-        }
-        buffer.clear();
-    }
-    if !stack.is_empty() {
-        return Err(S3Error::MalformedXML);
-    }
-    root.ok_or(S3Error::MalformedXML)
 }
 
 fn child_text<'a>(node: &'a XmlNode, name: &str) -> Option<&'a str> {
@@ -1957,7 +1838,7 @@ pub(crate) async fn put_object_with_event(
         .unwrap_or("binary/octet-stream")
         .to_string();
     let storage_class = header(headers, "x-amz-storage-class")
-        .unwrap_or("STANDARD")
+        .unwrap_or(b.read().await.default_storage_class.as_str())
         .to_string();
     let tags = parse_tagging_header(header(headers, "x-amz-tagging"))?;
     let now = OffsetDateTime::now_utc();
@@ -1992,6 +1873,7 @@ pub(crate) async fn put_object_with_event(
         legal_hold,
         encryption,
         parts: Vec::new(),
+        multipart_upload: None,
     };
     let etag_value = object.etag.clone();
     let version_id = persist_object(ctx, &mut guard, key, object.clone());
@@ -2005,6 +1887,7 @@ pub(crate) async fn put_object_with_event(
         etag: Some(object.etag.clone()),
         version_id: version_id.clone(),
         sequencer: sequencer(object.last_modified),
+        multipart_upload: None,
         configuration: guard.notification_configuration.clone(),
     });
     drop(guard);
@@ -2303,6 +2186,7 @@ pub async fn delete_object(
         etag: None,
         version_id: response_version.clone(),
         sequencer: sequencer(now),
+        multipart_upload: None,
         configuration: guard.notification_configuration.clone(),
     });
     drop(guard);
@@ -2995,13 +2879,14 @@ pub async fn copy_object(
         last_modified: now,
         metadata,
         storage_class: header(headers, "x-amz-storage-class")
-            .unwrap_or(&source_object.storage_class)
+            .unwrap_or(guard.default_storage_class.as_str())
             .to_string(),
         tags,
         retention,
         legal_hold,
         encryption,
         parts: source_object.parts.clone(),
+        multipart_upload: None,
     };
     let version_id = persist_object(ctx, &mut guard, dest_key, new_object.clone());
     let event = (!guard.notification_configuration.is_empty()).then(|| ObjectEvent {
@@ -3014,6 +2899,7 @@ pub async fn copy_object(
         etag: Some(new_object.etag.clone()),
         version_id: version_id.clone(),
         sequencer: sequencer(new_object.last_modified),
+        multipart_upload: None,
         configuration: guard.notification_configuration.clone(),
     });
     drop(guard);
@@ -3173,7 +3059,7 @@ pub async fn create_multipart_upload(
             .to_string(),
         metadata: user_metadata(headers),
         storage_class: header(headers, "x-amz-storage-class")
-            .unwrap_or("STANDARD")
+            .unwrap_or(guard.default_storage_class.as_str())
             .to_string(),
         tags,
         retention,
@@ -3241,7 +3127,7 @@ pub async fn upload_part(
     part_number: Option<&str>,
     headers: &HeaderMap,
     wire_body: Bytes,
-) -> Result<Response, S3Error> {
+) -> Result<MutationResult, S3Error> {
     let b = bucket(ctx, bucket_name).await?;
     ensure_upload(&b, key, upload_id).await?;
     let upload_state = b
@@ -3280,6 +3166,14 @@ pub async fn upload_part(
     upload.parts.insert(part_number, part.clone());
     upload.parts_revision = upload.parts_revision.wrapping_add(1);
     let encryption = upload.encryption.clone();
+    let event = multipart_event(
+        &guard,
+        key,
+        upload_id,
+        Some((part_number, &part)),
+        EventType::MultipartUploadPartUploaded,
+    );
+    drop(guard);
     let mut response = with_sse_headers(
         Response::builder()
             .status(200)
@@ -3290,9 +3184,12 @@ pub async fn upload_part(
     for (algorithm, checksum) in &part.checksums {
         response = response.header(algorithm.header_name(), checksum);
     }
-    Ok(response
-        .body(Body::empty())
-        .expect("upload part response is valid"))
+    Ok(MutationResult {
+        response: response
+            .body(Body::empty())
+            .map_err(|_| S3Error::InternalError)?,
+        events: event.into_iter().collect(),
+    })
 }
 
 pub async fn upload_part_copy(
@@ -3302,7 +3199,7 @@ pub async fn upload_part_copy(
     upload_id: &str,
     part_number: Option<&str>,
     headers: &HeaderMap,
-) -> Result<Response, S3Error> {
+) -> Result<MutationResult, S3Error> {
     let b = bucket(ctx, bucket_name).await?;
     ensure_upload(&b, key, upload_id).await?;
     let upload_state = b
@@ -3358,12 +3255,20 @@ pub async fn upload_part_copy(
     upload.parts.insert(part_number, part.clone());
     upload.parts_revision = upload.parts_revision.wrapping_add(1);
     let encryption = upload.encryption.clone();
+    let event = multipart_event(
+        &guard,
+        key,
+        upload_id,
+        Some((part_number, &part)),
+        EventType::MultipartUploadPartCopied,
+    );
+    drop(guard);
     let body = format!(
         "{DECL}<CopyPartResult><LastModified>{}</LastModified><ETag>{}</ETag></CopyPartResult>",
         iso8601(part.last_modified),
         escape(&part.etag)
     );
-    Ok(with_sse_headers(
+    let response = with_sse_headers(
         Response::builder()
             .status(200)
             .header("content-type", "application/xml")
@@ -3371,7 +3276,48 @@ pub async fn upload_part_copy(
         &encryption,
     )
     .body(Body::from(body))
-    .expect("upload part copy response is valid"))
+    .map_err(|_| S3Error::InternalError)?;
+    Ok(MutationResult {
+        response,
+        events: event.into_iter().collect(),
+    })
+}
+
+fn multipart_event(
+    bucket: &BucketState,
+    key: &str,
+    upload_id: &str,
+    part: Option<(u16, &StoredPart)>,
+    event_type: EventType,
+) -> Option<ObjectEvent> {
+    if bucket.notification_configuration.is_empty() {
+        return None;
+    }
+    let time = part.map_or_else(OffsetDateTime::now_utc, |(_, part)| part.last_modified);
+    let reason = match event_type {
+        EventType::MultipartUploadPartUploaded => "UploadPart",
+        EventType::MultipartUploadPartCopied => "UploadPartCopy",
+        EventType::MultipartUploadAborted => "AbortMultipartUpload",
+        _ => return None,
+    };
+    Some(ObjectEvent {
+        bucket: bucket.name.clone(),
+        key: key.to_string(),
+        event_type,
+        reason,
+        time,
+        size: part.map(|(_, part)| part.body.len()),
+        etag: part.map(|(_, part)| part.etag.clone()),
+        version_id: None,
+        sequencer: sequencer(time),
+        configuration: bucket.notification_configuration.clone(),
+        multipart_upload: Some(notifications::MultipartUploadEventData {
+            upload_id: upload_id.to_string(),
+            part_number: part.map(|(number, _)| number),
+            part_size: part.map(|(_, part)| part.body.len()),
+            part_etag: part.map(|(_, part)| part.etag.clone()),
+        }),
+    })
 }
 
 type CompletionPart = (u16, String, BTreeMap<ChecksumAlgorithm, String>);
@@ -3487,6 +3433,7 @@ pub async fn complete_multipart_upload(
             digests.push(digest);
             object_parts.push(StoredObjectPart {
                 number,
+                etag: part.etag,
                 size: part.body.len(),
                 checksums: part.checksums,
             });
@@ -3523,6 +3470,10 @@ pub async fn complete_multipart_upload(
         legal_hold: upload.legal_hold,
         encryption: upload.encryption,
         parts: object_parts,
+        multipart_upload: Some(CompletedMultipartUpload {
+            id: upload_id.to_string(),
+            initiated: upload.initiated,
+        }),
     };
     let version_id = persist_object(ctx, &mut guard, key, object.clone());
     guard.uploads.remove(upload_id);
@@ -3536,6 +3487,12 @@ pub async fn complete_multipart_upload(
         etag: Some(object.etag.clone()),
         version_id: version_id.clone(),
         sequencer: sequencer(now),
+        multipart_upload: Some(notifications::MultipartUploadEventData {
+            upload_id: upload_id.to_string(),
+            part_number: None,
+            part_size: None,
+            part_etag: None,
+        }),
         configuration: guard.notification_configuration.clone(),
     });
     drop(guard);
@@ -3568,7 +3525,7 @@ pub async fn abort_multipart_upload(
     bucket_name: &str,
     key: &str,
     upload_id: &str,
-) -> Result<Response, S3Error> {
+) -> Result<MutationResult, S3Error> {
     let b = bucket(ctx, bucket_name).await?;
     let mut guard = b.write().await;
     if guard
@@ -3578,8 +3535,18 @@ pub async fn abort_multipart_upload(
     {
         return Err(S3Error::NoSuchUpload);
     }
+    let event = multipart_event(
+        &guard,
+        key,
+        upload_id,
+        None,
+        EventType::MultipartUploadAborted,
+    );
     guard.uploads.remove(upload_id);
-    Ok(status_only(204, ctx.request_id))
+    Ok(MutationResult {
+        response: status_only(204, ctx.request_id),
+        events: event.into_iter().collect(),
+    })
 }
 
 pub async fn list_parts(
@@ -3972,6 +3939,7 @@ pub async fn delete_objects(
                 etag: None,
                 version_id: version_id.clone(),
                 sequencer: sequencer(now),
+                multipart_upload: None,
                 configuration: configuration.clone(),
             });
         }

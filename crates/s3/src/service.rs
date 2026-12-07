@@ -1366,6 +1366,11 @@ impl S3Handler {
             name.as_str().contains("server-side-encryption-customer")
                 || name == "x-amz-server-side-encryption-context"
         }) {
+            if req.method == Method::GET && QueryParams::parse(req.uri.query()).has("part") {
+                return Err(S3Error::InvalidRequest(
+                    "Encryption request headers are not supported for GetPart".into(),
+                ));
+            }
             return Err(S3Error::NotImplemented(
                 "SSE-C and additional KMS encryption context are not implemented".into(),
             ));
@@ -1470,6 +1475,58 @@ impl S3Handler {
                         "strict object ACL grants and ownership modes are not implemented".into(),
                     ));
                 }
+            }
+        }
+        if let Shape::Bucket(name) = &shape {
+            if q.has("default-storage-class") {
+                if !q.only_keys(&["default-storage-class"]) {
+                    return Err(S3Error::InvalidArgument(
+                        "Conflicting bucket subresources".into(),
+                    ));
+                }
+                let action = match req.method {
+                    Method::GET => "s3:GetBucketDefaultStorageClass",
+                    Method::PUT => "s3:PutBucketDefaultStorageClass",
+                    _ => return Err(S3Error::MethodNotAllowed),
+                };
+                self.authorize_action(req, action, &format!("arn:aws:s3:::{name}"))
+                    .await?;
+                return match req.method {
+                    Method::GET => ops::default_storage_class::get(&ctx, name).await,
+                    Method::PUT => {
+                        ops::default_storage_class::put(&ctx, name, &req.headers, req.body.clone())
+                            .await
+                    }
+                    _ => Err(S3Error::MethodNotAllowed),
+                };
+            }
+        }
+        if let Shape::Object(bucket, key) = &shape {
+            if q.has("part") {
+                if req.method != Method::GET || !q.only_keys(&["part", "partNumber", "uploadId"]) {
+                    return Err(S3Error::InvalidArgument("Invalid GetPart request".into()));
+                }
+                let upload_id = q
+                    .get("uploadId")
+                    .ok_or_else(|| S3Error::InvalidArgument("uploadId is required".into()))?;
+                let (action, incomplete) =
+                    ops::multipart_read::authorize_scope(&ctx, bucket, key, upload_id).await;
+                let resource = format!("arn:aws:s3:::{bucket}/{key}");
+                self.authorize_action(req, action, &resource).await?;
+                if incomplete {
+                    self.authorize_action(req, "s3:GetIncompleteUpload", &resource)
+                        .await?;
+                }
+                let part = ops::multipart_read::prepare(
+                    &ctx,
+                    bucket,
+                    key,
+                    upload_id,
+                    q.get("partNumber"),
+                    &req.headers,
+                )
+                .await?;
+                return ops::multipart_read::read(&ctx, bucket, key, part, &req.headers).await;
             }
         }
         if self.strict_request(req) && !Self::known_strict_operation(req, &shape, &q) {
@@ -1855,17 +1912,32 @@ impl S3Handler {
                 let upload_id = q.get("uploadId").expect("guarded upload id");
                 if req.headers.contains_key("x-amz-copy-source") {
                     self.authorize_copy_source(req).await?;
-                    ops::upload_part_copy(&ctx, b, k, upload_id, q.get("partNumber"), &req.headers)
-                        .await
+                    self.run_mutation(
+                        req,
+                        storage_account,
+                        ops::upload_part_copy(
+                            &ctx,
+                            b,
+                            k,
+                            upload_id,
+                            q.get("partNumber"),
+                            &req.headers,
+                        ),
+                    )
+                    .await
                 } else {
-                    ops::upload_part(
-                        &ctx,
-                        b,
-                        k,
-                        upload_id,
-                        q.get("partNumber"),
-                        &req.headers,
-                        req.body.clone(),
+                    self.run_mutation(
+                        req,
+                        storage_account,
+                        ops::upload_part(
+                            &ctx,
+                            b,
+                            k,
+                            upload_id,
+                            q.get("partNumber"),
+                            &req.headers,
+                            req.body.clone(),
+                        ),
                     )
                     .await
                 }
@@ -1950,11 +2022,15 @@ impl S3Handler {
                     &format!("arn:aws:s3:::{b}/{k}"),
                 )
                 .await?;
-                ops::abort_multipart_upload(
-                    &ctx,
-                    b,
-                    k,
-                    q.get("uploadId").expect("guarded upload id"),
+                self.run_mutation(
+                    req,
+                    storage_account,
+                    ops::abort_multipart_upload(
+                        &ctx,
+                        b,
+                        k,
+                        q.get("uploadId").expect("guarded upload id"),
+                    ),
                 )
                 .await
             }
@@ -7350,3 +7426,7 @@ mod visibility_tests;
 
 #[cfg(test)]
 mod bucket_configuration_tests;
+
+#[cfg(test)]
+#[path = "reinvent_tests.rs"]
+mod reinvent_tests;

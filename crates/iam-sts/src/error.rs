@@ -32,6 +32,8 @@ pub enum IamStsError {
     MissingAction(String),
     #[error("{0}")]
     InvalidInput(String),
+    #[error("{0}")]
+    UnsupportedOperation(String),
 }
 
 impl IamStsError {
@@ -66,6 +68,7 @@ impl IamStsError {
             IamStsError::InvalidAction(_) => "InvalidAction",
             IamStsError::MissingAction(_) => "MissingAction",
             IamStsError::InvalidInput(_) => "InvalidInput",
+            IamStsError::UnsupportedOperation(_) => "UnsupportedOperation",
         }
     }
 
@@ -80,7 +83,8 @@ impl IamStsError {
             | IamStsError::ValidationError(_)
             | IamStsError::InvalidAction(_)
             | IamStsError::MissingAction(_)
-            | IamStsError::InvalidInput(_) => 400,
+            | IamStsError::InvalidInput(_)
+            | IamStsError::UnsupportedOperation(_) => 400,
             IamStsError::AccessDenied(_) => 403,
         }
     }

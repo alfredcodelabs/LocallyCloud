@@ -32,6 +32,9 @@ pub(crate) struct IamRecords {
     pub roles: BTreeMap<Key, IamRole>,
     pub policies: BTreeMap<Key, IamPolicy>,
     pub instance_profiles: BTreeMap<Key, InstanceProfile>,
+    pub workload_providers: BTreeMap<Key, crate::workload_identity::Provider>,
+    pub workload_templates: BTreeMap<Key, crate::workload_identity::Template>,
+    pub workload_deletions: BTreeMap<Key, crate::workload_identity::Deletion>,
 }
 impl IamRecords {
     fn select(&self, scope: &ResourceScope) -> Self {
@@ -47,10 +50,24 @@ impl IamRecords {
             roles: selected(&self.roles, &scope.roles),
             policies: selected(&self.policies, &scope.policies),
             instance_profiles: selected(&self.instance_profiles, &scope.instance_profiles),
+            workload_providers: selected(&self.workload_providers, &scope.workload_providers),
+            workload_templates: selected(&self.workload_templates, &scope.workload_templates),
+            workload_deletions: selected(&self.workload_deletions, &scope.workload_deletions),
         }
     }
     fn within(&self, scope: &ResourceScope) -> bool {
-        self.bootstrap_initialized.is_empty()
+        self.workload_providers
+            .keys()
+            .all(|key| scope.workload_providers.contains(key))
+            && self
+                .workload_templates
+                .keys()
+                .all(|key| scope.workload_templates.contains(key))
+            && self
+                .workload_deletions
+                .keys()
+                .all(|key| scope.workload_deletions.contains(key))
+            && self.bootstrap_initialized.is_empty()
             && self.users.keys().all(|key| scope.users.contains(key))
             && self.groups.keys().all(|key| scope.groups.contains(key))
             && self.roles.keys().all(|key| scope.roles.contains(key))
@@ -67,6 +84,21 @@ impl IamRecords {
             }
             map.extend(after);
         }
+        publish(
+            &mut self.workload_providers,
+            scope.workload_providers,
+            after.workload_providers,
+        );
+        publish(
+            &mut self.workload_templates,
+            scope.workload_templates,
+            after.workload_templates,
+        );
+        publish(
+            &mut self.workload_deletions,
+            scope.workload_deletions,
+            after.workload_deletions,
+        );
         publish(&mut self.users, scope.users, after.users);
         publish(&mut self.groups, scope.groups, after.groups);
         publish(&mut self.roles, scope.roles, after.roles);
@@ -80,7 +112,7 @@ impl IamRecords {
 }
 #[derive(Default)]
 pub struct IamStore {
-    records: RwLock<IamRecords>,
+    pub(crate) records: RwLock<IamRecords>,
     root: RwLock<Option<AccountRoot>>,
     mutation: Mutex<()>,
     persistence: Option<Arc<IamPersistence>>,
@@ -126,12 +158,21 @@ impl IamStore {
         *self.records.write().unwrap() = after;
         Ok(result)
     }
+    #[cfg(test)]
     pub(crate) fn transact_resources<T>(
         &self,
         scope: ResourceScope,
         operation: impl FnOnce(&IamStore) -> Result<T, IamStsError>,
     ) -> Result<T, IamStsError> {
+        self.transact_resources_with_scope(|_| scope, operation)
+    }
+    pub(crate) fn transact_resources_with_scope<T>(
+        &self,
+        select_scope: impl FnOnce(&Self) -> ResourceScope,
+        operation: impl FnOnce(&IamStore) -> Result<T, IamStsError>,
+    ) -> Result<T, IamStsError> {
         let _mutation = self.mutation.lock().unwrap();
+        let scope = select_scope(self);
         let before = self.records.read().unwrap().select(&scope);
         let staged = Self {
             records: RwLock::new(before.clone()),
@@ -233,6 +274,8 @@ impl IamStore {
             .chain(records.roles.keys())
             .chain(records.policies.keys())
             .chain(records.instance_profiles.keys())
+            .chain(records.workload_providers.keys())
+            .chain(records.workload_templates.keys())
             .any(|key| key.0 == account)
     }
     pub fn create_user(&self, account: &str, resource: IamUser) -> Created<IamUser> {

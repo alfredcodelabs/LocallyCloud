@@ -138,6 +138,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::Glue::Table" => &["CatalogId,DatabaseName,Name"],
         "AWS::ECS::Cluster" => &["ClusterName"],
         "AWS::Glue::Database" => &["DatabaseName"],
+        "AWS::Athena::WorkGroup" => &["Name"],
         "AWS::KinesisFirehose::DeliveryStream" => &["DeliveryStreamName"],
         "AWS::ApiGateway::Deployment" => &["DeploymentId,RestApiId"],
         "AWS::ApiGateway::DomainName" | "AWS::ApiGatewayV2::DomainName" => &["DomainName"],
@@ -224,7 +225,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 1, // Authorizer v2 is covered by the public-schema fixture below.
+            expected.len() + 2, // Authorizer v2 and Athena workgroups have public-schema fixtures below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -270,5 +271,32 @@ mod tests {
         assert!(render_template_summary(&template, true).contains(
             "<ResourceIdentifiers><member>ApiId,AuthorizerId</member></ResourceIdentifiers>"
         ));
+    }
+
+    #[test]
+    fn athena_workgroup_identifiers_match_the_public_cloudformation_schema() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/aws-athena-workgroup-identifiers.json"
+        ))
+        .unwrap();
+        let kind = schema["typeName"].as_str().unwrap();
+        assert!(crate::provision::is_supported_resource_type(kind));
+        let fields = schema["primaryIdentifier"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| {
+                field
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("/properties/")
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(resource_identifiers(kind), fields);
+        let template = Template::parse(r#"{"Resources":{"Queries":{"Type":"AWS::Athena::WorkGroup","Properties":{"Name":"queries"}}}}"#).unwrap();
+        let xml = render_template_summary(&template, true);
+        assert!(xml.contains("<ResourceType>AWS::Athena::WorkGroup</ResourceType>"));
+        assert!(xml.contains("<ResourceIdentifiers><member>Name</member></ResourceIdentifiers>"));
     }
 }

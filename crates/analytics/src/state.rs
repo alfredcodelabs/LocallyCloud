@@ -86,6 +86,9 @@ mod timestamp_bits {
 }
 
 pub(crate) struct AnalyticsState {
+    pub(crate) workgroups: Mutex<
+        std::collections::HashMap<Scope, BTreeMap<String, crate::athena::workgroups::WorkGroup>>,
+    >,
     catalogs: DashMap<Scope, Arc<Mutex<Catalog>>>,
     pub(crate) persistence: Option<crate::persistence::Persistence>,
     pub(crate) iceberg_creations: Arc<tokio::sync::Semaphore>,
@@ -115,6 +118,7 @@ impl AnalyticsState {
     pub(crate) fn new() -> Self {
         Self {
             catalogs: DashMap::new(),
+            workgroups: Mutex::new(std::collections::HashMap::new()),
             persistence: None,
             iceberg_creations: Arc::new(tokio::sync::Semaphore::new(16)),
         }

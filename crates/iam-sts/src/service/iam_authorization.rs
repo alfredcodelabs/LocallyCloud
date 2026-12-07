@@ -60,7 +60,24 @@ impl IamStsState {
         action: &str,
         query: &QueryRequest,
     ) -> Result<IamTarget, IamStsError> {
+        if crate::workload_identity::is_operation(action) {
+            return crate::workload_identity::authorization_target(
+                &self.store,
+                account,
+                action,
+                query,
+            )
+            .map(|(arn, tags)| IamTarget {
+                arn,
+                tags,
+                ..Default::default()
+            });
+        }
         let target = match action {
+            "CreateServiceLinkedRole" => IamTarget {
+                arn: crate::workload_identity::slr_arn(account),
+                ..Default::default()
+            },
             "CreateUser" => IamTarget {
                 arn: build_iam_arn(
                     account,
@@ -307,9 +324,47 @@ impl IamStsState {
         action: &str,
         query: &QueryRequest,
     ) -> Result<(), IamStsError> {
+        if action == "CreateRole"
+            && query
+                .get("Path")
+                .is_some_and(|p| p.starts_with("/aws-service-role/"))
+        {
+            return Err(IamStsError::AccessDenied(
+                "Use CreateServiceLinkedRole for the reserved service-linked-role path".into(),
+            ));
+        }
         let target = self.iam_target(&request.account_id, action, query)?;
         let mut context =
             locallycloud_core::integration::request_context::verified_request_context(request);
+        if action == "CreateServiceLinkedRole" {
+            context.insert(
+                "iam:awsservicename".into(),
+                vec![query.require("AWSServiceName")?.into()],
+            );
+        }
+        if crate::workload_identity::is_operation(action) {
+            crate::workload_identity::authorization_context(
+                &self.store,
+                &request.account_id,
+                action,
+                query,
+                &mut context,
+            );
+        }
+        if let Some(name) = query.get("RoleName") {
+            if self
+                .store
+                .get_role(&request.account_id, name)
+                .is_some_and(|r| r.path.starts_with("/aws-service-role/"))
+                && !action.starts_with("Get")
+                && !action.starts_with("List")
+            {
+                return Err(IamStsError::AccessDenied(
+                    "Service-linked roles can be modified only by their linked service".into(),
+                ));
+            }
+        }
+
         for (key, value) in &target.tags {
             context
                 .entry(format!("aws:resourcetag/{}", key.to_ascii_lowercase()))
@@ -414,7 +469,20 @@ impl IamStsState {
             }
         }
         self.enforce_with_context(request, "iam", action, &target.arn, context.clone())?;
+        if action == "CreateWorkloadIdentityTemplate"
+            && query.get_raw("AttestationPolicy").is_some()
+        {
+            self.enforce_with_context(
+                request,
+                "iam",
+                "PutWorkloadIdentityTemplateAttestationPolicy",
+                &target.arn,
+                context.clone(),
+            )?;
+        }
         let tag_action = match action {
+            "CreateWorkloadIdentityProvider" => Some("TagWorkloadIdentityProvider"),
+            "CreateWorkloadIdentityTemplate" => Some("TagWorkloadIdentityTemplate"),
             "CreateUser" => Some("TagUser"),
             "CreateRole" => Some("TagRole"),
             "CreatePolicy" => Some("TagPolicy"),

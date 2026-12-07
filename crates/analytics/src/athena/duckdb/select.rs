@@ -23,14 +23,58 @@ impl DuckDbEngine {
             .ok_or_else(|| failure("DuckDB did not return a SELECT statement", 0))?;
         let mut setup = String::new();
         let mut allowed = Vec::new();
-        let mut scanned = 0;
+        let mut scanned: u64 = 0;
         let mut manifests = 0;
         for (index, ((database, name), unqualified)) in tables.iter().enumerate() {
             let table =
                 glue_table_snapshot(access.registry, access.scope, access.caller, database, name)
                     .await?;
+            let qualified = format!("{}.{}", identifier(database), identifier(name));
             if !is_iceberg_table(&table) {
-                return Err(failure("DuckDB SELECT requires Iceberg tables", scanned));
+                let parsed = sql::ParsedQuery {
+                    database: Some(database.clone()),
+                    table: name.clone(),
+                    projection: Projection::All,
+                    predicates: Vec::new(),
+                };
+                let (result, bytes) = flat::query(
+                    access.registry,
+                    access.scope,
+                    access.caller,
+                    access.record,
+                    &table,
+                    &parsed,
+                )
+                .await?;
+                scanned = scanned
+                    .checked_add(bytes)
+                    .filter(|value| *value <= SCAN_LIMIT)
+                    .ok_or_else(|| failure("Query exceeded the 64 MiB scan limit", scanned))?;
+                let csv = result.csv();
+                if csv.len() > MAX_RESULT_BYTES {
+                    return Err(failure("Query exceeded the 64 MiB result limit", scanned));
+                }
+                let path = work.join(format!("flat-{index}.csv"));
+                tokio::fs::write(&path, csv)
+                    .await
+                    .map_err(|_| failure("Cannot mirror authorized table", scanned))?;
+                allowed.push(path.clone());
+                let columns = result
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        format!("{}:{}", sql_literal(&column.name), sql_literal(column.kind))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                setup.push_str(&format!("CREATE SCHEMA IF NOT EXISTS {}; CREATE VIEW {qualified} AS SELECT * FROM read_csv({}, header=true, columns={{{columns}}}, nullstr='', allow_quoted_nulls=false);\n", identifier(database), sql_literal(path.to_str().ok_or_else(|| failure("Invalid mirror path", scanned))?)));
+                if *unqualified && database != "main" {
+                    setup.push_str(&format!(
+                        "CREATE TEMP VIEW {} AS SELECT * FROM {qualified};\n",
+                        identifier(name)
+                    ));
+                }
+                continue;
             }
             let (metadata, body, list, bytes) = iceberg_snapshot_objects(
                 access.registry,
@@ -184,9 +228,6 @@ fn dependencies(
     }
     let mut tables = BTreeMap::new();
     visit(ast, database, &mut tables, 0)?;
-    if tables.is_empty() {
-        return Err(failure("SELECT must reference a Glue Iceberg table", 0));
-    }
     Ok(tables)
 }
 

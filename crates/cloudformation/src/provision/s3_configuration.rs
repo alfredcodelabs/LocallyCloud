@@ -16,6 +16,97 @@ fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str, CfnError> {
 fn element(name: &str, value: &str) -> String {
     format!("<{name}>{}</{name}>", xml_escape(value))
 }
+pub(super) fn default_storage_class(logical: &str, value: &Value) -> Result<String, CfnError> {
+    let class = value
+        .as_str()
+        .filter(|class| matches!(*class, "STANDARD" | "INTELLIGENT_TIERING"))
+        .ok_or_else(|| {
+            CfnError::Validation(format!(
+            "AWS::S3::Bucket {logical} DefaultStorageClass must be STANDARD or INTELLIGENT_TIERING"
+        ))
+        })?;
+    Ok(format!(
+        "<DefaultStorageClassConfiguration>{}</DefaultStorageClassConfiguration>",
+        element("DefaultStorageClass", class)
+    ))
+}
+pub(super) fn notification(logical: &str, value: &Value) -> Result<String, CfnError> {
+    known(
+        logical,
+        value,
+        &[
+            "EventBridgeConfiguration",
+            "QueueConfigurations",
+            "TopicConfigurations",
+            "LambdaConfigurations",
+        ],
+    )?;
+    let mut xml = String::from("<NotificationConfiguration>");
+    if let Some(bridge) = value.get("EventBridgeConfiguration") {
+        known(logical, bridge, &["EventBridgeEnabled"])?;
+        match bridge.get("EventBridgeEnabled").and_then(Value::as_bool) {
+            Some(true) => xml.push_str("<EventBridgeConfiguration/>"),
+            Some(false) => {}
+            None => return Err(invalid()),
+        }
+    }
+    for (property, tag, target, target_tag) in [
+        (
+            "QueueConfigurations",
+            "QueueConfiguration",
+            "Queue",
+            "Queue",
+        ),
+        (
+            "TopicConfigurations",
+            "TopicConfiguration",
+            "Topic",
+            "Topic",
+        ),
+        (
+            "LambdaConfigurations",
+            "CloudFunctionConfiguration",
+            "Function",
+            "CloudFunction",
+        ),
+    ] {
+        let Some(entries) = value.get(property) else {
+            continue;
+        };
+        for entry in entries.as_array().ok_or_else(invalid)? {
+            known(logical, entry, &["Event", target, "Filter"])?;
+            xml.push_str(&format!("<{tag}>"));
+            xml.push_str(&element(target_tag, string(entry, target)?));
+            xml.push_str(&element("Event", string(entry, "Event")?));
+            if let Some(filter) = entry.get("Filter") {
+                known(logical, filter, &["S3Key"])?;
+                let key = filter.get("S3Key").ok_or_else(invalid)?;
+                known(logical, key, &["Rules"])?;
+                let rules = key
+                    .get("Rules")
+                    .and_then(Value::as_array)
+                    .ok_or_else(invalid)?;
+                xml.push_str("<Filter><S3Key>");
+                for rule in rules {
+                    known(logical, rule, &["Name", "Value"])?;
+                    xml.push_str("<FilterRule>");
+                    xml.push_str(&element("Name", string(rule, "Name")?));
+                    xml.push_str(&element("Value", string(rule, "Value")?));
+                    xml.push_str("</FilterRule>");
+                }
+                xml.push_str("</S3Key></Filter>");
+            }
+            xml.push_str(&format!("</{tag}>"));
+        }
+    }
+    xml.push_str("</NotificationConfiguration>");
+    locallycloud_s3::notifications::parse_configuration(xml.as_bytes()).map_err(|error| {
+        CfnError::Validation(format!(
+            "S3 notification configuration for {logical}: {error}"
+        ))
+    })?;
+    Ok(xml)
+}
 fn optional(
     xml: &mut String,
     value: &Value,
@@ -255,6 +346,14 @@ mod tests {
     use std::sync::Arc;
     #[test]
     fn unsupported_and_malformed_properties_are_rejected_during_preflight() {
+        for value in [
+            json!(null),
+            json!(true),
+            json!("GLACIER"),
+            json!({"DefaultStorageClass":"STANDARD"}),
+        ] {
+            assert!(default_storage_class("Bucket", &value).is_err());
+        }
         for properties in [
             json!({"Rules":[]}),
             json!({"Rules":[{"Status":"Enabled","Unknown":1}]}),
@@ -276,6 +375,30 @@ mod tests {
         .is_err());
         let xml = lifecycle("Bucket",&json!({"Rules":[{"Id":"tagged","Status":"Enabled","Prefix":"parquet/","TagFilters":[{"Key":"archive","Value":"true"}],"Transitions":[{"StorageClass":"GLACIER_IR","TransitionInDays":0}]}]})).unwrap();
         assert!(xml.contains("<And><Prefix>parquet/</Prefix><Tag>"));
+    }
+
+    #[test]
+    fn notification_targets_and_filters_use_native_validation() {
+        let xml = notification("Bucket", &json!({
+            "EventBridgeConfiguration":{"EventBridgeEnabled":true},
+            "QueueConfigurations":[{"Event":"s3:MultipartUpload:PartUploaded", "Queue":"arn:aws:sqs:us-east-1:000000000000:parts", "Filter":{"S3Key":{"Rules":[{"Name":"prefix", "Value":"incoming/&"}]}}}],
+            "LambdaConfigurations":[{"Event":"s3:ObjectCreated:Put", "Function":"arn:aws:lambda:us-east-1:000000000000:function:processor"}],
+            "TopicConfigurations":[{"Event":"s3:ObjectCreated:Copy", "Topic":"arn:aws:sns:us-east-1:000000000000:copies"}]
+        })).unwrap();
+        let parsed = locallycloud_s3::notifications::parse_configuration(xml.as_bytes()).unwrap();
+        assert!(parsed.event_bridge);
+        assert_eq!(parsed.queues.len(), 1);
+        assert_eq!(parsed.lambdas.len(), 1);
+        assert_eq!(parsed.topics.len(), 1);
+        assert!(xml.contains("incoming/&amp;"));
+        for value in [
+            json!({"QueueConfigurations":[{"Event":"s3:Unknown", "Queue":"arn:aws:sqs:us-east-1:000000000000:parts"}]}),
+            json!({"QueueConfigurations":[{"Event":"s3:ObjectCreated:Put", "Queue":"bad-arn"}]}),
+            json!({"EventBridgeConfiguration":{"EventBridgeEnabled":"true"}}),
+            json!({"LambdaConfigurations":[{"Event":"s3:ObjectCreated:Put", "Function":"arn:aws:lambda:us-east-1:000000000000:function:processor", "Filter":{"S3Key":{"Rules":[{"Name":"unknown", "Value":"x"}]}}}]}),
+        ] {
+            assert!(notification("Bucket", &value).is_err(), "{value}");
+        }
     }
     #[tokio::test]
     async fn native_configs_are_updated_removed_and_rolled_back_from_actual_backend_snapshot() {
@@ -391,5 +514,107 @@ mod tests {
             .delete_bucket("review-access-logs")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_storage_class_is_reset_and_actual_snapshot_is_restored_on_failure() {
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_s3::register(&registry);
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-2".into(),
+            "000000000000".into(),
+        );
+        let original =
+            json!({"BucketName":"class-defaults", "DefaultStorageClass":"INTELLIGENT_TIERING"});
+        let resource = provisioner
+            .s3_bucket("Bucket", "test", &original)
+            .await
+            .unwrap();
+        let get = || {
+            provisioner.call(
+                "s3",
+                Method::GET,
+                "/class-defaults?default-storage-class",
+                path_host(),
+                Bytes::new(),
+            )
+        };
+        let (_, xml) = get().await.unwrap();
+        assert!(String::from_utf8_lossy(&xml).contains("INTELLIGENT_TIERING"));
+
+        let failed = json!({"BucketName":"class-defaults", "DefaultStorageClass":"STANDARD", "LoggingConfiguration":{"DestinationBucketName":"missing-log-bucket"}});
+        assert!(provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &failed,
+                Replacement::Update(ResourcePolicy::Delete)
+            )
+            .await
+            .is_err());
+        let (_, xml) = get().await.unwrap();
+        assert!(String::from_utf8_lossy(&xml).contains("INTELLIGENT_TIERING"));
+
+        // Backend drift must survive rollback rather than being overwritten with the old template.
+        provisioner
+            .put_s3_bucket_configuration(
+                "Bucket",
+                "class-defaults",
+                "default-storage-class",
+                "PutBucketDefaultStorageClass",
+                default_storage_class("Bucket", &json!("STANDARD")).unwrap(),
+            )
+            .await
+            .unwrap();
+        let failed = json!({"BucketName":"class-defaults", "DefaultStorageClass":"STANDARD", "LoggingConfiguration":{"DestinationBucketName":"missing-log-bucket"}});
+        assert!(provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &failed,
+                Replacement::Update(ResourcePolicy::Delete)
+            )
+            .await
+            .is_err());
+        let (_, xml) = get().await.unwrap();
+        assert!(String::from_utf8_lossy(&xml)
+            .contains("<DefaultStorageClass>STANDARD</DefaultStorageClass>"));
+
+        let standard = json!({"BucketName":"class-defaults"});
+        provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &standard,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        let (_, xml) = get().await.unwrap();
+        assert!(String::from_utf8_lossy(&xml)
+            .contains("<DefaultStorageClass>STANDARD</DefaultStorageClass>"));
+        let invalid = json!({"BucketName":"invalid-class-bucket", "DefaultStorageClass":"GLACIER"});
+        assert!(provisioner
+            .s3_bucket("Invalid", "test", &invalid)
+            .await
+            .is_err());
+        assert_eq!(
+            provisioner
+                .call(
+                    "s3",
+                    Method::HEAD,
+                    "/invalid-class-bucket",
+                    path_host(),
+                    Bytes::new()
+                )
+                .await
+                .unwrap()
+                .0,
+            404
+        );
     }
 }

@@ -33,6 +33,7 @@ time.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+locallycloud-analytics.workspace = true
 reqwest.workspace = true
 locallycloud-eventbridge.workspace = true
 locallycloud-stepfunctions.workspace = true

@@ -194,6 +194,7 @@ fn object_event(
         etag: Some("\"etag\"".into()),
         version_id: None,
         sequencer: "1".into(),
+        multipart_upload: None,
         configuration,
     }
 }

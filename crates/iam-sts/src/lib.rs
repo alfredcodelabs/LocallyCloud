@@ -19,6 +19,7 @@ pub mod store;
 pub mod sts;
 mod tag_pagination;
 mod transaction;
+mod workload_identity;
 
 pub use config::{IamConfig, IamConfigError, IamCredentials};
 pub use persistence::authenticate_state_key;

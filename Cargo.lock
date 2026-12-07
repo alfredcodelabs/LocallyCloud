@@ -2741,6 +2741,7 @@ dependencies = [
  "dashmap",
  "fancy-regex",
  "http",
+ "locallycloud-analytics",
  "locallycloud-apigateway",
  "locallycloud-core",
  "locallycloud-ec2",

@@ -76,9 +76,35 @@ pub struct CorsRule {
     pub max_age_seconds: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DefaultStorageClass {
+    #[default]
+    #[serde(rename = "STANDARD")]
+    Standard,
+    #[serde(rename = "INTELLIGENT_TIERING")]
+    IntelligentTiering,
+}
+
+impl DefaultStorageClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "STANDARD",
+            Self::IntelligentTiering => "INTELLIGENT_TIERING",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedMultipartUpload {
+    pub id: String,
+    pub initiated: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredObjectPart {
     pub number: u16,
+    #[serde(default)]
+    pub etag: String,
     pub size: usize,
     pub checksums: BTreeMap<ChecksumAlgorithm, String>,
 }
@@ -407,6 +433,8 @@ pub struct StoredObject {
     pub legal_hold: bool,
     pub encryption: ServerSideEncryption,
     pub parts: Vec<StoredObjectPart>,
+    #[serde(default)]
+    pub multipart_upload: Option<CompletedMultipartUpload>,
 }
 
 impl StoredObject {
@@ -491,6 +519,8 @@ pub struct BucketState {
     #[serde(default)]
     pub versions: DirtyMap<String, Vec<StoredVersion>>,
     pub versioning: VersioningState,
+    #[serde(default)]
+    pub default_storage_class: DefaultStorageClass,
     #[serde(default)]
     pub uploads: DirtyMap<String, MultipartUpload>,
 }
@@ -618,6 +648,7 @@ impl AccountStore {
                         } else {
                             VersioningState::NeverEnabled
                         },
+                        default_storage_class: DefaultStorageClass::default(),
                         uploads: DirtyMap::default(),
                     }),
                 ));
@@ -1241,6 +1272,7 @@ impl BucketState {
             public_access_block: &'a Option<PublicAccessBlock>,
             encryption: &'a ServerSideEncryption,
             versioning: &'a VersioningState,
+            default_storage_class: &'a DefaultStorageClass,
         }
         serde_json::to_vec(&Metadata {
             name: &self.name,
@@ -1258,6 +1290,7 @@ impl BucketState {
             public_access_block: &self.public_access_block,
             encryption: &self.encryption,
             versioning: &self.versioning,
+            default_storage_class: &self.default_storage_class,
         })
         .map_err(|_| S3Error::InternalError)
     }

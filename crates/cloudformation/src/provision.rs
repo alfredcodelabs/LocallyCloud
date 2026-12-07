@@ -39,6 +39,7 @@ mod kms_rotation_tests;
 mod monitoring;
 mod replacement;
 pub(crate) use replacement::defers_replacement;
+mod athena;
 mod s3_configuration;
 mod scheduler;
 mod ses;
@@ -81,6 +82,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::DynamoDB::GlobalTable",
     "AWS::Glue::Database",
     "AWS::Glue::Table",
+    "AWS::Athena::WorkGroup",
     "AWS::KMS::Key",
     "AWS::KMS::Alias",
     "AWS::SES::EmailIdentity",
@@ -276,6 +278,7 @@ impl Provisioner {
             }
             "AWS::Glue::Database" => self.glue_database(logical_id, properties).await,
             "AWS::Glue::Table" => self.glue_table(logical_id, properties).await,
+            "AWS::Athena::WorkGroup" => self.athena_workgroup(logical_id, properties).await,
             "AWS::KMS::Key" => self.kms_key(logical_id, properties).await,
             "AWS::KMS::Alias" => self.kms_alias(logical_id, properties).await,
             "AWS::SES::EmailIdentity" => self.ses_identity(logical_id, properties).await,
@@ -537,6 +540,10 @@ impl Provisioner {
             }
             "AWS::Glue::Table" => {
                 self.update_glue_table(logical_id, current, previous_properties, properties)
+                    .await
+            }
+            "AWS::Athena::WorkGroup" => {
+                self.update_athena_workgroup(logical_id, current, previous_properties, properties)
                     .await
             }
             "AWS::KMS::Key" => {
@@ -969,6 +976,7 @@ impl Provisioner {
             }
             "AWS::Glue::Database" => self.delete_glue_database(physical_id, properties).await,
             "AWS::Glue::Table" => self.delete_glue_table(physical_id, properties).await,
+            "AWS::Athena::WorkGroup" => self.delete_athena_workgroup(physical_id, properties).await,
             "AWS::KMS::Key" => self.delete_kms_key(physical_id, properties).await,
             "AWS::KMS::Alias" => self.delete_kms_alias(physical_id).await,
             "AWS::SES::EmailIdentity" => self.delete_ses_identity(physical_id).await,
@@ -3354,6 +3362,7 @@ impl Provisioner {
         // must also survive a failed in-place multi-operation update.
         let mut changes = Vec::new();
         for (property, query) in [
+            ("DefaultStorageClass", "default-storage-class"),
             ("BucketEncryption", "encryption"),
             ("VersioningConfiguration", "versioning"),
             ("PublicAccessBlockConfiguration", "publicAccessBlock"),
@@ -3532,6 +3541,13 @@ impl Provisioner {
     ) -> Result<(), CfnError> {
         for (property, query, operation, serialize) in [
             (
+                "DefaultStorageClass",
+                "default-storage-class",
+                "PutBucketDefaultStorageClass",
+                s3_configuration::default_storage_class
+                    as fn(&str, &Value) -> Result<String, CfnError>,
+            ),
+            (
                 "LifecycleConfiguration",
                 "lifecycle",
                 "PutBucketLifecycleConfiguration",
@@ -3560,6 +3576,19 @@ impl Provisioner {
                             query,
                             operation,
                             serialize(logical_id, value)?,
+                        )
+                        .await?;
+                    }
+                    None if property == "DefaultStorageClass" => {
+                        self.put_s3_bucket_configuration(
+                            logical_id,
+                            bucket,
+                            query,
+                            operation,
+                            s3_configuration::default_storage_class(
+                                logical_id,
+                                &json!("STANDARD"),
+                            )?,
                         )
                         .await?;
                     }
@@ -8774,6 +8803,7 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
             "BucketName",
             "BucketNamePrefix",
             "BucketNamespace",
+            "DefaultStorageClass",
             "PublicAccessBlockConfiguration",
             "Tags",
             "BucketEncryption",
@@ -8833,6 +8863,10 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
         s3_bucket_notification_xml(logical_id, value)?;
     }
     for (property, serialize) in [
+        (
+            "DefaultStorageClass",
+            s3_configuration::default_storage_class as fn(&str, &Value) -> Result<String, CfnError>,
+        ),
         (
             "LifecycleConfiguration",
             s3_configuration::lifecycle as fn(&str, &Value) -> Result<String, CfnError>,
@@ -9056,43 +9090,7 @@ fn s3_bucket_versioning_xml(logical_id: &str, value: &Value) -> Result<String, C
 }
 
 fn s3_bucket_notification_xml(logical_id: &str, value: &Value) -> Result<String, CfnError> {
-    ensure_known_properties(
-        logical_id,
-        "AWS::S3::Bucket.NotificationConfiguration",
-        value,
-        &["EventBridgeConfiguration"],
-    )?;
-    let event_bridge = value
-        .as_object()
-        .and_then(|value| value.get("EventBridgeConfiguration"))
-        .ok_or_else(|| {
-            CfnError::Validation(format!(
-                "AWS::S3::Bucket resource {logical_id} requires EventBridgeConfiguration"
-            ))
-        })?;
-    ensure_known_properties(
-        logical_id,
-        "AWS::S3::Bucket.EventBridgeConfiguration",
-        event_bridge,
-        &["EventBridgeEnabled"],
-    )?;
-    let enabled = event_bridge
-        .as_object()
-        .and_then(|value| value.get("EventBridgeEnabled"))
-        .and_then(Value::as_bool)
-        .ok_or_else(|| {
-            CfnError::Validation(format!(
-                "AWS::S3::Bucket resource {logical_id} requires EventBridgeEnabled to be a boolean"
-            ))
-        })?;
-    if enabled {
-        Ok(
-            "<NotificationConfiguration><EventBridgeConfiguration/></NotificationConfiguration>"
-                .to_string(),
-        )
-    } else {
-        Ok("<NotificationConfiguration/>".to_string())
-    }
+    s3_configuration::notification(logical_id, value)
 }
 
 fn xml_escape(value: &str) -> String {

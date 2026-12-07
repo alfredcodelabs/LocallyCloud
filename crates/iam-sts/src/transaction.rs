@@ -12,6 +12,9 @@ pub(crate) struct ResourceScope {
     pub roles: Keys,
     pub policies: Keys,
     pub instance_profiles: Keys,
+    pub workload_providers: Keys,
+    pub workload_templates: Keys,
+    pub workload_deletions: Keys,
 }
 
 impl ResourceScope {
@@ -55,6 +58,13 @@ impl ResourceScope {
             "AddUserToGroup" | "RemoveUserFromGroup" => {
                 add(&mut scope.users, "UserName");
                 add(&mut scope.groups, "GroupName");
+            }
+            "CreateServiceLinkedRole" => {
+                if q.get("AWSServiceName") == Some(crate::workload_identity::ATHENA_SERVICE) {
+                    scope
+                        .roles
+                        .insert((account.into(), crate::workload_identity::ATHENA_ROLE.into()));
+                }
             }
             "CreateRole"
             | "DeleteRole"

@@ -94,6 +94,7 @@ fn object() -> StoredObject {
         legal_hold: false,
         encryption: ServerSideEncryption::default(),
         parts: Vec::new(),
+        multipart_upload: None,
     }
 }
 

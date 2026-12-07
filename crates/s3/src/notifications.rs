@@ -2,15 +2,13 @@
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Uri};
-use quick_xml::events::Event;
-use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::error::S3Error;
-use crate::xml::text_el;
+use crate::xml::{parse as parse_tree, text_el, XmlNode};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationConfiguration {
@@ -65,6 +63,10 @@ pub enum EventType {
     ObjectCreatedPost,
     ObjectCreatedCopy,
     ObjectCreatedCompleteMultipartUpload,
+    MultipartUploadAny,
+    MultipartUploadPartUploaded,
+    MultipartUploadPartCopied,
+    MultipartUploadAborted,
     ObjectRemovedAny,
     ObjectRemovedDelete,
     ObjectRemovedDeleteMarkerCreated,
@@ -80,6 +82,10 @@ impl EventType {
             "s3:ObjectCreated:CompleteMultipartUpload" => {
                 Ok(Self::ObjectCreatedCompleteMultipartUpload)
             }
+            "s3:MultipartUpload:*" => Ok(Self::MultipartUploadAny),
+            "s3:MultipartUpload:PartUploaded" => Ok(Self::MultipartUploadPartUploaded),
+            "s3:MultipartUpload:PartCopied" => Ok(Self::MultipartUploadPartCopied),
+            "s3:MultipartUpload:Aborted" => Ok(Self::MultipartUploadAborted),
             "s3:ObjectRemoved:*" => Ok(Self::ObjectRemovedAny),
             "s3:ObjectRemoved:Delete" => Ok(Self::ObjectRemovedDelete),
             "s3:ObjectRemoved:DeleteMarkerCreated" => Ok(Self::ObjectRemovedDeleteMarkerCreated),
@@ -96,6 +102,10 @@ impl EventType {
             Self::ObjectCreatedCompleteMultipartUpload => {
                 "s3:ObjectCreated:CompleteMultipartUpload"
             }
+            Self::MultipartUploadAny => "s3:MultipartUpload:*",
+            Self::MultipartUploadPartUploaded => "s3:MultipartUpload:PartUploaded",
+            Self::MultipartUploadPartCopied => "s3:MultipartUpload:PartCopied",
+            Self::MultipartUploadAborted => "s3:MultipartUpload:Aborted",
             Self::ObjectRemovedAny => "s3:ObjectRemoved:*",
             Self::ObjectRemovedDelete => "s3:ObjectRemoved:Delete",
             Self::ObjectRemovedDeleteMarkerCreated => "s3:ObjectRemoved:DeleteMarkerCreated",
@@ -112,6 +122,11 @@ impl EventType {
                         | Self::ObjectCreatedPost
                         | Self::ObjectCreatedCopy
                         | Self::ObjectCreatedCompleteMultipartUpload
+                ) | (
+                    Self::MultipartUploadAny,
+                    Self::MultipartUploadPartUploaded
+                        | Self::MultipartUploadPartCopied
+                        | Self::MultipartUploadAborted
                 ) | (
                     Self::ObjectRemovedAny,
                     Self::ObjectRemovedDelete | Self::ObjectRemovedDeleteMarkerCreated
@@ -130,11 +145,29 @@ impl EventType {
             | Self::ObjectCreatedPost
             | Self::ObjectCreatedCopy
             | Self::ObjectCreatedCompleteMultipartUpload => "Object Created",
+            Self::MultipartUploadPartUploaded | Self::MultipartUploadPartCopied => {
+                "Object Multipart Upload Part Created"
+            }
+            Self::MultipartUploadAny | Self::MultipartUploadAborted => {
+                "Object Multipart Upload Aborted"
+            }
             Self::ObjectRemovedAny
             | Self::ObjectRemovedDelete
             | Self::ObjectRemovedDeleteMarkerCreated => "Object Deleted",
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultipartUploadEventData {
+    pub upload_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_number: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_size: Option<usize>,
+    #[serde(rename = "partETag", skip_serializing_if = "Option::is_none")]
+    pub part_etag: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +182,7 @@ pub struct ObjectEvent {
     pub version_id: Option<String>,
     pub sequencer: String,
     pub configuration: NotificationConfiguration,
+    pub multipart_upload: Option<MultipartUploadEventData>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,82 +202,13 @@ pub struct DeliveryRequest {
     pub body: Bytes,
 }
 
-#[derive(Debug)]
-struct XmlNode {
-    name: String,
-    text: String,
-    children: Vec<XmlNode>,
-}
-
 fn invalid(message: &str) -> S3Error {
     S3Error::InvalidArgument(message.to_string())
 }
 
-fn parse_tree(body: &[u8]) -> Result<XmlNode, S3Error> {
-    let mut reader = Reader::from_reader(body);
-    reader.config_mut().trim_text(true);
-    let mut buffer = Vec::new();
-    let mut stack: Vec<XmlNode> = Vec::new();
-    let mut root = None;
-    loop {
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(element)) => stack.push(XmlNode {
-                name: element.local_name().as_ref().to_owned(),
-                text: String::new(),
-                children: Vec::new(),
-            }),
-            Ok(Event::Empty(element)) => {
-                let node = XmlNode {
-                    name: element.local_name().as_ref().to_owned(),
-                    text: String::new(),
-                    children: Vec::new(),
-                };
-                attach_node(node, &mut stack, &mut root)?;
-            }
-            Ok(Event::Text(text)) => {
-                let value = quick_xml::escape::unescape(text.as_ref())
-                    .map_err(|_| S3Error::MalformedXML)?;
-                if let Some(node) = stack.last_mut() {
-                    node.text.push_str(&value);
-                } else if !value.trim().is_empty() {
-                    return Err(S3Error::MalformedXML);
-                }
-            }
-            Ok(Event::End(element)) => {
-                let node = stack.pop().ok_or(S3Error::MalformedXML)?;
-                if node.name != element.local_name().as_ref() {
-                    return Err(S3Error::MalformedXML);
-                }
-                attach_node(node, &mut stack, &mut root)?;
-            }
-            Ok(Event::Decl(_)) => {}
-            Ok(Event::Eof) => break,
-            Ok(_) => return Err(S3Error::MalformedXML),
-            Err(_) => return Err(S3Error::MalformedXML),
-        }
-        buffer.clear();
-    }
-    if !stack.is_empty() {
-        return Err(S3Error::MalformedXML);
-    }
-    root.ok_or(S3Error::MalformedXML)
-}
-
-fn attach_node(
-    node: XmlNode,
-    stack: &mut [XmlNode],
-    root: &mut Option<XmlNode>,
-) -> Result<(), S3Error> {
-    if let Some(parent) = stack.last_mut() {
-        parent.children.push(node);
-    } else if root.replace(node).is_some() {
-        return Err(S3Error::MalformedXML);
-    }
-    Ok(())
-}
 pub fn parse_configuration(body: &[u8]) -> Result<NotificationConfiguration, S3Error> {
     let root = parse_tree(body)?;
-    if root.name != "NotificationConfiguration" || !root.text.is_empty() {
+    if root.name != "NotificationConfiguration" || !root.text.trim().is_empty() {
         return Err(S3Error::MalformedXML);
     }
     let mut configuration = NotificationConfiguration::default();
@@ -272,7 +237,7 @@ pub fn parse_configuration(body: &[u8]) -> Result<NotificationConfiguration, S3E
             "EventBridgeConfiguration" => {
                 if configuration.event_bridge
                     || !child.children.is_empty()
-                    || !child.text.is_empty()
+                    || !child.text.trim().is_empty()
                 {
                     return Err(invalid("invalid EventBridgeConfiguration"));
                 }
@@ -632,9 +597,9 @@ fn record_payload(
         object.insert("versionId".into(), json!(version_id));
     }
     object.insert("sequencer".into(), json!(event.sequencer));
-    json!({
+    let mut payload = json!({
         "Records": [{
-            "eventVersion": "2.1",
+            "eventVersion": if event.multipart_upload.is_some() { "2.7" } else { "2.1" },
             "eventSource": "aws:s3",
             "awsRegion": region,
             "eventTime": event.time.format(&Rfc3339).unwrap_or_default(),
@@ -653,8 +618,11 @@ fn record_payload(
                 "object": Value::Object(object)
             }
         }]
-    })
-    .to_string()
+    });
+    if let Some(data) = &event.multipart_upload {
+        payload["Records"][0]["multipartUploadEventData"] = json!(data);
+    }
+    payload.to_string()
 }
 
 fn event_bridge_request(
@@ -684,6 +652,19 @@ fn event_bridge_request(
         "source-ip-address": source_ip,
         "reason": event.reason,
     });
+    if let Some(data) = &event.multipart_upload {
+        let mut multipart = json!({"upload-id": data.upload_id});
+        if let Some(number) = data.part_number {
+            multipart["part-number"] = json!(number);
+        }
+        if let Some(size) = data.part_size {
+            multipart["part-size"] = json!(size);
+        }
+        if let Some(etag) = &data.part_etag {
+            multipart["part-etag"] = json!(etag);
+        }
+        detail["multipart-upload-event-data"] = multipart;
+    }
     if event.event_type.detail_type() == "Object Deleted" {
         detail["deletion-type"] = json!(if event.event_type
             == EventType::ObjectRemovedDeleteMarkerCreated
@@ -840,6 +821,7 @@ mod tests {
             etag: Some("\"etag\"".into()),
             version_id: Some("v1".into()),
             sequencer: "0001".into(),
+            multipart_upload: None,
             configuration,
         }
     }

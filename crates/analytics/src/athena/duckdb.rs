@@ -766,6 +766,9 @@ mod tests {
                     output_location: "s3://results/cli/".into(),
                 },
                 work_group: None,
+                engine: workgroups::Engine::V3,
+                selected_engine: "Athena engine version 3".into(),
+                managed_results: false,
             },
             effective_output_location: S3Location {
                 bucket: "results".into(),

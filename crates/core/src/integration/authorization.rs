@@ -214,6 +214,15 @@ pub enum CredentialFailure {
 }
 
 pub trait AuthorizationEvaluator: Send + Sync {
+    /// Trusted in-process lookup only; it never bypasses caller authorization to create a role.
+    fn service_linked_role_exists(
+        &self,
+        _account: &str,
+        _service_principal: &str,
+    ) -> Result<bool, AuthorizationError> {
+        Err(AuthorizationError::Unavailable)
+    }
+
     /// Filter access through this endpoint document alone, independent of identity grants.
     fn evaluate_endpoint_policy(
         &self,

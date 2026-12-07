@@ -63,7 +63,15 @@ pub fn authenticate_state_key(path: &Path, cipher: &StateCipher) -> Result<bool,
             .any(|field| field.contains('\0'))
             || !matches!(
                 kind.as_str(),
-                "bootstrap" | "user" | "group" | "role" | "policy" | "instance-profile"
+                "bootstrap"
+                    | "user"
+                    | "group"
+                    | "role"
+                    | "policy"
+                    | "instance-profile"
+                    | "workload-provider"
+                    | "workload-template"
+                    | "workload-deletion"
             )
         {
             return Err(state_error("invalid IAM record scope"));
@@ -128,6 +136,15 @@ impl IamPersistence {
                 }
                 "policy" => {
                     resources.policies.insert(key, decode(&plain)?);
+                }
+                "workload-provider" => {
+                    resources.workload_providers.insert(key, decode(&plain)?);
+                }
+                "workload-template" => {
+                    resources.workload_templates.insert(key, decode(&plain)?);
+                }
+                "workload-deletion" => {
+                    resources.workload_deletions.insert(key, decode(&plain)?);
                 }
                 "instance-profile" => {
                     resources.instance_profiles.insert(key, decode(&plain)?);
@@ -253,6 +270,9 @@ fn rows(records: &IamRecords) -> Result<Rows, IamStsError> {
     add(&mut rows, "role", &records.roles)?;
     add(&mut rows, "policy", &records.policies)?;
     add(&mut rows, "instance-profile", &records.instance_profiles)?;
+    add(&mut rows, "workload-provider", &records.workload_providers)?;
+    add(&mut rows, "workload-template", &records.workload_templates)?;
+    add(&mut rows, "workload-deletion", &records.workload_deletions)?;
     Ok(rows)
 }
 
