@@ -17,6 +17,10 @@ pub enum DdbError {
     #[error("{0}")]
     AccessDenied(String),
     #[error("{0}")]
+    UnsupportedOperation(String),
+    #[error("{0}")]
+    PolicyNotFound(String),
+    #[error("{0}")]
     ResourceNotFound(String),
     #[error("{0}")]
     ResourceInUse(String),
@@ -84,6 +88,8 @@ impl DdbError {
     fn exception(&self) -> &'static str {
         match self {
             DdbError::AccessDenied(_) => "AccessDeniedException",
+            DdbError::UnsupportedOperation(_) => "UnsupportedOperation",
+            DdbError::PolicyNotFound(_) => "PolicyNotFoundException",
             DdbError::ResourceNotFound(_) => "ResourceNotFoundException",
             DdbError::ResourceInUse(_) => "ResourceInUseException",
             DdbError::ConditionalCheckFailed(_) => "ConditionalCheckFailedException",
@@ -105,7 +111,9 @@ impl DdbError {
 
     pub fn http_status(&self) -> u16 {
         match self {
-            DdbError::ResourceNotFound(_)
+            DdbError::UnsupportedOperation(_)
+            | DdbError::PolicyNotFound(_)
+            | DdbError::ResourceNotFound(_)
             | DdbError::AccessDenied(_)
             | DdbError::ResourceInUse(_)
             | DdbError::ConditionalCheckFailed(_)
@@ -139,7 +147,9 @@ impl DdbError {
             DdbError::TransactionConflict(_) => "TransactionConflict",
             DdbError::IdempotentParameterMismatch(_) => "IdempotentParameterMismatch",
             DdbError::Internal(_) => "InternalServerError",
-            DdbError::ResourceInUse(_)
+            DdbError::UnsupportedOperation(_)
+            | DdbError::PolicyNotFound(_)
+            | DdbError::ResourceInUse(_)
             | DdbError::Validation(_)
             | DdbError::ExpiredIterator(_)
             | DdbError::LimitExceeded(_)

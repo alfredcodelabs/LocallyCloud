@@ -1,7 +1,8 @@
 # AWS 2026 compatibility backlog
 
 Track the selected AWS announcements relevant to locallycloud's serverless stack.
-Recorded December 6, 2026; announcement coverage runs through December 6. Dates
+Recorded December 6, 2026; updated December 7 with DynamoDB implementation work
+and a dedicated EventBridge review. Announcement coverage runs through December 6. Dates
 below are launch announcements, not dates when documentation was refreshed.
 
 ## Lambda first
@@ -43,12 +44,54 @@ capacity and delivery boundaries. Background work starts lazily and remains boun
 
 | Announcement | Date | Compatibility work to track |
 | --- | --- | --- |
-| [Multi-account Global Tables](https://aws.amazon.com/about-aws/whats-new/2026/02/dynamodb-gt-multi-account/) | Feb 3 | Replication ownership, resource policies, account isolation and recovery. |
+| [Multi-account Global Tables](https://aws.amazon.com/about-aws/whats-new/2026/02/dynamodb-gt-multi-account/) | Feb 3 | Implemented native owned-key MREC, table resource policies, durable replication/recovery and local CloudFormation ownership. Validated with three accounts. Each member requires a distinct account and Region; see [native boundaries](DYNAMODB_GLOBAL_TABLES.md#native-boundaries). |
 | [ExtendDB](https://aws.amazon.com/about-aws/whats-new/2026/05/aws-extenddb-dynamodb/) | May 20 | Existing optional adapter; keep native and adapter capabilities explicit. |
 | [Native vector search](https://aws.amazon.com/about-aws/whats-new/2026/08/amazon-dynamodb-vector-search/) | Aug 5 | Real vector indexes, query filtering and data synchronization. |
 | [ABAC for Streams](https://aws.amazon.com/about-aws/whats-new/2026/08/amazon-dynamodb-streams-abac/) | Aug 19 | Stream tags and authorization independent of parent-table tags. |
-| [Filtered S3 export](https://aws.amazon.com/about-aws/whats-new/2026/10/amazon-dynamodb-introduces-filtered-export/) | Oct 1 | Key/filter/projection expressions over full and incremental exports. |
-| [Bulk put items from S3](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-dynamodb-now-supports-bulk-put-items/) | Nov 5 | Load existing tables with per-item conditions and observable job state. |
+| [Filtered S3 export](https://aws.amazon.com/about-aws/whats-new/2026/10/amazon-dynamodb-introduces-filtered-export/) | Oct 1 | Native export currently rejects requests. Implement durable export jobs, PITR snapshot reads, actual S3 files/manifests and idempotency before adding key/filter/projection expressions. |
+| [Bulk put items from S3](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-dynamodb-now-supports-bulk-put-items/) | Nov 5 | Implement `StartBulkPutItems`, `DescribeBulkOperation`, `ListBulkOperations` and `CancelBulkOperation`, with caller-authorized S3 reads, conditional writes, stream records and durable progress. |
+
+Multi-account replication uses `CreateTable.GlobalTableSourceArn` and
+`GlobalTableSettingsReplicationMode=ENABLED`; adding an account to the existing
+same-account `ReplicaUpdates` payload is not that contract. The initial source
+must be a regional table. Later accounts may join the existing multi-account
+group. Resource policies must grant the replication service access to the members;
+table data and local governance remain owned by each account. See
+[AWS's model](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/globaltables-MultiAccount.html).
+
+The first DynamoDB batch passed 31 signed HTTP/CLI checks, including actual
+bootstrap and writes/deletes across three accounts, permission denial and recovery,
+restart, CloudFormation local ownership and PITR restore into an independent
+regional table. Native regressions also cover pending-journal limits, transaction
+and batch rejection without effects, tombstones and deferred TTL expiry.
+
+## EventBridge
+
+EventBridge is a separate priority for the shared/product/payments architecture.
+The native implementation already includes classic buses/rules/targets,
+archives/replays, API Destinations, selected Pipes sources and targets, Scheduler,
+and Schemas. These do not implement the new enhanced bus API.
+
+| Announcement | Date | Native status and next work |
+| --- | --- | --- |
+| [Enhanced Custom Event Bus](https://aws.amazon.com/about-aws/whats-new/2026/09/eventbridge-relaunches-custom-event-buses/) | Sep 24 | **P0, missing.** Implement the separate `eventsv2` API, bus and Subscriber lifecycle, JSON publishing, retained records/cursors, real delivery, retry/DLQ and restart recovery. Then add FIFO groups, publishing deduplication, replay and sharing. |
+| [Webhook Events](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-eventbridge-webhook-events/) | Nov 20 | **P1 after enhanced buses, missing.** Managed inbound webhook authentication and actual Subscriber delivery. Existing API Destinations provide outbound calls. Prioritize payment-provider callbacks. |
+| [Scheduler: 589 additional actions and enhanced-bus targets](https://aws.amazon.com/about-aws/whats-new/2026/11/eventbridge-scheduler-new-api-actions/) | Nov 20 | **P1, missing capability.** Native schedules exist, but enhanced-bus `PutEvents`/`PutRawEvents` targets and universal SDK target dispatch do not. |
+| [Scheduler: 619 additional SDK actions](https://aws.amazon.com/about-aws/whats-new/2026/05/amazon-eventbridge-sdk-integrations/) | May 12 | **P1/P2.** Add universal-target dispatch through InternalDispatcher for implemented native operations, with execution-role checks. A registered destination service alone does not execute these targets. |
+| [PutEvents data-plane logging in CloudTrail](https://aws.amazon.com/about-aws/whats-new/2026/05/amazon-eventbridge-data-aws-cloudtrail/) | May 4 | **P1 for payments auditing, missing.** CloudTrail data selectors and EventBridge event capture are prerequisites; existing SQS management-event logging does not cover this. |
+| [Lambda recursion detection through custom buses](https://aws.amazon.com/about-aws/whats-new/2026/10/lambda-recursive-loops-eventbridge-custom/) | Oct 14 | **P1, missing.** Preserve verified SDK lineage through retained events and Lambda delivery, then apply the recursion contract. Existing tracing does not provide this protection. |
+| [Lambda function-state events](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-lambda-function-state-events/) | Nov 20 | **Implemented subset.** Synchronous native activation/update/deletion reaches classic EventBridge with durable delivery. Managed Instances and durable-function asynchronous states remain pending. |
+
+Use the official names when implementing enhanced buses: CLI/endpoint `eventsv2`,
+SDK `EventBridgeV2`, IAM namespace `events:` and principal `events.amazonaws.com`.
+Enhanced bus ARNs use `event-busv2/<name>/<id>`, and CloudFormation uses
+`AWS::EventsV2::*`. See the
+[AWS naming contract](https://docs.aws.amazon.com/en_en/eventbridge/latest/userguide/eb-custom-bus-names.html).
+
+Build this as a working event flow first: publisher in a product account → shared
+bus → payment Subscriber → SQS/Lambda, with policy denials, duplicate publication,
+ordering and restart tests. Sharing must require grants on both sides. Webhooks,
+Scheduler targets and CloudTrail follow that delivery foundation.
 
 ## Other services used by the stack
 
@@ -57,13 +100,12 @@ capacity and delivery boundaries. Background work starts lazily and remains boun
 | [API Gateway backend mTLS](https://aws.amazon.com/about-aws/whats-new/2026/09/amazon-api-gateway-mutual-tls-backend/) | Sep 8 | Actual ACM-backed client certificates and backend TLS validation. |
 | [JWT authorizers for REST APIs](https://aws.amazon.com/blogs/compute/securing-rest-apis-with-jwt-authorizers-in-amazon-api-gateway/) | Nov 17 | REST authorizer model, OIDC/JWKS validation, claims and denial paths. |
 | [SNS messages up to 1 MiB](https://aws.amazon.com/about-aws/whats-new/2026/09/amazon-sns-1mib-support/) | Sep 18 | Topic MaximumMessageSize, destination restrictions and fanout bounds. |
-| [Enhanced EventBridge custom buses](https://aws.amazon.com/about-aws/whats-new/2026/09/eventbridge-relaunches-custom-event-buses/) | Sep 24 | New publishing/subscriber contracts, sharing, retention and ordering. |
 | [Step Functions automatic SDK integrations](https://aws.amazon.com/about-aws/whats-new/2026/06/aws-step-functions-integrations/) | Sep 15 | Model discovery plus actual native behavior for supported targets. |
 | [SSM Parameter Store data types](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-ssm-parameter-store-allows-organization-validation-with-new-data-types/) | Nov 5 | Type/tier validation, updates and invalid values without side effects. |
 | [Secrets Manager cross-account replication](https://aws.amazon.com/about-aws/whats-new/2026/11/secrets-manager-cross-account/) | Nov 13 | Replica lifecycle, local KMS ownership, propagation and promotion. |
 | [KMS sharing through RAM](https://aws.amazon.com/about-aws/whats-new/2026/11/kms-key-sharing-resource-access-manager/) | Nov 16 | RAM managed permissions combined with actual key authorization. |
 | [Kinesis queues](https://aws.amazon.com/about-aws/whats-new/2026/11/kinesis-data-streams-queues/) | Nov 17 | Per-record delivery state, acknowledgments, retries and DLQs. |
 
-For the shared/product/payments account layout, prioritize the multi-account
-replication and sharing contracts after the Lambda batch. For client compatibility,
+For the shared/product/payments account layout, prioritize DynamoDB multi-account
+replication and enhanced EventBridge buses after the Lambda batch. For client compatibility,
 review S3 checksums, SNS size settings, Parameter Store types and REST JWT authorizers.

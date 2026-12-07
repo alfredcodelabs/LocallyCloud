@@ -199,6 +199,11 @@ fn parse_indexes(req: &Value, field: &str, global: bool) -> Result<Vec<Secondary
 }
 
 pub async fn create_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
+    if req.get("GlobalTableSourceArn").is_some() {
+        return Err(DdbError::UnsupportedOperation(
+            "GlobalTableSourceArn requires native scoped replication authorization".into(),
+        ));
+    }
     let data = prepare_create_table(ctx, req)?;
     let description = describe(&data.def, 0);
     ctx.store.create(ctx.account, ctx.region, data)?;
@@ -358,16 +363,30 @@ pub(crate) fn prepare_create_table(ctx: &Ctx<'_>, req: &Value) -> Result<TableDa
         creation_date: now_epoch_secs().to_string(),
         status: "ACTIVE".to_string(),
         replicas: Vec::new(),
+        replica_members: Vec::new(),
+        replication_unauthorized: Vec::new(),
+        settings_replication_mode: crate::global_tables::parse_mode(req)?,
+        global_table_source_arn: None,
+        disassociation_protection_enabled: true,
+        last_replica_source_time: 0.0,
     };
     let tags = parse_tag_list(req.get("Tags"))?;
-    Ok(TableData::new(def, tags, None, false))
+    let mut data = TableData::new(def, tags, None, false);
+    if let Some(policy) = req.get("ResourcePolicy") {
+        let document = policy
+            .as_str()
+            .ok_or_else(|| DdbError::Validation("ResourcePolicy must be a string".into()))?;
+        data.resource_policy = Some(document.into());
+        data.policy_revision = Some(crate::resource_policy::revision());
+    }
+    Ok(data)
 }
 
 fn describe_warm(warm: WarmThroughput) -> Value {
     json!({ "ReadUnitsPerSecond": warm.read, "WriteUnitsPerSecond": warm.write, "Status": "ACTIVE" })
 }
 
-fn parse_warm_throughput(
+pub(crate) fn parse_warm_throughput(
     value: Option<&Value>,
     current: WarmThroughput,
 ) -> Result<WarmThroughput, DdbError> {
@@ -440,7 +459,7 @@ fn parse_stream_spec(value: &Value) -> Result<StreamSpecification, DdbError> {
     })
 }
 
-fn parse_tag_list(
+pub(crate) fn parse_tag_list(
     value: Option<&Value>,
 ) -> Result<std::collections::BTreeMap<String, String>, DdbError> {
     let Some(value) = value else {
@@ -492,7 +511,7 @@ fn parse_sse(ctx: &Ctx<'_>, specification: Option<&Value>) -> Result<Option<Stri
 }
 
 /// Build the table description JSON.
-fn describe(def: &TableDefinition, item_count: usize) -> Value {
+pub(crate) fn describe(def: &TableDefinition, item_count: usize) -> Value {
     let key_schema: Vec<Value> = def
         .key_schema
         .iter()
@@ -564,6 +583,7 @@ fn describe(def: &TableDefinition, item_count: usize) -> Value {
             .map(|region| { json!({ "RegionName": region, "ReplicaStatus": "ACTIVE" }) })
             .collect::<Vec<_>>());
     }
+    crate::global_tables::describe(def, &mut out);
     out
 }
 
@@ -648,6 +668,11 @@ pub async fn update_time_to_live(ctx: &Ctx<'_>, req: &Value) -> Result<Value, Dd
     }
     let table = get_table(ctx, name).await?;
     let mut guard = table.write().await;
+    if !guard.def.replica_members.is_empty() {
+        return Err(DdbError::UnsupportedOperation(
+            "UpdateTimeToLive for multi-account global tables is not supported".into(),
+        ));
+    }
     guard.ttl_attribute = match (enabled, &guard.ttl_attribute) {
         (true, Some(existing)) if existing != attribute.unwrap() => {
             return Err(DdbError::Validation(
@@ -801,6 +826,12 @@ pub async fn restore_table_to_point_in_time(ctx: &Ctx<'_>, req: &Value) -> Resul
     );
     def.creation_date = now_epoch_secs().to_string();
     def.replicas.clear();
+    def.replica_members.clear();
+    def.replication_unauthorized.clear();
+    def.settings_replication_mode = None;
+    def.global_table_source_arn = None;
+    def.last_replica_source_time = 0.0;
+    def.disassociation_protection_enabled = true;
     def.stream_spec = None;
     let result = describe(&def, items.len());
     let mut restored = TableData::new(def, Default::default(), None, false);
@@ -863,6 +894,11 @@ pub async fn untag_resource(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbErro
 pub async fn update_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
     let name = req_str(req, "TableName")?;
     let table = get_table(ctx, name).await?;
+    if !table.read().await.def.replica_members.is_empty() {
+        return Err(DdbError::UnsupportedOperation(
+            "Multi-account settings updates require native scoped replication authorization".into(),
+        ));
+    }
     if req.get("SSESpecification").is_some()
         && parse_sse(ctx, req.get("SSESpecification"))? != table.read().await.def.sse_type
     {
@@ -1268,10 +1304,17 @@ pub async fn delete_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError>
     let name = req_str(req, "TableName")?;
     let _topology = ctx.store.replica_topology.lock().await;
     let existing = get_table(ctx, name).await?;
-    if !existing.read().await.def.replicas.is_empty() {
-        return Err(DdbError::ResourceInUse(
-            "Remove replicas with UpdateTable before deleting a global table".into(),
-        ));
+    let multi_account = {
+        let guard = existing.read().await;
+        if !guard.def.replicas.is_empty() {
+            return Err(DdbError::ResourceInUse(
+                "Remove replicas with UpdateTable before deleting a global table".into(),
+            ));
+        }
+        !guard.def.replica_members.is_empty()
+    };
+    if multi_account {
+        crate::global_tables::remove_member(ctx, &existing).await?;
     }
     let table = ctx
         .store
@@ -1530,6 +1573,7 @@ pub async fn put_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
     let key = guard.key_of(&item)?;
     let existing = guard.items.get(&key).cloned();
     evaluate_write_conditions(ctx, req, &mut guard, existing.as_ref())?;
+    guard.validate_replica_changes([(&key, Some(&item))])?;
     ctx.store
         .capacity
         .admit(&mut guard, existing.as_ref(), Some(&item))?;
@@ -1560,9 +1604,9 @@ pub async fn get_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
 
 /// Delete items whose numeric TTL attribute is at or before `now_secs`, emitting REMOVE
 /// stream records for each committed expiry.
-fn reap_expired(data: &mut TableData, now_secs: f64) {
+fn reap_expired(data: &mut TableData, now_secs: f64) -> bool {
     let Some(attr) = data.ttl_attribute.clone() else {
-        return;
+        return false;
     };
     let expired: Vec<StoredKey> = data
         .items
@@ -1570,11 +1614,17 @@ fn reap_expired(data: &mut TableData, now_secs: f64) {
         .filter(|(_, item)| crate::store::ttl_of(item, &attr).is_some_and(|t| t <= now_secs))
         .map(|(k, _)| k.clone())
         .collect();
+    let mut deferred = false;
     for key in expired {
+        if data.validate_replica_changes([(&key, None)]).is_err() {
+            deferred = true;
+            continue;
+        }
         if let Some(item) = data.items.remove(&key) {
             data.emit_stream(Some(&item), None);
         }
     }
+    deferred
 }
 
 /// TTL sweep of the tables whose earliest expiry is due, across every account/region scope.
@@ -1584,8 +1634,11 @@ pub async fn sweep_expired(store: &TableStore) {
     let now = now_epoch_secs();
     for (key, table) in store.due_ttl_tables(now) {
         let mut guard = table.write().await;
-        reap_expired(&mut guard, now);
+        let deferred = reap_expired(&mut guard, now);
         store.reset_ttl_deadline(&key, &guard);
+        if deferred {
+            store.defer_ttl_retry(&key, now);
+        }
     }
 }
 
@@ -1609,7 +1662,8 @@ pub async fn run_maintenance(store: &Arc<TableStore>, registry: &Weak<ServiceReg
     store.mark_uncommitted();
     store.purge_expired_txn_tokens();
     sweep_expired(store).await;
-    let mut changed = replicate_pending(store).await;
+    let mut changed = crate::global_tables::replicate_pending(store, registry).await;
+    changed |= replicate_pending(store).await;
     for (_, region, table) in store.all_tables() {
         if table.read().await.kinesis_pending.is_empty() {
             continue;
@@ -1650,8 +1704,11 @@ pub async fn replicate_pending(store: &TableStore) -> bool {
     // multi-table replication throughput becomes a bottleneck.
     let _topology = store.replica_topology.lock().await;
     for (account, source_region, table) in store.all_tables() {
-        if table.read().await.replica_pending.is_empty() {
-            continue;
+        {
+            let guard = table.read().await;
+            if guard.replica_pending.is_empty() || !guard.def.replica_members.is_empty() {
+                continue;
+            }
         }
         let (name, targets, pending) = {
             let mut guard = table.write().await;
@@ -1760,6 +1817,7 @@ pub async fn delete_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
     let key = guard.key_of(&key_item)?;
     let existing = guard.items.get(&key).cloned();
     evaluate_write_conditions(ctx, req, &mut guard, existing.as_ref())?;
+    guard.validate_replica_changes([(&key, None)])?;
     ctx.store
         .capacity
         .admit(&mut guard, existing.as_ref(), None)?;
@@ -1805,6 +1863,7 @@ pub async fn update_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
         ));
     }
     evaluate_write_conditions(ctx, req, &mut guard, existing.as_ref())?;
+    guard.validate_replica_changes([(&key, Some(&item))])?;
     ctx.store
         .capacity
         .admit(&mut guard, existing.as_ref(), Some(&item))?;
@@ -2396,8 +2455,61 @@ pub(crate) fn transact_items<'a>(req: &'a Value, member: &str) -> Result<&'a Vec
     Ok(actions)
 }
 
+async fn validate_batch_replication(
+    ctx: &Ctx<'_>,
+    requests: &Map<String, Value>,
+) -> Result<(), DdbError> {
+    for (name, operations) in requests {
+        let table = get_table(ctx, name).await?;
+        let guard = table.read().await;
+        if guard.def.replica_members.is_empty() {
+            continue;
+        }
+        let operations = operations
+            .as_array()
+            .ok_or_else(|| DdbError::Validation("RequestItems entry must be an array".into()))?;
+        let mut changes = Vec::with_capacity(operations.len());
+        for operation in operations {
+            let (key, item) = match (operation.get("PutRequest"), operation.get("DeleteRequest")) {
+                (Some(put), None) => {
+                    let item =
+                        item_from_json(put.get("Item").ok_or_else(|| {
+                            DdbError::Validation("PutRequest.Item required".into())
+                        })?)?;
+                    if item_size(&item) > MAX_ITEM_SIZE {
+                        return Err(DdbError::Validation(
+                            "Item size has exceeded the maximum allowed size".into(),
+                        ));
+                    }
+                    (guard.key_of(&item)?, Some(item))
+                }
+                (None, Some(delete)) => {
+                    let key = item_from_json(delete.get("Key").ok_or_else(|| {
+                        DdbError::Validation("DeleteRequest.Key required".into())
+                    })?)?;
+                    (guard.key_of(&key)?, None)
+                }
+                _ => {
+                    return Err(DdbError::Validation(
+                        "One PutRequest or DeleteRequest is required".into(),
+                    ))
+                }
+            };
+            if changes.iter().any(|(existing, _)| existing == &key) {
+                return Err(DdbError::Validation(
+                    "Provided list of item keys contains duplicates".into(),
+                ));
+            }
+            changes.push((key, item));
+        }
+        guard.validate_replica_changes(changes.iter().map(|(key, item)| (key, item.as_ref())))?;
+    }
+    Ok(())
+}
+
 pub async fn batch_write_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
     let (request_items, total) = batch_write_requests(req)?;
+    validate_batch_replication(ctx, request_items).await?;
     let mut unprocessed = Map::new();
     let mut first_throttle = None;
     for (table_name, ops) in request_items {
@@ -2603,6 +2715,9 @@ pub async fn transact_write_items(ctx: &Ctx<'_>, req: &Value) -> Result<Value, D
             *outcome = None;
         }
         let result = transact_write_items_once(ctx, req).await;
+        if matches!(&result, Err(DdbError::UnsupportedOperation(_))) {
+            return result;
+        }
         if matches!(&result, Err(DdbError::TransactionCanceled(reasons)) if reasons.iter().any(|reason| matches!(reason.code.as_str(), "ProvisionedThroughputExceeded" | "ThrottlingError")))
         {
             return result;
@@ -2735,6 +2850,17 @@ async fn transact_write_items_once(ctx: &Ctx<'_>, req: &Value) -> Result<Value, 
             Err(error) => return Err(error),
         }
         staged.push(stage);
+    }
+
+    for (name, guard) in &guards {
+        let changes = staged.iter().filter_map(|stage| match stage {
+            StagedWrite::Put {
+                table, key, new, ..
+            } if table == name => Some((key, Some(new))),
+            StagedWrite::Delete { table, key, .. } if table == name => Some((key, None)),
+            StagedWrite::Put { .. } | StagedWrite::Delete { .. } | StagedWrite::Check => None,
+        });
+        guard.validate_replica_changes(changes)?;
     }
 
     // Canceled transactions still consume admitted attempted write capacity.

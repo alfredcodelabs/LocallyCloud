@@ -29,6 +29,7 @@ mod ec2;
 mod ecs_alb;
 mod ecs_sg;
 pub(crate) use ecs_alb::validate_ecs_alb_property_names;
+mod dynamodb_multi_account;
 mod event_invoke_config;
 mod firehose;
 #[cfg(test)]
@@ -1815,7 +1816,21 @@ impl Provisioner {
         stack_name: &str,
         props: &Value,
     ) -> Result<ResolvedResource, CfnError> {
-        validate_dynamodb_table_properties(logical_id, props)?;
+        self.dynamodb_table_with_replication(logical_id, stack_name, props, None)
+            .await
+    }
+
+    async fn dynamodb_table_with_replication(
+        &self,
+        logical_id: &str,
+        stack_name: &str,
+        props: &Value,
+        replication: Option<&Value>,
+    ) -> Result<ResolvedResource, CfnError> {
+        let inherited =
+            replication.is_some_and(|value| value.get("GlobalTableSourceArn").is_some());
+        validate_dynamodb_table_properties_inner(logical_id, props, inherited)?;
+        let policy = self.dynamodb_resource_policy(logical_id, props)?;
         let table_name = match props.get("TableName") {
             Some(Value::String(name)) if !name.is_empty() => name.clone(),
             Some(_) => {
@@ -1826,12 +1841,23 @@ impl Provisioner {
             None => generate_name(stack_name, logical_id, 255),
         };
 
-        let mut body = json!({
-            "TableName": table_name,
-            "AttributeDefinitions": props["AttributeDefinitions"],
-            "KeySchema": props["KeySchema"],
-            "BillingMode": dynamodb_billing_mode(props),
-        });
+        let mut body = json!({"TableName": table_name});
+        for name in ["AttributeDefinitions", "KeySchema"] {
+            if let Some(value) = props.get(name) {
+                body[name] = value.clone();
+            }
+        }
+        if !inherited || props.get("BillingMode").is_some() {
+            body["BillingMode"] = json!(dynamodb_billing_mode(props));
+        }
+        if let Some(replication) = replication.and_then(Value::as_object) {
+            for (key, value) in replication {
+                body[key] = value.clone();
+            }
+        }
+        if let Some(policy) = policy {
+            body["ResourcePolicy"] = json!(policy);
+        }
         for name in ["LocalSecondaryIndexes", "GlobalSecondaryIndexes", "Tags"] {
             if let Some(value) = props.get(name) {
                 body[name] = value.clone();
@@ -1906,6 +1932,11 @@ impl Provisioner {
         stack_name: &str,
         props: &Value,
     ) -> Result<ResolvedResource, CfnError> {
+        if dynamodb_multi_account::is_multi_account(props) {
+            return self
+                .dynamodb_multi_account_table(logical_id, stack_name, props)
+                .await;
+        }
         let (table_props, replicas) = self.global_table_properties(logical_id, props)?;
         let resolved = self
             .dynamodb_table(logical_id, stack_name, &table_props)
@@ -1955,6 +1986,13 @@ impl Provisioner {
         previous: &Value,
         props: &Value,
     ) -> Result<ResolvedResource, CfnError> {
+        if dynamodb_multi_account::is_multi_account(previous)
+            || dynamodb_multi_account::is_multi_account(props)
+        {
+            return self
+                .update_dynamodb_multi_account_table(logical_id, current, previous, props)
+                .await;
+        }
         let (old_table, old_replicas) = self.global_table_properties(logical_id, previous)?;
         let (new_table, new_replicas) = self.global_table_properties(logical_id, props)?;
         if old_table != new_table {
@@ -1988,6 +2026,10 @@ impl Provisioner {
         table_name: &str,
         props: &Value,
     ) -> Result<(), CfnError> {
+        if dynamodb_multi_account::is_multi_account(props) {
+            self.multi_account_properties("delete", props)?;
+            return self.delete_dynamodb_table(table_name).await;
+        }
         let replicas = self.global_table_replicas("delete", props)?;
         for region in replicas.iter().filter(|region| *region != &self.region) {
             self.dynamodb_replica_update("delete", table_name, region, false)
@@ -2220,6 +2262,7 @@ impl Provisioner {
         validate_dynamodb_table_properties(logical_id, previous)?;
         validate_dynamodb_table_properties(logical_id, props)?;
         validate_dynamodb_ttl_update(logical_id, previous, props)?;
+        self.dynamodb_resource_policy(logical_id, props)?;
         ensure_only_supported_changes(
             logical_id,
             "AWS::DynamoDB::Table",
@@ -2233,6 +2276,7 @@ impl Provisioner {
                 "PointInTimeRecoverySpecification",
                 "Tags",
                 "SSESpecification",
+                "ResourcePolicy",
             ],
         )?;
 
@@ -2356,6 +2400,8 @@ impl Provisioner {
             .await?;
         }
 
+        self.update_dynamodb_resource_policy(logical_id, &resource_arn, previous, props)
+            .await?;
         self.describe_dynamodb_table(table_name, logical_id).await
     }
 
@@ -7193,6 +7239,14 @@ fn dynamodb_billing_mode(props: &Value) -> &str {
 }
 
 fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result<(), CfnError> {
+    validate_dynamodb_table_properties_inner(logical_id, props, false)
+}
+
+fn validate_dynamodb_table_properties_inner(
+    logical_id: &str,
+    props: &Value,
+    inherited: bool,
+) -> Result<(), CfnError> {
     ensure_known_properties(
         logical_id,
         "AWS::DynamoDB::Table",
@@ -7210,6 +7264,7 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
             "TimeToLiveSpecification",
             "PointInTimeRecoverySpecification",
             "SSESpecification",
+            "ResourcePolicy",
         ],
     )?;
 
@@ -7225,7 +7280,11 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
         )));
     }
 
-    let attribute_definitions = dynamodb_required_array(logical_id, props, "AttributeDefinitions")?;
+    let attribute_definitions = if inherited && props.get("AttributeDefinitions").is_none() {
+        &[][..]
+    } else {
+        dynamodb_required_array(logical_id, props, "AttributeDefinitions")?
+    };
     for definition in attribute_definitions {
         dynamodb_known_object_fields(
             logical_id,
@@ -7251,13 +7310,19 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
             )));
         }
     }
-    validate_dynamodb_key_schema(
-        logical_id,
-        dynamodb_required_array(logical_id, props, "KeySchema")?,
-        "KeySchema",
-    )?;
+    if !inherited || props.get("KeySchema").is_some() {
+        validate_dynamodb_key_schema(
+            logical_id,
+            dynamodb_required_array(logical_id, props, "KeySchema")?,
+            "KeySchema",
+        )?;
+    }
 
-    let billing_mode = dynamodb_billing_mode(props);
+    let billing_mode = if inherited && props.get("BillingMode").is_none() {
+        "PAY_PER_REQUEST"
+    } else {
+        dynamodb_billing_mode(props)
+    };
     if props.get("BillingMode").is_some() && !props["BillingMode"].is_string() {
         return Err(CfnError::Validation(format!(
             "AWS::DynamoDB::Table resource {logical_id} requires BillingMode to be a string"
@@ -7339,6 +7404,7 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
     if let Some(specification) = props.get("SSESpecification") {
         dynamodb_sse_specification(logical_id, specification)?;
     }
+    dynamodb_multi_account::policy_document(logical_id, props)?;
     Ok(())
 }
 

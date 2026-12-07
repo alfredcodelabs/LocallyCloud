@@ -118,11 +118,28 @@ impl DynamoHandler {
         });
     }
 
-    async fn dispatch(&self, op: &str, ctx: &Ctx<'_>, body: &Value) -> Result<Value, DdbError> {
+    async fn dispatch(
+        &self,
+        request: &ServiceRequest,
+        op: &str,
+        ctx: &Ctx<'_>,
+        body: &Value,
+    ) -> Result<Value, DdbError> {
         match op {
+            "CreateTable" if body.get("GlobalTableSourceArn").is_some() => {
+                crate::global_tables::create_replica(ctx, &self.registry, request, body).await
+            }
             "CreateTable" => ops::create_table(ctx, body).await,
             "DescribeTable" => ops::describe_table(ctx, body).await,
-            "UpdateTable" => ops::update_table(ctx, body).await,
+            "UpdateTable" => {
+                match crate::global_tables::update(ctx, &self.registry, request, body).await? {
+                    Some(response) => Ok(response),
+                    None => ops::update_table(ctx, body).await,
+                }
+            }
+            "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => {
+                crate::resource_policy::dispatch(&self.registry, request, ctx, op, body).await
+            }
             "DeleteTable" => ops::delete_table(ctx, body).await,
             "ListTables" => ops::list_tables(ctx, body).await,
             "PutItem" => ops::put_item(ctx, body).await,
@@ -201,35 +218,71 @@ pub(crate) async fn authorize(
     op: &str,
     body: &Value,
 ) -> Result<(), DdbError> {
-    let Some(registry) = registry.upgrade() else {
-        return Ok(());
-    };
-    let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
-        return Ok(());
-    };
-    if !evaluator.strict_sigv4_required() {
-        return Ok(());
+    let scope = format!(
+        "arn:aws:dynamodb:{}:{}:",
+        request.region, request.account_id
+    );
+    for (_, resource) in authorization_targets(op, body)? {
+        if resource.starts_with("arn:") && !resource.starts_with(&scope) {
+            return Err(DdbError::UnsupportedOperation(
+                "Cross-account or cross-Region resource access is not supported".into(),
+            ));
+        }
     }
-    let access_key = request
-        .headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|header| header.to_str().ok())
-        .and_then(RequestIdentity::access_key_from_authorization);
-    let delegated_identity = locallycloud_core::integration::identity::trusted_role(request);
-    if access_key.is_none() && delegated_identity.is_none() {
-        // Core rejects unsigned external requests in strict mode. Internal service
-        // calls without an execution role retain their existing authorization path.
-        return Ok(());
-    }
+    let registry = registry.upgrade();
+    let evaluator = registry
+        .as_ref()
+        .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")));
+    let strict = evaluator
+        .as_ref()
+        .is_some_and(|evaluator| evaluator.strict_sigv4_required());
+    let access_key = crate::resource_policy::caller(request).access_key_id;
+    let delegated_identity = crate::resource_policy::delegated(request);
     crate::ops::check_entry_limits(op, body)?;
     let parsed = partiql::prepare_authorization(op, body)?;
     let mut targets = match &parsed {
         Some(parsed) => parsed.targets(),
         None => authorization_targets(op, body)?,
     };
+    if op == "DeleteTable" {
+        if let Some((_, table)) = targets.first() {
+            if keys.global_member(request, table).await? {
+                targets.push(("DeleteTableReplica".into(), table.clone()));
+            }
+        }
+    }
+    if op == "UpdateTable"
+        && body
+            .get("ReplicaUpdates")
+            .and_then(Value::as_array)
+            .is_some_and(|updates| {
+                updates
+                    .iter()
+                    .any(|update| update.get("Disassociate").is_some())
+            })
+    {
+        if let Some((_, table)) = targets.first() {
+            targets.push(("DisassociateTableReplica".into(), table.clone()));
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     targets.retain(|target| seen.insert(target.clone()));
     for (action, table) in targets {
+        let policy = keys.resource_policy(request, &table).await?;
+        if !strict && policy.is_none() {
+            continue;
+        }
+        let evaluator = evaluator.as_ref().ok_or_else(|| {
+            DdbError::AccessDenied("ResourcePolicy authorization is unavailable".into())
+        })?;
+        if access_key.is_none() && delegated_identity.is_none() && policy.is_none() {
+            continue;
+        }
+        let root_recovery = action == "DeleteResourcePolicy"
+            && delegated_identity.is_none()
+            && evaluator
+                .is_account_root(&crate::resource_policy::caller(request))
+                .unwrap_or(false);
         let leading_keys =
             leading_keys::values(keys, request, op, body, &action, &table, parsed.as_ref()).await;
         let resource = if table == "*" {
@@ -260,20 +313,27 @@ pub(crate) async fn authorize(
         {
             context.insert(leading_keys::CONTEXT_KEY.into(), values.clone());
         }
-        evaluator
-            .authorize_explained(AuthorizationRequest {
-                request_identity: RequestIdentity {
-                    account_id: request.account_id.clone(),
-                    access_key_id: access_key.clone(),
-                    arn: None,
-                },
-                delegated_identity: delegated_identity.clone(),
-                source_service: "dynamodb".into(),
-                action: format!("dynamodb:{action}"),
-                resource,
-                context,
-            })
-            .map_err(|refusal| DdbError::denied(&action, refusal))?;
+        let authorization = AuthorizationRequest {
+            request_identity: RequestIdentity {
+                account_id: request.account_id.clone(),
+                access_key_id: access_key.clone(),
+                arn: None,
+            },
+            delegated_identity: delegated_identity.clone(),
+            source_service: "dynamodb".into(),
+            action: format!("dynamodb:{action}"),
+            resource,
+            context,
+        };
+        let decision = match policy.as_deref().filter(|_| !root_recovery) {
+            Some(policy) => evaluator.authorize_resource_policy_explained(
+                authorization,
+                Some(policy),
+                &request.account_id,
+            ),
+            None => evaluator.authorize_explained(authorization),
+        };
+        decision.map_err(|refusal| DdbError::denied(&action, refusal))?;
         // Never run a request whose leading keys IAM could not see.
         leading_keys?;
     }
@@ -440,6 +500,11 @@ impl NativeHandler for DynamoHandler {
         {
             return error.into_response(&request.request_id, Some(op.as_str()));
         }
+        if op == "CreateTable" {
+            if let Err(error) = crate::resource_policy::create_document(&self.registry, &body) {
+                return error.into_response(&request.request_id, Some(op.as_str()));
+            }
+        }
         let mut prepared = match crate::native_encryption::prepare(
             &self.store,
             &self.registry,
@@ -464,9 +529,15 @@ impl NativeHandler for DynamoHandler {
         } else {
             gate
         };
+        if let Err(error) =
+            authorize(&self.registry, self.store.as_ref(), &request, &op, &body).await
+        {
+            return error.into_response(&request.request_id, Some(op.as_str()));
+        }
         let read_only = matches!(
             op.as_str(),
             "DescribeTable"
+                | "GetResourcePolicy"
                 | "ListTables"
                 | "GetItem"
                 | "Query"
@@ -506,7 +577,7 @@ impl NativeHandler for DynamoHandler {
                 }
             }
             None => {
-                self.dispatch(&op, &context(&self.store, &request), &body)
+                self.dispatch(&request, &op, &context(&self.store, &request), &body)
                     .await
             }
         };

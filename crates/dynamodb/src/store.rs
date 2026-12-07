@@ -108,6 +108,26 @@ pub struct StreamRecord {
     pub view_type: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReplicaIdentity {
+    pub account: String,
+    pub region: String,
+    pub name: String,
+}
+
+impl ReplicaIdentity {
+    pub fn arn(&self) -> String {
+        format!(
+            "arn:aws:dynamodb:{}:{}:table/{}",
+            self.region, self.account, self.name
+        )
+    }
+}
+
+fn protection_default() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableDefinition {
     #[serde(default)]
@@ -125,7 +145,19 @@ pub struct TableDefinition {
     pub stream_spec: Option<StreamSpecification>,
     pub creation_date: String,
     pub status: String,        // ACTIVE
-    pub replicas: Vec<String>, // MREC regions, including this region
+    pub replicas: Vec<String>, // Legacy same-account MREC regions, including this region.
+    #[serde(default)]
+    pub replica_members: Vec<ReplicaIdentity>,
+    #[serde(default)]
+    pub replication_unauthorized: Vec<String>,
+    #[serde(default)]
+    pub settings_replication_mode: Option<String>,
+    #[serde(default)]
+    pub global_table_source_arn: Option<String>,
+    #[serde(default = "protection_default")]
+    pub disassociation_protection_enabled: bool,
+    #[serde(default)]
+    pub last_replica_source_time: f64,
 }
 
 impl TableDefinition {
@@ -218,6 +250,11 @@ pub struct ExportJob {
     pub s3_bucket: Option<String>,
 }
 
+/// Local payload safeguards for the multi-account replication outbox, not AWS quotas.
+pub(crate) const MAX_MULTI_ACCOUNT_PENDING_RECORDS: usize = 4096;
+pub(crate) const MAX_MULTI_ACCOUNT_PENDING_BYTES: usize = 16 * 1024 * 1024;
+const MAINTENANCE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Longest sleep before re-checking a far TTL deadline; also bounds `Instant` arithmetic.
 const TTL_MAX_SLEEP: Duration = Duration::from_secs(3600);
 /// AWS idempotency window of a transaction `ClientRequestToken` (10 minutes).
@@ -261,6 +298,8 @@ pub struct TableData {
     #[cfg(test)]
     pub(crate) query_entries_visited: std::sync::atomic::AtomicUsize,
     pub tags: BTreeMap<String, String>,
+    pub resource_policy: Option<String>,
+    pub policy_revision: Option<String>,
     pub ttl_attribute: Option<String>,
     pub pitr_enabled: bool,
     /// Ordered change records when a stream is enabled (oldest first).
@@ -297,6 +336,8 @@ impl TableData {
             #[cfg(test)]
             query_entries_visited: Default::default(),
             tags,
+            resource_policy: None,
+            policy_revision: None,
             ttl_attribute,
             pitr_enabled,
             stream_records: Vec::new(),
@@ -364,10 +405,48 @@ impl TableData {
         self.emit_change(old, new, false);
     }
 
+    /// Admit the complete post-write outbox before item, stream or capacity effects.
+    pub(crate) fn validate_replica_changes<'a>(
+        &'a self,
+        changes: impl IntoIterator<Item = (&'a StoredKey, Option<&'a Item>)>,
+    ) -> Result<(), DdbError> {
+        if self.def.replica_members.is_empty() {
+            return Ok(());
+        }
+        let scalar_size = |value: &KeyScalar| match value {
+            KeyScalar::S(value) | KeyScalar::N(value) => value.len(),
+            KeyScalar::B(value) => value.len(),
+        };
+        let record_bytes = |key: &StoredKey, item: Option<&Item>, origin: &str| {
+            scalar_size(&key.partition)
+                + key.sort.as_ref().map_or(0, scalar_size)
+                + item.map_or(0, crate::value::item_size)
+                + std::mem::size_of::<u128>()
+                + origin.len()
+        };
+        let mut pending = self
+            .replica_pending
+            .iter()
+            .map(|(key, item, (_, origin))| (key, record_bytes(key, item.as_ref(), origin)))
+            .collect::<BTreeMap<_, _>>();
+        for (key, item) in changes {
+            pending.insert(key, record_bytes(key, item, &self.def.arn));
+        }
+        if pending.len() > MAX_MULTI_ACCOUNT_PENDING_RECORDS
+            || pending
+                .values()
+                .try_fold(0_usize, |sum, bytes| sum.checked_add(*bytes))
+                .is_none_or(|bytes| bytes > MAX_MULTI_ACCOUNT_PENDING_BYTES)
+        {
+            return Err(DdbError::UnsupportedOperation(format!("Native multi-account replication outbox is limited to {MAX_MULTI_ACCOUNT_PENDING_RECORDS} pending keys and {MAX_MULTI_ACCOUNT_PENDING_BYTES} payload bytes; restore replication permissions or wait for delivery before writing")));
+        }
+        Ok(())
+    }
+
     /// A delete of an absent key still needs a tombstone for concurrent MREC writes.
     pub fn record_replica_change(&mut self, key: StoredKey, item: Option<Item>) {
         self.dirty_keys.insert(key.clone());
-        if self.def.replicas.is_empty() {
+        if self.def.replicas.is_empty() && self.def.replica_members.is_empty() {
             return;
         }
         let region = self
@@ -382,8 +461,17 @@ impl TableData {
             .map(|time| time.as_nanos())
             .unwrap_or_default();
         let previous = self.replica_versions.get(&key).map(|v| v.0).unwrap_or(0);
-        let version = (now.max(previous + 1), region);
+        let origin = if self.def.replica_members.is_empty() {
+            region
+        } else {
+            self.def.arn.clone()
+        };
+        let version = (now.max(previous.saturating_add(1)), origin);
         self.replica_versions.insert(key.clone(), version.clone());
+        if !self.def.replica_members.is_empty() {
+            self.replica_pending
+                .retain(|(pending, _, _)| pending != &key);
+        }
         self.replica_pending.push((key, item, version));
     }
 
@@ -496,6 +584,23 @@ impl StoredTable {
 
     pub async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, TableData> {
         self.data.read().await
+    }
+
+    pub(crate) fn try_read(&self) -> Result<tokio::sync::RwLockReadGuard<'_, TableData>, DdbError> {
+        self.data
+            .try_read()
+            .map_err(|_| DdbError::ResourceInUse("Table is busy; retry the operation".into()))
+    }
+
+    pub(crate) fn try_write(
+        &self,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, TableData>, DdbError> {
+        let guard = self
+            .data
+            .try_write()
+            .map_err(|_| DdbError::ResourceInUse("Table is busy; retry the operation".into()))?;
+        self.pending.insert(self.key.clone());
+        Ok(guard)
     }
 
     pub async fn write(&self) -> tokio::sync::RwLockWriteGuard<'_, TableData> {
@@ -1200,11 +1305,18 @@ impl TableStore {
         self.track_ttl(key, data);
     }
 
+    pub(crate) fn defer_ttl_retry(&self, key: &ScopedKey, now_secs: f64) {
+        self.ttl_deadlines.insert(
+            key.clone(),
+            now_secs + MAINTENANCE_RETRY_INTERVAL.as_secs_f64(),
+        );
+    }
+
     pub(crate) fn maintenance_deadline(
         &self,
         last_run: tokio::time::Instant,
     ) -> Option<tokio::time::Instant> {
-        let retry = last_run + Duration::from_millis(100);
+        let retry = last_run + MAINTENANCE_RETRY_INTERVAL;
         if self.has_uncommitted() {
             return Some(retry);
         }
@@ -1306,6 +1418,12 @@ mod tests {
             creation_date: "now".into(),
             status: "ACTIVE".into(),
             replicas: vec![],
+            replica_members: vec![],
+            replication_unauthorized: vec![],
+            settings_replication_mode: None,
+            global_table_source_arn: None,
+            disassociation_protection_enabled: true,
+            last_replica_source_time: 0.0,
         }
     }
 
@@ -1834,6 +1952,10 @@ struct PersistedTable {
     #[serde(default)]
     persist_id: String,
     tags: BTreeMap<String, String>,
+    #[serde(default)]
+    resource_policy: Option<String>,
+    #[serde(default)]
+    policy_revision: Option<String>,
     ttl_attribute: Option<String>,
     pitr_enabled: bool,
     stream_seq: u64,
@@ -1858,6 +1980,8 @@ impl PersistedTable {
             def: data.def.clone(),
             persist_id: data.persist_id.clone(),
             tags: data.tags.clone(),
+            resource_policy: data.resource_policy.clone(),
+            policy_revision: data.policy_revision.clone(),
             ttl_attribute: data.ttl_attribute.clone(),
             pitr_enabled: data.pitr_enabled,
             stream_seq: data.stream_seq,
@@ -1880,6 +2004,8 @@ impl PersistedTable {
             #[cfg(test)]
             query_entries_visited: Default::default(),
             tags: self.tags,
+            resource_policy: self.resource_policy,
+            policy_revision: self.policy_revision,
             ttl_attribute: self.ttl_attribute,
             pitr_enabled: self.pitr_enabled,
             stream_records: Vec::new(),
@@ -1920,6 +2046,8 @@ pub(crate) fn migration_table(
         "def",
         "persist_id",
         "tags",
+        "resource_policy",
+        "policy_revision",
         "ttl_attribute",
         "pitr_enabled",
         "stream_seq",
@@ -1944,6 +2072,12 @@ pub(crate) fn migration_table(
         "creation_date",
         "status",
         "replicas",
+        "replica_members",
+        "replication_unauthorized",
+        "settings_replication_mode",
+        "global_table_source_arn",
+        "disassociation_protection_enabled",
+        "last_replica_source_time",
     ];
     let definition = object
         .get("def")

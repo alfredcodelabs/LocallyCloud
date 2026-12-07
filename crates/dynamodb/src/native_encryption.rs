@@ -183,6 +183,14 @@ pub(crate) async fn prepare(
     body: &mut Value,
 ) -> Result<Prepared, DdbError> {
     let mut prepared = Prepared::default();
+    if operation == "CreateTable" && body.get("GlobalTableSourceArn").is_some() {
+        if body.get("SSESpecification").is_some() {
+            return Err(DdbError::UnsupportedOperation(
+                "SSESpecification on native multi-account replicas is not supported".into(),
+            ));
+        }
+        return Ok(prepared);
+    }
     if operation == "CreateTable" {
         let Some(selected) = selector(body)?.map(str::to_owned) else {
             return Ok(prepared);
