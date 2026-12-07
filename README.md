@@ -24,10 +24,10 @@ for your architecture, then install it with your package manager:
 
 ```sh
 # Debian 13 / Ubuntu 24.04 or 26.04 (example: amd64)
-sudo apt install ./locallycloud_0.1.5-1_amd64.deb
+sudo apt install ./locallycloud_VERSION-1_amd64.deb
 
 # Arch Linux (example: x86_64)
-sudo pacman -U ./locallycloud-0.1.5-1-x86_64.pkg.tar.zst
+sudo pacman -U ./locallycloud-VERSION-1-x86_64.pkg.tar.zst
 ```
 
 Use the filename you downloaded. **Run LocallyCloud as your regular user, without
@@ -62,13 +62,12 @@ For an installed Debian, Arch, or user-only executable, run `locallycloud` inste
 In another terminal:
 
 ```sh
-localcloud_ca_file="${LOCALLYCLOUD_STATE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/state.sqlite3}.ca.pem"
-curl --cacert "$localcloud_ca_file" -fsS https://aws.localhost:4566/_locallycloud/health
+curl -fsS http://localhost:4566/_locallycloud/health
 ```
 
-The default AWS endpoint is `https://aws.localhost:4566`. Open the dashboard at [https://aws.localhost:4566/_locallycloud/ui](https://aws.localhost:4566/_locallycloud/ui), or inspect registered services at `https://aws.localhost:4566/_locallycloud/status`.
+Open the dashboard at [http://localhost:4566/_locallycloud/ui](http://localhost:4566/_locallycloud/ui), or inspect registered services at `http://localhost:4566/_locallycloud/status`.
 
-The server generates its local CA automatically and prints the public CA file path. Trust that CA in your browser to open the dashboard. See [HTTPS setup](docs/SETUP.md#https-for-aws-clients) for SDK trust and DNS troubleshooting.
+For HTTPS, trust the generated local CA once. See [HTTPS setup](docs/SETUP.md#https-for-aws-clients).
 
 ### 3. Configure the AWS profile once
 
@@ -78,8 +77,7 @@ In that second terminal, save local test credentials, the region, and the endpoi
 aws configure set aws_access_key_id test --profile locallycloud
 aws configure set aws_secret_access_key test --profile locallycloud
 aws configure set region us-east-1 --profile locallycloud
-aws configure set endpoint_url https://aws.localhost:4566 --profile locallycloud
-aws configure set ca_bundle "$localcloud_ca_file" --profile locallycloud
+aws configure set endpoint_url http://localhost:4566 --profile locallycloud
 aws --profile locallycloud sts get-caller-identity
 ```
 

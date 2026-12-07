@@ -22,7 +22,7 @@ From the repository root, with these dependencies installed:
 - AWS CLI v2 for the usage examples, or an AWS SDK for your application.
 
 ```sh
-cargo build --release --locked -p locallycloud
+cargo build --release --locked -p locallycloud -j 2
 ```
 
 The executable is `target/release/locallycloud`. Continue with [Quick start](../README.md#quick-start).
@@ -34,7 +34,7 @@ Choose `amd64` or `arm64` from [GitHub Releases](https://github.com/alfredcodela
 and glibc baseline](PLATFORMS.md#support-levels). Install the downloaded file:
 
 ```sh
-sudo apt install ./locallycloud_0.1.5-1_amd64.deb
+sudo apt install ./locallycloud_VERSION-1_amd64.deb
 ```
 
 The package bundles SQLite and resolves system dependencies through `apt`. Rust is
@@ -45,7 +45,7 @@ not required. For compute, check the [optional runtime requirements](#optional-r
 When a tagged release is available, download its `.pkg.tar.zst` for Arch Linux `x86_64`:
 
 ```sh
-sudo pacman -U ./locallycloud-0.1.5-1-x86_64.pkg.tar.zst
+sudo pacman -U ./locallycloud-VERSION-1-x86_64.pkg.tar.zst
 ```
 
 Arch uses SQLite from its repositories. For Arch Linux ARM, build with `makepkg`
@@ -91,7 +91,7 @@ Alternatively, on a supported Debian or Ubuntu host with the required system lib
 
 ```sh
 mkdir -p "$HOME/.local/opt/locallycloud" "$HOME/.local/bin"
-dpkg-deb --extract ./locallycloud_0.1.5-1_amd64.deb "$HOME/.local/opt/locallycloud"
+dpkg-deb --extract ./locallycloud_VERSION-1_amd64.deb "$HOME/.local/opt/locallycloud"
 ln -s "$HOME/.local/opt/locallycloud/usr/bin/locallycloud" "$HOME/.local/bin/locallycloud"
 export PATH="$HOME/.local/bin:$PATH"
 ```
@@ -415,7 +415,7 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_MAX_REQUEST_BODY_BYTES` | Maximum buffered request body size in bytes. ECR layer uploads stream to disk; see [ECR upload limits](SERVICES.md#ecr-authorization-and-upload-limits) | `134217728` (128 MiB) |
 | `LOCALLYCLOUD_SHUTDOWN_GRACE_PERIOD_SECS` | Seconds to finish in-flight requests on shutdown | `5` |
 | `LOCALLYCLOUD_TLS_HOSTNAME`, `LOCALLYCLOUD_TLS_CERT_PATH`, `LOCALLYCLOUD_TLS_KEY_PATH` | Override automatic HTTPS with a DNS hostname, PEM certificate and PKCS#8 key. Set all three or none | Automatic local CA and `aws.localhost` certificate |
-| `LOCALLYCLOUD_ALLOW_HTTP` | Also accept plaintext HTTP. Explicit compatibility mode; IAM observes it as insecure transport | `false` |
+| `LOCALLYCLOUD_ALLOW_HTTP` | Accept HTTP alongside HTTPS; IAM observes HTTP as insecure transport | `true` |
 | `LOCALLYCLOUD_ROUTE53_DNS_BIND` | Address for the Route 53 DNS server, for example `127.0.0.1:5353`. An invalid or busy address stops startup | Disabled |
 | `LOCALLYCLOUD_RDS_DATA_DIR` | Absolute directory for local RDS databases | `${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/rds` |
 | `LOCALLYCLOUD_EC2_IMAGE_ROOTFS` | Root filesystem directory for the `ami-locallycloud-http` image; required to run EC2 instances | None |
@@ -455,7 +455,8 @@ For scaled concurrency and retry experiments, see the [throttling guide](THROTTL
 
 ### HTTPS for AWS clients
 
-HTTPS is enabled by default at `https://aws.localhost:4566`. The server creates a
+HTTP and HTTPS share port 4566 by default. HTTP works directly at
+`http://localhost:4566`; HTTPS at `https://aws.localhost:4566` requires trusting the CA. The server creates a
 local CA automatically and stores its private key encrypted in the state database.
 The public CA is exported alongside the database as `<state-db>.ca.pem`; startup
 logs print its path. The CA survives restarts with the same database and master key.
@@ -493,11 +494,9 @@ if DNS fails. Some Linux resolvers already map `.localhost` to loopback; others 
 local resolver configuration. `/etc/hosts` supports exact names, not wildcards, so
 it is unsuitable for arbitrary S3 bucket names. Guest DNS is handled internally.
 
-Set `LOCALLYCLOUD_ALLOW_HTTP=true` only for HTTP compatibility. It adds HTTP on
-the same port; a policy denying `aws:SecureTransport=false` still rejects those
-requests. By default, HTTP connections are closed rather than redirected, preserving
-SigV4 and the real transport semantics. The advertised endpoint stays HTTPS unless
-an HTTP endpoint override is explicitly supplied in compatibility mode.
+Set `LOCALLYCLOUD_ALLOW_HTTP=false` for HTTPS only; HTTP connections then close
+without redirection. Strict IAM still enforces policies denying
+`aws:SecureTransport=false` according to the actual transport.
 
 To provide your own identity, set `LOCALLYCLOUD_TLS_HOSTNAME`,
 `LOCALLYCLOUD_TLS_CERT_PATH` and `LOCALLYCLOUD_TLS_KEY_PATH` together. Use a PEM

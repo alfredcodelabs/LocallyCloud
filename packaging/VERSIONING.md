@@ -49,6 +49,28 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.1.6 release
+
+Proposed tag: `v0.1.6`; packaging revision: 1.
+
+- API Gateway Lambda authorizers through CloudFormation, regional local invocation
+  URLs and HTTP/HTTPS on one port; see [API Gateway](../docs/SERVICES.md#api-gateway-endpoints-and-custom-domains).
+- Cross-account IAM/STS, KMS, secrets and API/Lambda integrations; native DynamoDB
+  customer-managed keys and owned-key multi-account MREC global tables.
+- [Lambda runtimes](../docs/LAMBDA.md) add Node.js 26 and Python 3.15; lifecycle
+  events and provisioned SQS FIFO mappings extend event-source support.
+- S3 bucket default storage classes and multipart part reads/events, Athena DuckDB
+  workgroups and IAM workload identity management. Workload credential issuance
+  remains unsupported.
+- Debian MSRV Clippy fixes in IAM, EventBridge and Athena; CI reports lint and
+  tests separately. Both dependency graphs pin `serde_json` 1.0.157 for
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
+Local checks passed: 2,599 workspace tests (five pre-existing ignored), Rust 1.95
+Clippy, dependency audits, the 0.1.5 upgrade probe and Ubuntu 24.04 OCI/restart checks.
+Before tagging, require the full CI packaging/install matrix on the final commit
+for both architectures. See [release gates](#publish-a-release).
+
 ## 0.1.5 release
 
 Proposed tag: `v0.1.5`; packaging revision: 1. Publish after the candidate checks

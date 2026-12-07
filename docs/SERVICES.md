@@ -2,7 +2,7 @@
 
 [← README](../README.md) · [Setup](SETUP.md) · [Lambda](LAMBDA.md) · [SES](SES.md) · [Threat modeling](THREAT_MODELING.md) · [Platforms](PLATFORMS.md) · [Throttling](THROTTLING.md) · [FAQ](FAQ.md)
 
-[📦 Service catalog](#available-services) · [🔌 Compatibility](#tool-compatibility) · [⚡ Compute limits](#compute-and-networking-limits) · [💾 Persistence](#persistence-and-limits)
+[📦 Service catalog](#available-services) · [🔌 Compatibility](#tool-compatibility) · [Multiple accounts](#multiple-accounts) · [⚡ Compute limits](#compute-and-networking-limits) · [💾 Persistence](#persistence-and-limits)
 
 > [!NOTE]
 > Services implement subsets of AWS operations. Check `/_locallycloud/status` for
@@ -89,11 +89,48 @@ service-principal delivery requires a matching resource grant. KMS key policies 
 grant the caller or delegate to IAM. An identity policy alone does not override an
 explicit key policy that excludes the caller.
 Lambda resource policies are scoped to the function, version or alias ARN; existing
-unqualified policies are preserved. Cross-account Lambda references, deleting an
-individual version and unsupported permission restrictions return explicit errors.
+unqualified policies are preserved. Deleting an individual version and unsupported
+permission restrictions return explicit errors.
 They do not fall back to the unqualified function or silently widen a grant.
 Tags apply to an unqualified function ARN. Qualified tag mutations return an
 invalid-parameter error; listing tags through a version or alias ARN is unsupported.
+
+### Multiple accounts
+
+Use one instance and state database for shared, product and payments accounts.
+Credentials identify the caller's account; the server's default account does not
+override it. Enable `LOCALLYCLOUD_IAM_ENFORCEMENT=strict` to enforce policies.
+
+Stop the server, then provision each account with its own credential pair, keeping
+the same `LOCALLYCLOUD_STATE_DB` and `LOCALLYCLOUD_KMS_MASTER_KEY`:
+
+```sh
+LOCALLYCLOUD_ACCOUNT_ID=111111111111 \
+LOCALLYCLOUD_BOOTSTRAP_ACCESS_KEY_ID="$SHARED_ACCESS_KEY_ID" \
+LOCALLYCLOUD_BOOTSTRAP_SECRET_ACCESS_KEY="$SHARED_SECRET_ACCESS_KEY" \
+locallycloud account bootstrap
+```
+
+Repeat for product and payments with different account IDs and keys, following the
+[credential format](SETUP.md#strict-iam-credentials). Start the server with shared's
+account ID and bootstrap credentials. Configure one AWS profile or IaC provider
+alias per account, all using the same endpoint. Each stack manages its own account.
+
+| Access pattern | Required grants |
+| --- | --- |
+| Assume a role in another account | Caller identity permits `sts:AssumeRole`; target role trusts the caller. |
+| Read another account's S3 object or secret | Caller identity and resource policy allow access; SSE-KMS also requires key permissions. |
+| Use a shared KMS key | Caller identity and key policy allow the supported operation. |
+| Shared API Gateway invokes a product/payments Lambda | Target function permits `apigateway.amazonaws.com`, with the shared API's `SourceArn` and `SourceAccount`. |
+
+Use full ARNs for shared keys, secrets and Lambda functions; short names stay in
+the caller's account. Explicit denies override allows. For SSM, assume a role in
+the parameter's account; direct Advanced-parameter/RAM sharing is unsupported.
+
+Native DynamoDB multi-account MREC global tables use a local replica in each
+account and Region, with table resource-policy grants for replication. Each member
+needs a distinct account and Region. This path supports AWS-owned keys only;
+customer-managed encryption and direct reads by a foreign table ARN are unsupported.
 
 ### EventBridge authorization
 
@@ -318,8 +355,9 @@ Use the dashboard's stage link, or these local URL formats:
 | REST | `https://aws.localhost:4566/restapis/<api-id>/<stage>/_user_request_/<path>` |
 | HTTP | `https://aws.localhost:4566/execute-api/<api-id>/<stage>/<path>`; use literal `$default` for the default stage |
 
-API IDs resolve in the instance account and owning region. AWS-shaped `ApiEndpoint`
-metadata is not a local connection address.
+`ApiEndpoint` returns local URLs such as
+`http://<api-id>.execute-api.us-east-1.amazonaws.localhost:4566`.
+API IDs resolve in their owning account and region.
 HTTP proxy integrations preserve the backend's status, headers and body, including
 redirect responses; API Gateway does not fetch the redirect target. HTTP integrations
 generate `Content-Length` from the final outbound body, including mapped REST payloads.
@@ -340,8 +378,9 @@ Presigned requests validate the original URI, headers, body and expiration.
 Authorization composes the deployed
 REST resource policy with supported identity policies, boundaries and session
 policies. Lambda events and mapping templates receive the authenticated IAM/STS
-identity, including the exact assumed-role session ARN. This support is limited
-to the same account. HTTP APIs use identity policies without REST resource policies.
+identity, including the exact assumed-role session ARN. Cross-account REST IAM
+invocation requires both identity and API resource-policy grants. HTTP APIs use
+identity policies without REST resource policies.
 HTTP `$default` routes use `api-id/stage/$default` for IAM; named routes use the
 actual HTTP method and request path. Lambda payload 2.0 receives the verified caller
 in `requestContext.authorizer.iam`; payload 1.0 uses `requestContext.identity`.
@@ -379,8 +418,8 @@ For REGIONAL REST or HTTP custom domains:
 1. Import a valid RSA certificate and its unencrypted PKCS#8 private key into ACM
    in the API's region.
 2. Create the domain and base-path/API mapping through the CLI, CloudFormation or
-   supported SAM `HttpApi.Domain` configuration. HTTPS uses the configured port;
-   plain HTTP requires `LOCALLYCLOUD_ALLOW_HTTP=true`.
+   supported SAM `HttpApi.Domain` configuration. HTTP and HTTPS use the configured
+   port; see [transport settings](SETUP.md#https-for-aws-clients).
 3. Create a Route 53 Alias A/AAAA record using the domain's regional target and hosted-zone ID.
    Set `LOCALLYCLOUD_ROUTE53_DNS_BIND=127.0.0.1:1053` and configure your OS resolver
    to send only the development domain to that endpoint.

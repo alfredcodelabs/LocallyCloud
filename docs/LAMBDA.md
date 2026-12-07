@@ -51,13 +51,14 @@ extra copy, and delete old mirrors only while LocallyCloud is stopped.
 | Go | `locallycloud runtime install provided.al2023` | Linux executable named `bootstrap`, built with `aws-lambda-go`; SDK dependencies are compiled into it. |
 
 The table lists the workflows that have been tested. Packs can also be installed for
-the other supported runtimes: `nodejs20.x`, `nodejs22.x`, `nodejs24.x`,
-`python3.11` to `python3.14`, `ruby3.3`, `ruby3.4`, `ruby4.0`, `dotnet8`,
+the other supported runtimes: `nodejs20.x`, `nodejs22.x`, `nodejs24.x`, `nodejs26.x`,
+`python3.11` to `python3.15`, `ruby3.3`, `ruby3.4`, `ruby4.0`, `dotnet8`,
 `dotnet10`, `provided.al2` and `provided.al2023`. Java and deprecated runtimes such as `go1.x` are not supported.
 
 Choose the runtime declared by your function. Native extensions and custom
 executables must match the host CPU; setting Lambda's architecture does not
 emulate another CPU. Deploy code and layers through the usual Lambda APIs.
+Function `Timeout` accepts 1–1,800 seconds; the default is 3 seconds.
 
 Guests receive a private Runtime API and an executor-scoped HTTPS callback CA;
 host certificate trust is unchanged. Custom CA paths must be absolute guest
