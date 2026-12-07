@@ -39,6 +39,25 @@ pub(crate) enum ProducerScope {
     #[default]
     Untrusted,
     S3,
+    Lambda,
+}
+
+impl ProducerScope {
+    pub(crate) fn service(self) -> &'static str {
+        match self {
+            Self::Untrusted => "",
+            Self::S3 => "s3",
+            Self::Lambda => "lambda",
+        }
+    }
+
+    pub(crate) fn source(self) -> &'static str {
+        match self {
+            Self::Untrusted => "",
+            Self::S3 => "aws.s3",
+            Self::Lambda => "aws.lambda",
+        }
+    }
 }
 
 pub(crate) fn event_entries(body: &Value) -> Result<&[Value], EventsError> {
@@ -1204,7 +1223,7 @@ impl EventsService {
         for entry in entries {
             let source = entry.get("Source").and_then(Value::as_str).unwrap_or("");
             if source.starts_with("aws.")
-                && !(matches!(producer, ProducerScope::S3) && source == "aws.s3")
+                && !(source == producer.source() && !matches!(producer, ProducerScope::Untrusted))
                 && !(partner && source.starts_with("aws.partner/"))
             {
                 failed += 1;

@@ -106,7 +106,7 @@ pub fn create_function_with_image(
         )
     };
 
-    let timeout = u32_field(input, "Timeout").unwrap_or(DEFAULT_TIMEOUT_SECS);
+    let timeout = timeout_field(input)?.unwrap_or(DEFAULT_TIMEOUT_SECS);
     let memory_size = u32_field(input, "MemorySize").unwrap_or(DEFAULT_MEMORY_MB);
     let ephemeral_storage = input
         .get("EphemeralStorage")
@@ -714,7 +714,7 @@ pub fn update_function_configuration(
             )));
         }
     }
-    let timeout = u32_field(input, "Timeout");
+    let timeout = timeout_field(input)?;
     if let Some(t) = timeout {
         validate_range("Timeout", t, MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS)?;
     }
@@ -1641,6 +1641,21 @@ fn require_str<'a>(input: &'a Value, field: &str) -> Result<&'a str, LambdaError
         .ok_or_else(|| LambdaError::InvalidParameterValue(format!("{field} is required")))
 }
 
+fn timeout_field(input: &Value) -> Result<Option<u32>, LambdaError> {
+    let Some(value) = input.get("Timeout") else {
+        return Ok(None);
+    };
+    let timeout = value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            LambdaError::InvalidParameterValue(format!(
+                "Timeout must be an integer between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"
+            ))
+        })?;
+    Ok(Some(timeout))
+}
+
 fn u32_field(input: &Value, field: &str) -> Option<u32> {
     input.get(field).and_then(Value::as_u64).map(|v| v as u32)
 }
@@ -1757,6 +1772,89 @@ mod tests {
             "Code": { "ImageUri": "000000000000.dkr.ecr.us-east-1.amazonaws.com/app:v1" },
             "ImageConfig": { "Command": ["app.override"], "WorkingDirectory": "/var/task" }
         })
+    }
+
+    #[test]
+    fn on_demand_timeout_bounds_apply_to_create_and_update_without_partial_mutation() {
+        // https://aws.amazon.com/about-aws/whats-new/2026/11/aws-lambda-30-minute-ondemand-event-functions/
+        let store = FunctionStore::new();
+        let (region, account) = ("us-east-1", "000000000000");
+        for seconds in [1, 900, 901, 1800] {
+            let name = format!("timeout-{seconds}");
+            let mut input = create_input(&name);
+            input["Timeout"] = serde_json::json!(seconds);
+            let (_, body) = create_function(&store, region, account, &input, None).unwrap();
+            assert_eq!(body.unwrap()["Timeout"], seconds);
+            let (_, body) = update_function_configuration(
+                &store,
+                region,
+                account,
+                &name,
+                &serde_json::json!({"Timeout":1800}),
+                None,
+            )
+            .unwrap();
+            assert_eq!(body.unwrap()["Timeout"], 1800);
+        }
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!(1801),
+            serde_json::json!(5400),
+            serde_json::json!(4294969096_u64),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("1800"),
+            serde_json::Value::Null,
+        ] {
+            let mut input = create_input("invalid-timeout");
+            input["Timeout"] = invalid.clone();
+            assert!(matches!(
+                create_function(&store, region, account, &input, None),
+                Err(LambdaError::InvalidParameterValue(_))
+            ));
+            assert!(get_function(&store, region, account, "invalid-timeout").is_err());
+            assert!(matches!(
+                update_function_configuration(
+                    &store,
+                    region,
+                    account,
+                    "timeout-1",
+                    &serde_json::json!({"Timeout":invalid,"Description":"must not persist"}),
+                    None,
+                ),
+                Err(LambdaError::InvalidParameterValue(_))
+            ));
+            let (_, body) = get_function(&store, region, account, "timeout-1").unwrap();
+            let body = body.unwrap();
+            assert_eq!(body["Configuration"]["Timeout"], 1800);
+            assert_eq!(body["Configuration"]["Description"], "");
+        }
+    }
+
+    #[test]
+    fn python315_create_and_upgrade_preserve_code() {
+        // https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html
+        let store = FunctionStore::new();
+        let (region, account) = ("us-east-1", "000000000000");
+        let mut input = create_input("python315");
+        input["Runtime"] = serde_json::json!("python3.15");
+        let (_, body) = create_function(&store, region, account, &input, None).unwrap();
+        assert_eq!(body.unwrap()["Runtime"], "python3.15");
+        input["FunctionName"] = serde_json::json!("python-upgrade");
+        input["Runtime"] = serde_json::json!("python3.14");
+        let (_, before) = create_function(&store, region, account, &input, None).unwrap();
+        let (_, after) = update_function_configuration(
+            &store,
+            region,
+            account,
+            "python-upgrade",
+            &serde_json::json!({"Runtime":"python3.15"}),
+            None,
+        )
+        .unwrap();
+        let after = after.unwrap();
+        assert_eq!(after["Runtime"], "python3.15");
+        assert_eq!(after["CodeSha256"], before.unwrap()["CodeSha256"]);
     }
 
     #[test]

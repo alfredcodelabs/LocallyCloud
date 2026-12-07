@@ -3168,6 +3168,7 @@ dependencies = [
  "locallycloud-core",
  "locallycloud-dynamodb",
  "locallycloud-ec2",
+ "locallycloud-eventbridge",
  "locallycloud-iam-sts",
  "locallycloud-kinesis",
  "locallycloud-sqs",

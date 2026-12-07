@@ -1,4 +1,5 @@
 //! Durable control-plane entities; runtime processes and network leases are never stored.
+use crate::service::function_state_events::{self, StateEvent};
 use crate::{
     error::LambdaError,
     model::{FunctionKey, FunctionStore, LayerKey, LayerStore},
@@ -22,6 +23,7 @@ impl LambdaPersistence {
     }
     pub(crate) fn with_cipher(db: Arc<StateDb>, cipher: StateCipher) -> Result<Self, LambdaError> {
         db.connection().map_err(state_error)?.execute_batch("CREATE TABLE IF NOT EXISTS lambda_entities(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(account,region,kind,name));").map_err(state_error)?;
+        function_state_events::initialize(&db.connection().map_err(state_error)?)?;
         Ok(Self { db, cipher })
     }
     pub fn restore(
@@ -101,6 +103,7 @@ impl LambdaPersistence {
         self.db.connection().map_err(state_error)?.execute("INSERT INTO lambda_entities(account,region,kind,name,payload) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET payload=excluded.payload",params![account,region,kind,name,payload]).map_err(state_error)?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn commit_function(
         &self,
         original: &FunctionStore,
@@ -109,13 +112,35 @@ impl LambdaPersistence {
         region: &str,
         name: &str,
     ) -> Result<(), LambdaError> {
+        self.commit_function_with_events(original, staged, account, region, name, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_function_with_events(
+        &self,
+        original: &FunctionStore,
+        staged: &FunctionStore,
+        account: &str,
+        region: &str,
+        name: &str,
+        events: &[StateEvent],
+    ) -> Result<(), LambdaError> {
         let key = FunctionKey {
             account_id: account.into(),
             region: region.into(),
             name: name.into(),
         };
         if let Some(record) = staged.records.get(&key) {
-            self.save(account, region, "function", name, record.value())?;
+            let plain = Zeroizing::new(serde_json::to_vec(record.value()).map_err(state_error)?);
+            let payload = self
+                .cipher
+                .seal(&["lambda", account, region, "function", name], &plain)
+                .map_err(state_error)?;
+            let mut connection = self.db.connection().map_err(state_error)?;
+            let transaction = connection.transaction().map_err(state_error)?;
+            transaction.execute("INSERT INTO lambda_entities(account,region,kind,name,payload) VALUES(?1,?2,'function',?3,?4) ON CONFLICT(account,region,kind,name) DO UPDATE SET payload=excluded.payload", params![account,region,name,payload]).map_err(state_error)?;
+            function_state_events::enqueue(&transaction, &self.cipher, events)?;
+            transaction.commit().map_err(state_error)?;
             original.records.insert(key, record.clone());
         } else {
             return Err(state_error("staged function unexpectedly missing"));
@@ -149,8 +174,31 @@ impl LambdaPersistence {
         region: &str,
         name: &str,
     ) -> Result<(), LambdaError> {
-        self.db.connection().map_err(state_error)?.execute("DELETE FROM lambda_entities WHERE account=?1 AND region=?2 AND kind='function' AND name=?3",params![account,region,name]).map_err(state_error)?;
+        let mut connection = self.db.connection().map_err(state_error)?;
+        let transaction = connection.transaction().map_err(state_error)?;
+        let payload: Vec<u8> = transaction.query_row("SELECT payload FROM lambda_entities WHERE account=?1 AND region=?2 AND kind='function' AND name=?3", params![account,region,name], |row| row.get(0)).map_err(state_error)?;
+        let plain = self
+            .cipher
+            .open(&["lambda", account, region, "function", name], &payload)
+            .map_err(state_error)?;
+        #[derive(serde::Deserialize)]
+        struct DeletedRecord {
+            latest: crate::model::LambdaFunction,
+        }
+        let record: DeletedRecord = decode(&plain)?;
+        let events = StateEvent::deleted(account, region, &record.latest.to_configuration_json());
+        function_state_events::enqueue(&transaction, &self.cipher, &events)?;
+        transaction.execute("DELETE FROM lambda_entities WHERE account=?1 AND region=?2 AND kind='function' AND name=?3",params![account,region,name]).map_err(state_error)?;
+        transaction.commit().map_err(state_error)?;
         Ok(())
+    }
+
+    pub(crate) fn next_state_event(&self) -> Result<Option<StateEvent>, LambdaError> {
+        function_state_events::oldest(&self.db.connection().map_err(state_error)?, &self.cipher)
+    }
+
+    pub(crate) fn acknowledge_state_event(&self, id: &str) -> Result<(), LambdaError> {
+        function_state_events::remove(&self.db.connection().map_err(state_error)?, id)
     }
 }
 fn decode<T: DeserializeOwned>(plain: &[u8]) -> Result<T, LambdaError> {

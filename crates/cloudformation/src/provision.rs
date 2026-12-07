@@ -36,6 +36,8 @@ mod glue_tests;
 mod kinesis;
 #[cfg(test)]
 mod kms_rotation_tests;
+#[cfg(test)]
+mod lambda_esm_tests;
 mod monitoring;
 mod replacement;
 pub(crate) use replacement::defers_replacement;
@@ -4789,8 +4791,10 @@ impl Provisioner {
             .get("MaximumBatchingWindowInSeconds")
             .cloned()
             .unwrap_or(json!(0));
-        if props.get("ScalingConfig").is_some() || previous.get("ScalingConfig").is_some() {
-            body["ScalingConfig"] = props.get("ScalingConfig").cloned().unwrap_or(json!({}));
+        for field in ["ScalingConfig", "ProvisionedPollerConfig"] {
+            if props.get(field).is_some() || previous.get(field).is_some() {
+                body[field] = props.get(field).cloned().unwrap_or(json!({}));
+            }
         }
         self.call_json(
             "lambda",
@@ -6937,6 +6941,11 @@ fn sqs_queue_policy_document(logical_id: &str, props: &Value) -> Result<String, 
         })
 }
 
+const SQS_MIN_POLLERS: u64 = 2;
+const SQS_MAX_MINIMUM_POLLERS: u64 = 200;
+const SQS_MAX_POLLERS: u64 = 10_000;
+const SQS_DEFAULT_MAX_POLLERS: u64 = 200;
+
 fn validate_lambda_event_source_mapping(logical_id: &str, props: &Value) -> Result<(), CfnError> {
     ensure_known_properties(
         logical_id,
@@ -6950,6 +6959,7 @@ fn validate_lambda_event_source_mapping(logical_id: &str, props: &Value) -> Resu
             "FunctionResponseTypes",
             "StartingPosition",
             "ScalingConfig",
+            "ProvisionedPollerConfig",
             "MaximumBatchingWindowInSeconds",
         ],
     )?;
@@ -6968,8 +6978,50 @@ fn validate_lambda_event_source_mapping(logical_id: &str, props: &Value) -> Resu
             "AWS::Lambda::EventSourceMapping resource {logical_id} has unsupported EventSourceArn"
         )));
     };
+    let provisioned = if let Some(config) = props.get("ProvisionedPollerConfig") {
+        let invalid = || {
+            CfnError::Validation(format!(
+                "Invalid SQS ProvisionedPollerConfig for {logical_id}"
+            ))
+        };
+        let object = config
+            .as_object()
+            .filter(|_| source_type == "sqs")
+            .ok_or_else(invalid)?;
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "MinimumPollers" | "MaximumPollers"))
+        {
+            return Err(invalid());
+        }
+        if object.is_empty() {
+            false
+        } else {
+            let parse = |field: &str, default: u64, maximum: u64| {
+                object
+                    .get(field)
+                    .map(Value::as_u64)
+                    .unwrap_or(Some(default))
+                    .filter(|value| (SQS_MIN_POLLERS..=maximum).contains(value))
+                    .ok_or_else(invalid)
+            };
+            let minimum = parse("MinimumPollers", SQS_MIN_POLLERS, SQS_MAX_MINIMUM_POLLERS)?;
+            let maximum = parse("MaximumPollers", SQS_DEFAULT_MAX_POLLERS, SQS_MAX_POLLERS)?;
+            if minimum > maximum {
+                return Err(invalid());
+            }
+            true
+        }
+    } else {
+        false
+    };
+    if provisioned && props.pointer("/ScalingConfig/MaximumConcurrency").is_some() {
+        return Err(CfnError::Validation(format!(
+            "ScalingConfig and ProvisionedPollerConfig cannot be used together for {logical_id}"
+        )));
+    }
     if let Some(batch_size) = props.get("BatchSize") {
-        let max = if source_type == "sqs" && source.ends_with(".fifo") {
+        let max = if source_type == "sqs" && source.ends_with(".fifo") && !provisioned {
             10
         } else {
             10_000
@@ -7004,6 +7056,7 @@ fn validate_lambda_event_source_mapping(logical_id: &str, props: &Value) -> Resu
         .map(|value| value.as_u64().filter(|window| *window <= 300))
         .unwrap_or(Some(0));
     if window.is_none()
+        || (source_type == "sqs" && source.ends_with(".fifo") && !provisioned && window != Some(0))
         || (source_type == "sqs"
             && props
                 .get("BatchSize")
@@ -7072,6 +7125,7 @@ fn lambda_event_source_mapping_create_body(props: &Value) -> Value {
             ("FunctionResponseTypes", "FunctionResponseTypes"),
             ("StartingPosition", "StartingPosition"),
             ("ScalingConfig", "ScalingConfig"),
+            ("ProvisionedPollerConfig", "ProvisionedPollerConfig"),
             (
                 "MaximumBatchingWindowInSeconds",
                 "MaximumBatchingWindowInSeconds",

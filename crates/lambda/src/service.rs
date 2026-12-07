@@ -5,6 +5,7 @@ mod durability;
 #[cfg(test)]
 mod event_invoke_tests;
 mod event_sources;
+pub(crate) mod function_state_events;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -45,9 +46,10 @@ use crate::control_plane::{
 };
 use crate::error::LambdaError;
 use crate::esm::{
-    create_mapping, parse_batching_window, parse_scaling_config, run_workers,
-    update_response_types, validate_batch_configuration, validate_batch_size, BatchSource,
-    DynamoDbBatchSource, EsmStore, KinesisBatchSource, SourceType, SqsBatchSource,
+    create_mapping, parse_batching_window, parse_provisioned_poller_config, parse_scaling_config,
+    run_workers, update_response_types, validate_batch_configuration, validate_batch_size,
+    validate_polling_configuration, BatchSource, DynamoDbBatchSource, EsmStore, KinesisBatchSource,
+    SourceType, SqsBatchSource,
 };
 use crate::executor::{DestinationRouter, Executor};
 use crate::model::{function_arn, resolve_function_name, FunctionStore, LayerStore, VpcConfig};
@@ -72,6 +74,7 @@ pub struct LambdaHandler {
     esm_gate: Arc<tokio::sync::Mutex<()>>,
     persistence: Mutex<Option<Arc<crate::persistence::LambdaPersistence>>>,
     metadata_gate: Arc<tokio::sync::Mutex<()>>,
+    state_events: Arc<function_state_events::StateEventWorker>,
 }
 
 struct EsmWorker {
@@ -134,6 +137,7 @@ impl LambdaHandler {
             esm_gate: Arc::new(tokio::sync::Mutex::new(())),
             persistence: Mutex::new(None),
             metadata_gate: Arc::new(tokio::sync::Mutex::new(())),
+            state_events: Arc::new(function_state_events::StateEventWorker::default()),
         }
     }
 
@@ -162,6 +166,10 @@ impl LambdaHandler {
 
     /// Resume configured workers only after sibling handlers have been registered.
     pub fn resume_event_sources(&self) {
+        self.state_events.kick(
+            self.persistence.lock().unwrap().clone(),
+            self.registry.clone(),
+        );
         let controller = self.esm_controller();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -184,6 +192,14 @@ impl LambdaHandler {
                 );
             }
         });
+    }
+
+    pub fn set_state_events_delivery_timeout(&self, timeout: Duration) {
+        self.state_events.set_delivery_timeout(timeout);
+    }
+
+    pub fn set_state_events_retry_interval(&self, interval: Duration) {
+        self.state_events.set_retry_interval(interval);
     }
 
     /// Inject the EC2 control plane used to validate Lambda VPC selections.
@@ -1034,16 +1050,33 @@ impl LambdaHandler {
                                     &input,
                                     existing.maximum_batching_window_in_seconds,
                                 )?;
+                                let provisioned_update =
+                                    parse_provisioned_poller_config(&input, source_type)?;
+                                let provisioned = provisioned_update
+                                    .unwrap_or(existing.provisioned_poller_config);
+                                let maximum_concurrency =
+                                    parse_scaling_config(&input, source_type)?;
+                                let effective_maximum =
+                                    maximum_concurrency.unwrap_or(existing.maximum_concurrency);
+                                validate_polling_configuration(effective_maximum, provisioned)?;
                                 validate_batch_configuration(
                                     source_type,
                                     &existing.event_source_arn,
                                     batch_size.unwrap_or(existing.batch_size),
                                     window,
+                                    provisioned.is_some(),
                                 )?;
-                                let maximum_concurrency =
-                                    parse_scaling_config(&input, source_type)?;
                                 let function_response_types = update_response_types(&input)?;
-                                let enabled = input.get("Enabled").and_then(Value::as_bool);
+                                let enabled = input
+                                    .get("Enabled")
+                                    .map(|value| {
+                                        value.as_bool().ok_or_else(|| {
+                                            LambdaError::InvalidParameterValue(
+                                                "Enabled must be a boolean".into(),
+                                            )
+                                        })
+                                    })
+                                    .transpose()?;
                                 let updated = controller
                                     .esm
                                     .update(&uuid, |e| {
@@ -1053,6 +1086,9 @@ impl LambdaHandler {
                                         e.maximum_batching_window_in_seconds = window;
                                         if let Some(maximum) = maximum_concurrency {
                                             e.maximum_concurrency = maximum;
+                                        }
+                                        if let Some(provisioned) = provisioned_update {
+                                            e.provisioned_poller_config = provisioned;
                                         }
                                         if let Some(types) = function_response_types {
                                             e.function_response_types = types;
@@ -1178,6 +1214,7 @@ impl LambdaHandler {
 impl LambdaHandler {
     /// Stop background polling before draining all execution environments.
     pub async fn shutdown(&self) {
+        self.state_events.shutdown().await;
         let workers = self
             .esm_workers
             .lock()
@@ -1619,7 +1656,8 @@ fn map_internal_lambda_error(error: LambdaError) -> LambdaInternalError {
         | LambdaError::CodeStorageExceeded(_)
         | LambdaError::PolicyLengthExceeded(_)
         | LambdaError::InternalError(_)
-        | LambdaError::NotImplemented(_) => LambdaInternalError::Internal,
+        | LambdaError::NotImplemented(_)
+        | LambdaError::UnsupportedOperation(_) => LambdaInternalError::Internal,
     }
 }
 
@@ -3179,6 +3217,15 @@ mod tests {
         let large_json: serde_json::Value = serde_json::from_slice(&large_body).unwrap();
         assert_eq!(large_json["BatchSize"], 15);
         assert_eq!(large_json["MaximumBatchingWindowInSeconds"], 1);
+        let malformed = handler
+            .handle(request(
+                Method::PUT,
+                &format!("/2015-03-31/event-source-mappings/{uuid}"),
+                r#"{"BatchSize":20,"Enabled":"false"}"#,
+            ))
+            .await;
+        assert_eq!(malformed.status(), 400);
+        assert_eq!(handler.esm.get(&uuid).unwrap().batch_size, 15);
         let upd = handler
             .handle(request(
                 Method::PUT,

@@ -19,6 +19,7 @@ pub const SUPPORTED_RUNTIMES: &[&str] = &[
     "nodejs24.x",
     "nodejs22.x",
     "nodejs20.x",
+    "python3.15",
     "python3.14",
     "python3.13",
     "python3.12",
@@ -41,7 +42,7 @@ pub const DEFAULT_EPHEMERAL_MB: u32 = 512;
 pub const MIN_MEMORY_MB: u32 = 128;
 pub const MAX_MEMORY_MB: u32 = 10240;
 pub const MIN_TIMEOUT_SECS: u32 = 1;
-pub const MAX_TIMEOUT_SECS: u32 = 900;
+pub const MAX_TIMEOUT_SECS: u32 = 1800;
 pub const MIN_EPHEMERAL_MB: u32 = 512;
 pub const MAX_EPHEMERAL_MB: u32 = 10240;
 
@@ -1585,6 +1586,7 @@ mod tests {
         assert!(is_supported_runtime("nodejs26.x"));
         assert!(is_supported_runtime("nodejs24.x"));
         assert!(is_supported_runtime("nodejs22.x"));
+        assert!(is_supported_runtime("python3.15"));
         assert!(is_supported_runtime("python3.14"));
         assert!(is_supported_runtime("provided.al2023"));
         assert!(!is_supported_runtime("go1.x"));

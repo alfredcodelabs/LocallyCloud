@@ -1,0 +1,69 @@
+# AWS 2026 compatibility backlog
+
+Track the selected AWS announcements relevant to locallycloud's serverless stack.
+Recorded December 6, 2026; announcement coverage runs through December 6. Dates
+below are launch announcements, not dates when documentation was refreshed.
+
+## Lambda first
+
+| Announcement | Date | LocallyCloud status |
+| --- | --- | --- |
+| [On-demand timeout up to 30 minutes](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-lambda-30-minute-ondemand-event-functions/) | Nov 19 | Implemented: validation, execution deadlines, cleanup and CloudFormation. |
+| [SQS FIFO batches up to 10,000 in provisioned mode](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-lambda-10K-batch-size-SQSFIFO/) | Nov 20 | Implemented: persisted poller configuration, bounded collection, group ordering, partial failures and CloudFormation/SAM. Ordinary FIFO remains limited to 10 per batch. |
+| [Function state events in EventBridge](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-lambda-function-state-events/) | Nov 20 | Implemented: events after committed mutations, durable delivery and owner-account isolation. |
+| [Node.js 26](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-lambda-nodejs-26/) | Nov 20 | Already implemented before this batch. |
+| [Python 3.15 runtime](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html) | See runtime availability table | Implemented and invoked with the verified official pack (Python 3.15.2 on x86_64). |
+| [EventBridge recursive-loop detection](https://aws.amazon.com/about-aws/whats-new/2026/10/lambda-recursive-loops-eventbridge-custom/) | Oct 14 | Follow-up: native trace propagation and recursion configuration are incomplete. Verify the SDK metadata contract before implementing AWS-compatible lineage. |
+| [Lambda Web Functions](https://aws.amazon.com/about-aws/whats-new/2026/10/aws-lambda-web-functions/) | Oct 12 | Separate execution form: port-listening HTTP server, streaming, concurrency and its own control plane. Existing Function URLs do not implement it. |
+| [Durable execution limits](https://aws.amazon.com/about-aws/whats-new/2026/10/aws-lambda-durable-gen-limit-increase/) | Oct 13 | Requires a real checkpoint/replay engine first. Control-plane metadata persistence is a different feature. |
+| [Managed Instances 90-minute timeout](https://aws.amazon.com/about-aws/whats-new/2026/09/aws-lambda-90-minute-function/) | Sep 9 | Separate backend work; applies to asynchronous/ESM invocations in Managed Instances. Do not apply this limit to ordinary functions. |
+| [Lambda MicroVMs](https://aws.amazon.com/about-aws/whats-new/2026/06/aws-lambda-microvms/) | Jun 22 | Requires an architecture decision: actual VM isolation conflicts with the current rootless OCI/no-KVM runtime. A container must not be advertised as a MicroVM. |
+
+The first batch was checked through signed AWS CLI/HTTP calls, state after restart,
+rejected updates without side effects, real rootless OCI invocations and
+Lambda → EventBridge → SQS delivery. Node.js 26.14.0 loaded diagnostics_channel
+and read DynamoDB. Native FIFO tests cover group ordering, partial failures and
+payload limits. See [Lambda](LAMBDA.md#execution-and-event-sources) for local
+capacity and delivery boundaries. Background work starts lazily and remains bounded.
+
+## S3
+
+| Announcement | Date | Compatibility work to track |
+| --- | --- | --- |
+| [Account regional namespaces](https://aws.amazon.com/blogs/aws/introducing-account-regional-namespaces-for-amazon-s3-general-purpose-buckets/) | Mar 12 | Bucket identity, creation, IAM conditions and multi-account behavior. |
+| [S3 Files](https://aws.amazon.com/about-aws/whats-new/2026/04/amazon-s3-files/) | Apr 7 | Separate filesystem service and compute integration. |
+| [Five additional checksums](https://aws.amazon.com/about-aws/whats-new/2026/04/s3-five-additional-checksum-algorithms/) | Apr 23 | MD5, XXHash3, XXHash64, XXHash128 and SHA-512; validate writes, multipart completion and stored results. |
+| [Replication exclusions and Multi-Region key resolution](https://aws.amazon.com/jp/about-aws/whats-new/2026/11/amazon-s3-replication-exclusions-multi-region-key-resolution/) | Nov 18 | Prefix/tag exclusions and destination-region KMS resolution. |
+| [Higher read request rate](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/) | Nov 20 | AWS throughput guidance; local performance must be measured independently. |
+| [Configurable bucket default class](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-intelligent-tiering-default-storage-class/) | Nov 29 | Implemented in the previous batch, including persistence and CloudFormation. |
+| [GetPart and per-part notifications](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-supports-reading-parts-multipart-uploads/) | Nov 29 | Implemented in the previous batch; retain documented storage-class, legacy-upload and checksum boundaries. |
+| [S3 Tables PutRows](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-tables-direct-streaming-ingestion/) | Nov 29 | Native S3 Tables lifecycle must precede real ingestion and Iceberg commits. |
+
+## DynamoDB
+
+| Announcement | Date | Compatibility work to track |
+| --- | --- | --- |
+| [Multi-account Global Tables](https://aws.amazon.com/about-aws/whats-new/2026/02/dynamodb-gt-multi-account/) | Feb 3 | Replication ownership, resource policies, account isolation and recovery. |
+| [ExtendDB](https://aws.amazon.com/about-aws/whats-new/2026/05/aws-extenddb-dynamodb/) | May 20 | Existing optional adapter; keep native and adapter capabilities explicit. |
+| [Native vector search](https://aws.amazon.com/about-aws/whats-new/2026/08/amazon-dynamodb-vector-search/) | Aug 5 | Real vector indexes, query filtering and data synchronization. |
+| [ABAC for Streams](https://aws.amazon.com/about-aws/whats-new/2026/08/amazon-dynamodb-streams-abac/) | Aug 19 | Stream tags and authorization independent of parent-table tags. |
+| [Filtered S3 export](https://aws.amazon.com/about-aws/whats-new/2026/10/amazon-dynamodb-introduces-filtered-export/) | Oct 1 | Key/filter/projection expressions over full and incremental exports. |
+| [Bulk put items from S3](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-dynamodb-now-supports-bulk-put-items/) | Nov 5 | Load existing tables with per-item conditions and observable job state. |
+
+## Other services used by the stack
+
+| Service and announcement | Date | Compatibility work to track |
+| --- | --- | --- |
+| [API Gateway backend mTLS](https://aws.amazon.com/about-aws/whats-new/2026/09/amazon-api-gateway-mutual-tls-backend/) | Sep 8 | Actual ACM-backed client certificates and backend TLS validation. |
+| [JWT authorizers for REST APIs](https://aws.amazon.com/blogs/compute/securing-rest-apis-with-jwt-authorizers-in-amazon-api-gateway/) | Nov 17 | REST authorizer model, OIDC/JWKS validation, claims and denial paths. |
+| [SNS messages up to 1 MiB](https://aws.amazon.com/about-aws/whats-new/2026/09/amazon-sns-1mib-support/) | Sep 18 | Topic MaximumMessageSize, destination restrictions and fanout bounds. |
+| [Enhanced EventBridge custom buses](https://aws.amazon.com/about-aws/whats-new/2026/09/eventbridge-relaunches-custom-event-buses/) | Sep 24 | New publishing/subscriber contracts, sharing, retention and ordering. |
+| [Step Functions automatic SDK integrations](https://aws.amazon.com/about-aws/whats-new/2026/06/aws-step-functions-integrations/) | Sep 15 | Model discovery plus actual native behavior for supported targets. |
+| [SSM Parameter Store data types](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-ssm-parameter-store-allows-organization-validation-with-new-data-types/) | Nov 5 | Type/tier validation, updates and invalid values without side effects. |
+| [Secrets Manager cross-account replication](https://aws.amazon.com/about-aws/whats-new/2026/11/secrets-manager-cross-account/) | Nov 13 | Replica lifecycle, local KMS ownership, propagation and promotion. |
+| [KMS sharing through RAM](https://aws.amazon.com/about-aws/whats-new/2026/11/kms-key-sharing-resource-access-manager/) | Nov 16 | RAM managed permissions combined with actual key authorization. |
+| [Kinesis queues](https://aws.amazon.com/about-aws/whats-new/2026/11/kinesis-data-streams-queues/) | Nov 17 | Per-record delivery state, acknowledgments, retries and DLQs. |
+
+For the shared/product/payments account layout, prioritize the multi-account
+replication and sharing contracts after the Lambda batch. For client compatibility,
+review S3 checksums, SNS size settings, Parameter Store types and REST JWT authorizers.

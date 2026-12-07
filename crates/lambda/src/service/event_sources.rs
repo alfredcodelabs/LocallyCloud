@@ -180,6 +180,11 @@ impl EsmController {
         let worker_count = match SourceType::from_arn(&mapping.event_source_arn) {
             Some(SourceType::Sqs) => mapping
                 .maximum_concurrency
+                .or_else(|| {
+                    mapping
+                        .provisioned_poller_config
+                        .map(|config| config.maximum_invocations())
+                })
                 .unwrap_or(self.sqs_esm_max_pollers)
                 .min(self.sqs_esm_max_pollers),
             _ => 1,
@@ -196,8 +201,12 @@ impl EsmController {
             let _ = cancel.send(());
         }
         let polling = (SourceType::from_arn(&mapping.event_source_arn) == Some(SourceType::Sqs))
-            .then(|| {
-                crate::esm::PollingControl::new(worker_count, mapping.maximum_concurrency.is_some())
+            .then(|| match mapping.provisioned_poller_config {
+                Some(config) => crate::esm::PollingControl::provisioned(worker_count, config),
+                None => crate::esm::PollingControl::new(
+                    worker_count,
+                    mapping.maximum_concurrency.is_some(),
+                ),
             });
         let worker = tokio::spawn(async move {
             if let Some(previous) = previous {

@@ -535,6 +535,10 @@ async fn main() {
         );
         std::process::exit(2);
     }
+    let state_events_delivery_timeout =
+        std::time::Duration::from_millis(startup.lambda.state_events_delivery_timeout_ms);
+    let state_events_retry_interval =
+        std::time::Duration::from_millis(startup.lambda.state_events_retry_interval_ms);
     let lambda_handler = locallycloud_lambda::service::register_with_execution_settings(
         &registry,
         endpoint.guest_endpoint(),
@@ -544,6 +548,8 @@ async fn main() {
     )
     .await;
     if let Some(lambda) = &lambda_handler {
+        lambda.set_state_events_retry_interval(state_events_retry_interval);
+        lambda.set_state_events_delivery_timeout(state_events_delivery_timeout);
         let lambda = lambda.clone();
         let state = state.clone();
         let initialization = tokio::task::spawn_blocking(move || lambda.attach_state(state)).await;

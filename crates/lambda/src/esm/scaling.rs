@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use super::{PollError, PollOutcome};
+use super::{PollError, PollOutcome, ProvisionedPollerConfig};
 
 struct State {
     desired: u32,
@@ -17,6 +17,7 @@ struct State {
 pub(crate) struct PollingControl {
     maximum: u32,
     idle_floor: u32,
+    growth_step: u32,
     state: Mutex<State>,
     changed: Notify,
 }
@@ -31,8 +32,26 @@ impl PollingControl {
             } else {
                 maximum.min(2)
             },
+            growth_step: 1,
             state: Mutex::new(State {
                 desired: maximum.min(5),
+                running: 0,
+                failures: 0,
+                next_poll: Instant::now(),
+            }),
+            changed: Notify::new(),
+        })
+    }
+
+    pub(crate) fn provisioned(maximum: u32, config: ProvisionedPollerConfig) -> Arc<Self> {
+        let maximum = maximum.max(1).min(config.maximum_invocations());
+        let floor = maximum.min(2);
+        Arc::new(Self {
+            maximum,
+            idle_floor: floor,
+            growth_step: config.minimum_pollers.min(maximum),
+            state: Mutex::new(State {
+                desired: floor,
                 running: 0,
                 failures: 0,
                 next_poll: Instant::now(),
@@ -68,7 +87,10 @@ impl PollingControl {
         match result {
             Ok(PollOutcome::Processed | PollOutcome::PartialFailure) => {
                 state.failures = 0;
-                state.desired = state.desired.saturating_add(1).min(self.maximum);
+                state.desired = state
+                    .desired
+                    .saturating_add(self.growth_step)
+                    .min(self.maximum);
             }
             Ok(PollOutcome::Empty) => {
                 // Never increase a concurrency level reduced by a recent rejection on an empty poll.
@@ -135,6 +157,27 @@ mod tests {
         assert_eq!(control.state.lock().unwrap().desired, 1);
         control.report(&Ok(PollOutcome::Processed), false);
         assert_eq!(control.state.lock().unwrap().desired, 2);
+    }
+
+    #[test]
+    fn provisioned_bounds_change_backlog_growth_without_increasing_idle_pollers() {
+        let config = ProvisionedPollerConfig {
+            minimum_pollers: 3,
+            maximum_pollers: 4,
+        };
+        let control = PollingControl::provisioned(100, config);
+        assert_eq!(control.maximum, 40);
+        assert_eq!(control.state.lock().unwrap().desired, 2);
+        control.report(&Ok(PollOutcome::Processed), false);
+        assert_eq!(control.state.lock().unwrap().desired, 5);
+        for _ in 0..100 {
+            control.report(&Ok(PollOutcome::Processed), false);
+        }
+        assert_eq!(control.state.lock().unwrap().desired, 40);
+        control.report(&Ok(PollOutcome::Empty), false);
+        assert_eq!(control.state.lock().unwrap().desired, 2);
+        let capped = PollingControl::provisioned(3, config);
+        assert_eq!(capped.maximum, 3);
     }
 
     #[tokio::test]

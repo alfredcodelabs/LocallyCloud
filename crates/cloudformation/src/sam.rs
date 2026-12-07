@@ -1,4 +1,4 @@
-//! Deliberately bounded AWS::Serverless transform for the native HTTP API path.
+//! Deliberately bounded AWS::Serverless transform for native HTTP API and SQS paths.
 
 use serde_json::{json, Map, Value};
 
@@ -108,6 +108,48 @@ fn http_api_domain(
         )?;
     }
     Ok(())
+}
+
+fn sqs_event(
+    generated: &mut Map<String, Value>,
+    function: &str,
+    event_id: &str,
+    event: &Value,
+) -> Result<(), CfnError> {
+    let properties = event
+        .get("Properties")
+        .ok_or_else(|| unsupported(format!("{function}.{event_id} requires Properties")))?;
+    let properties = object(properties, "SQS event Properties")?;
+    only_keys(
+        properties,
+        &[
+            "Queue",
+            "BatchSize",
+            "Enabled",
+            "FunctionResponseTypes",
+            "MaximumBatchingWindowInSeconds",
+            "ProvisionedPollerConfig",
+            "ScalingConfig",
+        ],
+        "SQS event",
+    )?;
+    let queue = properties
+        .get("Queue")
+        .ok_or_else(|| unsupported(format!("{function}.{event_id} requires Queue")))?;
+    if !queue.is_string() && !queue.is_object() {
+        return Err(unsupported(
+            "SQS event Queue must be an ARN or an intrinsic function",
+        ));
+    }
+    let mut mapping = properties.clone();
+    mapping.remove("Queue");
+    mapping.insert("EventSourceArn".into(), queue.clone());
+    mapping.insert("FunctionName".into(), json!({"Ref":function}));
+    add_generated(
+        generated,
+        format!("{function}{event_id}"),
+        json!({"Type":"AWS::Lambda::EventSourceMapping","Properties":mapping}),
+    )
 }
 
 fn unsupported(message: impl Into<String>) -> CfnError {
@@ -510,8 +552,19 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                         managed_policies
                             .push(json!("arn:aws:iam::aws:policy/AWSXrayWriteOnlyAccess"));
                     }
-                    let (extra_managed, inline) =
+                    let (extra_managed, mut inline) =
                         policies::role_policies(&role_id, p.get("Policies"))?;
+                    if let Some(events) = p.get("Events") {
+                        for (event_id, event) in object(events, "Events")? {
+                            if event.get("Type").and_then(Value::as_str) == Some("SQS") {
+                                let queue =
+                                    event.pointer("/Properties/Queue").ok_or_else(|| {
+                                        unsupported(format!("{id}.{event_id} requires Queue"))
+                                    })?;
+                                inline.push(json!({"PolicyName":format!("{id}{event_id}SqsPolicy"),"PolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:ReceiveMessage","sqs:DeleteMessage","sqs:GetQueueAttributes"],"Resource":queue}]}}));
+                            }
+                        }
+                    }
                     for policy in extra_managed {
                         if !managed_policies.contains(&policy) {
                             managed_policies.push(policy);
@@ -538,10 +591,17 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                 if let Some(events) = p.get("Events") {
                     for (event_id, event) in object(events, "Events")? {
                         only_keys(object(event, event_id)?, &["Type", "Properties"], event_id)?;
-                        if event.get("Type").and_then(Value::as_str) != Some("HttpApi") {
-                            return Err(unsupported(format!(
-                                "{id}.{event_id} only HttpApi events are supported"
-                            )));
+                        match event.get("Type").and_then(Value::as_str) {
+                            Some("SQS") => {
+                                sqs_event(&mut generated, id, event_id, event)?;
+                                continue;
+                            }
+                            Some("HttpApi") => {}
+                            _ => {
+                                return Err(unsupported(format!(
+                                    "{id}.{event_id} only HttpApi and SQS events are supported"
+                                )))
+                            }
                         }
                         let empty = json!({});
                         let ep = object(
@@ -802,6 +862,46 @@ mod tests {
         );
         transform(&mut raw).unwrap();
         assert!(raw["Resources"].get("WorkerRole").is_none());
+    }
+
+    #[test]
+    fn sqs_event_transforms_provisioned_fifo_mapping_and_generated_role_permissions() {
+        // https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-property-function-sqs.html
+        let mut template = json!({"Transform":"AWS::Serverless-2016-10-31","Resources":{"Worker":{"Type":"AWS::Serverless::Function","Properties":{"CodeUri":"s3://artifacts/worker.zip","Handler":"index.handler","Runtime":"python3.13","Events":{"Queue":{"Type":"SQS","Properties":{"Queue":{"Fn::GetAtt":["Events","Arn"]},"BatchSize":10000,"MaximumBatchingWindowInSeconds":300,"ProvisionedPollerConfig":{"MinimumPollers":2,"MaximumPollers":4},"FunctionResponseTypes":["ReportBatchItemFailures"]}}}}}}});
+        let original = template.clone();
+        transform(&mut template).unwrap();
+        let mapping = &template["Resources"]["WorkerQueue"];
+        assert_eq!(mapping["Type"], "AWS::Lambda::EventSourceMapping");
+        assert_eq!(
+            mapping["Properties"]["FunctionName"],
+            json!({"Ref":"Worker"})
+        );
+        assert_eq!(
+            mapping["Properties"]["EventSourceArn"],
+            json!({"Fn::GetAtt":["Events","Arn"]})
+        );
+        assert_eq!(
+            mapping["Properties"]["ProvisionedPollerConfig"],
+            original["Resources"]["Worker"]["Properties"]["Events"]["Queue"]["Properties"]
+                ["ProvisionedPollerConfig"]
+        );
+        let policies = template["Resources"]["WorkerRole"]["Properties"]["Policies"]
+            .as_array()
+            .unwrap();
+        assert!(policies
+            .iter()
+            .any(|policy| policy["PolicyDocument"]["Statement"][0]["Action"]
+                == json!([
+                    "sqs:ReceiveMessage",
+                    "sqs:DeleteMessage",
+                    "sqs:GetQueueAttributes"
+                ])));
+        let mut bad = original;
+        bad["Resources"]["Worker"]["Properties"]["Events"]["Queue"]["Properties"]
+            ["FilterCriteria"] = json!({"Filters":[]});
+        let before = bad.clone();
+        assert!(transform(&mut bad).is_err());
+        assert_eq!(bad, before);
     }
 
     #[test]

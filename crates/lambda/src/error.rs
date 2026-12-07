@@ -32,6 +32,8 @@ pub enum LambdaError {
     LocalCapacityExceeded(String),
     #[error("{0}")]
     NotImplemented(String),
+    #[error("{0}")]
+    UnsupportedOperation(String),
 }
 
 const UNEXPLAINED_DENIAL: &str = "User is not authorized to perform this Lambda operation";
@@ -62,6 +64,7 @@ impl LambdaError {
             LambdaError::InternalError(_) => "ServiceException",
             LambdaError::LocalCapacityExceeded(_) => "TooManyRequestsException",
             LambdaError::NotImplemented(_) => "NotImplementedException",
+            LambdaError::UnsupportedOperation(_) => "UnsupportedOperation",
         }
     }
 
@@ -79,6 +82,7 @@ impl LambdaError {
             LambdaError::InternalError(_) => 500,
             LambdaError::LocalCapacityExceeded(_) => 429,
             LambdaError::NotImplemented(_) => 501,
+            LambdaError::UnsupportedOperation(_) => 400,
         }
     }
 

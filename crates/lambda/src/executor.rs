@@ -3767,6 +3767,7 @@ mod tests {
         ReportError,
         Hang,
         ReturnV2,
+        ReturnDeadline,
         /// Spend 300 ms in Init (like a slow import), then echo.
         SlowInit,
         /// Report `/init/error` with captured Init output and exit.
@@ -3885,6 +3886,13 @@ mod tests {
                         .to_str()
                         .unwrap()
                         .to_string();
+                    let deadline = next
+                        .headers()
+                        .get("Lambda-Runtime-Deadline-Ms")
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string();
                     let event = next.text().await.unwrap();
                     match behavior {
                         GuestBehavior::EchoUppercaseLen
@@ -3932,6 +3940,16 @@ mod tests {
                         GuestBehavior::Hang => {
                             // Never respond; the executor's timeout must fire.
                             tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                        GuestBehavior::ReturnDeadline => {
+                            client
+                                .post(format!(
+                                    "http://{api}/2018-06-01/runtime/invocation/{rid}/response"
+                                ))
+                                .body(deadline)
+                                .send()
+                                .await
+                                .unwrap();
                         }
                         GuestBehavior::ReturnV2 => {
                             let _ = client
@@ -4814,6 +4832,33 @@ mod tests {
             .unwrap();
         // The guest reported the event length (7 bytes).
         assert_eq!(res.outcome, Outcome::Success(b"{\"len\":7}".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn thirty_minute_timeout_reaches_runtime_deadline_and_completes() {
+        let broker = Arc::new(InvocationBroker::new());
+        let exec = build_executor(broker.clone(), GuestBehavior::ReturnDeadline).await;
+        let f = func("nodejs22.x", 1800, zip_with(&[("index.js", b"x")]));
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let result = exec
+            .invoke_sync("000000000000", "us-east-1", &f, b"{}".to_vec())
+            .await
+            .unwrap();
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let Outcome::Success(payload) = result.outcome else {
+            panic!("expected success");
+        };
+        let deadline: i64 = std::str::from_utf8(&payload).unwrap().parse().unwrap();
+        assert!(deadline >= before + 1_800_000);
+        assert!(deadline <= after + 1_800_000);
+        assert_eq!(broker.inflight_count(), 0);
+        exec.shutdown().await;
     }
 
     #[tokio::test]

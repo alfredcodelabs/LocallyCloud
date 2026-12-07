@@ -57,7 +57,7 @@ fn named(req: &ServiceRequest, kind: &str, name: &str) -> String {
     )
 }
 
-fn is_s3_producer(req: &ServiceRequest) -> bool {
+fn is_service_producer(req: &ServiceRequest, principal: &str) -> bool {
     req.headers
         .get("x-locallycloud-verified-internal-scope")
         .is_some_and(|v| v == "1")
@@ -68,10 +68,19 @@ fn is_s3_producer(req: &ServiceRequest) -> bool {
         && req
             .headers
             .get(locallycloud_core::integration::identity::PRINCIPAL_HEADER)
-            .is_some_and(|v| v == "s3.amazonaws.com")
+            .is_some_and(|v| v == principal)
 }
 
-fn verified_s3_source<'a>(
+fn service_producer(req: &ServiceRequest) -> Option<crate::events::ProducerScope> {
+    [
+        crate::events::ProducerScope::S3,
+        crate::events::ProducerScope::Lambda,
+    ]
+    .into_iter()
+    .find(|producer| is_service_producer(req, &format!("{}.amazonaws.com", producer.service())))
+}
+
+fn verified_service_source<'a>(
     req: &'a ServiceRequest,
     entry: &Value,
 ) -> Result<(&'a str, &'a str), EventsError> {
@@ -85,25 +94,35 @@ fn verified_s3_source<'a>(
         .get("x-locallycloud-source-account")
         .and_then(|v| v.to_str().ok())
         .ok_or_else(EventsError::unexplained_denial)?;
-    let bucket = source
-        .strip_prefix("arn:aws:s3:::")
-        .filter(|bucket| !bucket.is_empty() && !bucket.contains(['/', ':', '*', '?']))
-        .ok_or_else(EventsError::unexplained_denial)?;
+    let producer = service_producer(req).ok_or_else(EventsError::unexplained_denial)?;
+    let valid_resource = match producer {
+        crate::events::ProducerScope::S3 => {
+            source.strip_prefix("arn:aws:s3:::").is_some_and(|bucket| {
+                !bucket.is_empty() && bucket.len() <= 63 && !bucket.contains(['/', ':', '*', '?'])
+            })
+        }
+        crate::events::ProducerScope::Lambda => {
+            let prefix = format!("arn:aws:lambda:{}:{}:function:", req.region, req.account_id);
+            source
+                .strip_prefix(&prefix)
+                .is_some_and(|name| !name.is_empty() && !name.contains(['/', '*', '?']))
+        }
+        crate::events::ProducerScope::Untrusted => false,
+    };
     let selected = entry
         .get("EventBusName")
         .and_then(Value::as_str)
         .unwrap_or("default");
-    if !is_s3_producer(req)
+    if !valid_resource
         || (selected != "default" && selected != bus(req, "default"))
         || owner != req.account_id
-        || entry.get("Source").and_then(Value::as_str) != Some("aws.s3")
+        || entry.get("Source").and_then(Value::as_str) != Some(producer.source())
         || entry
             .get("Resources")
             .and_then(Value::as_array)
             .is_none_or(|resources| {
                 resources.len() != 1 || resources.first().and_then(Value::as_str) != Some(source)
             })
-        || bucket.len() > 63
     {
         return Err(EventsError::unexplained_denial());
     }
@@ -117,14 +136,14 @@ pub(super) async fn check(
     operation: &str,
     body: &Value,
 ) -> Result<crate::events::ProducerScope, EventsError> {
-    let producer = if is_s3_producer(req) {
+    let producer = if let Some(producer) = service_producer(req) {
         if operation != "PutEvents" {
             return Err(EventsError::unexplained_denial());
         }
         for entry in crate::events::event_entries(body)? {
-            verified_s3_source(req, entry)?;
+            verified_service_source(req, entry)?;
         }
-        crate::events::ProducerScope::S3
+        producer
     } else {
         crate::events::ProducerScope::Untrusted
     };
@@ -137,8 +156,8 @@ pub(super) async fn check(
     if !evaluator.strict_sigv4_required() {
         return Ok(producer);
     }
-    let internal_s3 = matches!(producer, crate::events::ProducerScope::S3);
-    let (identity, delegated_identity) = if internal_s3 {
+    let internal_service = !matches!(producer, crate::events::ProducerScope::Untrusted);
+    let (identity, delegated_identity) = if internal_service {
         if operation != "PutEvents" {
             return Err(EventsError::unexplained_denial());
         }
@@ -149,7 +168,7 @@ pub(super) async fn check(
                 arn: None,
             },
             Some(CallerIdentity::ServicePrincipal {
-                service: "s3".into(),
+                service: producer.service().into(),
             }),
         )
     } else {
@@ -213,12 +232,12 @@ pub(super) async fn check(
             context.extend(
                 locallycloud_core::integration::request_context::verified_request_context(req),
             );
-            if internal_s3 {
-                let (source, owner) = verified_s3_source(req, entry)?;
+            if internal_service {
+                let (source, owner) = verified_service_source(req, entry)?;
                 context.insert("aws:sourcearn".into(), vec![source.into()]);
                 context.insert("aws:sourceaccount".into(), vec![owner.into()]);
-                let grant = json!({"Effect":"Allow","Principal":{"Service":"s3.amazonaws.com"},"Action":"events:PutEvents","Resource":resource,
-                    "Condition":{"ArnEquals":{"aws:SourceArn":source},"StringEquals":{"aws:SourceAccount":owner,"events:source":"aws.s3"}}});
+                let grant = json!({"Effect":"Allow","Principal":{"Service":format!("{}.amazonaws.com", producer.service())},"Action":"events:PutEvents","Resource":resource,
+                    "Condition":{"ArnEquals":{"aws:SourceArn":source},"StringEquals":{"aws:SourceAccount":owner,"events:source":producer.source()}}});
                 let document =
                     policy.get_or_insert_with(|| json!({"Version":"2012-10-17","Statement":[]}));
                 let object = document
@@ -405,7 +424,7 @@ mod tests {
             req.headers.insert(key, value.parse().unwrap());
         }
         let entry = json!({"Source":"aws.s3","Resources":["arn:aws:s3:::bucket"]});
-        assert!(verified_s3_source(&req, &entry).is_ok());
+        assert!(verified_service_source(&req, &entry).is_ok());
         for (field, value) in [
             ("Source", json!("aws.ec2")),
             ("Source", json!("app.test")),
@@ -418,13 +437,13 @@ mod tests {
         ] {
             let mut wrong = entry.clone();
             wrong[field] = value;
-            assert!(verified_s3_source(&req, &wrong).is_err(), "{wrong}");
+            assert!(verified_service_source(&req, &wrong).is_err(), "{wrong}");
         }
         req.headers.insert(
             "x-locallycloud-source-account",
             "111111111111".parse().unwrap(),
         );
-        assert!(verified_s3_source(&req, &entry).is_err());
+        assert!(verified_service_source(&req, &entry).is_err());
         req.headers.insert(
             "x-locallycloud-source-account",
             "000000000000".parse().unwrap(),
@@ -433,8 +452,46 @@ mod tests {
             "x-locallycloud-verified-external-sigv4",
             "1".parse().unwrap(),
         );
-        assert!(verified_s3_source(&req, &entry).is_err());
+        assert!(verified_service_source(&req, &entry).is_err());
         req.headers.remove("x-locallycloud-verified-internal-scope");
-        assert!(verified_s3_source(&req, &entry).is_err());
+        assert!(verified_service_source(&req, &entry).is_err());
+    }
+    #[test]
+    fn managed_lambda_source_requires_owner_region_and_core_attestation() {
+        let source = "arn:aws:lambda:eu-west-1:123456789012:function:orders:$LATEST";
+        let mut req = ServiceRequest {
+            method: http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: http::HeaderMap::new(),
+            body: bytes::Bytes::new(),
+            region: "eu-west-1".into(),
+            account_id: "123456789012".into(),
+            request_id: "lambda-state".into(),
+        };
+        for (key, value) in [
+            ("x-locallycloud-verified-internal-scope", "1"),
+            ("x-locallycloud-caller-principal", "lambda.amazonaws.com"),
+            ("x-locallycloud-source-arn", source),
+            ("x-locallycloud-source-account", "123456789012"),
+        ] {
+            req.headers.insert(key, value.parse().unwrap());
+        }
+        let event = json!({"Source":"aws.lambda","Resources":[source],"EventBusName":"default"});
+        assert!(verified_service_source(&req, &event).is_ok());
+        let mut wrong = event.clone();
+        wrong["EventBusName"] = json!("custom");
+        assert!(verified_service_source(&req, &wrong).is_err());
+        wrong = event.clone();
+        wrong["Source"] = json!("aws.s3");
+        assert!(verified_service_source(&req, &wrong).is_err());
+        req.region = "us-east-1".into();
+        assert!(verified_service_source(&req, &event).is_err());
+        req.region = "eu-west-1".into();
+        req.account_id = "111111111111".into();
+        assert!(verified_service_source(&req, &event).is_err());
+        req.account_id = "123456789012".into();
+        req.headers.remove("x-locallycloud-verified-internal-scope");
+        assert!(service_producer(&req).is_none());
+        assert!(verified_service_source(&req, &event).is_err());
     }
 }

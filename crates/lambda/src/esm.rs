@@ -7,6 +7,8 @@ mod dynamodb;
 mod kinesis;
 mod persistence;
 mod scaling;
+#[cfg(test)]
+mod sqs_tests;
 pub use dynamodb::DynamoDbBatchSource;
 pub use kinesis::KinesisBatchSource;
 pub(crate) use scaling::PollingControl;
@@ -24,6 +26,89 @@ const STREAM_BATCH_MAX_BYTES: usize =
     locallycloud_core::integration::lambda::MAX_SYNC_PAYLOAD_BYTES - 16 * 1024;
 /// Wait between stream reads while a batching window is still open.
 const STREAM_BATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_BATCH_SIZE: u32 = 10_000;
+const SQS_RECEIVE_MAX_MESSAGES: usize = 10;
+const SQS_MIN_POLLERS: u32 = 2;
+const SQS_MAX_MINIMUM_POLLERS: u32 = 200;
+const SQS_MAX_POLLERS: u32 = 10_000;
+const SQS_DEFAULT_MAX_POLLERS: u32 = 200;
+const SQS_INVOKES_PER_POLLER: u32 = 10;
+const SOURCE_RESPONSE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProvisionedPollerConfig {
+    pub minimum_pollers: u32,
+    pub maximum_pollers: u32,
+}
+
+impl ProvisionedPollerConfig {
+    pub(crate) fn maximum_invocations(self) -> u32 {
+        self.maximum_pollers * SQS_INVOKES_PER_POLLER
+    }
+
+    fn to_json(self) -> Value {
+        json!({"MinimumPollers": self.minimum_pollers, "MaximumPollers": self.maximum_pollers})
+    }
+}
+
+pub fn parse_provisioned_poller_config(
+    input: &Value,
+    source: SourceType,
+) -> Result<Option<Option<ProvisionedPollerConfig>>, LambdaError> {
+    let Some(value) = input.get("ProvisionedPollerConfig") else {
+        return Ok(None);
+    };
+    if source != SourceType::Sqs {
+        return Err(LambdaError::UnsupportedOperation(
+            "ProvisionedPollerConfig is supported only for SQS event sources".into(),
+        ));
+    }
+    let invalid = || {
+        LambdaError::InvalidParameterValue(format!("ProvisionedPollerConfig requires MinimumPollers between {SQS_MIN_POLLERS} and {SQS_MAX_MINIMUM_POLLERS} and MaximumPollers between {SQS_MIN_POLLERS} and {SQS_MAX_POLLERS}, with MinimumPollers <= MaximumPollers"))
+    };
+    let object = value.as_object().ok_or_else(invalid)?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "MinimumPollers" | "MaximumPollers") {
+            return Err(LambdaError::UnsupportedOperation(format!(
+                "ProvisionedPollerConfig.{key}"
+            )));
+        }
+    }
+    if object.is_empty() {
+        return Ok(Some(None));
+    }
+    let parse = |key: &str, default: u32, maximum: u32| -> Result<u32, LambdaError> {
+        match object.get(key) {
+            None => Ok(default),
+            Some(value) => value
+                .as_u64()
+                .filter(|value| (u64::from(SQS_MIN_POLLERS)..=u64::from(maximum)).contains(value))
+                .map(|value| value as u32)
+                .ok_or_else(invalid),
+        }
+    };
+    let minimum_pollers = parse("MinimumPollers", SQS_MIN_POLLERS, SQS_MAX_MINIMUM_POLLERS)?;
+    let maximum_pollers = parse("MaximumPollers", SQS_DEFAULT_MAX_POLLERS, SQS_MAX_POLLERS)?;
+    if minimum_pollers > maximum_pollers {
+        return Err(invalid());
+    }
+    Ok(Some(Some(ProvisionedPollerConfig {
+        minimum_pollers,
+        maximum_pollers,
+    })))
+}
+
+pub fn validate_polling_configuration(
+    maximum_concurrency: Option<u32>,
+    provisioned: Option<ProvisionedPollerConfig>,
+) -> Result<(), LambdaError> {
+    if maximum_concurrency.is_some() && provisioned.is_some() {
+        return Err(LambdaError::InvalidParameterValue(
+            "ScalingConfig and ProvisionedPollerConfig cannot be used together".into(),
+        ));
+    }
+    Ok(())
+}
 use async_trait::async_trait;
 use axum::body::to_bytes;
 use bytes::Bytes;
@@ -93,6 +178,8 @@ pub struct EventSourceMapping {
     #[serde(default)]
     pub maximum_concurrency: Option<u32>,
     #[serde(default)]
+    pub provisioned_poller_config: Option<ProvisionedPollerConfig>,
+    #[serde(default)]
     pub tags: BTreeMap<String, String>,
     pub state: String,
     pub last_modified: f64,
@@ -123,6 +210,9 @@ impl EventSourceMapping {
             "StateTransitionReason": self.last_processing_result.as_deref().unwrap_or("USER_INITIATED"),
             "LastModified": self.last_modified,
         });
+        if let Some(config) = self.provisioned_poller_config {
+            v["ProvisionedPollerConfig"] = config.to_json();
+        }
         if let Some(maximum) = self.maximum_concurrency {
             v["ScalingConfig"] = json!({"MaximumConcurrency": maximum});
         }
@@ -389,7 +479,7 @@ fn response_types(input: &Value) -> Result<Vec<String>, LambdaError> {
 }
 
 pub fn validate_batch_size(_source_type: SourceType, batch_size: u64) -> Result<u32, LambdaError> {
-    let max = 10_000;
+    let max = u64::from(MAX_BATCH_SIZE);
     if !(1..=max).contains(&batch_size) {
         return Err(LambdaError::InvalidParameterValue(format!(
             "BatchSize for this event source must be between 1 and {max}"
@@ -403,11 +493,18 @@ pub fn validate_batch_configuration(
     source_arn: &str,
     batch_size: u32,
     window: u32,
+    provisioned: bool,
 ) -> Result<(), LambdaError> {
-    if source_type == SourceType::Sqs && source_arn.ends_with(".fifo") && batch_size > 10 {
-        return Err(LambdaError::InvalidParameterValue(
-            "BatchSize for an SQS FIFO queue must be between 1 and 10".into(),
-        ));
+    if source_type == SourceType::Sqs && source_arn.ends_with(".fifo") && !provisioned {
+        if window != 0 {
+            return Err(LambdaError::InvalidParameterValue("MaximumBatchingWindowInSeconds requires ProvisionedPollerConfig for SQS FIFO queues".into()));
+        }
+        if batch_size > SQS_RECEIVE_MAX_MESSAGES as u32 {
+            return Err(LambdaError::InvalidParameterValue(
+                "BatchSize for an SQS FIFO queue without provisioned mode must be between 1 and 10"
+                    .into(),
+            ));
+        }
     }
     if source_type == SourceType::Sqs && batch_size > 10 && window == 0 {
         return Err(LambdaError::InvalidParameterValue(
@@ -462,11 +559,15 @@ pub fn create_mapping(
     };
     let batch_size = validate_batch_size(source_type, requested_batch_size)?;
     let maximum_batching_window_in_seconds = parse_batching_window(input, 0)?;
+    let provisioned_poller_config = parse_provisioned_poller_config(input, source_type)?.flatten();
+    let maximum_concurrency = parse_scaling_config(input, source_type)?.flatten();
+    validate_polling_configuration(maximum_concurrency, provisioned_poller_config)?;
     validate_batch_configuration(
         source_type,
         source_arn,
         batch_size,
         maximum_batching_window_in_seconds,
+        provisioned_poller_config.is_some(),
     )?;
     let enabled = input
         .get("Enabled")
@@ -493,7 +594,8 @@ pub fn create_mapping(
         batch_size,
         maximum_batching_window_in_seconds,
         function_response_types: response_types(input)?,
-        maximum_concurrency: parse_scaling_config(input, source_type)?.flatten(),
+        maximum_concurrency,
+        provisioned_poller_config,
         tags: parse_tags(input.get("Tags"))?,
         state: if enabled {
             "Enabled".into()
@@ -756,6 +858,8 @@ where
         HashSet::new()
     };
     let mut blocked = false;
+    let mut blocked_groups = HashSet::new();
+    let fifo = source_type == SourceType::Sqs && mapping.event_source_arn.ends_with(".fifo");
     let succeeded: Vec<String> = records
         .iter()
         .filter(|record| {
@@ -766,6 +870,17 @@ where
             ) {
                 blocked |= failed;
                 !blocked
+            } else if fifo {
+                let group = record
+                    .body
+                    .get("attributes")
+                    .and_then(|attributes| attributes.get("MessageGroupId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if failed {
+                    blocked_groups.insert(group);
+                }
+                !blocked_groups.contains(group)
             } else {
                 !failed
             }
@@ -951,7 +1066,7 @@ async fn dispatch_source_as(
         )
         .await;
     let status = response.status();
-    let bytes = to_bytes(response.into_body(), usize::MAX)
+    let bytes = to_bytes(response.into_body(), SOURCE_RESPONSE_MAX_BYTES)
         .await
         .map_err(|error| error.to_string())?;
     if !status.is_success() {
@@ -990,20 +1105,22 @@ fn lambda_message_attributes(value: Option<&Value>) -> Value {
 #[async_trait]
 impl BatchSource for SqsBatchSource {
     async fn poll(&self, max: u32, window: Duration) -> Result<Vec<SourceRecord>, String> {
-        let window = if self.source_arn.ends_with(".fifo") {
-            Duration::ZERO
-        } else {
-            window
-        };
         let mut records = Vec::new();
         let mut deadline = Instant::now();
+        let mut payload_bytes = b"{\"Records\":[]}".len();
+        let mut identifiers = HashSet::new();
+        let mut receives = 0_u32;
         loop {
+            if receives >= MAX_BATCH_SIZE {
+                break;
+            }
+            receives += 1;
             let response = self
                 .dispatch(
                     "AmazonSQS.ReceiveMessage",
                     json!({
                         "QueueUrl": self.queue_url,
-                        "MaxNumberOfMessages": (max as usize - records.len()).min(10),
+                        "MaxNumberOfMessages": (max as usize - records.len()).min(SQS_RECEIVE_MAX_MESSAGES),
                         "WaitTimeSeconds": 1,
                         "MessageSystemAttributeNames": ["All"],
                         "MessageAttributeNames": ["All"]
@@ -1057,8 +1174,31 @@ impl BatchSource for SqsBatchSource {
                 }
                 continue;
             }
-            records.extend(received);
-            if records.len() >= max as usize || window.is_zero() || Instant::now() >= deadline {
+            let mut full = false;
+            for record in received {
+                let bytes = serde_json::to_vec(&record.body)
+                    .map_err(|_| "Invalid SQS event record")?
+                    .len()
+                    + usize::from(!records.is_empty());
+                if payload_bytes + bytes
+                    > locallycloud_core::integration::lambda::MAX_SYNC_PAYLOAD_BYTES
+                {
+                    full = true;
+                    break;
+                }
+                if !identifiers.insert(record.item_identifier.clone()) {
+                    full = true;
+                    break;
+                }
+                payload_bytes += bytes;
+                records.push(record);
+            }
+            if full
+                || records.len() >= max as usize
+                || receives >= MAX_BATCH_SIZE
+                || window.is_zero()
+                || Instant::now() >= deadline
+            {
                 break;
             }
         }
@@ -1174,6 +1314,99 @@ mod tests {
         assert!(parse_batching_window(&json!({"MaximumBatchingWindowInSeconds": 301}), 0).is_err());
     }
 
+    // https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html#services-sqs-provisioned-mode
+    #[test]
+    fn provisioned_fifo_configuration_uses_service_bounds_and_roundtrips() {
+        let function = "arn:aws:lambda:us-east-1:0:function:f";
+        let mut input = json!({
+            "EventSourceArn": "arn:aws:sqs:us-east-1:0:q.fifo",
+            "BatchSize": 10000,
+            "MaximumBatchingWindowInSeconds": 300,
+            "ProvisionedPollerConfig": {"MinimumPollers": 2, "MaximumPollers": 10000}
+        });
+        let mapping = create_mapping("us-east-1", function, &input).unwrap();
+        let wire = mapping.to_json();
+        assert_eq!(wire["BatchSize"], 10000);
+        assert_eq!(
+            wire["ProvisionedPollerConfig"],
+            input["ProvisionedPollerConfig"]
+        );
+        let restored: EventSourceMapping =
+            serde_json::from_value(serde_json::to_value(&mapping).unwrap()).unwrap();
+        assert_eq!(
+            restored.provisioned_poller_config,
+            mapping.provisioned_poller_config
+        );
+        for config in [
+            json!({}),
+            json!({"MinimumPollers": 1}),
+            json!({"MinimumPollers": 201}),
+            json!({"MaximumPollers": 10001}),
+            json!({"MinimumPollers": 3, "MaximumPollers": 2}),
+            json!({"MinimumPollers": "2"}),
+            json!({"PollerGroupName": "x"}),
+        ] {
+            input["ProvisionedPollerConfig"] = config;
+            assert!(create_mapping("us-east-1", function, &input).is_err());
+        }
+        input["ProvisionedPollerConfig"] = json!({"MinimumPollers":2});
+        let config = create_mapping("us-east-1", function, &input)
+            .unwrap()
+            .provisioned_poller_config
+            .unwrap();
+        assert_eq!(config.maximum_pollers, 200);
+        input["ScalingConfig"] = json!({"MaximumConcurrency":2});
+        assert!(create_mapping("us-east-1", function, &input).is_err());
+        assert_eq!(
+            parse_provisioned_poller_config(
+                &json!({"ProvisionedPollerConfig":{}}),
+                SourceType::Sqs
+            )
+            .unwrap(),
+            Some(None)
+        );
+        assert!(validate_batch_configuration(
+            SourceType::Sqs,
+            "arn:aws:sqs:us-east-1:0:q.fifo",
+            10,
+            1,
+            false
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn fifo_partial_failure_leaves_group_suffix_and_acks_other_groups() {
+        let mem = Arc::new(MemSource {
+            available: Mutex::new(
+                [
+                    ("a1", "a"),
+                    ("b1", "b"),
+                    ("a2", "a"),
+                    ("b2", "b"),
+                    ("a3", "a"),
+                ]
+                .into_iter()
+                .map(|(id, group)| SourceRecord {
+                    item_identifier: id.into(),
+                    ack_token: id.into(),
+                    body: json!({"messageId":id, "attributes":{"MessageGroupId":group}}),
+                })
+                .collect(),
+            ),
+            acked: Mutex::new(vec![]),
+        });
+        let source: Arc<dyn BatchSource> = mem.clone();
+        let mut mapping = mapping(vec!["ReportBatchItemFailures".into()]);
+        mapping.event_source_arn.push_str(".fifo");
+        poll_once(&mapping, &source, |_| async {
+            Some(br#"{"batchItemFailures":[{"itemIdentifier":"a2"}]}"#.to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(*mem.acked.lock().unwrap(), ["a1", "b1", "b2"]);
+    }
+
     struct MemSource {
         available: Mutex<Vec<SourceRecord>>,
         acked: Mutex<Vec<String>>,
@@ -1203,6 +1436,7 @@ mod tests {
             maximum_batching_window_in_seconds: 0,
             function_response_types: response_types,
             maximum_concurrency: None,
+            provisioned_poller_config: None,
             tags: BTreeMap::new(),
             state: "Enabled".into(),
             last_modified: 0.0,
@@ -1319,6 +1553,47 @@ mod tests {
             .unwrap()
             .to_json()
             .get("ScalingConfig")
+            .is_none());
+        drop((store, restored, cleared, state));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn provisioned_config_survives_incremental_sqlite_persistence_and_disable() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.locallycloud-tmp/lambda-2026")
+            .join(format!("provisioned-{}", Uuid::new_v4()));
+        let state =
+            Arc::new(locallycloud_state::StateDb::open(root.join("state.sqlite3")).unwrap());
+        let store = EsmStore::new();
+        store.attach_state(state.clone()).unwrap();
+        let mut mapping = mapping(vec![]);
+        mapping.provisioned_poller_config = Some(ProvisionedPollerConfig {
+            minimum_pollers: 3,
+            maximum_pollers: 4,
+        });
+        store.insert(mapping.clone()).unwrap();
+        let restored = EsmStore::new();
+        restored.attach_state(state.clone()).unwrap();
+        assert_eq!(
+            restored
+                .get(&mapping.uuid)
+                .unwrap()
+                .provisioned_poller_config,
+            mapping.provisioned_poller_config
+        );
+        restored
+            .update(&mapping.uuid, |mapping| {
+                mapping.provisioned_poller_config = None
+            })
+            .unwrap();
+        let cleared = EsmStore::new();
+        cleared.attach_state(state.clone()).unwrap();
+        assert!(cleared
+            .get(&mapping.uuid)
+            .unwrap()
+            .to_json()
+            .get("ProvisionedPollerConfig")
             .is_none());
         drop((store, restored, cleared, state));
         std::fs::remove_dir_all(root).unwrap();
