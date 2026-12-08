@@ -1551,6 +1551,16 @@ fn maybe_project(
     }
 }
 
+/// Global secondary indexes only support eventually consistent reads.
+fn ensure_read_consistency_supported(req: &Value, global_index: bool) -> Result<(), DdbError> {
+    if global_index && req.get("ConsistentRead").and_then(Value::as_bool) == Some(true) {
+        return Err(DdbError::Validation(
+            "Consistent reads are not supported on global secondary indexes".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn return_values(req: &Value) -> &str {
     req.get("ReturnValues")
         .and_then(Value::as_str)
@@ -1847,10 +1857,16 @@ pub async fn update_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
     // Start from the existing item, or from the key when creating.
     let mut item = existing.clone().unwrap_or_else(|| key_item.clone());
     let names = parse_names(req)?;
+    let mut updated = Vec::new();
     if let Some(expr) = req.get("UpdateExpression").and_then(Value::as_str) {
         let values = parse_values(req)?;
         let update = UpdateExpression::parse(expr, &names, &values)?;
         update.apply(&mut item)?;
+        updated = update
+            .updated_attributes()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
     }
     if guard.key_of(&item)? != key {
         return Err(DdbError::Validation(
@@ -1870,17 +1886,23 @@ pub async fn update_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
     guard.emit_stream(existing.as_ref(), Some(&item));
     guard.items.insert(key, item.clone());
 
+    let only_updated = |source: &Item| -> Item {
+        source
+            .iter()
+            .filter(|(name, _)| updated.contains(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    };
+    let attributes = match return_values(req) {
+        "ALL_OLD" => existing,
+        "UPDATED_OLD" => existing.as_ref().map(only_updated),
+        "ALL_NEW" => Some(item),
+        "UPDATED_NEW" => Some(only_updated(&item)),
+        _ => None,
+    };
     let mut out = Map::new();
-    match return_values(req) {
-        "ALL_OLD" | "UPDATED_OLD" => {
-            if let Some(old) = existing {
-                out.insert("Attributes".into(), item_to_json(&old));
-            }
-        }
-        "ALL_NEW" | "UPDATED_NEW" => {
-            out.insert("Attributes".into(), item_to_json(&item));
-        }
-        _ => {}
+    if let Some(attributes) = attributes.filter(|attributes| !attributes.is_empty()) {
+        out.insert("Attributes".into(), item_to_json(&attributes));
     }
     Ok(Value::Object(out))
 }
@@ -2016,7 +2038,24 @@ fn empty_read_bounds(lower: &Bound<StoredKey>, upper: &Bound<StoredKey>) -> bool
     }
 }
 
+/// Whether Query enforces the AWS key-condition shape. Range tests evaluate an unrestricted
+/// condition through the same read path as an oracle for the bounded seek.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyConditionShape {
+    Enforced,
+    #[cfg(test)]
+    Unrestricted,
+}
+
 pub async fn query(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
+    query_with(ctx, req, KeyConditionShape::Enforced).await
+}
+
+async fn query_with(
+    ctx: &Ctx<'_>,
+    req: &Value,
+    shape: KeyConditionShape,
+) -> Result<Value, DdbError> {
     let name = req_str(req, "TableName")?;
     let table = get_table(ctx, name).await?;
     // Expired items stay readable until the TTL reaper deletes them, as in AWS.
@@ -2055,24 +2094,19 @@ pub async fn query(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
             None,
         ),
     };
-    if index_name.is_some() && req.get("ConsistentRead").and_then(Value::as_bool) == Some(true) {
-        // GSIs only support eventually consistent reads.
-        if guard
-            .def
-            .index(index_name.as_deref().unwrap())
-            .map(|i| i.global)
-            .unwrap_or(false)
-        {
-            return Err(DdbError::Validation(
-                "Consistent reads are not supported on global secondary indexes".into(),
-            ));
-        }
-    }
+    let global_index = index_name
+        .as_deref()
+        .and_then(|index| guard.def.index(index))
+        .is_some_and(|index| index.global);
+    ensure_read_consistency_supported(req, global_index)?;
 
     let key_expr = req_str(req, "KeyConditionExpression")?;
     let names = parse_names(req)?;
     let values = parse_values(req)?;
     let key_cond = ConditionExpression::parse(key_expr, &names, &values)?;
+    if shape == KeyConditionShape::Enforced {
+        key_cond.validate_key_condition(&hash, range.as_deref())?;
+    }
 
     let forward = req
         .get("ScanIndexForward")
@@ -2171,6 +2205,7 @@ pub async fn scan(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
                 .def
                 .index(idx_name)
                 .ok_or_else(|| DdbError::Validation(format!("index {idx_name} does not exist")))?;
+            ensure_read_consistency_supported(req, idx.global)?;
             let h = idx
                 .key_schema
                 .iter()
@@ -3543,7 +3578,10 @@ mod query_range_tests {
                         .await
                         .query_entries_visited
                         .store(0, Ordering::Relaxed);
-                    let actual = query(&ctx, &request).await.unwrap();
+                    // Intersecting several sort bounds exercises the seek beyond AWS's shape.
+                    let actual = query_with(&ctx, &request, KeyConditionShape::Unrestricted)
+                        .await
+                        .unwrap();
                     assert_eq!(actual["Count"], 0);
                     assert_eq!(actual["ScannedCount"], scanned);
                     assert!(actual.get("Items").is_none());
@@ -3560,7 +3598,9 @@ mod query_range_tests {
                         json!(format!("({condition}) OR ({condition})"));
                     assert_eq!(
                         actual,
-                        query(&ctx, &request).await.unwrap(),
+                        query_with(&ctx, &request, KeyConditionShape::Unrestricted)
+                            .await
+                            .unwrap(),
                         "{kind} {request}"
                     );
                 }
@@ -3613,23 +3653,33 @@ mod query_range_tests {
                     }
                     request["KeyConditionExpression"] =
                         json!(format!("({condition}) OR ({condition})"));
-                    assert_eq!(actual, query(&ctx, &request).await.unwrap(), "{request}");
+                    let oracle = query_with(&ctx, &request, KeyConditionShape::Unrestricted)
+                        .await
+                        .unwrap();
+                    assert_eq!(actual, oracle, "{request}");
                 }
             }
         }
-        for expression in [
-            "pk = :p AND NOT (sk < :lo)",
-            "pk = :p AND begins_with(payload, :prefix)",
-            "pk = :p OR sk < :lo",
-            "pk = :p AND sk <= :wrong",
-            "pk = :p AND sk BETWEEN :lo AND :wrong",
+        for (expression, valid) in [
+            ("pk = :p AND NOT (sk < :lo)", false),
+            ("pk = :p AND begins_with(payload, :prefix)", false),
+            ("pk = :p OR sk < :lo", false),
+            ("pk = :p AND sk < :lo AND sk > :p", false),
+            ("pk < :p", false),
+            ("sk < :lo", false),
+            ("pk = :p AND sk <= :wrong", true),
+            ("pk = :p AND sk BETWEEN :lo AND :wrong", true),
         ] {
             let request = json!({"TableName":"range-pages","KeyConditionExpression":expression,
                 "ExpressionAttributeValues":{":p":{"N":"1"},":lo":{"N":"900"},":prefix":{"S":"val"},":wrong":{"S":"wrong sort type"}},"ScanIndexForward":false,"Limit":2});
-            let actual = query(&ctx, &request).await.unwrap();
-            let mut previous = request.clone();
-            previous["KeyConditionExpression"] = json!(format!("({expression}) OR ({expression})"));
-            assert_eq!(actual, query(&ctx, &previous).await.unwrap());
+            let result = query(&ctx, &request).await;
+            assert_eq!(result.is_ok(), valid, "{expression}: {:?}", result.err());
+            if !valid {
+                assert!(matches!(
+                    query(&ctx, &request).await,
+                    Err(DdbError::Validation(_))
+                ));
+            }
         }
     }
 
@@ -3804,7 +3854,9 @@ mod query_range_tests {
                 let actual = query(&ctx, &request).await.unwrap();
                 request["KeyConditionExpression"] =
                     json!("(#p = :p AND sk >= :first) OR (#p = :p AND sk >= :first)");
-                let previous_path = query(&ctx, &request).await.unwrap();
+                let previous_path = query_with(&ctx, &request, KeyConditionShape::Unrestricted)
+                    .await
+                    .unwrap();
                 assert_eq!(actual, previous_path, "{kind}: {request}");
             }
             let invalid = json!({"TableName":"range-pages","KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":queried},"ExclusiveStartKey":{"pk":stored}});

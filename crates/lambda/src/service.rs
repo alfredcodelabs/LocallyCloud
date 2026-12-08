@@ -658,7 +658,13 @@ impl LambdaHandler {
                     }
                     Ok(result)
                 }
-                Method::GET => list_functions(&self.store, region, account),
+                Method::GET => list_functions(
+                    &self.store,
+                    region,
+                    account,
+                    query_value(req.uri.query().unwrap_or(""), "Marker").as_deref(),
+                    query_value(req.uri.query().unwrap_or(""), "MaxItems").as_deref(),
+                ),
                 _ => Err(unsupported()),
             },
             ["2015-03-31", "functions", name] => match req.method {

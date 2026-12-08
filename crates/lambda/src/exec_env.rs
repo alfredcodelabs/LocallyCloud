@@ -36,8 +36,19 @@ pub const RESERVED_ENV_KEYS: &[&str] = &[
     "TZ",
 ];
 
-/// Reject a user `Environment` map that sets any reserved key.
+/// AWS Lambda quota: the JSON-serialized `Environment.Variables` is at most 4 KB.
+pub const MAX_ENVIRONMENT_BYTES: usize = 4 * 1024;
+
+/// Reject a user `Environment` map that sets any reserved key or exceeds the size quota.
 pub fn validate_environment(env: &BTreeMap<String, String>) -> Result<(), LambdaError> {
+    let measured = serde_json::to_string(env)
+        .map_err(|error| LambdaError::InvalidParameterValue(error.to_string()))?;
+    if measured.len() > MAX_ENVIRONMENT_BYTES {
+        return Err(LambdaError::InvalidParameterValue(format!(
+            "Lambda was unable to configure your environment variables because the environment variables you have provided exceeded the {}KB limit.",
+            MAX_ENVIRONMENT_BYTES / 1024
+        )));
+    }
     for key in env.keys() {
         if RESERVED_ENV_KEYS.contains(&key.as_str()) {
             return Err(LambdaError::InvalidParameterValue(format!(

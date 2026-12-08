@@ -2003,6 +2003,45 @@ mod tests {
         // GSI consistent read is rejected.
         let qc = r#"{"TableName":"gbl","IndexName":"gsi","ConsistentRead":true,"KeyConditionExpression":"gsk = :v","ExpressionAttributeValues":{":v":{"S":"x"}}}"#;
         assert_eq!(call(&h, "Query", qc).await.status(), 400);
+        let sc = r#"{"TableName":"gbl","IndexName":"gsi","ConsistentRead":true}"#;
+        let (s, v) = call_json(&h, "Scan", sc).await;
+        assert_eq!(s, 400);
+        assert!(v["__type"]
+            .as_str()
+            .unwrap()
+            .contains("ValidationException"));
+        let scan = r#"{"TableName":"gbl","IndexName":"gsi"}"#;
+        assert_eq!(call(&h, "Scan", scan).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn update_item_updated_values_return_only_updated_attributes() {
+        let h = DynamoHandler::new();
+        let create = r#"{"TableName":"upd","KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"BillingMode":"PAY_PER_REQUEST"}"#;
+        call(&h, "CreateTable", create).await;
+        call(
+            &h,
+            "PutItem",
+            r#"{"TableName":"upd","Item":{"id":{"S":"a"},"n":{"N":"1"},"gone":{"S":"x"},"other":{"S":"kept"}}}"#,
+        )
+        .await;
+        let update = |values: &str| {
+            format!(
+                r#"{{"TableName":"upd","Key":{{"id":{{"S":"a"}}}},"UpdateExpression":"SET n = n + :one REMOVE gone","ExpressionAttributeValues":{{":one":{{"N":"1"}}}},"ReturnValues":"{values}"}}"#
+            )
+        };
+        let (_, old) = call_json(&h, "UpdateItem", &update("UPDATED_OLD")).await;
+        assert_eq!(
+            old["Attributes"],
+            serde_json::json!({"n":{"N":"1"},"gone":{"S":"x"}})
+        );
+        let (_, new) = call_json(&h, "UpdateItem", &update("UPDATED_NEW")).await;
+        assert_eq!(new["Attributes"], serde_json::json!({"n":{"N":"3"}}));
+        let (_, all) = call_json(&h, "UpdateItem", &update("ALL_NEW")).await;
+        assert_eq!(
+            all["Attributes"],
+            serde_json::json!({"id":{"S":"a"},"n":{"N":"4"},"other":{"S":"kept"}})
+        );
     }
 
     #[tokio::test]

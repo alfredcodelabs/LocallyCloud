@@ -193,7 +193,8 @@ async fn batch_select(
             })?;
         key.insert(name, value.clone());
     }
-    let (filter, names, values) = build_filter(wheres);
+    let (parts, names, values) = build_filter(wheres);
+    let filter = parts.join(" AND ");
     let names = serde_json::from_value(names)
         .map_err(|_| DdbError::Internal("Could not prepare batch predicate".into()))?;
     let values = values
@@ -452,17 +453,19 @@ async fn run(ctx: &Ctx<'_>, stmt: Stmt, req: &Value) -> Result<Value, DdbError> 
                 let hash_key = state.read().await.def.hash_key().to_string();
                 hash_key
             };
-            let use_query = wheres
+            // Only the partition-key equality is a key condition; the rest filters the query.
+            let key_position = wheres
                 .iter()
-                .any(|(attribute, operator, _)| attribute == &hash_key && operator == "=");
+                .position(|(attribute, operator, _)| attribute == &hash_key && operator == "=");
+            let use_query = key_position.is_some();
             if !wheres.is_empty() {
-                let (expr, names, values) = build_filter(&wheres);
-                let expression_field = if use_query {
-                    "KeyConditionExpression"
-                } else {
-                    "FilterExpression"
-                };
-                sreq[expression_field] = json!(expr);
+                let (mut parts, names, values) = build_filter(&wheres);
+                if let Some(position) = key_position {
+                    sreq["KeyConditionExpression"] = json!(parts.remove(position));
+                }
+                if !parts.is_empty() {
+                    sreq["FilterExpression"] = json!(parts.join(" AND "));
+                }
                 sreq["ExpressionAttributeNames"] = names;
                 sreq["ExpressionAttributeValues"] = values;
             }
@@ -526,7 +529,7 @@ fn build_update(set: &[(String, Value)], remove: &[String]) -> (String, Value, V
 }
 
 /// Build a `FilterExpression` with `#k`/`:v` aliases from WHERE terms.
-fn build_filter(wheres: &[(String, String, Value)]) -> (String, Value, Value) {
+fn build_filter(wheres: &[(String, String, Value)]) -> (Vec<String>, Value, Value) {
     let mut names = Map::new();
     let mut values = Map::new();
     let parts: Vec<String> = wheres
@@ -538,11 +541,7 @@ fn build_filter(wheres: &[(String, String, Value)]) -> (String, Value, Value) {
             format!("#k{i} {op} :v{i}")
         })
         .collect();
-    (
-        parts.join(" AND "),
-        Value::Object(names),
-        Value::Object(values),
-    )
+    (parts, Value::Object(names), Value::Object(values))
 }
 
 // ============================ parser ===========================================

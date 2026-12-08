@@ -651,6 +651,63 @@ impl ConditionExpression {
     }
 
     /// An equality required by the condition, without assuming anything beneath OR/NOT.
+    /// A Query key condition: one partition-key equality and at most one sort-key condition
+    /// (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `begins_with`) joined by AND, against values.
+    pub(crate) fn validate_key_condition(
+        &self,
+        hash: &str,
+        range: Option<&str>,
+    ) -> Result<(), DdbError> {
+        let unsupported = || DdbError::Validation("Query key condition not supported".into());
+        let key_name = |operand: &Operand| match operand {
+            Operand::Path(path) => match path.segments.as_slice() {
+                [Segment::Attr(name)] => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (mut hash_conditions, mut range_conditions) = (0, 0);
+        let mut pending = vec![&self.cond];
+        while let Some(condition) = pending.pop() {
+            let (attribute, equality) = match condition {
+                Condition::And(left, right) => {
+                    pending.extend([left.as_ref(), right.as_ref()]);
+                    continue;
+                }
+                Condition::Compare(left, op, right) => {
+                    let (name, value) = match (key_name(left), key_name(right)) {
+                        (Some(name), None) => (name, right),
+                        (None, Some(name)) => (name, left),
+                        _ => return Err(unsupported()),
+                    };
+                    if !matches!(value, Operand::Value(_)) || matches!(op, CmpOp::Ne) {
+                        return Err(unsupported());
+                    }
+                    (name, matches!(op, CmpOp::Eq))
+                }
+                Condition::Between(subject, Operand::Value(_), Operand::Value(_))
+                | Condition::BeginsWith(subject, Operand::Value(_)) => {
+                    (key_name(subject).ok_or_else(unsupported)?, false)
+                }
+                _ => return Err(unsupported()),
+            };
+            match attribute.as_str() {
+                name if name == hash && equality => hash_conditions += 1,
+                name if Some(name) == range => range_conditions += 1,
+                _ => return Err(unsupported()),
+            }
+        }
+        if hash_conditions != 1 {
+            return Err(DdbError::Validation(format!(
+                "Query condition missed key schema element: {hash}"
+            )));
+        }
+        if range_conditions > 1 {
+            return Err(unsupported());
+        }
+        Ok(())
+    }
+
     pub(crate) fn required_equality(&self, attribute: &str) -> Option<&AttributeValue> {
         let mut pending = vec![&self.cond];
         while let Some(condition) = pending.pop() {
@@ -1165,6 +1222,23 @@ impl UpdateExpression {
         let mut parser = Parser::new(tokens, names, values);
         let actions = parser.parse_update()?;
         Ok(UpdateExpression { actions })
+    }
+
+    /// Top-level attributes the actions write: the scope of `UPDATED_OLD` / `UPDATED_NEW`.
+    pub fn updated_attributes(&self) -> Vec<&str> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                UpdateAction::Set(path, _)
+                | UpdateAction::Remove(path)
+                | UpdateAction::Add(path, _)
+                | UpdateAction::Delete(path, _) => path.segments.first(),
+            })
+            .filter_map(|segment| match segment {
+                Segment::Attr(name) => Some(name.as_str()),
+                Segment::Index(_) => None,
+            })
+            .collect()
     }
 
     /// Apply the update actions to an item in place.

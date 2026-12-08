@@ -1378,6 +1378,44 @@ fn bypass_governance(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
+/// A write or simple delete replaces the current object only when versioning is not enabled.
+/// With versioning enabled it adds a version or delete marker, and a locked version stays.
+fn ensure_current_replaceable(
+    bucket: &BucketState,
+    key: &str,
+    headers: &HeaderMap,
+) -> Result<(), S3Error> {
+    if bucket.versioning == VersioningState::Enabled {
+        return Ok(());
+    }
+    bucket.objects.get(key).map_or(Ok(()), |current| {
+        ensure_not_protected(current, bypass_governance(headers))
+    })
+}
+
+/// Deleting a specific version destroys it; deleting without one behaves like a write.
+fn ensure_deletable(
+    bucket: &BucketState,
+    key: &str,
+    version_id: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<(), S3Error> {
+    let Some(version_id) = version_id else {
+        return ensure_current_replaceable(bucket, key, headers);
+    };
+    let protected = bucket
+        .versions
+        .get(key)
+        .and_then(|chain| chain.iter().find(|version| version.id == version_id))
+        .and_then(|version| match &version.value {
+            VersionValue::Object(object) => Some(object.as_ref()),
+            VersionValue::DeleteMarker => None,
+        });
+    protected.map_or(Ok(()), |object| {
+        ensure_not_protected(object, bypass_governance(headers))
+    })
+}
+
 fn ensure_not_protected(object: &StoredObject, bypass: bool) -> Result<(), S3Error> {
     if object.legal_hold {
         return Err(S3Error::AccessDenied);
@@ -1856,9 +1894,7 @@ pub(crate) async fn put_object_with_event(
     }
     let mut guard = b.write().await;
     check_write_conditions(headers, guard.objects.get(key))?;
-    if let Some(current) = guard.objects.get(key) {
-        ensure_not_protected(current, bypass_governance(headers))?;
-    }
+    ensure_current_replaceable(&guard, key, headers)?;
     let (retention, legal_hold) = object_lock_values(headers, &guard, now)?;
     let object = StoredObject {
         etag: etag_value,
@@ -2117,22 +2153,7 @@ pub async fn delete_object(
     let b = bucket(ctx, bucket_name).await?;
     let now = OffsetDateTime::now_utc();
     let mut guard = b.write().await;
-    let protected = if let Some(version_id) = version_id {
-        guard.versions.get(key).and_then(|chain| {
-            chain
-                .iter()
-                .find(|version| version.id == version_id)
-                .and_then(|version| match &version.value {
-                    VersionValue::Object(object) => Some(object.as_ref()),
-                    VersionValue::DeleteMarker => None,
-                })
-        })
-    } else {
-        guard.objects.get(key)
-    };
-    if let Some(object) = protected {
-        ensure_not_protected(object, bypass_governance(headers))?;
-    }
+    ensure_deletable(&guard, key, version_id, headers)?;
     let mut deleted_marker = false;
     let response_version = if let Some(version_id) = version_id {
         let mut removed = None;
@@ -2866,9 +2887,7 @@ pub async fn copy_object(
     }
     let mut guard = dest.write().await;
     check_write_conditions(headers, guard.objects.get(dest_key))?;
-    if let Some(current) = guard.objects.get(dest_key) {
-        ensure_not_protected(current, bypass_governance(headers))?;
-    }
+    ensure_current_replaceable(&guard, dest_key, headers)?;
     let now = OffsetDateTime::now_utc();
     let (retention, legal_hold) = object_lock_values(headers, &guard, now)?;
     let new_object = StoredObject {
@@ -3454,9 +3473,7 @@ pub async fn complete_multipart_upload(
         return Err(S3Error::InvalidPart);
     }
     check_write_conditions(headers, guard.objects.get(key))?;
-    if let Some(current) = guard.objects.get(key) {
-        ensure_not_protected(current, bypass_governance(headers))?;
-    }
+    ensure_current_replaceable(&guard, key, headers)?;
     let now = OffsetDateTime::now_utc();
     let object = StoredObject {
         body,
@@ -3871,23 +3888,7 @@ pub async fn delete_objects(
     let b = bucket(ctx, bucket_name).await?;
     let mut guard = b.write().await;
     for (key, version_id) in &objects {
-        let object = version_id.as_ref().map_or_else(
-            || guard.objects.get(key),
-            |version_id| {
-                guard.versions.get(key).and_then(|chain| {
-                    chain
-                        .iter()
-                        .find(|version| &version.id == version_id)
-                        .and_then(|version| match &version.value {
-                            VersionValue::Object(object) => Some(object.as_ref()),
-                            VersionValue::DeleteMarker => None,
-                        })
-                })
-            },
-        );
-        if let Some(object) = object {
-            ensure_not_protected(object, bypass_governance(headers))?;
-        }
+        ensure_deletable(&guard, key, version_id.as_deref(), headers)?;
     }
 
     let configuration = guard.notification_configuration.clone();

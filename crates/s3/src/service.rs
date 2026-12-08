@@ -6151,21 +6151,11 @@ mod tests {
             .status(),
             200
         );
+        // A write over a locked object adds a version; the locked version stays.
         assert_eq!(
             h.handle(req(Method::PUT, "/locked/governed", "two", &[]))
                 .await
                 .status(),
-            403
-        );
-        assert_eq!(
-            h.handle(req(
-                Method::PUT,
-                "/locked/governed",
-                "two",
-                &[("x-amz-bypass-governance-retention", "true")],
-            ))
-            .await
-            .status(),
             200
         );
         h.handle(req(
@@ -6175,10 +6165,17 @@ mod tests {
             &[],
         ))
         .await;
+        let held = h
+            .handle(req(Method::HEAD, "/locked/governed", "", &[]))
+            .await;
+        let held_version = held.headers()["x-amz-version-id"]
+            .to_str()
+            .unwrap()
+            .to_string();
         assert_eq!(
             h.handle(req(
                 Method::DELETE,
-                "/locked/governed",
+                &format!("/locked/governed?versionId={held_version}"),
                 "",
                 &[("x-amz-bypass-governance-retention", "true")],
             ))
@@ -6187,19 +6184,24 @@ mod tests {
             403
         );
 
-        h.handle(req(
-            Method::PUT,
-            "/locked/compliant",
-            "one",
-            &[
-                ("x-amz-object-lock-mode", "COMPLIANCE"),
-                (
-                    "x-amz-object-lock-retain-until-date",
-                    "2999-01-01T00:00:00Z",
-                ),
-            ],
-        ))
-        .await;
+        let compliant = h
+            .handle(req(
+                Method::PUT,
+                "/locked/compliant",
+                "one",
+                &[
+                    ("x-amz-object-lock-mode", "COMPLIANCE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        "2999-01-01T00:00:00Z",
+                    ),
+                ],
+            ))
+            .await;
+        let compliant_version = compliant.headers()["x-amz-version-id"]
+            .to_str()
+            .unwrap()
+            .to_string();
         let weaker_compliance = concat!(
             "<Retention><Mode>GOVERNANCE</Mode>",
             "<RetainUntilDate>3000-01-01T00:00:00Z</RetainUntilDate></Retention>"
@@ -6218,7 +6220,7 @@ mod tests {
         assert_eq!(
             h.handle(req(
                 Method::DELETE,
-                "/locked/compliant",
+                &format!("/locked/compliant?versionId={compliant_version}"),
                 "",
                 &[("x-amz-bypass-governance-retention", "true")],
             ))
@@ -6226,10 +6228,31 @@ mod tests {
             .status(),
             403
         );
+        // A simple delete adds a delete marker and keeps the locked version.
+        assert_eq!(
+            h.handle(req(Method::DELETE, "/locked/compliant", "", &[]))
+                .await
+                .status(),
+            204
+        );
+        assert_eq!(
+            body_string(
+                h.handle(req(
+                    Method::GET,
+                    &format!("/locked/compliant?versionId={compliant_version}"),
+                    "",
+                    &[],
+                ))
+                .await
+            )
+            .await
+            .1,
+            "one"
+        );
     }
 
     #[tokio::test]
-    async fn copy_object_enforces_governance_bypass() {
+    async fn copy_object_over_locked_object_adds_a_version() {
         let h = S3Handler::new();
         h.handle(req(
             Method::PUT,
@@ -6240,46 +6263,14 @@ mod tests {
         .await;
         h.handle(req(Method::PUT, "/locked/source", "source", &[]))
             .await;
-        h.handle(req(
-            Method::PUT,
-            "/locked/target",
-            "protected",
-            &[
-                ("x-amz-object-lock-mode", "GOVERNANCE"),
-                (
-                    "x-amz-object-lock-retain-until-date",
-                    "2999-01-01T00:00:00Z",
-                ),
-            ],
-        ))
-        .await;
+        let protected_version = locked_put(&h, "/locked/target", "protected").await;
 
-        assert_eq!(
-            h.handle(req(
-                Method::PUT,
-                "/locked/target",
-                "",
-                &[("x-amz-copy-source", "/locked/source")],
-            ))
-            .await
-            .status(),
-            403
-        );
-        assert_eq!(
-            body_string(h.handle(req(Method::GET, "/locked/target", "", &[])).await)
-                .await
-                .1,
-            "protected"
-        );
         let copied = h
             .handle(req(
                 Method::PUT,
                 "/locked/target",
                 "",
-                &[
-                    ("x-amz-copy-source", "/locked/source"),
-                    ("x-amz-bypass-governance-retention", "true"),
-                ],
+                &[("x-amz-copy-source", "/locked/source")],
             ))
             .await;
         assert_eq!(copied.status(), 200);
@@ -6290,10 +6281,45 @@ mod tests {
                 .1,
             "source"
         );
+        assert_version_body(&h, "/locked/target", &protected_version, "protected").await;
+    }
+
+    /// PUT an object under a far-future GOVERNANCE retention and return its version ID.
+    async fn locked_put(h: &S3Handler, path: &str, body: &str) -> String {
+        let put = h
+            .handle(req(
+                Method::PUT,
+                path,
+                body,
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        "2999-01-01T00:00:00Z",
+                    ),
+                ],
+            ))
+            .await;
+        put.headers()["x-amz-version-id"]
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn assert_version_body(h: &S3Handler, path: &str, version: &str, expected: &str) {
+        let read = h
+            .handle(req(
+                Method::GET,
+                &format!("{path}?versionId={version}"),
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(body_string(read).await.1, expected);
     }
 
     #[tokio::test]
-    async fn complete_multipart_enforces_governance_and_preserves_failed_upload() {
+    async fn complete_multipart_over_locked_object_adds_a_version() {
         let h = S3Handler::new();
         h.handle(req(
             Method::PUT,
@@ -6302,19 +6328,7 @@ mod tests {
             &[("x-amz-bucket-object-lock-enabled", "true")],
         ))
         .await;
-        h.handle(req(
-            Method::PUT,
-            "/locked/target",
-            "protected",
-            &[
-                ("x-amz-object-lock-mode", "GOVERNANCE"),
-                (
-                    "x-amz-object-lock-retain-until-date",
-                    "2999-01-01T00:00:00Z",
-                ),
-            ],
-        ))
-        .await;
+        let protected_version = locked_put(&h, "/locked/target", "protected").await;
         let initiated = h
             .handle(req(Method::POST, "/locked/target?uploads", "", &[]))
             .await;
@@ -6332,43 +6346,12 @@ mod tests {
             "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
         );
 
-        assert_eq!(
-            h.handle(req(
-                Method::POST,
-                &format!("/locked/target?uploadId={upload_id}"),
-                &complete,
-                &[],
-            ))
-            .await
-            .status(),
-            403
-        );
-        let listed = h
-            .handle(req(
-                Method::GET,
-                &format!("/locked/target?uploadId={upload_id}"),
-                "",
-                &[],
-            ))
-            .await;
-        assert_eq!(listed.status(), 200);
-        assert!(body_string(listed)
-            .await
-            .1
-            .contains("<PartNumber>1</PartNumber>"));
-        assert_eq!(
-            body_string(h.handle(req(Method::GET, "/locked/target", "", &[])).await)
-                .await
-                .1,
-            "protected"
-        );
-
         let completed = h
             .handle(req(
                 Method::POST,
                 &format!("/locked/target?uploadId={upload_id}"),
                 &complete,
-                &[("x-amz-bypass-governance-retention", "true")],
+                &[],
             ))
             .await;
         assert_eq!(completed.status(), 200);
@@ -6382,6 +6365,7 @@ mod tests {
                 .1,
             "replacement"
         );
+        assert_version_body(&h, "/locked/target", &protected_version, "protected").await;
         assert_eq!(
             h.handle(req(
                 Method::GET,
@@ -6472,22 +6456,13 @@ mod tests {
             &[("x-amz-bucket-object-lock-enabled", "true")],
         ))
         .await;
-        h.handle(req(
-            Method::PUT,
-            "/locked/protected",
-            "protected",
-            &[
-                ("x-amz-object-lock-mode", "GOVERNANCE"),
-                (
-                    "x-amz-object-lock-retain-until-date",
-                    "2999-01-01T00:00:00Z",
-                ),
-            ],
-        ))
-        .await;
+        let protected_version = locked_put(&h, "/locked/protected", "protected").await;
         h.handle(req(Method::PUT, "/locked/free", "free", &[]))
             .await;
-        let delete = "<Delete><Object><Key>free</Key></Object><Object><Key>protected</Key></Object></Delete>";
+        let delete = format!(
+            "<Delete><Object><Key>free</Key></Object><Object><Key>protected</Key><VersionId>{protected_version}</VersionId></Object></Delete>"
+        );
+        let delete = delete.as_str();
 
         assert_eq!(
             h.handle(req(Method::POST, "/locked?delete", delete, &[]))
@@ -6534,6 +6509,44 @@ mod tests {
                 .status(),
             404
         );
+    }
+
+    #[tokio::test]
+    async fn simple_deletes_of_locked_objects_add_delete_markers() {
+        let h = S3Handler::new();
+        h.handle(req(
+            Method::PUT,
+            "/locked",
+            "",
+            &[("x-amz-bucket-object-lock-enabled", "true")],
+        ))
+        .await;
+        let single = locked_put(&h, "/locked/single", "single").await;
+        let batched = locked_put(&h, "/locked/batched", "batched").await;
+
+        assert_eq!(
+            h.handle(req(Method::DELETE, "/locked/single", "", &[]))
+                .await
+                .status(),
+            204
+        );
+        let batch = "<Delete><Object><Key>batched</Key></Object></Delete>";
+        assert_eq!(
+            h.handle(req(Method::POST, "/locked?delete", batch, &[]))
+                .await
+                .status(),
+            200
+        );
+        for (path, version, body) in [
+            ("/locked/single", &single, "single"),
+            ("/locked/batched", &batched, "batched"),
+        ] {
+            assert_eq!(
+                h.handle(req(Method::GET, path, "", &[])).await.status(),
+                404
+            );
+            assert_version_body(&h, path, version, body).await;
+        }
     }
 
     #[tokio::test]

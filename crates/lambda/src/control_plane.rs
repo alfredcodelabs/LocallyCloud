@@ -64,6 +64,7 @@ pub fn create_function_with_image(
         }
     };
     validate_env(input)?;
+    let publish = optional_bool(input, "Publish")?;
     let environment = environment_variables(input);
     let tracing_mode = tracing_mode(input)?.unwrap_or_default();
     let mut logging_config = LoggingConfig::default();
@@ -107,21 +108,8 @@ pub fn create_function_with_image(
     };
 
     let timeout = timeout_field(input)?.unwrap_or(DEFAULT_TIMEOUT_SECS);
-    let memory_size = u32_field(input, "MemorySize").unwrap_or(DEFAULT_MEMORY_MB);
-    let ephemeral_storage = input
-        .get("EphemeralStorage")
-        .and_then(|e| e.get("Size"))
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(DEFAULT_EPHEMERAL_MB);
-    validate_range("MemorySize", memory_size, MIN_MEMORY_MB, MAX_MEMORY_MB)?;
-    validate_range("Timeout", timeout, MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS)?;
-    validate_range(
-        "EphemeralStorage",
-        ephemeral_storage,
-        MIN_EPHEMERAL_MB,
-        MAX_EPHEMERAL_MB,
-    )?;
+    let memory_size = memory_field(input)?.unwrap_or(DEFAULT_MEMORY_MB);
+    let ephemeral_storage = ephemeral_field(input)?.unwrap_or(DEFAULT_EPHEMERAL_MB);
 
     let architectures = parse_architectures(input)?.unwrap_or_else(|| vec!["x86_64".to_string()]);
     let description = input
@@ -164,6 +152,9 @@ pub fn create_function_with_image(
         image: image.filter(|_| is_image),
     };
     store.create(account, region, func.clone())?;
+    if publish {
+        return publish_version(store, region, account, &func.function_name);
+    }
     Ok((201, Some(func.to_configuration_json())))
 }
 
@@ -310,15 +301,15 @@ pub fn put_provisioned_concurrency(
 ) -> OpResult {
     let name = resolve_function_name(name, region)?;
     require_qualifier(store, region, account, &name, qualifier)?;
-    let requested = input
-        .get("ProvisionedConcurrentExecutions")
-        .and_then(Value::as_u64)
-        .filter(|v| *v >= 1)
-        .ok_or_else(|| {
-            LambdaError::InvalidParameterValue(
-                "ProvisionedConcurrentExecutions must be at least 1".into(),
-            )
-        })? as u32;
+    let requested = ranged_u32(
+        input.get("ProvisionedConcurrentExecutions"),
+        "ProvisionedConcurrentExecutions",
+        1,
+        u32::MAX,
+    )?
+    .ok_or_else(|| {
+        LambdaError::InvalidParameterValue("ProvisionedConcurrentExecutions is required".into())
+    })?;
     let config = crate::model::ProvisionedConfig {
         requested,
         last_modified: now_iso8601(),
@@ -414,14 +405,46 @@ pub fn get_function_configuration(
     Ok((200, Some(f.to_configuration_json())))
 }
 
-/// `ListFunctions` — returns the scope's functions sorted by name.
-pub fn list_functions(store: &FunctionStore, region: &str, account: &str) -> OpResult {
-    let functions: Vec<Value> = store
-        .list(account, region)
-        .iter()
-        .map(LambdaFunction::to_configuration_json)
-        .collect();
-    Ok((200, Some(serde_json::json!({ "Functions": functions }))))
+/// AWS `ListFunctions`: `MaxItems` accepts 1–10,000 and a page holds at most 50 functions.
+const LIST_FUNCTIONS_MAX_ITEMS: usize = 10_000;
+const LIST_FUNCTIONS_PAGE: usize = 50;
+
+/// `ListFunctions` — one page of the scope's functions sorted by name; `NextMarker` is the
+/// last returned name.
+pub fn list_functions(
+    store: &FunctionStore,
+    region: &str,
+    account: &str,
+    marker: Option<&str>,
+    max_items: Option<&str>,
+) -> OpResult {
+    let limit = match max_items {
+        None => LIST_FUNCTIONS_PAGE,
+        Some(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|items| (1..=LIST_FUNCTIONS_MAX_ITEMS).contains(items))
+            .ok_or_else(|| {
+                LambdaError::InvalidParameterValue(format!(
+                    "MaxItems must be an integer between 1 and {LIST_FUNCTIONS_MAX_ITEMS}"
+                ))
+            })?
+            .min(LIST_FUNCTIONS_PAGE),
+    };
+    let functions = store.list(account, region);
+    let start = marker.map_or(0, |marker| {
+        functions.partition_point(|function| function.function_name.as_str() <= marker)
+    });
+    let page: Vec<&LambdaFunction> = functions.iter().skip(start).take(limit).collect();
+    let mut body = serde_json::json!({
+        "Functions": page.iter().map(|function| function.to_configuration_json()).collect::<Vec<_>>()
+    });
+    if start + page.len() < functions.len() {
+        if let Some(last) = page.last() {
+            body["NextMarker"] = Value::String(last.function_name.clone());
+        }
+    }
+    Ok((200, Some(body)))
 }
 
 /// `DeleteFunction` — removes the function, returning HTTP 204.
@@ -714,21 +737,8 @@ pub fn update_function_configuration(
         }
     }
     let timeout = timeout_field(input)?;
-    if let Some(t) = timeout {
-        validate_range("Timeout", t, MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS)?;
-    }
-    let memory = u32_field(input, "MemorySize");
-    if let Some(m) = memory {
-        validate_range("MemorySize", m, MIN_MEMORY_MB, MAX_MEMORY_MB)?;
-    }
-    let ephemeral = input
-        .get("EphemeralStorage")
-        .and_then(|e| e.get("Size"))
-        .and_then(Value::as_u64)
-        .map(|v| v as u32);
-    if let Some(e) = ephemeral {
-        validate_range("EphemeralStorage", e, MIN_EPHEMERAL_MB, MAX_EPHEMERAL_MB)?;
-    }
+    let memory = memory_field(input)?;
+    let ephemeral = ephemeral_field(input)?;
 
     let runtime = input
         .get("Runtime")
@@ -863,6 +873,7 @@ pub fn update_function_code_with_image(
         (code_sha256, code_size, code_zip)
     };
     check_revision(input, &current)?;
+    let publish = optional_bool(input, "Publish")?;
     if dry_run(input)? {
         return Ok((200, Some(current.to_configuration_json())));
     }
@@ -885,6 +896,10 @@ pub fn update_function_code_with_image(
             f.revision_id = Uuid::new_v4().to_string();
         })
         .ok_or_else(|| not_found(&name))?;
+    if publish {
+        let (_, version) = publish_version(store, region, account, &name)?;
+        return Ok((200, version));
+    }
     Ok((200, Some(updated.to_configuration_json())))
 }
 
@@ -904,12 +919,16 @@ fn check_revision(input: &Value, current: &LambdaFunction) -> Result<(), LambdaE
 
 /// `UpdateFunctionCode.DryRun`: validate the request without modifying the function.
 pub(crate) fn dry_run(input: &Value) -> Result<bool, LambdaError> {
-    match input.get("DryRun") {
+    optional_bool(input, "DryRun")
+}
+
+fn optional_bool(input: &Value, field: &str) -> Result<bool, LambdaError> {
+    match input.get(field) {
         None => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => Err(LambdaError::InvalidParameterValue(
-            "DryRun must be a boolean".into(),
-        )),
+        Some(_) => Err(LambdaError::InvalidParameterValue(format!(
+            "{field} must be a boolean"
+        ))),
     }
 }
 
@@ -1566,13 +1585,21 @@ pub fn list_layer_versions(
     Ok((200, Some(serde_json::json!({ "LayerVersions": versions }))))
 }
 
-fn validate_range(field: &str, value: u32, min: u32, max: u32) -> Result<(), LambdaError> {
-    if value < min || value > max {
-        Err(LambdaError::InvalidParameterValue(format!(
+/// An optional integer member; a non-integer or out-of-range value is rejected, never truncated.
+fn ranged_u32(
+    value: Option<&Value>,
+    field: &str,
+    min: u32,
+    max: u32,
+) -> Result<Option<u32>, LambdaError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
+        Some(parsed) if (min..=max).contains(&parsed) => Ok(Some(parsed)),
+        _ => Err(LambdaError::InvalidParameterValue(format!(
             "{field} value {value} is outside the valid range [{min}, {max}]"
-        )))
-    } else {
-        Ok(())
+        ))),
     }
 }
 
@@ -1671,22 +1698,26 @@ fn require_str<'a>(input: &'a Value, field: &str) -> Result<&'a str, LambdaError
 }
 
 fn timeout_field(input: &Value) -> Result<Option<u32>, LambdaError> {
-    let Some(value) = input.get("Timeout") else {
-        return Ok(None);
-    };
-    let timeout = value
-        .as_u64()
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| {
-            LambdaError::InvalidParameterValue(format!(
-                "Timeout must be an integer between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"
-            ))
-        })?;
-    Ok(Some(timeout))
+    ranged_u32(
+        input.get("Timeout"),
+        "Timeout",
+        MIN_TIMEOUT_SECS,
+        MAX_TIMEOUT_SECS,
+    )
 }
 
-fn u32_field(input: &Value, field: &str) -> Option<u32> {
-    input.get(field).and_then(Value::as_u64).map(|v| v as u32)
+fn memory_field(input: &Value) -> Result<Option<u32>, LambdaError> {
+    ranged_u32(
+        input.get("MemorySize"),
+        "MemorySize",
+        MIN_MEMORY_MB,
+        MAX_MEMORY_MB,
+    )
+}
+
+fn ephemeral_field(input: &Value) -> Result<Option<u32>, LambdaError> {
+    let size = input.get("EphemeralStorage").and_then(|e| e.get("Size"));
+    ranged_u32(size, "EphemeralStorage", MIN_EPHEMERAL_MB, MAX_EPHEMERAL_MB)
 }
 
 /// Fields that only apply to Zip packages are rejected for Image packages.
@@ -2875,7 +2906,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (_, body) = list_functions(&store, "us-east-1", "000000000000").unwrap();
+        let (_, body) = list_functions(&store, "us-east-1", "000000000000", None, None).unwrap();
         let body = body.unwrap();
         let names: Vec<&str> = body["Functions"]
             .as_array()
@@ -2884,6 +2915,124 @@ mod tests {
             .map(|f| f["FunctionName"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["a", "b"]);
+        assert!(body.get("NextMarker").is_none());
+    }
+
+    #[test]
+    fn list_functions_pages_with_max_items_and_marker() {
+        let store = FunctionStore::new();
+        for name in ["a", "b", "c"] {
+            create_function(
+                &store,
+                "us-east-1",
+                "000000000000",
+                &create_input(name),
+                None,
+            )
+            .unwrap();
+        }
+        let page = |marker: Option<&str>| {
+            list_functions(&store, "us-east-1", "000000000000", marker, Some("2"))
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let names = |body: &Value| -> Vec<String> {
+            body["Functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["FunctionName"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let first = page(None);
+        assert_eq!(names(&first), ["a", "b"]);
+        assert_eq!(first["NextMarker"], "b");
+        let second = page(Some("b"));
+        assert_eq!(names(&second), ["c"]);
+        assert!(second.get("NextMarker").is_none());
+        for invalid in ["0", "10001", "x"] {
+            assert!(matches!(
+                list_functions(&store, "us-east-1", "000000000000", None, Some(invalid)),
+                Err(LambdaError::InvalidParameterValue(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn numeric_members_are_rejected_instead_of_truncated() {
+        use serde_json::json;
+        let store = FunctionStore::new();
+        let wrapped_to_128 = (1_u64 << 32) + 128;
+        for (field, value) in [
+            ("MemorySize", json!(wrapped_to_128)),
+            ("MemorySize", json!("128")),
+            ("Timeout", json!(-1)),
+        ] {
+            let mut input = create_input("f");
+            input[field] = value.clone();
+            assert!(
+                matches!(
+                    create_function(&store, "us-east-1", "000000000000", &input, None),
+                    Err(LambdaError::InvalidParameterValue(_))
+                ),
+                "{field}={value}"
+            );
+        }
+        let mut input = create_input("f");
+        input["EphemeralStorage"] = json!({"Size": (1_u64 << 32) + 512});
+        assert!(create_function(&store, "us-east-1", "000000000000", &input, None).is_err());
+        assert!(store.get("000000000000", "us-east-1", "f").is_none());
+    }
+
+    #[test]
+    fn environment_over_four_kilobytes_is_rejected() {
+        use serde_json::json;
+        let store = FunctionStore::new();
+        let mut input = create_input("f");
+        input["Environment"] = json!({"Variables": {"K": "v".repeat(4 * 1024)}});
+        assert!(matches!(
+            create_function(&store, "us-east-1", "000000000000", &input, None),
+            Err(LambdaError::InvalidParameterValue(message)) if message.contains("4KB")
+        ));
+        input["Environment"] = json!({"Variables": {"K": "v".repeat(4 * 1024 - 16)}});
+        assert!(create_function(&store, "us-east-1", "000000000000", &input, None).is_ok());
+    }
+
+    #[test]
+    fn publish_creates_a_version_on_create_and_code_update() {
+        use serde_json::json;
+        let store = FunctionStore::new();
+        let mut input = create_input("f");
+        input["Publish"] = json!(true);
+        let (status, body) =
+            create_function(&store, "us-east-1", "000000000000", &input, None).unwrap();
+        assert_eq!(status, 201);
+        assert_eq!(body.unwrap()["Version"], "1");
+
+        let mut update = json!({"ZipFile": create_input("f")["Code"]["ZipFile"].clone()});
+        update["Publish"] = json!(true);
+        let (status, body) = update_function_code_with_image(
+            &store,
+            "us-east-1",
+            "000000000000",
+            "f",
+            &update,
+            None,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body.unwrap()["Version"], "2");
+        update["Publish"] = json!("yes");
+        assert!(update_function_code_with_image(
+            &store,
+            "us-east-1",
+            "000000000000",
+            "f",
+            &update,
+            None
+        )
+        .is_err());
     }
 
     // ---- Reserved concurrency ----
