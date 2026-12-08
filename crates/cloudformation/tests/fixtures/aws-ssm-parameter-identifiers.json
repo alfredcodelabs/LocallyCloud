@@ -1,0 +1,6 @@
+{
+  "source": "https://raw.githubusercontent.com/aws-cloudformation/aws-cloudformation-resource-providers-ssm/master/aws-ssm-parameter/aws-ssm-parameter.json",
+  "retrievedAt": "2026-12-08",
+  "typeName": "AWS::SSM::Parameter",
+  "primaryIdentifier": ["/properties/Name"]
+}

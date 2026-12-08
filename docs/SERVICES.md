@@ -186,6 +186,13 @@ resources, rollback, live resource progress and paginated `ListChangeSets`.
 Install custom-resource runtimes before deployment; missing callbacks wait until
 `ServiceTimeout`.
 
+`AWS::SSM::Parameter` provisions Standard `String` and `StringList` parameters through
+the native SSM API. `Ref` returns the name; `GetAtt` exposes `Arn`, `Type` and `Value`.
+Value/description/tag updates are in place; changing `Name` replaces the parameter.
+Tags use a map. `SecureString` is not supported by CloudFormation; nonempty
+`AllowedPattern`, advanced tiers, parameter policies and non-`text` data types remain
+unsupported by native SSM. Automatic `aws:cloudformation:*` tags are not added.
+
 IAM role creation forwards `PermissionsBoundary` and `Tags` in the same authorized
 `CreateRole` call. Updates change the boundary, tags, description and maximum
 session duration in place; a failed step reverts the steps already applied.
@@ -272,7 +279,7 @@ These fail with an actionable error before any resource changes:
 
 - Nested stacks, drift detection, resource imports, StackSets, registry and hooks,
   and generated templates return `UnsupportedOperation`.
-- AWS-specific and SSM parameter types are unsupported. `String`, `Number`,
+- AWS-specific and SSM template input parameter types are unsupported. `String`, `Number`,
   `CommaDelimitedList` and `List<Number>` are supported.
 - Change-set `ClientToken` is rejected. Lifecycle request tokens prevent repeated
   stack operations, but do not make downstream service changes crash-atomic.

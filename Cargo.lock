@@ -2755,6 +2755,7 @@ dependencies = [
  "locallycloud-s3",
  "locallycloud-sns",
  "locallycloud-sqs",
+ "locallycloud-ssm",
  "locallycloud-state",
  "locallycloud-stepfunctions",
  "quick-xml",

@@ -80,7 +80,7 @@ impl From<SsmError> for AwsError {
             ),
             SsmError::UnsupportedParameterType => (
                 "UnsupportedParameterType",
-                "Only Standard String and SecureString parameters are supported by this milestone",
+                "Only Standard String, StringList and SecureString parameters are supported by this milestone",
                 400,
             ),
             SsmError::ParameterAlreadyExists => (

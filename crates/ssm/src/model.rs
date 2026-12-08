@@ -46,6 +46,7 @@ impl Drop for SecretString {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum ParameterValue {
     Plain(SecretString),
+    StringList(SecretString),
     Encrypted {
         ciphertext: Vec<u8>,
         key_arn: String,
@@ -57,13 +58,14 @@ impl ParameterValue {
     pub(crate) fn parameter_type(&self) -> &'static str {
         match self {
             Self::Plain(_) => "String",
+            Self::StringList(_) => "StringList",
             Self::Encrypted { .. } => "SecureString",
         }
     }
 
     pub(crate) fn key_id(&self) -> Option<&str> {
         match self {
-            Self::Plain(_) => None,
+            Self::Plain(_) | Self::StringList(_) => None,
             Self::Encrypted { key_id, .. } => Some(key_id),
         }
     }
@@ -81,6 +83,7 @@ pub(crate) struct ParameterRecord {
 
 pub(crate) enum ParameterValueSnapshot {
     Plain(String),
+    StringList(String),
     Encrypted {
         ciphertext: Vec<u8>,
         key_arn: String,

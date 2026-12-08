@@ -36,6 +36,23 @@ mod by_path;
 
 const KMS_CALL_LIMIT: Duration = Duration::from_secs(2);
 
+#[derive(PartialEq, Eq)]
+enum ParameterType {
+    String,
+    StringList,
+    SecureString,
+}
+impl ParameterType {
+    fn parse(value: Option<&str>) -> Result<Self, SsmError> {
+        match value {
+            None | Some("String") => Ok(Self::String),
+            Some("StringList") => Ok(Self::StringList),
+            Some("SecureString") => Ok(Self::SecureString),
+            Some(_) => Err(SsmError::UnsupportedParameterType),
+        }
+    }
+}
+
 fn request_tag_context(tags: Option<&BTreeMap<String, String>>) -> BTreeMap<String, Vec<String>> {
     let mut context: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(tags) = tags.filter(|tags| !tags.is_empty()) {
@@ -143,11 +160,8 @@ impl SsmHandler {
         {
             return Err(SsmError::Validation);
         }
-        let parameter_type = request.parameter_type.as_deref().unwrap_or("String");
-        if !matches!(parameter_type, "String" | "SecureString") {
-            return Err(SsmError::UnsupportedParameterType);
-        }
-        if request.key_id.is_some() && parameter_type != "SecureString" {
+        let parameter_type = ParameterType::parse(request.parameter_type.as_deref())?;
+        if request.key_id.is_some() && parameter_type != ParameterType::SecureString {
             return Err(SsmError::Validation);
         }
         if request.key_id.as_deref().is_some_and(str::is_empty) {
@@ -185,39 +199,44 @@ impl SsmHandler {
             &scope.parameter_arn(&request.name),
             context,
         )?;
-        let value = if parameter_type == "SecureString" {
-            let dispatcher = self.dispatcher()?;
-            let context = encryption_context(scope, &request.name);
-            let (call, canonical_key) = dispatcher
-                .kms_call_context(
-                    service_request,
-                    "ssm",
-                    "kms:Encrypt",
-                    request.key_id.as_deref().unwrap_or("alias/aws/ssm"),
-                    &context,
-                    KMS_CALL_LIMIT,
-                )
-                .await
-                .map_err(map_kms_error)?;
-            let output = dispatcher
-                .kms_encrypt_bounded(
-                    KmsEncryptRequest {
-                        call,
-                        key: KmsKeySelector::Explicit(canonical_key),
-                        plaintext: SensitiveBytes::new(request.value.into_bytes()),
-                        encryption_context: context,
-                    },
-                    KMS_CALL_LIMIT,
-                )
-                .await
-                .map_err(map_kms_error)?;
-            ParameterValue::Encrypted {
-                ciphertext: output.ciphertext.into_vec(),
-                key_arn: output.key_id,
-                key_id: request.key_id.unwrap_or_else(|| "alias/aws/ssm".to_owned()),
+        let value = match parameter_type {
+            ParameterType::SecureString => {
+                let dispatcher = self.dispatcher()?;
+                let context = encryption_context(scope, &request.name);
+                let (call, canonical_key) = dispatcher
+                    .kms_call_context(
+                        service_request,
+                        "ssm",
+                        "kms:Encrypt",
+                        request.key_id.as_deref().unwrap_or("alias/aws/ssm"),
+                        &context,
+                        KMS_CALL_LIMIT,
+                    )
+                    .await
+                    .map_err(map_kms_error)?;
+                let output = dispatcher
+                    .kms_encrypt_bounded(
+                        KmsEncryptRequest {
+                            call,
+                            key: KmsKeySelector::Explicit(canonical_key),
+                            plaintext: SensitiveBytes::new(request.value.into_bytes()),
+                            encryption_context: context,
+                        },
+                        KMS_CALL_LIMIT,
+                    )
+                    .await
+                    .map_err(map_kms_error)?;
+                ParameterValue::Encrypted {
+                    ciphertext: output.ciphertext.into_vec(),
+                    key_arn: output.key_id,
+                    key_id: request.key_id.unwrap_or_else(|| "alias/aws/ssm".to_owned()),
+                }
             }
-        } else {
-            ParameterValue::Plain(SecretString::new(request.value))
+            ParameterType::StringList => {
+                let parts = request.value.split(',').map(str::trim).collect::<Vec<_>>();
+                ParameterValue::StringList(SecretString::new(parts.join(",")))
+            }
+            ParameterType::String => ParameterValue::Plain(SecretString::new(request.value)),
         };
         let store = self.store.clone();
         let scope = scope.clone();
@@ -277,6 +296,7 @@ impl SsmHandler {
         }
         let (parameter_type, value) = match parameter.value {
             ParameterValueSnapshot::Plain(value) => ("String", value),
+            ParameterValueSnapshot::StringList(value) => ("StringList", value),
             ParameterValueSnapshot::Encrypted {
                 ciphertext,
                 key_arn,
@@ -696,6 +716,45 @@ mod persistence_tests {
             region: "us-east-1".into(),
             account_id: "000000000000".into(),
             request_id: "test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn string_list_type_value_and_metadata_survive_restart() {
+        let registry = ServiceRegistry::with_known_services();
+        let path = std::env::temp_dir()
+            .join(format!("locallycloud-ssm-list-{}", uuid::Uuid::new_v4()))
+            .join("state.sqlite3");
+        let state = Arc::new(StateDb::open(path).unwrap());
+        let handler = SsmHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
+        let response = handler
+            .handle(request(
+                "PutParameter",
+                json!({"Name":"/lists/config","Type":"StringList","Value":"first, second"}),
+            ))
+            .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        drop(handler);
+        let restarted = SsmHandler::with_state(Arc::downgrade(&registry), state).unwrap();
+        for (operation, body) in [
+            ("GetParameter", json!({"Name":"/lists/config"})),
+            ("GetParameters", json!({"Names":["/lists/config"]})),
+            ("DescribeParameters", json!({})),
+        ] {
+            let response = restarted.handle(request(operation, body)).await;
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let value: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            let item = if operation == "GetParameter" {
+                &value["Parameter"]
+            } else {
+                &value["Parameters"][0]
+            };
+            assert_eq!(item["Type"], "StringList");
+            if operation != "DescribeParameters" {
+                assert_eq!(item["Value"], "first,second");
+            }
         }
     }
 

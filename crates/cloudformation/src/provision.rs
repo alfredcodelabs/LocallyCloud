@@ -45,6 +45,8 @@ pub(crate) use replacement::defers_replacement;
 mod athena;
 mod s3_configuration;
 mod scheduler;
+mod ssm;
+pub(crate) use ssm::validate_ssm_parameter_properties;
 mod ses;
 pub(crate) use ec2::validate_network_property_names;
 
@@ -86,6 +88,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::Glue::Database",
     "AWS::Glue::Table",
     "AWS::Athena::WorkGroup",
+    "AWS::SSM::Parameter",
     "AWS::KMS::Key",
     "AWS::KMS::Alias",
     "AWS::SES::EmailIdentity",
@@ -281,6 +284,7 @@ impl Provisioner {
             }
             "AWS::Glue::Database" => self.glue_database(logical_id, properties).await,
             "AWS::Glue::Table" => self.glue_table(logical_id, properties).await,
+            "AWS::SSM::Parameter" => self.ssm_parameter(logical_id, stack_name, properties).await,
             "AWS::Athena::WorkGroup" => self.athena_workgroup(logical_id, properties).await,
             "AWS::KMS::Key" => self.kms_key(logical_id, properties).await,
             "AWS::KMS::Alias" => self.kms_alias(logical_id, properties).await,
@@ -543,6 +547,10 @@ impl Provisioner {
             }
             "AWS::Glue::Table" => {
                 self.update_glue_table(logical_id, current, previous_properties, properties)
+                    .await
+            }
+            "AWS::SSM::Parameter" => {
+                self.update_ssm_parameter(logical_id, current, previous_properties, properties)
                     .await
             }
             "AWS::Athena::WorkGroup" => {
@@ -979,6 +987,7 @@ impl Provisioner {
             }
             "AWS::Glue::Database" => self.delete_glue_database(physical_id, properties).await,
             "AWS::Glue::Table" => self.delete_glue_table(physical_id, properties).await,
+            "AWS::SSM::Parameter" => self.delete_ssm_parameter(physical_id).await,
             "AWS::Athena::WorkGroup" => self.delete_athena_workgroup(physical_id, properties).await,
             "AWS::KMS::Key" => self.delete_kms_key(physical_id, properties).await,
             "AWS::KMS::Alias" => self.delete_kms_alias(physical_id).await,

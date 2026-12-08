@@ -169,6 +169,9 @@ impl ParameterStore {
                 ParameterValue::Plain(value) => {
                     ParameterValueSnapshot::Plain(value.expose().to_owned())
                 }
+                ParameterValue::StringList(value) => {
+                    ParameterValueSnapshot::StringList(value.expose().to_owned())
+                }
                 ParameterValue::Encrypted {
                     ciphertext,
                     key_arn,
@@ -527,7 +530,9 @@ mod tests {
                 assert_eq!(ciphertext, vec![0x81, 0x82, 0x83]);
                 assert_eq!(key_arn, "arn:aws:kms:us-east-1:000000000000:key/test");
             }
-            ParameterValueSnapshot::Plain(_) => panic!("SecureString lost its ciphertext"),
+            ParameterValueSnapshot::Plain(_) | ParameterValueSnapshot::StringList(_) => {
+                panic!("SecureString lost its ciphertext")
+            }
         }
     }
 }

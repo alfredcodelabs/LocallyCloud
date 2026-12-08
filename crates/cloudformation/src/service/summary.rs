@@ -138,7 +138,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::Glue::Table" => &["CatalogId,DatabaseName,Name"],
         "AWS::ECS::Cluster" => &["ClusterName"],
         "AWS::Glue::Database" => &["DatabaseName"],
-        "AWS::Athena::WorkGroup" => &["Name"],
+        "AWS::Athena::WorkGroup" | "AWS::SSM::Parameter" => &["Name"],
         "AWS::KinesisFirehose::DeliveryStream" => &["DeliveryStreamName"],
         "AWS::ApiGateway::Deployment" => &["DeploymentId,RestApiId"],
         "AWS::ApiGateway::DomainName" | "AWS::ApiGatewayV2::DomainName" => &["DomainName"],
@@ -225,7 +225,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 2, // Authorizer v2 and Athena workgroups have public-schema fixtures below.
+            expected.len() + 3, // Authorizer v2, Athena workgroups and SSM parameters have schema coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -297,6 +297,25 @@ mod tests {
         let template = Template::parse(r#"{"Resources":{"Queries":{"Type":"AWS::Athena::WorkGroup","Properties":{"Name":"queries"}}}}"#).unwrap();
         let xml = render_template_summary(&template, true);
         assert!(xml.contains("<ResourceType>AWS::Athena::WorkGroup</ResourceType>"));
+        assert!(xml.contains("<ResourceIdentifiers><member>Name</member></ResourceIdentifiers>"));
+    }
+    #[test]
+    fn ssm_parameter_summary_uses_the_public_schema_identifier() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/aws-ssm-parameter-identifiers.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            schema["primaryIdentifier"],
+            serde_json::json!(["/properties/Name"])
+        );
+        assert_eq!(
+            resource_identifiers(schema["typeName"].as_str().unwrap()),
+            &["Name"]
+        );
+        let template=Template::parse(r#"{"Resources":{"AuthTokensParameter":{"Type":"AWS::SSM::Parameter","Properties":{"Type":"String","Value":"fake"}}}}"#).unwrap();
+        let xml = render_template_summary(&template, true);
+        assert!(xml.contains("<ResourceType>AWS::SSM::Parameter</ResourceType>"));
         assert!(xml.contains("<ResourceIdentifiers><member>Name</member></ResourceIdentifiers>"));
     }
 }
