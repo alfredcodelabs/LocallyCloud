@@ -9,6 +9,7 @@ use quick_xml::Reader;
 use serde_json::{Map, Number, Value};
 
 use crate::error::S3Error;
+use crate::xml::MAX_XML_DEPTH;
 
 type Result<T> = std::result::Result<T, S3Error>;
 
@@ -320,6 +321,7 @@ fn parse_xml(xml: &[u8]) -> Result<Node> {
     loop {
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
+                ensure_depth(&stack)?;
                 validate_attributes(&event, stack.is_empty() && root.is_none())?;
                 let name = xml_name(event.name().as_ref())?;
                 stack.push(Node {
@@ -329,6 +331,7 @@ fn parse_xml(xml: &[u8]) -> Result<Node> {
                 });
             }
             Ok(Event::Empty(event)) => {
+                ensure_depth(&stack)?;
                 validate_attributes(&event, stack.is_empty() && root.is_none())?;
                 let node = Node {
                     name: xml_name(event.name().as_ref())?,
@@ -378,6 +381,16 @@ fn parse_xml(xml: &[u8]) -> Result<Node> {
         return invalid("unclosed XML element");
     }
     root.ok_or_else(|| S3Error::InvalidRequest("empty XML request".to_owned()))
+}
+
+/// The tree is dropped recursively, so its depth must stay bounded like other S3 documents.
+fn ensure_depth(stack: &[Node]) -> Result<()> {
+    if stack.len() >= MAX_XML_DEPTH {
+        return invalid(&format!(
+            "XML request nested deeper than {MAX_XML_DEPTH} elements"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_attributes(event: &quick_xml::events::BytesStart<'_>, root: bool) -> Result<()> {
@@ -1592,6 +1605,34 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nested_request(depth: usize) -> Vec<u8> {
+        let inner = depth - 1;
+        format!(
+            "<SelectObjectContentRequest>{}{}</SelectObjectContentRequest>",
+            "<a>".repeat(inner),
+            "</a>".repeat(inner)
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn request_xml_depth_is_bounded_before_the_tree_is_built() {
+        assert!(parse_xml(&nested_request(MAX_XML_DEPTH)).is_ok());
+        for depth in [MAX_XML_DEPTH + 1, 100_000] {
+            let error = parse_xml(&nested_request(depth)).unwrap_err();
+            assert!(
+                matches!(&error, S3Error::InvalidRequest(message) if message.contains("nested deeper")),
+                "depth {depth}: {error:?}"
+            );
+        }
+        let empty_too_deep = format!(
+            "<SelectObjectContentRequest>{}<b/>{}</SelectObjectContentRequest>",
+            "<a>".repeat(MAX_XML_DEPTH - 1),
+            "</a>".repeat(MAX_XML_DEPTH - 1)
+        );
+        assert!(parse_xml(empty_too_deep.as_bytes()).is_err());
+    }
 
     fn request(expression: &str, input: &str, output: &str) -> Vec<u8> {
         format!(

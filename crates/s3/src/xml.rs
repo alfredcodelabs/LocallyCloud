@@ -4,7 +4,7 @@ use crate::error::S3Error;
 
 const MAX_XML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XML_NODES: usize = 100_001;
-const MAX_XML_DEPTH: usize = 32;
+pub(crate) const MAX_XML_DEPTH: usize = 32;
 
 #[derive(Debug, Clone)]
 pub(crate) struct XmlNode {
