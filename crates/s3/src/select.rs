@@ -12,6 +12,13 @@ use crate::error::S3Error;
 
 type Result<T> = std::result::Result<T, S3Error>;
 
+/// AWS S3 Select quota: the SQL expression is at most 256 KB.
+pub(crate) const MAX_EXPRESSION_BYTES: usize = 256 * 1024;
+/// Emulator safeguard: bounds parser and evaluator recursion over a client expression.
+const MAX_EXPRESSION_NESTING: usize = 32;
+/// Emulator safeguard: bounds the operators and function calls a filter evaluates per record.
+const MAX_EXPRESSION_OPERATORS: usize = 256;
+
 /// Executes a `SelectObjectContentRequest` against an object and returns an AWS event stream.
 pub fn execute(request_xml: &[u8], object: &[u8]) -> Result<Bytes> {
     let request = Request::parse(request_xml).map_err(map_request_error)?;
@@ -417,6 +424,12 @@ fn map_request_error(error: S3Error) -> S3Error {
 }
 
 fn map_expression_error(error: S3Error) -> S3Error {
+    if matches!(
+        error,
+        S3Error::ExpressionTooLong | S3Error::MaxOperatorsExceeded
+    ) {
+        return error;
+    }
     let message = invalid_message(error);
     if message.contains("not supported") || message.contains("unsupported") {
         S3Error::UnsupportedSqlOperation(message)
@@ -800,14 +813,29 @@ fn tokenize(sql: &str) -> Result<Vec<Token>> {
 struct Parser {
     tokens: Vec<Token>,
     index: usize,
+    nesting: usize,
+    operators: usize,
 }
 
 impl Parser {
     fn new(sql: &str) -> Result<Self> {
+        if sql.len() > MAX_EXPRESSION_BYTES {
+            return Err(S3Error::ExpressionTooLong);
+        }
         Ok(Self {
             tokens: tokenize(sql)?,
             index: 0,
+            nesting: 0,
+            operators: 0,
         })
+    }
+
+    fn count_operator(&mut self) -> Result<()> {
+        self.operators += 1;
+        if self.operators > MAX_EXPRESSION_OPERATORS {
+            return Err(S3Error::MaxOperatorsExceeded);
+        }
+        Ok(())
     }
 
     fn parse(mut self) -> Result<Query> {
@@ -890,6 +918,7 @@ impl Parser {
     fn parse_or(&mut self) -> Result<Expr> {
         let mut expr = self.parse_and()?;
         while self.consume_word("OR") {
+            self.count_operator()?;
             expr = Expr::Binary {
                 left: Box::new(expr),
                 op: BinaryOp::Or,
@@ -902,6 +931,7 @@ impl Parser {
     fn parse_and(&mut self) -> Result<Expr> {
         let mut expr = self.parse_not()?;
         while self.consume_word("AND") {
+            self.count_operator()?;
             expr = Expr::Binary {
                 left: Box::new(expr),
                 op: BinaryOp::And,
@@ -913,6 +943,7 @@ impl Parser {
 
     fn parse_not(&mut self) -> Result<Expr> {
         if self.consume_word("NOT") {
+            self.count_operator()?;
             Ok(Expr::Not(Box::new(self.parse_not()?)))
         } else {
             self.parse_predicate()
@@ -922,6 +953,7 @@ impl Parser {
     fn parse_predicate(&mut self) -> Result<Expr> {
         let value = self.parse_scalar()?;
         if let Some(operator) = self.take_operator() {
+            self.count_operator()?;
             let op = match operator.as_str() {
                 "=" => BinaryOp::Equal,
                 "<>" => BinaryOp::NotEqual,
@@ -938,6 +970,7 @@ impl Parser {
             });
         }
         if self.consume_word("IS") {
+            self.count_operator()?;
             let negated = self.consume_word("NOT");
             self.expect_word("NULL")?;
             return Ok(Expr::IsNull {
@@ -947,6 +980,7 @@ impl Parser {
         }
         let negated = self.consume_word("NOT");
         if self.consume_word("BETWEEN") {
+            self.count_operator()?;
             let low = self.parse_scalar()?;
             self.expect_word("AND")?;
             let high = self.parse_scalar()?;
@@ -958,6 +992,7 @@ impl Parser {
             });
         }
         if self.consume_word("IN") {
+            self.count_operator()?;
             self.expect(&Token::LeftParen)?;
             if self
                 .peek_word()
@@ -977,6 +1012,7 @@ impl Parser {
             });
         }
         if self.consume_word("LIKE") {
+            self.count_operator()?;
             return Ok(Expr::Like {
                 value: Box::new(value),
                 pattern: Box::new(self.parse_scalar()?),
@@ -989,7 +1025,18 @@ impl Parser {
         Ok(value)
     }
 
+    /// Every recursive path (parentheses, function arguments, CAST) re-enters here.
     fn parse_scalar(&mut self) -> Result<Expr> {
+        if self.nesting == MAX_EXPRESSION_NESTING {
+            return Err(S3Error::MaxOperatorsExceeded);
+        }
+        self.nesting += 1;
+        let expr = self.parse_operand();
+        self.nesting -= 1;
+        expr
+    }
+
+    fn parse_operand(&mut self) -> Result<Expr> {
         match self.next() {
             Some(Token::String(value)) => Ok(Expr::Literal(Value::String(value))),
             Some(Token::Number(value)) => {
@@ -1026,6 +1073,7 @@ impl Parser {
 
     fn parse_word_expression(&mut self, word: String) -> Result<Expr> {
         if self.consume(&Token::LeftParen) {
+            self.count_operator()?;
             let upper = word.to_ascii_uppercase();
             if matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
                 return invalid(&format!("aggregate function {upper} is not supported"));
@@ -1659,6 +1707,62 @@ mod tests {
         let xml = request("SELECT COUNT(_1) FROM S3Object", "<CSV/>", "<CSV/>");
         assert!(
             matches!(execute(&xml, b"a"), Err(S3Error::UnsupportedSqlOperation(message)) if message.contains("aggregate"))
+        );
+    }
+
+    fn select_where(filter: &str) -> Result<Bytes> {
+        let xml = request(
+            &format!("SELECT * FROM S3Object WHERE {filter}"),
+            "<CSV/>",
+            "<CSV/>",
+        );
+        execute(&xml, b"a\n")
+    }
+
+    /// Adversarial expressions run on the default 2 MiB test thread stack, like a request
+    /// worker; without the bounds they overflow the stack in parsing, evaluation or drop.
+    #[test]
+    fn rejects_adversarial_expressions_before_evaluation() {
+        let deep_not = "NOT ".repeat(50_000) + "TRUE";
+        let deep_parens = "(".repeat(100_000) + "TRUE" + &")".repeat(100_000);
+        let deep_calls = "LOWER(".repeat(20_000) + "_1" + &")".repeat(20_000) + " = 'a'";
+        let long_or = vec!["_1 = 'a'"; 15_000].join(" OR ");
+        let long_and = vec!["_1 = 'a'"; 15_000].join(" AND ");
+        for filter in [deep_not, deep_parens, deep_calls, long_or, long_and] {
+            assert!(filter.len() < MAX_EXPRESSION_BYTES);
+            let error = select_where(&filter).unwrap_err();
+            assert_eq!(error, S3Error::MaxOperatorsExceeded, "{}", &filter[..40]);
+            assert_eq!(
+                (error.code(), error.http_status()),
+                ("MaxOperatorsExceeded", 400)
+            );
+        }
+
+        let too_long = format!("_1 = '{}'", "x".repeat(MAX_EXPRESSION_BYTES));
+        let error = select_where(&too_long).unwrap_err();
+        assert_eq!(error, S3Error::ExpressionTooLong);
+        assert_eq!(
+            (error.code(), error.http_status()),
+            ("ExpressionTooLong", 400)
+        );
+    }
+
+    #[test]
+    fn expression_bounds_accept_their_limits() {
+        let not_at_limit = "NOT ".repeat(MAX_EXPRESSION_OPERATORS) + "FALSE";
+        assert!(select_where(&not_at_limit).is_ok());
+        let not_over_limit = "NOT ".repeat(MAX_EXPRESSION_OPERATORS + 1) + "FALSE";
+        assert_eq!(
+            select_where(&not_over_limit).unwrap_err(),
+            S3Error::MaxOperatorsExceeded
+        );
+
+        // The WHERE operand itself is one nesting level; each parenthesis adds one.
+        let parens = |depth: usize| "(".repeat(depth) + "TRUE" + &")".repeat(depth);
+        assert!(select_where(&parens(MAX_EXPRESSION_NESTING - 1)).is_ok());
+        assert_eq!(
+            select_where(&parens(MAX_EXPRESSION_NESTING)).unwrap_err(),
+            S3Error::MaxOperatorsExceeded
         );
     }
 

@@ -338,6 +338,116 @@ async fn failed_commit_preserves_metadata_and_version_numbers() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Contract: API_UpdateFunctionCode (DryRun, RevisionId) and API_UpdateFunctionConfiguration
+/// (RevisionId); a mismatch is PreconditionFailedException (412) and changes nothing.
+#[tokio::test]
+async fn dry_run_and_revision_preconditions_leave_persisted_function_unchanged() {
+    let root = std::env::temp_dir().join(format!(
+        "locallycloud-lambda-preconditions-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let db = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+    let handler = restore_handler(db.clone(), 0x71).unwrap();
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let (status, created) = call(
+        &handler,
+        Method::POST,
+        "/2015-03-31/functions",
+        create("orders", &package("exports.handler=async()=>1")),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let (sha, revision) = (created["CodeSha256"].clone(), created["RevisionId"].clone());
+    let newer = encode(&package("exports.handler=async()=>2"));
+    let code = "/2015-03-31/functions/orders/code";
+    let configuration = "/2015-03-31/functions/orders/configuration";
+
+    // A dry run never writes: it succeeds even while every metadata write is rejected.
+    db.connection().unwrap().execute_batch("CREATE TRIGGER reject_lambda BEFORE INSERT ON lambda_entities BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+    let (status, body) = call(
+        &handler,
+        Method::PUT,
+        code,
+        json!({"ZipFile": newer, "DryRun": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (&body["CodeSha256"], &body["RevisionId"]),
+        (&sha, &revision)
+    );
+    db.connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_lambda;")
+        .unwrap();
+
+    for (path, input) in [
+        (code, json!({"ZipFile": newer, "RevisionId": "stale"})),
+        (
+            configuration,
+            json!({"Description": "changed", "RevisionId": "stale"}),
+        ),
+    ] {
+        let response = handler.handle(request(Method::PUT, path, input)).await;
+        assert_eq!(response.status(), 412, "{path}");
+        assert_eq!(
+            response.headers()["x-amzn-errortype"],
+            "PreconditionFailedException"
+        );
+    }
+    let (status, _) = call(&handler, Method::PUT, code, json!({"DryRun": "yes"})).await;
+    assert_eq!(status, 400);
+
+    drop(handler);
+    let restored = restore_handler(db.clone(), 0x71).unwrap();
+    let function = restored
+        .store
+        .get("000000000000", "us-east-1", "orders")
+        .unwrap();
+    assert_eq!(
+        (json!(function.code_sha256), json!(function.revision_id)),
+        (sha.clone(), revision.clone())
+    );
+    assert_eq!(function.description, "");
+
+    let (status, updated) = call(
+        &restored,
+        Method::PUT,
+        code,
+        json!({"ZipFile": newer, "RevisionId": revision}),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+    assert_ne!(updated["CodeSha256"], sha);
+    assert_ne!(updated["RevisionId"], revision);
+    let (status, _) = call(
+        &restored,
+        Method::PUT,
+        configuration,
+        json!({"Description": "changed", "RevisionId": revision}),
+    )
+    .await;
+    assert_eq!(status, 412, "the code update produced a new revision");
+    let (status, _) = call(
+        &restored,
+        Method::PUT,
+        configuration,
+        json!({"Description": "changed", "RevisionId": updated["RevisionId"]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    drop(restored);
+    let restored = restore_handler(db.clone(), 0x71).unwrap();
+    let function = restored
+        .store
+        .get("000000000000", "us-east-1", "orders")
+        .unwrap();
+    assert_eq!(json!(function.code_sha256), updated["CodeSha256"]);
+    assert_eq!(function.description, "changed");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn reserved_concurrency_get_function_restart_failure_and_delete() {
     use std::os::unix::fs::PermissionsExt;

@@ -154,6 +154,13 @@ fn metadata_target(req: &ServiceRequest) -> Result<Option<MetadataTarget>, Lambd
                 &req.region,
             )?)))
         }
+        // A dry run only validates: no metadata transaction, commit or lifecycle event.
+        ["2015-03-31", "functions", _, "code"]
+            if req.method == Method::PUT
+                && crate::control_plane::dry_run(&parse_json(&req.body)?)? =>
+        {
+            Ok(None)
+        }
         [_, "functions", name, ..] => Ok(Some(MetadataTarget::Function(resolve_function_name(
             &percent_decode_path(name),
             &req.region,

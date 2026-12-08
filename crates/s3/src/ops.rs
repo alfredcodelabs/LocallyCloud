@@ -3453,6 +3453,7 @@ pub async fn complete_multipart_upload(
     if current.parts_revision != upload.parts_revision {
         return Err(S3Error::InvalidPart);
     }
+    check_write_conditions(headers, guard.objects.get(key))?;
     if let Some(current) = guard.objects.get(key) {
         ensure_not_protected(current, bypass_governance(headers))?;
     }

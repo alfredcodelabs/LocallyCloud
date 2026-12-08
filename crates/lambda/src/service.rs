@@ -737,7 +737,9 @@ impl LambdaHandler {
                         &input,
                         image,
                     )?;
-                    self.invalidate_warm(region, account, name).await;
+                    if !crate::control_plane::dry_run(&input)? {
+                        self.invalidate_warm(region, account, name).await;
+                    }
                     Ok(result)
                 }
                 _ => Err(unsupported()),
@@ -1646,7 +1648,9 @@ fn esm_trace_header(event: &Value) -> Option<String> {
 fn map_internal_lambda_error(error: LambdaError) -> LambdaInternalError {
     match error {
         LambdaError::ResourceNotFound(_) => LambdaInternalError::NotFound,
-        LambdaError::ResourceConflict(_) => LambdaInternalError::InvalidState,
+        LambdaError::ResourceConflict(_) | LambdaError::PreconditionFailed(_) => {
+            LambdaInternalError::InvalidState
+        }
         LambdaError::TooManyRequests(_) => LambdaInternalError::Throttled,
         LambdaError::LocalCapacityExceeded(_) => LambdaInternalError::LocalCapacityExceeded,
         LambdaError::InvalidParameterValue(_)

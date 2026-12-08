@@ -15,6 +15,8 @@ pub enum LambdaError {
     #[error("{0}")]
     ResourceConflict(String),
     #[error("{0}")]
+    PreconditionFailed(String),
+    #[error("{0}")]
     InvalidParameterValue(String),
     #[error("{0}")]
     InvalidRequestContent(String),
@@ -55,6 +57,7 @@ impl LambdaError {
             LambdaError::AccessDenied(_) => "AccessDeniedException",
             LambdaError::ResourceNotFound(_) => "ResourceNotFoundException",
             LambdaError::ResourceConflict(_) => "ResourceConflictException",
+            LambdaError::PreconditionFailed(_) => "PreconditionFailedException",
             LambdaError::InvalidParameterValue(_) => "InvalidParameterValueException",
             LambdaError::InvalidRequestContent(_) => "InvalidRequestContentException",
             LambdaError::CodeStorageExceeded(_) => "CodeStorageExceededException",
@@ -73,6 +76,7 @@ impl LambdaError {
             LambdaError::AccessDenied(_) => 403,
             LambdaError::ResourceNotFound(_) => 404,
             LambdaError::ResourceConflict(_) => 409,
+            LambdaError::PreconditionFailed(_) => 412,
             LambdaError::InvalidParameterValue(_) => 400,
             LambdaError::InvalidRequestContent(_) => 400,
             LambdaError::CodeStorageExceeded(_) => 400,

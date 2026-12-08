@@ -87,6 +87,13 @@ pub enum S3Error {
     InvalidExpression(String),
     #[error("{0}")]
     UnsupportedSqlOperation(String),
+    #[error(
+        "The SQL expression is too long: The maximum byte-length for the SQL expression is {} KB.",
+        crate::select::MAX_EXPRESSION_BYTES / 1024
+    )]
+    ExpressionTooLong,
+    #[error("Failed to parse SQL expression, try reducing complexity. For example, reduce number of operators used.")]
+    MaxOperatorsExceeded,
     #[error("{0}")]
     CsvParsingError(String),
     #[error("{0}")]
@@ -169,6 +176,8 @@ impl S3Error {
             S3Error::InvalidRequestParameter(_) => "InvalidRequestParameter",
             S3Error::InvalidExpression(_) => "InvalidExpression",
             S3Error::UnsupportedSqlOperation(_) => "UnsupportedSqlOperation",
+            S3Error::ExpressionTooLong => "ExpressionTooLong",
+            S3Error::MaxOperatorsExceeded => "MaxOperatorsExceeded",
             S3Error::CsvParsingError(_) => "CSVParsingError",
             S3Error::JsonParsingError(_) => "JSONParsingError",
             S3Error::MalformedXML => "MalformedXML",
@@ -219,6 +228,8 @@ impl S3Error {
             | S3Error::InvalidRequestParameter(_)
             | S3Error::InvalidExpression(_)
             | S3Error::UnsupportedSqlOperation(_)
+            | S3Error::ExpressionTooLong
+            | S3Error::MaxOperatorsExceeded
             | S3Error::CsvParsingError(_)
             | S3Error::JsonParsingError(_)
             | S3Error::MalformedXML

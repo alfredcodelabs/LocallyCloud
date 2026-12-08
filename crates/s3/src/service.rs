@@ -6395,6 +6395,73 @@ mod tests {
         );
     }
 
+    /// Contract: API_CompleteMultipartUpload If-Match / If-None-Match return 412 when the
+    /// condition does not hold against the current object.
+    #[tokio::test]
+    async fn complete_multipart_enforces_conditional_write_headers() {
+        let h = S3Handler::new();
+        h.handle(req(Method::PUT, "/cond", "", &[])).await;
+        let existing = h
+            .handle(req(Method::PUT, "/cond/target", "original", &[]))
+            .await;
+        let existing_etag = existing.headers()["etag"].to_str().unwrap().to_string();
+        let initiated = h
+            .handle(req(Method::POST, "/cond/target?uploads", "", &[]))
+            .await;
+        let upload_id = xml_value(&body_string(initiated).await.1, "UploadId");
+        let part = h
+            .handle(req(
+                Method::PUT,
+                &format!("/cond/target?uploadId={upload_id}&partNumber=1"),
+                "replacement",
+                &[],
+            ))
+            .await;
+        let part_etag = part.headers()["etag"].to_str().unwrap().to_string();
+        let complete = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
+        );
+        let path = format!("/cond/target?uploadId={upload_id}");
+
+        for condition in [("if-match", "\"not-the-etag\""), ("if-none-match", "*")] {
+            let rejected = h
+                .handle(req(Method::POST, &path, &complete, &[condition]))
+                .await;
+            assert_eq!(rejected.status(), 412, "{condition:?}");
+            assert!(body_string(rejected)
+                .await
+                .1
+                .contains("<Code>PreconditionFailed</Code>"));
+            assert_eq!(
+                body_string(h.handle(req(Method::GET, "/cond/target", "", &[])).await)
+                    .await
+                    .1,
+                "original"
+            );
+            assert_eq!(
+                h.handle(req(Method::GET, &path, "", &[])).await.status(),
+                200,
+                "a failed precondition keeps the upload"
+            );
+        }
+
+        let completed = h
+            .handle(req(
+                Method::POST,
+                &path,
+                &complete,
+                &[("if-match", &existing_etag)],
+            ))
+            .await;
+        assert_eq!(completed.status(), 200);
+        assert_eq!(
+            body_string(h.handle(req(Method::GET, "/cond/target", "", &[])).await)
+                .await
+                .1,
+            "replacement"
+        );
+    }
+
     #[tokio::test]
     async fn delete_objects_enforces_governance_bypass_before_batch_mutation() {
         let h = S3Handler::new();

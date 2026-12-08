@@ -695,11 +695,10 @@ pub fn update_function_configuration(
     let tracing_mode = tracing_mode(input)?;
     let logging_config = logging_config_patch(input)?;
     let image_config = ImageConfig::from_input(input)?;
-    let is_image = store
+    let current = store
         .get(account, region, &name)
-        .ok_or_else(|| not_found(&name))?
-        .image
-        .is_some();
+        .ok_or_else(|| not_found(&name))?;
+    let is_image = current.image.is_some();
     match (is_image, image_config.is_some()) {
         (true, _) => validate_image_fields(input)?,
         (false, true) => return Err(image_config_requires_image()),
@@ -751,6 +750,7 @@ pub fn update_function_configuration(
         .get("Layers")
         .map(|_| parse_layers(input))
         .transpose()?;
+    check_revision(input, &current)?;
 
     let updated = store
         .update(account, region, &name, |f| {
@@ -862,6 +862,10 @@ pub fn update_function_code_with_image(
             .map(std::sync::Arc::<[u8]>::from);
         (code_sha256, code_size, code_zip)
     };
+    check_revision(input, &current)?;
+    if dry_run(input)? {
+        return Ok((200, Some(current.to_configuration_json())));
+    }
     let updated = store
         .update(account, region, &name, |f| {
             f.code_sha256 = code_sha256;
@@ -882,6 +886,31 @@ pub fn update_function_code_with_image(
         })
         .ok_or_else(|| not_found(&name))?;
     Ok((200, Some(updated.to_configuration_json())))
+}
+
+const REVISION_MISMATCH: &str = "The Revision Id provided does not match the latest Revision Id. Call the GetFunction/GetAlias API to retrieve the latest Revision Id";
+
+/// `RevisionId`: update only when it names the function's current revision.
+fn check_revision(input: &Value, current: &LambdaFunction) -> Result<(), LambdaError> {
+    match input.get("RevisionId") {
+        None => Ok(()),
+        Some(Value::String(revision)) if *revision == current.revision_id => Ok(()),
+        Some(Value::String(_)) => Err(LambdaError::PreconditionFailed(REVISION_MISMATCH.into())),
+        Some(_) => Err(LambdaError::InvalidParameterValue(
+            "RevisionId must be a string".into(),
+        )),
+    }
+}
+
+/// `UpdateFunctionCode.DryRun`: validate the request without modifying the function.
+pub(crate) fn dry_run(input: &Value) -> Result<bool, LambdaError> {
+    match input.get("DryRun") {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(LambdaError::InvalidParameterValue(
+            "DryRun must be a boolean".into(),
+        )),
+    }
 }
 
 fn lookup(
