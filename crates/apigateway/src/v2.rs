@@ -6,7 +6,6 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::error::ApiGwError;
-use crate::execute::DEFAULT_AUTHORIZER_TTL_SECONDS;
 use crate::integration_timeout::IntegrationTimeout;
 use crate::logging::{http_stage_logging, preflight};
 use crate::store::{gen_id, ApiV2Record};
@@ -45,6 +44,7 @@ const INTEGRATION_FIELDS: &[&str] = &[
 ];
 const INTERNAL_MAPPINGS: &str = "__apiMappings";
 const INTERNAL_BASE_PATH_MAPPINGS: &str = "__basePathMappings";
+const DEFAULT_HTTP_AUTHORIZER_TTL_SECONDS: u64 = 0;
 
 fn now_iso() -> String {
     OffsetDateTime::now_utc()
@@ -1001,13 +1001,16 @@ pub async fn delete_stage(ctx: &Ctx<'_>, api_id: &str, stage_name: &str) -> Out 
 
 /// HTTP API Lambda authorizers without caching may omit identity sources and then run on
 /// every request; with caching the sources are the cache key, so they are required.
+pub(crate) fn http_authorizer_ttl(value: &Value) -> u64 {
+    value
+        .get("authorizerResultTtlInSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_HTTP_AUTHORIZER_TTL_SECONDS)
+}
+
 fn identity_source_required(value: &Value, protocol: &str) -> bool {
     let uncached_request = value.get("authorizerType").and_then(Value::as_str) == Some("REQUEST")
-        && value
-            .get("authorizerResultTtlInSeconds")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_AUTHORIZER_TTL_SECONDS)
-            == 0;
+        && http_authorizer_ttl(value) == 0;
     protocol == "WEBSOCKET" || !uncached_request
 }
 
@@ -1025,9 +1028,12 @@ fn validate_authorizer(value: &Value, protocol: &str) -> Result<(), ApiGwError> 
         Some(Value::Array(values))
             if values.iter().all(Value::is_string) && !(required && values.is_empty()) => {}
         _ if required => {
-            return Err(ApiGwError::BadRequest(
-                "identitySource must be a non-empty list of strings".into(),
-            ))
+            let message = match (protocol, authorizer_type) {
+                ("HTTP", "JWT") => "Identity source is required for JWT Authorizer",
+                ("HTTP", "REQUEST") => "Identity source must be set if authorizer caching is enabled (TTL is greater than 0)",
+                _ => "identitySource must be a non-empty list of strings",
+            };
+            return Err(ApiGwError::BadRequest(message.into()));
         }
         _ => {
             return Err(ApiGwError::BadRequest(
@@ -1111,6 +1117,18 @@ fn authorizer_value(body: &Value, id: String) -> Value {
     authorizer
 }
 
+fn omit_empty_identity_sources(value: &mut Value) {
+    if value
+        .get("identitySource")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("identitySource");
+        }
+    }
+}
+
 pub async fn create_authorizer(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
     let record = api(ctx, api_id).await?;
     let mut guard = record.write().await;
@@ -1121,6 +1139,7 @@ pub async fn create_authorizer(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out
         candidate["identitySource"] = json!(["$request.header.Authorization"]);
     }
     validate_authorizer(&candidate, protocol(&guard))?;
+    omit_empty_identity_sources(&mut candidate);
     if protocol(&guard) == "WEBSOCKET"
         && candidate.get("authorizerType").and_then(Value::as_str) != Some("REQUEST")
     {
@@ -1187,6 +1206,7 @@ pub async fn update_authorizer(
         ],
     );
     validate_authorizer(&candidate, protocol(&guard))?;
+    omit_empty_identity_sources(&mut candidate);
     if protocol(&guard) == "WEBSOCKET"
         && candidate.get("authorizerType").and_then(Value::as_str) != Some("REQUEST")
     {

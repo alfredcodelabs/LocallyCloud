@@ -75,6 +75,8 @@ pub struct Session {
     pub(crate) root_account: bool,
     pub role_arn: Option<String>,
     pub session_policy: Option<String>,
+    #[serde(default)]
+    pub(crate) attributes: crate::session_attributes::SessionAttributes,
     #[serde(with = "session_timestamp")]
     pub(crate) expires_at: OffsetDateTime,
 }
@@ -209,6 +211,7 @@ struct SessionRegistration<'a> {
     root_account: bool,
     role_arn: Option<&'a str>,
     session_policy: Option<&'a str>,
+    attributes: crate::session_attributes::SessionAttributes,
 }
 
 fn register_session(
@@ -227,6 +230,7 @@ fn register_session(
             root_account: registration.root_account,
             role_arn: registration.role_arn.map(str::to_string),
             session_policy: registration.session_policy.map(str::to_string),
+            attributes: registration.attributes,
             expires_at: OffsetDateTime::now_utc() + Duration::seconds(registration.duration),
         },
     )
@@ -314,6 +318,7 @@ pub fn issue_service_role_credentials(
             root_account: false,
             role_arn: Some(role_arn),
             session_policy: None,
+            attributes: Default::default(),
         },
     )?;
     Ok(creds)
@@ -337,30 +342,73 @@ fn session_policy(q: &QueryRequest) -> Result<Option<&str>, IamStsError> {
     Ok(policy)
 }
 
-pub fn assume_role(
-    store: &IamStore,
-    sessions: &SessionStore,
-    account: &str,
-    q: &QueryRequest,
-) -> Result<String, IamStsError> {
-    assume_role_for_caller(store, sessions, account, q, false)
+pub(crate) struct AssumeRoleContext {
+    pub(crate) role: IamRole,
+    pub(crate) target_account: String,
+    session_name: String,
+    duration: i64,
+    session_policy: Option<String>,
+    pub(crate) attributes: crate::session_attributes::AssumeRoleAttributes,
+    pub(crate) chained: bool,
 }
 
-pub(crate) fn assume_role_for_caller(
+impl AssumeRoleContext {
+    pub(crate) fn prepare(
+        store: &IamStore,
+        query: &QueryRequest,
+        caller: Option<&Session>,
+    ) -> Result<Self, IamStsError> {
+        let attributes = crate::session_attributes::AssumeRoleAttributes::parse(
+            query,
+            caller.map(|session| &session.attributes),
+        )?;
+        let session_name = role_session_name(query)?.to_owned();
+        let (role, target_account) = resolve_target_role(store, query.require("RoleArn")?)?;
+        let chained = caller.is_some_and(|session| session.role_arn.is_some());
+        let duration = assume_role_duration(query, &role, chained)?;
+        let session_policy = session_policy(query)?.map(str::to_owned);
+        Ok(Self {
+            role,
+            target_account,
+            session_name,
+            duration,
+            session_policy,
+            attributes,
+            chained,
+        })
+    }
+}
+
+pub fn assume_role(
     store: &IamStore,
     sessions: &SessionStore,
     _account: &str,
     q: &QueryRequest,
-    chained: bool,
 ) -> Result<String, IamStsError> {
-    let role_arn = q.require("RoleArn")?;
-    let session_name = role_session_name(q)?;
-    let (role, target_account) = resolve_target_role(store, role_arn)?;
-    let account = target_account.as_str();
-    let duration = assume_role_duration(q, &role, chained)?;
-    let session_policy = session_policy(q)?;
-    let role_name = role_name_from_arn(role_arn);
+    issue_assumed_role(sessions, AssumeRoleContext::prepare(store, q, None)?)
+}
 
+pub(crate) fn issue_assumed_role(
+    sessions: &SessionStore,
+    prepared: AssumeRoleContext,
+) -> Result<String, IamStsError> {
+    let AssumeRoleContext {
+        role,
+        target_account: account,
+        session_name,
+        duration,
+        session_policy,
+        attributes,
+        chained: _,
+    } = prepared;
+    let role_arn = role.arn;
+    let role_name = role_name_from_arn(&role_arn);
+    let source_identity = attributes
+        .session
+        .source_identity
+        .as_deref()
+        .map(|value| text_el("SourceIdentity", value))
+        .unwrap_or_default();
     let creds = Credentials::generate(duration);
     let assumed_arn = format!("arn:aws:sts::{account}:assumed-role/{role_name}/{session_name}");
     let assumed_role_id = format!("{}:{session_name}", role.role_id);
@@ -368,18 +416,18 @@ pub(crate) fn assume_role_for_caller(
         sessions,
         &creds,
         SessionRegistration {
-            account,
+            account: &account,
             arn: &assumed_arn,
             user_id: &assumed_role_id,
             duration,
             root_account: false,
-            role_arn: Some(role_arn),
-            session_policy,
+            role_arn: Some(&role_arn),
+            session_policy: session_policy.as_deref(),
+            attributes: attributes.session,
         },
     )?;
-
     Ok(format!(
-        "{}<AssumedRoleUser>{}{}</AssumedRoleUser>",
+        "{}<AssumedRoleUser>{}{}</AssumedRoleUser>{source_identity}",
         creds.xml(),
         text_el("AssumedRoleId", &assumed_role_id),
         text_el("Arn", &assumed_arn),
@@ -413,6 +461,7 @@ pub fn assume_role_with_web_identity(
             root_account: false,
             role_arn: Some(role_arn),
             session_policy,
+            attributes: Default::default(),
         },
     )?;
     let subject = q.get("SubjectFromWebIdentityToken").unwrap_or("subject");
@@ -455,6 +504,7 @@ pub fn assume_role_with_saml(
             root_account: false,
             role_arn: Some(role_arn),
             session_policy,
+            attributes: Default::default(),
         },
     )?;
     Ok(format!(
@@ -525,6 +575,7 @@ pub(crate) fn get_session_token_for_issuer(
             root_account,
             role_arn: None,
             session_policy: None,
+            attributes: Default::default(),
         },
     )?;
     Ok(creds.xml())
@@ -553,6 +604,7 @@ pub fn get_federation_token(
             root_account: false,
             role_arn: None,
             session_policy,
+            attributes: Default::default(),
         },
     )?;
     Ok(format!(
@@ -622,6 +674,7 @@ mod tests {
             root_account: false,
             role_arn: Some("arn:aws:iam::000000000000:role/app".into()),
             session_policy: None,
+            attributes: Default::default(),
             expires_at: OffsetDateTime::now_utc() - Duration::seconds(1),
         };
         let mut active = expired.clone();

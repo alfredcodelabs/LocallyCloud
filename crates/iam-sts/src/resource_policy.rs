@@ -94,7 +94,9 @@ fn parse_with_options(
                 }
             }
             for operator in statement.conditions.keys() {
-                let base = operator.strip_suffix("IfExists").unwrap_or(operator);
+                let base = crate::policy::condition_operator_base(operator).ok_or_else(|| {
+                    ResourcePolicyError::Unsupported(format!("condition operator {operator}"))
+                })?;
                 if !matches!(
                     base,
                     "Null"
@@ -124,7 +126,9 @@ fn parse_with_options(
                 }
             }
             for (operator, keys) in &statement.conditions {
-                if operator.starts_with("Numeric") {
+                if crate::policy::condition_operator_base(operator)
+                    .is_some_and(|base| base.starts_with("Numeric"))
+                {
                     if keys.keys().any(|key| key != "s3:max-keys") {
                         return Err(ResourcePolicyError::Unsupported(
                             "numeric resource condition key".into(),
@@ -143,8 +147,8 @@ fn parse_with_options(
             }
             for (operator, keys) in &statement.conditions {
                 if matches!(
-                    operator.strip_suffix("IfExists").unwrap_or(operator),
-                    "Bool" | "Null"
+                    crate::policy::condition_operator_base(operator),
+                    Some("Bool" | "Null")
                 ) && keys
                     .values()
                     .flatten()
@@ -157,7 +161,8 @@ fn parse_with_options(
                 for key in keys.keys() {
                     if !matches!(
                         key.as_str(),
-                        "aws:securetransport"
+                        "aws:sourceidentity"
+                            | "aws:securetransport"
                             | "aws:principalarn"
                             | "aws:principalaccount"
                             | "aws:principaltype"
@@ -189,7 +194,15 @@ fn parse_with_options(
                                 "sts:externalid"
                                     | "sts:rolesessionname"
                                     | "aws:multifactorauthpresent"
-                            ))
+                                    | "sts:sourceidentity"
+                                    | "sts:transitivetagkeys"
+                                    | "aws:tagkeys"
+                            ) && key
+                                .strip_prefix("aws:requesttag/")
+                                .is_none_or(|tag| tag.is_empty())
+                                && key
+                                    .strip_prefix("aws:resourcetag/")
+                                    .is_none_or(|tag| tag.is_empty()))
                     {
                         return Err(ResourcePolicyError::Unsupported(format!(
                             "condition key {key}"

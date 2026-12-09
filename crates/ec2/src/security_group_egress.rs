@@ -92,7 +92,9 @@ impl Ec2Handler {
         let id = input.required("GroupId")?;
         let permissions = input.ingress_rules()?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new("InvalidGroup.NotFound", "The security group does not exist")
+        })?;
         let mut group = scope.security_groups.get(id).cloned().ok_or_else(|| {
             Ec2Error::new("InvalidGroup.NotFound", "The security group does not exist")
         })?;

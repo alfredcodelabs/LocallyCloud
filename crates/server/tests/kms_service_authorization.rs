@@ -22,6 +22,9 @@ const ACCOUNT: &str = "000000000000";
 const ADMIN: &str = "AKIAADMIN000000000001";
 const ACTOR: &str = "AKIAACTOR000000000001";
 
+#[path = "kms_service_authorization/cross_account.rs"]
+mod cross_account;
+
 struct Directory(PathBuf);
 impl Drop for Directory {
     fn drop(&mut self) {
@@ -44,11 +47,10 @@ impl Fixture {
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             )
         });
-        let directory = std::env::temp_dir().join(format!(
-            "locallycloud-kms-authorization-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-state")
+            .join(format!("kms-authorization-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         let db = Arc::new(StateDb::open(directory.join("state.sqlite3")).unwrap());
         let registry = ServiceRegistry::with_known_services();
@@ -124,6 +126,19 @@ impl Fixture {
         body: Value,
         extra_headers: http::HeaderMap,
     ) -> (u16, Value) {
+        self.call_in(ACCOUNT, key, service, operation, body, extra_headers)
+            .await
+    }
+
+    async fn call_in(
+        &self,
+        account: &str,
+        key: &str,
+        service: &str,
+        operation: &str,
+        body: Value,
+        extra_headers: http::HeaderMap,
+    ) -> (u16, Value) {
         let prefix = match service {
             "ssm" => "AmazonSSM",
             "sqs" => "AmazonSQS",
@@ -168,7 +183,7 @@ impl Fixture {
                 headers,
                 body: body.to_string().into(),
                 region: "us-east-1".into(),
-                account_id: ACCOUNT.into(),
+                account_id: account.into(),
                 request_id: "kms-authorization-test".into(),
             })
             .await;

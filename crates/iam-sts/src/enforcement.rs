@@ -164,6 +164,7 @@ pub(crate) fn strip_principal_attributes(context: &mut BTreeMap<String, Vec<Stri
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws:principal"))
             && !key.eq_ignore_ascii_case("aws:userid")
             && !key.eq_ignore_ascii_case("aws:multifactorauthpresent")
+            && !key.eq_ignore_ascii_case("aws:sourceidentity")
     });
 }
 
@@ -480,18 +481,22 @@ impl EnforcementFilter {
                 .map(|arn| self.policy_doc(account, arn))
                 .transpose()?
                 .map(|policy| vec![policy]);
+            let mut attributes = principal_attributes(
+                account,
+                &role.arn,
+                "AssumedRole",
+                Some(&session.user_id),
+                &session.attributes.principal_tags(&role.tags),
+            );
+            if let Some(source) = &session.attributes.source_identity {
+                attributes.insert("aws:sourceidentity".into(), vec![source.clone()]);
+            }
             return Ok(CallerContext {
                 identity,
                 boundary,
                 session: session_policy,
                 mfa_present: Some(false),
-                attributes: principal_attributes(
-                    account,
-                    &role.arn,
-                    "AssumedRole",
-                    Some(&session.user_id),
-                    &role.tags,
-                ),
+                attributes,
             });
         }
 

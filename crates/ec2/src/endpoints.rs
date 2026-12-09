@@ -82,20 +82,13 @@ pub(super) fn endpoint_enis(
                 "An interface endpoint supports one subnet per Availability Zone",
             ));
         }
-        let ip = first_available_private_ip(
-            subnet.cidr,
-            scope
-                .network_interfaces
-                .values()
-                .filter(|eni| eni.vpc_id == vpc_id)
-                .map(|eni| eni.private_ip),
-        )
-        .ok_or_else(|| {
-            Ec2Error::new(
-                "InsufficientFreeAddressesInSubnet",
-                "Endpoint subnet has no available private addresses",
-            )
-        })?;
+        let ip = first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))
+            .ok_or_else(|| {
+                Ec2Error::new(
+                    "InsufficientFreeAddressesInSubnet",
+                    "Endpoint subnet has no available private addresses",
+                )
+            })?;
         enis.push(NetworkInterface {
             id: resource_id("eni"),
             subnet_id: subnet.id.clone(),
@@ -414,7 +407,9 @@ impl Ec2Handler {
             _ => {}
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state
+            .get_mut(&key)
+            .ok_or_else(|| Ec2Error::new("InvalidVpcID.NotFound", "The VPC does not exist"))?;
         if let Some(token) = token {
             if let Some((previous, id)) = scope.vpc_endpoint_tokens.get(token) {
                 if previous != &signature {
@@ -908,7 +903,12 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidVpcEndpointId.NotFound",
+                "The VPC endpoint does not exist",
+            )
+        })?;
         if ids.iter().any(|id| !scope.vpc_endpoints.contains_key(id)) {
             return Err(Ec2Error::new(
                 "InvalidVpcEndpointId.NotFound",
@@ -1207,7 +1207,9 @@ impl Ec2Handler {
             }
         };
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state
+            .get_mut(&key)
+            .ok_or_else(|| Ec2Error::new("InvalidVpcID.NotFound", "The VPC does not exist"))?;
         let mut dns = *scope
             .vpc_dns
             .get(vpc)

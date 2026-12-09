@@ -22,7 +22,7 @@ const SERVICE_LINKED_ROLE_SESSION_SECONDS: u32 = 3600;
 const POLICY_LIMIT: usize = 131_072;
 const PATTERN_LIMIT: usize = 16_384;
 const PREFIX_LIMIT: usize = 64;
-const TAG_LIMIT: usize = 50;
+pub(crate) const TAG_LIMIT: usize = 50;
 const PAGE_LIMIT: usize = 1000;
 const DEFAULT_PAGE: usize = 100;
 
@@ -124,7 +124,7 @@ fn description(q: &QueryRequest, max: usize) -> Result<Option<String>, IamStsErr
         })
         .transpose()
 }
-fn tags(q: &QueryRequest) -> Result<BTreeMap<String, String>, IamStsError> {
+pub(crate) fn tags(q: &QueryRequest) -> Result<BTreeMap<String, String>, IamStsError> {
     let pairs = q.tags("Tags.member");
     for field in q.parameter_names().filter(|f| f.starts_with("Tags.")) {
         let (index, kind) = field

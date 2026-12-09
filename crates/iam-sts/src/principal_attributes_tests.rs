@@ -303,6 +303,7 @@ fn mfa_presence_is_verified_for_temporary_and_delegated_identity_policies() {
                 root_account: false,
                 role_arn: None,
                 session_policy: None,
+                attributes: Default::default(),
                 expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
             },
         )

@@ -173,29 +173,20 @@ impl IamStsState {
         &self,
         request: &ServiceRequest,
         query: &QueryRequest,
-    ) -> Result<(), IamStsError> {
+    ) -> Result<sts::AssumeRoleContext, IamStsError> {
         use crate::policy::{evaluate, Decision, EvalRequest, PolicyDocument};
         if query.has_parameter_prefix("ProvidedContexts") {
             return Err(crate::workload_identity::unsupported(
                 "AssumeRole.ProvidedContexts",
             ));
         }
+        let inherited = access_key_id_from_auth(request)
+            .and_then(|key| self.sessions.resolve(&key))
+            .filter(|session| session.account == request.account_id);
+        let prepared = sts::AssumeRoleContext::prepare(&self.store, query, inherited.as_ref())?;
+        let attributes = &prepared.attributes.session;
         if self.mode == EnforcementMode::Permissive {
-            return Ok(());
-        }
-        if [
-            "Tags",
-            "TransitiveTagKeys",
-            "SourceIdentity",
-            "ProvidedContexts",
-        ]
-        .iter()
-        .any(|prefix| query.has_parameter_prefix(prefix))
-        {
-            return Err(IamStsError::ValidationError(
-                "Session tags, source identity and trusted context assertions are not supported"
-                    .into(),
-            ));
+            return Ok(prepared);
         }
         let denied =
             || IamStsError::AccessDenied("The caller is not trusted to assume this role".into());
@@ -214,8 +205,8 @@ impl IamStsState {
         {
             return Err(denied());
         }
-        let (role, target_account) =
-            sts::resolve_target_role(&self.store, query.require("RoleArn")?)?;
+        let role = &prepared.role;
+        let target_account = &prepared.target_account;
         let caller = self.enforcement.resolve_caller(&request.account_id, key)?;
         let principal = caller
             .attribute("aws:principalarn")
@@ -254,59 +245,77 @@ impl IamStsState {
             context.insert("sts:externalid".into(), vec![external_id.into()]);
         }
         caller.apply_attributes(&mut context);
-        let evaluation = EvalRequest {
-            action: "sts:AssumeRole".into(),
-            resource: role.arn,
-            context,
-        };
-        let mut trusted = false;
-        let mut direct = false;
-        for item in crate::resource_policy::parse_trust(&role.assume_role_policy_document)
-            .map_err(|_| denied())?
-        {
-            let Some(grant) = item.principal_match(&request.account_id, Some(&principal), None)
-            else {
-                continue;
+        context.extend(prepared.attributes.context.clone());
+        for (key, value) in &role.tags {
+            context.insert(
+                format!("aws:resourcetag/{}", key.to_ascii_lowercase()),
+                vec![value.clone()],
+            );
+        }
+        let trust = crate::resource_policy::parse_trust(&role.assume_role_policy_document)
+            .map_err(|_| denied())?;
+        for action in attributes.required_actions() {
+            let mut action_context = context.clone();
+            if action == "sts:SetSourceIdentity" {
+                action_context.retain(|key, _| {
+                    !key.starts_with("aws:requesttag/")
+                        && key != "aws:tagkeys"
+                        && key != "sts:transitivetagkeys"
+                });
+            }
+            let evaluation = EvalRequest {
+                action: action.into(),
+                resource: role.arn.clone(),
+                context: action_context,
             };
-            match evaluate(
-                &[PolicyDocument {
-                    statements: vec![item.statement],
-                }],
-                None,
-                None,
-                &evaluation,
-            ) {
-                Decision::ExplicitDeny => return Err(denied()),
-                Decision::Allowed => {
-                    trusted = true;
-                    direct |= grant;
+            let mut trusted = false;
+            let mut direct = false;
+            for item in &trust {
+                let Some(grant) = item.principal_match(&request.account_id, Some(&principal), None)
+                else {
+                    continue;
+                };
+                match evaluate(
+                    &[PolicyDocument {
+                        statements: vec![item.statement.clone()],
+                    }],
+                    None,
+                    None,
+                    &evaluation,
+                ) {
+                    Decision::ExplicitDeny => return Err(denied()),
+                    Decision::Allowed => {
+                        trusted = true;
+                        direct |= grant;
+                    }
+                    Decision::ImplicitDeny => {}
                 }
-                Decision::ImplicitDeny => {}
+            }
+            let decision = evaluate(
+                &caller.identity,
+                caller.boundary.as_deref(),
+                caller.session.as_deref(),
+                &evaluation,
+            );
+            if !trusted || decision == Decision::ExplicitDeny {
+                return Err(denied());
+            }
+            let limits_allow = caller.boundary.as_ref().is_none_or(|policies| {
+                evaluate(policies, None, None, &evaluation) == Decision::Allowed
+            }) && caller.session.as_ref().is_none_or(|policies| {
+                evaluate(policies, None, None, &evaluation) == Decision::Allowed
+            });
+            let source_identity_chaining = action == "sts:SetSourceIdentity" && prepared.chained;
+            if decision != Decision::Allowed
+                && !(request.account_id == *target_account
+                    && !source_identity_chaining
+                    && direct
+                    && (principal.contains(":user/") || limits_allow))
+            {
+                return Err(denied());
             }
         }
-        let decision = evaluate(
-            &caller.identity,
-            caller.boundary.as_deref(),
-            caller.session.as_deref(),
-            &evaluation,
-        );
-        if !trusted || decision == Decision::ExplicitDeny {
-            return Err(denied());
-        }
-        let limits_allow = caller.boundary.as_ref().is_none_or(|policies| {
-            evaluate(policies, None, None, &evaluation) == Decision::Allowed
-        }) && caller.session.as_ref().is_none_or(|policies| {
-            evaluate(policies, None, None, &evaluation) == Decision::Allowed
-        });
-        if decision == Decision::Allowed
-            || (request.account_id == target_account
-                && direct
-                && (principal.contains(":user/") || limits_allow))
-        {
-            Ok(())
-        } else {
-            Err(denied())
-        }
+        Ok(prepared)
     }
 
     /// Resolve the caller identity from the request and apply strict-mode enforcement.
@@ -1237,22 +1246,32 @@ impl NativeHandler for StsHandler {
                 && (q.get("SerialNumber").is_some() || q.get("TokenCode").is_some()) => {
                 Err(IamStsError::AccessDenied("MFA assertions are not verified by this emulator".into()))
             }
-            "AssumeRole" => self.state.authorize_assume_role(&request, &q),
+            "AssumeRole" => self.state.authorize_assume_role(&request, &q).map(Some),
             "AssumeRoleWithWebIdentity" | "AssumeRoleWithSAML"
                 if self.state.mode == EnforcementMode::Strict =>
             {
                 Err(IamStsError::AccessDenied("Federated STS credentials require verified identity-provider assertions, which are not supported".into()))
             }
-            _ => self.state.enforce(&request, "sts", &action, "*"),
+            _ => self.state.enforce(&request, "sts", &action, "*").map(|()| None),
         };
-        if let Err(e) = authorization {
-            return e.into_response(&request.request_id, STS_XMLNS, Some(action.as_str()));
-        }
+        let prepared = match authorization {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return error.into_response(&request.request_id, STS_XMLNS, Some(action.as_str()))
+            }
+        };
         let state = self.state.clone();
         let account = request.account_id.clone();
         let operation = action.clone();
         let result = tokio::task::spawn_blocking(move || {
-            dispatch_sts(&state, &account, &operation, &q, caller_key.as_deref())
+            dispatch_sts(
+                &state,
+                &account,
+                &operation,
+                &q,
+                caller_key.as_deref(),
+                prepared,
+            )
         })
         .await
         .unwrap_or_else(|_| Err(crate::persistence::state_error("STS worker failed")));
@@ -1393,18 +1412,16 @@ fn dispatch_sts(
     action: &str,
     q: &QueryRequest,
     caller_key: Option<&str>,
+    prepared: Option<sts::AssumeRoleContext>,
 ) -> OpResult {
     let store = &state.store;
     let sessions = &state.sessions;
     match action {
-        "AssumeRole" => sts::assume_role_for_caller(
-            store,
+        "AssumeRole" => sts::issue_assumed_role(
             sessions,
-            account,
-            q,
-            caller_key
-                .and_then(|key| sessions.resolve(key))
-                .is_some_and(|session| session.role_arn.is_some()),
+            prepared.ok_or_else(|| {
+                IamStsError::InternalFailure("AssumeRole authorization context is missing".into())
+            })?,
         ),
         "AssumeRoleWithWebIdentity" => {
             sts::assume_role_with_web_identity(store, sessions, account, q)
@@ -1923,6 +1940,7 @@ mod tests {
             "GetSessionToken",
             &QueryRequest::parse(b"Action=GetSessionToken"),
             Some(key),
+            None,
         )
         .unwrap();
         let temporary = issued_key(&result);
@@ -1947,7 +1965,8 @@ mod tests {
             "000000000000",
             "GetSessionToken",
             &QueryRequest::parse(b"Action=GetSessionToken"),
-            Some(temporary)
+            Some(temporary),
+            None,
         )
         .is_err());
     }
@@ -1961,6 +1980,7 @@ mod tests {
             "GetSessionToken",
             &QueryRequest::parse(b"DurationSeconds=129600"),
             root.access_key_id.as_deref(),
+            None,
         )
         .unwrap();
         let key = issued_key(&result);
@@ -1998,7 +2018,8 @@ mod tests {
             "000000000000",
             "GetSessionToken",
             &QueryRequest::parse(b""),
-            Some(key)
+            Some(key),
+            None,
         )
         .is_err());
         let legacy =
@@ -2031,6 +2052,7 @@ mod tests {
             "GetSessionToken",
             &QueryRequest::parse(b""),
             root.access_key_id.as_deref(),
+            None,
         )
         .unwrap();
         let key = issued_key(&issued);
@@ -2364,6 +2386,7 @@ mod tests {
                     root_account: false,
                     role_arn: Some("arn:aws:iam::000000000000:role/team/worker".into()),
                     session_policy: None,
+                    attributes: Default::default(),
                     expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
                 },
             )
@@ -2424,6 +2447,7 @@ mod tests {
                     root_account: false,
                     role_arn: Some("arn:aws:iam::000000000000:role/worker".into()),
                     session_policy: None,
+                    attributes: Default::default(),
                     expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
                 },
             )
@@ -2483,6 +2507,7 @@ mod tests {
             root_account: false,
             role_arn: Some("arn:aws:iam::222222222222:role/worker".into()),
             session_policy: None,
+            attributes: Default::default(),
             expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
         };
         sessions.register("session-key", session.clone()).unwrap();
@@ -3885,3 +3910,7 @@ mod anonymous_resource_policy_tests;
 #[cfg(test)]
 #[path = "transaction_tests.rs"]
 mod transaction_tests;
+
+#[cfg(test)]
+#[path = "session_attributes_tests.rs"]
+mod session_attributes_tests;

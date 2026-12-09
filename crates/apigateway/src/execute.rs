@@ -39,7 +39,7 @@ use crate::store::{cache_now_secs as now_secs, ApiGwStore};
 use crate::vtl::{ContextBinding, InputBinding, UtilBinding, VtlContext, VtlEngine, VtlError};
 use crate::xray::{CallOutcome, Sampler, StageTrace, TracedStage};
 
-/// AWS default for `authorizerResultTtlInSeconds` when an authorizer omits it.
+/// REST API default for `authorizerResultTtlInSeconds` when an authorizer omits it.
 pub(crate) const DEFAULT_AUTHORIZER_TTL_SECONDS: u64 = 300;
 
 #[derive(Clone)]
@@ -987,8 +987,7 @@ async fn invoke_rest_inner(
                 uri,
                 headers,
                 &body,
-                &route.template,
-                &route.params,
+                &route,
                 &variables,
                 resource_decision.unwrap_or(ResourcePolicyDecision::ImplicitDeny),
             )
@@ -1517,8 +1516,7 @@ async fn invoke_http_inner(
                 uri,
                 headers,
                 &body,
-                &route.template,
-                &route.params,
+                &route,
                 &variables,
                 ResourcePolicyDecision::ImplicitDeny,
             )
@@ -1645,10 +1643,17 @@ fn jwt_config(authorizer: &Value) -> Option<JwtConfig> {
 }
 
 fn identity_token(authorizer: &Value, headers: &HeaderMap) -> Option<String> {
-    identity_values(ApiKind::Http, authorizer, None, headers, &BTreeMap::new())
-        .into_iter()
-        .next()
-        .filter(|value| !value.is_empty())
+    identity_values(
+        ApiKind::Http,
+        authorizer,
+        None,
+        headers,
+        &BTreeMap::new(),
+        None,
+    )
+    .into_iter()
+    .next()
+    .filter(|value| !value.is_empty())
 }
 
 fn cors_preflight(cors: &Value, headers: &HeaderMap) -> Response {
@@ -1753,13 +1758,30 @@ async fn lambda_authorize(
     uri: &Uri,
     headers: &HeaderMap,
     body: &[u8],
-    route_template: &str,
-    path_params: &BTreeMap<String, String>,
+    route: &RouteMatch,
     stage_variables: &BTreeMap<String, String>,
     resource_decision: ResourcePolicyDecision,
 ) -> Result<AuthContext, u16> {
     let query = query_map(uri.query().unwrap_or(""));
-    let identities = identity_values(kind, authorizer, Some(&query), headers, path_params);
+    let route_template = route.template.as_str();
+    let path_params = &route.params;
+    let route_key = match kind {
+        ApiKind::Http => route
+            .value
+            .get("routeKey")
+            .and_then(Value::as_str)
+            .ok_or(500_u16)?
+            .to_owned(),
+        ApiKind::Rest => format!("{} {}", method, route_template),
+    };
+    let identities = identity_values(
+        kind,
+        authorizer,
+        Some(&query),
+        headers,
+        path_params,
+        Some(&route_key),
+    );
     if (kind == ApiKind::Rest && identities.is_empty()) || identities.iter().any(String::is_empty) {
         return Err(401);
     }
@@ -1767,18 +1789,20 @@ async fn lambda_authorize(
         "arn:aws:execute-api:{}:{}:{}/{}/{}{}",
         ctx.region, ctx.account, api_id, stage, method, path
     );
-    let cache_key = format!(
-        "{}:{}:{}:{}",
-        kind_name(kind),
-        authorizer_id,
-        method_arn,
-        identities.join("\u{1f}")
-    );
-    // Validation only admits authorizers without identity sources when their TTL is 0.
-    let ttl = authorizer
-        .get("authorizerResultTtlInSeconds")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_AUTHORIZER_TTL_SECONDS);
+    let cache_scope = match kind {
+        ApiKind::Http => format!("{api_id}:{stage}"),
+        ApiKind::Rest => method_arn.clone(),
+    };
+    let cache_key =
+        serde_json::to_string(&(kind_name(kind), authorizer_id, cache_scope, &identities))
+            .map_err(|_| 500_u16)?;
+    let ttl = match kind {
+        ApiKind::Http => crate::v2::http_authorizer_ttl(authorizer),
+        ApiKind::Rest => authorizer
+            .get("authorizerResultTtlInSeconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_AUTHORIZER_TTL_SECONDS),
+    };
     if ttl > 0 {
         let cached = ctx
             .store
@@ -1826,11 +1850,6 @@ async fn lambda_authorize(
             }
         })
     } else {
-        let route_key = if route_template == "$default" {
-            "$default".to_string()
-        } else {
-            format!("{} {}", method, route_template)
-        };
         let mut event = build_event(
             format,
             &EventInput {
@@ -1979,6 +1998,7 @@ fn identity_values(
     query: Option<&BTreeMap<String, String>>,
     headers: &HeaderMap,
     path: &BTreeMap<String, String>,
+    route_key: Option<&str>,
 ) -> Vec<String> {
     let sources: Vec<&str> = match (authorizer.get("identitySource"), kind) {
         (Some(Value::Array(values)), _) => values.iter().filter_map(Value::as_str).collect(),
@@ -1989,6 +2009,9 @@ fn identity_values(
     sources
         .into_iter()
         .map(|source| {
+            if kind == ApiKind::Http && source == "$context.routeKey" {
+                return route_key.unwrap_or_default().to_owned();
+            }
             source
                 .strip_prefix("$request.header.")
                 .or_else(|| source.strip_prefix("method.request.header."))

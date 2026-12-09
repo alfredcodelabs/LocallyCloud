@@ -4,6 +4,14 @@ use locallycloud_core::integration::authorization::Refusal;
 #[derive(Debug)]
 pub(crate) enum SsmError {
     Serialization,
+    UnsupportedOperation(&'static str),
+    ResourceNotFound,
+    ResourcePolicyInvalidParameter,
+    ResourcePolicyNotFound,
+    ResourcePolicyConflict,
+    ResourcePolicyLimitExceeded,
+    ResourcePolicyAggregateLimit,
+    MalformedResourcePolicyDocument,
     Validation,
     UnknownOperation,
     UnsupportedParameterType,
@@ -41,6 +49,14 @@ impl From<Refusal> for SsmError {
 impl From<SsmError> for AwsError {
     fn from(error: SsmError) -> Self {
         let (code, message, status) = match error {
+            SsmError::UnsupportedOperation(member) => return AwsError::new("UnsupportedOperation", format!("{member} is not implemented"), 400),
+            SsmError::ResourceNotFound => ("ResourceNotFoundException", "The specified parameter to be shared could not be found.", 400),
+            SsmError::ResourcePolicyInvalidParameter => ("ResourcePolicyInvalidParameterException", "One or more parameters specified for the call aren't valid.", 400),
+            SsmError::ResourcePolicyNotFound => ("ResourcePolicyNotFoundException", "No policies with the specified policy ID and hash could be found.", 400),
+            SsmError::ResourcePolicyConflict => ("ResourcePolicyConflictException", "The hash provided in the call doesn't match the stored hash.", 400),
+            SsmError::ResourcePolicyAggregateLimit => return AwsError::new("UnsupportedOperation", format!("Combined resource policies exceed this emulator's native safety ceiling of {} bytes, including policy IDs and hashes; this is not an AWS quota", crate::model::MAX_NATIVE_RESOURCE_POLICY_BYTES), 400),
+            SsmError::ResourcePolicyLimitExceeded => return AwsError::new("ResourcePolicyLimitExceededException", format!("A policy can't be greater than {} bytes in size.", crate::model::RESOURCE_POLICY_BYTES), 400),
+            SsmError::MalformedResourcePolicyDocument => ("MalformedResourcePolicyDocumentException", "The specified policy document is malformed or invalid.", 400),
             SsmError::AccessDenied => (ACCESS_DENIED, UNEXPLAINED_DENIAL, ACCESS_DENIED_STATUS),
             SsmError::AccessDeniedExplained(message) => {
                 return AwsError::new(ACCESS_DENIED, message, ACCESS_DENIED_STATUS);
@@ -80,7 +96,7 @@ impl From<SsmError> for AwsError {
             ),
             SsmError::UnsupportedParameterType => (
                 "UnsupportedParameterType",
-                "Only Standard String, StringList and SecureString parameters are supported by this milestone",
+                "Only String, StringList and SecureString parameter types are supported",
                 400,
             ),
             SsmError::ParameterAlreadyExists => (

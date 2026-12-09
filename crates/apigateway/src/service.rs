@@ -3861,7 +3861,7 @@ mod tests {
             ),
             (request(Some(0), Some(json!([1]))), 400),
             (request(Some(300), Some(json!([]))), 400),
-            (request(None, Some(json!([]))), 400),
+            (request(None, Some(json!([]))), 201),
             (jwt, 400),
         ] {
             let (status, created) = call(&h, Method::POST, &path, body.clone()).await;
@@ -3869,11 +3869,19 @@ mod tests {
         }
         let (_, created) = call(&h, Method::POST, &path, request(Some(0), None)).await;
         assert!(created.get("identitySource").is_none(), "{created}");
-        let (_, cached) = call(&h, Method::POST, &path, request(None, None)).await;
-        assert_eq!(
-            cached["identitySource"],
-            json!(["$request.header.Authorization"])
+        let (_, omitted) = call(&h, Method::POST, &path, request(None, None)).await;
+        assert!(omitted.get("identitySource").is_none(), "{omitted}");
+        assert!(
+            omitted.get("authorizerResultTtlInSeconds").is_none(),
+            "{omitted}"
         );
+        let (_, cached) = call(
+            &h,
+            Method::POST,
+            &path,
+            request(Some(60), Some(json!(["$request.header.Authorization"]))),
+        )
+        .await;
 
         let id = cached["authorizerId"].as_str().unwrap();
         let item = format!("{path}/{id}");
@@ -3891,7 +3899,8 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         let (status, updated) = call(&h, Method::PATCH, &item, json!({"identitySource":[]})).await;
-        assert_eq!((status, &updated["identitySource"]), (200, &json!([])));
+        assert_eq!(status, 200);
+        assert!(updated.get("identitySource").is_none(), "{updated}");
         let (status, _) = call(
             &h,
             Method::PATCH,

@@ -457,6 +457,10 @@ pub(crate) fn supports_condition_operator(operator: &str) -> bool {
     condition_operator(operator).is_some()
 }
 
+pub(crate) fn condition_operator_base(operator: &str) -> Option<&str> {
+    condition_operator(operator).map(|(_, base, _)| base)
+}
+
 fn condition_operator(operator: &str) -> Option<(ConditionSet, &str, bool)> {
     let (set, operator) = match operator.split_once(':') {
         Some(("ForAnyValue", base)) => (ConditionSet::Any, base),

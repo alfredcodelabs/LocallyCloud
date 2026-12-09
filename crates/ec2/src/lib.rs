@@ -18,6 +18,8 @@ const XMLNS: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
 
 #[cfg(test)]
 mod durability_tests;
+#[cfg(test)]
+mod multi_account_tests;
 mod persistence;
 use locallycloud_state::{StateCipher, StateDb};
 pub use persistence::{register_with_state_and_instance_runtime, Ec2StateError};
@@ -245,6 +247,24 @@ struct ScopeState {
     task_networks: BTreeMap<String, String>,
     task_dns: BTreeMap<String, String>,
     task_endpoints: BTreeMap<(Ipv4Addr, u16), PrivateEndpoint>,
+}
+
+impl ScopeState {
+    fn occupied_private_ips<'a>(
+        &'a self,
+        subnet_id: &'a str,
+    ) -> impl Iterator<Item = Ipv4Addr> + Clone + 'a {
+        self.network_interfaces
+            .values()
+            .filter(move |eni| eni.subnet_id == subnet_id)
+            .map(|eni| eni.private_ip)
+            .chain(
+                self.nat_gateways
+                    .values()
+                    .filter(move |gateway| gateway.subnet_id.as_deref() == Some(subnet_id))
+                    .filter_map(|gateway| gateway.private_ip),
+            )
+    }
 }
 
 /// An opaque dependency that prevents VPC deletion while a consumer retains it.
@@ -544,14 +564,8 @@ impl Ec2Handler {
         {
             return None;
         }
-        let private_ip = first_available_private_ip(
-            subnet.cidr,
-            scope
-                .network_interfaces
-                .values()
-                .filter(|eni| eni.subnet_id == subnet_id)
-                .map(|eni| eni.private_ip),
-        )?;
+        let private_ip =
+            first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))?;
         let eni_id = resource_id("eni");
         scope.network_interfaces.insert(
             eni_id.clone(),
@@ -783,14 +797,7 @@ impl Ec2Handler {
             .iter()
             .map(|id| {
                 let subnet = scope.subnets.get(id)?;
-                let ip = first_available_private_ip(
-                    subnet.cidr,
-                    scope
-                        .network_interfaces
-                        .values()
-                        .filter(|eni| eni.vpc_id == vpc_id)
-                        .map(|eni| eni.private_ip),
-                )?;
+                let ip = first_available_private_ip(subnet.cidr, scope.occupied_private_ips(id))?;
                 Some((subnet.clone(), ip))
             })
             .collect::<Option<Vec<_>>>()?;
@@ -876,7 +883,6 @@ impl Ec2Handler {
                     tags,
                 };
                 let mut state = self.scopes.lock().unwrap();
-                let scope = state.entry(key.clone()).or_default();
                 let main_table = RouteTable {
                     id: resource_id("rtb"),
                     vpc_id: id.clone(),
@@ -908,6 +914,7 @@ impl Ec2Handler {
                         Change::put("sg", &default_id, &default_group)?,
                     ],
                 )?;
+                let scope = state.entry(key.clone()).or_default();
                 scope.vpcs.insert(id.clone(), Arc::new(vpc.clone()));
                 scope.vpc_dns.insert(id.clone(), (true, false));
                 scope.route_tables.insert(main_table.id.clone(), main_table);
@@ -957,7 +964,12 @@ impl Ec2Handler {
                 input.dry_run()?;
                 let id = input.required("VpcId")?;
                 let mut state = self.scopes.lock().unwrap();
-                let scope = state.entry(key.clone()).or_default();
+                let scope = state.get_mut(&key).ok_or_else(|| {
+                    Ec2Error::new(
+                        "InvalidVpcID.NotFound",
+                        format!("The vpc ID '{id}' does not exist"),
+                    )
+                })?;
                 if !scope.vpcs.contains_key(id) {
                     return Err(Ec2Error::new(
                         "InvalidVpcID.NotFound",
@@ -1040,7 +1052,12 @@ impl Ec2Handler {
                     ));
                 }
                 let mut state = self.scopes.lock().unwrap();
-                let scope = state.entry(key.clone()).or_default();
+                let scope = state.get_mut(&key).ok_or_else(|| {
+                    Ec2Error::new(
+                        "InvalidVpcID.NotFound",
+                        format!("The vpc ID '{vpc_id}' does not exist"),
+                    )
+                })?;
                 let vpc = scope.vpcs.get(vpc_id).ok_or_else(|| {
                     Ec2Error::new(
                         "InvalidVpcID.NotFound",
@@ -1135,7 +1152,12 @@ impl Ec2Handler {
                 input.dry_run()?;
                 let id = input.required("SubnetId")?;
                 let mut state = self.scopes.lock().unwrap();
-                let scope = state.entry(key.clone()).or_default();
+                let scope = state.get_mut(&key).ok_or_else(|| {
+                    Ec2Error::new(
+                        "InvalidSubnetID.NotFound",
+                        format!("The subnet ID '{id}' does not exist"),
+                    )
+                })?;
                 if !scope.subnets.contains_key(id) {
                     return Err(Ec2Error::new(
                         "InvalidSubnetID.NotFound",
@@ -1252,7 +1274,12 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidVpcID.NotFound",
+                format!("The vpc ID '{vpc_id}' does not exist"),
+            )
+        })?;
         if !scope.vpcs.contains_key(vpc_id) {
             return Err(Ec2Error::new(
                 "InvalidVpcID.NotFound",
@@ -1346,7 +1373,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("GroupId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidGroup.NotFound",
+                format!("The security group '{id}' does not exist"),
+            )
+        })?;
         let group = scope.security_groups.get(id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidGroup.NotFound",
@@ -1440,7 +1472,12 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidSubnetID.NotFound",
+                format!("The subnet ID '{subnet_id}' does not exist"),
+            )
+        })?;
         if let Some(token) = token {
             if let Some(previous) = scope.eni_tokens.get(token) {
                 if previous.params != params {
@@ -1509,9 +1546,8 @@ impl Ec2Handler {
         };
         let is_free = |ip: Ipv4Addr| {
             !scope
-                .network_interfaces
-                .values()
-                .any(|eni| eni.subnet_id == subnet_id && eni.private_ip == ip)
+                .occupied_private_ips(subnet_id)
+                .any(|occupied| occupied == ip)
         };
         let private_ip = match requested_ip {
             Some(ip) if !is_usable(ip) => {
@@ -1527,20 +1563,13 @@ impl Ec2Handler {
                 ))
             }
             Some(ip) => ip,
-            None => first_available_private_ip(
-                subnet.cidr,
-                scope
-                    .network_interfaces
-                    .values()
-                    .filter(|eni| eni.subnet_id == subnet_id)
-                    .map(|eni| eni.private_ip),
-            )
-            .ok_or_else(|| {
-                Ec2Error::new(
-                    "InsufficientFreeAddressesInSubnet",
-                    "No private IP addresses available",
-                )
-            })?,
+            None => first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))
+                .ok_or_else(|| {
+                    Ec2Error::new(
+                        "InsufficientFreeAddressesInSubnet",
+                        "No private IP addresses available",
+                    )
+                })?,
         };
         let id = input.resource_id("eni");
         let eni = NetworkInterface {
@@ -1662,7 +1691,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("NetworkInterfaceId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidNetworkInterfaceID.NotFound",
+                format!("The network interface '{id}' does not exist"),
+            )
+        })?;
         if !scope.network_interfaces.contains_key(id) {
             return Err(Ec2Error::new(
                 "InvalidNetworkInterfaceID.NotFound",
@@ -1726,7 +1760,12 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidVpcID.NotFound",
+                format!("The vpc ID '{vpc_id}' does not exist"),
+            )
+        })?;
         if let Some(token) = token {
             if let Some((previous_vpc, table_id)) = scope.route_table_tokens.get(token) {
                 if previous_vpc != vpc_id {
@@ -1851,7 +1890,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("RouteTableId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidRouteTableID.NotFound",
+                format!("The route table ID '{id}' does not exist"),
+            )
+        })?;
         let table = scope.route_tables.get(id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidRouteTableID.NotFound",
@@ -1909,7 +1953,12 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidRouteTableID.NotFound",
+                format!("The route table ID '{id}' does not exist"),
+            )
+        })?;
         let table = scope.route_tables.get(id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidRouteTableID.NotFound",
@@ -1988,7 +2037,12 @@ impl Ec2Handler {
             "DestinationCidrBlock",
         )?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidRouteTableID.NotFound",
+                format!("The route table ID '{id}' does not exist"),
+            )
+        })?;
         let mut table = scope.route_tables.get(id).cloned().ok_or_else(|| {
             Ec2Error::new(
                 "InvalidRouteTableID.NotFound",
@@ -2026,7 +2080,12 @@ impl Ec2Handler {
         let id = input.required("RouteTableId")?;
         let subnet_id = input.required("SubnetId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidSubnetID.NotFound",
+                format!("The subnet ID '{subnet_id}' does not exist"),
+            )
+        })?;
         let subnet = scope.subnets.get(subnet_id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidSubnetID.NotFound",
@@ -2074,7 +2133,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("AssociationId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidAssociationID.NotFound",
+                format!("The association ID '{id}' does not exist"),
+            )
+        })?;
         let table = scope
             .route_tables
             .values()
@@ -2187,7 +2251,12 @@ impl Ec2Handler {
         }
         let spec = {
             let mut state = self.scopes.lock().unwrap();
-            let scope = state.entry(key.clone()).or_default();
+            let scope = state.get_mut(&key).ok_or_else(|| {
+                Ec2Error::new(
+                    "InvalidSubnetID.NotFound",
+                    format!("The subnet ID '{subnet_id}' does not exist"),
+                )
+            })?;
             if let Some(token) = token {
                 if let Some(previous) = scope.instance_tokens.get(token) {
                     if previous.params != params {
@@ -2240,20 +2309,14 @@ impl Ec2Handler {
                     ));
                 }
             }
-            let private_ip = first_available_private_ip(
-                subnet.cidr,
-                scope
-                    .network_interfaces
-                    .values()
-                    .filter(|eni| eni.subnet_id == subnet_id)
-                    .map(|eni| eni.private_ip),
-            )
-            .ok_or_else(|| {
-                Ec2Error::new(
-                    "InsufficientFreeAddressesInSubnet",
-                    "No private IP addresses available",
-                )
-            })?;
+            let private_ip =
+                first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))
+                    .ok_or_else(|| {
+                        Ec2Error::new(
+                            "InsufficientFreeAddressesInSubnet",
+                            "No private IP addresses available",
+                        )
+                    })?;
             let spec = InstanceSpec {
                 instance_id: input.resource_id("i"),
                 image_id: image.into(),
@@ -2496,9 +2559,9 @@ impl Ec2Handler {
         }
         input.dry_run()?;
         let ids = input.indexed("InstanceId")?;
-        if ids.is_empty() {
+        let Some(first_id) = ids.first().cloned() else {
             return Err(Ec2Error::new("MissingParameter", "InstanceId is required"));
-        }
+        };
         let key = (req.account_id.clone(), req.region.clone());
         let runtime = self.runtime.as_ref().ok_or_else(|| {
             Ec2Error::new("UnsupportedOperation", "Instance runtime is not configured")
@@ -2510,7 +2573,12 @@ impl Ec2Handler {
             let key = operation_key;
             let ids = operation_ids;
             let mut state = handler.scopes.lock().unwrap();
-            let scope = state.entry(key.clone()).or_default();
+            let scope = state.get_mut(&key).ok_or_else(|| {
+                Ec2Error::new(
+                    "InvalidInstanceID.NotFound",
+                    format!("The instance ID '{first_id}' does not exist"),
+                )
+            })?;
             for id in &ids {
                 if !scope.instances.contains_key(id) {
                     return Err(Ec2Error::new(

@@ -8,8 +8,8 @@ use dashmap::DashMap;
 
 use crate::error::SsmError;
 use crate::model::{
-    ParameterMetadataSnapshot, ParameterRecord, ParameterSnapshot, ParameterValue,
-    ParameterValueSnapshot, Scope,
+    ParameterMetadataSnapshot, ParameterRecord, ParameterSnapshot, ParameterTier, ParameterValue,
+    ParameterValueSnapshot, ResourcePolicy, Scope,
 };
 
 #[derive(Eq, Hash, PartialEq)]
@@ -125,10 +125,36 @@ impl ParameterStore {
         overwrite: bool,
         initial_tags: Option<BTreeMap<String, String>>,
         now: f64,
-    ) -> Result<u64, SsmError> {
+        requested_tier: Option<ParameterTier>,
+    ) -> Result<(u64, ParameterTier), SsmError> {
         let _serial = self.mutation.lock().map_err(|_| SsmError::Internal)?;
         let key = StoreKey::new(scope, &name);
         let existing = self.parameters.get(&key).map(|record| record.clone());
+        let tier = requested_tier.unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map_or(ParameterTier::Standard, |record| record.tier)
+        });
+        if existing
+            .as_ref()
+            .is_some_and(|record| record.tier == ParameterTier::Advanced)
+            && tier == ParameterTier::Standard
+        {
+            return Err(SsmError::Validation);
+        }
+        match &value {
+            ParameterValue::Plain(value) | ParameterValue::StringList(value)
+                if value.expose().len() > tier.value_limit() =>
+            {
+                return Err(SsmError::Validation)
+            }
+            ParameterValue::Encrypted { .. } if tier == ParameterTier::Advanced => {
+                return Err(SsmError::UnsupportedOperation(
+                    "Advanced SecureString encryption",
+                ))
+            }
+            _ => {}
+        }
         let record = match existing {
             None => ParameterRecord {
                 name,
@@ -137,6 +163,8 @@ impl ParameterStore {
                 version: 1,
                 last_modified_date: now,
                 tags: initial_tags.unwrap_or_default(),
+                tier,
+                resource_policies: BTreeMap::new(),
             },
             Some(mut record) => {
                 if !overwrite {
@@ -147,6 +175,7 @@ impl ParameterStore {
                 }
                 record.version = record.version.checked_add(1).ok_or(SsmError::Internal)?;
                 record.value = value;
+                record.tier = tier;
                 record.description = description;
                 record.last_modified_date = now;
                 record
@@ -155,7 +184,13 @@ impl ParameterStore {
         let version = record.version;
         self.persist(&key, Some(&record))?;
         self.parameters.insert(key, record);
-        Ok(version)
+        Ok((version, tier))
+    }
+
+    pub(crate) fn tier(&self, scope: &Scope, name: &str) -> Option<ParameterTier> {
+        self.parameters
+            .get(&StoreKey::new(scope, name))
+            .map(|record| record.tier)
     }
 
     pub(crate) fn get(&self, scope: &Scope, name: &str) -> Result<ParameterSnapshot, SsmError> {
@@ -164,6 +199,9 @@ impl ParameterStore {
             .get(&StoreKey::new(scope, name))
             .ok_or(SsmError::ParameterNotFound)?;
         Ok(ParameterSnapshot {
+            tier: record.tier,
+            resource_policies: record.resource_policies.values().cloned().collect(),
+            tags: record.tags.clone(),
             name: record.name.clone(),
             value: match &record.value {
                 ParameterValue::Plain(value) => {
@@ -184,6 +222,119 @@ impl ParameterStore {
             version: record.version,
             last_modified_date: record.last_modified_date,
         })
+    }
+
+    pub(crate) fn canonical_name(&self, scope: &Scope, name: &str) -> Option<String> {
+        self.parameters
+            .get(&StoreKey::new(scope, name))
+            .map(|record| record.name.clone())
+            .or_else(|| {
+                self.parameters
+                    .get(&StoreKey::new(scope, name.trim_start_matches('/')))
+                    .map(|record| record.name.clone())
+            })
+    }
+
+    pub(crate) fn resource_policy_page(
+        &self,
+        scope: &Scope,
+        name: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<ResourcePolicy>, SsmError> {
+        let record = self
+            .parameters
+            .get(&StoreKey::new(scope, name))
+            .ok_or(SsmError::ResourceNotFound)?;
+        Ok(record
+            .resource_policies
+            .range::<str, _>((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+            .take(limit)
+            .map(|(_, policy)| policy.clone())
+            .collect())
+    }
+
+    pub(crate) fn put_resource_policy(
+        &self,
+        scope: &Scope,
+        name: &str,
+        policy: String,
+        policy_id: Option<&str>,
+        policy_hash: Option<&str>,
+    ) -> Result<ResourcePolicy, SsmError> {
+        let _serial = self.mutation.lock().map_err(|_| SsmError::Internal)?;
+        let key = StoreKey::new(scope, name);
+        let mut record = self
+            .parameters
+            .get(&key)
+            .map(|record| record.clone())
+            .ok_or(SsmError::ResourceNotFound)?;
+        if record.tier != ParameterTier::Advanced {
+            return Err(SsmError::ResourcePolicyInvalidParameter);
+        }
+        let id = match (policy_id, policy_hash) {
+            (None, None) => uuid::Uuid::new_v4().to_string(),
+            (Some(id), Some(hash)) => {
+                let existing = record
+                    .resource_policies
+                    .get(id)
+                    .ok_or(SsmError::ResourcePolicyNotFound)?;
+                if existing.policy_hash != hash {
+                    return Err(SsmError::ResourcePolicyConflict);
+                }
+                id.into()
+            }
+            _ => return Err(SsmError::ResourcePolicyInvalidParameter),
+        };
+        let policy = ResourcePolicy {
+            policy_id: id.clone(),
+            policy_hash: uuid::Uuid::new_v4().to_string(),
+            policy,
+        };
+        record.resource_policies.insert(id, policy.clone());
+        let aggregate_bytes = record
+            .resource_policies
+            .values()
+            .try_fold(0usize, |total, policy| {
+                total
+                    .checked_add(policy.policy.len())
+                    .and_then(|total| total.checked_add(policy.policy_id.len()))
+                    .and_then(|total| total.checked_add(policy.policy_hash.len()))
+            })
+            .ok_or(SsmError::Internal)?;
+        if aggregate_bytes > crate::model::MAX_NATIVE_RESOURCE_POLICY_BYTES {
+            return Err(SsmError::ResourcePolicyAggregateLimit);
+        }
+        self.persist(&key, Some(&record))?;
+        self.parameters.insert(key, record);
+        Ok(policy)
+    }
+
+    pub(crate) fn delete_resource_policy(
+        &self,
+        scope: &Scope,
+        name: &str,
+        id: &str,
+        hash: &str,
+    ) -> Result<(), SsmError> {
+        let _serial = self.mutation.lock().map_err(|_| SsmError::Internal)?;
+        let key = StoreKey::new(scope, name);
+        let mut record = self
+            .parameters
+            .get(&key)
+            .map(|record| record.clone())
+            .ok_or(SsmError::ResourceNotFound)?;
+        let policy = record
+            .resource_policies
+            .get(id)
+            .ok_or(SsmError::ResourcePolicyNotFound)?;
+        if policy.policy_hash != hash {
+            return Err(SsmError::ResourcePolicyConflict);
+        }
+        record.resource_policies.remove(id);
+        self.persist(&key, Some(&record))?;
+        self.parameters.insert(key, record);
+        Ok(())
     }
 
     /// Select the next names without cloning metadata for the full store.
@@ -227,6 +378,7 @@ impl ParameterStore {
                     && exact_name.is_none_or(|name| entry.key().name == name)
             })
             .map(|entry| ParameterMetadataSnapshot {
+                tier: entry.tier,
                 name: entry.name.clone(),
                 description: entry.description.clone(),
                 parameter_type: entry.value.parameter_type(),
@@ -343,6 +495,7 @@ mod tests {
                     false,
                     None,
                     1.0,
+                    None,
                 )
                 .unwrap()
         };
@@ -405,6 +558,7 @@ mod tests {
                 false,
                 None,
                 1.0,
+                None,
             )
             .unwrap();
         let blocker = state.connection().unwrap();
@@ -420,6 +574,7 @@ mod tests {
                 true,
                 None,
                 2.0,
+                None,
             )
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -439,7 +594,7 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.version, 1);
         blocker.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(writer.await.unwrap().unwrap(), 2);
+        assert_eq!(writer.await.unwrap().unwrap(), (2, ParameterTier::Standard));
         assert_eq!(store.get(&scope, "/config").unwrap().version, 2);
     }
 
@@ -461,13 +616,14 @@ mod tests {
                 true,
                 None,
                 1.0,
+                None,
             )
         };
         put(&scope, "first").unwrap();
         put(&foreign, "unrelated").unwrap();
         state.connection().unwrap().execute_batch("CREATE TRIGGER protect_other_update BEFORE UPDATE ON ssm_parameters WHEN OLD.account_id='111111111111' BEGIN SELECT RAISE(ABORT,'unrelated update'); END;
             CREATE TRIGGER protect_other_delete BEFORE DELETE ON ssm_parameters WHEN OLD.account_id='111111111111' BEGIN SELECT RAISE(ABORT,'unrelated delete'); END;").unwrap();
-        assert_eq!(put(&scope, "second").unwrap(), 2);
+        assert_eq!(put(&scope, "second").unwrap(), (2, ParameterTier::Standard));
         store
             .add_tags(
                 &scope,
@@ -518,6 +674,7 @@ mod tests {
                 false,
                 None,
                 1.0,
+                None,
             )
             .unwrap();
         drop(store);
@@ -534,5 +691,241 @@ mod tests {
                 panic!("SecureString lost its ciphertext")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+    use crate::model::SecretString;
+
+    fn advanced(store: &ParameterStore, scope: &Scope, name: &str, value: &str) {
+        store
+            .put(
+                scope,
+                name.into(),
+                ParameterValue::Plain(SecretString::new(value.into())),
+                None,
+                false,
+                None,
+                1.0,
+                Some(ParameterTier::Advanced),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn older_parameter_records_restore_as_unshared_standard_values() {
+        let old = serde_json::json!({"name":"/legacy","description":null,"value":{"Plain":"value"},"version":1,"last_modified_date":1.0,"tags":{}});
+        let record: ParameterRecord = serde_json::from_value(old).unwrap();
+        assert!(record.tier == ParameterTier::Standard);
+        assert!(record.resource_policies.is_empty());
+    }
+
+    #[test]
+    fn durable_policy_cas_rolls_back_failed_commits_and_deletion_discards_grants() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-state")
+            .join(format!("ssm-sharing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+        let scope = Scope::new("123456789012", "us-east-1");
+        let store = ParameterStore::with_state(state.clone()).unwrap();
+        advanced(&store, &scope, "/shared", "owner");
+        let policy = store
+            .put_resource_policy(&scope, "/shared", "{\"Statement\":[]}".into(), None, None)
+            .unwrap();
+        state.connection().unwrap().execute_batch("CREATE TRIGGER fail_policy BEFORE UPDATE ON ssm_parameters BEGIN SELECT RAISE(ABORT,'injected policy commit failure'); END;").unwrap();
+        assert!(matches!(
+            store.put_resource_policy(
+                &scope,
+                "/shared",
+                "{\"Statement\":{}}".into(),
+                Some(&policy.policy_id),
+                Some(&policy.policy_hash)
+            ),
+            Err(SsmError::Persistence)
+        ));
+        assert!(matches!(
+            store.delete_resource_policy(&scope, "/shared", &policy.policy_id, &policy.policy_hash),
+            Err(SsmError::Persistence)
+        ));
+        let committed = store.get(&scope, "/shared").unwrap();
+        assert_eq!(committed.resource_policies.len(), 1);
+        assert_eq!(
+            committed.resource_policies[0].policy_hash,
+            policy.policy_hash
+        );
+        state
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_policy;")
+            .unwrap();
+        drop(store);
+        let store = ParameterStore::with_state(state.clone()).unwrap();
+        let restored = store.get(&scope, "/shared").unwrap();
+        assert!(restored.tier == ParameterTier::Advanced);
+        assert_eq!(
+            restored.resource_policies[0].policy_hash,
+            policy.policy_hash
+        );
+        assert_eq!(
+            store
+                .put(
+                    &scope,
+                    "/shared".into(),
+                    ParameterValue::Plain(SecretString::new("updated".into())),
+                    None,
+                    true,
+                    None,
+                    2.0,
+                    None
+                )
+                .unwrap()
+                .0,
+            2
+        );
+        assert_eq!(
+            store.get(&scope, "/shared").unwrap().resource_policies[0].policy_hash,
+            policy.policy_hash
+        );
+        store.delete(&scope, "/shared").unwrap();
+        store
+            .put(
+                &scope,
+                "/shared".into(),
+                ParameterValue::Plain(SecretString::new("recreated".into())),
+                None,
+                false,
+                None,
+                3.0,
+                None,
+            )
+            .unwrap();
+        drop(store);
+        let store = ParameterStore::with_state(state.clone()).unwrap();
+        let recreated = store.get(&scope, "/shared").unwrap();
+        assert!(recreated.tier == ParameterTier::Standard);
+        assert!(recreated.resource_policies.is_empty());
+        drop(store);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_policy_updates_have_only_one_winner_per_hash() {
+        let store = Arc::new(ParameterStore::new());
+        let scope = Scope::new("123456789012", "us-east-1");
+        advanced(&store, &scope, "/shared", "value");
+        let original = store
+            .put_resource_policy(&scope, "/shared", "{\"Statement\":[]}".into(), None, None)
+            .unwrap();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let writers = (0..2)
+            .map(|_| {
+                let store = store.clone();
+                let gate = gate.clone();
+                let scope = scope.clone();
+                let original = original.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    store.put_resource_policy(
+                        &scope,
+                        "/shared",
+                        "{\"Statement\":[]}".into(),
+                        Some(&original.policy_id),
+                        Some(&original.policy_hash),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = writers
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(SsmError::ResourcePolicyConflict)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            store
+                .get(&scope, "/shared")
+                .unwrap()
+                .resource_policies
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn native_aggregate_policy_safeguard_preserves_previous_hash_and_pagination_is_bounded() {
+        let store = ParameterStore::new();
+        let scope = Scope::new("123456789012", "us-east-1");
+        advanced(&store, &scope, "/shared", "value");
+        let sized_policy = |size: usize| {
+            let mut value = serde_json::json!({"Statement":[],"Id":""});
+            let overhead = value.to_string().len();
+            value["Id"] = "x".repeat(size - overhead).into();
+            let text = value.to_string();
+            assert_eq!(text.len(), size);
+            text
+        };
+        let mut last = None;
+        // UUID IDs/hashes are72 bytes together, making each retained entry1024 bytes.
+        let document_bytes =
+            crate::model::RESOURCE_POLICY_BYTES - uuid::Uuid::nil().to_string().len() * 2;
+        for _ in
+            0..crate::model::MAX_NATIVE_RESOURCE_POLICY_BYTES / crate::model::RESOURCE_POLICY_BYTES
+        {
+            last = Some(
+                store
+                    .put_resource_policy(
+                        &scope,
+                        "/shared",
+                        sized_policy(document_bytes),
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+            );
+        }
+        let last = last.unwrap();
+        assert_eq!(
+            store
+                .resource_policy_page(&scope, "/shared", "", 2)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(matches!(
+            store.put_resource_policy(
+                &scope,
+                "/shared",
+                sized_policy(document_bytes + 1),
+                Some(&last.policy_id),
+                Some(&last.policy_hash)
+            ),
+            Err(SsmError::ResourcePolicyAggregateLimit)
+        ));
+        assert!(matches!(
+            store.put_resource_policy(&scope, "/shared", "{\"Statement\":[]}".into(), None, None),
+            Err(SsmError::ResourcePolicyAggregateLimit)
+        ));
+        let retained = store.get(&scope, "/shared").unwrap();
+        assert_eq!(
+            retained
+                .resource_policies
+                .iter()
+                .find(|policy| policy.policy_id == last.policy_id)
+                .unwrap()
+                .policy_hash,
+            last.policy_hash
+        );
+        assert_eq!(retained.version, 1);
     }
 }

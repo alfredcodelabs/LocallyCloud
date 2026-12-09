@@ -214,27 +214,26 @@ impl Provisioner {
         let previous_body = put_body(name, &before, true);
         let next_body = put_body(name, &after, true);
         let changed = previous_body != next_body;
-        if changed {
-            self.call_aws_json_11("ssm", "AmazonSSM.PutParameter", next_body, logical)
+        let result = async {
+            self.update_ssm_tags(logical, name, &before.tags, &after.tags)
                 .await?;
-        }
-        if let Err(primary) = self
-            .update_ssm_tags(logical, name, &before.tags, &after.tags)
-            .await
-        {
-            let rollback = async {
-                if changed {
-                    self.call_aws_json_11("ssm", "AmazonSSM.PutParameter", previous_body, logical)
-                        .await?;
-                }
-                self.update_ssm_tags(logical, name, &after.tags, &before.tags)
-                    .await
+            if changed {
+                self.call_aws_json_11("ssm", "AmazonSSM.PutParameter", next_body, logical)
+                    .await?;
             }
-            .await;
-            return Err(match rollback {
-                Ok(()) => primary,
-                Err(cleanup) => with_cleanup_failure(primary, cleanup),
-            });
+            Ok::<(), CfnError>(())
+        }
+        .await;
+        if let Err(primary) = result {
+            return Err(
+                match self
+                    .update_ssm_tags(logical, name, &after.tags, &before.tags)
+                    .await
+                {
+                    Ok(()) => primary,
+                    Err(cleanup) => with_cleanup_failure(primary, cleanup),
+                },
+            );
         }
         Ok(self.ssm_parameter_resolution(name.clone(), &after))
     }
