@@ -176,7 +176,16 @@ fn metadata_target(req: &ServiceRequest) -> Result<Option<MetadataTarget>, Lambd
                 )?)))
             }
         }
-        ["2018-10-31", "layers", name, ..] => Ok(Some(MetadataTarget::Layer((*name).into()))),
+        ["2018-10-31", "layers", name, ..] => {
+            let reference = crate::layer_policy::LayerReference::from_path(
+                name,
+                "1",
+                &req.region,
+                &req.account_id,
+            )?;
+            reference.require_owner(&req.account_id)?;
+            Ok(Some(MetadataTarget::Layer(reference.name)))
+        }
         _ => Ok(None),
     }
 }

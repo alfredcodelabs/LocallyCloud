@@ -1365,7 +1365,9 @@ pub(crate) struct LayerKey {
 pub(crate) struct LayerRecord {
     next_version: u64,
     /// Versions visible through the Lambda control plane.
-    versions: BTreeMap<u64, LayerVersion>,
+    pub(crate) versions: BTreeMap<u64, LayerVersion>,
+    #[serde(default)]
+    pub(crate) policies: BTreeMap<u64, crate::layer_policy::LayerPolicy>,
     /// Deleted versions retained for functions already configured with their ARNs.
     retained_versions: BTreeMap<u64, LayerVersion>,
 }
@@ -1405,7 +1407,7 @@ impl LayerStore {
         }
     }
 
-    fn key(account_id: &str, region: &str, name: &str) -> LayerKey {
+    pub(crate) fn key(account_id: &str, region: &str, name: &str) -> LayerKey {
         LayerKey {
             account_id: account_id.into(),
             region: region.into(),
@@ -1428,6 +1430,7 @@ impl LayerStore {
             .or_insert_with(|| LayerRecord {
                 next_version: 1,
                 versions: BTreeMap::new(),
+                policies: BTreeMap::new(),
                 retained_versions: BTreeMap::new(),
             });
         let version = record.next_version;

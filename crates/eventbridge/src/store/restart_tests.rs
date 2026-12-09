@@ -8,6 +8,115 @@ use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Weak;
 
+// https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-cross-account.html
+#[tokio::test]
+async fn cross_account_put_events_persists_receiver_work_and_original_account() {
+    let state_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-state");
+    tokio::fs::create_dir_all(&state_root).await.unwrap();
+    let (_root, db, store) = tokio::task::spawn_blocking(move || {
+        let root = tempfile::tempdir_in(state_root).unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = Arc::new(StateDb::open(root.path().join("events.sqlite3")).unwrap());
+        let store = Arc::new(EbStore::with_state_and_crypto(db.clone(), None).unwrap());
+        (root, db, store)
+    })
+    .await
+    .unwrap();
+    let service = EventsService::new(
+        store.clone(),
+        Weak::new(),
+        Arc::new(SystemClock),
+        Arc::new(CurlHttpClient::default()),
+    );
+    let sender = RequestContext {
+        account: "111111111111",
+        region: "us-east-1",
+        request_id: "send",
+    };
+    let receiver = RequestContext {
+        account: "222222222222",
+        region: "us-west-2",
+        request_id: "receive",
+    };
+    for ctx in [&sender, &receiver] {
+        let bus = service
+            .dispatch("CreateEventBus", ctx, &json!({"Name":"shared"}))
+            .await
+            .unwrap();
+        service
+            .dispatch(
+                "CreateArchive",
+                ctx,
+                &json!({
+                    "ArchiveName":"history", "EventSourceArn":bus["EventBusArn"]
+                }),
+            )
+            .await
+            .unwrap();
+        service.dispatch("PutRule", ctx, &json!({
+            "Name":"matching", "EventBusName":"shared", "EventPattern":"{\"account\":[\"111111111111\"]}"
+        })).await.unwrap();
+    }
+    let response = service
+        .dispatch(
+            "PutEvents",
+            &sender,
+            &json!({"Entries":[{
+                "Source":"app.orders", "DetailType":"created", "Detail":"{\"order\":42}",
+                "EventBusName":"arn:aws:events:us-west-2:222222222222:event-bus/shared"
+            }]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["FailedEntryCount"], 0);
+    let pending = store.pending_fanouts().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].account, receiver.account);
+    assert_eq!(pending[0].region, receiver.region);
+    assert_eq!(pending[0].event["account"], sender.account);
+    assert_eq!(pending[0].event["detail"]["order"], 42);
+    assert_eq!(pending[0].rules.len(), 1);
+    assert!(pending[0].rules[0].arn.contains(":222222222222:rule/"));
+    let missing = service
+        .dispatch(
+            "PutEvents",
+            &sender,
+            &json!({"Entries":[{
+                "Source":"app.orders", "DetailType":"created", "Detail":"{}",
+                "EventBusName":"arn:aws:events:us-west-2:333333333333:event-bus/shared"
+            }]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing["FailedEntryCount"], 0);
+    assert_eq!(store.pending_fanouts().await.unwrap().len(), 1);
+    drop(service);
+    drop(store);
+    let restored =
+        tokio::task::spawn_blocking(move || EbStore::with_state_and_crypto(db, None).unwrap())
+            .await
+            .unwrap();
+    let pending = restored.pending_fanouts().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].account, receiver.account);
+    assert_eq!(pending[0].event["account"], sender.account);
+    for (ctx, expected) in [(&sender, 0), (&receiver, 1)] {
+        assert_eq!(
+            restored
+                .archive_count(
+                    ctx.account,
+                    ctx.region,
+                    "history",
+                    time::OffsetDateTime::now_utc()
+                )
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn connection_and_destination_restore_without_plaintext_secrets() {
     let root = tempfile::tempdir().unwrap();

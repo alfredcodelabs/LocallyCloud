@@ -605,6 +605,9 @@ fn target_call(
             )?
         }
         "events" => {
+            if parts.get(3).copied() != Some(region) || parts.get(4).copied() != Some(account) {
+                return Err(());
+            }
             let bus = resource.strip_prefix("event-bus/").ok_or(())?;
             json_call(
                 "AWSEvents.PutEvents",
@@ -994,6 +997,29 @@ mod tests {
         );
         assert_eq!(entry["Resources"], json!(["arn:one"]));
         assert_eq!(entry["Time"], "2024-01-02T03:04:05Z");
+    }
+
+    #[test]
+    fn unsupported_foreign_bus_targets_cannot_resolve_to_a_local_same_name_bus() {
+        for arn in [
+            "arn:aws:events:us-east-1:222222222222:event-bus/shared",
+            "arn:aws:events:us-west-2:111111111111:event-bus/shared",
+        ] {
+            let request = request(
+                arn,
+                json!({
+                    "source":"app.orders", "detail-type":"created", "detail":{},
+                    "resources":[], "time":"2024-01-02T03:04:05Z"
+                }),
+            );
+            assert!(target_call(
+                &request,
+                "us-east-1",
+                "111111111111",
+                InvocationMode::AsyncTarget
+            )
+            .is_err());
+        }
     }
 
     #[test]

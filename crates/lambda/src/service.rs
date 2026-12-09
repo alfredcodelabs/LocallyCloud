@@ -6,6 +6,8 @@ mod durability;
 mod event_invoke_tests;
 mod event_sources;
 pub(crate) mod function_state_events;
+#[cfg(test)]
+mod layer_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -311,37 +313,12 @@ impl LambdaHandler {
 
     fn validate_layer_references(
         &self,
-        region: &str,
-        account: &str,
+        req: &ServiceRequest,
         input: &Value,
     ) -> Result<(), LambdaError> {
-        if input.get("Layers").is_none() {
-            return Ok(());
-        }
         for arn in parse_layers(input)? {
-            let parts: Vec<&str> = arn.split(':').collect();
-            if parts.len() != 8
-                || parts[..4] != ["arn", "aws", "lambda", region]
-                || parts[4] != account
-                || parts[5] != "layer"
-                || parts[6].is_empty()
-            {
-                return Err(LambdaError::InvalidParameterValue(format!(
-                    "invalid layer version ARN: {arn}"
-                )));
-            }
-            let version = parts[7].parse::<u64>().map_err(|_| {
-                LambdaError::InvalidParameterValue(format!("invalid layer version ARN: {arn}"))
-            })?;
-            if self
-                .layers
-                .get_version(account, region, parts[6], version)
-                .is_none()
-            {
-                return Err(LambdaError::ResourceNotFound(format!(
-                    "Layer version not found: {arn}"
-                )));
-            }
+            let reference = crate::layer_policy::LayerReference::parse(&arn, &req.region)?;
+            authorization::check_layer_access(self, req, &reference)?;
         }
         Ok(())
     }
@@ -633,7 +610,7 @@ impl LambdaHandler {
                 Method::POST => {
                     let input = parse_json(&req.body)?;
                     let input = self.materialize_s3_zip(req, &input, Some("Code")).await?;
-                    self.validate_layer_references(region, account, &input)?;
+                    self.validate_layer_references(req, &input)?;
                     let vpc = self.validate_vpc_config(account, region, &input)?;
                     let image = self
                         .resolve_function_image(req, &input, Some("Code"))
@@ -715,7 +692,7 @@ impl LambdaHandler {
                 Method::GET => get_function_configuration(&self.store, region, account, name),
                 Method::PUT => {
                     let input = parse_json(&req.body)?;
-                    self.validate_layer_references(region, account, &input)?;
+                    self.validate_layer_references(req, &input)?;
                     let vpc = self.validate_vpc_config(account, region, &input)?;
                     let result = update_function_configuration(
                         &self.store,
@@ -848,27 +825,106 @@ impl LambdaHandler {
                 _ => Err(unsupported()),
             },
             ["2018-10-31", "layers"] => match req.method {
+                Method::GET
+                    if query_value(req.uri.query().unwrap_or(""), "find").as_deref()
+                        == Some("LayerVersion") =>
+                {
+                    let reference = layer_version_by_arn(req)?;
+                    authorization::check_layer_access(self, req, &reference)?;
+                    get_layer_version(
+                        &self.layers,
+                        region,
+                        &reference.owner,
+                        &reference.name,
+                        &reference.version.to_string(),
+                    )
+                }
                 Method::GET => list_layers(&self.layers, region, account),
                 _ => Err(unsupported()),
             },
             ["2018-10-31", "layers", name, "versions"] => match req.method {
                 Method::POST => {
+                    let reference =
+                        crate::layer_policy::LayerReference::from_path(name, "1", region, account)?;
+                    reference.require_owner(account)?;
                     let input = parse_json(&req.body)?;
                     let input = self
                         .materialize_s3_zip(req, &input, Some("Content"))
                         .await?;
-                    publish_layer_version(&self.layers, region, account, name, &input)
+                    publish_layer_version(&self.layers, region, account, &reference.name, &input)
                 }
-                Method::GET => list_layer_versions(&self.layers, region, account, name),
-                _ => Err(unsupported()),
-            },
-            ["2018-10-31", "layers", name, "versions", version] => match req.method {
-                Method::GET => get_layer_version(&self.layers, region, account, name, version),
-                Method::DELETE => {
-                    delete_layer_version(&self.layers, region, account, name, version)
+                Method::GET => {
+                    let reference =
+                        crate::layer_policy::LayerReference::from_path(name, "1", region, account)?;
+                    reference.require_owner(account)?;
+                    list_layer_versions(&self.layers, region, account, &reference.name)
                 }
                 _ => Err(unsupported()),
             },
+            ["2018-10-31", "layers", name, "versions", version] => {
+                let reference =
+                    crate::layer_policy::LayerReference::from_path(name, version, region, account)?;
+                match req.method {
+                    Method::GET => {
+                        authorization::check_layer_access(self, req, &reference)?;
+                        get_layer_version(
+                            &self.layers,
+                            region,
+                            &reference.owner,
+                            &reference.name,
+                            version,
+                        )
+                    }
+                    Method::DELETE => {
+                        reference.require_owner(account)?;
+                        delete_layer_version(
+                            &self.layers,
+                            region,
+                            account,
+                            &reference.name,
+                            version,
+                        )
+                    }
+                    _ => Err(unsupported()),
+                }
+            }
+            ["2018-10-31", "layers", name, "versions", version, "policy"] => {
+                let reference =
+                    crate::layer_policy::LayerReference::from_path(name, version, region, account)?;
+                reference.require_owner(account)?;
+                match req.method {
+                    Method::POST => Ok((
+                        201,
+                        Some(self.layers.add_layer_permission(
+                            &reference,
+                            region,
+                            &parse_json(&req.body)?,
+                            query_value(req.uri.query().unwrap_or(""), "RevisionId").as_deref(),
+                        )?),
+                    )),
+                    Method::GET => {
+                        Ok((200, Some(self.layers.get_layer_policy(&reference, region)?)))
+                    }
+                    _ => Err(unsupported()),
+                }
+            }
+            ["2018-10-31", "layers", name, "versions", version, "policy", id] => {
+                let reference =
+                    crate::layer_policy::LayerReference::from_path(name, version, region, account)?;
+                reference.require_owner(account)?;
+                match req.method {
+                    Method::DELETE => {
+                        self.layers.remove_layer_permission(
+                            &reference,
+                            region,
+                            &percent_decode_path(id),
+                            query_value(req.uri.query().unwrap_or(""), "RevisionId").as_deref(),
+                        )?;
+                        Ok((204, None))
+                    }
+                    _ => Err(unsupported()),
+                }
+            }
             ["2019-09-30", "functions", name, "provisioned-concurrency"] => {
                 let query = req.uri.query().unwrap_or("");
                 match req.method {
@@ -1684,8 +1740,17 @@ fn validate_async_payload(payload: &[u8]) -> Result<(), LambdaError> {
     Ok(())
 }
 
+/// The SDK's GetLayerVersionByArn route carries its version ARN in the query.
+fn layer_version_by_arn(
+    req: &ServiceRequest,
+) -> Result<crate::layer_policy::LayerReference, LambdaError> {
+    let arn = query_value(req.uri.query().unwrap_or(""), "Arn")
+        .ok_or_else(|| LambdaError::InvalidParameterValue("Arn is required".into()))?;
+    crate::layer_policy::LayerReference::from_api_arn(&arn, &req.region)
+}
+
 /// Extract a single query parameter value.
-fn percent_decode_path(value: &str) -> String {
+pub(crate) fn percent_decode_path(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;

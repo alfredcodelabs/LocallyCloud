@@ -83,13 +83,18 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
         })?;
         Ok(format!("{base}:{qualifier}"))
     };
-    let layer = |name: &str| -> String {
-        format!(
-            "arn:aws:lambda:{}:{}:layer:{}",
-            req.region,
-            req.account_id,
-            percent_decode_path(name)
-        )
+    let layer = |name: &str| -> Result<String, LambdaError> {
+        let reference = crate::layer_policy::LayerReference::from_path(
+            name,
+            "1",
+            &req.region,
+            &req.account_id,
+        )?;
+        Ok(crate::model::layer_arn(
+            &req.region,
+            &reference.owner,
+            &reference.name,
+        ))
     };
     let mut context =
         locallycloud_core::integration::request_context::verified_request_context(req);
@@ -102,8 +107,15 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
         Target::Any => "*".to_string(),
         Target::Function(name) => function(name)?,
         Target::QualifiedFunction(name) => event_function(name)?,
-        Target::Layer(name) => layer(name),
-        Target::LayerVersion(name, version) => format!("{}:{version}", layer(name)),
+        Target::Layer(name) => layer(name)?,
+        Target::LayerVersionByArn => layer_version_by_arn(req)?.arn(&req.region),
+        Target::LayerVersion(name, version) => crate::layer_policy::LayerReference::from_path(
+            name,
+            version,
+            &req.region,
+            &req.account_id,
+        )?
+        .arn(&req.region),
         Target::Mapping(uuid) => mapping_arn(req, uuid),
         Target::Arn(arn) => percent_decode_path(arn),
         Target::FunctionInBody => function(body_function_name(req)?.as_str())?,
@@ -183,7 +195,10 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
         .into_iter()
         .map(|(key, value)| (key.to_ascii_lowercase(), value))
         .collect();
-    if action == "InvokeFunction" {
+    if action == "GetLayerVersion" {
+        let reference = crate::layer_policy::LayerReference::parse(&resource, &req.region)?;
+        check_layer_access(handler, req, &reference)?;
+    } else if action == "InvokeFunction" {
         let owner = resource.split(':').nth(4).ok_or_else(denied)?.to_owned();
         context.insert("aws:resourceaccount".into(), vec![owner.clone()]);
         let name = resource.split(':').nth(6).ok_or_else(denied)?;
@@ -276,6 +291,7 @@ pub(super) enum Target<'a> {
     QualifiedFunction(&'a str),
     Layer(&'a str),
     LayerVersion(&'a str, &'a str),
+    LayerVersionByArn,
     Mapping(&'a str),
     Arn(&'a str),
     FunctionInBody,
@@ -289,8 +305,11 @@ pub(super) struct RouteAction<'a> {
 }
 
 impl RouteAction<'_> {
-    /// The API operation name: the IAM action, except `Invoke` (`lambda:InvokeFunction`).
+    /// The API operation name, including operations that share an IAM action.
     pub(super) fn operation(&self) -> &'static str {
+        if matches!(self.target, Target::LayerVersionByArn) {
+            return "GetLayerVersionByArn";
+        }
         match self.action {
             "InvokeFunction" => "Invoke",
             action => action,
@@ -395,6 +414,11 @@ pub(super) fn route_action<'a>(
         (["2019-09-25", "functions", name, "event-invoke-config", "list"], "GET") => {
             ("ListFunctionEventInvokeConfigs", Target::Function(name))
         }
+        (["2018-10-31", "layers"], "GET")
+            if query_value(query, "find").as_deref() == Some("LayerVersion") =>
+        {
+            ("GetLayerVersion", Target::LayerVersionByArn)
+        }
         (["2018-10-31", "layers"], "GET") => ("ListLayers", Target::Any),
         (["2018-10-31", "layers", name, "versions"], "POST") => {
             ("PublishLayerVersion", Target::Layer(name))
@@ -408,6 +432,17 @@ pub(super) fn route_action<'a>(
         (["2018-10-31", "layers", name, "versions", version], "DELETE") => {
             ("DeleteLayerVersion", Target::LayerVersion(name, version))
         }
+        (["2018-10-31", "layers", name, "versions", version, "policy"], "POST") => (
+            "AddLayerVersionPermission",
+            Target::LayerVersion(name, version),
+        ),
+        (["2018-10-31", "layers", name, "versions", version, "policy"], "GET") => {
+            ("GetLayerVersionPolicy", Target::LayerVersion(name, version))
+        }
+        (["2018-10-31", "layers", name, "versions", version, "policy", _], "DELETE") => (
+            "RemoveLayerVersionPermission",
+            Target::LayerVersion(name, version),
+        ),
         (["2019-09-30", "functions", name, "provisioned-concurrency"], "PUT") => {
             ("PutProvisionedConcurrencyConfig", Target::Function(name))
         }
@@ -458,6 +493,50 @@ fn mapping_arn(req: &ServiceRequest, uuid: &str) -> String {
         "arn:aws:lambda:{}:{}:event-source-mapping:{uuid}",
         req.region, req.account_id
     )
+}
+
+/// A layer attachment uses the caller's identity permission and the owner's version policy.
+pub(super) fn check_layer_access(
+    handler: &LambdaHandler,
+    req: &ServiceRequest,
+    reference: &crate::layer_policy::LayerReference,
+) -> Result<(), LambdaError> {
+    handler
+        .layers
+        .require_layer_access(reference, &req.region, &req.account_id)?;
+    let Some(registry) = handler.registry.upgrade() else {
+        return Ok(());
+    };
+    let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
+        return Ok(());
+    };
+    if !evaluator.strict_sigv4_required() {
+        return Ok(());
+    }
+    let (request_identity, delegated_identity) =
+        verified_caller(evaluator.as_ref(), req).map_err(|_| LambdaError::unexplained_denial())?;
+    let policy = handler
+        .layers
+        .policy(reference, &req.region)
+        .map(|policy| policy.document());
+    let mut context =
+        locallycloud_core::integration::request_context::verified_request_context(req);
+    context.insert("aws:resourceaccount".into(), vec![reference.owner.clone()]);
+    context.insert("aws:requestedregion".into(), vec![req.region.clone()]);
+    evaluator
+        .authorize_resource_policy_explained(
+            AuthorizationRequest {
+                request_identity,
+                delegated_identity,
+                source_service: "lambda".into(),
+                action: crate::layer_policy::GET_LAYER_VERSION.into(),
+                resource: reference.arn(&req.region),
+                context,
+            },
+            policy.as_deref(),
+            &reference.owner,
+        )
+        .map_err(LambdaError::from)
 }
 
 #[cfg(test)]

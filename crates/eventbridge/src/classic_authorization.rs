@@ -135,7 +135,7 @@ pub(super) async fn check(
     req: &ServiceRequest,
     operation: &str,
     body: &Value,
-) -> Result<crate::events::ProducerScope, EventsError> {
+) -> Result<crate::events::RequestAuthorization, EventsError> {
     let producer = if let Some(producer) = service_producer(req) {
         if operation != "PutEvents" {
             return Err(EventsError::unexplained_denial());
@@ -151,10 +151,16 @@ pub(super) async fn check(
         return Err(EventsError::unexplained_denial());
     };
     let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
-        return Ok(producer);
+        return Ok(crate::events::RequestAuthorization {
+            producer,
+            entry_results: None,
+        });
     };
     if !evaluator.strict_sigv4_required() {
-        return Ok(producer);
+        return Ok(crate::events::RequestAuthorization {
+            producer,
+            entry_results: None,
+        });
     }
     let internal_service = !matches!(producer, crate::events::ProducerScope::Untrusted);
     let (identity, delegated_identity) = if internal_service {
@@ -201,12 +207,21 @@ pub(super) async fn check(
     }
     if operation == "PutEvents" {
         let entries = crate::events::event_entries(body)?;
+        let mut entry_results = Vec::with_capacity(entries.len());
         for entry in entries {
+            let result = async {
             let selected_bus = entry
                 .get("EventBusName")
                 .and_then(Value::as_str)
-                .map(bus_name)
                 .unwrap_or("default");
+            let destination =
+                crate::arn::EbArn::event_bus(selected_bus, &req.account_id, &req.region)?;
+            let crate::arn::EbArn::EventBus {
+                name: selected_bus, ..
+            } = &destination
+            else {
+                return Err(EventsError::unexplained_denial());
+            };
             let mut context = BTreeMap::new();
             if let Some(source) = entry.get("Source").and_then(Value::as_str) {
                 context.insert("events:source".into(), vec![source.into()]);
@@ -214,24 +229,15 @@ pub(super) async fn check(
             if let Some(detail_type) = entry.get("DetailType").and_then(Value::as_str) {
                 context.insert("events:detail-type".into(), vec![detail_type.into()]);
             }
-            let resource = bus(req, selected_bus);
-            if entry
-                .get("EventBusName")
-                .and_then(Value::as_str)
-                .is_some_and(|name| name.starts_with("arn:") && name != resource)
-            {
-                return Err(EventsError::unexplained_denial());
-            }
-            let scope = store.scope(&req.account_id, &req.region).await;
-            let mut policy = scope
-                .read()
-                .await
-                .buses
-                .get(selected_bus)
-                .and_then(|bus| bus.policy.clone());
+            let resource = destination.to_string();
+            let mut policy = match store.scope_if_present(destination.account(), destination.region()) {
+                Some(scope) => scope.read().await.buses.get(selected_bus).and_then(|bus| bus.policy.clone()),
+                None => None,
+            };
             context.extend(
                 locallycloud_core::integration::request_context::verified_request_context(req),
             );
+            context.insert("events:eventbusinvocation".into(), vec![false.to_string()]);
             if internal_service {
                 let (source, owner) = verified_service_source(req, entry)?;
                 context.insert("aws:sourcearn".into(), vec![source.into()]);
@@ -264,11 +270,17 @@ pub(super) async fn check(
                         context,
                     },
                     document.as_deref(),
-                    &req.account_id,
+                    destination.account(),
                 )
                 .map_err(EventsError::from)?;
+                Ok(())
+            }.await;
+            entry_results.push(result);
         }
-        return Ok(producer);
+        return Ok(crate::events::RequestAuthorization {
+            producer,
+            entry_results: Some(entry_results),
+        });
     }
     let default_bus = body
         .get("EventBusName")
@@ -398,12 +410,135 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
             }
         }
     }
-    Ok(producer)
+    Ok(crate::events::RequestAuthorization {
+        producer,
+        entry_results: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn put_events_authorizes_the_receiver_policy_without_replacing_the_caller() {
+        use locallycloud_core::integration::authorization::{
+            AuthorizationError, AuthorizationEvaluator,
+        };
+        use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Evaluator(Mutex<Vec<(AuthorizationRequest, Option<String>, String)>>);
+        impl AuthorizationEvaluator for Evaluator {
+            fn strict_sigv4_required(&self) -> bool {
+                true
+            }
+            fn authorize(&self, _: AuthorizationRequest) -> Result<(), AuthorizationError> {
+                Err(AuthorizationError::Denied)
+            }
+            fn authorize_resource_policy(
+                &self,
+                request: AuthorizationRequest,
+                policy: Option<&str>,
+                owner: &str,
+            ) -> Result<(), AuthorizationError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((request, policy.map(str::to_owned), owner.into()));
+                Err(AuthorizationError::Denied)
+            }
+        }
+        struct Handler;
+        #[async_trait::async_trait]
+        impl locallycloud_core::handler::NativeHandler for Handler {
+            async fn handle(&self, _: ServiceRequest) -> axum::response::Response {
+                axum::response::Response::new(axum::body::Body::empty())
+            }
+        }
+        let store = EbStore::new();
+        let arn = "arn:aws:events:us-west-2:222222222222:event-bus/shared";
+        let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"events:PutEvents","Resource":arn}]});
+        for (account, region, receiver) in [
+            ("111111111111", "us-east-1", false),
+            ("222222222222", "us-west-2", true),
+        ] {
+            let scope = store.scope(account, region).await;
+            let mut state = scope.write().await;
+            let mut bus = state.buses["default"].clone();
+            bus.name = "shared".into();
+            bus.arn = format!("arn:aws:events:{region}:{account}:event-bus/shared");
+            bus.policy = Some(if receiver {
+                policy.clone()
+            } else {
+                json!({"Statement":[]})
+            });
+            state.buses.insert("shared".into(), bus);
+        }
+        let registry = Arc::new(ServiceRegistry::with_known_services());
+        let evaluator = Arc::new(Evaluator::default());
+        registry.register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            Arc::new(Handler),
+            evaluator.clone(),
+        );
+        let mut req = ServiceRequest {
+            method: http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: http::HeaderMap::new(),
+            body: bytes::Bytes::new(),
+            account_id: "111111111111".into(),
+            region: "us-east-1".into(),
+            request_id: "request".into(),
+        };
+        req.headers.insert(
+            "x-locallycloud-verified-external-sigv4",
+            "1".parse().unwrap(),
+        );
+        req.headers.insert(
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=caller/20261209/us-east-1/events/aws4_request"
+                .parse()
+                .unwrap(),
+        );
+        req.headers
+            .insert("x-amz-event-bus-invocation", "true".parse().unwrap());
+        let body = json!({"Entries":[{"Source":"app.orders","DetailType":"created","Detail":"{}","EventBusName":arn,"EventBusInvocation":true}]});
+        let authorization = check(&store, &Arc::downgrade(&registry), &req, "PutEvents", &body)
+            .await
+            .unwrap();
+        assert!(authorization.entry_results.unwrap()[0].is_err());
+        {
+            let calls = evaluator.0.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0.request_identity.account_id, req.account_id);
+            assert_eq!(calls[0].0.resource, arn);
+            assert_eq!(calls[0].0.context["events:source"], ["app.orders"]);
+            assert_eq!(calls[0].0.context["events:eventbusinvocation"], ["false"]);
+            assert_eq!(calls[0].1, Some(policy.to_string()));
+            assert_eq!(calls[0].2, "222222222222");
+        }
+        let absent_owner = "333333333333";
+        assert!(store.scope_if_present(absent_owner, "us-west-2").is_none());
+        let mut absent = body.clone();
+        absent["Entries"][0]["EventBusName"] = json!(format!(
+            "arn:aws:events:us-west-2:{absent_owner}:event-bus/default"
+        ));
+        let denied = check(
+            &store,
+            &Arc::downgrade(&registry),
+            &req,
+            "PutEvents",
+            &absent,
+        )
+        .await
+        .unwrap();
+        assert!(denied.entry_results.unwrap()[0].is_err());
+        assert!(store.scope_if_present(absent_owner, "us-west-2").is_none());
+    }
+
     #[test]
     fn managed_s3_source_requires_attested_producer_and_exact_scope() {
         let mut req = ServiceRequest {

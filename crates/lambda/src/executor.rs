@@ -2245,25 +2245,20 @@ impl Executor {
         let mut layer_dirs = Vec::with_capacity(func.layers.len());
         let layer_result: Result<(), String> = (|| {
             for arn in &func.layers {
-                let parts: Vec<&str> = arn.split(':').collect();
-                let name = parts
-                    .get(6)
-                    .ok_or_else(|| format!("invalid layer ARN: {arn}"))?;
-                let version = parts
-                    .get(7)
-                    .ok_or_else(|| format!("invalid layer ARN: {arn}"))?
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid layer ARN: {arn}"))?;
+                let reference = crate::layer_policy::LayerReference::parse(arn, region)
+                    .map_err(|error| error.to_string())?;
+                let name = &reference.name;
+                let version = reference.version;
                 let layer = self
                     .layers
-                    .get_version_for_execution(account, region, name, version)
+                    .get_version_for_execution(&reference.owner, region, name, version)
                     .ok_or_else(|| format!("layer version unavailable: {arn}"))?;
                 let extracted = self
                     .code_store
                     .store_zip(
                         account,
                         region,
-                        &format!("layer-{name}-{version}"),
+                        &format!("layer-{}-{name}-{version}", reference.owner),
                         &layer.code_zip,
                     )
                     .map_err(|error| error.to_string())?;
@@ -4815,6 +4810,74 @@ mod tests {
             Outcome::Success(b"{\"len\":2}".to_vec())
         );
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn shared_layer_materialization_uses_owner_version_after_deletion() {
+        use base64::Engine as _;
+        let broker = Arc::new(InvocationBroker::new());
+        let layers = Arc::new(LayerStore::new());
+        for (owner, files) in [
+            (
+                "111111111111",
+                vec![
+                    ("owner.txt", b"old".as_slice()),
+                    ("owner.txt", b"owner-v2".as_slice()),
+                ],
+            ),
+            (
+                "222222222222",
+                vec![("second.txt", b"second-owner".as_slice())],
+            ),
+            (
+                "000000000000",
+                vec![
+                    ("owner.txt", b"local-collision".as_slice()),
+                    ("owner.txt", b"local-v2-collision".as_slice()),
+                ],
+            ),
+        ] {
+            for (file, bytes) in files {
+                let archive = zip_with(&[(file, bytes)]);
+                crate::control_plane::publish_layer_version(&layers, "us-east-1", owner, "shared", &serde_json::json!({
+                    "Content":{"ZipFile":base64::engine::general_purpose::STANDARD.encode(archive)}
+                })).unwrap();
+            }
+        }
+        // Configured layers survive deletion; the ARN still selects their original owner.
+        assert!(layers.delete_version("111111111111", "us-east-1", "shared", 2));
+        let exec = build_executor(broker, GuestBehavior::EchoUppercaseLen)
+            .await
+            .with_layer_store(layers);
+        let mut f = func("nodejs22.x", 10, zip_with(&[("index.js", b"x")]));
+        f.layers = vec![
+            "arn:aws:lambda:us-east-1:111111111111:layer:shared:2".into(),
+            "arn:aws:lambda:us-east-1:222222222222:layer:shared:1".into(),
+        ];
+        let result = exec
+            .invoke_sync("000000000000", "us-east-1", &f, b"{}".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Success(b"{\"len\":2}".to_vec()));
+        let rootfs = tokio::fs::read_dir(&exec.rootfs_root)
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            tokio::fs::read(rootfs.join("opt/owner.txt")).await.unwrap(),
+            b"owner-v2"
+        );
+        assert_eq!(
+            tokio::fs::read(rootfs.join("opt/second.txt"))
+                .await
+                .unwrap(),
+            b"second-owner"
+        );
+        exec.shutdown().await;
     }
 
     #[tokio::test]

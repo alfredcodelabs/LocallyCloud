@@ -101,7 +101,7 @@ impl NativeHandler for EventsHandler {
                     .into_response(&request.request_id, Some(operation))
             }
         };
-        let producer = match classic_authorization::check(
+        let authorization = match classic_authorization::check(
             &self.0.events.store,
             &self.0.registry,
             &request,
@@ -110,7 +110,7 @@ impl NativeHandler for EventsHandler {
         )
         .await
         {
-            Ok(producer) => producer,
+            Ok(authorization) => authorization,
             Err(error) => return error.into_response(&request.request_id, Some(operation)),
         };
         // Complete the state commit even if the client disconnects mid-request.
@@ -127,7 +127,7 @@ impl NativeHandler for EventsHandler {
             };
             services
                 .events
-                .dispatch_with_producer(&owned_operation, &context, &body, producer)
+                .dispatch_with_producer(&owned_operation, &context, &body, authorization)
                 .await
         })
         .await;

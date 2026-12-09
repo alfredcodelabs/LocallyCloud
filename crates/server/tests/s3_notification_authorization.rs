@@ -76,10 +76,12 @@ impl Fixture {
             statuses: Arc::default(),
             changed: Arc::default(),
         };
-        fixture.call("lambda", Method::POST, "/2015-03-31/functions", Bytes::from(json!({
+        if target == "lambda" {
+            fixture.call("lambda", Method::POST, "/2015-03-31/functions", Bytes::from(json!({
             "FunctionName":"notification", "Runtime":"nodejs22.x", "Handler":"index.handler",
             "Role":format!("arn:aws:iam::{ACCOUNT}:role/execution"), "Code":{"ZipFile":"UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA=="}
-        }).to_string()), None).await;
+            }).to_string()), None).await;
+        }
         let iam = Arc::new(IamStore::new());
         iam.create_user(
             ACCOUNT,
@@ -376,7 +378,8 @@ async fn s3_eventbridge_delivery_composes_managed_source_grant_with_bus_denies()
                 None,
             )
             .await;
-        fixture.observed(if denied { 403 } else { 200 }).await;
+        // PutEvents reports a denied entry in its 200 response; the queue verifies delivery.
+        fixture.observed(200).await;
         let received = fixture
             .sqs(
                 "ReceiveMessage",
@@ -415,7 +418,15 @@ async fn external_put_events_honors_bus_deny_and_policy_validation_is_atomic() {
             Some("PutEvents"),
         )
         .await;
-    assert_eq!(blocked.0, 403);
+    // https://docs.aws.amazon.com/eventbridge/latest/APIReference/API_PutEventsResultEntry.html
+    assert_eq!(blocked.0, 200);
+    let blocked_body: Value = serde_json::from_slice(&blocked.1).unwrap();
+    assert_eq!(blocked_body["FailedEntryCount"], 1);
+    assert_eq!(
+        blocked_body["Entries"][0]["ErrorCode"],
+        "AccessDeniedException"
+    );
+    assert!(blocked_body["Entries"][0].get("EventId").is_none());
     assert_eq!(
         fixture
             .events(
@@ -432,7 +443,15 @@ async fn external_put_events_honors_bus_deny_and_policy_validation_is_atomic() {
         serde_json::from_str::<Value>(described["Policy"].as_str().unwrap()).unwrap(),
         serde_json::from_str::<Value>(&policy).unwrap()
     );
-    assert_eq!(fixture.raw_call("events",Method::POST,"/",json!({"Entries":[{"EventBusName":"arn:aws:events:us-east-1:111111111111:event-bus/default","Source":"allowed","DetailType":"test","Detail":"{}"}]}).to_string().into(),Some("PutEvents")).await.0,403);
+    let foreign = fixture.raw_call("events",Method::POST,"/",json!({"Entries":[{"EventBusName":"arn:aws:events:us-east-1:111111111111:event-bus/default","Source":"allowed","DetailType":"test","Detail":"{}"}]}).to_string().into(),Some("PutEvents")).await;
+    assert_eq!(foreign.0, 200);
+    let foreign_body: Value = serde_json::from_slice(&foreign.1).unwrap();
+    assert_eq!(foreign_body["FailedEntryCount"], 1);
+    assert_eq!(
+        foreign_body["Entries"][0]["ErrorCode"],
+        "AccessDeniedException"
+    );
+    assert!(foreign_body["Entries"][0].get("EventId").is_none());
 }
 
 #[tokio::test]

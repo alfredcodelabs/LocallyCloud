@@ -16,6 +16,7 @@ pub mod executor;
 pub mod function_url;
 pub mod image;
 mod image_rootfs;
+mod layer_policy;
 mod logging;
 mod metrics;
 pub mod model;

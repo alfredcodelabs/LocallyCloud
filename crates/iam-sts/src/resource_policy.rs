@@ -179,6 +179,7 @@ fn parse_with_options(
                             | "s3:objectcreationoperation"
                             | "events:source"
                             | "events:detail-type"
+                            | "events:eventbusinvocation"
                     ) && key
                         .strip_prefix("aws:principaltag/")
                         .is_none_or(|tag| tag.is_empty())
@@ -341,11 +342,16 @@ mod tests {
     }
 
     #[test]
-    fn event_bus_conditions_accept_source_and_detail_type_but_reject_unknown_keys() {
-        for key in ["events:source", "events:detail-type"] {
+    fn event_bus_conditions_preserve_supported_context_and_reject_unknown_keys() {
+        for (operator, key, value) in [
+            ("StringEquals", "events:source", "blocked"),
+            ("StringEquals", "events:detail-type", "blocked"),
+            ("Bool", "events:eventbusinvocation", "false"),
+            ("BoolIfExists", "events:eventbusinvocation", "false"),
+        ] {
             let document = serde_json::json!({"Statement":{
                 "Effect":"Deny","Principal":"*","Action":"events:PutEvents","Resource":"*",
-                "Condition":{"StringEquals":{key:"blocked"}}
+                "Condition":{operator:{key:value}}
             }})
             .to_string();
             let statements = parse(&document).unwrap();
@@ -362,7 +368,7 @@ mod tests {
                         resource: "arn:aws:events:us-east-1:000000000000:event-bus/default".into(),
                         context: std::collections::BTreeMap::from([(
                             key.into(),
-                            vec!["blocked".into()]
+                            vec![value.into()]
                         )]),
                     }
                 ),
