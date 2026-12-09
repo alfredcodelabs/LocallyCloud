@@ -96,10 +96,25 @@ async fn three_accounts_bootstrap_bidirectional_writes_tombstones_and_no_foreign
         panic!("fixture");
     };
     source(&store, a).await;
+    crate::ops::update_table(
+        &ctx(&store, a),
+        &json!({"TableName":a.name,"DeletionProtectionEnabled":true}),
+    )
+    .await
+    .unwrap();
     put(&store, a, "before", "bootstrap").await;
     join(&store, &registry, a, b).await.unwrap();
     join(&store, &registry, a, c).await.unwrap();
     for member in &members {
+        assert_eq!(
+            get(&store, member)
+                .unwrap()
+                .read()
+                .await
+                .def
+                .deletion_protection_enabled,
+            member == a
+        );
         assert_eq!(
             value(&store, member, "before").await["Item"]["value"]["S"],
             "bootstrap"

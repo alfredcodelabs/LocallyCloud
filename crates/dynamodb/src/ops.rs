@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 
 use locallycloud_core::registry::ServiceRegistry;
 
-use crate::error::{CancellationReason, DdbError};
+use crate::error::{CancellationReason, DdbError, DELETION_PROTECTED_MESSAGE};
 use crate::expression::{ConditionExpression, ProjectionExpression, UpdateExpression};
 use crate::store::{
     AttributeDefinition, KeySchemaElement, KeyType, KinesisDestination, Projection, ProjectionType,
@@ -343,6 +343,7 @@ pub(crate) fn prepare_create_table(ctx: &Ctx<'_>, req: &Value) -> Result<TableDa
         .transpose()?;
     let sse_type = parse_sse(ctx, req.get("SSESpecification"))?;
     let def = TableDefinition {
+        deletion_protection_enabled: deletion_protection(req)?.unwrap_or(false),
         sse_type,
         name: name.clone(),
         arn: format!(
@@ -380,6 +381,16 @@ pub(crate) fn prepare_create_table(ctx: &Ctx<'_>, req: &Value) -> Result<TableDa
         data.policy_revision = Some(crate::resource_policy::revision());
     }
     Ok(data)
+}
+
+fn deletion_protection(req: &Value) -> Result<Option<bool>, DdbError> {
+    req.get("DeletionProtectionEnabled")
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                DdbError::Validation("DeletionProtectionEnabled must be a boolean".into())
+            })
+        })
+        .transpose()
 }
 
 fn describe_warm(warm: WarmThroughput) -> Value {
@@ -532,6 +543,7 @@ pub(crate) fn describe(def: &TableDefinition, item_count: usize) -> Value {
         "TableArn": def.arn,
         "TableId": def.arn,
         "TableStatus": def.status,
+        "DeletionProtectionEnabled": def.deletion_protection_enabled,
         "WarmThroughput": describe_warm(def.warm_throughput.unwrap_or_else(|| WarmThroughput::baseline(def.read_capacity, def.write_capacity))),
         "KeySchema": key_schema,
         "AttributeDefinitions": attr_defs,
@@ -809,6 +821,7 @@ pub async fn restore_table_to_point_in_time(ctx: &Ctx<'_>, req: &Value) -> Resul
     }
     let source = get_table(ctx, &name).await?;
     let mut def = source.read().await.def.clone();
+    def.deletion_protection_enabled = false;
     if ctx.store.get(ctx.account, ctx.region, target).is_some() {
         return Err(DdbError::ResourceInUse(format!(
             "Table already exists: {target}"
@@ -911,19 +924,26 @@ pub async fn update_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError>
     }
     let _topology = ctx.store.replica_topology.lock().await;
     let mut guard = table.write().await;
-    let warm_only = req.get("WarmThroughput").is_some()
-        && req.as_object().is_some_and(|object| {
-            object
-                .keys()
-                .all(|key| key == "TableName" || key == "WarmThroughput")
-        });
-    if !guard.def.replicas.is_empty() && !warm_only {
+    let local_settings_only = req.as_object().is_some_and(|object| {
+        object.len() > 1
+            && object.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "TableName" | "WarmThroughput" | "DeletionProtectionEnabled"
+                )
+            })
+    });
+    let warm_update = req.get("WarmThroughput").is_some() && local_settings_only;
+    if !guard.def.replicas.is_empty() && !local_settings_only {
         return Err(DdbError::Validation(
             "Schema and billing updates on MREC tables are not supported".into(),
         ));
     }
 
     let mut updated = guard.def.clone();
+    if let Some(enabled) = deletion_protection(req)? {
+        updated.deletion_protection_enabled = enabled;
+    }
 
     // Merge any new attribute definitions (needed for new GSI key attributes).
     if let Some(arr) = req.get("AttributeDefinitions").and_then(Value::as_array) {
@@ -1031,7 +1051,7 @@ pub async fn update_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError>
         req.get("WarmThroughput"),
         previous.raised(updated.read_capacity, updated.write_capacity),
     )?);
-    if warm_only {
+    if warm_update {
         for region in &updated.replicas {
             if region != ctx.region {
                 if let Some(peer) = ctx.store.get(ctx.account, region, name) {
@@ -1106,6 +1126,7 @@ async fn update_replicas(
         regions.push(target.to_string());
         regions.sort();
         let mut def = source.def.clone();
+        def.deletion_protection_enabled = false;
         def.arn = format!("arn:aws:dynamodb:{target}:{}:table/{name}", ctx.account);
         def.replicas = regions.clone();
         let stream_spec = source
@@ -1156,6 +1177,7 @@ async fn update_replicas(
             .get(ctx.account, target, &name)
             .ok_or_else(|| DdbError::ResourceNotFound(format!("Replica not found in {target}")))?;
         let replica_guard = replica.write().await;
+        ensure_deletable(&replica_guard.def)?;
         if !replica_guard.replica_pending.is_empty() {
             return Err(DdbError::ResourceInUse(format!(
                 "Replica in {target} has pending writes; retry after replication"
@@ -1300,12 +1322,20 @@ fn apply_gsi_update(def: &mut TableDefinition, update: &Value) -> Result<(), Ddb
     Ok(())
 }
 
+fn ensure_deletable(definition: &TableDefinition) -> Result<(), DdbError> {
+    if definition.deletion_protection_enabled {
+        return Err(DdbError::Validation(DELETION_PROTECTED_MESSAGE.into()));
+    }
+    Ok(())
+}
+
 pub async fn delete_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
     let name = req_str(req, "TableName")?;
     let _topology = ctx.store.replica_topology.lock().await;
     let existing = get_table(ctx, name).await?;
     let multi_account = {
         let guard = existing.read().await;
+        ensure_deletable(&guard.def)?;
         if !guard.def.replicas.is_empty() {
             return Err(DdbError::ResourceInUse(
                 "Remove replicas with UpdateTable before deleting a global table".into(),

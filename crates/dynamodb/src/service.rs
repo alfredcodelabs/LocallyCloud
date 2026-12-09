@@ -1140,6 +1140,131 @@ mod tests {
         );
     }
 
+    // Contract: https://repost.aws/knowledge-center/dynamodb-accidental-delete-protection
+    #[tokio::test]
+    async fn deletion_protection_survives_restart_and_preserves_table_and_items() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-state")
+            .join(format!("ddb-deletion-protection-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+        let make_handler = || {
+            DynamoHandler::with_store(
+                Arc::new(TableStore::with_state(state.clone()).unwrap()),
+                Weak::new(),
+            )
+        };
+        let mut h = make_handler();
+        let create = serde_json::json!({"TableName":"protected", "BillingMode":"PAY_PER_REQUEST",
+            "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
+            "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"DeletionProtectionEnabled":true});
+        let (status, body) = call_json(&h, "CreateTable", &create.to_string()).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["TableDescription"]["DeletionProtectionEnabled"], true);
+        assert_eq!(
+            call(
+                &h,
+                "PutItem",
+                r#"{"TableName":"protected","Item":{"id":{"S":"kept"}}}"#
+            )
+            .await
+            .status(),
+            200
+        );
+        for _ in 0..2 {
+            let (status, body) = call_json(&h, "DeleteTable", r#"{"TableName":"protected"}"#).await;
+            assert_eq!(status, 400);
+            assert_eq!(
+                body["__type"],
+                "com.amazonaws.dynamodb.v20120810#ValidationException"
+            );
+            assert_eq!(body["message"], "Resource cannot be deleted as it is currently protected against deletion. Disable deletion protection first.");
+            let (status, body) =
+                call_json(&h, "DescribeTable", r#"{"TableName":"protected"}"#).await;
+            assert_eq!(status, 200);
+            assert_eq!(body["Table"]["DeletionProtectionEnabled"], true);
+            let (_, body) = call_json(
+                &h,
+                "GetItem",
+                r#"{"TableName":"protected","Key":{"id":{"S":"kept"}}}"#,
+            )
+            .await;
+            assert_eq!(body["Item"]["id"]["S"], "kept");
+            drop(h);
+            h = make_handler();
+        }
+        // An unrelated update must preserve protection.
+        assert_eq!(call(&h, "UpdateTable", r#"{"TableName":"protected","WarmThroughput":{"ReadUnitsPerSecond":12000,"WriteUnitsPerSecond":4000}}"#).await.status(), 200);
+        let (_, body) = call_json(&h, "DescribeTable", r#"{"TableName":"protected"}"#).await;
+        assert_eq!(body["Table"]["DeletionProtectionEnabled"], true);
+        let (status, body) = call_json(
+            &h,
+            "UpdateTable",
+            r#"{"TableName":"protected","DeletionProtectionEnabled":false}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["TableDescription"]["DeletionProtectionEnabled"], false);
+        drop(h);
+        let h = make_handler();
+        let (_, body) = call_json(&h, "DescribeTable", r#"{"TableName":"protected"}"#).await;
+        assert_eq!(body["Table"]["DeletionProtectionEnabled"], false);
+        assert_eq!(
+            call(&h, "DeleteTable", r#"{"TableName":"protected"}"#)
+                .await
+                .status(),
+            200
+        );
+        assert_eq!(
+            call(&h, "DescribeTable", r#"{"TableName":"protected"}"#)
+                .await
+                .status(),
+            400
+        );
+        drop(h);
+        drop(state);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deletion_protection_defaults_and_invalid_values_are_atomic() {
+        let h = DynamoHandler::new();
+        create_provisioned(&h).await;
+        let (_, body) = call_json(&h, "DescribeTable", r#"{"TableName":"tbl"}"#).await;
+        assert_eq!(body["Table"]["DeletionProtectionEnabled"], false);
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!({}),
+        ] {
+            assert_validation(&h, "CreateTable", serde_json::json!({"TableName":"invalid", "BillingMode":"PAY_PER_REQUEST",
+                "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
+                "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"DeletionProtectionEnabled":invalid})).await;
+            assert_eq!(
+                call(&h, "DescribeTable", r#"{"TableName":"invalid"}"#)
+                    .await
+                    .status(),
+                400
+            );
+            assert_validation(
+                &h,
+                "UpdateTable",
+                serde_json::json!({"TableName":"tbl", "DeletionProtectionEnabled":invalid}),
+            )
+            .await;
+        }
+        let (status, body) = call_json(
+            &h,
+            "UpdateTable",
+            r#"{"TableName":"tbl","DeletionProtectionEnabled":true}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["TableDescription"]["DeletionProtectionEnabled"], true);
+        assert_validation(&h, "UpdateTable", serde_json::json!({"TableName":"tbl","DeletionProtectionEnabled":false,"BillingMode":"invalid"})).await;
+        assert_validation(&h, "DeleteTable", serde_json::json!({"TableName":"tbl"})).await;
+    }
+
     #[tokio::test]
     async fn malformed_expression_maps_are_rejected_before_item_mutation_or_empty_reads() {
         let h = DynamoHandler::new();
@@ -1420,6 +1545,16 @@ mod tests {
     async fn legacy_descriptions_and_replica_warm_updates() {
         let h = DynamoHandler::new();
         create_provisioned(&h).await;
+        assert_eq!(
+            call(
+                &h,
+                "UpdateTable",
+                r#"{"TableName":"tbl","DeletionProtectionEnabled":true}"#
+            )
+            .await
+            .status(),
+            200
+        );
         let table = h.store.get("000000000000", "us-east-1", "tbl").unwrap();
         // Deserialize the shape persisted before warm marks existed.
         let mut old = serde_json::to_value(&table.read().await.def).unwrap();
@@ -1449,6 +1584,49 @@ mod tests {
         );
         let peer = h.store.get("000000000000", "us-west-2", "tbl").unwrap();
         assert_eq!(peer.read().await.def.warm_throughput.unwrap().read, 40000);
+        assert!(table.read().await.def.deletion_protection_enabled);
+        assert!(!peer.read().await.def.deletion_protection_enabled);
+    }
+
+    #[tokio::test]
+    async fn protected_replica_removal_preserves_topology_until_disabled() {
+        let h = DynamoHandler::new();
+        create_provisioned(&h).await;
+        assert_eq!(
+            call(
+                &h,
+                "UpdateTable",
+                r#"{"TableName":"tbl","ReplicaUpdates":[{"Create":{"RegionName":"us-west-2"}}]}"#
+            )
+            .await
+            .status(),
+            200
+        );
+        let mut update = request(
+            "UpdateTable",
+            r#"{"TableName":"tbl","DeletionProtectionEnabled":true}"#,
+        );
+        update.region = "us-west-2".into();
+        assert_eq!(h.handle(update).await.status(), 200);
+        let remove = serde_json::json!({"TableName":"tbl","ReplicaUpdates":[{"Delete":{"RegionName":"us-west-2"}}]});
+        assert_validation(&h, "UpdateTable", remove.clone()).await;
+        let source = h.store.get("000000000000", "us-east-1", "tbl").unwrap();
+        let replica = h.store.get("000000000000", "us-west-2", "tbl").unwrap();
+        assert!(replica.read().await.def.deletion_protection_enabled);
+        assert_eq!(source.read().await.def.replicas.len(), 2);
+        assert_eq!(replica.read().await.def.replicas.len(), 2);
+        let mut update = request(
+            "UpdateTable",
+            r#"{"TableName":"tbl","DeletionProtectionEnabled":false}"#,
+        );
+        update.region = "us-west-2".into();
+        assert_eq!(h.handle(update).await.status(), 200);
+        assert_eq!(
+            call(&h, "UpdateTable", &remove.to_string()).await.status(),
+            200
+        );
+        assert!(h.store.get("000000000000", "us-west-2", "tbl").is_none());
+        assert!(source.read().await.def.replicas.is_empty());
     }
 
     #[tokio::test]
@@ -1739,6 +1917,16 @@ mod tests {
         assert_eq!(
             call(
                 &h,
+                "UpdateTable",
+                r#"{"TableName":"tbl","DeletionProtectionEnabled":true}"#
+            )
+            .await
+            .status(),
+            200
+        );
+        assert_eq!(
+            call(
+                &h,
                 "PutItem",
                 r#"{"TableName":"tbl","Item":{"id":{"S":"a"},"n":{"N":"1"}}}"#
             )
@@ -1778,6 +1966,7 @@ mod tests {
             let request = serde_json::json!({"SourceTableName":"tbl","TargetTableName":target,"RestoreDateTime":timestamp}).to_string();
             let (status, body) = call_json(&h, "RestoreTableToPointInTime", &request).await;
             assert_eq!(status, 200, "{body}");
+            assert_eq!(body["TableDescription"]["DeletionProtectionEnabled"], false);
             let (_, body) = call_json(
                 &h,
                 "GetItem",

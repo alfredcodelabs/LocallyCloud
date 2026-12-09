@@ -1867,7 +1867,12 @@ impl Provisioner {
         if let Some(policy) = policy {
             body["ResourcePolicy"] = json!(policy);
         }
-        for name in ["LocalSecondaryIndexes", "GlobalSecondaryIndexes", "Tags"] {
+        for name in [
+            "LocalSecondaryIndexes",
+            "GlobalSecondaryIndexes",
+            "Tags",
+            "DeletionProtectionEnabled",
+        ] {
             if let Some(value) = props.get(name) {
                 body[name] = value.clone();
             }
@@ -2278,6 +2283,7 @@ impl Provisioner {
             previous,
             props,
             &[
+                "DeletionProtectionEnabled",
                 "BillingMode",
                 "ProvisionedThroughput",
                 "StreamSpecification",
@@ -2318,6 +2324,12 @@ impl Provisioner {
                 Some(value) => dynamodb_sse_specification(logical_id, value)?,
                 None => json!({"Enabled": false}),
             };
+        }
+        if previous.get("DeletionProtectionEnabled") != props.get("DeletionProtectionEnabled") {
+            update["DeletionProtectionEnabled"] = props
+                .get("DeletionProtectionEnabled")
+                .cloned()
+                .unwrap_or(json!(false));
         }
         if update.as_object().is_some_and(|body| body.len() > 1) {
             self.call_aws_json(
@@ -7264,6 +7276,7 @@ fn validate_dynamodb_table_properties_inner(
             "TableName",
             "AttributeDefinitions",
             "KeySchema",
+            "DeletionProtectionEnabled",
             "BillingMode",
             "ProvisionedThroughput",
             "LocalSecondaryIndexes",
@@ -7276,6 +7289,15 @@ fn validate_dynamodb_table_properties_inner(
             "ResourcePolicy",
         ],
     )?;
+
+    if props
+        .get("DeletionProtectionEnabled")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(CfnError::Validation(format!(
+            "AWS::DynamoDB::Table resource {logical_id} requires boolean DeletionProtectionEnabled"
+        )));
+    }
 
     if props.get("TableName").is_some()
         && props
@@ -9804,6 +9826,21 @@ mod tests {
                 assert_eq!(response["Attributes"]["SqsManagedSseEnabled"], expected_sse);
                 previous = desired;
             }
+        }
+    }
+
+    #[test]
+    fn dynamodb_deletion_protection_requires_boolean() {
+        let mut props = json!({"BillingMode":"PAY_PER_REQUEST",
+            "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+            "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}]});
+        for value in [json!(true), json!(false)] {
+            props["DeletionProtectionEnabled"] = value;
+            assert!(validate_dynamodb_table_properties("Table", &props).is_ok());
+        }
+        for value in [Value::Null, json!("true"), json!(1), json!([])] {
+            props["DeletionProtectionEnabled"] = value;
+            assert!(validate_dynamodb_table_properties("Table", &props).is_err());
         }
     }
 

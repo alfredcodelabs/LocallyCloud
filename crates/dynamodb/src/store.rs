@@ -131,6 +131,8 @@ fn protection_default() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableDefinition {
     #[serde(default)]
+    pub deletion_protection_enabled: bool,
+    #[serde(default)]
     pub sse_type: Option<String>,
     pub name: String,
     pub arn: String,
@@ -1398,6 +1400,7 @@ mod tests {
 
     fn simple_def(name: &str) -> TableDefinition {
         TableDefinition {
+            deletion_protection_enabled: false,
             sse_type: None,
             name: name.to_string(),
             arn: format!("arn:aws:dynamodb:us-east-1:0:table/{name}"),
@@ -1429,6 +1432,17 @@ mod tests {
 
     fn data(def: TableDefinition) -> TableData {
         TableData::new(def, BTreeMap::new(), None, false)
+    }
+
+    #[test]
+    fn older_table_definitions_default_to_unprotected() {
+        let mut stored = serde_json::to_value(simple_def("legacy")).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("deletion_protection_enabled");
+        let definition: TableDefinition = serde_json::from_value(stored).unwrap();
+        assert!(!definition.deletion_protection_enabled);
     }
 
     #[test]

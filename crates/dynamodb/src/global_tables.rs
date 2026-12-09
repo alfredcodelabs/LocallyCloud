@@ -296,6 +296,7 @@ pub(crate) async fn create_replica(
         });
     }
     authorize_group(registry, &members, &documents)?;
+    definition.deletion_protection_enabled = false;
     definition.name = target.name.clone();
     definition.arn = target.arn();
     definition.creation_date = now().to_string();

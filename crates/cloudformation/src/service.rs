@@ -4192,6 +4192,193 @@ mod tests {
         }
     }
 
+    // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-dynamodb-table.html
+    #[tokio::test]
+    async fn dynamodb_deletion_protection_blocks_stack_deletion_and_updates_in_place() {
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_dynamodb::register(&registry);
+        let handler = CfnHandler {
+            store: CfnStore::new(),
+            registry: Arc::downgrade(&registry),
+            caller_access_key: None,
+            execution_role: None,
+            source_stack_arn: None,
+            caller_context: BTreeMap::new(),
+            delegated_caller: None,
+            permissive_s3_sources: None,
+            response_endpoint: "http://127.0.0.1:4566".into(),
+        };
+        let region = "us-east-1";
+        let account = "000000000000";
+        let mut template = serde_json::json!({"Resources":{"DataTable":{"Type":"AWS::DynamoDB::Table","Properties":{
+            "TableName":"protected-stack-table","BillingMode":"PAY_PER_REQUEST",
+            "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+            "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"DeletionProtectionEnabled":true}}}});
+        let mut query = Query::parse(b"StackName=protected-stack");
+        query
+            .params
+            .insert("TemplateBody".into(), template.to_string());
+        handler
+            .dispatch("CreateStack", &query, region, account)
+            .await
+            .unwrap();
+        let initial = handler
+            .store
+            .get(account, region, "protected-stack")
+            .unwrap();
+        assert_eq!(initial.status, StackStatus::CreateComplete);
+        let stack_id = initial.stack_id.clone();
+        let physical_id = initial.resources[0].physical_id.clone();
+        let provisioner = handler.provisioner(region, account);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-amz-target",
+            "DynamoDB_20120810.DescribeTable".parse().unwrap(),
+        );
+        headers.insert(
+            "content-type",
+            "application/x-amz-json-1.0".parse().unwrap(),
+        );
+        let describe_body = Bytes::from(serde_json::json!({"TableName":physical_id}).to_string());
+        // Both an explicit false and removing the property disable protection without replacement.
+        for remove in [false, true] {
+            template["Resources"]["DataTable"]["Properties"]["DeletionProtectionEnabled"] =
+                serde_json::json!(true);
+            if remove {
+                query
+                    .params
+                    .insert("TemplateBody".into(), template.to_string());
+                handler
+                    .dispatch("UpdateStack", &query, region, account)
+                    .await
+                    .unwrap();
+            }
+            if remove {
+                template["Resources"]["DataTable"]["Properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("DeletionProtectionEnabled");
+            } else {
+                template["Resources"]["DataTable"]["Properties"]["DeletionProtectionEnabled"] =
+                    serde_json::json!(false);
+            }
+            query
+                .params
+                .insert("TemplateBody".into(), template.to_string());
+            handler
+                .dispatch("UpdateStack", &query, region, account)
+                .await
+                .unwrap();
+            let stack = handler
+                .store
+                .get(account, region, "protected-stack")
+                .unwrap();
+            assert_eq!(stack.status, StackStatus::UpdateComplete);
+            assert_eq!(stack.resources[0].physical_id, physical_id);
+            let (status, body) = provisioner
+                .call(
+                    "dynamodb",
+                    Method::POST,
+                    "/",
+                    headers.clone(),
+                    describe_body.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["Table"]
+                    ["DeletionProtectionEnabled"],
+                false
+            );
+        }
+        template["Resources"]["DataTable"]["Properties"]["DeletionProtectionEnabled"] =
+            serde_json::json!(true);
+        query
+            .params
+            .insert("TemplateBody".into(), template.to_string());
+        handler
+            .dispatch("UpdateStack", &query, region, account)
+            .await
+            .unwrap();
+        handler
+            .dispatch("DeleteStack", &query, region, account)
+            .await
+            .unwrap();
+        let failed = handler
+            .store
+            .get(account, region, "protected-stack")
+            .unwrap();
+        assert_eq!(failed.status, StackStatus::DeleteFailed);
+        assert_eq!(failed.resources[0].status, "DELETE_FAILED");
+        assert!(failed
+            .events
+            .iter()
+            .any(|event| event.status == "DELETE_FAILED"
+                && event
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("protected against deletion"))));
+        let (status, body) = provisioner
+            .call(
+                "dynamodb",
+                Method::POST,
+                "/",
+                headers.clone(),
+                describe_body.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["Table"]["DeletionProtectionEnabled"],
+            true
+        );
+        headers.insert(
+            "x-amz-target",
+            "DynamoDB_20120810.UpdateTable".parse().unwrap(),
+        );
+        let (status, _) = provisioner
+            .call(
+                "dynamodb",
+                Method::POST,
+                "/",
+                headers.clone(),
+                Bytes::from(
+                    serde_json::json!({"TableName":physical_id,"DeletionProtectionEnabled":false})
+                        .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        handler
+            .dispatch("DeleteStack", &query, region, account)
+            .await
+            .unwrap();
+        assert_eq!(
+            handler
+                .store
+                .find(account, region, &stack_id)
+                .unwrap()
+                .status,
+            StackStatus::DeleteComplete
+        );
+        assert!(handler
+            .store
+            .get(account, region, "protected-stack")
+            .is_none());
+        headers.insert(
+            "x-amz-target",
+            "DynamoDB_20120810.DescribeTable".parse().unwrap(),
+        );
+        let (status, _) = provisioner
+            .call("dynamodb", Method::POST, "/", headers, describe_body)
+            .await
+            .unwrap();
+        assert_eq!(status, 400);
+    }
+
     #[tokio::test]
     async fn durable_completed_stack_restart_updates_and_deletes_actual_queue() {
         use locallycloud_state::{StateCipher, StateDb};

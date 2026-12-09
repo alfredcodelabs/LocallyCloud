@@ -10,6 +10,7 @@ use locallycloud_core::observability::log_service_error;
 use locallycloud_core::registry::AwsProtocol;
 
 const TYPE_PREFIX: &str = "com.amazonaws.dynamodb.v20120810#";
+pub(crate) const DELETION_PROTECTED_MESSAGE: &str = "Resource cannot be deleted as it is currently protected against deletion. Disable deletion protection first.";
 
 /// A DynamoDB API error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
