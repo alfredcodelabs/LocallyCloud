@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task::JoinSet,
@@ -28,6 +28,10 @@ use tokio_rustls::{
     LazyConfigAcceptor,
 };
 use zeroize::Zeroizing;
+
+// RFC 8446 sections 5.1 and 6: plaintext TLS record carrying a fatal
+// unrecognized_name alert, before any ServerHello or traffic keys exist.
+const UNRECOGNIZED_NAME_ALERT: &[u8] = &[21, 3, 3, 0, 2, 2, 112];
 
 pub struct TlsIdentity {
     pub certificate_der: Vec<u8>,
@@ -227,7 +231,7 @@ async fn negotiate(
         ));
     }
     let resolver = resolver.ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
-    let start =
+    let mut start =
         LazyConfigAcceptor::new(tokio_rustls::rustls::server::Acceptor::default(), tcp).await?;
     let server_name = start
         .client_hello()
@@ -236,8 +240,14 @@ async fn negotiate(
     let identity = match &server_name {
         Some(name) => resolver.resolve(name).await,
         None => resolver.resolve_without_sni().await,
-    }
-    .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    };
+    let Some(identity) = identity else {
+        if server_name.is_some() {
+            start.io.write_all(UNRECOGNIZED_NAME_ALERT).await?;
+            start.io.flush().await?;
+        }
+        return Err(io::ErrorKind::PermissionDenied.into());
+    };
     let config = tls_config(&identity)?;
     let stream = start.into_stream(Arc::new(config)).await?;
     Ok((
@@ -295,6 +305,79 @@ impl AsyncWrite for DomainIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unresolved_sni_receives_unrecognized_name_alert() {
+        struct LocalIdentity(TlsIdentity);
+
+        #[async_trait::async_trait]
+        impl TlsIdentityResolver for LocalIdentity {
+            async fn resolve(&self, name: &str) -> Option<TlsIdentity> {
+                (name == "localhost").then(|| TlsIdentity {
+                    certificate_der: self.0.certificate_der.clone(),
+                    private_key_der: self.0.private_key_der.clone(),
+                })
+            }
+        }
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let resolver = Arc::new(LocalIdentity(TlsIdentity {
+            certificate_der: certificate.cert.der().to_vec(),
+            private_key_der: Zeroizing::new(certificate.signing_key.serialize_der()),
+        }));
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots.add(certificate.cert.der().clone()).unwrap();
+        let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                DomainListener::new(tcp, Some(resolver)),
+                axum::Router::new(),
+            )
+            .await
+            .unwrap();
+        });
+
+        for name in [
+            "unrelated.invalid",
+            "api123.execute-api.us-east-1.amazonaws.com",
+        ] {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let name = name.try_into().unwrap();
+            let error =
+                tokio::time::timeout(Duration::from_secs(2), connector.connect(name, stream))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    error
+                        .get_ref()
+                        .and_then(|error| error.downcast_ref::<tokio_rustls::rustls::Error>()),
+                    Some(tokio_rustls::rustls::Error::AlertReceived(
+                        tokio_rustls::rustls::AlertDescription::UnrecognisedName
+                    ))
+                ),
+                "{error:?}"
+            );
+        }
+        let stream = TcpStream::connect(address).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            connector.connect("localhost".try_into().unwrap(), stream),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+    }
 
     #[test]
     fn endpoint_hostname_accepts_only_single_label_local_api_aliases() {

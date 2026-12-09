@@ -365,6 +365,11 @@ Use the dashboard's stage link, or these local URL formats:
 `ApiEndpoint` returns local URLs such as
 `http://<api-id>.execute-api.us-east-1.amazonaws.localhost:4566`.
 API IDs resolve in their owning account and region.
+For host-side clients that connect to the emulator by IP and override `Host`, use
+`<api-id>.execute-api.<region>.amazonaws.localhost` or `<api-id>.execute-api.localhost`.
+Node.js can also use that header as the TLS server name. Public AWS names such as
+`<api-id>.execute-api.us-east-1.amazonaws.com` are not local TLS endpoints; trusting
+the emulator's CA does not make those names supported.
 HTTP proxy integrations preserve the backend's status, headers and body, including
 redirect responses; API Gateway does not fetch the redirect target. HTTP integrations
 generate `Content-Length` from the final outbound body, including mapped REST payloads.
