@@ -458,10 +458,32 @@ async fn strict_layer_access_requires_both_identity_permission_and_owner_grant()
         .unwrap();
     authorization::check(&handler, &req).unwrap();
     authorization::check(&handler, &by_arn).unwrap();
+    let metadata = handler.handle(by_arn.clone()).await;
+    assert_eq!(metadata.status(), 200);
+    let metadata: Value = serde_json::from_slice(
+        &axum::body::to_bytes(metadata.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let location: http::Uri = metadata["Content"]["Location"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let download = request(
+        "333333333333",
+        Method::GET,
+        location.path_and_query().unwrap().as_str(),
+        Value::Null,
+    );
+    assert_eq!(handler.handle(download.clone()).await.status(), 200);
     handler
         .validate_layer_references(&req, &json!({"Layers":[reference.arn(REGION)]}))
         .unwrap();
     iam.update_role(CALLER, "consumer", |role| role.inline_policies.clear());
+    assert_eq!(handler.handle(by_arn.clone()).await.status(), 403);
+    assert_eq!(handler.handle(download.clone()).await.status(), 200);
     assert!(authorization::check(&handler, &by_arn).is_err());
     assert!(
         authorization::check(&handler, &req).is_err(),
@@ -644,7 +666,7 @@ async fn get_layer_by_arn_uses_version_grants_and_rejects_revoked_access() {
             .0,
         403
     );
-    let (_, owner) = call(&handler, OWNER, Method::GET, &path, Value::Null).await;
+    let (_, mut owner) = call(&handler, OWNER, Method::GET, &path, Value::Null).await;
     let root_principal = format!("arn:aws:iam::{CALLER}:root");
     assert_eq!(
         call(
@@ -658,8 +680,32 @@ async fn get_layer_by_arn_uses_version_grants_and_rejects_revoked_access() {
         .0,
         201
     );
-    let (status, shared) = call(&handler, CALLER, Method::GET, &path, Value::Null).await;
+    let (status, mut shared) = call(&handler, CALLER, Method::GET, &path, Value::Null).await;
     assert_eq!(status, 200);
+    for metadata in [&mut owner, &mut shared] {
+        let location = metadata["Content"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Location")
+            .unwrap();
+        let location: http::Uri = location.as_str().unwrap().parse().unwrap();
+        let response = handler
+            .handle(request(
+                CALLER,
+                Method::GET,
+                location.path_and_query().unwrap().as_str(),
+                Value::Null,
+            ))
+            .await;
+        assert_eq!(response.status(), 200);
+        let zip = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            zip.as_ref(),
+            crate::model::decode_inline_zip(EMPTY_ZIP).unwrap()
+        );
+    }
     assert_eq!(shared, owner);
     assert_eq!(shared["LayerVersionArn"], arn);
     assert_eq!(

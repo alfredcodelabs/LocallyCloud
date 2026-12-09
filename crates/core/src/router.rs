@@ -342,12 +342,16 @@ pub fn permits_method(decision: &RoutingDecision, method: &http::Method) -> bool
 /// Lambda's REST control plane (`/2015-03-31/functions…`, `/2015-03-31/event-source-mappings…`)
 /// for unsigned callers such as the built-in dashboard. Signed requests resolve by scope first.
 fn lambda_control_plane_path(path: &str) -> bool {
-    ["/2015-03-31/functions", "/2015-03-31/event-source-mappings"]
-        .iter()
-        .any(|prefix| {
-            path.strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+    [
+        "/2015-03-31/functions",
+        "/2015-03-31/event-source-mappings",
+        "/2018-10-31/layers",
+    ]
+    .iter()
+    .any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 /// Local CloudFront viewer domain. Distribution ownership is checked by the Native handler.
@@ -609,6 +613,9 @@ mod tests {
             "/2015-03-31/functions/",
             "/2015-03-31/functions/demo/configuration",
             "/2015-03-31/event-source-mappings/",
+            "/2018-10-31/layers",
+            "/2018-10-31/layers/shared/versions/1",
+            "/2018-10-31/layers/shared/versions/1/content",
         ] {
             let input = RouteInput {
                 authorization: None,
@@ -643,6 +650,7 @@ mod tests {
         assert!(!permits_method(&unsigned, &http::Method::DELETE));
         assert!(!lambda_control_plane_path("/2015-03-31/functionsx"));
         assert!(!lambda_control_plane_path("/2015-03-31/"));
+        assert!(!lambda_control_plane_path("/2018-10-31/layers-extra"));
         // A signed request keeps its credential scope even on a Lambda-looking path.
         let signed = RouteInput {
             authorization: Some(

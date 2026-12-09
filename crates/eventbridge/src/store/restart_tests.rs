@@ -313,6 +313,7 @@ async fn acknowledged_rule_and_pending_fanout_survive_reopen() {
         .clone();
     store
         .enqueue_fanout(PendingFanout {
+            forwarded: Some(true),
             accepted_at: None,
             id: "pending".into(),
             account: ctx.account.into(),
@@ -331,6 +332,7 @@ async fn acknowledged_rule_and_pending_fanout_survive_reopen() {
         .contains_key("persistent"));
     let pending = reopened.pending_fanouts().await.unwrap();
     assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].forwarded, Some(true));
     assert_eq!(pending[0].rules[0].name, "persistent");
 }
 
@@ -364,6 +366,7 @@ async fn archive_rows_and_replay_snapshot_survive_reopen_and_archive_deletion() 
     let first = json!({"id":"first","source":"test"});
     let second = json!({"id":"second","source":"test"});
     let accepted = PendingFanout {
+        forwarded: Some(true),
         accepted_at: None,
         id: "first".into(),
         account: account.into(),
@@ -377,6 +380,7 @@ async fn archive_rows_and_replay_snapshot_survive_reopen_and_archive_deletion() 
             vec![(
                 "source".into(),
                 ArchivedEvent {
+                    forwarded: Some(true),
                     event: first.clone(),
                     time: now,
                 },
@@ -430,6 +434,15 @@ async fn archive_rows_and_replay_snapshot_survive_reopen_and_archive_deletion() 
         .await
         .archives
         .is_empty());
+    assert_eq!(
+        reopened
+            .load_replay_item(account, region, "copy", 0)
+            .await
+            .unwrap()
+            .unwrap()
+            .forwarded,
+        None
+    );
     let pending = reopened.pending_replays().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].3, 1);
@@ -438,14 +451,16 @@ async fn archive_rows_and_replay_snapshot_survive_reopen_and_archive_deletion() 
         reopened
             .load_replay_item(account, region, "copy", 0)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|item| item.event),
         Some(json!({"id":"first","source":"test","replay-name":"copy"}))
     );
     assert_eq!(
         reopened
             .load_replay_item(account, region, "copy", 1)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|item| item.event),
         Some(json!({"id":"second","source":"test","replay-name":"copy"}))
     );
     assert_eq!(pending[0].2.state, "RUNNING");
@@ -472,6 +487,7 @@ async fn invalid_archive_reference_rolls_back_event_outbox() {
     let db = Arc::new(StateDb::open(root.path().join("state.sqlite3")).unwrap());
     let store = EbStore::with_state(db.clone()).unwrap();
     let fanout = PendingFanout {
+        forwarded: Some(false),
         accepted_at: None,
         id: "x".into(),
         account: "a".into(),
@@ -485,6 +501,7 @@ async fn invalid_archive_reference_rolls_back_event_outbox() {
             vec![(
                 "missing".into(),
                 ArchivedEvent {
+                    forwarded: Some(false),
                     event: json!({"id":"x"}),
                     time: OffsetDateTime::now_utc(),
                 }
@@ -536,6 +553,7 @@ async fn large_archive_replay_uses_sql_snapshot_without_loading_events_at_startu
         let mut insert = tx.prepare("INSERT INTO events_archived_events(account,region,archive_name,time_ns,payload) VALUES(?1,?2,?3,?4,?5)").unwrap();
         for ordinal in 0..2_000 {
             let payload = serde_json::to_vec(&ArchivedEvent {
+                forwarded: Some(true),
                 event: json!({"id":ordinal,"detail":{"blob":"x".repeat(256)}}),
                 time: now,
             })
@@ -584,6 +602,15 @@ async fn large_archive_replay_uses_sql_snapshot_without_loading_events_at_startu
             .unwrap(),
         2_000
     );
+    assert_eq!(
+        reopened
+            .load_replay_item(account, region, "bulk-copy", 1999)
+            .await
+            .unwrap()
+            .unwrap()
+            .forwarded,
+        Some(true)
+    );
     let pending = reopened.pending_replays().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!((pending[0].3, pending[0].4), (0, 2_000));
@@ -592,7 +619,8 @@ async fn large_archive_replay_uses_sql_snapshot_without_loading_events_at_startu
             .load_replay_item(account, region, "bulk-copy", 1_999)
             .await
             .unwrap()
-            .unwrap()["id"],
+            .unwrap()
+            .event["id"],
         1_999
     );
 }

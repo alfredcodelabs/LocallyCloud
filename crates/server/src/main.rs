@@ -547,6 +547,9 @@ async fn main() {
         startup.lambda,
     )
     .await;
+    if lambda_handler.is_none() {
+        std::process::exit(2);
+    }
     if let Some(lambda) = &lambda_handler {
         lambda.set_state_events_retry_interval(state_events_retry_interval);
         lambda.set_state_events_delivery_timeout(state_events_delivery_timeout);

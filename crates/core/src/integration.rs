@@ -1085,6 +1085,7 @@ impl InternalDispatcher {
                                 native_headers.remove(identity::SESSION_NAME_HEADER);
                                 native_headers.remove("x-locallycloud-source-arn");
                                 native_headers.remove("x-locallycloud-source-account");
+                                native_headers.remove("x-locallycloud-eventbridge-forwarding");
                             }
                             if scope.is_some() {
                                 native_headers.insert(
@@ -1328,6 +1329,7 @@ impl InternalDispatcher {
                                     identity::SESSION_NAME_HEADER,
                                     "x-locallycloud-source-arn",
                                     "x-locallycloud-source-account",
+                                    "x-locallycloud-eventbridge-forwarding",
                                     "x-locallycloud-verified-internal-scope",
                                     "x-locallycloud-verified-external-sigv4",
                                     "x-locallycloud-verified-secure-transport",
@@ -1510,6 +1512,7 @@ fn unsigned_public_request(
     host: Option<&str>,
 ) -> bool {
     match service {
+        "lambda" => *method == Method::GET && lambda::is_layer_download_path(uri.path()),
         "s3" => *method == Method::OPTIONS,
         "cognito-idp" => {
             (cognito_public_region(uri.path()).is_some()
@@ -1700,6 +1703,39 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn only_layer_content_get_uses_capability_authorization() {
+        let headers = HeaderMap::new();
+        let download = "/2018-10-31/layers/shared/versions/1/content?token=opaque"
+            .parse()
+            .unwrap();
+        assert!(unsigned_public_request(
+            "lambda",
+            &Method::GET,
+            &download,
+            &headers,
+            None
+        ));
+        for method in [Method::HEAD, Method::POST, Method::DELETE] {
+            assert!(!unsigned_public_request(
+                "lambda", &method, &download, &headers, None
+            ));
+        }
+        for path in [
+            "/2018-10-31/layers/shared/versions/1",
+            "/2018-10-31/layers/shared/versions/1/policy",
+            "/2015-03-31/functions/shared/code",
+        ] {
+            assert!(!unsigned_public_request(
+                "lambda",
+                &Method::GET,
+                &path.parse().unwrap(),
+                &headers,
+                None
+            ));
+        }
+    }
+
+    #[test]
     fn cognito_get_user_uses_token_authentication_only_at_the_public_root() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1888,6 +1924,9 @@ mod tests {
                 assert!(!request.headers.contains_key("x-locallycloud-source-arn"));
                 assert!(!request
                     .headers
+                    .contains_key("x-locallycloud-eventbridge-forwarding"));
+                assert!(!request
+                    .headers
                     .contains_key("x-locallycloud-source-account"));
                 assert!(!request
                     .headers
@@ -1904,6 +1943,10 @@ mod tests {
         let path = "/execute-api/west/dev/orders".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(identity::PRINCIPAL_HEADER, "forged".parse().unwrap());
+        headers.insert(
+            "x-locallycloud-eventbridge-forwarding",
+            HeaderValue::from_static("1"),
+        );
         headers.insert(
             "x-locallycloud-source-arn",
             "arn:aws:sns:us-east-1:000000000000:forged".parse().unwrap(),

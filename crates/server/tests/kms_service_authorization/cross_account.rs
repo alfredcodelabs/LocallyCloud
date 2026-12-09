@@ -267,6 +267,50 @@ async fn foreign_secret_reads_require_identity_secret_and_key_grants_after_resta
     denied(read(&fixture, secret, None).await);
     set_secret_policy(&fixture, secret, false).await;
 
+    // Batch permission is a separate account-level gate; a secret grant cannot supply it.
+    let request = json!({"SecretIdList":[secret]});
+    denied(
+        consumer_call(
+            &fixture,
+            "secretsmanager",
+            "BatchGetSecretValue",
+            request.clone(),
+        )
+        .await,
+    );
+    let mut batch_identity = identity_grant(secret, key).as_array().unwrap().clone();
+    batch_identity.push(
+        json!({"Effect":"Allow","Action":"secretsmanager:BatchGetSecretValue","Resource":"*"}),
+    );
+    consumer_policy(&fixture, json!(batch_identity));
+    let (status, batch) = consumer_call(
+        &fixture,
+        "secretsmanager",
+        "BatchGetSecretValue",
+        request.clone(),
+    )
+    .await;
+    assert_eq!(status, 200, "{batch}");
+    assert_eq!(batch["SecretValues"][0]["ARN"], secret);
+    assert_eq!(batch["SecretValues"][0]["SecretString"], "owner-v2");
+    assert!(batch["Errors"].as_array().unwrap().is_empty());
+
+    // Partial failures must not include plaintext, including when KMS refuses a read.
+    set_key_policy(&fixture, key, secret, false, false).await;
+    let (status, batch) = consumer_call(
+        &fixture,
+        "secretsmanager",
+        "BatchGetSecretValue",
+        request.clone(),
+    )
+    .await;
+    assert_eq!(status, 200, "{batch}");
+    assert!(batch["SecretValues"].as_array().unwrap().is_empty());
+    assert_eq!(batch["Errors"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["Errors"][0]["SecretId"], secret);
+    assert!(!batch.to_string().contains("owner-v2"));
+    set_key_policy(&fixture, key, secret, true, false).await;
+
     // Reload the native services from disk, retaining only the fixture's IAM principals.
     let registry = fixture.registry.clone();
     let path = fixture._directory.0.join("state.sqlite3");
@@ -280,6 +324,15 @@ async fn foreign_secret_reads_require_identity_secret_and_key_grants_after_resta
     let (status, restored) = read(&fixture, secret, None).await;
     assert_eq!(status, 200, "{restored}");
     assert_eq!(restored["SecretString"], "owner-v2");
+    let (status, batch) = consumer_call(
+        &fixture,
+        "secretsmanager",
+        "BatchGetSecretValue",
+        request.clone(),
+    )
+    .await;
+    assert_eq!(status, 200, "{batch}");
+    assert_eq!(batch["SecretValues"][0]["SecretString"], "owner-v2");
     fixture
         .ok(
             ADMIN,
@@ -289,6 +342,12 @@ async fn foreign_secret_reads_require_identity_secret_and_key_grants_after_resta
         )
         .await;
     denied(read(&fixture, secret, None).await);
+    let (status, batch) =
+        consumer_call(&fixture, "secretsmanager", "BatchGetSecretValue", request).await;
+    assert_eq!(status, 200, "{batch}");
+    assert!(batch["SecretValues"].as_array().unwrap().is_empty());
+    assert_eq!(batch["Errors"][0]["ErrorCode"], "AccessDeniedException");
+    assert!(!batch.to_string().contains("owner-v2"));
     let owner_value = fixture
         .ok(
             ADMIN,

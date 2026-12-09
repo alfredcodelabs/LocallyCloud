@@ -18,6 +18,10 @@ pub(crate) fn state_error(_: impl std::fmt::Display) -> LambdaError {
     LambdaError::InternalError("Lambda state could not be committed or loaded; check the state database and original master key".into())
 }
 impl LambdaPersistence {
+    pub(crate) fn layer_download_cipher(&self) -> &StateCipher {
+        &self.cipher
+    }
+
     pub fn new(db: Arc<StateDb>) -> Result<Self, LambdaError> {
         Self::with_cipher(db, StateCipher::from_env().map_err(state_error)?)
     }

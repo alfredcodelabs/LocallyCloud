@@ -13,6 +13,7 @@ pub(crate) enum Operation {
     CreateSecret,
     PutSecretValue,
     GetSecretValue,
+    BatchGetSecretValue,
     UpdateSecret,
     UpdateSecretVersionStage,
     ListSecretVersionIds,
@@ -99,6 +100,16 @@ pub(crate) struct GetSecretValueRequest {
     pub(crate) secret_id: String,
     pub(crate) version_id: Option<String>,
     pub(crate) version_stage: Option<String>,
+}
+
+/// https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_BatchGetSecretValue.html
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(crate) struct BatchGetSecretValueRequest {
+    pub(crate) secret_id_list: Option<Vec<String>>,
+    pub(crate) filters: Option<Vec<serde_json::Value>>,
+    pub(crate) max_results: Option<u32>,
+    pub(crate) next_token: Option<String>,
 }
 
 #[derive(Deserialize)]

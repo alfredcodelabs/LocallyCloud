@@ -178,6 +178,8 @@ impl EbStore {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PendingFanout {
     #[serde(default)]
+    pub forwarded: Option<bool>,
+    #[serde(default)]
     pub accepted_at: Option<time::OffsetDateTime>,
     pub id: String,
     pub account: String,

@@ -30,10 +30,10 @@ use crate::model::{
     RotationStep, Scope, SecretRecord, SecretVersion, SensitiveBytes, ValueKind, VersionOperation,
 };
 use crate::protocol::{
-    self, CreateSecretRequest, DeleteSecretRequest, GetSecretValueRequest,
-    ListSecretVersionIdsRequest, ListSecretsRequest, PutResourcePolicyRequest,
-    PutSecretValueRequest, RotateSecretRequest, SecretIdRequest, Tag, TagResourceRequest,
-    UntagResourceRequest, UpdateSecretRequest, UpdateSecretVersionStageRequest,
+    self, BatchGetSecretValueRequest, CreateSecretRequest, DeleteSecretRequest,
+    GetSecretValueRequest, ListSecretVersionIdsRequest, ListSecretsRequest,
+    PutResourcePolicyRequest, PutSecretValueRequest, RotateSecretRequest, SecretIdRequest, Tag,
+    TagResourceRequest, UntagResourceRequest, UpdateSecretRequest, UpdateSecretVersionStageRequest,
 };
 use crate::store::SecretStore;
 
@@ -94,6 +94,10 @@ impl SecretsManagerHandler {
             }
             protocol::Operation::GetSecretValue => {
                 self.get_secret_value(decode(&request.body)?, &scope, request)
+                    .await
+            }
+            protocol::Operation::BatchGetSecretValue => {
+                self.batch_get_secret_value(decode(&request.body)?, &scope, request)
                     .await
             }
             protocol::Operation::UpdateSecret => {
@@ -158,7 +162,9 @@ impl SecretsManagerHandler {
         let scope = Scope::new(&request.account_id, &request.region);
         if matches!(
             operation,
-            protocol::Operation::CreateSecret | protocol::Operation::ListSecrets
+            protocol::Operation::CreateSecret
+                | protocol::Operation::ListSecrets
+                | protocol::Operation::BatchGetSecretValue
         ) {
             return Ok(scope);
         }
@@ -170,6 +176,13 @@ impl SecretsManagerHandler {
         else {
             return Ok(scope);
         };
+        Self::selector_scope(request, id)
+    }
+
+    fn selector_scope(request: &ServiceRequest, id: &str) -> Result<Scope, SecretsError> {
+        if !id.starts_with("arn:") {
+            return Ok(Scope::new(&request.account_id, &request.region));
+        }
         let arn = locallycloud_core::integration::arn::Arn::parse(id)
             .map_err(|_| SecretsError::InvalidParameter)?;
         if arn.partition != "aws"
@@ -439,6 +452,7 @@ where
     }
 }
 
+mod batch;
 mod helpers;
 mod mutations;
 mod reads;
@@ -570,9 +584,10 @@ mod kms_boundary_tests {
 
     // 0 = healthy, 1 = unavailable, 2 = completes only after caller timeout.
     #[derive(Default)]
-    struct FaultKms {
+    pub(super) struct FaultKms {
         encrypt_mode: AtomicU8,
-        decrypt_mode: AtomicU8,
+        pub(super) decrypt_mode: AtomicU8,
+        pub(super) decrypt_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl FaultKms {
@@ -614,6 +629,7 @@ mod kms_boundary_tests {
             &self,
             request: KmsDecryptRequest,
         ) -> Result<KmsDecryptOutput, KmsInternalError> {
+            self.decrypt_calls.fetch_add(1, Ordering::SeqCst);
             Self::fail(self.decrypt_mode.load(Ordering::SeqCst))?;
             Ok(KmsDecryptOutput {
                 plaintext: KmsSensitiveBytes::new(
@@ -645,7 +661,7 @@ mod kms_boundary_tests {
         }
     }
 
-    fn request(operation: &str, body: serde_json::Value) -> ServiceRequest {
+    pub(super) fn request(operation: &str, body: serde_json::Value) -> ServiceRequest {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             "content-type",
@@ -683,7 +699,7 @@ mod kms_boundary_tests {
         ));
     }
 
-    fn setup() -> (SecretsManagerHandler, Arc<FaultKms>, Arc<ServiceRegistry>) {
+    pub(super) fn setup() -> (SecretsManagerHandler, Arc<FaultKms>, Arc<ServiceRegistry>) {
         let registry = ServiceRegistry::with_known_services();
         registry.register_native_with_authorization_evaluator(
             ServiceName::new("iam"),

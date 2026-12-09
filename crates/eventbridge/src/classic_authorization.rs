@@ -129,6 +129,88 @@ fn verified_service_source<'a>(
     Ok((source, owner))
 }
 
+use crate::delivery::{EVENT_BUS_FORWARDING_HEADER, FORWARDED_EVENT_FIELD};
+
+fn forwarded_event(
+    req: &ServiceRequest,
+    operation: &str,
+    body: &Value,
+) -> Result<Option<Value>, EventsError> {
+    if req.headers.get(EVENT_BUS_FORWARDING_HEADER).is_none() {
+        return Ok(None);
+    }
+    if req
+        .headers
+        .get(EVENT_BUS_FORWARDING_HEADER)
+        .is_none_or(|value| value != "1")
+        || operation != "PutEvents"
+        || req
+            .headers
+            .get("x-locallycloud-verified-external-sigv4")
+            .is_some_and(|value| value == "1")
+        || (locallycloud_core::integration::identity::trusted_role(req).is_none()
+            && !is_service_producer(req, "events.amazonaws.com"))
+    {
+        return Err(EventsError::unexplained_denial());
+    }
+    let source = req
+        .headers
+        .get("x-locallycloud-source-arn")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(EventsError::unexplained_denial)?;
+    match crate::arn::EbArn::parse(source)? {
+        crate::arn::EbArn::Rule {
+            account, region, ..
+        } if account == req.account_id && region == req.region => {}
+        _ => return Err(EventsError::unexplained_denial()),
+    }
+    let entries = crate::events::event_entries(body)?;
+    let [entry] = entries else {
+        return Err(EventsError::unexplained_denial());
+    };
+    let destination = crate::arn::EbArn::event_bus(
+        required(entry, "EventBusName")?,
+        &req.account_id,
+        &req.region,
+    )?;
+    if destination.account() != req.account_id
+        && locallycloud_core::integration::identity::trusted_role(req).is_none()
+    {
+        return Err(EventsError::unexplained_denial());
+    }
+    let event = body
+        .get(FORWARDED_EVENT_FIELD)
+        .filter(|event| event.is_object())
+        .ok_or_else(EventsError::unexplained_denial)?;
+    let nonempty = |key: &str| {
+        event
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    };
+    if !["id", "account", "region", "time", "source", "detail-type"]
+        .into_iter()
+        .all(nonempty)
+        || event.get("detail").is_none_or(|detail| !detail.is_object())
+        || event
+            .get("resources")
+            .is_none_or(|resources| !resources.is_array())
+        || event.get("source") != entry.get("Source")
+        || event.get("detail-type") != entry.get("DetailType")
+        || event.get("resources") != entry.get("Resources")
+        || event.get("time") != entry.get("Time")
+        || entry
+            .get("Detail")
+            .and_then(Value::as_str)
+            .and_then(|detail| serde_json::from_str::<Value>(detail).ok())
+            .as_ref()
+            != event.get("detail")
+    {
+        return Err(EventsError::unexplained_denial());
+    }
+    Ok(Some(event.clone()))
+}
+
 pub(super) async fn check(
     store: &EbStore,
     registry: &Weak<ServiceRegistry>,
@@ -136,6 +218,7 @@ pub(super) async fn check(
     operation: &str,
     body: &Value,
 ) -> Result<crate::events::RequestAuthorization, EventsError> {
+    let forwarded_event = forwarded_event(req, operation, body)?;
     let producer = if let Some(producer) = service_producer(req) {
         if operation != "PutEvents" {
             return Err(EventsError::unexplained_denial());
@@ -152,12 +235,14 @@ pub(super) async fn check(
     };
     let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
         return Ok(crate::events::RequestAuthorization {
+            forwarded_event: forwarded_event.clone(),
             producer,
             entry_results: None,
         });
     };
     if !evaluator.strict_sigv4_required() {
         return Ok(crate::events::RequestAuthorization {
+            forwarded_event: forwarded_event.clone(),
             producer,
             entry_results: None,
         });
@@ -237,7 +322,23 @@ pub(super) async fn check(
             context.extend(
                 locallycloud_core::integration::request_context::verified_request_context(req),
             );
-            context.insert("events:eventbusinvocation".into(), vec![false.to_string()]);
+            context.insert("events:eventbusinvocation".into(), vec![forwarded_event.is_some().to_string()]);
+            if forwarded_event.is_some() {
+                let source_arn = req.headers.get("x-locallycloud-source-arn").and_then(|value| value.to_str().ok()).ok_or_else(EventsError::unexplained_denial)?;
+                let Some(CallerIdentity::AssumedRole { role_arn, .. }) = delegated_identity.as_ref() else { return Err(EventsError::unexplained_denial()); };
+                evaluator.authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+                    delegated_caller: None,
+                    caller_context: Default::default(),
+                    source_arn: Some(source_arn.into()),
+                    caller: RequestIdentity { account_id: req.account_id.clone(), access_key_id: None, arn: None },
+                    role_arn: role_arn.clone(),
+                    service_principal: "events.amazonaws.com".into(),
+                    action: "events:PutEvents".into(),
+                    resource: resource.clone(),
+                }).map_err(|_| EventsError::unexplained_denial())?;
+                context.insert("aws:sourcearn".into(), vec![source_arn.into()]);
+                context.insert("aws:sourceaccount".into(), vec![req.account_id.clone()]);
+            }
             if internal_service {
                 let (source, owner) = verified_service_source(req, entry)?;
                 context.insert("aws:sourcearn".into(), vec![source.into()]);
@@ -278,6 +379,7 @@ pub(super) async fn check(
             entry_results.push(result);
         }
         return Ok(crate::events::RequestAuthorization {
+            forwarded_event: forwarded_event.clone(),
             producer,
             entry_results: Some(entry_results),
         });
@@ -411,6 +513,7 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
         }
     }
     Ok(crate::events::RequestAuthorization {
+        forwarded_event: forwarded_event.clone(),
         producer,
         entry_results: None,
     })
@@ -419,6 +522,51 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forwarding_requires_internal_role_and_source_scope() {
+        let event = json!({"id":"original", "account":"999999999999", "region":"us-east-1", "time":"2024-01-02T03:04:05Z", "source":"app", "detail-type":"created", "resources":[], "detail":{}});
+        let mut body = json!({"Entries":[{"Source":"app", "DetailType":"created", "Detail":"{}", "Resources":[], "Time":"2024-01-02T03:04:05Z", "EventBusName":"arn:aws:events:us-east-1:222222222222:event-bus/shared"}]});
+        body[FORWARDED_EVENT_FIELD] = event.clone();
+        let mut req = ServiceRequest {
+            method: http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: Default::default(),
+            body: Default::default(),
+            account_id: "111111111111".into(),
+            region: "us-east-1".into(),
+            request_id: "forward".into(),
+        };
+        assert!(forwarded_event(&req, "PutEvents", &body).unwrap().is_none());
+        req.headers
+            .insert(EVENT_BUS_FORWARDING_HEADER, "1".parse().unwrap());
+        assert!(forwarded_event(&req, "PutEvents", &body).is_err());
+        locallycloud_core::integration::identity::IdentityPropagator::attach(
+            &mut req.headers,
+            &CallerIdentity::AssumedRole {
+                role_arn: "arn:aws:iam::111111111111:role/forward".into(),
+                session_name: "events".into(),
+            },
+        );
+        req.headers.insert(
+            "x-locallycloud-verified-internal-scope",
+            "1".parse().unwrap(),
+        );
+        req.headers.insert(
+            "x-locallycloud-source-arn",
+            "arn:aws:events:us-east-1:111111111111:rule/source"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            forwarded_event(&req, "PutEvents", &body).unwrap(),
+            Some(event)
+        );
+        req.headers.insert(
+            "x-locallycloud-verified-external-sigv4",
+            "1".parse().unwrap(),
+        );
+        assert!(forwarded_event(&req, "PutEvents", &body).is_err());
+    }
 
     #[tokio::test]
     async fn put_events_authorizes_the_receiver_policy_without_replacing_the_caller() {

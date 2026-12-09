@@ -46,6 +46,7 @@ pub(crate) enum ProducerScope {
 pub(crate) struct RequestAuthorization {
     pub producer: ProducerScope,
     pub entry_results: Option<Vec<Result<(), EventsError>>>,
+    pub forwarded_event: Option<Value>,
 }
 
 impl ProducerScope {
@@ -845,32 +846,63 @@ impl EventsService {
             .and_then(Value::as_array)
             .ok_or_else(|| EventsError::Validation("Targets is required".into()))?;
         let parsed: Result<Vec<_>, _> = entries.iter().map(parse_target).collect();
-        let parsed = parsed?;
+        let mut parsed = parsed?;
+        let bus_name = bus_name(body);
+        let scope = self
+            .store
+            .scope_if_present(ctx.account, ctx.region)
+            .ok_or_else(|| EventsError::ResourceNotFound(format!("Rule {name} does not exist")))?;
+        {
+            let state = scope.read().await;
+            let rule = state
+                .buses
+                .get(&bus_name)
+                .and_then(|bus| bus.rules.get(name))
+                .ok_or_else(|| {
+                    EventsError::ResourceNotFound(format!("Rule {name} does not exist"))
+                })?;
+            for target in &mut parsed {
+                if matches!(EbArn::parse(&target.arn), Ok(EbArn::EventBus { .. }))
+                    && target.role_arn.is_none()
+                {
+                    target.role_arn = rule
+                        .targets
+                        .iter()
+                        .find(|old| old.id == target.id && old.arn == target.arn)
+                        .and_then(|old| old.role_arn.clone())
+                        .or_else(|| rule.role_arn.clone());
+                }
+            }
+        }
         for target in &parsed {
             if let Ok(EbArn::EventBus {
                 account, region, ..
             }) = EbArn::parse(&target.arn)
             {
-                if account != ctx.account || region != ctx.region {
+                if region != ctx.region {
                     return Err(EventsError::NotImplemented(
-                        "Cross-account and cross-region event bus targets are not implemented"
-                            .into(),
+                        "Cross-region event bus targets are not implemented".into(),
                     ));
                 }
-            }
-        }
-        let bus_name = bus_name(body);
-        let scope = self.store.scope(ctx.account, ctx.region).await;
-        {
-            let state = scope.read().await;
-            if !state
-                .buses
-                .get(&bus_name)
-                .is_some_and(|bus| bus.rules.contains_key(name))
-            {
-                return Err(EventsError::ResourceNotFound(format!(
-                    "Rule {name} does not exist"
-                )));
+                if account != ctx.account
+                    && (target.input.is_some()
+                        || target.input_path.is_some()
+                        || target.input_transformer.is_some())
+                {
+                    return Err(EventsError::Validation("Input, InputPath and InputTransformer are not supported for cross-account event bus targets".into()));
+                }
+                if account == ctx.account
+                    && (target.input.is_some()
+                        || target.input_path.is_some()
+                        || target.input_transformer.is_some())
+                {
+                    return Err(EventsError::NotImplemented("Input, InputPath and InputTransformer for same-account event bus targets are not implemented".into()));
+                }
+                if account != ctx.account && target.role_arn.is_none() {
+                    return Err(EventsError::Validation(
+                        "RoleArn is required for cross-account event bus targets".into(),
+                    ));
+                }
             }
         }
 
@@ -1256,6 +1288,7 @@ impl EventsService {
             }
             let source = entry.get("Source").and_then(Value::as_str).unwrap_or("");
             if source.starts_with("aws.")
+                && authorization.forwarded_event.is_none()
                 && (source != producer.source() || matches!(producer, ProducerScope::Untrusted))
                 && !(partner && source.starts_with("aws.partner/"))
             {
@@ -1263,7 +1296,10 @@ impl EventsService {
                 output.push(json!({"ErrorCode":"NotAuthorizedForSourceException","ErrorMessage":"The aws. source prefix is reserved for AWS service producers"}));
                 continue;
             }
-            match self.process_entry(ctx, entry, partner).await {
+            match self
+                .process_entry(ctx, entry, partner, authorization.forwarded_event.as_ref())
+                .await
+            {
                 Ok(id) => output.push(json!({"EventId":id})),
                 Err(error) => {
                     failed += 1;
@@ -1279,6 +1315,7 @@ impl EventsService {
         ctx: &RequestContext<'_>,
         entry: &Value,
         partner: bool,
+        forwarded_event: Option<&Value>,
     ) -> Result<String, EventsError> {
         let source = required(entry, "Source")?;
         let detail_type = required(entry, "DetailType")?;
@@ -1303,10 +1340,12 @@ impl EventsService {
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect();
-        let event = json!({
-            "version":"0","id":id,"detail-type":detail_type,"source":source,
-            "account":ctx.account,"time":timestamp.format(&Rfc3339).unwrap_or_default(),
-            "region":ctx.region,"resources":resources,"detail":detail,
+        let event = forwarded_event.cloned().unwrap_or_else(|| {
+            json!({
+                "version":"0","id":id,"detail-type":detail_type,"source":source,
+                "account":ctx.account,"time":timestamp.format(&Rfc3339).unwrap_or_default(),
+                "region":ctx.region,"resources":resources,"detail":detail,
+            })
         });
         let selected_bus = if partner {
             let source = source.strip_prefix("aws.partner/").unwrap_or(source);
@@ -1359,6 +1398,7 @@ impl EventsService {
                     archived.push((
                         archive.name.clone(),
                         ArchivedEvent {
+                            forwarded: Some(forwarded_event.is_some()),
                             event: event.clone(),
                             time: timestamp,
                         },
@@ -1373,6 +1413,7 @@ impl EventsService {
         self.store
             .accept_event(
                 PendingFanout {
+                    forwarded: Some(forwarded_event.is_some()),
                     accepted_at: Some(OffsetDateTime::now_utc()),
                     id: id.clone(),
                     account: destination.account().to_string(),
@@ -1450,10 +1491,7 @@ impl EventsService {
                 region: &work.region,
                 request_id: &work.id,
             };
-            if self
-                .fanout(&ctx, &work.rules, &work.event, None, work.accepted_at)
-                .await
-            {
+            if self.fanout(&ctx, &work).await {
                 if self.store.complete_fanout(&work.id).await.is_err() {
                     error!(service = "events", cause_code = "fanout_completion_failed");
                     failed = true;
@@ -1522,6 +1560,7 @@ impl EventsService {
                             };
                             let complete = fanout_rules(
                                 FanoutContext {
+                                    forwarded: work.forwarded,
                                     registry: &registry,
                                     store: &store,
                                     http: http.as_ref(),
@@ -1592,39 +1631,34 @@ impl EventsService {
         }
     }
 
-    async fn fanout(
-        &self,
-        ctx: &RequestContext<'_>,
-        rules: &[Rule],
-        event: &Value,
-        selected_rule_arns: Option<&[String]>,
-        accepted_at: Option<OffsetDateTime>,
-    ) -> bool {
+    async fn fanout(&self, ctx: &RequestContext<'_>, work: &PendingFanout) -> bool {
         let Some(registry) = self.registry.upgrade() else {
             return false;
         };
         fanout_rules(
             FanoutContext {
+                forwarded: work.forwarded,
                 registry: &registry,
                 store: &self.store,
                 http: self.http.as_ref(),
                 region: ctx.region,
                 account: ctx.account,
-                accepted_at: accepted_at.unwrap_or_else(OffsetDateTime::now_utc),
+                accepted_at: work.accepted_at.unwrap_or_else(OffsetDateTime::now_utc),
                 correlation: CorrelationContext {
                     flow_id: ctx.request_id.to_string(),
                     span_id: Uuid::new_v4().to_string(),
                 },
             },
-            rules,
-            event,
-            selected_rule_arns,
+            &work.rules,
+            &work.event,
+            None,
         )
         .await
     }
 }
 
 struct FanoutContext<'a> {
+    forwarded: Option<bool>,
     registry: &'a ServiceRegistry,
     store: &'a EbStore,
     http: &'a dyn HttpClient,
@@ -1668,9 +1702,14 @@ async fn fanout_rules(
                 event_json: &event_json,
                 ingestion_time: ingestion,
             };
-            let payload = transform::apply(&mode, event, &transform_context);
+            let payload = if matches!(EbArn::parse(&target.arn), Ok(EbArn::EventBus { .. })) {
+                event_json.clone()
+            } else {
+                transform::apply(&mode, event, &transform_context)
+            };
             delivered &= deliver_event_target(
                 FanoutContext {
+                    forwarded: context.forwarded,
                     registry: context.registry,
                     store: context.store,
                     http: context.http,
@@ -1977,9 +2016,9 @@ impl EventsService {
                     .iter()
                     .filter(|event| event.time >= start && event.time <= end)
                     .map(|archived| {
-                        let mut event = archived.event.clone();
-                        event["replay-name"] = json!(name);
-                        event
+                        let mut archived = archived.clone();
+                        archived.event["replay-name"] = json!(name);
+                        archived
                     })
                     .collect()
             };
@@ -2026,7 +2065,7 @@ impl EventsService {
         account: String,
         region: String,
         replay: Replay,
-        events: Option<Vec<Value>>,
+        events: Option<Vec<ArchivedEvent>>,
         cursor: usize,
         total: usize,
     ) {
@@ -2101,6 +2140,7 @@ impl EventsService {
                         if let (Some(rules), Some(registry)) = (rules, registry.upgrade()) {
                             fanout_rules(
                                 FanoutContext {
+                                    forwarded: event.forwarded,
                                     registry: &registry,
                                     store: &store,
                                     http: http.as_ref(),
@@ -2110,7 +2150,7 @@ impl EventsService {
                                     correlation: CorrelationContext::root(),
                                 },
                                 &rules,
-                                &event,
+                                &event.event,
                                 selected.as_deref(),
                             )
                             .await
@@ -2977,9 +3017,14 @@ async fn deliver_rule_targets(
             event_json: &event_json,
             ingestion_time: ingestion,
         };
-        let payload = transform::apply(&target_mode(target), event, &context);
+        let payload = if matches!(EbArn::parse(&target.arn), Ok(EbArn::EventBus { .. })) {
+            event_json.clone()
+        } else {
+            transform::apply(&target_mode(target), event, &context)
+        };
         all_delivered &= deliver_event_target(
             FanoutContext {
+                forwarded: Some(false),
                 registry,
                 store,
                 http,
@@ -3010,6 +3055,7 @@ async fn deliver_event_target(
     rule_name: &str,
 ) -> bool {
     let FanoutContext {
+        forwarded,
         registry,
         store,
         http,
@@ -3018,6 +3064,9 @@ async fn deliver_event_target(
         correlation,
         accepted_at,
     } = context;
+    if matches!(EbArn::parse(&target.arn), Ok(EbArn::EventBus { .. })) && forwarded != Some(false) {
+        return true;
+    }
     let mut request = DeliveryRequest::from((target, payload.clone()));
     request.source_arn = Some(rule_arn.into());
     request.scheduled_at = Some(accepted_at);
@@ -3026,11 +3075,21 @@ async fn deliver_event_target(
             .retry_second
             .unwrap_or(delivery::UNSCALED_RETRY_SECOND),
     );
+    let request_id = correlation.flow_id.clone();
     if target.arn.split(':').nth(2) == Some("logs") {
-        return delivery::deliver_logs(registry, &request, region, account, rule_name, correlation)
-            .await
-            .is_ok()
-            || target.dead_letter_arn.is_none();
+        let result =
+            delivery::deliver_logs(registry, &request, region, account, rule_name, correlation)
+                .await;
+        if result.is_err() {
+            warn!(
+                service = "events",
+                operation = "PutEvents",
+                request_id = %request_id,
+                cause_code = "log_target_delivery_terminal",
+                "Log target exhausted its delivery policy"
+            );
+        }
+        return true;
     }
     if let Ok(EbArn::ApiDestination {
         name,
@@ -3038,7 +3097,7 @@ async fn deliver_event_target(
         account: arn_account,
     }) = EbArn::parse(&target.arn)
     {
-        if !delivery::authorize_role_execution(
+        let authorized = delivery::authorize_role_execution(
             registry,
             target.role_arn.as_deref(),
             "events",
@@ -3046,9 +3105,7 @@ async fn deliver_event_target(
             "events:InvokeApiDestination",
             &target.arn,
             account,
-        ) {
-            return false;
-        }
+        );
         let scope = store.scope(account, region).await;
         let configuration = if arn_region == region && arn_account == account {
             let state = scope.read().await;
@@ -3063,7 +3120,7 @@ async fn deliver_event_target(
             None
         };
         let mut delivered = false;
-        if let Some((destination, connection)) = configuration {
+        if let Some((destination, connection)) = configuration.filter(|_| authorized) {
             for attempt in 0..=target.retry.maximum_attempts {
                 let remaining = delivery::remaining_age_or_max(&request);
                 if remaining.is_zero() {
@@ -3110,17 +3167,36 @@ async fn deliver_event_target(
                     scheduled_at: None,
                     retry_second: None,
                 };
-                return delivery::deliver(registry, &request, region, account)
-                    .await
-                    .is_ok();
+                // Exhausted target/DLQ outcomes must not reopen the original fanout.
+                let _ = delivery::deliver(registry, &request, region, account).await;
+                return true;
             }
         }
-        return delivered || target.dead_letter_arn.is_none();
+        if !delivered {
+            warn!(
+                service = "events",
+                operation = "PutEvents",
+                request_id = %request_id,
+                cause_code = "api_target_delivery_terminal",
+                "API destination exhausted its delivery policy"
+            );
+        }
+        return true;
     }
-    delivery::deliver(registry, &request, region, account)
-        .await
-        .is_ok()
-        || target.dead_letter_arn.is_none()
+    if registry.internal_dispatcher().is_none() {
+        return false;
+    }
+    let result = delivery::deliver(registry, &request, region, account).await;
+    if result.is_err() && matches!(EbArn::parse(&target.arn), Ok(EbArn::EventBus { .. })) {
+        warn!(
+            service = "events",
+            operation = "PutEvents",
+            request_id = %request_id,
+            cause_code = "event_bus_delivery_terminal",
+            "Event bus target exhausted its delivery policy"
+        );
+    }
+    true
 }
 
 /// Event buses wait for the longer of the retry policy backoff and `Retry-After`.
@@ -3489,6 +3565,34 @@ fn base64(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn forwarding_provenance_blocks_same_account_third_bus() {
+        let registry = ServiceRegistry::with_known_services();
+        let store = EbStore::new();
+        let http = crate::http_client::CurlHttpClient::default();
+        let target = parse_target(&json!({"Id":"third", "Arn":"arn:aws:events:us-east-1:111111111111:event-bus/third", "RoleArn":"arn:aws:iam::111111111111:role/events", "DeadLetterConfig":{"Arn":"arn:aws:sqs:us-east-1:111111111111:dlq"}})).unwrap();
+        for forwarded in [Some(true), None, Some(false)] {
+            let complete = deliver_event_target(
+                FanoutContext {
+                    forwarded,
+                    registry: &registry,
+                    store: &store,
+                    http: &http,
+                    region: "us-east-1",
+                    account: "111111111111",
+                    correlation: CorrelationContext::root(),
+                    accepted_at: OffsetDateTime::now_utc(),
+                },
+                &target,
+                "{}".into(),
+                "arn:aws:events:us-east-1:111111111111:rule/source",
+                "source",
+            )
+            .await;
+            assert_eq!(complete, forwarded != Some(false));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -4078,10 +4182,12 @@ mod tests {
             tags: BTreeMap::new(),
             events: vec![
                 ArchivedEvent {
+                    forwarded: Some(false),
                     event: json!({"id":"expired"}),
                     time: now - time::Duration::days(1) - time::Duration::seconds(1),
                 },
                 ArchivedEvent {
+                    forwarded: Some(false),
                     event: json!({"id":"boundary"}),
                     time: now - time::Duration::days(1),
                 },
@@ -4182,6 +4288,7 @@ mod tests {
                 &caller,
                 &body,
                 RequestAuthorization {
+                    forwarded_event: None,
                     producer: ProducerScope::Untrusted,
                     entry_results: Some(vec![Err(EventsError::unexplained_denial()), Ok(())]),
                 },
@@ -4201,6 +4308,7 @@ mod tests {
                 &caller,
                 &body,
                 RequestAuthorization {
+                    forwarded_event: None,
                     producer: ProducerScope::Untrusted,
                     entry_results: Some(vec![Ok(())]),
                 },
@@ -4232,7 +4340,7 @@ mod tests {
                 &ctx,
                 &json!({"Rule":"orders", "Targets":[
                     {"Id":"queue", "Arn":"arn:aws:sqs:us-east-1:222222222222:orders"},
-                    {"Id":"bus", "Arn":"arn:aws:events:us-east-1:111111111111:event-bus/local"}
+                    {"Id":"bus", "Arn":"arn:aws:events:us-east-1:111111111111:event-bus/local", "RoleArn":"arn:aws:iam::111111111111:role/events"}
                 ]}),
             )
             .await
@@ -4247,10 +4355,13 @@ mod tests {
             "arn:aws:events:us-west-2:111111111111:event-bus/shared",
         ] {
             let rejected = service.dispatch("PutTargets", &ctx, &json!({"Rule":"orders", "Targets":[
-                {"Id":"bus", "Arn":"arn:aws:events:us-east-1:111111111111:event-bus/replacement"},
+                {"Id":"bus", "Arn":"arn:aws:events:us-east-1:111111111111:event-bus/replacement", "RoleArn":"arn:aws:iam::111111111111:role/events"},
                 {"Id":"unsupported", "Arn":arn}
             ]})).await;
-            assert!(matches!(rejected, Err(EventsError::NotImplemented(_))));
+            assert!(matches!(
+                rejected,
+                Err(EventsError::NotImplemented(_) | EventsError::Validation(_))
+            ));
             let current = service
                 .dispatch("ListTargetsByRule", &ctx, &json!({"Rule":"orders"}))
                 .await
@@ -4333,6 +4444,7 @@ mod tests {
                         retention_days: 1,
                         tags: BTreeMap::new(),
                         events: vec![ArchivedEvent {
+                            forwarded: Some(false),
                             event: json!({"version":"0","id":name,"time":(now - time::Duration::days(2)).format(&Rfc3339).unwrap()}),
                             time: now - time::Duration::days(2),
                         }],
@@ -4444,3 +4556,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), event);
     }
 }
+
+#[cfg(test)]
+#[path = "forwarding_tests.rs"]
+mod forwarding_tests;

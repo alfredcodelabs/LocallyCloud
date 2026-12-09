@@ -7,6 +7,15 @@ impl SecretsManagerHandler {
         scope: &Scope,
         request: &ServiceRequest,
     ) -> Result<Vec<u8>, SecretsError> {
+        serialize(self.read_secret_value(input, scope, request).await?)
+    }
+
+    pub(super) async fn read_secret_value(
+        &self,
+        input: GetSecretValueRequest,
+        scope: &Scope,
+        request: &ServiceRequest,
+    ) -> Result<GetSecretValueOutput, SecretsError> {
         validate_optional_token(input.version_id.as_deref())?;
         if let Some(stage) = input.version_stage.as_deref() {
             validate_stage(stage)?;
@@ -61,7 +70,7 @@ impl SecretsManagerHandler {
             ValueKind::String => (Some(plaintext), None),
             ValueKind::Binary => (None, Some(plaintext)),
         };
-        serialize(GetSecretValueOutput {
+        Ok(GetSecretValueOutput {
             arn,
             name,
             version_id,

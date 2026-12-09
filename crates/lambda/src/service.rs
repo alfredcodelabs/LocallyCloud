@@ -6,6 +6,7 @@ mod durability;
 mod event_invoke_tests;
 mod event_sources;
 pub(crate) mod function_state_events;
+mod layer_download;
 #[cfg(test)]
 mod layer_tests;
 
@@ -77,6 +78,7 @@ pub struct LambdaHandler {
     persistence: Mutex<Option<Arc<crate::persistence::LambdaPersistence>>>,
     metadata_gate: Arc<tokio::sync::Mutex<()>>,
     state_events: Arc<function_state_events::StateEventWorker>,
+    layer_download: layer_download::LayerDownloads,
 }
 
 struct EsmWorker {
@@ -140,6 +142,7 @@ impl LambdaHandler {
             persistence: Mutex::new(None),
             metadata_gate: Arc::new(tokio::sync::Mutex::new(())),
             state_events: Arc::new(function_state_events::StateEventWorker::default()),
+            layer_download: layer_download::LayerDownloads::default(),
         }
     }
 
@@ -1329,6 +1332,9 @@ impl NativeHandler for LambdaHandler {
     }
 
     async fn handle(&self, request: ServiceRequest) -> Response {
+        if locallycloud_core::integration::lambda::is_layer_download_path(request.uri.path()) {
+            return self.download_layer(&request);
+        }
         let segments: Vec<&str> = request.uri.path().trim_matches('/').split('/').collect();
         let route = authorization::route_action(
             &segments,
@@ -1347,7 +1353,10 @@ impl NativeHandler for LambdaHandler {
             return self.invoke(&request).await;
         }
         match self.route_durable(&request).await {
-            Ok((status, body)) => json_response(status, body),
+            Ok((status, mut body)) => match self.layer_download_location(&request, &mut body) {
+                Ok(()) => json_response(status, body),
+                Err(error) => error.into_response(&request.request_id, operation),
+            },
             Err(err) => err.into_response(&request.request_id, operation),
         }
     }
@@ -2094,6 +2103,7 @@ pub async fn register_with_execution_config(
     config: LambdaConcurrencyConfig,
     sqs_esm_max_pollers: u32,
 ) -> Option<Arc<LambdaHandler>> {
+    let download_endpoint = layer_download_registration_endpoint(aws_endpoint_url)?;
     let settings = match std::env::current_dir()
         .map_err(|_| "could not resolve current directory".to_owned())
         .and_then(|current| {
@@ -2107,7 +2117,9 @@ pub async fn register_with_execution_config(
                 cause_code = "invalid_execution_configuration",
                 "Lambda invocation disabled"
             );
-            return Some(register_with_config(registry, config));
+            let handler = register_with_config(registry, config);
+            handler.layer_download.set_endpoint(download_endpoint);
+            return Some(handler);
         }
     };
     register_with_execution_settings(
@@ -2122,6 +2134,40 @@ pub async fn register_with_execution_config(
 
 /// Register with startup-resolved operational settings and no execution environment reads.
 pub async fn register_with_execution_settings(
+    registry: &Arc<ServiceRegistry>,
+    aws_endpoint_url: &str,
+    config: LambdaConcurrencyConfig,
+    sqs_esm_max_pollers: u32,
+    settings: crate::config::ResolvedLambdaExecutionConfig,
+) -> Option<Arc<LambdaHandler>> {
+    let download_endpoint = layer_download_registration_endpoint(aws_endpoint_url)?;
+    let handler = register_with_execution_settings_inner(
+        registry,
+        aws_endpoint_url,
+        config,
+        sqs_esm_max_pollers,
+        settings,
+    )
+    .await?;
+    handler.layer_download.set_endpoint(download_endpoint);
+    Some(handler)
+}
+
+fn layer_download_registration_endpoint(endpoint: &str) -> Option<String> {
+    match layer_download::validate_endpoint(endpoint) {
+        Ok(endpoint) => Some(endpoint),
+        Err(_) => {
+            tracing::error!(
+                service = "lambda",
+                cause_code = "invalid_download_endpoint",
+                "Lambda layer downloads require an HTTP origin endpoint"
+            );
+            None
+        }
+    }
+}
+
+async fn register_with_execution_settings_inner(
     registry: &Arc<ServiceRegistry>,
     aws_endpoint_url: &str,
     config: LambdaConcurrencyConfig,

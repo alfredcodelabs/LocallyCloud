@@ -15,6 +15,8 @@ pub(crate) enum SecretsError {
     /// A same-account IAM denial with the AWS explanation.
     AccessDeniedExplained(String),
     UnsupportedOperation,
+    UnsupportedField(&'static str),
+    PaginationCapacity,
     UnknownOperation,
     Internal,
     Persistence,
@@ -113,6 +115,18 @@ impl From<SecretsError> for AwsError {
             SecretsError::UnsupportedOperation => (
                 "UnsupportedOperationException",
                 "The requested Secrets Manager operation is not implemented",
+                400,
+            ),
+            SecretsError::UnsupportedField(field) => {
+                return AwsError::new(
+                    "UnsupportedOperationException",
+                    format!("The {field} parameter is not implemented"),
+                    400,
+                );
+            }
+            SecretsError::PaginationCapacity => (
+                "UnsupportedOperationException",
+                "The native Secrets Manager pagination safeguard was exceeded",
                 400,
             ),
             SecretsError::UnknownOperation => (

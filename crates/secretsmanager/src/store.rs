@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
@@ -36,6 +36,50 @@ struct FrozenPage {
     binding: PageBinding,
     ids: Vec<String>,
     next_token: Option<String>,
+    accounted_bytes: usize,
+}
+
+// Native snapshot-cache safeguards, independent of AWS result-count limits.
+const MAX_PAGINATION_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PAGINATION_CACHE_PAGES: usize = 1024;
+const PAGINATION_TOKEN_BYTES: usize = 36;
+
+#[derive(Clone, Copy)]
+struct PageBudget {
+    bytes: usize,
+    pages: usize,
+}
+
+const PAGE_BUDGET: PageBudget = PageBudget {
+    bytes: MAX_PAGINATION_CACHE_BYTES,
+    pages: MAX_PAGINATION_CACHE_PAGES,
+};
+
+#[derive(Default)]
+struct FrozenPages {
+    entries: HashMap<String, FrozenPage>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+fn page_bytes(binding: &PageBinding, ids: &[String], has_next: bool) -> Option<usize> {
+    // Include entry/FIFO structs, both stored token copies, every binding string,
+    // the IDs' vector storage, and the optional continuation-link payload.
+    let fixed = std::mem::size_of::<(String, FrozenPage)>()
+        + std::mem::size_of::<String>()
+        + PAGINATION_TOKEN_BYTES * 2;
+    let lengths = [
+        binding.scope.account_id.len(),
+        binding.scope.region.len(),
+        binding.operation.len(),
+        binding.query.len(),
+        ids.len().checked_mul(std::mem::size_of::<String>())?,
+        if has_next { PAGINATION_TOKEN_BYTES } else { 0 },
+    ];
+    lengths
+        .into_iter()
+        .chain(ids.iter().map(String::len))
+        .try_fold(fixed, usize::checked_add)
 }
 
 pub(crate) struct PageResult {
@@ -45,7 +89,7 @@ pub(crate) struct PageResult {
 
 pub(crate) struct SecretStore {
     secrets: DashMap<StoreKey, Arc<Mutex<Option<SecretRecord>>>>,
-    pages: DashMap<String, FrozenPage>,
+    pages: Mutex<FrozenPages>,
     state: Option<Arc<StateDb>>,
     mutation: Mutex<()>,
 }
@@ -72,7 +116,7 @@ impl SecretStore {
     pub(crate) fn new() -> Self {
         Self {
             secrets: DashMap::new(),
-            pages: DashMap::new(),
+            pages: Mutex::new(FrozenPages::default()),
             state: None,
             mutation: Mutex::new(()),
         }
@@ -163,7 +207,7 @@ impl SecretStore {
             })
             .map_err(|_| SecretsError::Internal)?;
         self.secrets.clear();
-        self.pages.clear();
+        *self.pages.lock().map_err(|_| SecretsError::Internal)? = FrozenPages::default();
         for row in records {
             let (account, region, name, json) = row.map_err(|_| SecretsError::Internal)?;
             let mut record: SecretRecord =
@@ -237,7 +281,11 @@ impl SecretStore {
         if secret_id.is_empty() || secret_id.contains(':') {
             return Err(SecretsError::InvalidParameter);
         }
-        let slot = self.slot_for_name(scope, secret_id);
+        let slot = self
+            .secrets
+            .get(&StoreKey::new(scope, secret_id))
+            .map(|entry| entry.value().clone())
+            .ok_or(SecretsError::ResourceNotFound)?;
         let exists = slot.lock().map_err(|_| SecretsError::Internal)?.is_some();
         if exists {
             Ok(slot)
@@ -274,15 +322,34 @@ impl SecretStore {
         max_results: usize,
         next_token: Option<&str>,
     ) -> Result<PageResult, SecretsError> {
-        let binding = PageBinding {
-            scope: scope.clone(),
-            operation: operation.to_owned(),
-            query,
-            max_results,
-        };
+        self.paginate_with_budget(
+            PageBinding {
+                scope: scope.clone(),
+                operation: operation.to_owned(),
+                query,
+                max_results,
+            },
+            ids,
+            next_token,
+            PAGE_BUDGET,
+        )
+    }
+
+    fn paginate_with_budget(
+        &self,
+        binding: PageBinding,
+        ids: Vec<String>,
+        next_token: Option<&str>,
+        budget: PageBudget,
+    ) -> Result<PageResult, SecretsError> {
+        let max_results = binding.max_results;
+        if max_results == 0 {
+            return Err(SecretsError::InvalidParameter);
+        }
         if let Some(token) = next_token {
-            let page = self
-                .pages
+            let pages = self.pages.lock().map_err(|_| SecretsError::Internal)?;
+            let page = pages
+                .entries
                 .get(token)
                 .ok_or(SecretsError::InvalidNextToken)?;
             if page.binding != binding {
@@ -295,25 +362,70 @@ impl SecretStore {
         }
 
         let split = ids.len().min(max_results);
-        let first = ids[..split].to_vec();
         let remaining = &ids[split..];
-        let mut next = None;
-        let chunks: Vec<Vec<String>> = remaining
+        let page_count = remaining.len().div_ceil(max_results);
+        if page_count > budget.pages {
+            return Err(SecretsError::PaginationCapacity);
+        }
+        // Preflight borrowed chunks before cloning any continuation pages or evicting tokens.
+        let chain_bytes = remaining
             .chunks(max_results)
-            .map(|chunk| chunk.to_vec())
-            .collect();
-        for chunk in chunks.into_iter().rev() {
-            let token = Uuid::new_v4().to_string();
-            self.pages.insert(
+            .rev()
+            .enumerate()
+            .try_fold(0usize, |total, (index, chunk)| {
+                page_bytes(&binding, chunk, index != 0).and_then(|weight| total.checked_add(weight))
+            })
+            .ok_or(SecretsError::PaginationCapacity)?;
+        if chain_bytes > budget.bytes {
+            return Err(SecretsError::PaginationCapacity);
+        }
+        let first = ids[..split].to_vec();
+        let mut pages = self.pages.lock().map_err(|_| SecretsError::Internal)?;
+        // Capacity checks and insertion share one lock across all concurrent starts.
+        while pages
+            .entries
+            .len()
+            .checked_add(page_count)
+            .is_none_or(|count| count > budget.pages)
+            || pages
+                .bytes
+                .checked_add(chain_bytes)
+                .is_none_or(|bytes| bytes > budget.bytes)
+        {
+            let oldest = pages.order.pop_front().ok_or(SecretsError::Internal)?;
+            let evicted = pages
+                .entries
+                .remove(&oldest)
+                .ok_or(SecretsError::Internal)?;
+            pages.bytes = pages
+                .bytes
+                .checked_sub(evicted.accounted_bytes)
+                .ok_or(SecretsError::Internal)?;
+        }
+        let mut next = None;
+        for chunk in remaining.chunks(max_results).rev() {
+            let mut token = Uuid::new_v4().to_string();
+            while pages.entries.contains_key(&token) {
+                token = Uuid::new_v4().to_string();
+            }
+            let accounted_bytes = page_bytes(&binding, chunk, next.is_some())
+                .ok_or(SecretsError::PaginationCapacity)?;
+            pages.entries.insert(
                 token.clone(),
                 FrozenPage {
                     binding: binding.clone(),
-                    ids: chunk,
+                    ids: chunk.to_vec(),
                     next_token: next,
+                    accounted_bytes,
                 },
             );
+            pages.order.push_back(token.clone());
             next = Some(token);
         }
+        pages.bytes = pages
+            .bytes
+            .checked_add(chain_bytes)
+            .ok_or(SecretsError::Internal)?;
         Ok(PageResult {
             ids: first,
             next_token: next,
@@ -358,5 +470,213 @@ impl SecretStore {
             records.push(value);
         }
         Ok(records)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_name_resolution_does_not_allocate_scopes_or_slots() {
+        let store = SecretStore::new();
+        for account in ["135791357913", "246802468024"] {
+            let scope = Scope::new(account, "us-east-1");
+            for index in 0..20 {
+                assert!(matches!(
+                    store.resolve(&scope, &format!("missing-{index}")),
+                    Err(SecretsError::ResourceNotFound)
+                ));
+            }
+        }
+        assert!(store.secrets.is_empty());
+        let scope = Scope::new("135791357913", "us-east-1");
+        // The creation path still reserves its normal slot after an absent read.
+        let slot = store.slot_for_name(&scope, "missing-0");
+        assert_eq!(store.secrets.len(), 1);
+        assert!(Arc::ptr_eq(
+            &slot,
+            &store.slot_for_name(&scope, "missing-0")
+        ));
+        assert!(matches!(
+            store.resolve(&scope, "missing-0"),
+            Err(SecretsError::ResourceNotFound)
+        ));
+    }
+
+    fn page(
+        store: &SecretStore,
+        query: &str,
+        ids: &[&str],
+        token: Option<&str>,
+        budget: PageBudget,
+    ) -> Result<PageResult, SecretsError> {
+        store.paginate_with_budget(
+            page_binding(query),
+            ids.iter().map(|id| (*id).to_owned()).collect(),
+            token,
+            budget,
+        )
+    }
+
+    fn page_binding(query: &str) -> PageBinding {
+        PageBinding {
+            scope: Scope::new("135791357913", "us-east-1"),
+            operation: "BatchGetSecretValue".to_owned(),
+            query: query.to_owned(),
+            max_results: 1,
+        }
+    }
+
+    fn cached_page_weight(query: &str, id: &str) -> usize {
+        page_bytes(&page_binding(query), &[id.to_owned()], false).unwrap()
+    }
+
+    #[test]
+    fn pagination_preserves_tokens_and_bindings_until_fifo_eviction() {
+        let store = SecretStore::new();
+        let budget = PageBudget {
+            pages: 2,
+            bytes: usize::MAX,
+        };
+        let a = page(&store, "query", &["first", "a"], None, budget)
+            .unwrap()
+            .next_token
+            .unwrap();
+        let b = page(&store, "query", &["first", "b"], None, budget)
+            .unwrap()
+            .next_token
+            .unwrap();
+        for _ in 0..2 {
+            let saved = page(&store, "query", &[], Some(&a), budget).unwrap();
+            assert_eq!(saved.ids, ["a"]);
+            assert!(saved.next_token.is_none());
+        }
+        assert!(matches!(
+            page(&store, "changed", &[], Some(&a), budget),
+            Err(SecretsError::InvalidNextToken)
+        ));
+        assert!(matches!(
+            store.paginate_with_budget(
+                PageBinding {
+                    scope: Scope::new("246802468024", "us-east-1"),
+                    ..page_binding("query")
+                },
+                vec![],
+                Some(&a),
+                budget,
+            ),
+            Err(SecretsError::InvalidNextToken)
+        ));
+        assert!(matches!(
+            store.paginate_with_budget(
+                PageBinding {
+                    operation: "ListSecrets".to_owned(),
+                    ..page_binding("query")
+                },
+                vec![],
+                Some(&a),
+                budget,
+            ),
+            Err(SecretsError::InvalidNextToken)
+        ));
+        let c = page(&store, "query", &["first", "c"], None, budget)
+            .unwrap()
+            .next_token
+            .unwrap();
+        assert!(matches!(
+            page(&store, "query", &[], Some(&a), budget),
+            Err(SecretsError::InvalidNextToken)
+        ));
+        assert_eq!(
+            page(&store, "query", &[], Some(&b), budget).unwrap().ids,
+            ["b"]
+        );
+        assert_eq!(
+            page(&store, "query", &[], Some(&c), budget).unwrap().ids,
+            ["c"]
+        );
+        let cache = store.pages.lock().unwrap();
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.order.len(), 2);
+        assert_eq!(
+            cache.bytes,
+            cache
+                .entries
+                .values()
+                .map(|page| page.accounted_bytes)
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn pagination_byte_capacity_evicts_and_oversized_chains_have_no_effect() {
+        let store = SecretStore::new();
+        let weight = cached_page_weight("query", "a");
+        let budget = PageBudget {
+            pages: 8,
+            bytes: weight,
+        };
+        let a = page(&store, "query", &["first", "a"], None, budget)
+            .unwrap()
+            .next_token
+            .unwrap();
+        let b = page(&store, "query", &["first", "b"], None, budget)
+            .unwrap()
+            .next_token
+            .unwrap();
+        assert!(matches!(
+            page(&store, "query", &[], Some(&a), budget),
+            Err(SecretsError::InvalidNextToken)
+        ));
+        let oversized = "x".repeat(weight);
+        assert!(matches!(
+            page(&store, "query", &["first", &oversized], None, budget),
+            Err(SecretsError::PaginationCapacity)
+        ));
+        let page_budget = PageBudget {
+            pages: 1,
+            bytes: weight * 8,
+        };
+        assert!(matches!(
+            page(&store, "query", &["first", "a", "b"], None, page_budget),
+            Err(SecretsError::PaginationCapacity)
+        ));
+        assert_eq!(
+            page(&store, "query", &[], Some(&b), budget).unwrap().ids,
+            ["b"]
+        );
+        let cache = store.pages.lock().unwrap();
+        assert_eq!(cache.bytes, weight);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.order.len(), 1);
+    }
+
+    #[test]
+    fn pagination_concurrent_starts_share_one_aggregate_budget() {
+        let store = Arc::new(SecretStore::new());
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let weight = cached_page_weight("query", "a");
+        let budget = PageBudget {
+            pages: 2,
+            bytes: weight * 2,
+        };
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let store = store.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    page(&store, "query", &["first", "a"], None, budget).unwrap()
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let cache = store.pages.lock().unwrap();
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.order.len(), 2);
+        assert_eq!(cache.bytes, weight * 2);
     }
 }

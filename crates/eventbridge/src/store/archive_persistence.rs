@@ -316,7 +316,7 @@ impl EbStore {
         region: &str,
         name: &str,
         ordinal: usize,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<ArchivedEvent>, String> {
         let Some(db) = &self.persistence else {
             return Ok(None);
         };
@@ -330,10 +330,10 @@ impl EbStore {
             ).optional().map_err(|error| error.to_string())?;
             payload.map(|payload| {
                 let mut event = match serde_json::from_slice::<ArchivedEvent>(&payload) {
-                    Ok(archived) => archived.event,
-                    Err(_) => serde_json::from_slice::<Value>(&payload).map_err(|error| error.to_string())?,
+                    Ok(archived) => archived,
+                    Err(_) => ArchivedEvent { forwarded: None, event: serde_json::from_slice::<Value>(&payload).map_err(|error| error.to_string())?, time: OffsetDateTime::UNIX_EPOCH },
                 };
-                event["replay-name"] = Value::String(name);
+                event.event["replay-name"] = Value::String(name);
                 Ok(event)
             }).transpose()
         }).await.map_err(|error| error.to_string())?

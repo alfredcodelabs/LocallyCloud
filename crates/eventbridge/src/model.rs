@@ -75,6 +75,8 @@ pub struct EventBus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchivedEvent {
+    #[serde(default)]
+    pub forwarded: Option<bool>,
     pub event: Value,
     pub time: OffsetDateTime,
 }

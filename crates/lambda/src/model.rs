@@ -1340,7 +1340,6 @@ impl LayerVersion {
             "Content": {
                 "CodeSha256": self.code_sha256,
                 "CodeSize": self.code_size,
-                "Location": format!("{}/code", self.version_arn(region, account_id, name)),
             },
             "LayerArn": layer_arn(region, account_id, name),
             "LayerVersionArn": self.version_arn(region, account_id, name),

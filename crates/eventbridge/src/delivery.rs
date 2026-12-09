@@ -26,6 +26,9 @@ pub struct DeliveryFailure;
 pub(crate) const UNSCALED_RETRY_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
 /// Longest retry backoff, in retry-clock seconds.
 const MAX_BACKOFF_RETRY_SECONDS: u32 = 3600;
+pub(crate) const EVENT_BUS_FORWARDING_HEADER: &str = "x-locallycloud-eventbridge-forwarding";
+pub(crate) const FORWARDED_EVENT_FIELD: &str = "LocallyCloudForwardedEvent";
+const MAX_EVENT_BUS_RESPONSE_BYTES: usize = 64 * 1024;
 /// Fixed backoff for deliveries without a retry clock (internal re-dispatch).
 const UNCLOCKED_BACKOFF_INITIAL: std::time::Duration = std::time::Duration::from_millis(25);
 const UNCLOCKED_BACKOFF_MAXIMUM: std::time::Duration = std::time::Duration::from_millis(800);
@@ -107,7 +110,7 @@ pub(crate) fn authorize_role_execution(
         resource: resource.into(),
     };
     match action {
-        "lambda:InvokeFunction" | "sqs:SendMessage" => {
+        "lambda:InvokeFunction" | "sqs:SendMessage" | "events:PutEvents" => {
             evaluator.authorize_service_role_trust(request)
         }
         _ => evaluator.authorize_service_role_execution(request),
@@ -322,6 +325,13 @@ pub async fn deliver(
         Err(())
     } else {
         match target_call(request, region, account, InvocationMode::AsyncTarget) {
+            Ok(call) if arn_service(&request.arn) == Some("events") => {
+                let delivery = deliver_event_bus(&engine, registry, request, region, account, call);
+                tokio::time::timeout(remaining_age_or_max(request), delivery)
+                    .await
+                    .map_err(|_| ())
+                    .and_then(|result| result)
+            }
             Ok(call) => {
                 let policy = delivery_policy(request);
                 let delivery = engine.deliver_async_checked_with_backoff(
@@ -450,6 +460,73 @@ pub async fn deliver_sync(
         .await
         .map_err(|_| DeliveryFailure)?;
     sync_output(request, &bytes).map_err(|_| DeliveryFailure)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EventBusOutcome {
+    Delivered,
+    Retry,
+    Rejected,
+}
+
+fn event_bus_outcome(status: u16, bytes: &[u8]) -> EventBusOutcome {
+    if status == 429 || (500..600).contains(&status) {
+        return EventBusOutcome::Retry;
+    }
+    if !(200..300).contains(&status) {
+        return EventBusOutcome::Rejected;
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(bytes) else {
+        return EventBusOutcome::Rejected;
+    };
+    if body.get("FailedEntryCount").and_then(Value::as_u64) == Some(0) {
+        return EventBusOutcome::Delivered;
+    }
+    match body
+        .get("Entries")
+        .and_then(Value::as_array)
+        .and_then(|entries| entries.first())
+        .and_then(|entry| entry.get("ErrorCode"))
+        .and_then(Value::as_str)
+    {
+        Some("InternalFailure" | "ThrottlingException") => EventBusOutcome::Retry,
+        _ => EventBusOutcome::Rejected,
+    }
+}
+
+async fn deliver_event_bus(
+    engine: &DeliveryEngine,
+    registry: &ServiceRegistry,
+    request: &DeliveryRequest,
+    region: &str,
+    account: &str,
+    initial: CrossServiceCall,
+) -> Result<(), ()> {
+    let mut call = Some(initial);
+    let attempts = request.retry.maximum_attempts.saturating_add(1);
+    for attempt in 0..attempts {
+        if !authorize_target(registry, request, InvocationMode::AsyncTarget, account) {
+            return Err(());
+        }
+        let next = match call.take() {
+            Some(call) => call,
+            None => target_call(request, region, account, InvocationMode::AsyncTarget)?,
+        };
+        let response = engine.deliver_sync(next).await;
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body(), MAX_EVENT_BUS_RESPONSE_BYTES)
+            .await
+            .map_err(|_| ())?;
+        match event_bus_outcome(status, &bytes) {
+            EventBusOutcome::Delivered => return Ok(()),
+            EventBusOutcome::Rejected => return Err(()),
+            EventBusOutcome::Retry if attempt + 1 < attempts => {
+                tokio::time::sleep(retry_backoff(request).delay(attempt + 1)).await
+            }
+            EventBusOutcome::Retry => return Err(()),
+        }
+    }
+    Err(())
 }
 
 fn sync_output(request: &DeliveryRequest, bytes: &[u8]) -> Result<Value, ()> {
@@ -605,16 +682,41 @@ fn target_call(
             )?
         }
         "events" => {
-            if parts.get(3).copied() != Some(region) || parts.get(4).copied() != Some(account) {
+            if parts.get(3).copied() != Some(region)
+                || (request.source_service != "events" && parts.get(4).copied() != Some(account))
+            {
                 return Err(());
             }
-            let bus = resource.strip_prefix("event-bus/").ok_or(())?;
-            json_call(
+            resource.strip_prefix("event-bus/").ok_or(())?;
+            let mut body = json!({"Entries": [event_bus_entry(request, &request.arn)?]});
+            if request.source_service == "events" {
+                if request.source_arn.is_none()
+                    || (parts.get(4).copied() != Some(account) && request.role_arn.is_none())
+                {
+                    return Err(());
+                }
+                body[FORWARDED_EVENT_FIELD] =
+                    serde_json::from_str::<Value>(&request.payload).map_err(|_| ())?;
+            }
+            let (method, uri, mut headers, body, service) = json_call(
                 "AWSEvents.PutEvents",
-                json!({"Entries": [event_bus_entry(request, bus)?]}),
+                body,
                 "application/x-amz-json-1.1",
                 "events",
-            )?
+            )?;
+            if request.source_service == "events" {
+                headers.insert(EVENT_BUS_FORWARDING_HEADER, HeaderValue::from_static("1"));
+                headers.insert(
+                    "x-locallycloud-source-arn",
+                    HeaderValue::from_str(request.source_arn.as_deref().ok_or(())?)
+                        .map_err(|_| ())?,
+                );
+                headers.insert(
+                    "x-locallycloud-source-account",
+                    HeaderValue::from_str(account).map_err(|_| ())?,
+                );
+            }
+            (method, uri, headers, body, service)
         }
         _ => return Err(()),
     };
@@ -774,6 +876,24 @@ fn percent(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn event_bus_entry_errors_are_not_http_successes() {
+        assert_eq!(
+            event_bus_outcome(200, br#"{"FailedEntryCount":0}"#),
+            EventBusOutcome::Delivered
+        );
+        for (code, expected) in [
+            ("AccessDeniedException", EventBusOutcome::Rejected),
+            ("NotAuthorizedForSourceException", EventBusOutcome::Rejected),
+            ("InternalFailure", EventBusOutcome::Retry),
+            ("ThrottlingException", EventBusOutcome::Retry),
+        ] {
+            let body = json!({"FailedEntryCount":1,"Entries":[{"ErrorCode":code}]}).to_string();
+            assert_eq!(event_bus_outcome(200, body.as_bytes()), expected);
+        }
+        assert_eq!(event_bus_outcome(503, b""), EventBusOutcome::Retry);
+        assert_eq!(event_bus_outcome(200, b"{}"), EventBusOutcome::Rejected);
+    }
 
     fn request(arn: &str, payload: Value) -> DeliveryRequest {
         DeliveryRequest {
@@ -976,10 +1096,12 @@ mod tests {
             "time": "2024-01-02T03:04:05Z",
             "id": "ignored"
         });
-        let request = request(
+        let mut request = request(
             "arn:aws:events:us-east-1:000000000000:event-bus/downstream",
-            envelope,
+            envelope.clone(),
         );
+        request.source_arn = Some("arn:aws:events:us-east-1:000000000000:rule/upstream".into());
+        request.role_arn = Some("arn:aws:iam::000000000000:role/events".into());
         let call = target_call(
             &request,
             "us-east-1",
@@ -989,6 +1111,9 @@ mod tests {
         .unwrap();
         let body: Value = serde_json::from_slice(&call.body).unwrap();
         let entry = &body["Entries"][0];
+        assert_eq!(body[FORWARDED_EVENT_FIELD], envelope);
+        assert_eq!(entry["EventBusName"], request.arn);
+        assert_eq!(call.headers[EVENT_BUS_FORWARDING_HEADER], "1");
         assert_eq!(entry["Source"], "app.orders");
         assert_eq!(entry["DetailType"], "Created");
         assert_eq!(
