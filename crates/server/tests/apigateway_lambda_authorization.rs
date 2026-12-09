@@ -30,6 +30,7 @@ struct Recorded {
     source: String,
     principal: String,
     status: u16,
+    event: Value,
 }
 struct RecordLambda {
     inner: Arc<dyn NativeHandler>,
@@ -50,11 +51,13 @@ impl NativeHandler for RecordLambda {
             .to_str()
             .unwrap()
             .to_owned();
+        let event = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
         let response = self.inner.handle(request).await;
         self.records.lock().unwrap().push(Recorded {
             source,
             principal,
             status: response.status().as_u16(),
+            event,
         });
         response
     }
@@ -332,6 +335,30 @@ impl Fixture {
         );
         self.gateway.handle(request).await
     }
+    /// An HTTP API call that carries no `Authorization` header.
+    async fn invoke_anonymous(&self, api: &str) -> u16 {
+        let mut request = request(
+            Method::GET,
+            &format!("/execute-api/{api}/prod/"),
+            Value::Null,
+        );
+        request.headers.remove(http::header::AUTHORIZATION);
+        request.headers.insert(
+            http::header::HOST,
+            "fixture.execute-api.localhost".parse().unwrap(),
+        );
+        request.headers.insert("x-probe", "1".parse().unwrap());
+        self.gateway.handle(request).await.status().as_u16()
+    }
+    fn calls_from(&self, source: &str) -> Vec<Value> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.source == source)
+            .map(|record| record.event.clone())
+            .collect()
+    }
     fn last(&self, source: &str, status: u16, principal: &str) {
         let records = self.records.lock().unwrap();
         let record = records.last().expect("Lambda boundary was reached");
@@ -509,6 +536,75 @@ async fn rest_and_http_authorizers_use_the_authorizer_source_arn() {
         fixture.invoke(&api, rest).await;
         fixture.last(&source, 501, "apigateway.amazonaws.com");
     }
+}
+
+#[tokio::test]
+async fn http_request_authorizer_without_identity_sources_runs_on_every_request() {
+    for sources in [Some(json!([])), None] {
+        authorizer_without_identity_sources(sources).await;
+    }
+}
+
+async fn authorizer_without_identity_sources(sources: Option<Value>) {
+    let fixture = Fixture::new().await;
+    let api = fixture.api(false, None).await;
+    let uri = format!(
+        "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/{FUNCTION}/invocations"
+    );
+    let mut body = json!({
+        "name":"open","authorizerType":"REQUEST","authorizerUri":uri,
+        "authorizerPayloadFormatVersion":"2.0","enableSimpleResponses":true,"authorizerResultTtlInSeconds":0
+    });
+    if let Some(sources) = sources {
+        body["identitySource"] = sources;
+    }
+    let authorizer = ok(
+        &fixture.gateway,
+        Method::POST,
+        &format!("/v2/apis/{api}/authorizers"),
+        body,
+    )
+    .await;
+    let authorizer_id = authorizer["authorizerId"].as_str().unwrap();
+    let routes = ok(
+        &fixture.gateway,
+        Method::GET,
+        &format!("/v2/apis/{api}/routes"),
+        Value::Null,
+    )
+    .await;
+    let route = routes["items"][0]["routeId"].as_str().unwrap();
+    ok(
+        &fixture.gateway,
+        Method::PATCH,
+        &format!("/v2/apis/{api}/routes/{route}"),
+        json!({"authorizationType":"CUSTOM","authorizerId":authorizer_id}),
+    )
+    .await;
+    let source =
+        format!("arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/authorizers/{authorizer_id}");
+
+    // The control-plane-only function fails, so its answer, not a 401 pre-check, decides.
+    assert_ne!(fixture.invoke_anonymous(&api).await, 401);
+    assert_ne!(fixture.invoke_anonymous(&api).await, 401);
+    let events = fixture.calls_from(&source);
+    assert_eq!(events.len(), 2, "no identity sources means no cache");
+    assert!(events[0]["identitySource"].is_null(), "{}", events[0]);
+    assert_eq!(events[0]["headers"]["x-probe"], "1");
+
+    ok(
+        &fixture.gateway,
+        Method::PATCH,
+        &format!("/v2/apis/{api}/authorizers/{authorizer_id}"),
+        json!({"identitySource":["$request.header.Authorization"]}),
+    )
+    .await;
+    assert_eq!(fixture.invoke_anonymous(&api).await, 401);
+    assert_eq!(
+        fixture.calls_from(&source).len(),
+        2,
+        "a missing identity source answers 401 without invoking the authorizer"
+    );
 }
 
 #[tokio::test]

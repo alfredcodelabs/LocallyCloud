@@ -3827,6 +3827,81 @@ mod tests {
         assert_eq!(observed["authorizationScopes"], json!([]));
     }
 
+    #[tokio::test]
+    async fn http_identity_sources_are_optional_only_for_uncached_request_authorizers() {
+        let h = test_handler(std::sync::Weak::new());
+        let (_, api) = call(
+            &h,
+            Method::POST,
+            "/v2/apis",
+            json!({"name":"sources","protocolType":"HTTP"}),
+        )
+        .await;
+        let path = format!("/v2/apis/{}/authorizers", api["apiId"].as_str().unwrap());
+        let request = |ttl: Option<u64>, sources: Option<Value>| {
+            let mut body = json!({"name":"auth","authorizerType":"REQUEST",
+                "authorizerUri":"arn:aws:lambda:us-east-1:000000000000:function:auth",
+                "authorizerPayloadFormatVersion":"2.0","enableSimpleResponses":true});
+            if let Some(ttl) = ttl {
+                body["authorizerResultTtlInSeconds"] = json!(ttl);
+            }
+            if let Some(sources) = sources {
+                body["identitySource"] = sources;
+            }
+            body
+        };
+        let jwt = json!({"name":"jwt","authorizerType":"JWT","identitySource":[],
+            "jwtConfiguration":{"issuer":"https://issuer","audience":["aud"]}});
+        for (body, expected) in [
+            (request(Some(0), Some(json!([]))), 201),
+            (request(Some(0), None), 201),
+            (
+                request(Some(0), Some(json!("$request.header.Authorization"))),
+                400,
+            ),
+            (request(Some(0), Some(json!([1]))), 400),
+            (request(Some(300), Some(json!([]))), 400),
+            (request(None, Some(json!([]))), 400),
+            (jwt, 400),
+        ] {
+            let (status, created) = call(&h, Method::POST, &path, body.clone()).await;
+            assert_eq!(status, expected, "{body}: {created}");
+        }
+        let (_, created) = call(&h, Method::POST, &path, request(Some(0), None)).await;
+        assert!(created.get("identitySource").is_none(), "{created}");
+        let (_, cached) = call(&h, Method::POST, &path, request(None, None)).await;
+        assert_eq!(
+            cached["identitySource"],
+            json!(["$request.header.Authorization"])
+        );
+
+        let id = cached["authorizerId"].as_str().unwrap();
+        let item = format!("{path}/{id}");
+        let (status, _) = call(&h, Method::PATCH, &item, json!({"identitySource":[]})).await;
+        assert_eq!(
+            status, 400,
+            "a cached authorizer keeps its identity sources"
+        );
+        let (status, _) = call(
+            &h,
+            Method::PATCH,
+            &item,
+            json!({"authorizerResultTtlInSeconds":0}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, updated) = call(&h, Method::PATCH, &item, json!({"identitySource":[]})).await;
+        assert_eq!((status, &updated["identitySource"]), (200, &json!([])));
+        let (status, _) = call(
+            &h,
+            Method::PATCH,
+            &item,
+            json!({"authorizerResultTtlInSeconds":60}),
+        )
+        .await;
+        assert_eq!(status, 400, "caching needs identity sources as its key");
+    }
+
     mod websocket_management_tests {
         include!("service/websocket_management_tests.rs");
     }

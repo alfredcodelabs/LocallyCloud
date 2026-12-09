@@ -6,6 +6,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::error::ApiGwError;
+use crate::execute::DEFAULT_AUTHORIZER_TTL_SECONDS;
 use crate::integration_timeout::IntegrationTimeout;
 use crate::logging::{http_stage_logging, preflight};
 use crate::store::{gen_id, ApiV2Record};
@@ -998,7 +999,19 @@ pub async fn delete_stage(ctx: &Ctx<'_>, api_id: &str, stage_name: &str) -> Out 
 
 // ============================ Authorizers ======================================
 
-fn validate_authorizer(value: &Value) -> Result<(), ApiGwError> {
+/// HTTP API Lambda authorizers without caching may omit identity sources and then run on
+/// every request; with caching the sources are the cache key, so they are required.
+fn identity_source_required(value: &Value, protocol: &str) -> bool {
+    let uncached_request = value.get("authorizerType").and_then(Value::as_str) == Some("REQUEST")
+        && value
+            .get("authorizerResultTtlInSeconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_AUTHORIZER_TTL_SECONDS)
+            == 0;
+    protocol == "WEBSOCKET" || !uncached_request
+}
+
+fn validate_authorizer(value: &Value, protocol: &str) -> Result<(), ApiGwError> {
     let authorizer_type = req_str(value, "authorizerType")?;
     if !matches!(authorizer_type, "JWT" | "REQUEST") {
         return Err(ApiGwError::BadRequest(format!(
@@ -1006,17 +1019,21 @@ fn validate_authorizer(value: &Value) -> Result<(), ApiGwError> {
         )));
     }
     req_str(value, "name")?;
-    let identity_source = value
-        .get("identitySource")
-        .ok_or_else(|| ApiGwError::BadRequest("identitySource must be a non-empty list".into()))?;
-    if !identity_source
-        .as_array()
-        .map(|values| !values.is_empty() && values.iter().all(Value::is_string))
-        .unwrap_or(false)
-    {
-        return Err(ApiGwError::BadRequest(
-            "identitySource must be a non-empty list of strings".into(),
-        ));
+    let required = identity_source_required(value, protocol);
+    match value.get("identitySource") {
+        None if !required => {}
+        Some(Value::Array(values))
+            if values.iter().all(Value::is_string) && !(required && values.is_empty()) => {}
+        _ if required => {
+            return Err(ApiGwError::BadRequest(
+                "identitySource must be a non-empty list of strings".into(),
+            ))
+        }
+        _ => {
+            return Err(ApiGwError::BadRequest(
+                "identitySource must be a list of strings".into(),
+            ))
+        }
     }
     if authorizer_type == "JWT" {
         let config = value.get("jwtConfiguration").ok_or_else(|| {
@@ -1076,12 +1093,12 @@ fn authorizer_value(body: &Value, id: String) -> Value {
         "authorizerId": id,
         "name": body.get("name").cloned().unwrap_or(Value::Null),
         "authorizerType": body.get("authorizerType").cloned().unwrap_or(Value::Null),
-        "identitySource": body.get("identitySource").cloned().unwrap_or(json!(["$request.header.Authorization"])),
     });
     copy_fields(
         &mut authorizer,
         body,
         &[
+            "identitySource",
             "authorizerCredentialsArn",
             "authorizerPayloadFormatVersion",
             "authorizerResultTtlInSeconds",
@@ -1095,13 +1112,15 @@ fn authorizer_value(body: &Value, id: String) -> Value {
 }
 
 pub async fn create_authorizer(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
-    let mut candidate = body.clone();
-    if candidate.get("identitySource").is_none() {
-        candidate["identitySource"] = json!(["$request.header.Authorization"]);
-    }
-    validate_authorizer(&candidate)?;
     let record = api(ctx, api_id).await?;
     let mut guard = record.write().await;
+    let mut candidate = body.clone();
+    if candidate.get("identitySource").is_none()
+        && identity_source_required(&candidate, protocol(&guard))
+    {
+        candidate["identitySource"] = json!(["$request.header.Authorization"]);
+    }
+    validate_authorizer(&candidate, protocol(&guard))?;
     if protocol(&guard) == "WEBSOCKET"
         && candidate.get("authorizerType").and_then(Value::as_str) != Some("REQUEST")
     {
@@ -1167,7 +1186,7 @@ pub async fn update_authorizer(
             "name",
         ],
     );
-    validate_authorizer(&candidate)?;
+    validate_authorizer(&candidate, protocol(&guard))?;
     if protocol(&guard) == "WEBSOCKET"
         && candidate.get("authorizerType").and_then(Value::as_str) != Some("REQUEST")
     {

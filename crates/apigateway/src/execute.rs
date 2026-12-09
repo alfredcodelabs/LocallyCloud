@@ -39,6 +39,9 @@ use crate::store::{cache_now_secs as now_secs, ApiGwStore};
 use crate::vtl::{ContextBinding, InputBinding, UtilBinding, VtlContext, VtlEngine, VtlError};
 use crate::xray::{CallOutcome, Sampler, StageTrace, TracedStage};
 
+/// AWS default for `authorizerResultTtlInSeconds` when an authorizer omits it.
+pub(crate) const DEFAULT_AUTHORIZER_TTL_SECONDS: u64 = 300;
+
 #[derive(Clone)]
 pub struct ExecuteCtx<'a> {
     pub store: &'a ApiGwStore,
@@ -1642,7 +1645,7 @@ fn jwt_config(authorizer: &Value) -> Option<JwtConfig> {
 }
 
 fn identity_token(authorizer: &Value, headers: &HeaderMap) -> Option<String> {
-    identity_values(authorizer, None, headers, &BTreeMap::new())
+    identity_values(ApiKind::Http, authorizer, None, headers, &BTreeMap::new())
         .into_iter()
         .next()
         .filter(|value| !value.is_empty())
@@ -1756,8 +1759,8 @@ async fn lambda_authorize(
     resource_decision: ResourcePolicyDecision,
 ) -> Result<AuthContext, u16> {
     let query = query_map(uri.query().unwrap_or(""));
-    let identities = identity_values(authorizer, Some(&query), headers, path_params);
-    if identities.is_empty() || identities.iter().any(String::is_empty) {
+    let identities = identity_values(kind, authorizer, Some(&query), headers, path_params);
+    if (kind == ApiKind::Rest && identities.is_empty()) || identities.iter().any(String::is_empty) {
         return Err(401);
     }
     let method_arn = format!(
@@ -1771,10 +1774,11 @@ async fn lambda_authorize(
         method_arn,
         identities.join("\u{1f}")
     );
+    // Validation only admits authorizers without identity sources when their TTL is 0.
     let ttl = authorizer
         .get("authorizerResultTtlInSeconds")
         .and_then(Value::as_u64)
-        .unwrap_or(300);
+        .unwrap_or(DEFAULT_AUTHORIZER_TTL_SECONDS);
     if ttl > 0 {
         let cached = ctx
             .store
@@ -1852,7 +1856,11 @@ async fn lambda_authorize(
         event["requestContext"]["routeKey"] = Value::String(route_key);
         event["routeArn"] = Value::String(method_arn.clone());
         event["methodArn"] = Value::String(method_arn.clone());
-        event["identitySource"] = json!(identities);
+        event["identitySource"] = if identities.is_empty() {
+            Value::Null
+        } else {
+            json!(identities)
+        };
         event
     };
     let function = authorizer
@@ -1963,16 +1971,20 @@ fn interpret_authorizer(
     })
 }
 
+/// REST API authorizers default to the `Authorization` header; on HTTP API a missing
+/// `identitySource` means the authorizer has no identity sources.
 fn identity_values(
+    kind: ApiKind,
     authorizer: &Value,
     query: Option<&BTreeMap<String, String>>,
     headers: &HeaderMap,
     path: &BTreeMap<String, String>,
 ) -> Vec<String> {
-    let sources: Vec<&str> = match authorizer.get("identitySource") {
-        Some(Value::Array(values)) => values.iter().filter_map(Value::as_str).collect(),
-        Some(Value::String(value)) => value.split(',').map(str::trim).collect(),
-        _ => vec!["method.request.header.Authorization"],
+    let sources: Vec<&str> = match (authorizer.get("identitySource"), kind) {
+        (Some(Value::Array(values)), _) => values.iter().filter_map(Value::as_str).collect(),
+        (Some(Value::String(value)), _) => value.split(',').map(str::trim).collect(),
+        (_, ApiKind::Rest) => vec!["method.request.header.Authorization"],
+        (_, ApiKind::Http) => Vec::new(),
     };
     sources
         .into_iter()

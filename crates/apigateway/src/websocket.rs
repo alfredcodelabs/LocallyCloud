@@ -23,6 +23,7 @@ use locallycloud_core::registry::ServiceRegistry;
 
 use crate::auth::policy_allows;
 use crate::error::ApiGwError;
+use crate::execute::DEFAULT_AUTHORIZER_TTL_SECONDS;
 use crate::integration_timeout;
 use crate::proxy_event::percent_decode;
 use crate::store::{ApiGwStore, ApiV2DeploymentSnapshot};
@@ -512,7 +513,7 @@ async fn authorize_connect(
     let ttl = authorizer
         .get("authorizerResultTtlInSeconds")
         .and_then(Value::as_u64)
-        .unwrap_or(300);
+        .unwrap_or(DEFAULT_AUTHORIZER_TTL_SECONDS);
     let cache_key = format!(
         "ws:{authorizer_id}:{route_arn}:{}",
         identities.join("\u{1f}")
