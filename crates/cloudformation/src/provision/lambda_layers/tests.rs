@@ -113,7 +113,7 @@ async fn native_layers_use_versioned_artifacts_and_deferred_replacement() {
     let (registry, p, artifact_version, original) = fixture().await;
     let props = json!({"LayerName":"shared", "Content":{"S3Bucket":BUCKET,
         "S3Key":"layers/shared.zip", "S3ObjectVersion":artifact_version},
-        "CompatibleRuntimes":["python3.12"], "CompatibleArchitectures":["x86_64"], "Description":"original"});
+        "CompatibleRuntimes":["python3.12"], "CompatibleArchitectures":["x86_64"], "Description":"original", "LicenseInfo":"MIT"});
     let first = p.provision("Layer", "stack", LAYER, &props).await.unwrap();
     assert_eq!(first.attributes["LayerVersionArn"], first.ref_value);
     let original_path = version_path("shared", 1);
@@ -124,8 +124,9 @@ async fn native_layers_use_versioned_artifacts_and_deferred_replacement() {
         base64::engine::general_purpose::STANDARD.encode(Sha256::digest(original))
     );
     assert_eq!(body["Description"], "original");
+    assert_eq!(body["LicenseInfo"], "MIT");
     let mut changed = props.clone();
-    changed["Description"] = json!("replacement");
+    changed["LicenseInfo"] = json!("Apache-2.0");
     let second = p
         .update(
             "Layer",
@@ -139,6 +140,21 @@ async fn native_layers_use_versioned_artifacts_and_deferred_replacement() {
         .unwrap();
     assert_ne!(first.ref_value, second.ref_value);
     assert!(second.ref_value.ends_with(":2"));
+    let (status, body) = lambda(
+        &registry,
+        Method::GET,
+        &version_path("shared", 2),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["LicenseInfo"], "Apache-2.0");
+    assert_eq!(
+        lambda(&registry, Method::GET, &original_path, Value::Null)
+            .await
+            .1["LicenseInfo"],
+        "MIT"
+    );
     assert_eq!(
         lambda(&registry, Method::GET, &original_path, Value::Null)
             .await
@@ -273,7 +289,8 @@ async fn properties_are_validated_before_native_layer_mutation() {
     for (field, value) in [
         ("CompatibleRuntimes", json!([true])),
         ("CompatibleArchitectures", json!(["unsupported"])),
-        ("LicenseInfo", json!("MIT")),
+        ("LicenseInfo", json!("x".repeat(LICENSE_INFO_MAX_CHARS + 1))),
+        ("LicenseInfo", json!(123)),
         ("Description", json!("x".repeat(DESCRIPTION_MAX + 1))),
         ("Unexpected", json!(true)),
     ] {
@@ -297,14 +314,29 @@ async fn properties_are_validated_before_native_layer_mutation() {
     );
     let raw = json!({"LayerVersionArn":{"Ref":"Layer"}, "Principal":"*", "OrganizationId":{"Ref":"Org"}, "Action":"lambda:GetLayerVersion"});
     validate_lambda_layer_properties("Permission", PERMISSION, &raw).unwrap();
+    let raw_license = json!({"Content":{"S3Bucket":BUCKET,"S3Key":"layers/shared.zip"},"LicenseInfo":{"Ref":"License"}});
+    validate_lambda_layer_properties("Layer", LAYER, &raw_license).unwrap();
+    let mut invalid_before_s3 = good.clone();
+    invalid_before_s3["Content"]["S3Key"] = json!("missing.zip");
+    invalid_before_s3["LicenseInfo"] = json!("x".repeat(LICENSE_INFO_MAX_CHARS + 1));
     assert!(matches!(
-        p.provision(
-            "Bad",
-            "stack",
-            LAYER,
-            &json!({"Content":{"S3Bucket":BUCKET,"S3Key":"layers/shared.zip"},"LicenseInfo":"MIT"})
-        )
-        .await,
-        Err(CfnError::Unsupported(_))
+        p.provision("Bad", "stack", LAYER, &invalid_before_s3).await,
+        Err(CfnError::Validation(_))
     ));
+    let mut boundary = good;
+    boundary["LayerName"] = json!("license-boundary");
+    let license = "é".repeat(LICENSE_INFO_MAX_CHARS);
+    boundary["LicenseInfo"] = json!(license);
+    p.provision("Boundary", "stack", LAYER, &boundary)
+        .await
+        .unwrap();
+    let (status, body) = lambda(
+        &registry,
+        Method::GET,
+        &version_path("license-boundary", 1),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["LicenseInfo"], license);
 }

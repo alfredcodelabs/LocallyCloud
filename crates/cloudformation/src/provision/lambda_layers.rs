@@ -8,6 +8,7 @@ const LAYER: &str = "AWS::Lambda::LayerVersion";
 const PERMISSION: &str = "AWS::Lambda::LayerVersionPermission";
 const NAME_MAX: usize = 140;
 const DESCRIPTION_MAX: usize = 256;
+const LICENSE_INFO_MAX_CHARS: usize = 512;
 const RUNTIMES_MAX: usize = 15;
 const ARCHITECTURES_MAX: usize = 2;
 const ACCOUNT_ID_LEN: usize = 12;
@@ -43,8 +44,7 @@ struct LayerProperties {
     layer_name: Option<String>,
     content: Content,
     description: Option<String>,
-    #[serde(rename = "LicenseInfo")]
-    _license_info: Option<String>,
+    license_info: Option<String>,
     compatible_architectures: Option<Vec<String>>,
     compatible_runtimes: Option<Vec<String>>,
 }
@@ -67,15 +67,7 @@ pub(crate) fn validate_lambda_layer_properties(
     match kind {
         LAYER => {
             ensure_known_properties(logical, LAYER, props, LAYER_PROPERTIES)?;
-            if props
-                .get("LicenseInfo")
-                .and_then(Value::as_str)
-                .is_some_and(|value| !value.is_empty())
-            {
-                return Err(CfnError::Unsupported(
-                    "LayerVersion LicenseInfo is not implemented".into(),
-                ));
-            }
+            validate_license_info(logical, props.get("LicenseInfo").and_then(Value::as_str))?;
             if let Some(content) = props.get("Content").filter(|content| content.is_object()) {
                 if !content.as_object().is_some_and(|fields| {
                     fields
@@ -96,6 +88,13 @@ pub(crate) fn validate_lambda_layer_properties(
 
 fn invalid(logical: &str, field: &str) -> CfnError {
     CfnError::Validation(format!("{logical} has invalid {field}"))
+}
+
+fn validate_license_info(logical: &str, license: Option<&str>) -> Result<(), CfnError> {
+    if license.is_some_and(|value| value.chars().count() > LICENSE_INFO_MAX_CHARS) {
+        return Err(invalid(logical, "LicenseInfo"));
+    }
+    Ok(())
 }
 
 fn layer_name(value: &str) -> bool {
@@ -149,6 +148,7 @@ impl Provisioner {
         validate_lambda_layer_properties(logical, LAYER, props)?;
         let parsed: LayerProperties = serde_json::from_value(props.clone())
             .map_err(|_| invalid(logical, "layer properties"))?;
+        validate_license_info(logical, parsed.license_info.as_deref())?;
         if parsed.content.bucket.is_empty()
             || parsed.content.key.is_empty()
             || parsed

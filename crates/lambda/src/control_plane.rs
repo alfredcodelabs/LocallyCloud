@@ -1493,6 +1493,7 @@ pub fn publish_layer_version(
     name: &str,
     input: &Value,
 ) -> OpResult {
+    let license_info = layer_license_info(input)?;
     let (code_sha256, code_size) = resolve_layer_code(input)?;
     let code_zip = input["Content"]["ZipFile"]
         .as_str()
@@ -1518,9 +1519,23 @@ pub fn publish_layer_version(
             code_zip,
             compatible_runtimes,
             compatible_architectures,
+            license_info,
         },
     );
     Ok((201, Some(published.to_json(region, account, name))))
+}
+
+fn layer_license_info(input: &Value) -> Result<Option<String>, LambdaError> {
+    let maximum = crate::model::MAX_LAYER_LICENSE_CHARACTERS;
+    match input.get("LicenseInfo") {
+        None => Ok(None),
+        Some(Value::String(value)) if value.chars().take(maximum + 1).count() <= maximum => {
+            Ok(Some(value.clone()))
+        }
+        _ => Err(LambdaError::InvalidParameterValue(format!(
+            "LicenseInfo must be a string with at most {maximum} characters"
+        ))),
+    }
 }
 
 /// `GetLayerVersion`.

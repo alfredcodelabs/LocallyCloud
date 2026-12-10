@@ -1295,6 +1295,8 @@ impl FunctionStore {
     }
 }
 
+pub(crate) const MAX_LAYER_LICENSE_CHARACTERS: usize = 512;
+
 /// A published layer version snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerVersion {
@@ -1308,6 +1310,8 @@ pub struct LayerVersion {
     pub code_zip: Vec<u8>,
     pub compatible_runtimes: Vec<String>,
     pub compatible_architectures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_info: Option<String>,
 }
 
 /// Build a layer ARN: `arn:aws:lambda:<region>:<account>:layer:<name>`.
@@ -1323,32 +1327,30 @@ impl LayerVersion {
 
     /// The version detail shape (no `Content`) used by list responses and as a sub-object.
     pub fn detail_json(&self, region: &str, account_id: &str, name: &str) -> serde_json::Value {
-        serde_json::json!({
+        let mut detail = serde_json::json!({
             "LayerVersionArn": self.version_arn(region, account_id, name),
             "Version": self.version,
             "Description": self.description,
             "CreatedDate": self.created_date,
             "CompatibleRuntimes": self.compatible_runtimes,
             "CompatibleArchitectures": self.compatible_architectures,
-        })
+        });
+        if let Some(license) = &self.license_info {
+            detail["LicenseInfo"] = serde_json::Value::String(license.clone());
+        }
+        detail
     }
 
     /// The full layer-version response (`PublishLayerVersion`/`GetLayerVersion`) including
     /// the `Content` block and `LayerArn`.
     pub fn to_json(&self, region: &str, account_id: &str, name: &str) -> serde_json::Value {
-        serde_json::json!({
-            "Content": {
-                "CodeSha256": self.code_sha256,
-                "CodeSize": self.code_size,
-            },
-            "LayerArn": layer_arn(region, account_id, name),
-            "LayerVersionArn": self.version_arn(region, account_id, name),
-            "Description": self.description,
-            "CreatedDate": self.created_date,
-            "Version": self.version,
-            "CompatibleRuntimes": self.compatible_runtimes,
-            "CompatibleArchitectures": self.compatible_architectures,
-        })
+        let mut full = self.detail_json(region, account_id, name);
+        full["Content"] = serde_json::json!({
+            "CodeSha256": self.code_sha256,
+            "CodeSize": self.code_size,
+        });
+        full["LayerArn"] = serde_json::Value::String(layer_arn(region, account_id, name));
+        full
     }
 }
 

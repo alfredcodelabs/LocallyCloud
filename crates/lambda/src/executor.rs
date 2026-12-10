@@ -6068,6 +6068,7 @@ mod tests {
                 code_zip: buf,
                 compatible_runtimes: Vec::new(),
                 compatible_architectures: Vec::new(),
+                license_info: None,
             },
         );
         f.layers = vec![format!(

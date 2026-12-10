@@ -1068,3 +1068,130 @@ async fn organization_layer_grants_validate_persist_and_follow_current_membershi
     drop(db);
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
+
+// License metadata is part of both full and list responses:
+// https://docs.aws.amazon.com/lambda/latest/api/API_PublishLayerVersion.html
+// https://docs.aws.amazon.com/lambda/latest/api/API_LayerVersionsListItem.html
+#[tokio::test]
+async fn layer_license_metadata_is_versioned_and_durable() {
+    let (root, db, handler) = state_fixture("lambda-layer-license").await;
+    let path = "/2018-10-31/layers/licensed/versions";
+    let published = call(
+        &handler,
+        OWNER,
+        Method::POST,
+        path,
+        json!({"Content":{"ZipFile":EMPTY_ZIP},"LicenseInfo":"MIT"}),
+    )
+    .await;
+    assert_eq!(published.0, 201);
+    assert_eq!(published.1["LicenseInfo"], "MIT");
+    for license in [
+        json!(true),
+        json!(123),
+        Value::Null,
+        json!("x".repeat(crate::model::MAX_LAYER_LICENSE_CHARACTERS + 1)),
+    ] {
+        let invalid = call(
+            &handler,
+            OWNER,
+            Method::POST,
+            path,
+            json!({"Content":{"ZipFile":EMPTY_ZIP},"LicenseInfo":license}),
+        )
+        .await;
+        assert_eq!(invalid.0, 400);
+        assert!(invalid.1["Message"].is_string());
+    }
+    let absent = call(
+        &handler,
+        OWNER,
+        Method::POST,
+        path,
+        json!({"Content":{"ZipFile":EMPTY_ZIP}}),
+    )
+    .await;
+    assert_eq!(absent.0, 201);
+    assert_eq!(absent.1["Version"], 2);
+    assert!(absent.1.get("LicenseInfo").is_none());
+    let maximum = "x".repeat(crate::model::MAX_LAYER_LICENSE_CHARACTERS);
+    for (version, license) in [(3, ""), (4, maximum.as_str())] {
+        let created = call(
+            &handler,
+            OWNER,
+            Method::POST,
+            path,
+            json!({"Content":{"ZipFile":EMPTY_ZIP},"LicenseInfo":license}),
+        )
+        .await;
+        assert_eq!(created.0, 201);
+        assert_eq!(created.1["Version"], version);
+        assert_eq!(created.1["LicenseInfo"], license);
+    }
+    let (_, versions) = call(&handler, OWNER, Method::GET, path, Value::Null).await;
+    assert_eq!(versions["LayerVersions"].as_array().unwrap().len(), 4);
+    assert_eq!(versions["LayerVersions"][0]["LicenseInfo"], maximum);
+    assert_eq!(versions["LayerVersions"][1]["LicenseInfo"], "");
+    assert!(versions["LayerVersions"][2].get("LicenseInfo").is_none());
+    assert_eq!(versions["LayerVersions"][3]["LicenseInfo"], "MIT");
+    let (_, layers) = call(
+        &handler,
+        OWNER,
+        Method::GET,
+        "/2018-10-31/layers",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        layers["Layers"][0]["LatestMatchingVersion"]["LicenseInfo"],
+        maximum
+    );
+    let key = crate::model::LayerStore::key(OWNER, REGION, "licensed");
+    let record = serde_json::to_value(handler.layers.records.get(&key).unwrap().value()).unwrap();
+    // An omitted optional license has the same persisted shape as a legacy version.
+    assert!(record["versions"]["2"].get("license_info").is_none());
+    drop(handler);
+    let restored = restore(db.clone()).await;
+    for (version, expected) in [
+        (1, Some("MIT")),
+        (2, None),
+        (3, Some("")),
+        (4, Some(maximum.as_str())),
+    ] {
+        let read = call(
+            &restored,
+            OWNER,
+            Method::GET,
+            &format!("{path}/{version}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(read.0, 200);
+        assert_eq!(read.1.get("LicenseInfo").and_then(Value::as_str), expected);
+    }
+    assert_eq!(
+        call(
+            &restored,
+            OWNER,
+            Method::DELETE,
+            &format!("{path}/1"),
+            Value::Null
+        )
+        .await
+        .0,
+        204
+    );
+    drop(restored);
+    let restored = restore(db.clone()).await;
+    let retained = restored
+        .layers
+        .get_version_for_execution(OWNER, REGION, "licensed", 1)
+        .unwrap();
+    assert_eq!(
+        retained.to_json(REGION, OWNER, "licensed")["LicenseInfo"],
+        "MIT"
+    );
+    drop(restored);
+    drop(db);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
