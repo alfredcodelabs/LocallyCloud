@@ -1655,10 +1655,10 @@ impl Elbv2Handler {
             return Err(Error::new("TooManyTargets", "Target limit exceeded"));
         }
         let changed = resolved.iter().any(|target| {
-            !group
+            group
                 .targets
                 .get(&(target.ip, target.port))
-                .is_some_and(|old| old.draining_until.is_none())
+                .is_none_or(|old| old.draining_until.is_some())
         });
         if !changed {
             return Ok(envelope("RegisterTargets", "", &req.request_id));
@@ -1674,10 +1674,10 @@ impl Elbv2Handler {
         }
         for target in resolved {
             let key = (target.ip, target.port);
-            if !group
+            if group
                 .targets
                 .get(&key)
-                .is_some_and(|t| t.draining_until.is_none())
+                .is_none_or(|t| t.draining_until.is_some())
             {
                 group.targets.insert(key, target);
             }

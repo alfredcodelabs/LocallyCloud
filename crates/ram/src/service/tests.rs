@@ -883,11 +883,11 @@ async fn parameter_share_lifecycle_catalog_and_incarnation_follow_explicit_owner
         grant.organization_id,
         fixture.directory.members.read().unwrap()[OWNER].organization_id
     );
-    assert!(!fixture
+    assert!(fixture
         .handler
         .parameter_grant(&parameter_resource(), OWNER, OUTSIDER, "incarnation-one")
         .unwrap()
-        .is_some());
+        .is_none());
     assert!(
         !fixture
             .handler
@@ -972,11 +972,11 @@ async fn parameter_share_lifecycle_catalog_and_incarnation_follow_explicit_owner
         .is_some());
     *parameters.generation.write().unwrap() = "incarnation-two".into();
     assert!(
-        !fixture
+        fixture
             .handler
             .parameter_grant(&parameter_resource(), OWNER, PARTICIPANT, "incarnation-two")
             .unwrap()
-            .is_some(),
+            .is_none(),
         "recreated parameter is not reshared implicitly"
     );
     let stale = fixture
@@ -1003,11 +1003,11 @@ async fn parameter_share_lifecycle_catalog_and_incarnation_follow_explicit_owner
         .parameter_grant(&parameter_resource(), OWNER, PARTICIPANT, "incarnation-two")
         .unwrap()
         .is_some());
-    assert!(!fixture
+    assert!(fixture
         .handler
         .parameter_grant(&parameter_resource(), OWNER, PARTICIPANT, "incarnation-one")
         .unwrap()
-        .is_some());
+        .is_none());
     assert_eq!(
         fixture
             .call(
@@ -1019,11 +1019,11 @@ async fn parameter_share_lifecycle_catalog_and_incarnation_follow_explicit_owner
             .0,
         200
     );
-    assert!(!fixture
+    assert!(fixture
         .handler
         .parameter_grant(&parameter_resource(), OWNER, PARTICIPANT, "incarnation-two")
         .unwrap()
-        .is_some());
+        .is_none());
     assert_eq!(
         fixture
             .call(
@@ -1041,11 +1041,11 @@ async fn parameter_share_lifecycle_catalog_and_incarnation_follow_explicit_owner
         .unwrap()
         .is_some());
     fixture.directory.trusted.store(false, Ordering::SeqCst);
-    assert!(!fixture
+    assert!(fixture
         .handler
         .parameter_grant(&parameter_resource(), OWNER, PARTICIPANT, "incarnation-two")
         .unwrap()
-        .is_some());
+        .is_none());
 }
 
 #[tokio::test]
