@@ -145,6 +145,11 @@ fn validate_resources(raw: &Value) -> Result<(), CfnError> {
             resource_type,
             declaration.get("Properties").unwrap_or(&Value::Null),
         )?;
+        crate::provision::validate_lambda_layer_properties(
+            logical_id,
+            resource_type,
+            declaration.get("Properties").unwrap_or(&Value::Null),
+        )?;
         crate::provision::validate_network_property_names(
             logical_id,
             resource_type,

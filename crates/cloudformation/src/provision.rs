@@ -39,6 +39,8 @@ mod kinesis;
 mod kms_rotation_tests;
 #[cfg(test)]
 mod lambda_esm_tests;
+mod lambda_layers;
+pub(crate) use lambda_layers::validate_lambda_layer_properties;
 mod monitoring;
 mod replacement;
 pub(crate) use replacement::defers_replacement;
@@ -106,6 +108,8 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::Lambda::Function",
     "AWS::Lambda::Version",
     "AWS::Lambda::Permission",
+    "AWS::Lambda::LayerVersion",
+    "AWS::Lambda::LayerVersionPermission",
     "AWS::Lambda::EventInvokeConfig",
     "AWS::Lambda::EventSourceMapping",
     "AWS::EC2::VPC",
@@ -315,6 +319,10 @@ impl Provisioner {
             }
             "AWS::Lambda::Version" => self.lambda_version(properties).await,
             "AWS::Lambda::Permission" => self.lambda_permission(logical_id, properties).await,
+            "AWS::Lambda::LayerVersion" => self.lambda_layer_version(logical_id, properties).await,
+            "AWS::Lambda::LayerVersionPermission" => {
+                self.lambda_layer_permission(logical_id, properties).await
+            }
             "AWS::Lambda::EventInvokeConfig" => {
                 self.event_invoke_config(logical_id, properties, false)
                     .await
@@ -682,6 +690,9 @@ impl Provisioner {
                 .await
             }
             "AWS::Lambda::Version" => self.lambda_version(properties).await,
+            "AWS::Lambda::LayerVersion" | "AWS::Lambda::LayerVersionPermission" => {
+                Ok(current.clone())
+            }
             "AWS::Lambda::Permission" => {
                 ensure_only_supported_changes(
                     logical_id,
@@ -1015,6 +1026,10 @@ impl Provisioner {
             // The physical id is only the published-version ARN and the current Lambda backend
             // has no viable version-delete API. Treat teardown as explicitly synthetic.
             "AWS::Lambda::Version" => Ok(()),
+            "AWS::Lambda::LayerVersion" => self.delete_lambda_layer_version(physical_id).await,
+            "AWS::Lambda::LayerVersionPermission" => {
+                self.delete_lambda_layer_permission(physical_id).await
+            }
             "AWS::Lambda::Permission" => self.delete_lambda_permission(physical_id).await,
             "AWS::Lambda::EventInvokeConfig" => self.delete_event_invoke_config(physical_id).await,
             "AWS::Lambda::EventSourceMapping" => {
@@ -5752,17 +5767,29 @@ impl Provisioner {
                 json!({"ZipFile": base64::engine::general_purpose::STANDARD.encode(archive)}),
             );
         }
+        self.resolve_s3_code(code).await
+    }
+
+    /// Resolve one versioned S3 deployment artifact for functions and layers alike.
+    async fn resolve_s3_code(&self, code: &Value) -> Result<Value, CfnError> {
         let bucket = code.get("S3Bucket").and_then(Value::as_str);
         let key = code.get("S3Key").and_then(Value::as_str);
         if let (Some(bucket), Some(key)) = (bucket, key) {
+            let mut path = format!(
+                "/{}/{}",
+                enc(bucket),
+                key.split('/').map(enc).collect::<Vec<_>>().join("/")
+            );
+            if let Some(version) = code.get("S3ObjectVersion") {
+                let version = version
+                    .as_str()
+                    .filter(|version| !version.is_empty())
+                    .ok_or_else(|| CfnError::Validation("Invalid S3ObjectVersion".into()))?;
+                path.push_str("?versionId=");
+                path.push_str(&enc(version));
+            }
             let (status, bytes) = self
-                .call(
-                    "s3",
-                    Method::GET,
-                    &format!("/{bucket}/{key}"),
-                    path_host(),
-                    Bytes::new(),
-                )
+                .call("s3", Method::GET, &path, path_host(), Bytes::new())
                 .await?;
             if !(200..300).contains(&status) {
                 return Err(CfnError::ResourceFailed(format!(

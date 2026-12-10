@@ -502,23 +502,44 @@ pub(super) fn check_layer_access(
     req: &ServiceRequest,
     reference: &crate::layer_policy::LayerReference,
 ) -> Result<(), LambdaError> {
-    handler
-        .layers
-        .require_layer_access(reference, &req.region, &req.account_id)?;
-    let Some(registry) = handler.registry.upgrade() else {
-        return Ok(());
+    let registry = handler.registry.upgrade();
+    let evaluator = registry
+        .as_ref()
+        .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")))
+        .filter(|evaluator| evaluator.strict_sigv4_required());
+    let Some(evaluator) = evaluator else {
+        let account_grant = reference.owner == req.account_id
+            || handler
+                .layers
+                .policy(reference, &req.region)
+                .is_some_and(|policy| policy.grants_account(&req.account_id, None));
+        let organization = if account_grant {
+            None
+        } else {
+            registry
+                .and_then(|registry| registry.organizations_api(&ServiceName::new("organizations")))
+                .map(|api| api.organization_for_account(&req.account_id))
+                .transpose()
+                .map_err(|_| {
+                    LambdaError::InternalError("Organization membership is unavailable".into())
+                })?
+                .flatten()
+        };
+        return handler.layers.require_layer_access(
+            reference,
+            &req.region,
+            &req.account_id,
+            organization
+                .as_ref()
+                .map(|membership| membership.organization_id.as_str()),
+        );
     };
-    let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
-        return Ok(());
-    };
-    if !evaluator.strict_sigv4_required() {
-        return Ok(());
-    }
     let (request_identity, delegated_identity) =
         verified_caller(evaluator.as_ref(), req).map_err(|_| LambdaError::unexplained_denial())?;
     let policy = handler
         .layers
         .policy(reference, &req.region)
+        .filter(|policy| !policy.is_empty())
         .map(|policy| policy.document());
     let mut context =
         locallycloud_core::integration::request_context::verified_request_context(req);
@@ -537,7 +558,8 @@ pub(super) fn check_layer_access(
             policy.as_deref(),
             &reference.owner,
         )
-        .map_err(LambdaError::from)
+        .map_err(LambdaError::from)?;
+    handler.layers.require_layer_version(reference, &req.region)
 }
 
 #[cfg(test)]

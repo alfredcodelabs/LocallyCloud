@@ -118,7 +118,8 @@ pub(super) fn render_template_summary(template: &Template, include_types: bool) 
     )
 }
 
-// Measured with GetTemplateSummary in us-east-1 on 2026-11-26.
+// The baseline was measured with GetTemplateSummary in us-east-1 on 2026-11-26.
+// Later native types use the public schema provenance fixtures below.
 fn resource_identifiers(kind: &str) -> &'static [&'static str] {
     match kind {
         "AWS::CloudWatch::Alarm" => &["AlarmName"],
@@ -146,6 +147,8 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::SES::EmailIdentity" => &["EmailIdentity"],
         "AWS::Lambda::Version" => &["FunctionArn"],
         "AWS::Lambda::Function" => &["FunctionName"],
+        "AWS::Lambda::LayerVersion" => &["LayerVersionArn"],
+        "AWS::Lambda::LayerVersionPermission" => &["Id"],
         "AWS::Lambda::Permission" => &["FunctionName,Id"],
         "AWS::Lambda::EventInvokeConfig" => &["FunctionName,Qualifier"],
         "AWS::Route53::HealthCheck" => &["HealthCheckId"],
@@ -225,7 +228,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 3, // Authorizer v2, Athena workgroups and SSM parameters have schema coverage below.
+            expected.len() + 5, // Authorizer v2, Athena, SSM and both Lambda layer types have public schema coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -317,5 +320,51 @@ mod tests {
         let xml = render_template_summary(&template, true);
         assert!(xml.contains("<ResourceType>AWS::SSM::Parameter</ResourceType>"));
         assert!(xml.contains("<ResourceIdentifiers><member>Name</member></ResourceIdentifiers>"));
+    }
+
+    #[test]
+    fn lambda_layer_summaries_match_the_public_cloudformation_schemas() {
+        for (kind, fixture) in [
+            (
+                "AWS::Lambda::LayerVersion",
+                include_str!("../../tests/fixtures/aws-lambda-layerversion-identifiers.json"),
+            ),
+            (
+                "AWS::Lambda::LayerVersionPermission",
+                include_str!(
+                    "../../tests/fixtures/aws-lambda-layerversionpermission-identifiers.json"
+                ),
+            ),
+        ] {
+            let schema: Value = serde_json::from_str(fixture).unwrap();
+            assert_eq!(schema["typeName"], kind);
+            assert!(crate::provision::is_supported_resource_type(kind));
+            let identifiers = schema["primaryIdentifier"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| {
+                    field
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("/properties/")
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(resource_identifiers(kind), identifiers);
+            let template = Template::parse(
+                &serde_json::json!({"Resources":{"LayerResource":{"Type":kind}}}).to_string(),
+            )
+            .unwrap();
+            let xml = render_template_summary(&template, true);
+            let identifiers = identifiers
+                .iter()
+                .map(|id| text_el("member", id))
+                .collect::<String>();
+            assert!(xml.contains(&format!(
+                "<member>{}<LogicalResourceIds><member>LayerResource</member></LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",
+                text_el("ResourceType", kind)
+            )), "{kind}");
+        }
     }
 }

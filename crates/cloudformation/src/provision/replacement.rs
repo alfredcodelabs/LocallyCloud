@@ -12,7 +12,29 @@ struct Rule {
     create_only: &'static [(&'static str, Option<&'static str>)],
 }
 
-const RULES: [Rule; 19] = [
+const RULES: [Rule; 21] = [
+    Rule {
+        resource_type: "AWS::Lambda::LayerVersion",
+        name: None,
+        create_only: &[
+            ("/LayerName", None),
+            ("/Content", None),
+            ("/Description", None),
+            ("/CompatibleArchitectures", None),
+            ("/CompatibleRuntimes", None),
+            ("/LicenseInfo", None),
+        ],
+    },
+    Rule {
+        resource_type: "AWS::Lambda::LayerVersionPermission",
+        name: None,
+        create_only: &[
+            ("/LayerVersionArn", None),
+            ("/Action", None),
+            ("/Principal", None),
+            ("/OrganizationId", None),
+        ],
+    },
     Rule {
         resource_type: "AWS::SSM::Parameter",
         name: Some("/Name"),

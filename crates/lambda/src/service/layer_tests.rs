@@ -8,6 +8,89 @@ const OWNER: &str = "111111111111";
 const CALLER: &str = "222222222222";
 const REGION: &str = "us-east-1";
 const EMPTY_ZIP: &str = "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==";
+const ORGANIZATION: &str = "o-layercontracts";
+
+#[derive(Default)]
+struct Organizations {
+    caller:
+        std::sync::RwLock<Option<locallycloud_core::integration::sharing::ServiceControlPolicySet>>,
+}
+impl Organizations {
+    fn member(&self, organization: Option<&str>, levels: Option<Vec<Vec<String>>>) {
+        *self.caller.write().unwrap() = organization.map(|organization| {
+            locallycloud_core::integration::sharing::ServiceControlPolicySet {
+                organization_id: organization.into(),
+                levels,
+            }
+        });
+    }
+}
+impl locallycloud_core::integration::sharing::OrganizationsApi for Organizations {
+    fn organization_for_account(
+        &self,
+        account: &str,
+    ) -> Result<
+        Option<locallycloud_core::integration::sharing::OrganizationMembership>,
+        locallycloud_core::integration::sharing::SharingError,
+    > {
+        Ok((account == CALLER)
+            .then(|| self.caller.read().unwrap().clone())
+            .flatten()
+            .map(
+                |policies| locallycloud_core::integration::sharing::OrganizationMembership {
+                    organization_arn: format!(
+                        "arn:aws:organizations::{OWNER}:organization/{}",
+                        policies.organization_id
+                    ),
+                    organization_id: policies.organization_id,
+                    management_account_id: OWNER.into(),
+                    feature_set:
+                        locallycloud_core::integration::sharing::OrganizationFeatureSet::All,
+                },
+            ))
+    }
+    fn service_control_policies(
+        &self,
+        account: &str,
+    ) -> Result<
+        Option<locallycloud_core::integration::sharing::ServiceControlPolicySet>,
+        locallycloud_core::integration::sharing::SharingError,
+    > {
+        Ok((account == CALLER)
+            .then(|| self.caller.read().unwrap().clone())
+            .flatten())
+    }
+    fn service_access_enabled(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<bool, locallycloud_core::integration::sharing::SharingError> {
+        Ok(false)
+    }
+    fn enable_service_access(
+        &self,
+        _: locallycloud_core::integration::authorization::AuthorizationRequest,
+        _: &str,
+    ) -> Result<(), locallycloud_core::integration::sharing::SharingError> {
+        Err(locallycloud_core::integration::sharing::SharingError::Unsupported)
+    }
+}
+#[async_trait]
+impl NativeHandler for Organizations {
+    async fn handle(&self, _: ServiceRequest) -> Response {
+        Response::new(Body::empty())
+    }
+}
+fn organizations(registry: &Arc<ServiceRegistry>) -> Arc<Organizations> {
+    let api = Arc::new(Organizations::default());
+    registry.register_native_with_organizations_api(
+        ServiceName::new("organizations"),
+        ServiceMetadata::new(AwsProtocol::Query, None),
+        api.clone(),
+        api.clone(),
+    );
+    api
+}
 
 fn request(account: &str, method: Method, path: &str, body: Value) -> ServiceRequest {
     ServiceRequest {
@@ -352,7 +435,7 @@ async fn layer_grants_are_version_scoped_durable_and_revocable() {
         )
         .await
         .0,
-        400
+        201
     );
     drop(handler);
     drop(db);
@@ -498,6 +581,52 @@ async fn strict_layer_access_requires_both_identity_permission_and_owner_grant()
     assert!(handler
         .validate_layer_references(&req, &json!({"Layers":[reference.arn(REGION)]}))
         .is_err());
+    set_identity("Allow");
+    handler
+        .layers
+        .remove_layer_permission(&reference, REGION, "consumer", None)
+        .unwrap();
+    handler
+        .layers
+        .add_layer_permission(
+            &reference,
+            REGION,
+            &json!({
+                "StatementId":"organization","Action":"lambda:GetLayerVersion",
+                "Principal":"*","OrganizationId":ORGANIZATION
+            }),
+            None,
+        )
+        .unwrap();
+    let organization = organizations(&registry);
+    assert!(authorization::check(&handler, &by_arn).is_err());
+    organization.member(Some("o-othermembers"), None);
+    assert!(authorization::check(&handler, &by_arn).is_err());
+    organization.member(Some(ORGANIZATION), None);
+    authorization::check(&handler, &by_arn).unwrap();
+    handler
+        .validate_layer_references(&req, &json!({"Layers":[reference.arn(REGION)]}))
+        .unwrap();
+    organization.member(
+        Some(ORGANIZATION),
+        Some(vec![vec![json!({"Statement":[
+            {"Effect":"Allow","Action":"*","Resource":"*"},
+            {"Effect":"Deny","Action":"lambda:GetLayerVersion","Resource":reference.arn(REGION)}
+        ]})
+        .to_string()]]),
+    );
+    assert!(authorization::check(&handler, &by_arn).is_err());
+    organization.member(None, None);
+    assert!(handler
+        .validate_layer_references(&req, &json!({"Layers":[reference.arn(REGION)]}))
+        .is_err());
+    organization.member(Some(ORGANIZATION), None);
+    iam.update_role(CALLER, "consumer", |role| role.inline_policies.clear());
+    assert!(authorization::check(&handler, &by_arn).is_err());
+    set_identity("Deny");
+    assert!(authorization::check(&handler, &by_arn).is_err());
+    set_identity("Allow");
+    authorization::check(&handler, &by_arn).unwrap();
     // Version aliases must resolve to the same resource for IAM and the mutation.
     crate::control_plane::publish_layer_version(
         &handler.layers,
@@ -537,6 +666,23 @@ async fn strict_layer_access_requires_both_identity_permission_and_owner_grant()
         );
     });
     assert_eq!(handler.handle(alias).await.status(), 201);
+    handler
+        .layers
+        .remove_layer_permission(&own, REGION, "alias", None)
+        .unwrap();
+    let mut owned_read = by_arn.clone();
+    owned_read.uri = format!(
+        "/2018-10-31/layers?find=LayerVersion&Arn={}",
+        own.arn(REGION)
+    )
+    .parse()
+    .unwrap();
+    assert_eq!(handler.handle(owned_read).await.status(), 200);
+    handler
+        .layers
+        .remove_layer_permission(&reference, REGION, "organization", None)
+        .unwrap();
+    assert_eq!(handler.handle(by_arn).await.status(), 403);
 }
 
 #[tokio::test]
@@ -575,7 +721,7 @@ async fn layer_policy_commit_failures_preserve_previous_authorization() {
     );
     assert!(handler
         .layers
-        .require_layer_access(&reference, REGION, CALLER)
+        .require_layer_access(&reference, REGION, CALLER, None)
         .is_err());
     assert_eq!(
         call(&handler, OWNER, Method::GET, path, Value::Null)
@@ -614,13 +760,13 @@ async fn layer_policy_commit_failures_preserve_previous_authorization() {
     assert_eq!(before, after);
     handler
         .layers
-        .require_layer_access(&reference, REGION, CALLER)
+        .require_layer_access(&reference, REGION, CALLER, None)
         .unwrap();
     drop(handler);
     let restored = restore(db.clone()).await;
     restored
         .layers
-        .require_layer_access(&reference, REGION, CALLER)
+        .require_layer_access(&reference, REGION, CALLER, None)
         .unwrap();
     assert_eq!(
         call(&restored, OWNER, Method::GET, path, Value::Null)
@@ -753,4 +899,172 @@ async fn get_layer_by_arn_uses_version_grants_and_rejects_revoked_access() {
             .0,
         403
     );
+}
+
+#[tokio::test]
+async fn organization_layer_grants_validate_persist_and_follow_current_membership() {
+    let (root, db, mut handler) = state_fixture("lambda-org-layer").await;
+    let registry = Arc::new(ServiceRegistry::new());
+    let organization = organizations(&registry);
+    handler.registry = Arc::downgrade(&registry);
+    let published = call(
+        &handler,
+        OWNER,
+        Method::POST,
+        "/2018-10-31/layers/shared/versions",
+        json!({"Content":{"ZipFile":EMPTY_ZIP}}),
+    )
+    .await;
+    assert_eq!(published.0, 201);
+    let reference = LayerReference::parse(
+        &format!("arn:aws:lambda:{REGION}:{OWNER}:layer:shared:1"),
+        REGION,
+    )
+    .unwrap();
+    let path =
+        format!("/2018-10-31/layers/arn:aws:lambda:{REGION}:{OWNER}:layer:shared/versions/1");
+    let policy_path = format!("{path}/policy");
+    let org_grant = json!({"StatementId":"organization","Action":"lambda:GetLayerVersion","Principal":"*","OrganizationId":ORGANIZATION});
+    for invalid in [
+        json!("o-short"),
+        json!(format!("o-{}", "a".repeat(33))),
+        json!("o-ABCDEFGHIJ"),
+        json!(123),
+        Value::Null,
+    ] {
+        let mut input = org_grant.clone();
+        input["OrganizationId"] = invalid;
+        assert_eq!(
+            call(&handler, OWNER, Method::POST, &policy_path, input)
+                .await
+                .0,
+            400
+        );
+        assert!(handler.layers.policy(&reference, REGION).is_none());
+    }
+    let mut wrong_principal = org_grant.clone();
+    wrong_principal["Principal"] = json!(CALLER);
+    assert_eq!(
+        call(&handler, OWNER, Method::POST, &policy_path, wrong_principal)
+            .await
+            .0,
+        400
+    );
+    assert!(handler.layers.policy(&reference, REGION).is_none());
+    let added = call(&handler, OWNER, Method::POST, &policy_path, org_grant).await;
+    assert_eq!(added.0, 201);
+    let statement: Value = serde_json::from_str(added.1["Statement"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        statement["Condition"],
+        json!({"StringEquals":{"aws:PrincipalOrgID":ORGANIZATION}})
+    );
+    assert_eq!(
+        call(&handler, CALLER, Method::GET, &path, Value::Null)
+            .await
+            .0,
+        403
+    );
+    organization.member(Some(ORGANIZATION), None);
+    assert_eq!(
+        call(&handler, CALLER, Method::GET, &path, Value::Null)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        call(&handler, "333333333333", Method::GET, &path, Value::Null)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &handler,
+            CALLER,
+            Method::POST,
+            "/2015-03-31/functions",
+            function("org-attached", &reference.arn(REGION))
+        )
+        .await
+        .0,
+        201
+    );
+    organization.member(Some("o-othermembers"), None);
+    assert_eq!(
+        call(&handler, CALLER, Method::GET, &path, Value::Null)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &handler,
+            CALLER,
+            Method::POST,
+            "/2015-03-31/functions",
+            function("org-denied", &reference.arn(REGION))
+        )
+        .await
+        .0,
+        403
+    );
+    assert!(handler.store.get(CALLER, REGION, "org-denied").is_none());
+    assert!(handler.store.get(CALLER, REGION, "org-attached").is_some());
+    drop(handler);
+    handler = restore(db.clone()).await;
+    handler.registry = Arc::downgrade(&registry);
+    assert_eq!(
+        call(&handler, CALLER, Method::GET, &path, Value::Null)
+            .await
+            .0,
+        403
+    );
+    organization.member(Some(ORGANIZATION), None);
+    assert_eq!(
+        call(&handler, CALLER, Method::GET, &path, Value::Null)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        call(
+            &handler,
+            OWNER,
+            Method::DELETE,
+            &format!("{policy_path}/organization"),
+            Value::Null
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(
+        call(&handler, CALLER, Method::GET, &path, Value::Null)
+            .await
+            .0,
+        403
+    );
+    assert!(handler.store.get(CALLER, REGION, "org-attached").is_some());
+    assert_eq!(
+        call(
+            &handler,
+            OWNER,
+            Method::POST,
+            &policy_path,
+            grant(CALLER, "direct")
+        )
+        .await
+        .0,
+        201
+    );
+    organization.member(None, None);
+    assert_eq!(
+        call(&handler, CALLER, Method::GET, &path, Value::Null)
+            .await
+            .0,
+        200
+    );
+    drop(handler);
+    drop(db);
+    tokio::fs::remove_dir_all(root).await.unwrap();
 }
