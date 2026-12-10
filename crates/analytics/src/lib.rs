@@ -67,11 +67,7 @@ fn register_handlers(
         ServiceMetadata::new(AwsProtocol::Json11, Some(glue::TARGET_PREFIX)),
         glue_handler,
     );
-    let mut athena_handler = match engine {
-        Some(engine) => AthenaHandler::with_query_engine(Arc::downgrade(registry), Some(engine)),
-        None => AthenaHandler::new(Arc::downgrade(registry)),
-    };
-    athena_handler.state = state;
+    let athena_handler = AthenaHandler::with_state(state, Arc::downgrade(registry), engine);
     registry.register_native(
         ServiceName::new("athena"),
         ServiceMetadata::new(AwsProtocol::Json11, Some(athena::TARGET_PREFIX)),

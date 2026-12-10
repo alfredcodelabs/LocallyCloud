@@ -135,11 +135,13 @@ pub(super) enum Projection {
     Columns(Vec<String>),
 }
 
+#[derive(Clone, serde::Serialize)]
 pub(super) struct ResultColumn {
     pub(super) name: String,
     pub(super) kind: &'static str,
 }
 
+#[derive(Clone, serde::Serialize)]
 pub(super) struct QueryResult {
     pub(super) columns: Vec<ResultColumn>,
     pub(super) rows: Vec<Vec<Option<String>>>,

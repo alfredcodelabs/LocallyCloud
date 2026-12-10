@@ -1,4 +1,6 @@
-//! Incremental encrypted Glue catalog records. Callers hold the scope lock.
+//! Incremental encrypted analytics records. Callers hold the scope lock.
+mod athena;
+
 use std::sync::Arc;
 
 use locallycloud_state::{StateCipher, StateDb};
@@ -28,7 +30,15 @@ impl Persistence {
                 FOREIGN KEY(account,region,database_name)
                     REFERENCES glue_databases(account,region,name)
             );
-            CREATE TABLE IF NOT EXISTS athena_workgroups (account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(account,region,name));",
+            CREATE TABLE IF NOT EXISTS athena_workgroups (account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(account,region,name));
+            CREATE TABLE IF NOT EXISTS athena_queries (
+                account TEXT NOT NULL, region TEXT NOT NULL, id TEXT NOT NULL,
+                workgroup TEXT NOT NULL, version INTEGER NOT NULL,
+                payload BLOB NOT NULL, token_payload BLOB, result_payload BLOB,
+                PRIMARY KEY(account,region,id)
+            );
+            CREATE INDEX IF NOT EXISTS athena_queries_workgroup
+                ON athena_queries(account,region,workgroup);",
         )?;
         Ok(Self { database, cipher })
     }
@@ -131,10 +141,17 @@ impl Persistence {
         Ok(())
     }
     pub(crate) fn delete_workgroup(&self, scope: &Scope, name: &str) -> Result<(), PersistError> {
-        self.database.connection()?.execute(
+        let mut connection = self.database.connection()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "DELETE FROM athena_queries WHERE account=?1 AND region=?2 AND workgroup=?3",
+            params![scope.account_id(), scope.region(), name],
+        )?;
+        transaction.execute(
             "DELETE FROM athena_workgroups WHERE account=?1 AND region=?2 AND name=?3",
             params![scope.account_id(), scope.region(), name],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 

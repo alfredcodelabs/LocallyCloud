@@ -1,0 +1,526 @@
+//! Durable-history guarantees through the service and its SQLite commit boundary.
+use super::*;
+use locallycloud_state::{StateCipher, StateDb};
+use std::path::PathBuf;
+
+const OWNER: &str = "111122223333";
+const REGION: &str = "us-east-1";
+const GROUP: &str = "history";
+
+async fn fixture() -> (PathBuf, Arc<StateDb>) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-state")
+        .join(format!("athena-history-test-{}", Uuid::new_v4()));
+    let path = root.join("state.sqlite3");
+    let db = tokio::task::spawn_blocking(move || Arc::new(StateDb::open(path).unwrap()))
+        .await
+        .unwrap();
+    (root, db)
+}
+
+async fn restore(db: Arc<StateDb>) -> (Arc<ServiceRegistry>, AthenaHandler) {
+    let state = tokio::task::spawn_blocking(move || {
+        Arc::new(
+            crate::state::AnalyticsState::with_state(db, StateCipher::with_key(&[39; 32])).unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    let registry = ServiceRegistry::with_known_services();
+    let handler = AthenaHandler::with_state(state, Arc::downgrade(&registry), None);
+    (registry, handler)
+}
+
+async fn call(
+    handler: &AthenaHandler,
+    account: &str,
+    region: &str,
+    operation: &str,
+    body: Value,
+) -> Result<Value, AthenaError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static(CONTENT_TYPE),
+    );
+    headers.insert(
+        "x-amz-target",
+        HeaderValue::from_str(&format!("{TARGET_PREFIX}.{operation}")).unwrap(),
+    );
+    handler
+        .process(&ServiceRequest {
+            method: Method::POST,
+            uri: Uri::from_static("/"),
+            headers,
+            body: Bytes::from(body.to_string()),
+            account_id: account.into(),
+            region: region.into(),
+            request_id: "history-test".into(),
+        })
+        .await
+}
+
+async fn group(handler: &AthenaHandler, account: &str, region: &str) {
+    call(
+        handler,
+        account,
+        region,
+        "CreateWorkGroup",
+        json!({"Name":GROUP,"Configuration":{"ManagedQueryResultsConfiguration":{"Enabled":true}}}),
+    )
+    .await
+    .unwrap();
+}
+
+async fn completed(handler: &AthenaHandler, id: &str) -> Value {
+    for _ in 0..500 {
+        let active = handler
+            .query(OWNER, REGION, id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .state
+            .is_active();
+        if !active {
+            return call(
+                handler,
+                OWNER,
+                REGION,
+                "GetQueryExecution",
+                json!({"QueryExecutionId":id}),
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let state = handler
+        .query(OWNER, REGION, id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .state;
+    panic!("query did not reach a terminal state: {state:?}");
+}
+
+async fn sql(db: Arc<StateDb>, statement: &'static str) {
+    tokio::task::spawn_blocking(move || db.connection().unwrap().execute_batch(statement).unwrap())
+        .await
+        .unwrap();
+}
+
+// Seed an interrupted accepted job without creating an old worker that could survive a handler drop.
+async fn seed_active(handler: AthenaHandler, scope: Scope, state: QueryState) -> String {
+    tokio::task::spawn_blocking(move || {
+        let _gate = handler.lifecycle.lock().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let persistence = history::QueryPersistence::new(
+            handler.state.persistence.as_ref().unwrap().clone(),
+            scope.clone(),
+            handler.lifecycle.clone(),
+        );
+        let record = QueryRecord {
+            lazy_result: false,
+            persistence: Some(persistence.clone()),
+            id: id.clone(),
+            spec: QuerySpec {
+                query_string: "SELECT 9 AS proof".into(),
+                context: None,
+                result_configuration: ResultConfiguration {
+                    output_location: String::new(),
+                },
+                work_group: Some(GROUP.into()),
+                engine: workgroups::Engine::V3,
+                selected_engine: "Athena engine version 3".into(),
+                managed_results: true,
+            },
+            effective_output_location: S3Location {
+                bucket: String::new(),
+                key: output_key("", &id),
+            },
+            state,
+            submission_time: now_epoch().unwrap(),
+            completion_time: None,
+            reason: None,
+            scanned_bytes: 0,
+            result: None,
+            result_token: Uuid::new_v4().to_string(),
+            caller: None,
+        };
+        persistence.insert(&record, None).unwrap();
+        handler.queries.insert(
+            QueryKey {
+                scope,
+                id: id.clone(),
+            },
+            Arc::new(Mutex::new(record)),
+        );
+        id
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn restart_preserves_terminal_queries_tokens_cursors_and_lazy_rows() {
+    let (root, db) = fixture().await;
+    let (registry, handler) = restore(db.clone()).await;
+    group(&handler, OWNER, REGION).await;
+    let token = Uuid::new_v4().to_string();
+    let request = json!({"QueryString":"SELECT 1 AS id, '' AS empty, NULL AS missing", "WorkGroup":GROUP,"ClientRequestToken":token});
+    let accepted = call(
+        &handler,
+        OWNER,
+        REGION,
+        "StartQueryExecution",
+        request.clone(),
+    )
+    .await
+    .unwrap();
+    let id = accepted["QueryExecutionId"].as_str().unwrap();
+    let before = completed(&handler, id).await;
+    assert_eq!(before["QueryExecution"]["Status"]["State"], "SUCCEEDED");
+    let page = call(
+        &handler,
+        OWNER,
+        REGION,
+        "GetQueryResults",
+        json!({"QueryExecutionId":id,"MaxResults":1}),
+    )
+    .await
+    .unwrap();
+    let cursor = page["NextToken"].as_str().unwrap();
+    let tail = call(
+        &handler,
+        OWNER,
+        REGION,
+        "GetQueryResults",
+        json!({"QueryExecutionId":id,"MaxResults":2,"NextToken":cursor}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tail["ResultSet"]["Rows"][0]["Data"],
+        json!([{"VarCharValue":"1"},{"VarCharValue":""},{}])
+    );
+    {
+        let record = handler.query(OWNER, REGION, id).unwrap();
+        let record = record.lock().unwrap();
+        assert!(record.lazy_result);
+        assert_eq!(record.result.as_ref().unwrap().rows.len(), 1);
+    }
+    let failed = call(&handler, OWNER, REGION, "StartQueryExecution", json!({"QueryString":"NOT A SELECT","WorkGroup":GROUP,"ClientRequestToken":Uuid::new_v4().to_string()})).await.unwrap();
+    let failed_id = failed["QueryExecutionId"].as_str().unwrap();
+    assert_eq!(
+        completed(&handler, failed_id).await["QueryExecution"]["Status"]["State"],
+        "FAILED"
+    );
+    drop(handler);
+    drop(registry);
+    let (registry, restored) = restore(db.clone()).await;
+    assert_eq!(
+        call(
+            &restored,
+            OWNER,
+            REGION,
+            "GetQueryExecution",
+            json!({"QueryExecutionId":id})
+        )
+        .await
+        .unwrap(),
+        before
+    );
+    assert_eq!(
+        call(
+            &restored,
+            OWNER,
+            REGION,
+            "GetQueryResults",
+            json!({"QueryExecutionId":id,"MaxResults":2,"NextToken":cursor})
+        )
+        .await
+        .unwrap(),
+        tail
+    );
+    assert_eq!(
+        call(
+            &restored,
+            OWNER,
+            REGION,
+            "StartQueryExecution",
+            request.clone()
+        )
+        .await
+        .unwrap(),
+        accepted
+    );
+    let mut changed = request;
+    changed["QueryString"] = json!("SELECT 2 AS id");
+    assert!(matches!(
+        call(&restored, OWNER, REGION, "StartQueryExecution", changed).await,
+        Err(AthenaError::InvalidRequest(_))
+    ));
+    assert!(restored.query("444455556666", REGION, id).is_err());
+    assert!(restored.query(OWNER, "eu-west-1", id).is_err());
+    let record = restored.query(OWNER, REGION, id).unwrap();
+    assert!(record.lock().unwrap().caller.is_none());
+    assert_eq!(
+        record.lock().unwrap().result.as_ref().unwrap().rows.len(),
+        1
+    );
+    assert_eq!(
+        completed(&restored, failed_id).await["QueryExecution"]["Status"]["State"],
+        "FAILED"
+    );
+    sql(db.clone(), "UPDATE athena_queries SET result_payload=NULL;").await;
+    assert!(matches!(
+        call(
+            &restored,
+            OWNER,
+            REGION,
+            "GetQueryResults",
+            json!({"QueryExecutionId":id})
+        )
+        .await,
+        Err(AthenaError::ModeledInvalidRequest {
+            code: "RESULT_NOT_FOUND",
+            ..
+        })
+    ));
+    drop(record);
+    drop(restored);
+    drop(registry);
+    drop(db);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_marks_unfinished_jobs_failed_and_keeps_cancellation() {
+    let (root, db) = fixture().await;
+    let (registry, handler) = restore(db.clone()).await;
+    group(&handler, OWNER, REGION).await;
+    let scope = Scope::new(OWNER, REGION);
+    let queued = seed_active(handler.clone(), scope.clone(), QueryState::Queued).await;
+    let running = seed_active(handler.clone(), scope.clone(), QueryState::Running).await;
+    let cancelled = seed_active(handler.clone(), scope.clone(), QueryState::Queued).await;
+    call(
+        &handler,
+        OWNER,
+        REGION,
+        "StopQueryExecution",
+        json!({"QueryExecutionId":cancelled}),
+    )
+    .await
+    .unwrap();
+    drop(handler);
+    drop(registry);
+    let (registry, handler) = restore(db.clone()).await;
+    for id in [&queued, &running] {
+        let record = handler.query(OWNER, REGION, id).unwrap();
+        let record = record.lock().unwrap();
+        assert_eq!(record.state, QueryState::Failed);
+        assert!(record.completion_time.is_some());
+        assert!(record.reason.as_deref().unwrap().contains("restarted"));
+        assert!(record.result.is_none());
+        assert!(record.caller.is_none());
+    }
+    assert_eq!(
+        handler
+            .query(OWNER, REGION, &cancelled)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .state,
+        QueryState::Cancelled
+    );
+    drop(handler);
+    drop(registry);
+    let (registry, handler) = restore(db.clone()).await;
+    assert_eq!(
+        handler
+            .query(OWNER, REGION, &queued)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .state,
+        QueryState::Failed
+    );
+    drop(handler);
+    drop(registry);
+    drop(db);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_storage_writes_preserve_acceptance_stop_and_workgroup_state() {
+    let (root, db) = fixture().await;
+    let (registry, handler) = restore(db.clone()).await;
+    group(&handler, OWNER, REGION).await;
+    sql(db.clone(), "CREATE TRIGGER reject_accept BEFORE INSERT ON athena_queries BEGIN SELECT RAISE(ABORT,'fixture'); END;").await;
+    let input = json!({"QueryString":"SELECT 7 AS proof","WorkGroup":GROUP,"ClientRequestToken":Uuid::new_v4().to_string()});
+    assert!(matches!(
+        call(&handler, OWNER, REGION, "StartQueryExecution", input).await,
+        Err(AthenaError::Internal)
+    ));
+    assert!(handler.queries.is_empty());
+    assert!(handler.tokens.is_empty());
+    sql(db.clone(), "DROP TRIGGER reject_accept; CREATE TRIGGER reject_result BEFORE UPDATE ON athena_queries WHEN NEW.result_payload IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture'); END;").await;
+    let failed = call(&handler, OWNER, REGION, "StartQueryExecution", json!({"QueryString":"SELECT 8 AS proof","WorkGroup":GROUP,"ClientRequestToken":Uuid::new_v4().to_string()})).await.unwrap();
+    let failed_id = failed["QueryExecutionId"].as_str().unwrap();
+    assert_eq!(
+        completed(&handler, failed_id).await["QueryExecution"]["Status"]["State"],
+        "FAILED"
+    );
+    assert!(handler
+        .query(OWNER, REGION, failed_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .result
+        .is_none());
+    sql(db.clone(), "DROP TRIGGER reject_result;").await;
+    let state = handler.state.clone();
+    let saved_id = failed_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut found = false;
+        state
+            .persistence
+            .as_ref()
+            .unwrap()
+            .restore_queries(|_, id, _, bytes, _| {
+                if id == saved_id {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(bytes).unwrap()["state"],
+                        "FAILED"
+                    );
+                    found = true;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(found);
+    })
+    .await
+    .unwrap();
+    let scope = Scope::new(OWNER, REGION);
+    let id = seed_active(handler.clone(), scope.clone(), QueryState::Queued).await;
+    let record = handler.query(OWNER, REGION, &id).unwrap();
+    sql(db.clone(), "CREATE TRIGGER reject_change BEFORE UPDATE ON athena_queries BEGIN SELECT RAISE(ABORT,'fixture'); END;").await;
+    assert!(matches!(
+        call(
+            &handler,
+            OWNER,
+            REGION,
+            "StopQueryExecution",
+            json!({"QueryExecutionId":id})
+        )
+        .await,
+        Err(AthenaError::Internal)
+    ));
+    assert_eq!(record.lock().unwrap().state, QueryState::Queued);
+    sql(db.clone(), "DROP TRIGGER reject_change; CREATE TRIGGER reject_delete BEFORE DELETE ON athena_queries BEGIN SELECT RAISE(ABORT,'fixture'); END;").await;
+    assert!(matches!(
+        call(
+            &handler,
+            OWNER,
+            REGION,
+            "DeleteWorkGroup",
+            json!({"WorkGroup":GROUP,"RecursiveDeleteOption":true})
+        )
+        .await,
+        Err(AthenaError::Internal)
+    ));
+    assert!(handler.query(OWNER, REGION, &id).is_ok());
+    assert_eq!(record.lock().unwrap().state, QueryState::Queued);
+    assert!(workgroups::resolve(&handler.state, &scope, GROUP).is_ok());
+    sql(db.clone(), "DROP TRIGGER reject_delete;").await;
+    call(
+        &handler,
+        OWNER,
+        REGION,
+        "DeleteWorkGroup",
+        json!({"WorkGroup":GROUP,"RecursiveDeleteOption":true}),
+    )
+    .await
+    .unwrap();
+    assert!(handler.query(OWNER, REGION, &id).is_err());
+    assert!(workgroups::resolve(&handler.state, &scope, GROUP).is_err());
+    assert_eq!(record.lock().unwrap().state, QueryState::Cancelled);
+    assert!(
+        !commit_query(&record, QueryState::is_active, |query| query.state =
+            QueryState::Running)
+        .unwrap()
+    );
+    drop(record);
+    drop(handler);
+    drop(registry);
+    let (registry, handler) = restore(db.clone()).await;
+    assert!(handler.queries.is_empty());
+    drop(handler);
+    drop(registry);
+    drop(db);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocked_history_write_keeps_prior_state_readable() {
+    let (root, db) = fixture().await;
+    let (registry, handler) = restore(db.clone()).await;
+    group(&handler, OWNER, REGION).await;
+    let id = seed_active(
+        handler.clone(),
+        Scope::new(OWNER, REGION),
+        QueryState::Queued,
+    )
+    .await;
+    let record = handler.query(OWNER, REGION, &id).unwrap();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holding_db = db.clone();
+    let holder = tokio::task::spawn_blocking(move || {
+        let connection = holding_db.connection().unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        held_tx.send(()).unwrap();
+        let released = release_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .is_ok();
+        connection.execute_batch("ROLLBACK").unwrap();
+        released
+    });
+    held_rx.await.unwrap();
+    let writing = record.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        commit_query(
+            &writing,
+            |state| state == QueryState::Queued,
+            |query| query.state = QueryState::Running,
+        )
+    });
+    let mut waiting = false;
+    for _ in 0..1000 {
+        if handler.lifecycle.try_lock().is_err() {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(waiting, "writer never acquired lifecycle gate");
+    let metadata = call(
+        &handler,
+        OWNER,
+        REGION,
+        "GetQueryExecution",
+        json!({"QueryExecutionId":id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(metadata["QueryExecution"]["Status"]["State"], "QUEUED");
+    release_tx.send(()).unwrap();
+    assert!(holder.await.unwrap());
+    assert!(writer.await.unwrap().unwrap());
+    drop(record);
+    drop(handler);
+    drop(registry);
+    drop(db);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}

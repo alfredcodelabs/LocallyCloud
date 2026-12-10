@@ -758,6 +758,8 @@ mod tests {
             .await
             .unwrap();
         let record = Arc::new(Mutex::new(QueryRecord {
+            lazy_result: false,
+            persistence: None,
             id: "cli-compatibility".into(),
             spec: QuerySpec {
                 query_string: "SELECT 1 AS ok".into(),

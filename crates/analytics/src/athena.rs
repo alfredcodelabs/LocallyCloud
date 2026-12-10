@@ -30,6 +30,9 @@ use crate::state::Scope;
 
 mod duckdb;
 mod flat;
+pub(crate) mod history;
+#[cfg(test)]
+mod history_tests;
 mod parameters;
 mod sql;
 pub(crate) mod workgroups;
@@ -70,7 +73,7 @@ struct TokenEntry {
     spec: String,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct QuerySpec {
     query_string: String,
     context: Option<QueryExecutionContext>,
@@ -81,7 +84,8 @@ struct QuerySpec {
     managed_results: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum QueryState {
     Queued,
     Running,
@@ -126,7 +130,10 @@ impl AthenaCaller {
     }
 }
 
+#[derive(Clone)]
 struct QueryRecord {
+    lazy_result: bool,
+    persistence: Option<history::QueryPersistence>,
     id: String,
     spec: QuerySpec,
     effective_output_location: S3Location,
@@ -151,21 +158,35 @@ pub(crate) struct AthenaHandler {
 }
 
 impl AthenaHandler {
+    #[cfg(test)]
     pub(crate) fn new(registry: Weak<ServiceRegistry>) -> Self {
         Self::with_query_engine(registry, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_query_engine(
         registry: Weak<ServiceRegistry>,
         query_engine: Option<Arc<DuckDbEngine>>,
     ) -> Self {
+        Self::with_state(
+            Arc::new(crate::state::AnalyticsState::new()),
+            registry,
+            query_engine,
+        )
+    }
+
+    pub(crate) fn with_state(
+        state: Arc<crate::state::AnalyticsState>,
+        registry: Weak<ServiceRegistry>,
+        query_engine: Option<Arc<DuckDbEngine>>,
+    ) -> Self {
         Self {
-            state: Arc::new(crate::state::AnalyticsState::new()),
+            queries: Arc::clone(&state.query_history.queries),
+            tokens: Arc::clone(&state.query_history.tokens),
+            lifecycle: Arc::clone(&state.query_history.lifecycle),
+            state,
             query_engine: query_engine.map(|engine| engine as Arc<dyn IcebergQueryEngine>),
             registry,
-            queries: Arc::new(DashMap::new()),
-            tokens: Arc::new(DashMap::new()),
-            lifecycle: Arc::new(Mutex::new(())),
         }
     }
 
@@ -232,7 +253,13 @@ impl AthenaHandler {
                     .await
             }
             "GetQueryExecution" => self.get_query_execution(decode(&request.body)?, request),
-            "StopQueryExecution" => self.stop_query_execution(decode(&request.body)?, request),
+            "StopQueryExecution" => {
+                let handler = self.clone();
+                let input = decode(&request.body)?;
+                tokio::task::spawn_blocking(move || handler.stop_query_execution(input, &scope))
+                    .await
+                    .map_err(|_| AthenaError::Internal)?
+            }
             "GetQueryResultStream" => Err(AthenaError::Unsupported(
                 "GetQueryResultStream (Arrow streaming) is not supported by native Athena".into(),
             )),
@@ -456,7 +483,12 @@ impl AthenaHandler {
                     return Ok(json!({ "QueryExecutionId": prior.query_id }));
                 }
                 Entry::Vacant(entry) => {
-                    let query_id = self.insert_query(scope, spec.clone(), caller.clone())?;
+                    let query_id = self.insert_query(
+                        scope,
+                        spec.clone(),
+                        caller.clone(),
+                        Some((&entry.key().token, &token_spec)),
+                    )?;
                     entry.insert(TokenEntry {
                         query_id: query_id.clone(),
                         spec: token_spec,
@@ -466,7 +498,7 @@ impl AthenaHandler {
             }
         }
 
-        let query_id = self.insert_query(scope, spec, caller)?;
+        let query_id = self.insert_query(scope, spec, caller, None)?;
         Ok(json!({ "QueryExecutionId": query_id }))
     }
 
@@ -534,6 +566,7 @@ impl AthenaHandler {
         scope: Scope,
         spec: QuerySpec,
         caller: Option<AthenaCaller>,
+        token: Option<(&str, &str)>,
     ) -> Result<String, AthenaError> {
         let id = Uuid::new_v4().to_string();
         let output = if spec.managed_results {
@@ -550,6 +583,14 @@ impl AthenaHandler {
             key: output_key(&output.key, &id),
         };
         let record = Arc::new(Mutex::new(QueryRecord {
+            lazy_result: false,
+            persistence: self.state.persistence.as_ref().map(|store| {
+                history::QueryPersistence::new(
+                    Arc::clone(store),
+                    scope.clone(),
+                    Arc::clone(&self.lifecycle),
+                )
+            }),
             id: id.clone(),
             spec,
             effective_output_location,
@@ -562,6 +603,14 @@ impl AthenaHandler {
             result_token: Uuid::new_v4().to_string(),
             caller,
         }));
+        {
+            let query = record.lock().map_err(|_| AthenaError::Internal)?;
+            if let Some(persistence) = &query.persistence {
+                persistence
+                    .insert(&query, token)
+                    .map_err(|_| AthenaError::Internal)?;
+            }
+        }
         self.queries.insert(
             QueryKey {
                 scope: scope.clone(),
@@ -623,19 +672,20 @@ impl AthenaHandler {
     fn stop_query_execution(
         &self,
         input: QueryExecutionRequest,
-        request: &ServiceRequest,
+        scope: &Scope,
     ) -> Result<Value, AthenaError> {
         let record = self.query(
-            &request.account_id,
-            &request.region,
+            scope.account_id(),
+            scope.region(),
             &input.query_execution_id,
         )?;
-        let mut record = record.lock().map_err(|_| AthenaError::Internal)?;
-        if record.state.is_active() {
-            record.state = QueryState::Cancelled;
-            record.completion_time = Some(now_epoch()?);
-            record.reason = Some("Query was cancelled by StopQueryExecution".into());
-        }
+        let completed = now_epoch()?;
+        commit_query(&record, QueryState::is_active, move |query| {
+            query.state = QueryState::Cancelled;
+            query.completion_time = Some(completed);
+            query.reason = Some("Query was cancelled by StopQueryExecution".into());
+        })
+        .map_err(|_| AthenaError::Internal)?;
         Ok(json!({}))
     }
 
@@ -677,6 +727,42 @@ impl AthenaHandler {
             &request.region,
             &input.query_execution_id,
         )?;
+        let lazy = {
+            let query = record.lock().map_err(|_| AthenaError::Internal)?;
+            if query.state == QueryState::Succeeded
+                && query.spec.managed_results
+                && query.lazy_result
+            {
+                Some(query.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(query) = lazy {
+            let result_token = query.result_token.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                query
+                    .persistence
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("query persistence unavailable"))?
+                    .load_result(&query)
+            })
+            .await
+            .map_err(|_| AthenaError::Internal)?
+            .map_err(|_| AthenaError::Internal)?
+            .ok_or_else(|| AthenaError::ModeledInvalidRequest {
+                message: "Could not find results".into(),
+                code: "RESULT_NOT_FOUND",
+            })?;
+            let columns = result.columns.iter().map(ResultColumn::metadata).collect();
+            return result_page(
+                &input,
+                &result.rows,
+                columns,
+                &result_token,
+                max_results as usize,
+            );
+        }
         let (columns, bucket, key, result_token) = {
             let record = record.lock().map_err(|_| AthenaError::Internal)?;
             if record.state != QueryState::Succeeded {
@@ -1218,27 +1304,148 @@ fn require_iam(
         })
 }
 
+const QUERY_STORAGE_FAILURE: &str = "Athena query state could not be saved";
+
+#[derive(Debug)]
+enum QueryCommitError {
+    Unavailable,
+    Storage,
+}
+
+fn commit_query<F>(
+    record: &Arc<Mutex<QueryRecord>>,
+    eligible: fn(QueryState) -> bool,
+    update: F,
+) -> Result<bool, QueryCommitError>
+where
+    F: FnOnce(&mut QueryRecord),
+{
+    let persistence = record
+        .lock()
+        .map_err(|_| QueryCommitError::Unavailable)?
+        .persistence
+        .clone();
+    let Some(persistence) = persistence else {
+        let mut query = record.lock().map_err(|_| QueryCommitError::Unavailable)?;
+        if !eligible(query.state) {
+            return Ok(false);
+        }
+        update(&mut query);
+        return Ok(true);
+    };
+    let _gate = persistence
+        .lifecycle
+        .lock()
+        .map_err(|_| QueryCommitError::Unavailable)?;
+    let mut candidate = {
+        let query = record.lock().map_err(|_| QueryCommitError::Unavailable)?;
+        if !eligible(query.state) {
+            return Ok(false);
+        }
+        query.clone()
+    };
+    update(&mut candidate);
+    if !persistence
+        .update(&candidate)
+        .map_err(|_| QueryCommitError::Storage)?
+    {
+        return Ok(false);
+    }
+    if candidate.state == QueryState::Succeeded {
+        if let Some(result) = &mut candidate.result {
+            result.rows.truncate(1);
+        }
+        candidate.lazy_result = candidate.spec.managed_results;
+    }
+    *record.lock().map_err(|_| QueryCommitError::Unavailable)? = candidate;
+    Ok(true)
+}
+
+async fn commit_query_async<F>(
+    record: &Arc<Mutex<QueryRecord>>,
+    eligible: fn(QueryState) -> bool,
+    update: F,
+) -> Result<bool, QueryCommitError>
+where
+    F: FnOnce(&mut QueryRecord) + Send + 'static,
+{
+    let record = Arc::clone(record);
+    tokio::task::spawn_blocking(move || commit_query(&record, eligible, update))
+        .await
+        .map_err(|_| QueryCommitError::Unavailable)?
+}
+
+async fn fail_query(record: &Arc<Mutex<QueryRecord>>, reason: String, scanned: u64) {
+    let completed = now_epoch().ok();
+    let result = commit_query_async(record, QueryState::is_active, move |query| {
+        query.state = QueryState::Failed;
+        query.completion_time = completed;
+        query.reason = Some(reason);
+        query.scanned_bytes = scanned;
+        query.result = None;
+        query.lazy_result = false;
+    })
+    .await;
+    if result.is_err() {
+        let record = Arc::clone(record);
+        let _ = tokio::task::spawn_blocking(move || {
+            let persistence = match record.lock() {
+                Ok(query) => query.persistence.clone(),
+                Err(_) => return,
+            };
+            let _gate = persistence.as_ref().map(|context| {
+                context
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            if let Ok(mut query) = record.lock() {
+                if query.state.is_active() {
+                    query.state = QueryState::Failed;
+                    query.completion_time = completed;
+                    query.reason = Some(QUERY_STORAGE_FAILURE.into());
+                    query.scanned_bytes = scanned;
+                    query.result = None;
+                    query.lazy_result = false;
+                }
+            }
+        })
+        .await;
+    }
+}
+
 async fn run_query(
     registry: Weak<ServiceRegistry>,
     scope: Scope,
     record: Arc<Mutex<QueryRecord>>,
     engine: Option<Arc<dyn IcebergQueryEngine>>,
 ) {
-    let (spec, effective_output_location, caller) = {
-        let Ok(mut query) = record.lock() else {
-            return;
-        };
-        if query.state != QueryState::Queued {
+    match commit_query_async(
+        &record,
+        |state| state == QueryState::Queued,
+        |query| {
+            query.state = QueryState::Running;
+        },
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(_) => {
+            fail_query(&record, QUERY_STORAGE_FAILURE.into(), 0).await;
             return;
         }
-        query.state = QueryState::Running;
+    }
+    let (spec, effective_output_location, caller) = {
+        let Ok(query) = record.lock() else {
+            return;
+        };
         (
             query.spec.clone(),
             query.effective_output_location.clone(),
             query.caller.clone(),
         )
     };
-
     match execute_query(
         &registry,
         &scope,
@@ -1250,23 +1457,10 @@ async fn run_query(
     )
     .await
     {
-        Ok(()) => {}
+        Ok(()) | Err(WorkerFailure::Cancelled) => {}
         Err(WorkerFailure::Failed {
             reason, scanned, ..
-        }) => {
-            if let Ok(mut query) = record.lock() {
-                if query.state == QueryState::Running {
-                    query.state = QueryState::Failed;
-                    query.completion_time = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .ok()
-                        .map(|duration| duration.as_secs_f64());
-                    query.reason = Some(reason);
-                    query.scanned_bytes = scanned;
-                }
-            }
-        }
-        Err(WorkerFailure::Cancelled) => {}
+        }) => fail_query(&record, reason, scanned).await,
     }
 }
 
@@ -1299,29 +1493,26 @@ async fn execute_query(
             scanned,
         )
         .await?;
+    } else {
+        drop(csv);
     }
 
-    let cancelled = {
-        let mut query = record
-            .lock()
-            .map_err(|_| WorkerFailure::failed("Athena query state is unavailable", scanned))?;
-        match query.state {
-            QueryState::Running => {
-                query.state = QueryState::Succeeded;
-                query.completion_time = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .map(|duration| duration.as_secs_f64());
-                query.scanned_bytes = scanned;
-                query.result = Some(result);
-                false
-            }
-            QueryState::Cancelled => true,
-            _ => return Err(WorkerFailure::Cancelled),
-        }
-    };
-    if cancelled {
-        if !spec.managed_results {
+    let completed = now_epoch()
+        .map_err(|_| WorkerFailure::failed("Athena query clock is unavailable", scanned))?;
+    let committed = commit_query_async(
+        record,
+        |state| state == QueryState::Running,
+        move |query| {
+            query.state = QueryState::Succeeded;
+            query.completion_time = Some(completed);
+            query.scanned_bytes = scanned;
+            query.result = Some(result);
+            query.lazy_result = false;
+        },
+    )
+    .await;
+    if !matches!(committed, Ok(true)) {
+        if !spec.managed_results && !matches!(committed, Err(QueryCommitError::Unavailable)) {
             let _ = delete_object(
                 registry,
                 scope,
@@ -1332,7 +1523,10 @@ async fn execute_query(
             )
             .await;
         }
-        return Err(WorkerFailure::Cancelled);
+        return match committed {
+            Ok(_) => Err(WorkerFailure::Cancelled),
+            Err(_) => Err(WorkerFailure::failed(QUERY_STORAGE_FAILURE, scanned)),
+        };
     }
     Ok(())
 }
@@ -2502,7 +2696,7 @@ fn update_scanned(record: &Arc<Mutex<QueryRecord>>, scanned: u64) -> Result<(), 
     Ok(())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
 struct S3Location {
     bucket: String,
     key: String,
@@ -3377,6 +3571,8 @@ mod tests {
                 id: "result".into(),
             },
             Arc::new(Mutex::new(QueryRecord {
+                lazy_result: false,
+                persistence: None,
                 id: "result".into(),
                 spec: QuerySpec {
                     query_string: "SELECT id FROM data".into(),
@@ -3806,6 +4002,8 @@ mod tests {
                 id: id.clone(),
             },
             Arc::new(Mutex::new(QueryRecord {
+                lazy_result: false,
+                persistence: None,
                 id: id.clone(),
                 spec: QuerySpec {
                     query_string: "SELECT id, payload FROM events".into(),
@@ -4059,6 +4257,8 @@ mod tests {
                 key: format!("results/text-{index}.csv"),
             };
             let record = Arc::new(Mutex::new(QueryRecord {
+                lazy_result: false,
+                persistence: None,
                 id: format!("text-{index}"),
                 spec: spec.clone(),
                 effective_output_location: output.clone(),
@@ -4178,6 +4378,8 @@ mod tests {
             "public Glue Iceberg CreateTable must succeed"
         );
         let record = Arc::new(Mutex::new(QueryRecord {
+            lazy_result: false,
+            persistence: None,
             id: "query-iceberg".into(),
             spec: QuerySpec {
                 query_string: "SELECT COUNT(*) AS n FROM iceberg_events".into(),
@@ -4854,6 +5056,8 @@ mod preview_tests {
         );
         let spec=QuerySpec { query_string:"SELECT label, SUM(id) AS total FROM analytics_db.flat_items GROUP BY ALL ORDER BY label".into(), context:None,result_configuration:ResultConfiguration{output_location:String::new()},work_group:Some("preview".into()),engine:workgroups::Engine::DuckDB,selected_engine:"DuckDB".into(),managed_results:true };
         let record = Arc::new(Mutex::new(QueryRecord {
+            lazy_result: false,
+            persistence: None,
             id: "preview-query".into(),
             spec: spec.clone(),
             effective_output_location: S3Location {

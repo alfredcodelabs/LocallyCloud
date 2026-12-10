@@ -86,11 +86,12 @@ mod timestamp_bits {
 }
 
 pub(crate) struct AnalyticsState {
+    pub(crate) query_history: crate::athena::history::QueryHistory,
     pub(crate) workgroups: Mutex<
         std::collections::HashMap<Scope, BTreeMap<String, crate::athena::workgroups::WorkGroup>>,
     >,
     catalogs: DashMap<Scope, Arc<Mutex<Catalog>>>,
-    pub(crate) persistence: Option<crate::persistence::Persistence>,
+    pub(crate) persistence: Option<Arc<crate::persistence::Persistence>>,
     pub(crate) iceberg_creations: Arc<tokio::sync::Semaphore>,
 }
 
@@ -117,6 +118,7 @@ impl AnalyticsState {
 
     pub(crate) fn new() -> Self {
         Self {
+            query_history: crate::athena::history::QueryHistory::default(),
             catalogs: DashMap::new(),
             workgroups: Mutex::new(std::collections::HashMap::new()),
             persistence: None,
@@ -130,11 +132,12 @@ impl AnalyticsState {
     ) -> Result<Self, crate::persistence::PersistError> {
         let persistence = crate::persistence::Persistence::new(database, cipher)?;
         let state = Self {
-            persistence: Some(persistence),
+            persistence: Some(Arc::new(persistence)),
             ..Self::new()
         };
         if let Some(persistence) = &state.persistence {
             persistence.restore(&state)?;
+            state.query_history.restore(persistence)?;
         }
         Ok(state)
     }
