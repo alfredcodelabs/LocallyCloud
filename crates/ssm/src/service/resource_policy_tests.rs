@@ -10,10 +10,11 @@ const CONSUMER: &str = "987654321098";
 const REGION: &str = "us-east-1";
 
 #[derive(Default)]
-struct Evaluator {
-    calls: Mutex<Vec<(AuthorizationRequest, Option<String>, String)>>,
-    deny: AtomicBool,
-    deny_identity: AtomicBool,
+pub(super) struct Evaluator {
+    pub(super) calls: Mutex<Vec<(AuthorizationRequest, Option<String>, String)>>,
+    pub(super) deny: AtomicBool,
+    pub(super) deny_identity: AtomicBool,
+    pub(super) attested_organization: Mutex<Option<String>>,
 }
 impl AuthorizationEvaluator for Evaluator {
     fn strict_sigv4_required(&self) -> bool {
@@ -41,11 +42,26 @@ impl AuthorizationEvaluator for Evaluator {
         owner: &str,
     ) -> Result<(), AuthorizationError> {
         let missing = document.is_none();
+        // A narrow conditional seam, not a replacement IAM policy evaluator.
+        let attested = self.attested_organization.lock().unwrap().clone();
+        let wrong_organization = attested.as_deref().is_some_and(|current| {
+            document
+                .and_then(|document| serde_json::from_str::<Value>(document).ok())
+                .and_then(|document| document.get("Statement").and_then(Value::as_array).cloned())
+                .into_iter()
+                .flatten()
+                .any(|statement| {
+                    statement
+                        .pointer("/Condition/StringEquals/aws:PrincipalOrgID")
+                        .and_then(Value::as_str)
+                        .is_some_and(|grant| grant != current)
+                })
+        });
         self.calls
             .lock()
             .unwrap()
             .push((request, document.map(str::to_string), owner.into()));
-        if missing || self.deny.load(Ordering::SeqCst) {
+        if missing || wrong_organization || self.deny.load(Ordering::SeqCst) {
             Err(AuthorizationError::Denied)
         } else {
             Ok(())
@@ -59,7 +75,7 @@ impl NativeHandler for EmptyHandler {
         Response::new(Body::empty())
     }
 }
-fn fixture() -> (Arc<ServiceRegistry>, SsmHandler, Arc<Evaluator>) {
+pub(super) fn fixture() -> (Arc<ServiceRegistry>, SsmHandler, Arc<Evaluator>) {
     let registry = ServiceRegistry::with_known_services();
     let evaluator = Arc::new(Evaluator::default());
     registry.register_native_with_authorization_evaluator(
@@ -71,7 +87,7 @@ fn fixture() -> (Arc<ServiceRegistry>, SsmHandler, Arc<Evaluator>) {
     let handler = SsmHandler::new(Arc::downgrade(&registry));
     (registry, handler, evaluator)
 }
-fn request(account: &str, operation: &str, body: Value) -> ServiceRequest {
+pub(super) fn request(account: &str, operation: &str, body: Value) -> ServiceRequest {
     let mut headers = http::HeaderMap::new();
     headers.insert(
         "x-locallycloud-verified-external-sigv4",
@@ -96,7 +112,7 @@ fn request(account: &str, operation: &str, body: Value) -> ServiceRequest {
         request_id: "resource-policy".into(),
     }
 }
-async fn call(
+pub(super) async fn call(
     handler: &SsmHandler,
     account: &str,
     operation: &str,
@@ -283,16 +299,16 @@ async fn direct_reads_use_receiver_policy_and_owner_tags_without_same_name_fallb
     .await
     .unwrap();
     assert_eq!(local["Parameter"]["Value"], "consumer-decoy");
-    assert!(matches!(
-        call(
-            &handler,
-            CONSUMER,
-            "DescribeParameters",
-            json!({"Shared":true})
-        )
-        .await,
-        Err(SsmError::UnsupportedOperation(_))
-    ));
+    // A direct policy alone is not a standard RAM share and must not enter discovery.
+    let shared = call(
+        &handler,
+        CONSUMER,
+        "DescribeParameters",
+        json!({"Shared":true}),
+    )
+    .await
+    .unwrap();
+    assert!(shared["Parameters"].as_array().unwrap().is_empty());
 }
 
 // PolicyHash protects concurrent updates and deletion; max page size is50.

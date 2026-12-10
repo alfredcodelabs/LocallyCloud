@@ -189,38 +189,76 @@ impl RamHandler {
         &self,
         request: &ServiceRequest,
         resources: &[String],
-    ) -> Result<Vec<ShareableSubnet>, RamError> {
+    ) -> Result<ValidatedResources, RamError> {
         if resources.len() > MAX_RESOURCES_PER_CALL {
             return Err(RamError::ResourceLimit);
         }
-        if resources.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.authorize(request, "ec2:DescribeSubnets", "*", BTreeMap::new())?;
-        self.authorize(request, "ec2:DescribeVpcs", "*", BTreeMap::new())?;
-        let inventory = self
-            .registry()?
-            .subnet_inventory(&ServiceName::new("ec2"))
-            .ok_or(RamError::Unavailable)?;
-        let mut guards = Vec::new();
+        let mut validated = ValidatedResources {
+            kind: None,
+            parameters: BTreeMap::new(),
+            subnets: Vec::new(),
+        };
         for resource in resources {
-            let id = subnet_arn(resource, &request.account_id, &request.region)?;
-            let subnet = inventory
-                .subnet(&request.account_id, &request.region, &id)?
-                .ok_or(RamError::UnknownResource)?;
-            if subnet.arn != *resource
-                || subnet.owner_account_id != request.account_id
-                || subnet.region != request.region
-                || subnet.subnet_id != id
-            {
-                return Err(RamError::UnknownResource);
+            let (kind, id) = resource_arn(resource, &request.account_id, &request.region)?;
+            if validated.kind.is_some_and(|previous| previous != kind) {
+                return Err(RamError::Unsupported("mixed resource types in one share"));
             }
-            if subnet.is_default_vpc {
-                return Err(RamError::NotPermitted);
+            validated.kind = Some(kind);
+            match kind {
+                ResourceKind::Subnet => {
+                    self.authorize(request, "ec2:DescribeSubnets", "*", BTreeMap::new())?;
+                    self.authorize(request, "ec2:DescribeVpcs", "*", BTreeMap::new())?;
+                    let inventory = self
+                        .registry()?
+                        .subnet_inventory(&ServiceName::new("ec2"))
+                        .ok_or(RamError::Unavailable)?;
+                    let subnet = inventory
+                        .subnet(&request.account_id, &request.region, &id)?
+                        .ok_or(RamError::UnknownResource)?;
+                    if subnet.arn != *resource
+                        || subnet.owner_account_id != request.account_id
+                        || subnet.region != request.region
+                        || subnet.subnet_id != id
+                    {
+                        return Err(RamError::UnknownResource);
+                    }
+                    if subnet.is_default_vpc {
+                        return Err(RamError::NotPermitted);
+                    }
+                    validated.subnets.push(subnet);
+                }
+                ResourceKind::Parameter => {
+                    self.authorize(request, "ssm:DescribeParameters", "*", BTreeMap::new())?;
+                    self.authorize(
+                        request,
+                        "ssm:GetResourcePolicies",
+                        resource,
+                        BTreeMap::new(),
+                    )?;
+                    self.authorize(request, "ssm:PutResourcePolicy", resource, BTreeMap::new())?;
+                    let inventory = self
+                        .registry()?
+                        .parameter_inventory(&ServiceName::new("ssm"))
+                        .ok_or(RamError::Unavailable)?;
+                    let parameter = inventory
+                        .parameter(&request.account_id, &request.region, &id)?
+                        .ok_or(RamError::UnknownResource)?;
+                    if parameter.arn != *resource
+                        || parameter.owner_account_id != request.account_id
+                        || parameter.region != request.region
+                    {
+                        return Err(RamError::UnknownResource);
+                    }
+                    if !parameter.advanced {
+                        return Err(RamError::NotPermitted);
+                    }
+                    validated
+                        .parameters
+                        .insert(resource.clone(), parameter.generation);
+                }
             }
-            guards.push(subnet);
         }
-        Ok(guards)
+        Ok(validated)
     }
     fn eligible(
         &self,
@@ -228,7 +266,7 @@ impl RamHandler {
         participant: &str,
         member: &OrganizationMembership,
     ) -> Result<bool, RamError> {
-        if !share.permission
+        if share.permission == ManagedPermission::None
             || share.key.account == participant
             || share.organization_id != member.organization_id
             || share.management_account != member.management_account_id
@@ -447,7 +485,8 @@ impl ResourceSharingApi for RamHandler {
                     continue;
                 }
                 if let Some(share) = self.store.share(&key)? {
-                    if share.resources.contains(resource_arn)
+                    if share.permission == ManagedPermission::Subnet
+                        && share.resources.contains(resource_arn)
                         && self.eligible(&share, participant, &member)?
                     {
                         return Ok(true);
@@ -458,6 +497,55 @@ impl ResourceSharingApi for RamHandler {
         })();
         result.map_err(sharing_error)
     }
+    fn parameter_grant(
+        &self,
+        arn: &str,
+        owner: &str,
+        participant: &str,
+        generation: &str,
+    ) -> Result<Option<locallycloud_core::integration::sharing::ParameterShareGrant>, SharingError>
+    {
+        (|| {
+            if !valid_account(owner) || !valid_account(participant) {
+                return Err(RamError::InvalidParameter);
+            }
+            let parsed = locallycloud_core::integration::arn::Arn::parse(arn)
+                .map_err(|_| RamError::MalformedArn)?;
+            let (kind, _) = resource_arn(arn, owner, &parsed.region)?;
+            if kind != ResourceKind::Parameter {
+                return Err(RamError::InvalidParameter);
+            }
+            let Some(member) = self
+                .organizations()?
+                .organization_for_account(participant)?
+            else {
+                return Ok(None);
+            };
+            for key in self.store.resource_keys(arn)? {
+                if key.account != owner {
+                    continue;
+                }
+                if let Some(share) = self.store.share(&key)? {
+                    if share.permission == ManagedPermission::SsmParameterReadOnly
+                        && share.resources.contains(arn)
+                        && share
+                            .parameter_generations
+                            .get(arn)
+                            .is_some_and(|stored| stored == generation)
+                        && self.eligible(&share, participant, &member)?
+                    {
+                        return Ok(Some(
+                            locallycloud_core::integration::sharing::ParameterShareGrant {
+                                organization_id: share.organization_id.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(None)
+        })()
+        .map_err(sharing_error)
+    }
     fn shared_resources(
         &self,
         participant: &str,
@@ -465,11 +553,9 @@ impl ResourceSharingApi for RamHandler {
         resource_type: &str,
     ) -> Result<Vec<SharedResource>, SharingError> {
         let result = (|| {
-            if !resource_type.eq_ignore_ascii_case(SUBNET_RESOURCE_TYPE) {
-                return Err(RamError::Unsupported(
-                    "resource types other than ec2:Subnet",
-                ));
-            }
+            let kind = ResourceKind::from_type(resource_type).ok_or(RamError::Unsupported(
+                "resource types other than ec2:Subnet and ssm:Parameter",
+            ))?;
             let Some(member) = self
                 .organizations()?
                 .organization_for_account(participant)?
@@ -482,7 +568,9 @@ impl ResourceSharingApi for RamHandler {
                 .recipient_keys(participant, region, &member.organization_id)?
             {
                 if let Some(share) = self.store.share(&key)? {
-                    if self.eligible(&share, participant, &member)? {
+                    if share.permission.kind() == Some(kind)
+                        && self.eligible(&share, participant, &member)?
+                    {
                         for arn in share.resources {
                             resources.insert(arn, share.key.account.clone());
                         }
@@ -554,7 +642,7 @@ fn context(
     principals: &[String],
     resources: &[String],
     request_tags: Option<&BTreeMap<String, String>>,
-) -> BTreeMap<String, Vec<String>> {
+) -> Result<BTreeMap<String, Vec<String>>, RamError> {
     let mut context = BTreeMap::new();
     if let Some(share) = share {
         context.insert("ram:resourcesharename".into(), vec![share.name.clone()]);
@@ -587,15 +675,32 @@ fn context(
     }
     if !resources.is_empty() {
         context.insert("ram:requestedresourcearns".into(), resources.to_vec());
+        let mut types = BTreeSet::new();
+        for resource in resources {
+            let arn = locallycloud_core::integration::arn::Arn::parse(resource)
+                .map_err(|_| RamError::MalformedArn)?;
+            let (kind, _) = resource_arn(resource, &arn.account_id, &arn.region)?;
+            types.insert(kind.as_str().to_owned());
+        }
         context.insert(
             "ram:requestedresourcetypes".into(),
-            vec![SUBNET_RESOURCE_TYPE.into()],
+            types.into_iter().collect(),
         );
     }
-    context.insert(
-        "ram:requestedpermissionarns".into(),
-        vec![SUBNET_PERMISSION_ARN.into()],
-    );
+    let requested_permission = if let Some(share) = share {
+        share.permission
+    } else if let Some(resource) = resources.first() {
+        let arn = locallycloud_core::integration::arn::Arn::parse(resource)
+            .map_err(|_| RamError::MalformedArn)?;
+        resource_arn(resource, &arn.account_id, &arn.region)?
+            .0
+            .permission()
+    } else {
+        ManagedPermission::None
+    };
+    if let Some(arn) = requested_permission.arn() {
+        context.insert("ram:requestedpermissionarns".into(), vec![arn.into()]);
+    }
     if let Some(tags) = request_tags {
         context.insert("aws:tagkeys".into(), tags.keys().cloned().collect());
         for (key, value) in tags {
@@ -605,7 +710,7 @@ fn context(
             );
         }
     }
-    context
+    Ok(context)
 }
 
 fn token(
@@ -636,23 +741,51 @@ fn token(
     ))
 }
 
-fn permission(arn: &str, version: Option<i32>) -> Result<(), RamError> {
+fn permission(arn: &str, version: Option<i32>) -> Result<ManagedPermission, RamError> {
     field(arn)?;
-    if arn != SUBNET_PERMISSION_ARN {
-        return Err(RamError::Unsupported(
-            "managed permissions other than AWSRAMDefaultPermissionSubnet",
-        ));
-    }
-    if version.is_some_and(|v| v != SUBNET_PERMISSION_VERSION) {
+    let permission = match arn {
+        SUBNET_PERMISSION_ARN => ManagedPermission::Subnet,
+        PARAMETER_PERMISSION_ARN => ManagedPermission::SsmParameterReadOnly,
+        _ => {
+            return Err(RamError::Unsupported(
+                "managed permissions other than subnet and SSM parameter read-only",
+            ))
+        }
+    };
+    let expected = match permission {
+        ManagedPermission::Subnet => SUBNET_PERMISSION_VERSION,
+        ManagedPermission::SsmParameterReadOnly => PARAMETER_PERMISSION_VERSION,
+        ManagedPermission::None => return Err(RamError::InvalidParameter),
+    };
+    if version.is_some_and(|value| value != expected) {
         return Err(RamError::UnknownResource);
     }
-    Ok(())
+    Ok(permission)
 }
 
-fn permission_summary() -> Value {
-    json!({"arn":SUBNET_PERMISSION_ARN,"version":SUBNET_PERMISSION_VERSION.to_string(),"defaultVersion":true,
-        "name":SUBNET_PERMISSION_NAME,"resourceType":SUBNET_RESOURCE_TYPE,"status":"ATTACHABLE",
-        "isResourceTypeDefault":true,"permissionType":"AWS_MANAGED","featureSet":"STANDARD"})
+fn permission_context(
+    selected: ManagedPermission,
+) -> Result<BTreeMap<String, Vec<String>>, RamError> {
+    let arn = selected.arn().ok_or(RamError::Internal)?;
+    let kind = selected.kind().ok_or(RamError::Internal)?;
+    Ok(BTreeMap::from([
+        ("ram:permissionarn".into(), vec![arn.into()]),
+        (
+            "ram:permissionresourcetype".into(),
+            vec![kind.as_str().into()],
+        ),
+        ("ram:requestedpermissionarns".into(), vec![arn.into()]),
+        (
+            "ram:requestedpermissionresourcetypes".into(),
+            vec![kind.as_str().into()],
+        ),
+    ]))
+}
+
+struct ValidatedResources {
+    kind: Option<ResourceKind>,
+    parameters: BTreeMap<String, String>,
+    subnets: Vec<ShareableSubnet>,
 }
 
 #[derive(Serialize, Deserialize)]

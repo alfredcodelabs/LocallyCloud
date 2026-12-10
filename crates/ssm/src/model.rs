@@ -109,6 +109,8 @@ pub(crate) struct ResourcePolicy {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ParameterRecord {
+    #[serde(default)]
+    pub(crate) generation: String,
     pub(crate) name: String,
     pub(crate) description: Option<String>,
     pub(crate) value: ParameterValue,
@@ -131,6 +133,7 @@ pub(crate) enum ParameterValueSnapshot {
 }
 
 pub(crate) struct ParameterSnapshot {
+    pub(crate) generation: String,
     pub(crate) tier: ParameterTier,
     pub(crate) resource_policies: Vec<ResourcePolicy>,
     pub(crate) tags: std::collections::BTreeMap<String, String>,
@@ -141,6 +144,7 @@ pub(crate) struct ParameterSnapshot {
 }
 
 pub(crate) struct ParameterMetadataSnapshot {
+    pub(crate) generation: String,
     pub(crate) tier: ParameterTier,
     pub(crate) name: String,
     pub(crate) description: Option<String>,

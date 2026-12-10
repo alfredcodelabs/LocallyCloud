@@ -29,7 +29,9 @@ impl From<SharingError> for RamError {
             SharingError::Denied => Self::NotPermitted,
             SharingError::InvalidRequest => Self::InvalidParameter,
             SharingError::Unavailable => Self::Unavailable,
-            SharingError::Unsupported => Self::Unsupported("organization or subnet capability"),
+            SharingError::Unsupported => {
+                Self::Unsupported("organization or resource inventory capability")
+            }
         }
     }
 }

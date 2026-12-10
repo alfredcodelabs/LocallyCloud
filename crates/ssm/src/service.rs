@@ -36,6 +36,9 @@ mod by_path;
 mod resource_policy;
 #[cfg(test)]
 mod resource_policy_tests;
+mod sharing;
+#[cfg(test)]
+mod sharing_tests;
 
 const KMS_CALL_LIMIT: Duration = Duration::from_secs(2);
 
@@ -404,64 +407,6 @@ impl SsmHandler {
             output["Parameter"]["Selector"] = selector.into();
         }
         Ok(output)
-    }
-
-    fn describe_parameters(
-        &self,
-        request: DescribeParametersRequest,
-        scope: &Scope,
-        service_request: &ServiceRequest,
-    ) -> Result<Value, SsmError> {
-        self.authorize(service_request, "ssm:DescribeParameters", "*")?;
-        if request.shared.unwrap_or(false) {
-            return Err(SsmError::UnsupportedOperation(
-                "Shared parameter discovery through AWS RAM",
-            ));
-        }
-        if request.max_results.is_some()
-            || request.next_token.is_some()
-            || (request.filters.is_some() && request.parameter_filters.is_some())
-        {
-            return Err(SsmError::Validation);
-        }
-
-        let exact_name = match (
-            request.filters.as_deref(),
-            request.parameter_filters.as_deref(),
-        ) {
-            (None, None) => None,
-            (Some([filter]), None) if filter.key == "Name" && filter.values.len() == 1 => {
-                Some(filter.values[0].as_str())
-            }
-            (None, Some([filter]))
-                if filter.key == "Name"
-                    && filter.option.as_deref().unwrap_or("Equals") == "Equals"
-                    && filter.values.len() == 1 =>
-            {
-                Some(filter.values[0].as_str())
-            }
-            _ => return Err(SsmError::Validation),
-        };
-        if let Some(name) = exact_name {
-            validate_name(name)?;
-        }
-
-        let parameters = self
-            .store
-            .describe(scope, exact_name)
-            .into_iter()
-            .map(|parameter| ParameterMetadataOutput {
-                name: parameter.name,
-                parameter_type: parameter.parameter_type,
-                description: parameter.description,
-                key_id: parameter.key_id,
-                last_modified_date: parameter.last_modified_date,
-                version: parameter.version,
-                tier: parameter.tier.as_str(),
-                data_type: "text",
-            })
-            .collect();
-        serialize(DescribeParametersResponse { parameters })
     }
 
     async fn delete_parameter(

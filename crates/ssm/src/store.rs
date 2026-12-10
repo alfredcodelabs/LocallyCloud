@@ -157,6 +157,7 @@ impl ParameterStore {
         }
         let record = match existing {
             None => ParameterRecord {
+                generation: uuid::Uuid::new_v4().to_string(),
                 name,
                 description,
                 value,
@@ -199,6 +200,7 @@ impl ParameterStore {
             .get(&StoreKey::new(scope, name))
             .ok_or(SsmError::ParameterNotFound)?;
         Ok(ParameterSnapshot {
+            generation: record.generation.clone(),
             tier: record.tier,
             resource_policies: record.resource_policies.values().cloned().collect(),
             tags: record.tags.clone(),
@@ -221,6 +223,21 @@ impl ParameterStore {
             },
             version: record.version,
             last_modified_date: record.last_modified_date,
+        })
+    }
+
+    /// Metadata-only snapshot: inventory and discovery never materialize parameter values.
+    pub(crate) fn metadata(&self, scope: &Scope, name: &str) -> Option<ParameterMetadataSnapshot> {
+        let entry = self.parameters.get(&StoreKey::new(scope, name))?;
+        Some(ParameterMetadataSnapshot {
+            generation: entry.generation.clone(),
+            tier: entry.tier,
+            name: entry.name.clone(),
+            description: entry.description.clone(),
+            parameter_type: entry.value.parameter_type(),
+            key_id: entry.value.key_id().map(str::to_owned),
+            version: entry.version,
+            last_modified_date: entry.last_modified_date,
         })
     }
 
@@ -365,6 +382,7 @@ impl ParameterStore {
         names.into_sorted_vec()
     }
 
+    #[cfg(test)]
     pub(crate) fn describe(
         &self,
         scope: &Scope,
@@ -378,6 +396,7 @@ impl ParameterStore {
                     && exact_name.is_none_or(|name| entry.key().name == name)
             })
             .map(|entry| ParameterMetadataSnapshot {
+                generation: entry.generation.clone(),
                 tier: entry.tier,
                 name: entry.name.clone(),
                 description: entry.description.clone(),

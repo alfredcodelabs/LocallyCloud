@@ -16,7 +16,8 @@ use crate::integration::logs::{InternalLogSink, INTERNAL_LOG_SINK_VERSION};
 use crate::integration::metrics::{MetricSink, METRIC_SINK_VERSION};
 use crate::integration::s3::{S3DeliveryAuthorizationApi, S3_DELIVERY_AUTHORIZATION_VERSION};
 use crate::integration::sharing::{
-    OrganizationsApi, ResourceSharingApi, SubnetInventory, SHARING_INTERNAL_API_VERSION,
+    OrganizationsApi, ParameterInventory, ResourceSharingApi, SubnetInventory,
+    SHARING_INTERNAL_API_VERSION,
 };
 use crate::integration::InternalDispatcher;
 use dashmap::DashMap;
@@ -98,6 +99,7 @@ pub struct ServiceEntry {
     organizations_api: Option<Arc<dyn OrganizationsApi>>,
     resource_sharing_api: Option<Arc<dyn ResourceSharingApi>>,
     subnet_inventory: Option<Arc<dyn SubnetInventory>>,
+    parameter_inventory: Option<Arc<dyn ParameterInventory>>,
 }
 
 #[derive(Default)]
@@ -113,6 +115,7 @@ struct NativeCapabilities {
     organizations_api: Option<Arc<dyn OrganizationsApi>>,
     resource_sharing_api: Option<Arc<dyn ResourceSharingApi>>,
     subnet_inventory: Option<Arc<dyn SubnetInventory>>,
+    parameter_inventory: Option<Arc<dyn ParameterInventory>>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -304,6 +307,7 @@ impl ServiceRegistry {
                 organizations_api: None,
                 resource_sharing_api: None,
                 subnet_inventory: None,
+                parameter_inventory: None,
             },
         );
     }
@@ -433,6 +437,7 @@ impl ServiceRegistry {
             organizations_api,
             resource_sharing_api,
             subnet_inventory,
+            parameter_inventory,
         } = capabilities;
         self.services.insert(
             name,
@@ -451,6 +456,7 @@ impl ServiceRegistry {
                 organizations_api,
                 resource_sharing_api,
                 subnet_inventory,
+                parameter_inventory,
             },
         );
     }
@@ -678,6 +684,37 @@ impl ServiceRegistry {
             }
             entry
                 .subnet_inventory
+                .as_ref()
+                .filter(|api| api.version() == SHARING_INTERNAL_API_VERSION)
+                .cloned()
+        })
+    }
+
+    pub fn register_native_with_parameter_inventory(
+        &self,
+        name: ServiceName,
+        metadata: ServiceMetadata,
+        handler: Arc<dyn NativeHandler>,
+        api: Arc<dyn ParameterInventory>,
+    ) {
+        self.register_native_entry(
+            name,
+            metadata,
+            handler,
+            NativeCapabilities {
+                parameter_inventory: Some(api),
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn parameter_inventory(&self, name: &ServiceName) -> Option<Arc<dyn ParameterInventory>> {
+        self.services.get(name).and_then(|entry| {
+            if entry.disposition != Disposition::Native || entry.handler.is_none() {
+                return None;
+            }
+            entry
+                .parameter_inventory
                 .as_ref()
                 .filter(|api| api.version() == SHARING_INTERNAL_API_VERSION)
                 .cloned()
@@ -1116,7 +1153,8 @@ mod tests {
     #[test]
     fn sharing_capabilities_require_current_native_handler_and_version() {
         use crate::integration::sharing::{
-            OrganizationMembership, ShareableSubnet, SharedResource, SharingError,
+            OrganizationMembership, ShareableParameter, ShareableSubnet, SharedResource,
+            SharingError,
         };
         struct Api(u16);
         impl OrganizationsApi for Api {
@@ -1169,10 +1207,24 @@ mod tests {
                 Ok(None)
             }
         }
+        impl ParameterInventory for Api {
+            fn version(&self) -> u16 {
+                self.0
+            }
+            fn parameter(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<Option<ShareableParameter>, SharingError> {
+                Ok(None)
+            }
+        }
         let registry = ServiceRegistry::new();
         let org = ServiceName::new("organizations");
         let ram = ServiceName::new("ram");
         let ec2 = ServiceName::new("ec2");
+        let ssm = ServiceName::new("ssm");
         let metadata = ServiceMetadata::new(AwsProtocol::Json11, None);
         for version in [
             SHARING_INTERNAL_API_VERSION,
@@ -1196,17 +1248,25 @@ mod tests {
                 Arc::new(TestHandler),
                 Arc::new(Api(version)),
             );
+            registry.register_native_with_parameter_inventory(
+                ssm.clone(),
+                metadata.clone(),
+                Arc::new(TestHandler),
+                Arc::new(Api(version)),
+            );
             let compatible = version == SHARING_INTERNAL_API_VERSION;
             assert_eq!(registry.organizations_api(&org).is_some(), compatible);
             assert_eq!(registry.resource_sharing_api(&ram).is_some(), compatible);
             assert_eq!(registry.subnet_inventory(&ec2).is_some(), compatible);
+            assert_eq!(registry.parameter_inventory(&ssm).is_some(), compatible);
         }
-        for name in [&org, &ram, &ec2] {
+        for name in [&org, &ram, &ec2, &ssm] {
             registry.register_native(name.clone(), metadata.clone(), Arc::new(TestHandler));
         }
         assert!(registry.organizations_api(&org).is_none());
         assert!(registry.resource_sharing_api(&ram).is_none());
         assert!(registry.subnet_inventory(&ec2).is_none());
+        assert!(registry.parameter_inventory(&ssm).is_none());
         registry.register_native_with_organizations_api(
             org.clone(),
             metadata.clone(),
@@ -1225,12 +1285,19 @@ mod tests {
             Arc::new(TestHandler),
             Arc::new(Api(SHARING_INTERNAL_API_VERSION)),
         );
-        for name in [&org, &ram, &ec2] {
+        registry.register_native_with_parameter_inventory(
+            ssm.clone(),
+            metadata.clone(),
+            Arc::new(TestHandler),
+            Arc::new(Api(SHARING_INTERNAL_API_VERSION)),
+        );
+        for name in [&org, &ram, &ec2, &ssm] {
             registry.register_proxied(name.clone(), metadata.clone());
         }
         assert!(registry.organizations_api(&org).is_none());
         assert!(registry.resource_sharing_api(&ram).is_none());
         assert!(registry.subnet_inventory(&ec2).is_none());
+        assert!(registry.parameter_inventory(&ssm).is_none());
     }
 
     #[test]

@@ -155,11 +155,15 @@ pub(crate) struct GetParameterResponse {
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct DescribeParametersResponse {
     pub(crate) parameters: Vec<ParameterMetadataOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) next_token: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct ParameterMetadataOutput {
+    #[serde(rename = "ARN")]
+    pub(crate) arn: String,
     pub(crate) name: String,
     #[serde(rename = "Type")]
     pub(crate) parameter_type: &'static str,

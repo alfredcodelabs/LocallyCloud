@@ -71,11 +71,15 @@ impl RamHandler {
             return Err(RamError::NotPermitted);
         }
         if input.permission_arns.len() > 1 {
-            return Err(RamError::InvalidParameter);
+            return Err(RamError::Unsupported(
+                "multiple managed permissions in one share",
+            ));
         }
-        for arn in &input.permission_arns {
-            permission(arn, None)?;
-        }
+        let requested_permission = input
+            .permission_arns
+            .first()
+            .map(|arn| permission(arn, None))
+            .transpose()?;
         let tags = tags(input.tags)?;
         let token = token(request, route, body, input.client_token)?;
         let key = ShareKey {
@@ -84,14 +88,17 @@ impl RamHandler {
             id: uuid::Uuid::new_v4().to_string(),
         };
         let allow_external = input.allow_external_principals.unwrap_or(true);
-        let extra = context(
+        let mut extra = context(
             None,
             Some(&input.name),
             Some(allow_external),
             &input.principals,
             &input.resource_arns,
             Some(&tags),
-        );
+        )?;
+        if let Some(arn) = requested_permission.and_then(ManagedPermission::arn) {
+            extra.insert("ram:requestedpermissionarns".into(), vec![arn.into()]);
+        }
         self.authorize_operation(request, route, &key.arn(), extra)?;
         if let Some(response) = self.store.replay(&token.0, &token.1)? {
             return Ok(response);
@@ -101,9 +108,22 @@ impl RamHandler {
             return Err(RamError::NotPermitted);
         }
         let principals = self.validate_principals(&organization, &input.principals)?;
-        let _guards = self.validate_resources(request, &input.resource_arns)?;
+        let ValidatedResources {
+            kind,
+            parameters: parameter_generations,
+            subnets: _guards,
+        } = self.validate_resources(request, &input.resource_arns)?;
+        if requested_permission
+            .is_some_and(|permission| kind.is_some_and(|kind| permission.kind() != Some(kind)))
+        {
+            return Err(RamError::Unsupported(
+                "managed permission does not match resource type",
+            ));
+        }
+        let selected_permission = requested_permission
+            .or_else(|| kind.map(ResourceKind::permission))
+            .unwrap_or_default();
         let timestamp = now()?;
-        let has_permission = !input.resource_arns.is_empty() || !input.permission_arns.is_empty();
         let share = ResourceShare {
             key: key.clone(),
             name: input.name,
@@ -115,7 +135,8 @@ impl RamHandler {
             tags,
             created_at: timestamp,
             updated_at: timestamp,
-            permission: has_permission,
+            permission: selected_permission,
+            parameter_generations,
             revision: 1,
         };
         let response = json!({"resourceShare":share.output(),"clientToken":token.0.token});
@@ -132,7 +153,7 @@ impl RamHandler {
     ) -> Result<ResourceShare, RamError> {
         let key = self.owned_key(request, arn)?;
         let share = self.store.share(&key)?;
-        let mut extra = context(share.as_ref(), None, None, &[], &[], None);
+        let mut extra = context(share.as_ref(), None, None, &[], &[], None)?;
         extra.extend(body_context);
         self.authorize_operation(request, route, arn, extra)?;
         share.ok_or(RamError::UnknownResource)
@@ -165,7 +186,7 @@ impl RamHandler {
             &input.principals,
             &input.resource_arns,
             None,
-        );
+        )?;
         let mut share = self.authorized_share(request, route, &input.resource_share_arn, extra)?;
         if let Some(response) = self.store.replay(&token.0, &token.1)? {
             return Ok(response);
@@ -174,7 +195,7 @@ impl RamHandler {
         let (principals, guards) = match action {
             AssociationAction::Disassociate => {
                 for resource in &input.resource_arns {
-                    subnet_arn(resource, &request.account_id, &request.region)?;
+                    resource_arn(resource, &request.account_id, &request.region)?;
                 }
                 let principals = input
                     .principals
@@ -183,6 +204,7 @@ impl RamHandler {
                     .collect::<Result<BTreeSet<_>, _>>()?;
                 for resource in &input.resource_arns {
                     share.resources.remove(resource);
+                    share.parameter_generations.remove(resource);
                 }
                 for principal in &principals {
                     share.principals.remove(principal);
@@ -197,11 +219,22 @@ impl RamHandler {
                     return Err(RamError::NotPermitted);
                 }
                 let principals = self.validate_principals(&organization, &input.principals)?;
-                let guards = self.validate_resources(request, &input.resource_arns)?;
+                let ValidatedResources {
+                    kind,
+                    parameters,
+                    subnets: guards,
+                } = self.validate_resources(request, &input.resource_arns)?;
+                let existing = share.resource_kind()?;
+                if existing.is_some_and(|existing| kind.is_some_and(|kind| kind != existing)) {
+                    return Err(RamError::Unsupported("mixed resource types in one share"));
+                }
                 share.resources.extend(input.resource_arns.iter().cloned());
+                share.parameter_generations.extend(parameters);
                 share.principals.extend(principals.iter().cloned());
-                if !input.resource_arns.is_empty() {
-                    share.permission = true;
+                if share.permission == ManagedPermission::None {
+                    if let Some(kind) = kind {
+                        share.permission = kind.permission();
+                    }
                 }
                 (principals, guards)
             }
@@ -250,7 +283,7 @@ impl RamHandler {
                 &[],
                 &[],
                 None,
-            ),
+            )?,
         )?;
         if let Some(response) = self.store.replay(&token.0, &token.1)? {
             return Ok(response);
@@ -288,7 +321,7 @@ impl RamHandler {
             request,
             route,
             &key.arn(),
-            context(current.as_ref(), None, None, &[], &[], None),
+            context(current.as_ref(), None, None, &[], &[], None)?,
         )?;
         if let Some(response) = self.store.replay(&token.0, &token.1)? {
             return Ok(response);
@@ -316,7 +349,7 @@ impl RamHandler {
             request,
             route,
             &arn,
-            context(None, None, None, &[], &[], Some(&tags)),
+            context(None, None, None, &[], &[], Some(&tags))?,
         )?;
         let revision = share.revision;
         share.tags.extend(tags);
@@ -372,21 +405,36 @@ impl RamHandler {
         body: &Value,
     ) -> Result<Value, RamError> {
         let input: protocol::PermissionAssociation = decode(body)?;
-        permission(&input.permission_arn, input.permission_version)?;
+        let requested = permission(&input.permission_arn, input.permission_version)?;
         let token = token(request, route, body, input.client_token)?;
-        let mut share =
-            self.authorized_share(request, route, &input.resource_share_arn, BTreeMap::new())?;
+        let mut share = self.authorized_share(
+            request,
+            route,
+            &input.resource_share_arn,
+            permission_context(requested)?,
+        )?;
+        self.authorize_operation(
+            request,
+            route,
+            &input.permission_arn,
+            permission_context(requested)?,
+        )?;
         if let Some(response) = self.store.replay(&token.0, &token.1)? {
             return Ok(response);
         }
         let revision = share.revision;
-        if share.permission && input.replace != Some(true) {
+        if share.permission != ManagedPermission::None && input.replace != Some(true) {
             return Err(RamError::NotPermitted);
         }
-        if !share.permission && !share.resources.is_empty() {
+        if share.permission == ManagedPermission::None && !share.resources.is_empty() {
             return Err(RamError::NotPermitted);
         }
-        share.permission = true;
+        if !share.resources.is_empty() && share.resource_kind()? != requested.kind() {
+            return Err(RamError::Unsupported(
+                "managed permission does not match resource type",
+            ));
+        }
+        share.permission = requested;
         share.updated_at = now()?;
         share.revision = revision.checked_add(1).ok_or(RamError::Internal)?;
         let response = json!({"returnValue":true,"clientToken":token.0.token});
@@ -406,10 +454,20 @@ impl RamHandler {
         body: &Value,
     ) -> Result<Value, RamError> {
         let input: protocol::PermissionDisassociation = decode(body)?;
-        permission(&input.permission_arn, None)?;
+        let requested = permission(&input.permission_arn, None)?;
         let token = token(request, route, body, input.client_token)?;
-        let mut share =
-            self.authorized_share(request, route, &input.resource_share_arn, BTreeMap::new())?;
+        let mut share = self.authorized_share(
+            request,
+            route,
+            &input.resource_share_arn,
+            permission_context(requested)?,
+        )?;
+        self.authorize_operation(
+            request,
+            route,
+            &input.permission_arn,
+            permission_context(requested)?,
+        )?;
         if let Some(response) = self.store.replay(&token.0, &token.1)? {
             return Ok(response);
         }
@@ -417,7 +475,10 @@ impl RamHandler {
         if !share.resources.is_empty() {
             return Err(RamError::NotPermitted);
         }
-        share.permission = false;
+        if share.permission != requested {
+            return Err(RamError::UnknownResource);
+        }
+        share.permission = ManagedPermission::None;
         share.updated_at = now()?;
         share.revision = revision.checked_add(1).ok_or(RamError::Internal)?;
         let response = json!({"returnValue":true,"clientToken":token.0.token});

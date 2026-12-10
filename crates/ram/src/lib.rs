@@ -1,4 +1,4 @@
-//! AWS Resource Access Manager for verified organization-owned VPC subnets.
+//! AWS Resource Access Manager for verified organization-owned subnets and SSM parameters.
 mod error;
 mod model;
 mod protocol;

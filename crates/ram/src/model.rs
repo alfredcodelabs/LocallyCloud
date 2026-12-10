@@ -9,6 +9,153 @@ pub(crate) const SUBNET_PERMISSION_NAME: &str = "AWSRAMDefaultPermissionSubnet";
 pub(crate) const SUBNET_PERMISSION_ARN: &str =
     "arn:aws:ram::aws:permission/AWSRAMDefaultPermissionSubnet";
 pub(crate) const SUBNET_PERMISSION_VERSION: i32 = 1;
+pub(crate) const PARAMETER_RESOURCE_TYPE: &str = "ssm:Parameter";
+pub(crate) const PARAMETER_PERMISSION_NAME: &str = "AWSRAMDefaultPermissionSSMParameterReadOnly";
+pub(crate) const PARAMETER_PERMISSION_ARN: &str =
+    "arn:aws:ram::aws:permission/AWSRAMDefaultPermissionSSMParameterReadOnly";
+pub(crate) const PARAMETER_PERMISSION_VERSION: i32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResourceKind {
+    Subnet,
+    Parameter,
+}
+impl ResourceKind {
+    pub(crate) const ALL: [Self; 2] = [Self::Subnet, Self::Parameter];
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Subnet => SUBNET_RESOURCE_TYPE,
+            Self::Parameter => PARAMETER_RESOURCE_TYPE,
+        }
+    }
+    pub(crate) fn service(self) -> &'static str {
+        match self {
+            Self::Subnet => "ec2",
+            Self::Parameter => "ssm",
+        }
+    }
+    pub(crate) fn from_type(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str().eq_ignore_ascii_case(value))
+    }
+    pub(crate) fn permission(self) -> ManagedPermission {
+        match self {
+            Self::Subnet => ManagedPermission::Subnet,
+            Self::Parameter => ManagedPermission::SsmParameterReadOnly,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) enum ManagedPermission {
+    #[default]
+    None,
+    Subnet,
+    SsmParameterReadOnly,
+}
+impl<'de> Deserialize<'de> for ManagedPermission {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ManagedPermission;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a supported managed permission or a legacy boolean")
+            }
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    ManagedPermission::Subnet
+                } else {
+                    ManagedPermission::None
+                })
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "None" => Ok(ManagedPermission::None),
+                    "Subnet" => Ok(ManagedPermission::Subnet),
+                    "SsmParameterReadOnly" => Ok(ManagedPermission::SsmParameterReadOnly),
+                    _ => Err(E::unknown_variant(
+                        value,
+                        &["None", "Subnet", "SsmParameterReadOnly"],
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+impl ManagedPermission {
+    pub(crate) fn kind(self) -> Option<ResourceKind> {
+        match self {
+            Self::None => None,
+            Self::Subnet => Some(ResourceKind::Subnet),
+            Self::SsmParameterReadOnly => Some(ResourceKind::Parameter),
+        }
+    }
+    pub(crate) fn arn(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Subnet => Some(SUBNET_PERMISSION_ARN),
+            Self::SsmParameterReadOnly => Some(PARAMETER_PERMISSION_ARN),
+        }
+    }
+    pub(crate) fn summary(self) -> Option<serde_json::Value> {
+        let kind = self.kind()?;
+        let (name, version) = match self {
+            Self::None => return None,
+            Self::Subnet => (SUBNET_PERMISSION_NAME, SUBNET_PERMISSION_VERSION),
+            Self::SsmParameterReadOnly => (PARAMETER_PERMISSION_NAME, PARAMETER_PERMISSION_VERSION),
+        };
+        Some(
+            serde_json::json!({"arn":self.arn()?,"version":version.to_string(),"defaultVersion":true,"name":name,"resourceType":kind.as_str(),"status":"ATTACHABLE","isResourceTypeDefault":true,"permissionType":"AWS_MANAGED","featureSet":"STANDARD"}),
+        )
+    }
+    pub(crate) fn actions(self) -> &'static [&'static str] {
+        match self {
+            Self::None => &[],
+            Self::Subnet => &[
+                "ec2:RunInstances",
+                "ec2:CreateNetworkInterface",
+                "ec2:DescribeSubnets",
+            ],
+            Self::SsmParameterReadOnly => &[
+                "ssm:DescribeParameters",
+                "ssm:GetParameter",
+                "ssm:GetParameters",
+            ],
+        }
+    }
+}
+
+pub(crate) fn resource_arn(
+    value: &str,
+    owner: &str,
+    region: &str,
+) -> Result<(ResourceKind, String), RamError> {
+    field(value)?;
+    let arn = Arn::parse(value).map_err(|_| RamError::MalformedArn)?;
+    if arn.partition != "aws"
+        || !arn.has_valid_account()
+        || arn.account_id != owner
+        || arn.region != region
+    {
+        return Err(RamError::UnknownResource);
+    }
+    match arn.service.as_str() {
+        "ec2" => Ok((ResourceKind::Subnet, subnet_arn(value, owner, region)?)),
+        "ssm" => {
+            let name = arn
+                .resource
+                .strip_prefix("parameter/")
+                .filter(|name| !name.is_empty() && !name.contains(':'))
+                .ok_or(RamError::UnknownResource)?;
+            Ok((ResourceKind::Parameter, name.into()))
+        }
+        _ => Err(RamError::Unsupported(
+            "resource types other than ec2:Subnet and ssm:Parameter",
+        )),
+    }
+}
 // https://docs.aws.amazon.com/ram/latest/userguide/service-quotas.html
 pub(crate) const MAX_SHARES_PER_REGION: usize = 25_000;
 pub(crate) const MAX_ASSOCIATIONS_PER_SHARE: usize = 5_000;
@@ -130,11 +277,24 @@ pub(crate) struct ResourceShare {
     pub tags: BTreeMap<String, String>,
     pub created_at: f64,
     pub updated_at: f64,
-    pub permission: bool,
+    pub permission: ManagedPermission,
+    #[serde(default)]
+    pub parameter_generations: BTreeMap<String, String>,
     pub revision: u64,
 }
 
 impl ResourceShare {
+    pub(crate) fn resource_kind(&self) -> Result<Option<ResourceKind>, RamError> {
+        let mut kind = self.permission.kind();
+        for arn in &self.resources {
+            let (next, _) = resource_arn(arn, &self.key.account, &self.key.region)?;
+            if kind.is_some_and(|kind| kind != next) {
+                return Err(RamError::Unsupported("mixed resource types in one share"));
+            }
+            kind = Some(next);
+        }
+        Ok(kind)
+    }
     pub(crate) fn output(&self) -> serde_json::Value {
         serde_json::json!({
             "resourceShareArn":self.key.arn(), "name":self.name,

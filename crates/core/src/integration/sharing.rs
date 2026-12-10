@@ -1,4 +1,4 @@
-//! Verified organization membership and resource grants used by shared VPCs.
+//! Verified organization membership and resource grants used by native services.
 //!
 //! These capabilities are available only from registered native handlers. Client
 //! headers and resource names never attest membership or a resource owner's identity.
@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::authorization::AuthorizationRequest;
 
-pub const SHARING_INTERNAL_API_VERSION: u16 = 2;
+pub const SHARING_INTERNAL_API_VERSION: u16 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrganizationFeatureSet {
@@ -85,6 +85,12 @@ pub struct SharedResource {
     pub owner_account_id: String,
 }
 
+/// The verified organization under which RAM admitted this parameter grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParameterShareGrant {
+    pub organization_id: String,
+}
+
 pub trait ResourceSharingApi: Send + Sync {
     fn version(&self) -> u16 {
         SHARING_INTERNAL_API_VERSION
@@ -107,6 +113,43 @@ pub trait ResourceSharingApi: Send + Sync {
         region: &str,
         resource_type: &str,
     ) -> Result<Vec<SharedResource>, SharingError>;
+
+    /// Authorize only this parameter incarnation using committed RAM grants.
+    /// Never call the parameter inventory here: the caller supplies its snapshot.
+    fn parameter_grant(
+        &self,
+        _resource_arn: &str,
+        _owner_account: &str,
+        _participant: &str,
+        _generation: &str,
+    ) -> Result<Option<ParameterShareGrant>, SharingError> {
+        Err(SharingError::Unsupported)
+    }
+}
+
+/// Metadata only: RAM validation must not read parameter values or ciphertext.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareableParameter {
+    pub arn: String,
+    pub owner_account_id: String,
+    pub region: String,
+    pub name: String,
+    /// Stable across overwrites/restarts, different after deletion and recreation.
+    pub generation: String,
+    pub advanced: bool,
+}
+
+pub trait ParameterInventory: Send + Sync {
+    fn version(&self) -> u16 {
+        SHARING_INTERNAL_API_VERSION
+    }
+
+    fn parameter(
+        &self,
+        owner: &str,
+        region: &str,
+        name: &str,
+    ) -> Result<Option<ShareableParameter>, SharingError>;
 }
 
 pub struct ShareableSubnet {

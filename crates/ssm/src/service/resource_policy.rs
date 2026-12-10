@@ -206,7 +206,12 @@ impl SsmHandler {
             }
         }
         context.insert("aws:resourceaccount".into(), vec![owner.account_id.clone()]);
-        let document = combined_policy(policies)?;
+        let document = read_policy(
+            policies,
+            self.ram_read_grant(request, owner, name, parameter)?,
+            &request.account_id,
+            &resource,
+        )?;
         evaluator
             .authorize_resource_policy_explained(
                 AuthorizationRequest {
@@ -241,4 +246,32 @@ fn combined_policy(policies: &[ResourcePolicy]) -> Result<Option<String>, SsmErr
     Ok(Some(
         json!({"Version":"2012-10-17", "Statement":statements}).to_string(),
     ))
+}
+
+fn read_policy(
+    policies: &[ResourcePolicy],
+    ram_grant: Option<locallycloud_core::integration::sharing::ParameterShareGrant>,
+    participant: &str,
+    resource: &str,
+) -> Result<Option<String>, SsmError> {
+    let document = combined_policy(policies)?;
+    let Some(ram_grant) = ram_grant else {
+        return Ok(document);
+    };
+    let mut document = match document {
+        Some(document) => {
+            serde_json::from_str::<Value>(&document).map_err(|_| SsmError::Internal)?
+        }
+        None => json!({"Version":"2012-10-17","Statement":[]}),
+    };
+    document
+        .get_mut("Statement")
+        .and_then(Value::as_array_mut)
+        .ok_or(SsmError::Internal)?
+        .push(json!({
+            "Effect":"Allow", "Principal":{"AWS":participant},
+            "Action":["ssm:GetParameter","ssm:GetParameters"], "Resource":resource,
+            "Condition":{"StringEquals":{"aws:PrincipalOrgID":ram_grant.organization_id}}
+        }));
+    Ok(Some(document.to_string()))
 }

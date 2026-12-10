@@ -53,7 +53,10 @@ impl RamHandler {
                 continue;
             };
             if input.name.as_ref().is_some_and(|name| name != &share.name)
-                || input.permission_arn.is_some() && !share.permission
+                || input
+                    .permission_arn
+                    .as_deref()
+                    .is_some_and(|arn| share.permission.arn() != Some(arn))
             {
                 continue;
             }
@@ -90,7 +93,7 @@ impl RamHandler {
             Principal::parse(principal)?;
         }
         if let Some(resource) = &input.resource_arn {
-            subnet_arn(resource, &request.account_id, &request.region)?;
+            resource_arn(resource, &request.account_id, &request.region)?;
         }
         self.authorize_operation(request, route, "*", BTreeMap::new())?;
         let mut page = Page::new(
@@ -185,9 +188,8 @@ impl RamHandler {
             input.max_results,
             input.next_token.as_deref(),
         )?;
-        if !subnet_type(input.resource_type.as_deref())?
-            || matches!(input.resource_region_scope, Some(RegionScope::Global))
-        {
+        validate_resource_type_filter(input.resource_type.as_deref())?;
+        if matches!(input.resource_region_scope, Some(RegionScope::Global)) {
             return page.finish("resources");
         }
         for key in self.visible_keys(request, &input.resource_owner)? {
@@ -215,14 +217,30 @@ impl RamHandler {
                 // Native HTTP inventory reads may consult EC2, after releasing the RAM lock.
                 // The synchronous ResourceSharingApi never does this, because EC2 calls it
                 // while holding its topology lock.
-                let id = subnet_arn(resource, &key.account, &key.region)?;
-                let available = self
-                    .registry()?
-                    .subnet_inventory(&ServiceName::new("ec2"))
-                    .ok_or(RamError::Unavailable)?
-                    .subnet(&key.account, &key.region, &id)?
-                    .is_some();
-                page.push(format!("{share_arn}\0{resource}"),json!({"arn":resource,"type":SUBNET_RESOURCE_TYPE,
+                let (kind, id) = resource_arn(resource, &key.account, &key.region)?;
+                if !resource_type_matches(input.resource_type.as_deref(), Some(kind)) {
+                    continue;
+                }
+                let available = match kind {
+                    ResourceKind::Subnet => self
+                        .registry()?
+                        .subnet_inventory(&ServiceName::new("ec2"))
+                        .ok_or(RamError::Unavailable)?
+                        .subnet(&key.account, &key.region, &id)?
+                        .is_some(),
+                    ResourceKind::Parameter => self
+                        .registry()?
+                        .parameter_inventory(&ServiceName::new("ssm"))
+                        .ok_or(RamError::Unavailable)?
+                        .parameter(&key.account, &key.region, &id)?
+                        .is_some_and(|parameter| {
+                            parameter.advanced
+                                && parameter.arn == *resource
+                                && share.parameter_generations.get(resource)
+                                    == Some(&parameter.generation)
+                        }),
+                };
+                page.push(format!("{share_arn}\0{resource}"),json!({"arn":resource,"type":kind.as_str(),
                     "resourceShareArn":share_arn,"status":if available {"AVAILABLE"} else {"UNAVAILABLE"},
                     "creationTime":share.created_at,"lastUpdatedTime":share.updated_at,"resourceRegionScope":"REGIONAL"}));
             }
@@ -253,9 +271,7 @@ impl RamHandler {
             input.max_results,
             input.next_token.as_deref(),
         )?;
-        if !subnet_type(input.resource_type.as_deref())? {
-            return page.finish("principals");
-        }
+        validate_resource_type_filter(input.resource_type.as_deref())?;
         for key in self.visible_keys(request, &input.resource_owner)? {
             let arn = key.arn();
             if !input.resource_share_arns.is_empty() && !input.resource_share_arns.contains(&arn) {
@@ -264,6 +280,9 @@ impl RamHandler {
             let Some(share) = self.store.share(&key)? else {
                 continue;
             };
+            if !resource_type_matches(input.resource_type.as_deref(), share.resource_kind()?) {
+                continue;
+            }
             if input
                 .resource_arn
                 .as_ref()
@@ -314,10 +333,17 @@ impl RamHandler {
             input.max_results,
             input.next_token.as_deref(),
         )?;
-        if subnet_type(input.resource_type.as_deref())?
-            && !matches!(input.permission_type, Some(PermissionFilter::Local))
-        {
-            page.push(SUBNET_PERMISSION_ARN.into(), permission_summary());
+        validate_resource_type_filter(input.resource_type.as_deref())?;
+        if !matches!(input.permission_type, Some(PermissionFilter::Local)) {
+            for kind in ResourceKind::ALL {
+                if resource_type_matches(input.resource_type.as_deref(), Some(kind)) {
+                    let permission = kind.permission();
+                    page.push(
+                        permission.arn().ok_or(RamError::Internal)?.into(),
+                        permission.summary().ok_or(RamError::Internal)?,
+                    );
+                }
+            }
         }
         page.finish("permissions")
     }
@@ -335,7 +361,7 @@ impl RamHandler {
             request,
             route,
             &key.arn(),
-            context(share.as_ref(), None, None, &[], &[], None),
+            context(share.as_ref(), None, None, &[], &[], None)?,
         )?;
         let share = share.ok_or(RamError::UnknownResource)?;
         let mut page = Page::new(
@@ -346,8 +372,11 @@ impl RamHandler {
             input.max_results,
             input.next_token.as_deref(),
         )?;
-        if share.permission {
-            page.push(SUBNET_PERMISSION_ARN.into(), permission_summary());
+        if let Some(summary) = share.permission.summary() {
+            page.push(
+                share.permission.arn().ok_or(RamError::Internal)?.into(),
+                summary,
+            );
         }
         page.finish("permissions")
     }
@@ -359,10 +388,16 @@ impl RamHandler {
         body: &Value,
     ) -> Result<Value, RamError> {
         let input: protocol::GetPermission = decode(body)?;
-        permission(&input.permission_arn, input.permission_version)?;
-        self.authorize_operation(request, route, "*", BTreeMap::new())?;
-        let mut summary = permission_summary();
-        summary["permission"]=Value::String(json!({"Effect":"Allow","Action":["ec2:RunInstances","ec2:CreateNetworkInterface","ec2:DescribeSubnets"]}).to_string());
+        let selected = permission(&input.permission_arn, input.permission_version)?;
+        self.authorize_operation(
+            request,
+            route,
+            &input.permission_arn,
+            permission_context(selected)?,
+        )?;
+        let mut summary = selected.summary().ok_or(RamError::Internal)?;
+        summary["permission"] =
+            Value::String(json!({"Effect":"Allow","Action":selected.actions()}).to_string());
         Ok(json!({"permission":summary}))
     }
 
@@ -385,7 +420,9 @@ impl RamHandler {
         if !matches!(input.resource_region_scope, Some(RegionScope::Global))
             && !matches!(input.permission_type, Some(PermissionFilter::Local))
         {
-            page.push(SUBNET_RESOURCE_TYPE.into(),json!({"resourceType":SUBNET_RESOURCE_TYPE,"serviceName":"ec2","resourceRegionScope":"REGIONAL"}));
+            for kind in ResourceKind::ALL {
+                page.push(kind.as_str().into(),json!({"resourceType":kind.as_str(),"serviceName":kind.service(),"resourceRegionScope":"REGIONAL"}));
+            }
         }
         page.finish("resourceTypes")
     }
@@ -404,7 +441,7 @@ impl RamHandler {
             Principal::parse(principal)?;
         }
         for resource in &input.resource_arns {
-            subnet_arn(resource, &request.account_id, &request.region)?;
+            resource_arn(resource, &request.account_id, &request.region)?;
         }
         self.authorize_operation(request, route, "*", BTreeMap::new())?;
         let mut page = Page::new(
@@ -424,8 +461,27 @@ impl RamHandler {
                 let Some(share) = self.store.share(&key)? else {
                     continue;
                 };
-                if !share.permission {
+                if share.permission == ManagedPermission::None {
                     continue;
+                }
+                let (kind, id) = resource_arn(resource, &request.account_id, &request.region)?;
+                if share.permission.kind() != Some(kind) {
+                    continue;
+                }
+                if kind == ResourceKind::Parameter {
+                    let current = self
+                        .registry()?
+                        .parameter_inventory(&ServiceName::new("ssm"))
+                        .ok_or(RamError::Unavailable)?
+                        .parameter(&request.account_id, &request.region, &id)?;
+                    if current.is_none_or(|parameter| {
+                        !parameter.advanced
+                            || parameter.arn != *resource
+                            || share.parameter_generations.get(resource)
+                                != Some(&parameter.generation)
+                    }) {
+                        continue;
+                    }
                 }
                 for principal in &share.principals {
                     if input
@@ -435,7 +491,7 @@ impl RamHandler {
                     {
                         continue;
                     }
-                    let mut statement = json!({"Effect":"Allow","Action":["ec2:RunInstances","ec2:CreateNetworkInterface","ec2:DescribeSubnets"],"Resource":resource});
+                    let mut statement = json!({"Effect":"Allow","Action":share.permission.actions(),"Resource":resource});
                     match principal {
                         Principal::Account(account) => {
                             statement["Principal"] = json!({"AWS":account})
@@ -472,7 +528,7 @@ impl RamHandler {
             field(arn)?;
         }
         self.authorize_operation(request, route, "*", BTreeMap::new())?;
-        // This subnet-only implementation admits no external shares. Organization
+        // Native subnet and parameter sharing admits no external shares. Organization
         // shares do not create invitations, so the native invitation collection is empty.
         Page::new(
             self,
@@ -496,14 +552,14 @@ fn validate_share_filters(arns: &[String]) -> Result<(), RamError> {
     Ok(())
 }
 
-fn subnet_type(value: Option<&str>) -> Result<bool, RamError> {
-    match value {
-        Some(value) => {
-            if value.len() > MAX_FIELD_BYTES {
-                return Err(RamError::Safeguard);
-            }
-            Ok(value.is_empty() || value.eq_ignore_ascii_case(SUBNET_RESOURCE_TYPE))
-        }
-        None => Ok(true),
+fn validate_resource_type_filter(value: Option<&str>) -> Result<(), RamError> {
+    if value.is_some_and(|value| value.len() > MAX_FIELD_BYTES) {
+        return Err(RamError::Safeguard);
     }
+    Ok(())
+}
+fn resource_type_matches(value: Option<&str>, kind: Option<ResourceKind>) -> bool {
+    value.is_none_or(|value| {
+        value.is_empty() || kind.is_some_and(|kind| kind.as_str().eq_ignore_ascii_case(value))
+    })
 }
