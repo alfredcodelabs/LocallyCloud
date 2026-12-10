@@ -111,6 +111,13 @@ One local endpoint for your AWS workflows.
 
 **[Explore all services and compatibility →](docs/SERVICES.md)**
 
+### Multiple accounts on one endpoint
+
+Use separate local credentials for each account while sharing one emulator and
+state database. Test supported cross-account roles, event delivery, layer sharing,
+parameter/secret reads and shared subnets with strict IAM. See
+[multi-account setup and service limits](docs/SERVICES.md#multiple-accounts).
+
 ### Email with SES
 
 Test SES email workflows with encrypted local capture, or opt into delivery through

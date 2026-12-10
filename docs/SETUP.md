@@ -372,7 +372,7 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_HOST` | Server listen address | `127.0.0.1` |
 | `LOCALLYCLOUD_PORT` | Endpoint port | `4566` |
 | `LOCALLYCLOUD_DEFAULT_REGION` | Local region | `us-east-1` |
-| `LOCALLYCLOUD_ACCOUNT_ID` | Account used in responses and ARNs | `000000000000` |
+| `LOCALLYCLOUD_ACCOUNT_ID` | Default/bootstrap account; verified credentials select their own account in the same instance. See [multiple accounts](SERVICES.md#multiple-accounts) | `000000000000` |
 | `LOCALLYCLOUD_STATE_DB` | SQLite state file | `~/.local/share/locallycloud/state.sqlite3`, or under `XDG_DATA_HOME` when set |
 | `LOCALLYCLOUD_KMS_MASTER_KEY` | Base64-encoded 32-byte master key | Required; no default |
 | `LOCALLYCLOUD_IAM_ENFORCEMENT` | IAM mode; `strict` evaluates policies | Permissive |
@@ -488,6 +488,13 @@ Clients that connect by IP address (for example `https://127.0.0.1:4566`) send n
 server name and receive the same endpoint certificate, which also names `127.0.0.1` and
 `::1`. They verify it with the local CA, or skip verification as Docker does for
 loopback registries. Custom API Gateway domains still require the client to send their name.
+
+For API Gateway, use a served local alias such as
+`<api-id>.execute-api.<region>.amazonaws.localhost` and trust the local CA.
+The AWS name ending in `amazonaws.com` is not covered by the automatic local
+certificate. If a client derives TLS SNI from a custom `Host` header, use the
+local alias there too. Unsupported server names receive a TLS `unrecognized_name`
+alert. See [API endpoint formats](SERVICES.md#api-gateway-endpoints-and-custom-domains).
 
 On the host, check `getent hosts aws.localhost bucket.aws.localhost sync-aws.localhost`
 if DNS fails. Some Linux resolvers already map `.localhost` to loopback; others need

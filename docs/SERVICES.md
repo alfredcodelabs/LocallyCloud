@@ -16,7 +16,7 @@
 | 🔀 Events and workflows | EventBridge Events, Scheduler, Pipes, and Schemas; Step Functions |
 | 🌊 Streaming and data | Kinesis Data Streams, Data Firehose, Glue, Athena, RDS, RDS Data API |
 | 🔐 Identity and security | IAM, STS, KMS, Systems Manager, Secrets Manager, Cognito User Pools, Certificate Manager, WAF v2 |
-| 🔎 Infrastructure and observability | CloudFormation, CloudWatch Logs and Metrics, CloudTrail, X-Ray |
+| 🔎 Infrastructure and observability | CloudFormation, Organizations, Resource Access Manager (RAM), CloudWatch Logs and Metrics, CloudTrail, X-Ray |
 | 🔄 Recovery | ARC configuration and routing controls, manual Region Switch |
 
 Example workflows include S3 → Lambda → SQS, EventBridge → Step Functions → DynamoDB, and Kinesis → Firehose → S3. DynamoDB Global Tables MREC supports eventual replication; ARC can manually change a local Route 53 DNS target.
@@ -57,10 +57,20 @@ message.
 
 STS `AssumeRole` checks the role's trust policy, caller permissions and conditions,
 including `ExternalId`, before issuing credentials. Session duration respects the
-role limit and the one-hour role-chaining limit. Inline session policies are supported;
-managed session policy ARNs, session tags, source identity and MFA verification are
-not implemented and are rejected. OIDC/SAML assertions are not verified; strict mode
-denies their credential-issuing operations. Organizations SCPs are not evaluated.
+role limit and the one-hour role-chaining limit. Inline session policies, session
+tags, transitive tag inheritance and source identity persist across restarts.
+Tagging and source identity require their separate `sts:TagSession` and
+`sts:SetSourceIdentity` permissions. Managed session policy ARNs and MFA verification
+remain unsupported. OIDC/SAML assertions are not verified; strict mode denies
+their credential-issuing operations.
+
+Native Organizations supports management/member accounts, invitations, roots,
+organizational units and service control policies. In strict mode, SCPs restrict
+permissions at the root, parent OUs and member account; they do not grant access.
+The management account and verified service-linked roles are exempt. Unsupported
+policy types or syntax fail explicitly; membership alone does not grant resource
+access. This is a supported policy subset, not complete Organizations parity.
+
 MFA presence is absent for long-term keys and false for verified temporary sessions;
 unverified MFA assertions are rejected. Time conditions use the evaluation clock,
 including `aws:CurrentTime` and `aws:EpochTime`, rather than client-provided values.
@@ -98,6 +108,7 @@ invalid-parameter error; listing tags through a version or alias ARN is unsuppor
 ### Multiple accounts
 
 Use one instance and state database for shared, product and payments accounts.
+Each account can use any valid twelve-digit ID; examples are not a fixed account list.
 Credentials identify the caller's account; the server's default account does not
 override it. Enable `LOCALLYCLOUD_IAM_ENFORCEMENT=strict` to enforce policies.
 
@@ -121,16 +132,69 @@ alias per account, all using the same endpoint. Each stack manages its own accou
 | Assume a role in another account | Caller identity permits `sts:AssumeRole`; target role trusts the caller. |
 | Read another account's S3 object or secret | Caller identity and resource policy allow access; SSE-KMS also requires key permissions. |
 | Use a shared KMS key | Caller identity and key policy allow the supported operation. |
+| Publish to another account's EventBridge bus | Caller identity and the destination bus policy allow `events:PutEvents`. |
+| Attach another account's Lambda layer version | Caller identity and the version policy allow `lambda:GetLayerVersion`, including a supported organization grant. |
+| Read an Advanced SSM parameter | Caller identity and the owner's parameter policy or active RAM grant allow the read. |
+| Use a shared subnet | A supported RAM subnet association grants discovery and new allocation; resources remain participant-owned. |
 | Shared API Gateway invokes a product/payments Lambda | Target function permits `apigateway.amazonaws.com`, with the shared API's `SourceArn` and `SourceAccount`. |
 
 Use full ARNs for shared keys, secrets and Lambda functions; short names stay in
-the caller's account. Explicit denies override allows. For SSM, assume a role in
-the parameter's account; direct Advanced-parameter/RAM sharing is unsupported.
+the caller's account. Explicit denies override allows. Account-scoped credentials
+select the resource owner independently of `LOCALLYCLOUD_ACCOUNT_ID`.
+See the service boundaries below.
 
 Native DynamoDB multi-account MREC global tables use a local replica in each
 account and Region, with table resource-policy grants for replication. Each member
 needs a distinct account and Region. This path supports AWS-owned keys only;
 customer-managed encryption and direct reads by a foreign table ARN are unsupported.
+
+### Shared SSM parameters
+
+Advanced `String` and `StringList` parameters support direct resource-policy reads
+and RAM sharing. Use the full parameter ARN with `GetParameter` or `GetParameters`.
+`PutResourcePolicy`, `GetResourcePolicies` and `DeleteResourcePolicy` manage owner
+grants; hash checks protect policy updates. Caller IAM, explicit owner denies and
+applicable SCPs still apply. A RAM grant is bound to the current parameter
+incarnation, so deleting and recreating a name does not restore the old grant.
+
+`DescribeParameters` with `Shared=true` discovers parameters with an active RAM
+association. A policy-only share must be promoted through RAM before it appears
+there. Account and organization sharing, invitation acceptance and revocation use
+the native RAM/Organizations services.
+
+Advanced `SecureString`, `Intelligent-Tiering` and historical parameter-version
+reads remain unsupported. Standard parameters cannot be shared through this path;
+use a role in the owner's account for ordinary Standard-parameter access.
+
+### Secrets Manager shared reads and filters
+
+Cross-account reads use a full secret ARN and compose caller IAM, the secret's
+resource policy and KMS permissions. `BatchGetSecretValue` checks its own
+account-level permission and applies the read gates to each explicit selector,
+returning per-secret failures. Explicit batches accept up to twenty secrets.
+
+`ListSecrets` and filtered `BatchGetSecretValue` search the caller's account and
+region; filters do not discover foreign secrets. Supported metadata filters include
+name, description, tag keys/values and `all`, with negation and pagination. Filtered
+batches also require `ListSecrets`. Native records have no owning-service or
+replication-region metadata, so positive `owning-service` and `primary-region`
+filters match nothing. Rotation and replication retain their separate limits;
+filter support does not implement those workflows.
+
+### Shared Lambda layer versions
+
+Layer policies grant `lambda:GetLayerVersion` for one version to an account or,
+with `Principal="*"` and `OrganizationId`, to verified organization members.
+Caller IAM and applicable SCPs still apply. Full version ARNs select the owner;
+same-name local layers do not replace foreign bytes. `Content.Location` is a
+short-lived bearer download link; handle it like a credential. See
+[layer usage and revocation](LAMBDA.md#shared-layers).
+
+CloudFormation supports `AWS::Lambda::LayerVersion` and
+`AWS::Lambda::LayerVersionPermission`, including organization permissions,
+replacement, rollback and retained versions. Function
+`AddPermission.PrincipalOrgID` remains unsupported; it is not interchangeable
+with layer permissions' supported `OrganizationId`.
 
 ### EventBridge authorization
 
@@ -139,8 +203,16 @@ Caller-published sources beginning with `aws.` fail per entry; the verified nati
 S3 producer can publish its own bucket events. `PutPartnerEvents` is explicitly
 unsupported in strict mode because partner event-source ownership is not modeled.
 Use a full supported policy document for `PutPermission`; its abbreviated
-`Condition` form is unsupported rather than ignored. Cross-account event-bus
-routing remains unsupported.
+`Condition` form is unsupported rather than ignored.
+
+A full bus ARN supports direct cross-account `PutEvents`. Rules can forward to a
+bus in another account in the same region, using a sending role and the receiver's
+policy. Receiver storage and rule selection use the destination scope; the event's
+original account and envelope are retained. A forwarded event cannot reach a third
+bus. Permission changes do not revive a delivery after terminal retry/DLQ handling.
+Cross-region forwarding and bus-target input transformations remain unsupported;
+cross-account bus targets require a role and reject transformations. A non-string
+`EventBusName` still falls back to the default bus; use a string selector.
 
 API destinations do not follow redirects, including OAuth token endpoint redirects.
 Destination requests time out after five seconds. Delivery retries `401`, `407`,
@@ -186,12 +258,18 @@ resources, rollback, live resource progress and paginated `ListChangeSets`.
 Install custom-resource runtimes before deployment; missing callbacks wait until
 `ServiceTimeout`.
 
-`AWS::SSM::Parameter` provisions Standard `String` and `StringList` parameters through
-the native SSM API. `Ref` returns the name; `GetAtt` exposes `Arn`, `Type` and `Value`.
-Value/description/tag updates are in place; changing `Name` replaces the parameter.
-Tags use a map. `SecureString` is not supported by CloudFormation; nonempty
-`AllowedPattern`, advanced tiers, parameter policies and non-`text` data types remain
-unsupported by native SSM. Automatic `aws:cloudformation:*` tags are not added.
+`AWS::SSM::Parameter` provisions Standard or Advanced `String` and `StringList`
+parameters through native SSM. `Ref` returns the name; `GetAtt` exposes `Arn`,
+`Type` and `Value`. Value/description/tag updates and promotion to Advanced are in
+place; changing `Name` replaces the parameter. Tags use a map. Failed tag/value
+updates compensate without attempting an unsupported Advanced-to-Standard
+downgrade. `SecureString`, nonempty `AllowedPattern`, parameter lifecycle policies,
+`Intelligent-Tiering` and non-`text` data types remain unsupported. Automatic
+`aws:cloudformation:*` tags are not added.
+
+`AWS::DynamoDB::Table` forwards `DeletionProtectionEnabled` on creation and update.
+Stack deletion respects the native table's protection instead of bypassing it;
+disable protection before deleting that table through its stack.
 
 IAM role creation forwards `PermissionsBoundary` and `Tags` in the same authorized
 `CreateRole` call. Updates change the boundary, tags, description and maximum
@@ -312,6 +390,17 @@ subqueries, `IN`, `GROUP BY`, `HAVING` and `ORDER BY` over authorized Glue Icebe
 snapshots. CTEs, UNION, table functions and non-SELECT statements are unsupported;
 functions and result types are restricted. Queries are limited to one statement
 and 256 KiB, with bounded scans, results and execution time.
+
+`ExecutionParameters` bind SQL constants to supported placeholders; expressions,
+named parameters and mixed positional/numbered placeholders fail explicitly.
+Numbered placeholders require DuckDB. `QueryString` is limited to 256 KiB of UTF-8,
+and expanded parameter SQL to a separate native 1 MiB budget.
+
+Query history, result metadata and client-token idempotency are encrypted and
+scoped by account and region. Completed query reads survive restart; an interrupted
+active query is restored as failed rather than silently rerun. Reusing a client
+token with a different request fails. Result pagination validates its limits and
+cursor scope. These controls do not imply the full Athena SQL or history API.
 
 See [DuckDB preparation](SETUP.md#duckdb).
 
@@ -471,6 +560,15 @@ Functions EXPRESS workflow with application templates; validate the rest of your
 application separately.
 
 ## Compute and networking limits
+
+RAM subnet sharing uses the VPC owner's topology and a common IP allocation map,
+while security groups, ENIs and instances remain owned by the participant. Native
+organization/account grants support discovery and new allocation. Unsharing blocks
+new allocations; existing dependencies can survive restart and be deleted. Restored
+ALB target registrations resume health checks and still enforce current endpoints
+and network permissions. OU/external subnet sharing, security-group sharing,
+peering and Transit Gateway remain outside this slice. Existing persisted IP
+collisions are not reassigned automatically.
 
 Native IPv4 VPC topology, subnet and security group tags, route tables, NAT gateways
 and endpoint configuration survive restarts. The default security group's self rule

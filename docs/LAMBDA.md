@@ -70,6 +70,21 @@ that need a home directory (for example DuckDB) must be configured with a writab
 path such as `/tmp`. The guest still runs as UID 0 inside its user namespace, whereas
 AWS runs functions as an unprivileged user.
 
+## Shared layers
+
+Use the full layer-version ARN to attach a layer owned by another local account.
+The caller needs IAM permission and a matching version policy; organization grants
+use `OrganizationId` with `Principal="*"`. Membership and applicable SCPs are
+checked for new reads and attachments. See the [service scope](SERVICES.md#shared-lambda-layer-versions)
+for CloudFormation support and the distinction from function permissions.
+
+Removing a grant blocks new attachments but does not remove bytes retained by an
+existing function, including after restart. Layer download links last ten minutes
+and act as bearer credentials. A link already issued can remain usable until it
+expires after revocation or deletion; keep the same state master key across
+restarts. Downloaded content and extraction use the layer owner's version, not a
+same-name local layer. Published layer metadata preserves `LicenseInfo`.
+
 ## Container image functions
 
 Functions with `PackageType=Image` run images pushed to the local ECR. Build them

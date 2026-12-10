@@ -79,6 +79,14 @@ credentials without `--profile`. See [profile setup](SETUP.md#local-aws-profile)
 
 The quick start uses local `test` credentials with the default permissive IAM mode. Real AWS credentials are not needed for that setup. Strict IAM testing uses locally configured bootstrap credentials and roles; see [Tool compatibility](SERVICES.md#tool-compatibility).
 
+### Can several accounts use the same emulator?
+
+Yes. Provision distinct local credentials and select them through AWS profiles,
+all pointing to the same endpoint and state database. A new stack does not create
+a new account, and the server's default account does not override verified caller
+credentials. Enable strict IAM to test the supported permissions and SCPs. See
+[multiple accounts](SERVICES.md#multiple-accounts) for setup and sharing limits.
+
 ### Why does a command ignore the profile endpoint?
 
 An explicit endpoint, environment variable or service-specific setting may override

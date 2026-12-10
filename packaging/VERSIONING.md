@@ -49,6 +49,40 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.1.7 release
+
+Proposed tag: `v0.1.7`; packaging revision: 1.
+
+- [Multi-account workflows](../docs/SERVICES.md#multiple-accounts) add
+  Organizations/SCPs, RAM subnet and Advanced SSM sharing, account-scoped secret
+  filters, organization-shared Lambda layers and same-region EventBridge forwarding.
+- [Athena](../docs/SERVICES.md#athena-and-duckdb) adds SQL execution parameters,
+  scoped query history and client-token idempotency across restarts.
+- CloudFormation supports native SSM parameters, Lambda layer permissions and
+  DynamoDB deletion protection. Lambda validation/publishing/pagination, HTTP API
+  authorizers, S3 Select/multipart boundaries and unsupported TLS-name errors improve.
+- Debian CI caches dependencies and audit/license tools without removing release
+  gates. A remote warm-cache speedup has not yet been measured.
+
+Version 0.1.7 passed local Rust 1.95 formatting, workspace Clippy, build and 2,758
+workspace tests (five ignored). Upgrade from the published v0.1.6 and a candidate
+restart passed using private state. The version update changes only workspace
+package versions; external dependencies and product Rust source are unchanged.
+The release-diff whitebox review confirmed no high or critical issue. Dependency
+and license checks passed, and the server SBOM was regenerated for 0.1.7.
+
+Ubuntu 24.04 x86_64 (glibc 2.39, crun 1.14.1) passed real rootless Lambda → S3 and
+restart as a regular user with the source-equivalent CI73 Debian artifact. That
+artifact still reports 0.1.6; it does not certify installation of a 0.1.7 package.
+CI73 passed both architectures before the version update. Require CI and the
+packaging/install matrix on the final release commit before tagging.
+
+Known limitations include Lambda UpdateFunctionCode DryRun error fidelity,
+non-string EventBridge EventBusName fallback, remaining shared-VPC network
+acceptance and unmeasured AWS error precedence. See the
+[service scope](../docs/SERVICES.md). Back up state using the
+[state backup guidance](../docs/FAQ.md#will-my-resources-survive-a-restart).
+
 ## 0.1.6 release
 
 Proposed tag: `v0.1.6`; packaging revision: 1.
