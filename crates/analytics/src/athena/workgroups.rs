@@ -509,7 +509,13 @@ pub(super) fn requires_service_role(
             let mut input: StartQueryExecutionRequest = decode(body)?;
             validate_start(&input)?;
             let group = resolve(state, scope, input.work_group.as_deref().unwrap_or(PRIMARY))?;
-            Ok(select(&group, &mut input)?.0 == Engine::DuckDB)
+            let (engine, _) = select(&group, &mut input)?;
+            parameters::bind(
+                &input.query_string,
+                input.execution_parameters.as_deref().unwrap_or(&[]),
+                engine,
+            )?;
+            Ok(engine == Engine::DuckDB)
         }
         _ => Ok(false),
     }
@@ -693,6 +699,26 @@ mod tests {
         )
         .is_err());
     }
+    // Validation must precede the IAM service-role creation decision.
+    #[test]
+    fn invalid_execution_parameters_precede_service_role_preflight() {
+        let state = AnalyticsState::new();
+        let scope = Scope::new("111111111111", "us-east-1");
+        for parameters in [json!(["1", "2"]), json!(["upper('a')"])] {
+            let body = serde_json::to_vec(&json!({
+                "QueryString":"SELECT ? AS proof", "ExecutionParameters":parameters,
+                "EngineVersion":"DuckDB",
+                "ResultConfiguration":{"OutputLocation":"s3://query-results/"}
+            }))
+            .unwrap();
+            let result = requires_service_role(&state, &scope, "StartQueryExecution", &body);
+            assert!(
+                matches!(result, Err(AthenaError::InvalidRequest(_))),
+                "{result:?}"
+            );
+        }
+    }
+
     #[test]
     fn rejected_configuration_has_no_resource_effect_and_override_is_explicit() {
         let state = AnalyticsState::new();

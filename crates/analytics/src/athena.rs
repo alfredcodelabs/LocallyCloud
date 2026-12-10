@@ -30,12 +30,14 @@ use crate::state::Scope;
 
 mod duckdb;
 mod flat;
+mod parameters;
 mod sql;
 pub(crate) mod workgroups;
 pub use duckdb::DuckDbEngine;
 use duckdb::IcebergQueryEngine;
 use sql::{
-    apply_predicates, sum_result, Predicate, Projection, QueryResult, ResultColumn, SqlParser,
+    apply_limit, apply_predicates, sum_result, Predicate, Projection, QueryResult, ResultColumn,
+    SqlParser,
 };
 
 pub(crate) const TARGET_PREFIX: &str = "AmazonAthena";
@@ -45,6 +47,10 @@ const JSON_INPUT_FORMAT: &str = "org.apache.hadoop.mapred.TextInputFormat";
 const JSON_SERDE: &str = "org.openx.data.jsonserde.JsonSerDe";
 const MIN_CLIENT_REQUEST_TOKEN: usize = 32;
 const MAX_CLIENT_REQUEST_TOKEN: usize = 128;
+const MAX_QUERY_STRING_BYTES: usize = 262_144;
+const MIN_EXECUTION_PARAMETERS: usize = 1;
+const MIN_EXECUTION_PARAMETER_LENGTH: usize = 1;
+const MAX_EXECUTION_PARAMETER_LENGTH: usize = 1024;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct QueryKey {
@@ -414,11 +420,16 @@ impl AthenaHandler {
             .engine_version
             .clone()
             .unwrap_or_else(|| workgroup.selected_engine().into());
+        let query_string = parameters::bind(
+            &input.query_string,
+            input.execution_parameters.as_deref().unwrap_or(&[]),
+            engine,
+        )?;
         let spec = QuerySpec {
             engine,
             selected_engine,
             managed_results,
-            query_string: input.query_string,
+            query_string,
             context: input.query_execution_context,
             result_configuration: ResultConfiguration {
                 output_location: input
@@ -928,6 +939,7 @@ struct StartQueryExecutionRequest {
     result_configuration: Option<QueryResultConfiguration>,
     work_group: Option<String>,
     engine_version: Option<String>,
+    execution_parameters: Option<Vec<String>>,
     #[serde(flatten)]
     unsupported: std::collections::BTreeMap<String, Value>,
 }
@@ -951,7 +963,7 @@ fn validate_start(input: &StartQueryExecutionRequest) -> Result<(), AthenaError>
     for (field, value) in &input.unsupported {
         if !matches!(
             field.as_str(),
-            "EngineConfiguration" | "ExecutionParameters" | "ResultReuseConfiguration"
+            "EngineConfiguration" | "ResultReuseConfiguration"
         ) {
             return Err(AthenaError::InvalidRequest(
                 "Request body contains an unknown field".into(),
@@ -965,10 +977,10 @@ fn validate_start(input: &StartQueryExecutionRequest) -> Result<(), AthenaError>
             )));
         }
     }
-    if input.query_string.is_empty() || input.query_string.len() > 262_144 {
-        return Err(AthenaError::InvalidRequest(
-            "QueryString must contain 1 to 262144 UTF-8 bytes".into(),
-        ));
+    if input.query_string.is_empty() || input.query_string.len() > MAX_QUERY_STRING_BYTES {
+        return Err(AthenaError::InvalidRequest(format!(
+            "QueryString must contain 1 to {MAX_QUERY_STRING_BYTES} UTF-8 bytes"
+        )));
     }
     if input.client_request_token.as_ref().is_some_and(|token| {
         !(MIN_CLIENT_REQUEST_TOKEN..=MAX_CLIENT_REQUEST_TOKEN).contains(&token.chars().count())
@@ -976,6 +988,25 @@ fn validate_start(input: &StartQueryExecutionRequest) -> Result<(), AthenaError>
         return Err(AthenaError::InvalidRequest(
             format!("ClientRequestToken must contain {MIN_CLIENT_REQUEST_TOKEN} to {MAX_CLIENT_REQUEST_TOKEN} characters"),
         ));
+    }
+    if let Some(parameters) = &input.execution_parameters {
+        if parameters.len() < MIN_EXECUTION_PARAMETERS {
+            return Err(AthenaError::InvalidRequest(format!(
+                "ExecutionParameters must contain at least {MIN_EXECUTION_PARAMETERS} value"
+            )));
+        }
+        for parameter in parameters {
+            let length = parameter
+                .chars()
+                .take(MAX_EXECUTION_PARAMETER_LENGTH + 1)
+                .count();
+            if !(MIN_EXECUTION_PARAMETER_LENGTH..=MAX_EXECUTION_PARAMETER_LENGTH).contains(&length)
+            {
+                return Err(AthenaError::InvalidRequest(format!(
+                    "ExecutionParameters values must contain {MIN_EXECUTION_PARAMETER_LENGTH} to {MAX_EXECUTION_PARAMETER_LENGTH} characters"
+                )));
+            }
+        }
     }
     if let Some(context) = &input.query_execution_context {
         if context
@@ -1320,7 +1351,7 @@ async fn read_query(
     if let Ok(Some(result)) = SqlParser::new(&spec.query_string).constant() {
         return Ok((result, 0));
     }
-    let mut parsed = match SqlParser::new(&spec.query_string).parse() {
+    let parsed = match SqlParser::new(&spec.query_string).parse() {
         Ok(parsed) => parsed,
         Err(reason) => {
             return match engine {
@@ -1333,6 +1364,22 @@ async fn read_query(
             };
         }
     };
+    let limit = parsed.limit;
+    let (mut result, scanned) =
+        read_table_query(registry, scope, caller, record, spec, engine, parsed).await?;
+    apply_limit(&mut result, limit);
+    Ok((result, scanned))
+}
+
+async fn read_table_query(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    record: &Arc<Mutex<QueryRecord>>,
+    spec: &QuerySpec,
+    engine: Option<&dyn IcebergQueryEngine>,
+    mut parsed: sql::ParsedQuery,
+) -> Result<(QueryResult, u64), WorkerFailure> {
     let database = parsed
         .database
         .clone()
@@ -3267,6 +3314,40 @@ mod tests {
     }
 
     #[test]
+    fn execution_parameters_validate_request_lengths() {
+        let valid: StartQueryExecutionRequest = serde_json::from_value(json!({
+            "QueryString": "SELECT ?",
+            "ExecutionParameters": ["'x'"]
+        }))
+        .unwrap();
+        assert_eq!(valid.execution_parameters, Some(vec!["'x'".to_string()]));
+        assert!(validate_start(&valid).is_ok());
+
+        let empty: StartQueryExecutionRequest = serde_json::from_value(json!({
+            "QueryString": "SELECT ?",
+            "ExecutionParameters": [""]
+        }))
+        .unwrap();
+        assert!(validate_start(&empty).is_err());
+        for parameters in [
+            json!([]),
+            json!(["x".repeat(MAX_EXECUTION_PARAMETER_LENGTH + 1)]),
+        ] {
+            let invalid: StartQueryExecutionRequest = serde_json::from_value(json!({
+                "QueryString": "SELECT ?", "ExecutionParameters": parameters
+            }))
+            .unwrap();
+            assert!(validate_start(&invalid).is_err());
+        }
+        let boundary: StartQueryExecutionRequest = serde_json::from_value(json!({
+            "QueryString": "SELECT ?",
+            "ExecutionParameters": ["x".repeat(MAX_EXECUTION_PARAMETER_LENGTH)]
+        }))
+        .unwrap();
+        assert!(validate_start(&boundary).is_ok());
+    }
+
+    #[test]
     fn query_length_is_bounded_before_engine_admission() {
         let mut request: StartQueryExecutionRequest = serde_json::from_value(json!({
             "QueryString":"é".repeat(131_072),
@@ -3919,6 +4000,44 @@ mod tests {
                 "SELECT SUM(id) AS total FROM analytics_db.csv_items",
                 vec![vec![Some("total".into())], vec![Some("3".into())]],
             ),
+            // LIMIT constrains aggregate output, never the rows being aggregated.
+            // https://docs.aws.amazon.com/athena/latest/ug/select.html
+            (
+                "SELECT COUNT(*) AS total FROM analytics_db.csv_items LIMIT 1",
+                vec![vec![Some("total".into())], vec![Some("2".into())]],
+            ),
+            (
+                "SELECT SUM(id) AS total FROM analytics_db.csv_items LIMIT 1",
+                vec![vec![Some("total".into())], vec![Some("3".into())]],
+            ),
+            (
+                "SELECT COUNT(*) AS total FROM analytics_db.csv_items LIMIT 0",
+                vec![vec![Some("total".into())]],
+            ),
+            (
+                "SELECT SUM(id) AS total FROM analytics_db.csv_items LIMIT 0",
+                vec![vec![Some("total".into())]],
+            ),
+            (
+                "SELECT COUNT(*) AS total FROM analytics_db.json_items LIMIT 0",
+                vec![vec![Some("total".into())]],
+            ),
+            (
+                "SELECT value FROM analytics_db.csv_items WHERE id BETWEEN 2 AND 2 LIMIT 1",
+                vec![vec![Some("value".into())], vec![Some("world".into())]],
+            ),
+            (
+                "SELECT value FROM analytics_db.csv_items WHERE id BETWEEN 2 AND 1",
+                vec![vec![Some("value".into())]],
+            ),
+            (
+                "SELECT 1 AS proof LIMIT 0",
+                vec![vec![Some("proof".into())]],
+            ),
+            (
+                "SELECT COUNT(*) AS total FROM analytics_db.csv_items LIMIT ALL",
+                vec![vec![Some("total".into())], vec![Some("2".into())]],
+            ),
             (oversized_projection.as_str(), Vec::new()),
         ]
         .into_iter()
@@ -4106,6 +4225,19 @@ mod tests {
         .expect("public S3 result");
         assert_eq!(&result[..], b"\"n\"\n\"5\"\n");
         assert_eq!(record.lock().unwrap().state, QueryState::Succeeded);
+        record.lock().unwrap().state = QueryState::Running;
+        for (limit, expected_rows) in [(1, 2), (0, 1)] {
+            let mut limited = spec.clone();
+            limited.query_string.push_str(&format!(" LIMIT {limit}"));
+            let (result, _) = read_query(&weak, &scope, None, &record, &limited, None)
+                .await
+                .unwrap();
+            assert_eq!(result.rows.len(), expected_rows);
+            if limit == 1 {
+                assert_eq!(result.rows[1][0].as_deref(), Some("5"));
+            }
+        }
+        record.lock().unwrap().state = QueryState::Succeeded;
         let handler = AthenaHandler::new(weak.clone());
         handler.queries.insert(
             QueryKey {

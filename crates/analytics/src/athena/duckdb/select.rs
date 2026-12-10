@@ -36,6 +36,7 @@ impl DuckDbEngine {
                     table: name.clone(),
                     projection: Projection::All,
                     predicates: Vec::new(),
+                    limit: None,
                 };
                 let (result, bytes) = flat::query(
                     access.registry,

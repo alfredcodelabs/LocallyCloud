@@ -5,6 +5,7 @@ pub(super) struct ParsedQuery {
     pub(super) table: String,
     pub(super) projection: Projection,
     pub(super) predicates: Vec<Predicate>,
+    pub(super) limit: Option<usize>,
 }
 
 pub(super) struct Predicate {
@@ -118,6 +119,12 @@ pub(super) fn apply_predicates(
     });
     result.rows.insert(0, header);
     Ok(())
+}
+
+pub(super) fn apply_limit(result: &mut QueryResult, limit: Option<usize>) {
+    if let Some(limit) = limit {
+        result.rows.truncate(limit.saturating_add(1));
+    }
 }
 
 #[derive(Clone)]
@@ -284,16 +291,19 @@ impl<'a> SqlParser<'a> {
                 break;
             }
         }
+        let limit = self.limit()?;
         self.try_punctuation(b';');
         self.skip_whitespace();
         if self.position != self.input.len() {
             return Ok(None);
         }
         let header = columns.iter().map(|c| Some(c.name.clone())).collect();
-        Ok(Some(QueryResult {
+        let mut result = QueryResult {
             columns,
             rows: vec![header, values],
-        }))
+        };
+        apply_limit(&mut result, limit);
+        Ok(Some(result))
     }
 
     pub(super) fn parse(mut self) -> Result<ParsedQuery, String> {
@@ -343,60 +353,43 @@ impl<'a> SqlParser<'a> {
             loop {
                 let column = self.identifier()?;
                 self.skip_whitespace();
-                let start = self.position;
-                while self
-                    .peek()
-                    .is_some_and(|b| matches!(b, b'=' | b'<' | b'>' | b'!'))
-                {
-                    self.position += 1;
-                }
-                let operator =
-                    String::from_utf8_lossy(&self.input[start..self.position]).to_string();
-                if !matches!(
-                    operator.as_str(),
-                    "=" | "!=" | "<>" | "<" | ">" | "<=" | ">="
-                ) {
-                    return Err("Unsupported predicate operator".into());
-                }
-                self.skip_whitespace();
-                let mut literal = Vec::new();
-                if self.try_punctuation(b'\'') {
-                    loop {
-                        let byte = self.peek().ok_or("Unterminated SQL literal")?;
-                        self.position += 1;
-                        if byte == b'\'' {
-                            if self.peek() == Some(b'\'') {
-                                self.position += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        literal.push(byte);
-                    }
+                if self.try_keyword("BETWEEN") {
+                    let lower = self.literal()?;
+                    self.keyword("AND")?;
+                    let upper = self.literal()?;
+                    predicates.push(Predicate {
+                        column: column.clone(),
+                        operator: ">=".into(),
+                        value: lower,
+                    });
+                    predicates.push(Predicate {
+                        column,
+                        operator: "<=".into(),
+                        value: upper,
+                    });
                 } else {
+                    let start = self.position;
                     while self
                         .peek()
-                        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                        .is_some_and(|b| matches!(b, b'=' | b'<' | b'>' | b'!'))
                     {
-                        literal.push(self.peek().unwrap());
                         self.position += 1;
                     }
-                    let raw = String::from_utf8_lossy(&literal);
-                    if !raw.eq_ignore_ascii_case("true")
-                        && !raw.eq_ignore_ascii_case("false")
-                        && decimal_comparable(&raw).is_none()
-                    {
-                        return Err("Expected a number, Boolean or quoted SQL literal".into());
+                    let operator =
+                        String::from_utf8_lossy(&self.input[start..self.position]).to_string();
+                    if !matches!(
+                        operator.as_str(),
+                        "=" | "!=" | "<>" | "<" | ">" | "<=" | ">="
+                    ) {
+                        return Err("Unsupported predicate operator".into());
                     }
-                    if raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false") {
-                        literal.make_ascii_lowercase();
-                    }
+                    let value = self.literal()?;
+                    predicates.push(Predicate {
+                        column,
+                        operator,
+                        value,
+                    });
                 }
-                predicates.push(Predicate {
-                    column,
-                    operator,
-                    value: String::from_utf8(literal).map_err(|_| "Invalid UTF-8 literal")?,
-                });
                 if predicates.len() > 32 {
                     return Err("Too many predicates".into());
                 }
@@ -405,6 +398,8 @@ impl<'a> SqlParser<'a> {
                 }
             }
         }
+        self.skip_whitespace();
+        let limit = self.limit()?;
         self.skip_whitespace();
         if self.peek() == Some(b';') {
             self.position += 1;
@@ -418,7 +413,64 @@ impl<'a> SqlParser<'a> {
             table,
             projection,
             predicates,
+            limit,
         })
+    }
+
+    fn limit(&mut self) -> Result<Option<usize>, String> {
+        if !self.try_keyword("LIMIT") || self.try_keyword("ALL") {
+            return Ok(None);
+        }
+        self.skip_whitespace();
+        let start = self.position;
+        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.position += 1;
+        }
+        if start == self.position {
+            return Err("LIMIT requires a row count".into());
+        }
+        String::from_utf8_lossy(&self.input[start..self.position])
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| "Invalid LIMIT row count".into())
+    }
+
+    fn literal(&mut self) -> Result<String, String> {
+        self.skip_whitespace();
+        let mut literal = Vec::new();
+        if self.try_punctuation(b'\'') {
+            loop {
+                let byte = self.peek().ok_or("Unterminated SQL literal")?;
+                self.position += 1;
+                if byte == b'\'' {
+                    if self.peek() == Some(b'\'') {
+                        self.position += 1;
+                    } else {
+                        break;
+                    }
+                }
+                literal.push(byte);
+            }
+        } else {
+            while let Some(byte) = self
+                .peek()
+                .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                literal.push(byte);
+                self.position += 1;
+            }
+            let raw = String::from_utf8_lossy(&literal);
+            if !raw.eq_ignore_ascii_case("true")
+                && !raw.eq_ignore_ascii_case("false")
+                && decimal_comparable(&raw).is_none()
+            {
+                return Err("Expected a number, Boolean or quoted SQL literal".into());
+            }
+            if raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false") {
+                literal.make_ascii_lowercase();
+            }
+        }
+        String::from_utf8(literal).map_err(|_| "Invalid UTF-8 literal".into())
     }
 
     fn keyword(&mut self, expected: &str) -> Result<(), String> {
