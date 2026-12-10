@@ -107,19 +107,39 @@ impl Ec2Handler {
         )?;
         let ids = input.indexed("InternetGatewayId")?;
         let filters = input.filters()?;
-        let state = self.scopes.lock().unwrap();
-        let scope = state.get(&key);
+        let state = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let visible = self.visible_vpcs_by_owner(&key.0, &key.1, &state)?;
+        let mut available = BTreeMap::new();
+        for (network_key, vpcs) in visible {
+            if let Some(scope) = state.get(&network_key) {
+                available.extend(
+                    scope
+                        .internet_gateways
+                        .iter()
+                        .filter(|(_, gateway)| {
+                            network_key.0 == key.0
+                                || gateway
+                                    .vpc_id
+                                    .as_ref()
+                                    .is_some_and(|vpc| vpcs.contains(vpc))
+                        })
+                        .map(|(id, gateway)| (id.clone(), gateway)),
+                );
+            }
+        }
         for id in &ids {
-            if !scope.is_some_and(|s| s.internet_gateways.contains_key(id)) {
+            if !available.contains_key(id) {
                 return Err(Ec2Error::new(
                     "InvalidInternetGatewayID.NotFound",
                     format!("The internet gateway ID '{id}' does not exist"),
                 ));
             }
         }
-        let body = scope
-            .into_iter()
-            .flat_map(|s| s.internet_gateways.values())
+        let body = available
+            .into_values()
             .filter(|g| {
                 (ids.is_empty() || ids.contains(&g.id))
                     && filters.iter().all(|(name, values)| match name.as_str() {

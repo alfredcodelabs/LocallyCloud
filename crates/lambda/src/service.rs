@@ -296,7 +296,7 @@ impl LambdaHandler {
             .network_selection_lease(account, region, &subnet_ids, &security_group_ids)
             .ok_or_else(|| {
                 LambdaError::InvalidParameterValue(
-                    "VPC subnets and security groups must exist in one VPC in this account and region"
+                    "VPC subnets must be accessible and security groups must belong to this account in one VPC and region"
                         .into(),
                 )
             })?;

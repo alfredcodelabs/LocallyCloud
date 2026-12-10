@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) fn default_ingress(group_id: &str) -> Vec<IngressRule> {
     vec![IngressRule {
+        peer_owner: None,
         protocol: "-1".into(),
         description: None,
         from_port: None,
@@ -12,6 +13,7 @@ pub(super) fn default_ingress(group_id: &str) -> Vec<IngressRule> {
 
 pub(super) fn default_egress() -> Vec<IngressRule> {
     vec![IngressRule {
+        peer_owner: None,
         protocol: "-1".into(),
         description: None,
         from_port: None,
@@ -99,7 +101,7 @@ impl Ec2Handler {
             Ec2Error::new("InvalidGroup.NotFound", "The security group does not exist")
         })?;
         let mut items = String::new();
-        for (rule, owner) in permissions {
+        for (mut rule, owner) in permissions {
             if let RulePeer::Group(peer_id) = &rule.peer {
                 let referenced = scope.security_groups.get(peer_id).ok_or_else(|| {
                     Ec2Error::new(
@@ -108,13 +110,17 @@ impl Ec2Handler {
                     )
                 })?;
                 if referenced.vpc_id != group.vpc_id
-                    || owner.as_ref().is_some_and(|owner| owner != &key.0)
+                    || owner
+                        .as_ref()
+                        .is_some_and(|owner| owner != &referenced.owner)
                 {
                     return Err(Ec2Error::new(
                         "InvalidGroup.NotFound",
                         "The referenced security group is not in this VPC and account",
                     ));
                 }
+                rule.peer_owner =
+                    (referenced.owner != group.owner).then(|| referenced.owner.clone());
             }
             let rules = if egress {
                 &mut group.egress
@@ -152,7 +158,7 @@ impl Ec2Handler {
                     }
                     let peer_xml = match &rule.peer {
                         RulePeer::Cidr(cidr) => format!("<cidrIpv4>{cidr}</cidrIpv4>"),
-                        RulePeer::Group(peer_id) => format!("<referencedGroupInfo><groupId>{}</groupId><userId>{}</userId></referencedGroupInfo>", escape(peer_id), escape(&key.0)),
+                        RulePeer::Group(peer_id) => format!("<referencedGroupInfo><groupId>{}</groupId><userId>{}</userId></referencedGroupInfo>", escape(peer_id), escape(rule.peer_owner.as_deref().unwrap_or(&group.owner))),
                     };
                     let description_xml = rule
                         .description
@@ -188,7 +194,7 @@ pub(super) fn permission_xml(rule: &IngressRule, owner: &str) -> String {
         }
         RulePeer::Group(id) => format!(
             "<groups><item><userId>{}</userId><groupId>{}</groupId>{description}</item></groups><ipRanges/>",
-            escape(owner),
+            escape(rule.peer_owner.as_deref().unwrap_or(owner)),
             escape(id)
         ),
     };

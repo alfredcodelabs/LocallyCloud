@@ -423,7 +423,7 @@ impl RdsHandler {
             let Some(vpc) = instance.vpc.as_mut() else {
                 continue;
             };
-            let Some(lease) = ec2.reserve_task_network(
+            let Some(lease) = ec2.reserve_existing_task_network(
                 &instance.account,
                 &instance.region,
                 &vpc.subnet_id,

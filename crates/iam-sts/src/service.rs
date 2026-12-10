@@ -6,6 +6,8 @@ mod endpoint_policy_tests;
 mod iam_authorization;
 #[cfg(test)]
 mod iam_authorization_tests;
+#[cfg(test)]
+mod service_linked_tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -451,33 +453,71 @@ impl IamStsState {
 }
 
 impl AuthorizationEvaluator for IamStsState {
+    fn ensure_service_linked_role(
+        &self,
+        mut caller: AuthorizationRequest,
+        service_principal: &str,
+    ) -> Result<(), AuthorizationError> {
+        use crate::service_linked::LinkedService;
+        let service = LinkedService::parse(service_principal)
+            .map_err(|_| AuthorizationError::InvalidRequest)?;
+        let account = caller.request_identity.account_id.clone();
+        if account.len() != locallycloud_core::integration::arn::AWS_ACCOUNT_ID_DIGITS
+            || !account.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(AuthorizationError::InvalidRequest);
+        }
+        caller.source_service = "iam".into();
+        caller.action = "iam:CreateServiceLinkedRole".into();
+        caller.resource = service.arn(&account);
+        caller.context.insert(
+            "iam:awsservicename".into(),
+            vec![service.principal().into()],
+        );
+        self.store
+            .transact_resources_with_scope(
+                |_| service.resource_scope(&account),
+                |staged| {
+                    if let Some(role) = staged.get_role(&account, service.role_name()) {
+                        return if service.valid_role(&role, &account) {
+                            Ok(())
+                        } else {
+                            Err(IamStsError::AccessDenied(
+                                "The service-linked role is not valid for its service".into(),
+                            ))
+                        };
+                    }
+                    // The committed authorization store is read under its mutation gate.
+                    self.authorize(caller.clone()).map_err(|_| {
+                        IamStsError::AccessDenied(
+                            "Not authorized to create the service-linked role".into(),
+                        )
+                    })?;
+                    service.create(staged, &account, None).map(|_| ())
+                },
+            )
+            .map_err(|error| match error {
+                IamStsError::AccessDenied(_) => AuthorizationError::Denied,
+                _ => AuthorizationError::Unavailable,
+            })
+    }
+
     fn service_linked_role_exists(
         &self,
         account: &str,
         service: &str,
     ) -> Result<bool, AuthorizationError> {
-        if account.len() != 12
+        if account.len() != locallycloud_core::integration::arn::AWS_ACCOUNT_ID_DIGITS
             || !account.bytes().all(|b| b.is_ascii_digit())
-            || service != crate::workload_identity::ATHENA_SERVICE
         {
             return Err(AuthorizationError::InvalidRequest);
         }
-        let Some(role) = self
-            .store
-            .get_role(account, crate::workload_identity::ATHENA_ROLE)
-        else {
+        let service = crate::service_linked::LinkedService::parse(service)
+            .map_err(|_| AuthorizationError::InvalidRequest)?;
+        let Some(role) = self.store.get_role(account, service.role_name()) else {
             return Ok(false);
         };
-        if role.arn != crate::workload_identity::slr_arn(account) {
-            return Err(AuthorizationError::Denied);
-        }
-        let valid = crate::policy::service_trust_allows(
-            &role.assume_role_policy_document,
-            service,
-            &role.arn,
-            &BTreeMap::new(),
-        );
-        if !valid {
+        if !service.valid_role(&role, account) {
             return Err(AuthorizationError::Denied);
         }
         Ok(true)

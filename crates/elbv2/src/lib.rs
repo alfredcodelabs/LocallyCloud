@@ -61,6 +61,15 @@ elb_actions!(
 /// while the target group exists. None rejects creation without mutation.
 pub trait VpcPreflight: Send + Sync {
     fn vpc_lease(&self, account: &str, region: &str, vpc_id: &str) -> Option<Arc<dyn Send + Sync>>;
+    /// Rebuild only dependencies of an authenticated persisted target group.
+    fn restore_vpc_lease(
+        &self,
+        account: &str,
+        region: &str,
+        vpc_id: &str,
+    ) -> Option<Arc<dyn Send + Sync>> {
+        self.vpc_lease(account, region, vpc_id)
+    }
 }
 
 /// Map an AWS private target address to an endpoint owned by the local runtime.
@@ -119,6 +128,16 @@ pub trait AlbNetworkPreflight: Send + Sync {
         subnet_ids: &[String],
         group_ids: &[String],
     ) -> Option<AlbNetworkLease>;
+    /// Rebuild only dependencies of an authenticated persisted load balancer.
+    fn restore(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        group_ids: &[String],
+    ) -> Option<AlbNetworkLease> {
+        self.reserve(account, region, subnet_ids, group_ids)
+    }
     /// Evaluate current ingress rules for each new client connection.
     fn allows_ingress(
         &self,
@@ -291,7 +310,6 @@ struct RegisteredTarget {
     next_probe: Instant,
     probing: bool,
     draining_until: Option<Instant>,
-    confirmed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,7 +440,7 @@ impl HealthSettings {
 }
 
 impl RegisteredTarget {
-    fn new(ip: Ipv4Addr, port: u16, _endpoint: SocketAddr) -> Self {
+    fn new(ip: Ipv4Addr, port: u16) -> Self {
         Self {
             ip,
             port,
@@ -433,7 +451,6 @@ impl RegisteredTarget {
             next_probe: Instant::now(),
             probing: false,
             draining_until: None,
-            confirmed: true,
         }
     }
     fn observe(&mut self, result: ProbeHealth, settings: &HealthSettings) {
@@ -622,7 +639,7 @@ impl Elbv2Handler {
         let lease = self
             .vpc
             .as_ref()
-            .and_then(|v| v.vpc_lease(&scope.0, &scope.1, &saved.vpc_id))
+            .and_then(|v| v.restore_vpc_lease(&scope.0, &scope.1, &saved.vpc_id))
             .ok_or("restored target group VPC is unavailable")?;
         let mut targets = BTreeMap::new();
         for (ip, port) in saved.targets {
@@ -630,9 +647,7 @@ impl Elbv2Handler {
             if port == 0 {
                 return Err("invalid restored target port".into());
             }
-            let mut target =
-                RegisteredTarget::new(ip, port, SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
-            target.confirmed = false;
+            let target = RegisteredTarget::new(ip, port);
             if targets.insert((ip, port), target).is_some() {
                 return Err("duplicate restored target".into());
             }
@@ -673,7 +688,7 @@ impl Elbv2Handler {
         let network = self
             .alb_network
             .as_ref()
-            .and_then(|n| n.reserve(&scope.0, &scope.1, &saved.subnets, &saved.groups))
+            .and_then(|n| n.restore(&scope.0, &scope.1, &saved.subnets, &saved.groups))
             .ok_or("restored ALB network is unavailable")?;
         let endpoint = self
             .alb_endpoint
@@ -761,7 +776,7 @@ impl Elbv2Handler {
             group
                 .targets
                 .get(&(ip, port))
-                .filter(|t| t.draining_until.is_none() && t.confirmed)?;
+                .filter(|t| t.draining_until.is_none())?;
             group.vpc_id.clone()
         };
         let endpoint = self
@@ -1623,7 +1638,7 @@ impl Elbv2Handler {
             if endpoint.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) {
                 return Err(Error::new("InvalidTarget", "Target endpoint must be local"));
             }
-            resolved.push(RegisteredTarget::new(ip, port, endpoint));
+            resolved.push(RegisteredTarget::new(ip, port));
         }
         let mut state = self.groups.lock().map_err(|_| Error::internal())?;
         let group = state
@@ -1643,7 +1658,7 @@ impl Elbv2Handler {
             !group
                 .targets
                 .get(&(target.ip, target.port))
-                .is_some_and(|old| old.confirmed && old.draining_until.is_none())
+                .is_some_and(|old| old.draining_until.is_none())
         });
         if !changed {
             return Ok(envelope("RegisterTargets", "", &req.request_id));
@@ -1662,7 +1677,7 @@ impl Elbv2Handler {
             if !group
                 .targets
                 .get(&key)
-                .is_some_and(|t| t.draining_until.is_none() && t.confirmed)
+                .is_some_and(|t| t.draining_until.is_none())
             {
                 group.targets.insert(key, target);
             }
@@ -1738,14 +1753,12 @@ impl Elbv2Handler {
         for (ip, port) in keys {
             let (target, health) = match group.targets.get(&(ip, port)) {
                 None => (
-                    RegisteredTarget::new(ip, port, SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
+                    RegisteredTarget::new(ip, port),
                     ("unused", Some("Target.NotRegistered")),
                 ),
                 Some(t) => {
                     let state = if t.draining_until.is_some() {
                         ("draining", Some("Target.DeregistrationInProgress"))
-                    } else if !t.confirmed {
-                        ("unused", Some("Target.NotRegistered"))
                     } else if group.associated_lb.is_none() {
                         ("unused", Some("Target.NotInUse"))
                     } else {
@@ -2125,7 +2138,7 @@ fn private_target_ip(value: &str) -> Result<Ipv4Addr, Error> {
 fn routing_targets(targets: Vec<RegisteredTarget>) -> Vec<RegisteredTarget> {
     let active = targets
         .into_iter()
-        .filter(|t| t.draining_until.is_none() && t.confirmed)
+        .filter(|t| t.draining_until.is_none())
         .collect::<Vec<_>>();
     let all_unhealthy = !active.is_empty()
         && active
@@ -2208,7 +2221,7 @@ async fn run_listener(listener: TcpListener, context: ListenerContext) {
                     let mut due = Vec::new();
                     for target in group.targets.values_mut() {
                         if tasks.len() + due.len() >= 64 { break; }
-                        if target.confirmed && target.draining_until.is_none() && !target.probing && target.next_probe <= Instant::now() {
+                        if target.draining_until.is_none() && !target.probing && target.next_probe <= Instant::now() {
                             target.next_probe = Instant::now() + Duration::from_secs(group.health.interval);
                             target.probing = true;
                             due.push((target.clone(),group.health.clone()));
@@ -3111,11 +3124,7 @@ mod tests {
         let query = Query::parse(b"HealthCheckPath=%2Fready&HealthCheckIntervalSeconds=5&HealthCheckTimeoutSeconds=2&HealthyThresholdCount=3&UnhealthyThresholdCount=2&Matcher.HttpCode=200-204%2C301").unwrap_or_else(|_|panic!("settings"));
         let settings = HealthSettings::parse(&query).unwrap_or_else(|_| panic!("settings"));
         assert_eq!(settings.path, "/ready");
-        let mut target = RegisteredTarget::new(
-            "10.0.0.1".parse().unwrap(),
-            80,
-            "127.0.0.1:10".parse().unwrap(),
-        );
+        let mut target = RegisteredTarget::new("10.0.0.1".parse().unwrap(), 80);
         target.observe(ProbeHealth::Healthy, &settings);
         assert_eq!(target.health, HealthState::Healthy);
         target.observe(ProbeHealth::ResponseCodeMismatch, &settings);
@@ -3175,16 +3184,8 @@ mod tests {
     }
     #[test]
     fn routing_distinguishes_empty_initial_healthy_unhealthy_and_draining() {
-        let mut first = RegisteredTarget::new(
-            "10.0.0.1".parse().unwrap(),
-            80,
-            "127.0.0.1:10".parse().unwrap(),
-        );
-        let mut second = RegisteredTarget::new(
-            "10.0.0.2".parse().unwrap(),
-            80,
-            "127.0.0.1:11".parse().unwrap(),
-        );
+        let mut first = RegisteredTarget::new("10.0.0.1".parse().unwrap(), 80);
+        let mut second = RegisteredTarget::new("10.0.0.2".parse().unwrap(), 80);
         assert!(routing_targets(Vec::new()).is_empty());
         assert!(routing_targets(vec![first.clone(), second.clone()]).is_empty());
         first.health = HealthState::Healthy;
@@ -3253,7 +3254,7 @@ mod tests {
             group.health.healthy = 2;
             group.targets.insert(
                 ("10.0.0.10".parse().unwrap(), 8080),
-                RegisteredTarget::new("10.0.0.10".parse().unwrap(), 8080, backend_addr),
+                RegisteredTarget::new("10.0.0.10".parse().unwrap(), 8080),
             );
             group.arn.clone()
         };
@@ -3387,11 +3388,26 @@ mod tests {
         db: Arc<locallycloud_state::StateDb>,
         key: u8,
     ) -> Result<Arc<Elbv2Handler>, PersistError> {
+        persistent_handler_with_network(
+            db,
+            key,
+            Arc::new(TestResolver("127.0.0.1:9".parse().unwrap())),
+            Arc::new(TestAlbNetwork),
+        )
+        .await
+    }
+
+    async fn persistent_handler_with_network(
+        db: Arc<locallycloud_state::StateDb>,
+        key: u8,
+        resolver: Arc<dyn TargetEndpointResolver>,
+        network: Arc<dyn AlbNetworkPreflight>,
+    ) -> Result<Arc<Elbv2Handler>, PersistError> {
         tokio::task::spawn_blocking(move || {
             let handler = Elbv2Handler::with_alb_integrations(
                 Arc::new(TestVpc::default()),
-                Arc::new(TestResolver("127.0.0.1:9".parse().unwrap())),
-                Arc::new(TestAlbNetwork),
+                resolver,
+                network,
                 Arc::new(LoopbackAlbEndpointAllocator::default()),
             );
             handler.ready.store(false, Ordering::Release);
@@ -3407,6 +3423,226 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    struct GatedAlbNetwork(AtomicBool);
+    #[async_trait]
+    impl AlbNetworkPreflight for GatedAlbNetwork {
+        fn reserve(
+            &self,
+            account: &str,
+            region: &str,
+            subnets: &[String],
+            groups: &[String],
+        ) -> Option<AlbNetworkLease> {
+            TestAlbNetwork.reserve(account, region, subnets, groups)
+        }
+        fn allows_ingress(
+            &self,
+            account: &str,
+            region: &str,
+            groups: &[String],
+            source: Ipv4Addr,
+            port: u16,
+        ) -> bool {
+            TestAlbNetwork.allows_ingress(account, region, groups, source, port)
+        }
+        fn allows_target_connection(&self, _: &AlbTargetConnection<'_>) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        async fn connect_target(
+            &self,
+            connection: &AlbTargetConnection<'_>,
+            endpoint: SocketAddr,
+        ) -> std::io::Result<TcpStream> {
+            if !self.allows_target_connection(connection) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            TcpStream::connect(endpoint).await
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_registered_target_recovers_http_without_reregistering() {
+        async fn request(socket: SocketAddr) -> Vec<u8> {
+            let mut stream = TcpStream::connect(socket).await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            response
+        }
+        fn tag(body: &str, name: &str) -> String {
+            body.split(&format!("<{name}>"))
+                .nth(1)
+                .unwrap()
+                .split('<')
+                .next()
+                .unwrap()
+                .to_owned()
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-state")
+            .join(format!("alb-recovery-{}", Uuid::new_v4()));
+        let state_path = path.join("state.sqlite3");
+        let db = tokio::task::spawn_blocking(move || {
+            Arc::new(locallycloud_state::StateDb::open(state_path).unwrap())
+        })
+        .await
+        .unwrap();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = backend.local_addr().unwrap();
+        let backend_calls = Arc::new(AtomicUsize::new(0));
+        let calls = backend_calls.clone();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = backend.accept().await.unwrap();
+                assert!(read_http_head(&mut stream)
+                    .await
+                    .unwrap()
+                    .starts_with(b"GET / HTTP/1.1"));
+                calls.fetch_add(1, Ordering::SeqCst);
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nRESTORED").await.unwrap();
+            }
+        });
+        let resolver = Arc::new(LiveResolver(Mutex::new(Some(endpoint))));
+        let network = Arc::new(GatedAlbNetwork(AtomicBool::new(false)));
+        let handler =
+            persistent_handler_with_network(db.clone(), 19, resolver.clone(), network.clone())
+                .await
+                .unwrap();
+        let create_group = format!("{CREATE}&HealthCheckIntervalSeconds=5&HealthCheckTimeoutSeconds=2&HealthyThresholdCount=2");
+        let (status, group) = run(&handler, &create_group, "111111111111", "us-east-1").await;
+        assert_eq!(status, 200, "{group}");
+        let group_arn = tag(&group, "TargetGroupArn");
+        let (status, alb) = run(&handler, "Action=CreateLoadBalancer&Version=2015-12-01&Name=my-alb&Type=application&Scheme=internal&IpAddressType=ipv4&Subnets.member.1=subnet-a&Subnets.member.2=subnet-b&SecurityGroups.member.1=sg-1", "111111111111", "us-east-1").await;
+        assert_eq!(status, 200, "{alb}");
+        let alb_arn = tag(&alb, "LoadBalancerArn");
+        let free = TcpListener::bind("127.1.1.1:0").await.unwrap();
+        let socket = free.local_addr().unwrap();
+        drop(free);
+        let create_listener = format!("Action=CreateListener&Version=2015-12-01&LoadBalancerArn={alb_arn}&Protocol=HTTP&Port={}&DefaultActions.member.1.Type=forward&DefaultActions.member.1.TargetGroupArn={group_arn}", socket.port());
+        assert_eq!(
+            run(&handler, &create_listener, "111111111111", "us-east-1")
+                .await
+                .0,
+            200
+        );
+        let register = format!("Action=RegisterTargets&Version=2015-12-01&TargetGroupArn={group_arn}&Targets.member.1.Id=10.0.0.10");
+        assert_eq!(
+            run(&handler, &register, "111111111111", "us-east-1")
+                .await
+                .0,
+            200
+        );
+        drop(handler);
+        timeout(Duration::from_secs(2), async {
+            while TcpStream::connect(socket).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        *resolver.0.lock().unwrap() = None;
+        let restored =
+            persistent_handler_with_network(db.clone(), 19, resolver.clone(), network.clone())
+                .await
+                .unwrap();
+        let health =
+            format!("Action=DescribeTargetHealth&Version=2015-12-01&TargetGroupArn={group_arn}");
+        let (_, described) = run(&restored, &health, "111111111111", "us-east-1").await;
+        assert!(
+            !described.contains("Target.NotRegistered"),
+            "persisted registration must survive restart: {described}"
+        );
+        assert!(!described.contains("<State>healthy</State>"));
+        assert!(
+            request(socket).await.starts_with(b"HTTP/1.1 503"),
+            "a missing live endpoint cannot route"
+        );
+        {
+            let mut state = restored.groups.lock().unwrap();
+            let group = state
+                .values_mut()
+                .next()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap();
+            // Speed only the test clock; health remains determined by actual HTTP/network checks.
+            group.health.interval = 1;
+            for target in group.targets.values_mut() {
+                target.next_probe = Instant::now();
+            }
+        }
+        *resolver.0.lock().unwrap() = Some(endpoint);
+        timeout(Duration::from_secs(4), async {
+            loop {
+                if run(&restored, &health, "111111111111", "us-east-1")
+                    .await
+                    .1
+                    .contains("<State>unhealthy</State>")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            request(socket).await.starts_with(b"HTTP/1.1 503"),
+            "fail-open must still enforce current security groups"
+        );
+        assert_eq!(
+            backend_calls.load(Ordering::SeqCst),
+            0,
+            "denied probes and requests cannot reach backend"
+        );
+        network.0.store(true, Ordering::SeqCst);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if run(&restored, &health, "111111111111", "us-east-1")
+                    .await
+                    .1
+                    .contains("<State>healthy</State>")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            request(socket).await.ends_with(b"RESTORED"),
+            "restored registered target must recover without RegisterTargets"
+        );
+        let unknown = format!("{health}&Targets.member.1.Id=10.0.0.99");
+        assert!(run(&restored, &unknown, "111111111111", "us-east-1")
+            .await
+            .1
+            .contains("Target.NotRegistered"));
+        *resolver.0.lock().unwrap() = None;
+        assert!(
+            request(socket).await.starts_with(b"HTTP/1.1 503"),
+            "healthy cache must not reuse a removed live endpoint"
+        );
+        let delete =
+            format!("Action=DeleteLoadBalancer&Version=2015-12-01&LoadBalancerArn={alb_arn}");
+        assert_eq!(
+            run(&restored, &delete, "111111111111", "us-east-1").await.0,
+            200
+        );
+        drop((restored, db));
+        backend_task.abort();
+        let _ = backend_task.await;
+        tokio::fs::remove_dir_all(path).await.unwrap();
     }
 
     #[tokio::test]
@@ -3547,10 +3783,9 @@ mod tests {
         let restored = persistent_handler(db.clone(), 7).await.unwrap();
         let query =
             format!("Action=DescribeTargetHealth&Version=2015-12-01&TargetGroupArn={group_arn}");
-        assert!(run(&restored, &query, "111111111111", "us-east-1")
-            .await
-            .1
-            .contains("Target.NotRegistered"));
+        let (_, restored_health) = run(&restored, &query, "111111111111", "us-east-1").await;
+        assert!(!restored_health.contains("Target.NotRegistered"));
+        assert!(!restored_health.contains("<State>healthy</State>"));
         let listeners =
             format!("Action=DescribeListeners&Version=2015-12-01&LoadBalancerArn={lb_arn}");
         assert!(run(&restored, &listeners, "111111111111", "us-east-1")

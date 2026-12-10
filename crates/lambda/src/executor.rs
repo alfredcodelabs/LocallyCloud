@@ -2349,6 +2349,18 @@ impl Executor {
 
         let vpc_launch = if let Some(vpc) = &func.vpc_config {
             let prepared = (|| -> Result<_, String> {
+                let configured = vpc
+                    .lease
+                    .as_ref()
+                    .ok_or("Lambda VPC configuration has no retained network dependencies")?;
+                if configured.vpc_id != vpc.vpc_id
+                    || configured.subnet_ids != vpc.subnet_ids
+                    || configured.security_group_ids != vpc.security_group_ids
+                {
+                    return Err(
+                        "Lambda VPC configuration does not match its retained dependencies".into(),
+                    );
+                }
                 let ec2 = self
                     .ec2
                     .lock()
@@ -2360,7 +2372,7 @@ impl Executor {
                     .first()
                     .ok_or("Lambda VPC needs at least one subnet")?;
                 let lease = ec2
-                    .reserve_task_network(
+                    .reserve_existing_task_network(
                         account,
                         region,
                         subnet_id,

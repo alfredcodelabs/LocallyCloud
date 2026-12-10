@@ -75,7 +75,8 @@ impl IamStsState {
         }
         let target = match action {
             "CreateServiceLinkedRole" => IamTarget {
-                arn: crate::workload_identity::slr_arn(account),
+                arn: crate::service_linked::LinkedService::parse(query.require("AWSServiceName")?)?
+                    .arn(account),
                 ..Default::default()
             },
             "CreateUser" => IamTarget {

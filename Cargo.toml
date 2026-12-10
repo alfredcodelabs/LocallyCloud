@@ -24,6 +24,8 @@ members = [
     "crates/ecr",
     "crates/ecs",
     "crates/ec2",
+    "crates/organizations",
+    "crates/ram",
     "crates/elbv2",
     "crates/kms",
     "crates/ssm",
@@ -136,6 +138,8 @@ locallycloud-cloudformation = { path = "crates/cloudformation" }
 locallycloud-ecr = { path = "crates/ecr" }
 locallycloud-ecs = { path = "crates/ecs" }
 locallycloud-ec2 = { path = "crates/ec2" }
+locallycloud-organizations = { path = "crates/organizations" }
+locallycloud-ram = { path = "crates/ram" }
 locallycloud-elbv2 = { path = "crates/elbv2" }
 locallycloud-kms = { path = "crates/kms" }
 locallycloud-ssm = { path = "crates/ssm" }

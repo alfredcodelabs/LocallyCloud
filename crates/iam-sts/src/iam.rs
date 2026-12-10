@@ -45,7 +45,7 @@ fn members(items: impl IntoIterator<Item = String>) -> String {
 pub fn create_user(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult {
     let boundary = q
         .get("PermissionsBoundary")
-        .map(|arn| lookup_policy(store, account, arn).map(|_| arn.to_owned()))
+        .map(|arn| permissions_boundary_policy(store, account, arn))
         .transpose()?;
     let name = q.require("UserName")?;
     let path = normalize_path(q.get("Path").unwrap_or("/"));
@@ -325,7 +325,7 @@ fn role_description(q: &QueryRequest) -> Result<Option<&str>, IamStsError> {
 pub fn create_role(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult {
     let boundary = q
         .get("PermissionsBoundary")
-        .map(|arn| lookup_policy(store, account, arn).map(|_| arn.to_owned()))
+        .map(|arn| permissions_boundary_policy(store, account, arn))
         .transpose()?;
     let name = q.require("RoleName")?;
     let trust = q.require("AssumeRolePolicyDocument")?;
@@ -729,7 +729,13 @@ pub fn seed_aws_managed_policies(store: &IamStore) {
             }]
         }),
     );
-    for (path, name, version, document) in service_role.chain(std::iter::once(xray_write_only)) {
+    let linked = crate::service_linked::managed_policies()
+        .into_iter()
+        .map(|(name, version, document)| ("/aws-service-role/", name, version, document));
+    for (path, name, version, document) in service_role
+        .chain(std::iter::once(xray_write_only))
+        .chain(linked)
+    {
         let arn = format!("arn:aws:iam::aws:policy{path}{name}");
         let document = document.to_string();
         store.seed_policy(
@@ -846,6 +852,15 @@ pub fn attach_policy(store: &IamStore, account: &str, kind: Entity, q: &QueryReq
     lookup_policy(store, account, policy_arn)?;
     if !entity_exists(store, account, kind, name) {
         return Err(no_such_entity(kind.label()));
+    }
+    let role = match kind {
+        Entity::Role => store.get_role(account, name),
+        Entity::User | Entity::Group => None,
+    };
+    if !crate::service_linked::service_policy_attachment_allowed(policy_arn, role.as_ref()) {
+        return Err(IamStsError::PolicyNotAttachable(
+            "AWS service role policies can only be attached to their service-linked role".into(),
+        ));
     }
     let mut newly_attached = false;
     mutate_attached(store, account, kind, name, |list| {
@@ -986,6 +1001,20 @@ fn entity_name_tag(kind: Entity) -> &'static str {
 
 // ============================ Permission boundaries ============================
 
+fn permissions_boundary_policy(
+    store: &IamStore,
+    account: &str,
+    arn: &str,
+) -> Result<String, IamStsError> {
+    lookup_policy(store, account, arn)?;
+    if !crate::service_linked::service_policy_attachment_allowed(arn, None) {
+        return Err(IamStsError::PolicyNotAttachable(
+            "AWS service role policies cannot be used as permissions boundaries".into(),
+        ));
+    }
+    Ok(arn.to_owned())
+}
+
 pub fn put_permissions_boundary(
     store: &IamStore,
     account: &str,
@@ -993,8 +1022,7 @@ pub fn put_permissions_boundary(
     q: &QueryRequest,
 ) -> OpResult {
     let name = q.require(kind.name_param())?;
-    let boundary = q.require("PermissionsBoundary")?.to_string();
-    lookup_policy(store, account, &boundary)?;
+    let boundary = permissions_boundary_policy(store, account, q.require("PermissionsBoundary")?)?;
     let updated = match kind {
         Entity::User => {
             store.update_user(account, name, |u| u.permission_boundary = Some(boundary))

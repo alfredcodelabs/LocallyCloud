@@ -600,7 +600,7 @@ impl FunctionStore {
             for function in std::iter::once(&mut record.latest).chain(record.versions.values_mut())
             {
                 if let Some(config) = &mut function.vpc_config {
-                    config.lease = ec2.network_selection_lease(
+                    config.lease = ec2.existing_network_selection_lease(
                         &key.account_id,
                         &key.region,
                         &config.subnet_ids,

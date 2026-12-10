@@ -30,6 +30,8 @@ services = [
     "dep:locallycloud-ecr",
     "dep:locallycloud-ecs",
     "dep:locallycloud-ec2",
+    "dep:locallycloud-organizations",
+    "dep:locallycloud-ram",
     "dep:locallycloud-elbv2",
     "dep:locallycloud-kms",
     "dep:locallycloud-ssm",
@@ -71,6 +73,8 @@ locallycloud-cloudformation = { workspace = true, optional = true }
 locallycloud-ecr = { workspace = true, optional = true }
 locallycloud-ecs = { workspace = true, optional = true }
 locallycloud-ec2 = { workspace = true, optional = true }
+locallycloud-organizations = { workspace = true, optional = true }
+locallycloud-ram = { workspace = true, optional = true }
 locallycloud-elbv2 = { workspace = true, optional = true }
 locallycloud-kms = { workspace = true, optional = true }
 locallycloud-ssm = { workspace = true, optional = true }

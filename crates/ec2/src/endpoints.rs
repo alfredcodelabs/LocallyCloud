@@ -493,7 +493,7 @@ impl Ec2Handler {
             scope
                 .security_groups
                 .get(id)
-                .is_none_or(|group| group.vpc_id != vpc_id)
+                .is_none_or(|group| group.vpc_id != vpc_id || group.owner != key.0)
         }) {
             return Err(Ec2Error::new(
                 "InvalidGroup.NotFound",
@@ -688,7 +688,7 @@ impl Ec2Handler {
                     scope
                         .security_groups
                         .get(id)
-                        .is_none_or(|group| group.vpc_id != endpoint.vpc_id)
+                        .is_none_or(|group| group.vpc_id != endpoint.vpc_id || group.owner != key.0)
                 }) {
                     return Err(Ec2Error::new(
                         "InvalidGroup.NotFound",
@@ -1157,7 +1157,16 @@ impl Ec2Handler {
         let Ok(state) = self.scopes.lock() else {
             return false;
         };
-        let Some(scope) = state.get(&(account.to_owned(), region.to_owned())) else {
+        let Some(key) = self.owned_resource_key(
+            &state,
+            account,
+            region,
+            ResourceKind::NetworkInterface,
+            eni_id,
+        ) else {
+            return false;
+        };
+        let Some(scope) = state.get(&key) else {
             return false;
         };
         let Some(eni) = scope.network_interfaces.get(eni_id) else {

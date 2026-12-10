@@ -9,6 +9,7 @@ pub(super) struct Change {
     kind: &'static str,
     id: String,
     payload: Option<Vec<u8>>,
+    token_identity: Option<TokenIdentity>,
 }
 impl Change {
     pub(super) fn put(
@@ -27,13 +28,62 @@ impl Change {
             kind,
             id: id.into(),
             payload: Some(payload),
+            token_identity: None,
         })
     }
+    pub(super) fn delete_instance_token(
+        kind: &'static str,
+        id: &str,
+        token_identity: TokenIdentity,
+    ) -> Self {
+        Self {
+            kind,
+            id: id.into(),
+            payload: None,
+            token_identity: Some(token_identity),
+        }
+    }
+
+    fn token_identity(&self, key: &(String, String)) -> Result<Option<TokenIdentity>, Ec2Error> {
+        if let Some(token) = &self.token_identity {
+            return Ok(Some(token.clone()));
+        }
+        let identity = match self.kind {
+            "eni-token" => TokenIdentity {
+                account: key.0.clone(),
+                scope: TokenScope::NetworkInterface,
+                raw: self.id.clone(),
+            },
+            "eni-token-v2" => {
+                let (account, raw) = serde_json::from_str::<(String, String)>(&self.id)
+                    .map_err(|_| unavailable())?;
+                TokenIdentity {
+                    account,
+                    scope: TokenScope::NetworkInterface,
+                    raw,
+                }
+            }
+            "instance-token-v3" => {
+                let (account, zone, raw) =
+                    serde_json::from_str::<(String, String, String)>(&self.id)
+                        .map_err(|_| unavailable())?;
+                TokenIdentity {
+                    account,
+                    scope: TokenScope::Instance(zone),
+                    raw,
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(identity))
+    }
+
     pub(super) fn delete(kind: &'static str, id: &str) -> Self {
         Self {
             kind,
             id: id.into(),
             payload: None,
+            token_identity: None,
         }
     }
 }
@@ -56,19 +106,24 @@ impl Persistence {
         database.connection()?.execute_batch("CREATE TABLE IF NOT EXISTS ec2_records(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(account,region,kind,id));")?;
         Ok(Self { database, cipher })
     }
-    fn save(&self, key: &(String, String), changes: &[Change]) -> Result<(), Ec2StateError> {
+    fn save_scoped<'a>(
+        &self,
+        groups: impl IntoIterator<Item = (&'a (String, String), &'a [Change])>,
+    ) -> Result<(), Ec2StateError> {
         let mut connection = self.database.connection()?;
         let transaction = connection.transaction()?;
-        for change in changes {
-            match &change.payload {
-                Some(clear) => {
-                    let payload = self
-                        .cipher
-                        .seal(&["ec2", &key.0, &key.1, change.kind, &change.id], clear)?;
-                    transaction.execute("INSERT INTO ec2_records(account,region,kind,id,version,payload) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,kind,id) DO UPDATE SET version=excluded.version,payload=excluded.payload",params![key.0,key.1,change.kind,change.id,if change.kind == "sg" { 2 } else { 1 },payload])?;
-                }
-                None => {
-                    transaction.execute("DELETE FROM ec2_records WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![key.0,key.1,change.kind,change.id])?;
+        for (key, changes) in groups {
+            for change in changes {
+                match &change.payload {
+                    Some(clear) => {
+                        let payload = self
+                            .cipher
+                            .seal(&["ec2", &key.0, &key.1, change.kind, &change.id], clear)?;
+                        transaction.execute("INSERT INTO ec2_records(account,region,kind,id,version,payload) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,kind,id) DO UPDATE SET version=excluded.version,payload=excluded.payload",params![key.0,key.1,change.kind,change.id,if change.kind == "sg" { 2 } else { 1 },payload])?;
+                    }
+                    None => {
+                        transaction.execute("DELETE FROM ec2_records WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![key.0,key.1,change.kind,change.id])?;
+                    }
                 }
             }
         }
@@ -93,7 +148,7 @@ impl Persistence {
             let clear = self
                 .cipher
                 .open(&["ec2", &account, &region, &kind, &id], &payload)?;
-            let scope = state.entry((account, region)).or_default();
+            let scope = state.entry((account.clone(), region)).or_default();
             macro_rules! restore {
                 ($ty:ty,$field:ident) => {{
                     let value: $ty = serde_json::from_slice(&clear)?;
@@ -146,7 +201,37 @@ impl Persistence {
                 "nat" => restore!(NatGateway, nat_gateways),
                 "endpoint" => restore!(VpcEndpoint, vpc_endpoints),
                 "eni-token" => {
-                    scope.eni_tokens.insert(id, serde_json::from_slice(&clear)?);
+                    scope
+                        .eni_tokens
+                        .insert((account.clone(), id), serde_json::from_slice(&clear)?);
+                }
+                "eni-token-v2" => {
+                    let token: (String, String) = serde_json::from_str(&id)?;
+                    let value: IdempotentEni = serde_json::from_slice(&clear)?;
+                    if value.owner != token.0 {
+                        return Err(invalid());
+                    }
+                    scope.eni_tokens.insert(token, value);
+                }
+                "instance-token-v2" => {
+                    let (account, raw): (String, String) = serde_json::from_str(&id)?;
+                    let mut value: IdempotentInstance = serde_json::from_slice(&clear)?;
+                    if value.owner != account {
+                        return Err(invalid());
+                    }
+                    value.namespace = InstanceTokenNamespace::Account;
+                    scope
+                        .instance_tokens
+                        .insert((account, String::new(), raw), value);
+                }
+                "instance-token-v3" => {
+                    let token: (String, String, String) = serde_json::from_str(&id)?;
+                    let mut value: IdempotentInstance = serde_json::from_slice(&clear)?;
+                    if value.owner != token.0 || token.1.is_empty() {
+                        return Err(invalid());
+                    }
+                    value.namespace = InstanceTokenNamespace::Zonal;
+                    scope.instance_tokens.insert(token, value);
                 }
                 "route-token" => {
                     scope
@@ -164,12 +249,16 @@ impl Persistence {
                         .insert(id, serde_json::from_slice(&clear)?);
                 }
                 "instance-token" => {
-                    scope
-                        .instance_tokens
-                        .insert(id, serde_json::from_slice(&clear)?);
+                    scope.instance_tokens.insert(
+                        (account.clone(), String::new(), id),
+                        serde_json::from_slice(&clear)?,
+                    );
                 }
                 "instance" => {
                     let mut value: Instance = serde_json::from_slice(&clear)?;
+                    if value.owner.is_empty() {
+                        value.owner = account.clone();
+                    }
                     if value.spec.instance_id != id {
                         return Err(invalid());
                     }
@@ -182,9 +271,53 @@ impl Persistence {
                 _ => return Err(invalid()),
             }
         }
+        // Legacy keys lack a zone. Recover it from live topology; once a
+        // terminated instance's subnet is gone, retire only that unusable token.
+        let mut retired_tokens = Vec::new();
+        for (key, scope) in state.iter_mut() {
+            let mut retired = Vec::new();
+            for ((account, stored_zone, raw), record) in std::mem::take(&mut scope.instance_tokens)
+            {
+                let instance = scope
+                    .instances
+                    .get(&record.instance_id)
+                    .ok_or_else(invalid)?;
+                if instance.owner != account {
+                    return Err(invalid());
+                }
+                let subnet = scope.subnets.get(&instance.spec.subnet_id);
+                let zone = match (stored_zone.is_empty(), subnet) {
+                    (false, Some(subnet)) if stored_zone != subnet.zone => return Err(invalid()),
+                    (false, _) => stored_zone,
+                    (true, Some(subnet)) => subnet.zone.clone(),
+                    (true, None) if instance.state == InstanceState::Terminated => {
+                        let (kind, id) = match record.namespace {
+                            InstanceTokenNamespace::Legacy => ("instance-token", raw),
+                            InstanceTokenNamespace::Account => {
+                                ("instance-token-v2", serde_json::to_string(&(account, raw))?)
+                            }
+                            InstanceTokenNamespace::Zonal => return Err(invalid()),
+                        };
+                        retired.push(Change::delete(kind, &id));
+                        continue;
+                    }
+                    (true, None) => return Err(invalid()),
+                };
+                if scope
+                    .instance_tokens
+                    .insert((account, zone, raw), record)
+                    .is_some()
+                {
+                    return Err(invalid());
+                }
+            }
+            if !retired.is_empty() {
+                retired_tokens.push((key.clone(), retired));
+            }
+        }
         // Retain configured stopped-instance addresses before any producer can
         // allocate a new lease. Runtime task/ALB ENIs, sockets and PIDs stay absent.
-        for ((account, _), scope) in state.iter_mut() {
+        for scope in state.values_mut() {
             for instance in scope
                 .instances
                 .values()
@@ -199,10 +332,9 @@ impl Persistence {
                 if !scope.vpcs.contains_key(&spec.vpc_id)
                     || spec.security_group_ids.is_empty()
                     || spec.security_group_ids.iter().any(|id| {
-                        scope
-                            .security_groups
-                            .get(id)
-                            .is_none_or(|group| group.vpc_id != spec.vpc_id)
+                        scope.security_groups.get(id).is_none_or(|group| {
+                            group.vpc_id != spec.vpc_id || group.owner != instance.owner
+                        })
                     })
                     || !subnet.cidr.contains(&spec.private_ip)
                     || scope.network_interfaces.values().any(|eni| {
@@ -220,7 +352,7 @@ impl Persistence {
                     zone: subnet.zone.clone(),
                     private_ip: spec.private_ip,
                     description: format!("Primary network interface for {}", spec.instance_id),
-                    owner: account.clone(),
+                    owner: instance.owner.clone(),
                     group_ids: spec.security_group_ids.clone(),
                 };
                 if let Some(previous) = scope.network_interfaces.get(&instance.eni_id) {
@@ -296,12 +428,18 @@ impl Persistence {
             if scope.subnets.values().any(|value|!scope.vpcs.contains_key(&value.vpc_id))
                 || scope.security_groups.values().any(|value|!scope.vpcs.contains_key(&value.vpc_id))
                 || scope.route_tables.values().any(|value|!scope.vpcs.contains_key(&value.vpc_id))
-                || scope.network_interfaces.values().any(|eni| scope.subnets.get(&eni.subnet_id).is_none_or(|subnet|subnet.vpc_id!=eni.vpc_id) || eni.group_ids.iter().any(|id|scope.security_groups.get(id).is_none_or(|group|group.vpc_id!=eni.vpc_id)))
-                || scope.security_groups.values().any(|group|group.ingress.iter().chain(&group.egress).any(|rule|matches!(&rule.peer,RulePeer::Group(id) if scope.security_groups.get(id).is_none_or(|peer|peer.vpc_id!=group.vpc_id)))) {return Err(invalid());}
+                || scope.network_interfaces.values().any(|eni| scope.subnets.get(&eni.subnet_id).is_none_or(|subnet|subnet.vpc_id!=eni.vpc_id) || eni.group_ids.iter().any(|id|scope.security_groups.get(id).is_none_or(|group|group.vpc_id!=eni.vpc_id || group.owner!=eni.owner)))
+                || scope.security_groups.values().any(|group|group.ingress.iter().chain(&group.egress).any(|rule|matches!(&rule.peer,RulePeer::Group(id) if scope.security_groups.get(id).is_none_or(|peer|peer.vpc_id!=group.vpc_id || rule.peer_owner.as_ref().is_some_and(|owner| owner != &peer.owner))))) {return Err(invalid());}
         }
-        for (key, changes) in &migrated {
-            self.save(key, changes)?;
-        }
+        let mut index = ResourceIndex::default();
+        index.restore(&state).map_err(|_| invalid())?;
+        self.save_scoped(
+            migrated
+                .iter()
+                .chain(&retired_tokens)
+                .map(|(key, changes)| (key, changes.as_slice())),
+        )?;
+        *handler.resource_index.lock().map_err(|_| invalid())? = index;
         Ok(())
     }
 }
@@ -377,8 +515,82 @@ impl Ec2Handler {
         key: &(String, String),
         changes: &[Change],
     ) -> Result<(), Ec2Error> {
+        self.persist_scoped(std::iter::once((key, changes)))
+    }
+
+    pub(super) fn persist_scoped<'a>(
+        &self,
+        groups: impl IntoIterator<Item = (&'a (String, String), &'a [Change])>,
+    ) -> Result<(), Ec2Error> {
+        let groups = groups.into_iter().collect::<Vec<_>>();
+        let mut index = self.resource_index.lock().map_err(|_| unavailable())?;
+        #[derive(serde::Deserialize)]
+        struct RecordOwner {
+            #[serde(default)]
+            owner: Option<String>,
+        }
+        let owners = groups
+            .iter()
+            .map(|(key, changes)| {
+                changes
+                    .iter()
+                    .map(|change| {
+                        if ResourceKind::from_record(change.kind).is_some() {
+                            change
+                                .payload
+                                .as_ref()
+                                .map(|payload| {
+                                    serde_json::from_slice::<RecordOwner>(payload)
+                                        .map(|record| record.owner.unwrap_or_else(|| key.0.clone()))
+                                        .map_err(|_| unavailable())
+                                })
+                                .transpose()
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let tokens = groups
+            .iter()
+            .map(|(key, changes)| {
+                changes
+                    .iter()
+                    .map(|change| {
+                        let token = change.token_identity(key)?;
+                        if change.payload.is_some()
+                            && token.as_ref().is_some_and(|token| {
+                                index
+                                    .token_owner(&key.1, token)
+                                    .is_some_and(|owner| owner != key.0)
+                            })
+                        {
+                            return Err(unavailable());
+                        }
+                        Ok(token)
+                    })
+                    .collect::<Result<Vec<_>, Ec2Error>>()
+            })
+            .collect::<Result<Vec<_>, Ec2Error>>()?;
         if let Some(persistence) = &self.persistence {
-            persistence.save(key, changes).map_err(|_| unavailable())?;
+            persistence
+                .save_scoped(groups.iter().copied())
+                .map_err(|_| unavailable())?;
+        }
+        for (((key, changes), owners), tokens) in groups.into_iter().zip(owners).zip(tokens) {
+            for ((change, owner), token) in changes.iter().zip(owners).zip(tokens) {
+                if let Some(token) = token {
+                    index.change_token(key, token, change.payload.is_some());
+                }
+                if let Some(kind) = ResourceKind::from_record(change.kind) {
+                    if change.payload.is_some() {
+                        index.put(key, kind, &change.id, owner.as_deref().unwrap_or(&key.0));
+                    } else {
+                        index.remove(key, kind, &change.id);
+                    }
+                }
+            }
         }
         Ok(())
     }

@@ -59,12 +59,13 @@ impl ResourceScope {
                 add(&mut scope.users, "UserName");
                 add(&mut scope.groups, "GroupName");
             }
-            "CreateServiceLinkedRole"
-                if q.get("AWSServiceName") == Some(crate::workload_identity::ATHENA_SERVICE) =>
-            {
-                scope
-                    .roles
-                    .insert((account.into(), crate::workload_identity::ATHENA_ROLE.into()));
+            "CreateServiceLinkedRole" => {
+                if let Some(service) = q
+                    .get("AWSServiceName")
+                    .and_then(|service| crate::service_linked::LinkedService::parse(service).ok())
+                {
+                    return service.resource_scope(account);
+                }
             }
             "CreateRole"
             | "DeleteRole"

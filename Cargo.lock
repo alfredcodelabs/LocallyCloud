@@ -2594,6 +2594,8 @@ dependencies = [
  "locallycloud-kinesis",
  "locallycloud-kms",
  "locallycloud-lambda",
+ "locallycloud-organizations",
+ "locallycloud-ram",
  "locallycloud-rds",
  "locallycloud-rds-data",
  "locallycloud-region-switch",
@@ -3190,6 +3192,44 @@ dependencies = [
  "uuid",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "locallycloud-organizations"
+version = "0.1.6"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "http",
+ "locallycloud-core",
+ "locallycloud-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "locallycloud-ram"
+version = "0.1.6"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "form_urlencoded",
+ "http",
+ "locallycloud-core",
+ "locallycloud-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

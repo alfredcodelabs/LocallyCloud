@@ -17,7 +17,9 @@ impl ScopeState {
             })
             .and_then(|instance| instance.endpoint)
             .or_else(|| {
-                let endpoint = self.task_endpoints.get(&(private_ip, port))?;
+                let endpoint = self
+                    .task_endpoints
+                    .get(&(vpc_id.into(), private_ip, port))?;
                 self.network_interfaces
                     .values()
                     .any(|eni| {
@@ -127,8 +129,16 @@ impl Ec2Handler {
         port: u16,
     ) -> Option<SocketAddr> {
         let state = self.scopes.lock().ok()?;
-        let scope = state.get(&(account.to_owned(), region.to_owned()))?;
-        scope.private_tcp_access(source_eni_id, target_ip, port)
+        let key = self.owned_resource_key(
+            &state,
+            account,
+            region,
+            ResourceKind::NetworkInterface,
+            source_eni_id,
+        )?;
+        state
+            .get(&key)?
+            .private_tcp_access(source_eni_id, target_ip, port)
     }
 
     /// Active listeners in the source VPC, including those currently denied by policy.
@@ -142,7 +152,16 @@ impl Ec2Handler {
         let Ok(state) = self.scopes.lock() else {
             return Vec::new();
         };
-        let Some(scope) = state.get(&(account.to_owned(), region.to_owned())) else {
+        let Some(key) = self.owned_resource_key(
+            &state,
+            account,
+            region,
+            ResourceKind::NetworkInterface,
+            source_eni_id,
+        ) else {
+            return Vec::new();
+        };
+        let Some(scope) = state.get(&key) else {
             return Vec::new();
         };
         let Some(source) = scope.network_interfaces.get(source_eni_id) else {
@@ -152,10 +171,18 @@ impl Ec2Handler {
             .instances
             .values()
             .filter(|instance| {
-                instance.state == InstanceState::Running && instance.endpoint.is_some()
+                instance.state == InstanceState::Running
+                    && instance.endpoint.is_some()
+                    && instance.spec.vpc_id == source.vpc_id
             })
             .map(|instance| (instance.spec.private_ip, instance.spec.guest_port))
-            .chain(scope.task_endpoints.keys().copied());
+            .chain(
+                scope
+                    .task_endpoints
+                    .keys()
+                    .filter(|(vpc, _, _)| vpc == &source.vpc_id)
+                    .map(|(_, ip, port)| (*ip, *port)),
+            );
         candidates
             .filter(|(ip, port)| scope.resolve_target(&source.vpc_id, *ip, *port).is_some())
             .collect()
@@ -170,7 +197,16 @@ impl Ec2Handler {
         let Ok(state) = self.scopes.lock() else {
             return Vec::new();
         };
-        let Some(scope) = state.get(&(account.to_owned(), region.to_owned())) else {
+        let Some(key) = self.owned_resource_key(
+            &state,
+            account,
+            region,
+            ResourceKind::NetworkInterface,
+            source_eni_id,
+        ) else {
+            return Vec::new();
+        };
+        let Some(scope) = state.get(&key) else {
             return Vec::new();
         };
         let Some(source) = scope.network_interfaces.get(source_eni_id) else {
@@ -182,11 +218,11 @@ impl Ec2Handler {
             .filter_map(|(eni_id, name)| {
                 let eni = scope.network_interfaces.get(eni_id)?;
                 (eni.vpc_id == source.vpc_id
-                    && scope
-                        .task_endpoints
-                        .keys()
-                        .any(|(ip, _)| *ip == eni.private_ip)
-                    && scope.task_networks.contains_key(eni_id))
+                    && scope.task_endpoints.iter().any(|((vpc, ip, _), endpoint)| {
+                        vpc == &eni.vpc_id
+                            && *ip == eni.private_ip
+                            && scope.task_networks.get(eni_id) == Some(&endpoint.task_id)
+                    }))
                 .then(|| (name.clone(), eni.private_ip))
             })
             .collect()
@@ -257,7 +293,7 @@ mod tests {
             .task_networks
             .insert("eni-target".into(), "rds".into());
         scope.task_endpoints.insert(
-            (target_ip, 5432),
+            ("vpc-one".into(), target_ip, 5432),
             PrivateEndpoint {
                 task_id: "rds".into(),
                 address: endpoint,
@@ -285,6 +321,7 @@ mod tests {
                 .unwrap()
                 .ingress
                 .push(IngressRule {
+                    peer_owner: None,
                     protocol: "tcp".into(),
                     from_port: Some(5432),
                     to_port: Some(5432),
@@ -325,6 +362,7 @@ mod tests {
                 .unwrap()
                 .egress
                 .push(IngressRule {
+                    peer_owner: None,
                     protocol: "tcp".into(),
                     from_port: Some(5432),
                     to_port: Some(5432),
@@ -462,13 +500,20 @@ impl Ec2Handler {
         port: u16,
     ) -> Option<SocketAddr> {
         let state = self.scopes.lock().ok()?;
-        let key = (account.to_owned(), region.to_owned());
+        let key = source.source_networks.first()?.key.clone();
+        if key.1 != region {
+            return None;
+        }
         let scope = state.get(&key)?;
         source.source_networks.iter().find_map(|network| {
             if network.key != key
                 || !Arc::ptr_eq(&network.scopes, &self.scopes)
                 || network.vpc_id != source.vpc_id
                 || scope.task_networks.get(&network.eni_id) != Some(&network.task_id)
+                || scope
+                    .network_interfaces
+                    .get(&network.eni_id)
+                    .is_none_or(|eni| eni.owner != account)
             {
                 return None;
             }
@@ -485,8 +530,8 @@ impl Ec2Handler {
         target_ip: Ipv4Addr,
         port: u16,
     ) -> Option<PrivateConnectionTarget> {
-        let key = (account.to_owned(), region.to_owned());
-        if source.key != key || !Arc::ptr_eq(&source.scopes, &self.scopes) {
+        let key = source.key.clone();
+        if key.1 != region || !Arc::ptr_eq(&source.scopes, &self.scopes) {
             return None;
         }
         let state = self.scopes.lock().ok()?;
@@ -495,6 +540,9 @@ impl Ec2Handler {
             return None;
         }
         let source_eni = scope.network_interfaces.get(&source.eni_id)?;
+        if source_eni.owner != account {
+            return None;
+        }
         let endpoint = scope.private_tcp_access(&source.eni_id, target_ip, port)?;
         let owner = scope
             .instances
@@ -510,7 +558,7 @@ impl Ec2Handler {
             .or_else(|| {
                 scope
                     .task_endpoints
-                    .get(&(target_ip, port))
+                    .get(&(source_eni.vpc_id.clone(), target_ip, port))
                     .filter(|entry| entry.address == endpoint)
                     .map(|entry| entry.owner.clone())
             })?;
@@ -539,6 +587,12 @@ impl Ec2Handler {
                 instance.spec.instance_id.clone(),
             ));
         }
-        Some(scope.task_endpoints.get(&(target_ip, port))?.owner.clone())
+        Some(
+            scope
+                .task_endpoints
+                .get(&(vpc_id.into(), target_ip, port))?
+                .owner
+                .clone(),
+        )
     }
 }

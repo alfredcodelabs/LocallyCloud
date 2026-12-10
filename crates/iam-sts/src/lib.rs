@@ -15,6 +15,7 @@ pub mod policy;
 pub mod query;
 mod resource_policy;
 pub mod service;
+mod service_linked;
 mod session_attributes;
 pub mod store;
 pub mod sts;

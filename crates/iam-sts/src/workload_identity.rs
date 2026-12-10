@@ -1,9 +1,9 @@
 //! Account-scoped workload identity management. Issuance requires native platform attestation.
 use crate::error::IamStsError;
 use crate::iam::OpResult;
-use crate::model::{now_iso8601, tags_xml, IamRole};
+use crate::model::{now_iso8601, tags_xml};
 use crate::query::{text_el, QueryRequest};
-use crate::store::{Created, IamStore};
+use crate::store::IamStore;
 use crate::transaction::ResourceScope;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,7 +18,6 @@ const PROVIDER_DESCRIPTION_LIMIT: usize = 255;
 const TEMPLATE_DESCRIPTION_LIMIT: usize = 1000;
 const ROLE_DESCRIPTION_LIMIT: usize = 1000;
 const MARKER_LIMIT: usize = 2048;
-const SERVICE_LINKED_ROLE_SESSION_SECONDS: u32 = 3600;
 const POLICY_LIMIT: usize = 131_072;
 const PATTERN_LIMIT: usize = 16_384;
 const PREFIX_LIMIT: usize = 64;
@@ -695,18 +694,13 @@ pub(crate) fn create_service_linked_role(
     account: &str,
     q: &QueryRequest,
 ) -> OpResult {
-    let service = required(q, "AWSServiceName")?;
-    if service != ATHENA_SERVICE {
-        return Err(unsupported("CreateServiceLinkedRole.AWSServiceName"));
-    }
+    let service = crate::service_linked::LinkedService::parse(required(q, "AWSServiceName")?)?;
     if q.get_raw("CustomSuffix").is_some() {
         return Err(unsupported("CreateServiceLinkedRole.CustomSuffix"));
     }
-    let role=IamRole{role_name:ATHENA_ROLE.into(),role_id:crate::ids::unique_id(crate::ids::ROLE),arn:slr_arn(account),path:format!("/aws-service-role/{ATHENA_SERVICE}/"),create_date:now_iso8601(),assume_role_policy_document:serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":ATHENA_SERVICE},"Action":"sts:AssumeRole"}]}).to_string(),description:description(q,ROLE_DESCRIPTION_LIMIT)?,max_session_duration:SERVICE_LINKED_ROLE_SESSION_SECONDS,tags:BTreeMap::new(),attached_policies:vec![],inline_policies:BTreeMap::new(),permission_boundary:None};
-    match store.create_role(account, role) {
-        Created::Inserted(r) => Ok(r.xml()),
-        Created::AlreadyExists => Err(invalid("service-linked role already exists")),
-    }
+    service
+        .create(store, account, description(q, ROLE_DESCRIPTION_LIMIT)?)
+        .map(|role| role.xml())
 }
 
 pub(crate) fn authorization_target(

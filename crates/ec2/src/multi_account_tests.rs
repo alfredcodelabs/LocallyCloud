@@ -593,3 +593,918 @@ async fn nat_and_all_eni_producers_share_occupied_addresses_without_cross_accoun
     drop(restored);
     fixture.cleanup().await;
 }
+
+const PARTICIPANT: &str = "222222222222";
+const OTHER: &str = "333333333333";
+
+#[derive(Default)]
+struct Grants(std::sync::RwLock<Vec<(String, String)>>);
+impl locallycloud_core::integration::sharing::ResourceSharingApi for Grants {
+    fn is_shared(
+        &self,
+        arn: &str,
+        owner: &str,
+        participant: &str,
+    ) -> Result<bool, locallycloud_core::integration::sharing::SharingError> {
+        Ok(arn.contains(&format!(":{owner}:"))
+            && self
+                .0
+                .read()
+                .unwrap()
+                .contains(&(arn.into(), participant.into())))
+    }
+    fn shared_resources(
+        &self,
+        participant: &str,
+        region: &str,
+        resource_type: &str,
+    ) -> Result<
+        Vec<locallycloud_core::integration::sharing::SharedResource>,
+        locallycloud_core::integration::sharing::SharingError,
+    > {
+        assert_eq!(resource_type, "ec2:Subnet");
+        Ok(self
+            .0
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(arn, account)| account == participant && arn.contains(&format!(":{region}:")))
+            .map(
+                |(arn, _)| locallycloud_core::integration::sharing::SharedResource {
+                    arn: arn.clone(),
+                    owner_account_id: arn.split(':').nth(4).unwrap().into(),
+                },
+            )
+            .collect())
+    }
+}
+fn install_sharing(handler: &mut Ec2Handler) -> (Arc<ServiceRegistry>, Arc<Grants>) {
+    let registry = Arc::new(ServiceRegistry::new());
+    let grants = Arc::new(Grants::default());
+    registry.register_native_with_resource_sharing_api(
+        ServiceName::new("ram"),
+        ServiceMetadata::new(AwsProtocol::RestJson, None),
+        Arc::new(Ec2Handler::default()),
+        grants.clone(),
+    );
+    handler.registry = Some(Arc::downgrade(&registry));
+    (registry, grants)
+}
+fn grant(grants: &Grants, subnet: &str, participant: &str) {
+    grants.0.write().unwrap().push((
+        format!("arn:aws:ec2:{REGION}:{OWNER}:subnet/{subnet}"),
+        participant.into(),
+    ));
+}
+async fn tenant_group(handler: &Ec2Handler, account: &str, vpc: &str) -> String {
+    id(&ok(handler, account, &format!("Action=CreateSecurityGroup&VpcId={vpc}&GroupName=shared-name&GroupDescription=participant&TagSpecification.1.ResourceType=security-group&TagSpecification.1.Tag.1.Key=secret&TagSpecification.1.Tag.1.Value=tenant-value")).await, "groupId")
+}
+
+#[tokio::test]
+async fn shared_topology_has_owner_metadata_isolated_resources_and_atomic_addresses() {
+    let fixture = Fixture::new().await;
+    let mut handler = fixture.handler().await;
+    let (_registry, grants) = install_sharing(&mut handler);
+    let network = topology(&handler, OWNER).await;
+    grant(&grants, &network.subnet, PARTICIPANT);
+    grant(&grants, &network.subnet, OTHER);
+    let b = tenant_group(&handler, PARTICIPANT, &network.vpc).await;
+    let c = tenant_group(&handler, OTHER, &network.vpc).await;
+    assert_ne!(b, c);
+    let own_tags = ok(&handler, PARTICIPANT, "Action=DescribeSecurityGroups").await;
+    assert!(own_tags.contains("tenant-value"));
+    assert!(!own_tags.contains(&c));
+    let owner_view = ok(
+        &handler,
+        OWNER,
+        &format!("Action=DescribeSecurityGroups&GroupId.1={b}"),
+    )
+    .await;
+    assert!(owner_view.contains(&format!("<ownerId>{PARTICIPANT}</ownerId>")));
+    assert!(!owner_view.contains("tenant-value"));
+    let shared = ok(&handler, PARTICIPANT, "Action=DescribeSubnets").await;
+    assert!(shared.contains(&network.subnet));
+    assert!(shared.contains(&format!("<ownerId>{OWNER}</ownerId>")));
+    let form = |group: &str| {
+        format!("Action=CreateNetworkInterface&SubnetId={}&SecurityGroupId.1={group}&PrivateIpAddress=10.90.1.20", network.subnet)
+    };
+    let b_form = form(&b);
+    let c_form = form(&c);
+    let (left, right) = tokio::join!(
+        call(&handler, PARTICIPANT, REGION, &b_form),
+        call(&handler, OTHER, REGION, &c_form)
+    );
+    assert_eq!(
+        [left.0, right.0]
+            .into_iter()
+            .filter(|status| *status == 200)
+            .count(),
+        1,
+        "{left:?} {right:?}"
+    );
+    assert!(
+        left.1.contains("InvalidIPAddress.InUse") || right.1.contains("InvalidIPAddress.InUse")
+    );
+    let winner = if left.0 == 200 { PARTICIPANT } else { OTHER };
+    let eni = id(
+        if left.0 == 200 { &left.1 } else { &right.1 },
+        "networkInterfaceId",
+    );
+    assert!(ok(
+        &handler,
+        OWNER,
+        &format!("Action=DescribeNetworkInterfaces&NetworkInterfaceId.1={eni}")
+    )
+    .await
+    .contains(&format!("<ownerId>{winner}</ownerId>")));
+    assert_ne!(
+        call(
+            &handler,
+            OWNER,
+            REGION,
+            &format!("Action=DeleteNetworkInterface&NetworkInterfaceId={eni}")
+        )
+        .await
+        .0,
+        200
+    );
+    assert_ne!(
+        call(
+            &handler,
+            OWNER,
+            REGION,
+            &format!("Action=DeleteSecurityGroup&GroupId={b}")
+        )
+        .await
+        .0,
+        200
+    );
+    assert_ne!(
+        call(&handler, PARTICIPANT, REGION, &form(&network.group))
+            .await
+            .0,
+        200
+    );
+    assert_ne!(
+        call(
+            &handler,
+            OWNER,
+            REGION,
+            &format!("Action=DeleteSubnet&SubnetId={}", network.subnet)
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(handler.scopes.lock().unwrap().len(), 1);
+    assert!(handler
+        .resource_regions(PARTICIPANT)
+        .await
+        .unwrap()
+        .contains(&REGION.into()));
+    drop(handler);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn shared_revocation_keeps_existing_consumers_and_restart_routes() {
+    let fixture = Fixture::new().await;
+    let mut handler = fixture.handler().await;
+    let (_registry, grants) = install_sharing(&mut handler);
+    let network = topology(&handler, OWNER).await;
+    let subnet2 = id(
+        &ok(
+            &handler,
+            OWNER,
+            &format!(
+                "Action=CreateSubnet&VpcId={}&CidrBlock=10.90.2.0%2F24&AvailabilityZone=us-east-1b",
+                network.vpc
+            ),
+        )
+        .await,
+        "subnetId",
+    );
+    for subnet in [&network.subnet, &subnet2] {
+        grant(&grants, subnet, PARTICIPANT);
+    }
+    let group = tenant_group(&handler, PARTICIPANT, &network.vpc).await;
+    let groups = vec![group.clone()];
+    let subnets = vec![network.subnet.clone(), subnet2];
+    let request = format!(
+        "Action=CreateNetworkInterface&SubnetId={}&SecurityGroupId.1={group}&ClientToken=retained",
+        network.subnet
+    );
+    let eni = id(
+        &ok(&handler, PARTICIPANT, &request).await,
+        "networkInterfaceId",
+    );
+    let task = handler
+        .reserve_task_network(PARTICIPANT, REGION, &network.subnet, &groups, "before")
+        .unwrap();
+    let lambda = handler
+        .network_selection_lease(PARTICIPANT, REGION, &subnets, &groups)
+        .unwrap();
+    let alb = handler
+        .alb_network_lease(PARTICIPANT, REGION, &subnets, &groups)
+        .unwrap();
+    assert_eq!(task.network_owner_account_id(), OWNER);
+    assert_eq!(lambda.network_owner_account_id(), OWNER);
+    assert_eq!(alb.network_owner_account_id(), OWNER);
+    grants.0.write().unwrap().clear();
+    assert!(handler
+        .reserve_task_network(PARTICIPANT, REGION, &network.subnet, &groups, "new")
+        .is_none());
+    assert!(handler
+        .network_selection_lease(PARTICIPANT, REGION, &subnets, &groups)
+        .is_none());
+    assert!(handler
+        .alb_network_lease(PARTICIPANT, REGION, &subnets, &groups)
+        .is_none());
+    assert!(handler
+        .vpc_lease(PARTICIPANT, REGION, &network.vpc)
+        .is_none());
+    assert!(handler
+        .reserve_existing_task_network(PARTICIPANT, REGION, &network.subnet, &groups, "retained")
+        .is_some());
+    assert!(handler
+        .existing_network_selection_lease(PARTICIPANT, REGION, &subnets, &groups)
+        .is_some());
+    assert!(handler
+        .existing_alb_network_lease(PARTICIPANT, REGION, &subnets, &groups)
+        .is_some());
+    assert!(handler
+        .existing_vpc_lease(PARTICIPANT, REGION, &network.vpc)
+        .is_some());
+    assert!(ok(&handler, PARTICIPANT, &request).await.contains(&eni));
+    assert!(!ok(&handler, PARTICIPANT, "Action=DescribeSubnets")
+        .await
+        .contains(&network.subnet));
+    drop((task, lambda, alb));
+    drop(handler);
+    let mut restored = fixture.handler().await;
+    let (_registry, _) = install_sharing(&mut restored);
+    assert!(ok(&restored, PARTICIPANT, &request).await.contains(&eni));
+    assert!(restored
+        .existing_network_selection_lease(PARTICIPANT, REGION, &subnets, &groups)
+        .is_some());
+    ok(
+        &restored,
+        PARTICIPANT,
+        &format!("Action=DeleteNetworkInterface&NetworkInterfaceId={eni}"),
+    )
+    .await;
+    drop(restored);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn shared_group_user_id_and_persistence_failure_leave_no_partial_state() {
+    let fixture = Fixture::new().await;
+    let mut handler = fixture.handler().await;
+    let (_registry, grants) = install_sharing(&mut handler);
+    let network = topology(&handler, OWNER).await;
+    for account in [PARTICIPANT, OTHER] {
+        grant(&grants, &network.subnet, account);
+    }
+    let b = tenant_group(&handler, PARTICIPANT, &network.vpc).await;
+    let c = tenant_group(&handler, OTHER, &network.vpc).await;
+    let rule = |owner: &str| {
+        format!("Action=AuthorizeSecurityGroupIngress&GroupId={b}&IpPermissions.1.IpProtocol=tcp&IpPermissions.1.FromPort=8080&IpPermissions.1.ToPort=8080&IpPermissions.1.Groups.1.GroupId={c}&IpPermissions.1.Groups.1.UserId={owner}")
+    };
+    let before = fixture.rows().await;
+    assert_ne!(
+        call(&handler, PARTICIPANT, REGION, &rule(OWNER)).await.0,
+        200
+    );
+    assert_eq!(fixture.rows().await, before);
+    let response = ok(&handler, PARTICIPANT, &rule(OTHER)).await;
+    assert!(response.contains(&format!("<userId>{OTHER}</userId>")));
+    ok(&handler, PARTICIPANT, &format!("Action=AuthorizeSecurityGroupIngress&GroupId={b}&IpProtocol=tcp&FromPort=80&ToPort=80&CidrIp=0.0.0.0%2F0")).await;
+    assert!(handler.security_groups_allow_ingress(
+        PARTICIPANT,
+        REGION,
+        std::slice::from_ref(&b),
+        "10.90.1.8".parse().unwrap(),
+        80
+    ));
+    assert!(!handler.security_groups_allow_ingress(
+        OWNER,
+        REGION,
+        std::slice::from_ref(&b),
+        "10.90.1.8".parse().unwrap(),
+        80
+    ));
+    fixture.execute("CREATE TRIGGER reject_shared_eni BEFORE INSERT ON ec2_records WHEN NEW.kind='eni' BEGIN SELECT RAISE(FAIL, 'injected'); END;").await;
+    let before = fixture.rows().await;
+    let request = format!("Action=CreateNetworkInterface&SubnetId={}&SecurityGroupId.1={b}&PrivateIpAddress=10.90.1.30&ClientToken=fail-once", network.subnet);
+    assert_ne!(call(&handler, PARTICIPANT, REGION, &request).await.0, 200);
+    assert_eq!(fixture.rows().await, before);
+    assert!(
+        !ok(&handler, PARTICIPANT, "Action=DescribeNetworkInterfaces")
+            .await
+            .contains("10.90.1.30")
+    );
+    fixture.execute("DROP TRIGGER reject_shared_eni;").await;
+    ok(&handler, PARTICIPANT, &request).await;
+    drop(handler);
+    let restored = fixture.handler().await;
+    assert!(ok(
+        &restored,
+        PARTICIPANT,
+        &format!("Action=DescribeSecurityGroups&GroupId.1={b}")
+    )
+    .await
+    .contains(&format!("<userId>{OTHER}</userId>")));
+    drop(restored);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn shared_token_v2_namespace_never_overwrites_a_legacy_owner_token() {
+    let fixture = Fixture::new().await;
+    let mut handler = fixture.handler().await;
+    let (_registry, grants) = install_sharing(&mut handler);
+    let network = topology(&handler, OWNER).await;
+    grant(&grants, &network.subnet, PARTICIPANT);
+    let group = tenant_group(&handler, PARTICIPANT, &network.vpc).await;
+    let participant_token = "tenant-token";
+    let legacy_token =
+        Ec2Handler::token_record_id(&(PARTICIPANT.into(), participant_token.into())).unwrap();
+    let encoded_token =
+        form_urlencoded::byte_serialize(legacy_token.as_bytes()).collect::<String>();
+    let owner_request = format!("Action=CreateNetworkInterface&SubnetId={}&SecurityGroupId.1={}&ClientToken={encoded_token}", network.subnet, network.group);
+    let owner_eni = id(
+        &ok(&handler, OWNER, &owner_request).await,
+        "networkInterfaceId",
+    );
+    let key = (OWNER.into(), REGION.into());
+    let owner_key = (OWNER.into(), legacy_token.clone());
+    let legacy_value = handler
+        .scopes
+        .lock()
+        .unwrap()
+        .get(&key)
+        .unwrap()
+        .eni_tokens
+        .get(&owner_key)
+        .unwrap()
+        .clone();
+    // Simulate the pre-upgrade row without guessing a key prefix or encoding.
+    handler
+        .persist(
+            &key,
+            &[
+                Change::delete(
+                    "eni-token-v2",
+                    &Ec2Handler::token_record_id(&owner_key).unwrap(),
+                ),
+                Change::put("eni-token", &legacy_token, &legacy_value).unwrap(),
+            ],
+        )
+        .unwrap();
+    let tenant_request = format!("Action=CreateNetworkInterface&SubnetId={}&SecurityGroupId.1={group}&ClientToken={participant_token}", network.subnet);
+    let tenant_eni = id(
+        &ok(&handler, PARTICIPANT, &tenant_request).await,
+        "networkInterfaceId",
+    );
+    assert_ne!(owner_eni, tenant_eni);
+    assert!(ok(&handler, OWNER, &owner_request)
+        .await
+        .contains(&owner_eni));
+    assert!(ok(&handler, PARTICIPANT, &tenant_request)
+        .await
+        .contains(&tenant_eni));
+    drop(handler);
+    let restored = fixture.handler().await;
+    assert!(ok(&restored, OWNER, &owner_request)
+        .await
+        .contains(&owner_eni));
+    assert!(ok(&restored, PARTICIPANT, &tenant_request)
+        .await
+        .contains(&tenant_eni));
+    ok(
+        &restored,
+        OWNER,
+        &format!("Action=DeleteNetworkInterface&NetworkInterfaceId={owner_eni}"),
+    )
+    .await;
+    assert!(ok(&restored, PARTICIPANT, &tenant_request)
+        .await
+        .contains(&tenant_eni));
+    drop(restored);
+    fixture.cleanup().await;
+}
+
+// ENI tokens are regional; explicit RunInstances subnet selection is zonal.
+// https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-idempotency.html
+#[tokio::test]
+async fn shared_tokens_route_across_network_owners_with_regional_and_zonal_scopes() {
+    let fixture = Fixture::new().await;
+    let mut handler = fixture.handler().await;
+    handler.runtime = Some(super::tests::mock_runtime(false).await);
+    let (_registry, grants) = install_sharing(&mut handler);
+    let a = topology(&handler, OWNER).await;
+    let c = topology(&handler, OTHER).await;
+    let c_other_zone = id(
+        &ok(
+            &handler,
+            OTHER,
+            &format!(
+                "Action=CreateSubnet&VpcId={}&CidrBlock=10.90.2.0%2F24&AvailabilityZone=us-east-1b",
+                c.vpc
+            ),
+        )
+        .await,
+        "subnetId",
+    );
+    for (owner, subnet) in [
+        (OWNER, &a.subnet),
+        (OTHER, &c.subnet),
+        (OTHER, &c_other_zone),
+    ] {
+        grants.0.write().unwrap().push((
+            format!("arn:aws:ec2:{REGION}:{owner}:subnet/{subnet}"),
+            PARTICIPANT.into(),
+        ));
+    }
+    let a_group = tenant_group(&handler, PARTICIPANT, &a.vpc).await;
+    let c_group = tenant_group(&handler, PARTICIPANT, &c.vpc).await;
+    let eni_form = |subnet: &str, group: &str| {
+        format!("Action=CreateNetworkInterface&SubnetId={subnet}&SecurityGroupId.1={group}&ClientToken=regional-cross-owner")
+    };
+    let original_eni_request = eni_form(&a.subnet, &a_group);
+    let changed_eni_request = eni_form(&c.subnet, &c_group);
+    let eni = id(
+        &ok(&handler, PARTICIPANT, &original_eni_request).await,
+        "networkInterfaceId",
+    );
+    let run_form = |subnet: &str, group: &str| {
+        format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={group}&ClientToken=zonal-cross-owner")
+    };
+    let original_run_request = run_form(&a.subnet, &a_group);
+    let same_zone_run_request = run_form(&c.subnet, &c_group);
+    let other_zone_run_request = run_form(&c_other_zone, &c_group);
+    let instance_a = id(
+        &ok(&handler, PARTICIPANT, &original_run_request).await,
+        "instanceId",
+    );
+    let before = fixture.rows().await;
+    for form in [&changed_eni_request, &same_zone_run_request] {
+        let (status, body) = call(&handler, PARTICIPANT, REGION, form).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("IdempotentParameterMismatch"), "{body}");
+        assert_eq!(fixture.rows().await, before);
+    }
+    let instance_c = id(
+        &ok(&handler, PARTICIPANT, &other_zone_run_request).await,
+        "instanceId",
+    );
+    assert_ne!(instance_a, instance_c);
+    drop(handler);
+    let mut restored = fixture.handler().await;
+    restored.runtime = Some(super::tests::mock_runtime(false).await);
+    assert!(ok(&restored, PARTICIPANT, &original_eni_request)
+        .await
+        .contains(&eni));
+    assert!(ok(&restored, PARTICIPANT, &original_run_request)
+        .await
+        .contains(&instance_a));
+    assert!(ok(&restored, PARTICIPANT, &other_zone_run_request)
+        .await
+        .contains(&instance_c));
+    let before = fixture.rows().await;
+    for form in [&changed_eni_request, &same_zone_run_request] {
+        let (status, body) = call(&restored, PARTICIPANT, REGION, form).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("IdempotentParameterMismatch"), "{body}");
+        assert_eq!(fixture.rows().await, before);
+    }
+    drop(restored);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn terminated_instance_tokens_restore_after_subnet_deletion_in_every_namespace() {
+    let fixture = Fixture::new().await;
+    let mut handler = fixture.handler().await;
+    handler.runtime = Some(super::tests::mock_runtime(false).await);
+    let network = topology(&handler, OWNER).await;
+    let key = (OWNER.into(), REGION.into());
+    let mut instances = Vec::new();
+    for (kind, raw) in [
+        ("instance-token", "legacy"),
+        ("instance-token-v2", "account"),
+        ("instance-token-v3", "zonal"),
+    ] {
+        let form = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken={raw}", network.subnet, network.group);
+        let instance = id(&ok(&handler, OWNER, &form).await, "instanceId");
+        if kind != "instance-token-v3" {
+            let token_key = (OWNER.into(), "us-east-1a".into(), raw.into());
+            let record = handler
+                .scopes
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .instance_tokens
+                .get(&token_key)
+                .unwrap()
+                .clone();
+            let old_id = if kind == "instance-token" {
+                raw.into()
+            } else {
+                serde_json::to_string(&(OWNER, raw)).unwrap()
+            };
+            handler
+                .persist(
+                    &key,
+                    &[
+                        Change::delete(
+                            "instance-token-v3",
+                            &serde_json::to_string(&token_key).unwrap(),
+                        ),
+                        Change::put(kind, &old_id, &record).unwrap(),
+                    ],
+                )
+                .unwrap();
+        }
+        instances.push((instance, form));
+    }
+    drop(handler);
+    let mut restored = fixture.handler().await;
+    restored.runtime = Some(super::tests::mock_runtime(false).await);
+    for (instance, form) in &instances {
+        assert!(ok(&restored, OWNER, form).await.contains(instance));
+        ok(
+            &restored,
+            OWNER,
+            &format!("Action=TerminateInstances&InstanceId.1={instance}"),
+        )
+        .await;
+    }
+    ok(
+        &restored,
+        OWNER,
+        &format!(
+            "Action=DeleteNetworkInterface&NetworkInterfaceId={}",
+            network.eni
+        ),
+    )
+    .await;
+    ok(
+        &restored,
+        OWNER,
+        &format!("Action=DeleteSubnet&SubnetId={}", network.subnet),
+    )
+    .await;
+    let before = fixture.rows().await;
+    drop(restored);
+    let restored = fixture.handler().await;
+    assert_eq!(fixture.rows().await, before - 2);
+    {
+        let state = restored.scopes.lock().unwrap();
+        let scope = state.get(&key).unwrap();
+        assert_eq!(scope.instance_tokens.len(), 1);
+        assert!(scope.instance_tokens.contains_key(&(
+            OWNER.into(),
+            "us-east-1a".into(),
+            "zonal".into()
+        )));
+        assert!(scope
+            .instances
+            .values()
+            .all(|instance| instance.state == InstanceState::Terminated));
+    }
+    drop(restored);
+    let restored = fixture.handler().await;
+    assert_eq!(fixture.rows().await, before - 2);
+    drop(restored);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn participants_describe_only_current_shared_vpc_routes_and_attached_internet_gateways() {
+    let fixture = Fixture::new().await;
+    let mut handler = fixture.handler().await;
+    let (_registry, grants) = install_sharing(&mut handler);
+    let shared = topology(&handler, OWNER).await;
+    let unshared_vpc = id(
+        &ok(&handler, OWNER, "Action=CreateVpc&CidrBlock=10.91.0.0%2F16").await,
+        "vpcId",
+    );
+    let participant = topology(&handler, PARTICIPANT).await;
+    grant(&grants, &shared.subnet, PARTICIPANT);
+    let mut gateways = Vec::new();
+    for vpc in [Some(&shared.vpc), Some(&unshared_vpc), None] {
+        let gateway = id(
+            &ok(&handler, OWNER, "Action=CreateInternetGateway").await,
+            "internetGatewayId",
+        );
+        if let Some(vpc) = vpc {
+            ok(
+                &handler,
+                OWNER,
+                &format!("Action=AttachInternetGateway&InternetGatewayId={gateway}&VpcId={vpc}"),
+            )
+            .await;
+        }
+        gateways.push(gateway);
+    }
+    let own_unattached = id(
+        &ok(&handler, PARTICIPANT, "Action=CreateInternetGateway").await,
+        "internetGatewayId",
+    );
+    let shared_table = id(
+        &ok(
+            &handler,
+            OWNER,
+            &format!("Action=CreateRouteTable&VpcId={}", shared.vpc),
+        )
+        .await,
+        "routeTableId",
+    );
+    let unshared_table = id(
+        &ok(
+            &handler,
+            OWNER,
+            &format!("Action=CreateRouteTable&VpcId={}", unshared_vpc),
+        )
+        .await,
+        "routeTableId",
+    );
+    let own_table = id(
+        &ok(
+            &handler,
+            PARTICIPANT,
+            &format!("Action=CreateRouteTable&VpcId={}", participant.vpc),
+        )
+        .await,
+        "routeTableId",
+    );
+    let routes = ok(&handler, PARTICIPANT, "Action=DescribeRouteTables").await;
+    assert!(routes.contains(&shared_table));
+    assert!(routes.contains(&own_table));
+    assert!(!routes.contains(&unshared_table));
+    assert!(!routes.contains(&unshared_vpc));
+    let exact_route = ok(&handler, PARTICIPANT, &format!("Action=DescribeRouteTables&RouteTableId.1={shared_table}&Filter.1.Name=vpc-id&Filter.1.Value.1={}", shared.vpc)).await;
+    assert!(exact_route.contains(&format!("<ownerId>{OWNER}</ownerId>")));
+    assert!(!exact_route.contains(&own_table));
+    assert!(!ok(
+        &handler,
+        PARTICIPANT,
+        &format!(
+            "Action=DescribeRouteTables&Filter.1.Name=vpc-id&Filter.1.Value.1={}",
+            unshared_vpc
+        )
+    )
+    .await
+    .contains(&unshared_table));
+    let igws = ok(&handler, PARTICIPANT, "Action=DescribeInternetGateways").await;
+    assert!(igws.contains(&gateways[0]));
+    assert!(igws.contains(&own_unattached));
+    assert!(!igws.contains(&gateways[1]));
+    assert!(!igws.contains(&gateways[2]));
+    let exact_igw = ok(&handler, PARTICIPANT, &format!("Action=DescribeInternetGateways&InternetGatewayId.1={}&Filter.1.Name=attachment.vpc-id&Filter.1.Value.1={}&Filter.2.Name=attachment.state&Filter.2.Value.1=available", gateways[0], shared.vpc)).await;
+    assert!(exact_igw.contains(&gateways[0]));
+    assert!(!exact_igw.contains(&own_unattached));
+    assert!(ok(&handler, OWNER, "Action=DescribeInternetGateways")
+        .await
+        .contains(&gateways[2]));
+    let before = fixture.rows().await;
+    for form in [
+        format!("Action=DescribeRouteTables&RouteTableId.1={unshared_table}"),
+        format!(
+            "Action=DescribeInternetGateways&InternetGatewayId.1={}",
+            gateways[1]
+        ),
+        format!(
+            "Action=DescribeInternetGateways&InternetGatewayId.1={}",
+            gateways[2]
+        ),
+        format!("Action=CreateRouteTable&VpcId={}", shared.vpc),
+        format!("Action=DeleteRouteTable&RouteTableId={shared_table}"),
+        format!(
+            "Action=DeleteInternetGateway&InternetGatewayId={}",
+            gateways[0]
+        ),
+        format!(
+            "Action=DetachInternetGateway&InternetGatewayId={}&VpcId={}",
+            gateways[0], shared.vpc
+        ),
+    ] {
+        assert_ne!(
+            call(&handler, PARTICIPANT, REGION, &form).await.0,
+            200,
+            "{form}"
+        );
+        assert_eq!(fixture.rows().await, before);
+    }
+    for (account, region) in [(OTHER, REGION), (PARTICIPANT, "us-west-2")] {
+        for form in [
+            format!("Action=DescribeRouteTables&RouteTableId.1={shared_table}"),
+            format!(
+                "Action=DescribeInternetGateways&InternetGatewayId.1={}",
+                gateways[0]
+            ),
+        ] {
+            assert_ne!(
+                call(&handler, account, region, &form).await.0,
+                200,
+                "{form}"
+            );
+        }
+    }
+    grants.0.write().unwrap().clear();
+    assert!(!ok(&handler, PARTICIPANT, "Action=DescribeRouteTables")
+        .await
+        .contains(&shared_table));
+    assert!(
+        !ok(&handler, PARTICIPANT, "Action=DescribeInternetGateways")
+            .await
+            .contains(&gateways[0])
+    );
+    drop(handler);
+    let mut restored = fixture.handler().await;
+    let (_registry, grants) = install_sharing(&mut restored);
+    grant(&grants, &shared.subnet, PARTICIPANT);
+    assert!(ok(
+        &restored,
+        PARTICIPANT,
+        &format!("Action=DescribeRouteTables&RouteTableId.1={shared_table}")
+    )
+    .await
+    .contains(&shared_table));
+    assert!(ok(
+        &restored,
+        PARTICIPANT,
+        &format!(
+            "Action=DescribeInternetGateways&InternetGatewayId.1={}",
+            gateways[0]
+        )
+    )
+    .await
+    .contains(&gateways[0]));
+    assert_eq!(fixture.rows().await, before);
+    drop(restored);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn shared_tasks_in_overlapping_vpcs_keep_endpoints_dns_and_cleanup_scoped() {
+    let mut handler = Ec2Handler::default();
+    let (_registry, grants) = install_sharing(&mut handler);
+    let mut networks = Vec::new();
+    for account in [PARTICIPANT, OTHER] {
+        let vpc = id(
+            &ok(&handler, OWNER, "Action=CreateVpc&CidrBlock=10.95.0.0%2F16").await,
+            "vpcId",
+        );
+        let subnet = id(
+            &ok(
+                &handler,
+                OWNER,
+                &format!("Action=CreateSubnet&VpcId={vpc}&CidrBlock=10.95.1.0%2F24"),
+            )
+            .await,
+            "subnetId",
+        );
+        grant(&grants, &subnet, account);
+        let group = tenant_group(&handler, account, &vpc).await;
+        ok(&handler, account, &format!("Action=AuthorizeSecurityGroupIngress&GroupId={group}&IpProtocol=tcp&FromPort=8080&ToPort=8080&CidrIp=0.0.0.0%2F0")).await;
+        networks.push((vpc, subnet, group));
+    }
+    let (vpc_a, subnet_a, group_a) = &networks[0];
+    let (vpc_b, subnet_b, group_b) = &networks[1];
+    let source_a = handler
+        .reserve_task_network(
+            PARTICIPANT,
+            REGION,
+            subnet_a,
+            std::slice::from_ref(group_a),
+            "same-source",
+        )
+        .unwrap();
+    let source_b = handler
+        .reserve_task_network(
+            OTHER,
+            REGION,
+            subnet_b,
+            std::slice::from_ref(group_b),
+            "same-source",
+        )
+        .unwrap();
+    let target_a = handler
+        .reserve_task_network(
+            PARTICIPANT,
+            REGION,
+            subnet_a,
+            std::slice::from_ref(group_a),
+            "same-target",
+        )
+        .unwrap();
+    let target_b = handler
+        .reserve_task_network(
+            OTHER,
+            REGION,
+            subnet_b,
+            std::slice::from_ref(group_b),
+            "same-target",
+        )
+        .unwrap();
+    assert_eq!(source_a.private_ip, source_b.private_ip);
+    assert_eq!(target_a.private_ip, target_b.private_ip);
+    let endpoint_a: SocketAddr = "127.0.0.1:15432".parse().unwrap();
+    let endpoint_b: SocketAddr = "127.0.0.1:25432".parse().unwrap();
+    assert!(target_a.set_isolated_endpoint(8080, endpoint_a));
+    assert!(target_a.set_dns_name("one.internal"));
+    assert!(target_b.set_isolated_endpoint(8080, endpoint_b));
+    assert!(target_b.set_dns_name("two.internal"));
+    for (account, source, target, vpc, endpoint, name) in [
+        (
+            PARTICIPANT,
+            &source_a,
+            &target_a,
+            vpc_a,
+            endpoint_a,
+            "one.internal",
+        ),
+        (
+            OTHER,
+            &source_b,
+            &target_b,
+            vpc_b,
+            endpoint_b,
+            "two.internal",
+        ),
+    ] {
+        assert_eq!(
+            handler.private_tcp_access(account, REGION, &source.eni_id, target.private_ip, 8080),
+            Some(endpoint)
+        );
+        assert_eq!(
+            handler.private_tcp_destinations(account, REGION, &source.eni_id),
+            vec![(target.private_ip, 8080)]
+        );
+        assert_eq!(
+            handler.private_tcp_dns(account, REGION, &source.eni_id),
+            vec![(name.into(), target.private_ip)]
+        );
+        assert_eq!(
+            handler.private_connection_target(account, REGION, source, target.private_ip, 8080),
+            Some(PrivateConnectionTarget {
+                endpoint,
+                owner: PrivateTargetOwner::Task("same-target".into())
+            })
+        );
+        assert_eq!(
+            handler.private_target_owner(OWNER, REGION, vpc, target.private_ip, 8080),
+            Some(PrivateTargetOwner::Task("same-target".into()))
+        );
+    }
+    assert_eq!(
+        handler.private_connection_target(
+            PARTICIPANT,
+            REGION,
+            &source_b,
+            target_b.private_ip,
+            8080
+        ),
+        None
+    );
+    assert_eq!(
+        handler.private_target_owner(OWNER, REGION, "vpc-missing", target_a.private_ip, 8080),
+        None
+    );
+    let target_ip = target_a.private_ip;
+    drop(target_a);
+    assert_eq!(
+        handler.private_tcp_access(PARTICIPANT, REGION, &source_a.eni_id, target_ip, 8080),
+        None
+    );
+    assert!(handler
+        .private_tcp_destinations(PARTICIPANT, REGION, &source_a.eni_id)
+        .is_empty());
+    assert!(handler
+        .private_tcp_dns(PARTICIPANT, REGION, &source_a.eni_id)
+        .is_empty());
+    assert_eq!(
+        handler.private_target_owner(OWNER, REGION, vpc_a, target_ip, 8080),
+        None
+    );
+    assert_eq!(
+        handler.private_tcp_access(OTHER, REGION, &source_b.eni_id, target_b.private_ip, 8080),
+        Some(endpoint_b)
+    );
+    assert_eq!(
+        handler.private_tcp_destinations(OTHER, REGION, &source_b.eni_id),
+        vec![(target_b.private_ip, 8080)]
+    );
+    assert_eq!(
+        handler.private_tcp_dns(OTHER, REGION, &source_b.eni_id),
+        vec![("two.internal".into(), target_b.private_ip)]
+    );
+    assert_eq!(
+        handler.private_target_owner(OWNER, REGION, vpc_b, target_b.private_ip, 8080),
+        Some(PrivateTargetOwner::Task("same-target".into()))
+    );
+}

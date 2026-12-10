@@ -17,6 +17,8 @@ pub enum IamStsError {
     #[error("{0}")]
     EntityAlreadyExists(String),
     #[error("{0}")]
+    PolicyNotAttachable(String),
+    #[error("{0}")]
     DeleteConflict(String),
     #[error("{0}")]
     LimitExceeded(String),
@@ -60,6 +62,7 @@ impl IamStsError {
             IamStsError::InternalFailure(_) => "InternalFailure",
             IamStsError::NoSuchEntity(_) => "NoSuchEntity",
             IamStsError::EntityAlreadyExists(_) => "EntityAlreadyExists",
+            IamStsError::PolicyNotAttachable(_) => "PolicyNotAttachable",
             IamStsError::DeleteConflict(_) => "DeleteConflict",
             IamStsError::LimitExceeded(_) => "LimitExceeded",
             IamStsError::MalformedPolicyDocument(_) => "MalformedPolicyDocument",
@@ -85,6 +88,7 @@ impl IamStsError {
             | IamStsError::MissingAction(_)
             | IamStsError::InvalidInput(_)
             | IamStsError::UnsupportedOperation(_) => 400,
+            IamStsError::PolicyNotAttachable(_) => 400,
             IamStsError::AccessDenied(_) => 403,
         }
     }

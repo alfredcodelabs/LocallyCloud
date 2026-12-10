@@ -153,6 +153,16 @@ impl locallycloud_elbv2::VpcPreflight for Ec2VpcPreflight {
             .vpc_lease(account, region, vpc_id)
             .map(|lease| Arc::new(lease) as Arc<dyn Send + Sync>)
     }
+    fn restore_vpc_lease(
+        &self,
+        account: &str,
+        region: &str,
+        vpc_id: &str,
+    ) -> Option<Arc<dyn Send + Sync>> {
+        self.0
+            .existing_vpc_lease(account, region, vpc_id)
+            .map(|lease| Arc::new(lease) as Arc<dyn Send + Sync>)
+    }
 }
 
 struct OwnedAlbLease {
@@ -169,6 +179,33 @@ struct Ec2AlbNetworkPreflight {
 }
 
 impl Ec2AlbNetworkPreflight {
+    fn retain_network(
+        &self,
+        account: &str,
+        region: &str,
+        lease: locallycloud_ec2::AlbNetworkLease,
+    ) -> Option<locallycloud_elbv2::AlbNetworkLease> {
+        let lease = Arc::new(lease);
+        let network_id = uuid::Uuid::new_v4().to_string();
+        let mut leases = self.leases.lock().ok()?;
+        leases.retain(|_, owned| owned.lease.strong_count() > 0);
+        leases.insert(
+            network_id.clone(),
+            OwnedAlbLease {
+                account: account.to_owned(),
+                region: region.to_owned(),
+                lease: Arc::downgrade(&lease),
+            },
+        );
+        Some(locallycloud_elbv2::AlbNetworkLease {
+            network_id,
+            vpc_id: lease.vpc_id.clone(),
+            subnets: lease.subnets.clone(),
+            security_groups: lease.security_group_ids.clone(),
+            guard: lease,
+        })
+    }
+
     fn owned_lease(
         &self,
         connection: &locallycloud_elbv2::AlbTargetConnection<'_>,
@@ -202,28 +239,27 @@ impl locallycloud_elbv2::AlbNetworkPreflight for Ec2AlbNetworkPreflight {
         subnet_ids: &[String],
         group_ids: &[String],
     ) -> Option<locallycloud_elbv2::AlbNetworkLease> {
-        let lease = Arc::new(
+        self.retain_network(
+            account,
+            region,
             self.ec2
                 .alb_network_lease(account, region, subnet_ids, group_ids)?,
-        );
-        let network_id = uuid::Uuid::new_v4().to_string();
-        let mut leases = self.leases.lock().ok()?;
-        leases.retain(|_, owned| owned.lease.strong_count() > 0);
-        leases.insert(
-            network_id.clone(),
-            OwnedAlbLease {
-                account: account.to_owned(),
-                region: region.to_owned(),
-                lease: Arc::downgrade(&lease),
-            },
-        );
-        Some(locallycloud_elbv2::AlbNetworkLease {
-            network_id,
-            vpc_id: lease.vpc_id.clone(),
-            subnets: lease.subnets.clone(),
-            security_groups: lease.security_group_ids.clone(),
-            guard: lease,
-        })
+        )
+    }
+
+    fn restore(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        group_ids: &[String],
+    ) -> Option<locallycloud_elbv2::AlbNetworkLease> {
+        self.retain_network(
+            account,
+            region,
+            self.ec2
+                .existing_alb_network_lease(account, region, subnet_ids, group_ids)?,
+        )
     }
 
     fn allows_ingress(
@@ -287,7 +323,7 @@ impl locallycloud_elbv2::AlbNetworkPreflight for Ec2AlbNetworkPreflight {
         let owner = self
             .ec2
             .private_target_owner(
-                connection.account,
+                lease.network_owner_account_id(),
                 connection.region,
                 connection.vpc_id,
                 connection.target_ip,
@@ -327,7 +363,9 @@ impl locallycloud_elbv2::TargetEndpointResolver for Ec2TargetResolver {
         ip: Ipv4Addr,
         port: u16,
     ) -> Option<SocketAddr> {
-        self.0.resolve_target(account, region, vpc_id, ip, port)
+        let network = self.0.existing_vpc_lease(account, region, vpc_id)?;
+        self.0
+            .resolve_target(network.network_owner_account_id(), region, vpc_id, ip, port)
     }
 }
 
@@ -769,6 +807,22 @@ async fn main() {
             std::process::exit(4);
         }
     };
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        initialize_persistent_service("organizations", move || {
+            locallycloud_organizations::register_with_state(&registry, state).map(|_| ())
+        })
+        .await;
+    }
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        initialize_persistent_service("ram", move || {
+            locallycloud_ram::register_with_state(&registry, state)
+        })
+        .await;
+    }
     if let Some(handler) = &lambda_handler {
         handler.attach_ec2(ec2.clone());
     }

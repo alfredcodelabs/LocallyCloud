@@ -214,6 +214,16 @@ pub enum CredentialFailure {
 }
 
 pub trait AuthorizationEvaluator: Send + Sync {
+    /// Provision only a supported service's linked role after evaluating the
+    /// original caller's IAM permission. May perform blocking state I/O.
+    fn ensure_service_linked_role(
+        &self,
+        _caller: AuthorizationRequest,
+        _service_principal: &str,
+    ) -> Result<(), AuthorizationError> {
+        Err(AuthorizationError::Unavailable)
+    }
+
     /// Trusted in-process lookup only; it never bypasses caller authorization to create a role.
     fn service_linked_role_exists(
         &self,
