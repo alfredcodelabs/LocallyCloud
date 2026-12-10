@@ -66,11 +66,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install the dependency auditor
+      - name: Install declared Rust toolchain
         env:
           RUST_VERSION: ${{ needs.version.outputs.rust }}
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: Restore dependency auditor cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: packages-v1
+          key: ubuntu-24.04-${{ runner.arch }}-rust-${{ needs.version.outputs.rust }}-audit-0.23.0
+          cmd-format: rustup run ${{ needs.version.outputs.rust }} {0}
+          cache-targets: 'false'
+          cache-all-crates: 'true'
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Install the dependency auditor
+        env:
+          RUST_VERSION: ${{ needs.version.outputs.rust }}
+        run: |
           cargo +"$RUST_VERSION" install --locked cargo-audit@0.23.0
       - name: Audit the server and optional worker
         run: bash scripts/check-dependencies.sh
@@ -131,6 +144,22 @@ jobs:
           curl --fail --show-error --silent --location https://sh.rustup.rs -o /tmp/rustup-init.sh
           bash /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --component rustfmt --component clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Restore Debian Rust dependencies and tools
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: packages-v1
+          key: debian-13-${{ matrix.arch }}-rust-${{ needs.version.outputs.rust }}-sqlite-${{ hashFiles('packaging/debian/build-deb.sh') }}
+          # Cache Cargo dependencies, excluding packages, SQLite staging and test state.
+          cache-targets: 'false'
+          cache-directories: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+          cache-all-crates: 'true'
+          save-if: ${{ github.event_name == 'push' }}
       - name: Install license and SBOM tools
         run: |
           cargo install --locked cargo-about@0.8.4
