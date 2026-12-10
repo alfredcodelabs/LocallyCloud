@@ -79,7 +79,7 @@ jobs:
           cmd-format: rustup run ${{ needs.version.outputs.rust }} {0}
           cache-targets: 'false'
           cache-all-crates: 'true'
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name == 'push' && github.ref_type == 'branch' && (github.ref_name == 'develop' || github.ref_name == 'main') }}
       - name: Install the dependency auditor
         env:
           RUST_VERSION: ${{ needs.version.outputs.rust }}
@@ -159,7 +159,7 @@ jobs:
             target/release/build
             target/release/deps
           cache-all-crates: 'true'
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name == 'push' && github.ref_type == 'branch' && (github.ref_name == 'develop' || github.ref_name == 'main') }}
       - name: Install license and SBOM tools
         run: |
           cargo install --locked cargo-about@0.8.4
@@ -347,7 +347,7 @@ jobs:
           if-no-files-found: error
 
   extenddb:
-    needs: [version, dependency-audit]
+    needs: version
     strategy:
       fail-fast: false
       matrix:
