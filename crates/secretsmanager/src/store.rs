@@ -294,17 +294,21 @@ impl SecretStore {
         }
     }
 
-    pub(crate) fn list_names(&self, scope: &Scope, include_deleted: bool) -> Vec<String> {
+    pub(crate) fn list_filtered_names(
+        &self,
+        scope: &Scope,
+        include_deleted: bool,
+        matches: impl Fn(&SecretRecord) -> bool,
+    ) -> Vec<String> {
         let mut names = Vec::new();
         for entry in self.secrets.iter() {
             if entry.key().scope != *scope {
                 continue;
             }
             if let Ok(record) = entry.value().lock() {
-                if record
-                    .as_ref()
-                    .is_some_and(|record| include_deleted || record.deleted_date.is_none())
-                {
+                if record.as_ref().is_some_and(|record| {
+                    (include_deleted || record.deleted_date.is_none()) && matches(record)
+                }) {
                     names.push(entry.key().name.clone());
                 }
             }

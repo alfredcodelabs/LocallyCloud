@@ -107,7 +107,7 @@ pub(crate) struct GetSecretValueRequest {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub(crate) struct BatchGetSecretValueRequest {
     pub(crate) secret_id_list: Option<Vec<String>>,
-    pub(crate) filters: Option<Vec<serde_json::Value>>,
+    pub(crate) filters: Option<Vec<crate::filters::FilterInput>>,
     pub(crate) max_results: Option<u32>,
     pub(crate) next_token: Option<String>,
 }
@@ -159,7 +159,7 @@ pub(crate) struct SecretIdRequest {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub(crate) struct ListSecretsRequest {
     pub(crate) include_planned_deletion: Option<bool>,
-    pub(crate) filters: Option<serde_json::Value>,
+    pub(crate) filters: Option<Vec<crate::filters::FilterInput>>,
     pub(crate) max_results: Option<u32>,
     pub(crate) next_token: Option<String>,
     pub(crate) sort_order: Option<String>,

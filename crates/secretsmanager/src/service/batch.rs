@@ -4,7 +4,6 @@ use super::*;
 const MAX_BATCH_SECRETS: usize = 20;
 const MAX_SECRET_ID_CHARS: usize = 2048;
 const MAX_BATCH_TOKEN_CHARS: usize = 4096;
-const MAX_BATCH_FILTERS: usize = 10;
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -31,7 +30,7 @@ impl SecretsManagerHandler {
         request: &ServiceRequest,
     ) -> Result<Vec<u8>, SecretsError> {
         // Validate the entire envelope before any item can invoke KMS.
-        let ids = match (input.secret_id_list, input.filters) {
+        let (ids, filters) = match (input.secret_id_list, input.filters) {
             (Some(ids), None) => {
                 if ids.is_empty()
                     || ids.len() > MAX_BATCH_SECRETS
@@ -44,17 +43,9 @@ impl SecretsManagerHandler {
                 {
                     return Err(SecretsError::InvalidParameter);
                 }
-                Some(ids)
+                (Some(ids), crate::filters::Filters::default())
             }
-            (None, Some(filters)) => {
-                if filters.len() > MAX_BATCH_FILTERS {
-                    return Err(SecretsError::InvalidParameter);
-                }
-                if !filters.is_empty() {
-                    return Err(SecretsError::UnsupportedField("Filters"));
-                }
-                None
-            }
+            (None, Some(filters)) => (None, crate::filters::Filters::compile(filters)?),
             (None, None) | (Some(_), Some(_)) => {
                 return Err(SecretsError::InvalidParameter);
             }
@@ -80,13 +71,15 @@ impl SecretsManagerHandler {
                     identity
                         .delegated_identity
                         .map(|identity| identity.principal()),
+                    &filters,
                 ))?;
                 let query = String::from_utf8(binding).map_err(|_| SecretsError::Internal)?;
                 // Frozen existing pages avoid rescanning the account for each continuation.
                 let names = if input.next_token.is_some() {
                     Vec::new()
                 } else {
-                    self.store.list_names(scope, false)
+                    self.store
+                        .list_filtered_names(scope, false, |record| filters.matches(record))
                 };
                 let page = self.store.paginate(
                     scope,
@@ -249,21 +242,27 @@ mod tests {
             json!({"Filters":[],"MaxResults":0}),
             json!({"Filters":[],"MaxResults":21}),
             json!({"Filters":[],"NextToken":""}),
+            json!({"Filters":[{"Key":"unknown","Values":["valid"]}]}),
+            json!({"Filters":[{"Key":"name","Values":[]}]}),
+            json!({"Filters":[{"Key":"name","Values":["x".repeat(513)]}]}),
         ] {
             assert!(matches!(
                 handler.process(&request("BatchGetSecretValue", body)).await,
                 Err(SecretsError::InvalidParameter)
             ));
         }
-        assert!(matches!(
-            handler
-                .process(&request(
-                    "BatchGetSecretValue",
-                    json!({"Filters":[{"Key":"name","Values":["valid"]}]})
-                ))
-                .await,
-            Err(SecretsError::UnsupportedField("Filters"))
-        ));
+        for filter in [
+            json!({}),
+            json!({"Key":"name"}),
+            json!({"Values":["valid"]}),
+        ] {
+            assert!(matches!(
+                handler
+                    .process(&request("BatchGetSecretValue", json!({"Filters":[filter]})))
+                    .await,
+                Err(SecretsError::UnsupportedField(_))
+            ));
+        }
         assert_eq!(kms.decrypt_calls.load(Ordering::SeqCst), 0);
         let ids: Vec<String> = (0..MAX_BATCH_SECRETS)
             .map(|index| format!("missing-{index}"))
@@ -380,5 +379,251 @@ mod tests {
             handler.process(&foreign).await,
             Err(SecretsError::InvalidNextToken)
         ));
+    }
+
+    // Filter API is authoritative for prefix/case rules; the UI guide describes
+    // additional word-search examples. Metadata selection never reads secret text.
+    #[tokio::test]
+    async fn filtered_batch_and_list_share_metadata_search_without_decrypting_other_secrets() {
+        let (handler, kms, _registry) = setup();
+        for (name, description, tags) in [
+            (
+                "ProdDatabase892",
+                "Shared database credentials",
+                json!([{"Key":"Service","Value":"ProdStore"},{"Key":"Env","Value":"Production"}]),
+            ),
+            (
+                "ProdCache",
+                "shared cache credentials",
+                json!([{"Key":"service","Value":"ProdCache"},{"Key":"Env","Value":"Development"}]),
+            ),
+            (
+                "prodDatabase",
+                "Local data",
+                json!([{"Key":"Env","Value":"production"}]),
+            ),
+        ] {
+            handler
+                .process(&request(
+                    "CreateSecret",
+                    json!({
+                        "Name":name,"Description":description,"Tags":tags,
+                        "SecretString":"PLAINTEXT_ONLY_NEEDLE"
+                    }),
+                ))
+                .await
+                .unwrap();
+        }
+        create(&handler, "ProdForeign", "777777777777").await;
+        let mut regional = request(
+            "CreateSecret",
+            json!({"Name":"ProdOtherRegion","SecretString":"other-region"}),
+        );
+        regional.region = "us-west-2".into();
+        handler.process(&regional).await.unwrap();
+        let cases: Vec<(Value, &[&str])> = vec![
+            (
+                json!([{"Key":"name","Values":["Prod"]}]),
+                &["ProdDatabase892", "ProdCache"],
+            ),
+            (
+                json!([{"Key":"name","Values":["!Prod"]}]),
+                &["prodDatabase"],
+            ),
+            (
+                json!([{"Key":"name","Values":["ProdDatabase","prod"]}]),
+                &["ProdDatabase892", "prodDatabase"],
+            ),
+            (
+                json!([{"Key":"description","Values":["SHARED DATA"]}]),
+                &["ProdDatabase892"],
+            ),
+            (
+                json!([{"Key":"tag-key","Values":["Service"]}]),
+                &["ProdDatabase892"],
+            ),
+            (
+                json!([{"Key":"tag-key","Values":["service"]}]),
+                &["ProdCache"],
+            ),
+            (
+                json!([{"Key":"tag-value","Values":["Production"]}]),
+                &["ProdDatabase892"],
+            ),
+            (
+                json!([{"Key":"tag-value","Values":["production"]}]),
+                &["prodDatabase"],
+            ),
+            (
+                json!([{"Key":"name","Values":["Prod"]},{"Key":"tag-key","Values":["Service"]}]),
+                &["ProdDatabase892"],
+            ),
+            (
+                json!([{"Key":"all","Values":["DATABASE"]}]),
+                &["ProdDatabase892", "prodDatabase"],
+            ),
+            (
+                json!([{"Key":"all","Values":["Cache credentials"]}]),
+                &["ProdDatabase892", "ProdCache"],
+            ),
+            (
+                json!([{"Key":"all","Values":["ProdDatabase_892"]}]),
+                &["ProdDatabase892", "ProdCache", "prodDatabase"],
+            ),
+            (
+                json!([{"Key":"all","Values":["PLAINTEXT_ONLY_NEEDLE"]}]),
+                &[],
+            ),
+            (
+                json!([{"Key":"primary-region","Values":["us-east-1"]}]),
+                &[],
+            ),
+            (
+                json!([{"Key":"primary-region","Values":["!us-east-1"]}]),
+                &["ProdDatabase892", "ProdCache", "prodDatabase"],
+            ),
+            (json!([{"Key":"owning-service","Values":["rds"]}]), &[]),
+            (
+                json!([{"Key":"owning-service","Values":["!rds"]}]),
+                &["ProdDatabase892", "ProdCache", "prodDatabase"],
+            ),
+            (
+                json!([{"Key":"name","Values":[""]}]),
+                &["ProdDatabase892", "ProdCache", "prodDatabase"],
+            ),
+            (
+                json!(vec![json!({"Key":"name","Values":["Prod"]}); 10]),
+                &["ProdDatabase892", "ProdCache"],
+            ),
+            (
+                json!([{"Key":"name","Values":vec!["Prod";10]}]),
+                &["ProdDatabase892", "ProdCache"],
+            ),
+            (json!([{"Key":"name","Values":["a".repeat(512)]}]), &[]),
+        ];
+        for (filters, expected) in cases {
+            let expected = expected
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<BTreeSet<_>>();
+            let before = kms.decrypt_calls.load(Ordering::SeqCst);
+            let listed: Value = serde_json::from_slice(
+                &handler
+                    .process(&request("ListSecrets", json!({"Filters":filters})))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(kms.decrypt_calls.load(Ordering::SeqCst), before);
+            assert_eq!(
+                listed["SecretList"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|value| value["Name"].as_str().unwrap().to_owned())
+                    .collect::<BTreeSet<_>>(),
+                expected,
+                "{filters}"
+            );
+            assert!(listed["SecretList"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|value| value.get("SecretString").is_none()
+                    && value.get("SecretBinary").is_none()));
+            let result = batch(&handler, json!({"Filters":filters})).await;
+            assert_eq!(
+                result["SecretValues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|value| value["Name"].as_str().unwrap().to_owned())
+                    .collect::<BTreeSet<_>>(),
+                expected,
+                "{filters}"
+            );
+            assert_eq!(
+                kms.decrypt_calls.load(Ordering::SeqCst),
+                before + expected.len()
+            );
+            assert_eq!(result["Errors"], json!([]));
+        }
+    }
+
+    #[tokio::test]
+    async fn nonempty_filter_pages_bind_query_identity_and_scope_and_recheck_current_gates() {
+        let (handler, kms, registry) = setup();
+        create(&handler, "page/a", "000000000000").await;
+        create(&handler, "page/b", "000000000000").await;
+        create(&handler, "page/foreign", "777777777777").await;
+        let gates = gates(&registry);
+        let filters = json!([{"Key":"name","Values":["page/"]}]);
+        for operation in ["BatchGetSecretValue", "ListSecrets"] {
+            let first: Value = serde_json::from_slice(
+                &handler
+                    .process(&request(
+                        operation,
+                        json!({"Filters":filters,"MaxResults":1}),
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let token = first["NextToken"].as_str().unwrap();
+            for changed in [
+                json!({"Filters":[{"Key":"name","Values":["page/b"]}],"MaxResults":1,"NextToken":token}),
+                json!({"Filters":filters,"MaxResults":2,"NextToken":token}),
+            ] {
+                assert!(matches!(
+                    handler.process(&request(operation, changed)).await,
+                    Err(SecretsError::InvalidNextToken)
+                ));
+            }
+            let continuation = json!({"Filters":filters,"MaxResults":1,"NextToken":token});
+            let mut other = request(operation, continuation.clone());
+            other.account_id = "777777777777".into();
+            assert!(matches!(
+                handler.process(&other).await,
+                Err(SecretsError::InvalidNextToken)
+            ));
+            other = request(operation, continuation.clone());
+            other.region = "us-west-2".into();
+            assert!(matches!(
+                handler.process(&other).await,
+                Err(SecretsError::InvalidNextToken)
+            ));
+            other = request(operation, continuation.clone());
+            other.headers.insert(http::header::AUTHORIZATION, "AWS4-HMAC-SHA256 Credential=other-key/20261210/us-east-1/secretsmanager/aws4_request, SignedHeaders=host, Signature=00".parse().unwrap());
+            assert!(matches!(
+                handler.process(&other).await,
+                Err(SecretsError::InvalidNextToken)
+            ));
+            gates.list.store(false, Ordering::SeqCst);
+            assert!(matches!(
+                handler
+                    .process(&request(operation, continuation.clone()))
+                    .await,
+                Err(SecretsError::AccessDenied)
+            ));
+            gates.list.store(true, Ordering::SeqCst);
+            let before = kms.decrypt_calls.load(Ordering::SeqCst);
+            gates.get.store(false, Ordering::SeqCst);
+            let current: Value = serde_json::from_slice(
+                &handler
+                    .process(&request(operation, continuation.clone()))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if operation == "BatchGetSecretValue" {
+                assert_eq!(current["SecretValues"], json!([]));
+                assert_eq!(current["Errors"][0]["SecretId"], "page/b");
+                assert_eq!(current["Errors"][0]["ErrorCode"], "AccessDeniedException");
+            } else {
+                assert_eq!(current["SecretList"][0]["Name"], "page/b");
+            }
+            assert_eq!(kms.decrypt_calls.load(Ordering::SeqCst), before);
+            gates.get.store(true, Ordering::SeqCst);
+        }
     }
 }

@@ -1,4 +1,5 @@
 mod error;
+mod filters;
 mod model;
 mod protocol;
 mod service;
