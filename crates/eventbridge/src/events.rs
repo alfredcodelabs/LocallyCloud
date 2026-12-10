@@ -3104,7 +3104,7 @@ async fn deliver_event_target(
             Some(rule_arn),
             "events:InvokeApiDestination",
             &target.arn,
-            account,
+            (account, region),
         );
         let scope = store.scope(account, region).await;
         let configuration = if arn_region == region && arn_account == account {

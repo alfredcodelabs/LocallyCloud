@@ -36,6 +36,7 @@ fn fixture() -> (IamStsState, ServiceRoleAuthorizationRequest, String, String) {
         inline_policies:BTreeMap::from([("invoke".into(),json!({"Statement":{"Effect":"Allow","Action":"lambda:InvokeFunction","Resource":"*"}}).to_string())]),
     });
     let request = ServiceRoleAuthorizationRequest {
+        execution_region: Some("us-east-1".into()),
         caller_context: BTreeMap::from([
             ("aws:securetransport".into(), vec!["true".into()]),
             ("aws:sourceip".into(), vec!["2001:db8::42".into()]),

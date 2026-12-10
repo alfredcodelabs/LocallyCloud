@@ -7,6 +7,8 @@ mod iam_authorization;
 #[cfg(test)]
 mod iam_authorization_tests;
 #[cfg(test)]
+mod service_control_tests;
+#[cfg(test)]
 mod service_linked_tests;
 
 use std::collections::BTreeMap;
@@ -78,15 +80,51 @@ fn pass_role_context(request: &ServiceRoleAuthorizationRequest) -> BTreeMap<Stri
     context
 }
 
+fn execution_role_context(
+    request: &ServiceRoleAuthorizationRequest,
+) -> Result<BTreeMap<String, Vec<String>>, AuthorizationError> {
+    let region = request
+        .execution_region
+        .as_deref()
+        .filter(|region| {
+            !region.is_empty()
+                && region
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+        .ok_or(AuthorizationError::InvalidRequest)?;
+    Ok(BTreeMap::from([(
+        "aws:requestedregion".into(),
+        vec![region.into()],
+    )]))
+}
+
 impl IamStsState {
     #[cfg(test)]
     fn new(store: Arc<IamStore>, sessions: Arc<SessionStore>) -> Self {
         Self::with_mode(store, sessions, EnforcementMode::default())
     }
 
+    #[cfg(test)]
     fn with_mode(store: Arc<IamStore>, sessions: Arc<SessionStore>, mode: EnforcementMode) -> Self {
         let enforcement = EnforcementFilter::new(store.clone(), sessions.clone());
         IamStsState {
+            store,
+            sessions,
+            enforcement,
+            mode,
+        }
+    }
+
+    fn with_registry(
+        store: Arc<IamStore>,
+        sessions: Arc<SessionStore>,
+        mode: EnforcementMode,
+        registry: &Arc<ServiceRegistry>,
+    ) -> Self {
+        let enforcement =
+            EnforcementFilter::with_registry(store.clone(), sessions.clone(), registry);
+        Self {
             store,
             sessions,
             enforcement,
@@ -270,6 +308,9 @@ impl IamStsState {
                 resource: role.arn.clone(),
                 context: action_context,
             };
+            if !caller.service_control_allows(&evaluation) {
+                return Err(denied());
+            }
             let mut trusted = false;
             let mut direct = false;
             for item in &trust {
@@ -565,6 +606,10 @@ impl AuthorizationEvaluator for IamStsState {
         Ok(self.root_caller(identity))
     }
 
+    fn validate_service_control_policy(&self, document: &str) -> Result<(), ResourcePolicyError> {
+        crate::service_control::parse(document).map(|_| ())
+    }
+
     fn validate_resource_policy(&self, document: &str) -> Result<(), ResourcePolicyError> {
         crate::resource_policy::parse(document).map(|_| ())
     }
@@ -796,6 +841,12 @@ impl AuthorizationEvaluator for IamStsState {
             }),
             None => AuthorizationError::Denied.into(),
         };
+        if caller
+            .as_ref()
+            .is_some_and(|caller| !caller.service_control_allows(&evaluation))
+        {
+            return Err(AuthorizationError::Denied.into());
+        }
         let mut resource_allow = false;
         let mut direct_allow = false;
         let mut principal_arn_session_allow = false;
@@ -885,6 +936,7 @@ impl AuthorizationEvaluator for IamStsState {
         service_principal: &str,
     ) -> Result<ServiceRoleCredentials, AuthorizationError> {
         self.validate_service_role(&ServiceRoleAuthorizationRequest {
+            execution_region: None,
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: None,
@@ -997,12 +1049,14 @@ impl AuthorizationEvaluator for IamStsState {
             resource: request.role_arn.clone(),
             context: pass_role_context(&request),
         })?;
+        let context = execution_role_context(&request)?;
         self.enforcement
-            .check_role(
+            .check_role_with_context(
                 &request.caller.account_id,
                 &request.role_arn,
                 &request.action,
                 &request.resource,
+                &context,
             )
             .map_err(|_| AuthorizationError::Denied)
     }
@@ -1040,12 +1094,14 @@ impl AuthorizationEvaluator for IamStsState {
         if self.mode != EnforcementMode::Strict {
             return Ok(());
         }
+        let context = execution_role_context(&request)?;
         self.enforcement
-            .check_role(
+            .check_role_with_context(
                 &request.caller.account_id,
                 &request.role_arn,
                 &request.action,
                 &request.resource,
+                &context,
             )
             .map_err(|_| AuthorizationError::Denied)
     }
@@ -1595,7 +1651,7 @@ fn seed_durable_bootstrap(store: &IamStore, account: &str, credentials: Bootstra
 /// Register IAM and STS for the configured account. Validate bootstrap before publishing
 /// either service, so strict mode never starts with an unreachable control plane.
 pub fn register_with_account(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
 ) -> Result<(), BootstrapError> {
     register_with_account_and_config(registry, account, crate::config::IamConfig::from_env()?)
@@ -1603,7 +1659,7 @@ pub fn register_with_account(
 
 /// Register in-memory handlers with an explicitly resolved startup configuration.
 pub fn register_with_account_and_config(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     config: crate::config::IamConfig,
 ) -> Result<(), BootstrapError> {
@@ -1613,7 +1669,7 @@ pub fn register_with_account_and_config(
 
 /// Register without consulting the process environment for credentials.
 pub fn register_with_account_and_inputs(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     config: crate::config::IamConfig,
     credentials: IamCredentials,
@@ -1639,7 +1695,7 @@ pub enum RegistrationError {
 }
 
 pub fn register_with_state(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     db: Arc<locallycloud_state::StateDb>,
 ) -> Result<(), RegistrationError> {
@@ -1648,7 +1704,7 @@ pub fn register_with_state(
 
 /// Register with one validated mode used for bootstrap validation and both published handlers.
 pub fn register_with_state_and_config(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     db: Arc<locallycloud_state::StateDb>,
     config: crate::config::IamConfig,
@@ -1659,7 +1715,7 @@ pub fn register_with_state_and_config(
 
 /// Register durable handlers using the credentials resolved by the composition root.
 pub fn register_with_state_and_inputs(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     db: Arc<locallycloud_state::StateDb>,
     config: crate::config::IamConfig,
@@ -1691,7 +1747,7 @@ pub fn register_with_state_and_inputs(
 }
 
 /// Compatibility registration for standalone permissive tests.
-pub fn register(registry: &ServiceRegistry) {
+pub fn register(registry: &Arc<ServiceRegistry>) {
     register_inner(
         registry,
         "000000000000",
@@ -1703,7 +1759,7 @@ pub fn register(registry: &ServiceRegistry) {
 }
 
 fn register_inner(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     credentials: Option<BootstrapCredentials>,
     root: Option<AccountRoot>,
@@ -1726,18 +1782,18 @@ fn register_inner(
 /// Publish explicitly provisioned IAM/STS stores with an injected enforcement mode.
 /// This performs no environment lookup or bootstrap provisioning.
 pub fn register_with_store_and_mode(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     store: Arc<IamStore>,
     sessions: Arc<SessionStore>,
     mode: EnforcementMode,
 ) {
     publish_state(
         registry,
-        Arc::new(IamStsState::with_mode(store, sessions, mode)),
+        Arc::new(IamStsState::with_registry(store, sessions, mode, registry)),
     );
 }
 
-fn publish_state(registry: &ServiceRegistry, state: Arc<IamStsState>) {
+fn publish_state(registry: &Arc<ServiceRegistry>, state: Arc<IamStsState>) {
     let iam_handler: Arc<dyn NativeHandler> = Arc::new(IamHandler {
         state: state.clone(),
     });
@@ -2383,7 +2439,7 @@ mod tests {
     #[tokio::test]
     async fn injected_mode_is_the_mode_published_for_both_services() {
         for mode in [EnforcementMode::Strict, EnforcementMode::Permissive] {
-            let registry = ServiceRegistry::new();
+            let registry = Arc::new(ServiceRegistry::new());
             // Startup already validated the mode; publishing must never resolve environment again.
             register_inner(&registry, "000000000000", None, None, mode).unwrap();
             assert_eq!(
@@ -2906,6 +2962,7 @@ mod tests {
         let mut state = IamStsState::new(store, Arc::new(SessionStore::new()));
         state.mode = EnforcementMode::Strict;
         let mut request = ServiceRoleAuthorizationRequest {
+            execution_region: Some("us-east-1".into()),
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: Some(format!(
@@ -2964,6 +3021,7 @@ mod tests {
         let mut state = IamStsState::new(store.clone(), Arc::new(SessionStore::new()));
         state.mode = EnforcementMode::Strict;
         let request = ServiceRoleAuthorizationRequest {
+            execution_region: Some("us-east-1".into()),
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: None,
@@ -3038,6 +3096,7 @@ mod tests {
 
         assert_eq!(
             state.authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 action: "iam:PassRole".into(),
@@ -3048,6 +3107,7 @@ mod tests {
         );
         assert_eq!(
             state.authorize_service_role(ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 resource: format!("arn:aws:kinesis:us-east-1:{account}:stream/other"),
@@ -3087,6 +3147,7 @@ mod tests {
         assert_eq!(state.authorize_service_role(request.clone()), Ok(()));
         assert_eq!(
             state.authorize_service_role(ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 service_principal: "lambda.amazonaws.com".into(),
@@ -3099,6 +3160,7 @@ mod tests {
         });
         assert_eq!(
             state.authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 action: "iam:PassRole".into(),
@@ -3117,6 +3179,7 @@ mod tests {
         );
         let source_arn = format!("arn:aws:events:us-east-1:{account}:rule/Orders");
         let scoped = ServiceRoleAuthorizationRequest {
+            execution_region: Some("us-east-1".into()),
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: Some(source_arn.clone()),
@@ -3150,6 +3213,7 @@ mod tests {
         ] {
             assert_eq!(
                 state.authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some("us-east-1".into()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: source,
@@ -3164,6 +3228,7 @@ mod tests {
         ] {
             assert_eq!(
                 state.authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some("us-east-1".into()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: Some(source),
@@ -3195,6 +3260,7 @@ mod tests {
             assert_eq!(
                 state
                     .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                        execution_region: Some("us-east-1".into()),
                         delegated_caller: None,
                         caller_context: Default::default(),
                         source_arn: None,
@@ -3250,6 +3316,7 @@ mod tests {
                 .to_string(),
             );
             let call = ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 source_arn: Some(source),
@@ -3259,6 +3326,7 @@ mod tests {
             assert_eq!(state.authorize_service_role_execution(call.clone()), Ok(()));
             assert_eq!(
                 state.authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some("us-east-1".into()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: None,
@@ -3478,7 +3546,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_action_uses_the_documented_error_in_each_service_namespace() {
-        let registry = ServiceRegistry::new();
+        let registry = Arc::new(ServiceRegistry::new());
         register(&registry);
         for (service, xmlns) in [("iam", IAM_XMLNS), ("sts", STS_XMLNS)] {
             let handler = registry.native_handler(&ServiceName::new(service)).unwrap();

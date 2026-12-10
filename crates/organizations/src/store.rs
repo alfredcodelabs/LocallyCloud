@@ -1,5 +1,5 @@
 use crate::error::Error;
-use crate::model::{Handshake, Member, Organization};
+use crate::model::{Attachments, Handshake, Member, Organization, OrganizationalUnit, Policy};
 use locallycloud_state::{StateCipher, StateDb};
 use rusqlite::params;
 use serde::{de::DeserializeOwned, Serialize};
@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 // Native storage safeguard, independent of AWS Organizations quotas.
-const MAX_NATIVE_RECORD_BYTES: usize = 16 * 1024;
+const MAX_NATIVE_RECORD_BYTES: usize = 64 * 1024;
 // StateCipher adds its version marker, nonce and authentication tag.
 const MAX_ENCRYPTED_RECORD_BYTES: usize = MAX_NATIVE_RECORD_BYTES + 64;
 const CIPHER_DOMAIN: &str = "organizations-entity-v1";
@@ -52,6 +52,14 @@ pub(crate) struct State {
     pub(crate) organizations: BTreeMap<String, Organization>,
     pub(crate) members: BTreeMap<String, Member>,
     pub(crate) handshakes: BTreeMap<String, Handshake>,
+    pub(crate) ous: BTreeMap<String, OrganizationalUnit>,
+    pub(crate) policies: BTreeMap<String, Policy>,
+    pub(crate) policies_by_org: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) policy_names: BTreeMap<(String, String), String>,
+    pub(crate) attachments: BTreeMap<String, Attachments>,
+    pub(crate) ous_by_parent: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) ous_by_org: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) accounts_by_parent: BTreeMap<String, BTreeSet<String>>,
     handshake_expiry: BTreeSet<HandshakeExpiry>,
     pub(crate) accounts_by_org: BTreeMap<String, BTreeSet<String>>,
     pub(crate) handshakes_by_org: BTreeMap<String, BTreeSet<String>>,
@@ -74,22 +82,102 @@ impl State {
     }
     fn apply(&mut self, change: Change) {
         match change {
+            Change::PutOu(ou) => {
+                self.ous_by_parent
+                    .entry(ou.parent_id.clone())
+                    .or_default()
+                    .insert(ou.id.clone());
+                self.ous_by_org
+                    .entry(ou.organization_id.clone())
+                    .or_default()
+                    .insert(ou.id.clone());
+                self.ous.insert(ou.id.clone(), ou);
+            }
+            Change::DeleteOu(id) => {
+                if let Some(ou) = self.ous.remove(&id) {
+                    self.ous_by_parent.remove(&id);
+                    self.accounts_by_parent.remove(&id);
+                    if let Some(ids) = self.ous_by_parent.get_mut(&ou.parent_id) {
+                        ids.remove(&id);
+                    }
+                    if let Some(ids) = self.ous_by_org.get_mut(&ou.organization_id) {
+                        ids.remove(&id);
+                    }
+                }
+            }
+            Change::PutPolicy(policy) => {
+                if let Some(previous) = self.policies.get(&policy.id) {
+                    self.policy_names
+                        .remove(&(previous.organization_id.clone(), previous.name.clone()));
+                }
+                self.policy_names.insert(
+                    (policy.organization_id.clone(), policy.name.clone()),
+                    policy.id.clone(),
+                );
+                self.policies_by_org
+                    .entry(policy.organization_id.clone())
+                    .or_default()
+                    .insert(policy.id.clone());
+                self.policies.insert(policy.id.clone(), policy);
+            }
+            Change::DeletePolicy(id) => {
+                if let Some(policy) = self.policies.remove(&id) {
+                    self.policy_names
+                        .remove(&(policy.organization_id.clone(), policy.name));
+                    if let Some(ids) = self.policies_by_org.get_mut(&policy.organization_id) {
+                        ids.remove(&id);
+                    }
+                }
+            }
+            Change::PutAttachments(attachments) => {
+                self.attachments
+                    .insert(attachments.target_id.clone(), attachments);
+            }
+            Change::DeleteAttachments(id) => {
+                self.attachments.remove(&id);
+            }
             Change::PutOrganization(org) => {
                 self.organizations.insert(org.id.clone(), org);
             }
             Change::DeleteOrganization(id) => {
-                self.organizations.remove(&id);
+                if let Some(org) = self.organizations.remove(&id) {
+                    self.accounts_by_parent.remove(&org.root_id);
+                    self.ous_by_parent.remove(&org.root_id);
+                }
                 self.accounts_by_org.remove(&id);
+                self.ous_by_org.remove(&id);
+                self.policies_by_org.remove(&id);
             }
             Change::PutMember(member) => {
                 self.accounts_by_org
                     .entry(member.organization_id.clone())
                     .or_default()
                     .insert(member.account_id.clone());
+                if let Some(previous) = self.members.get(&member.account_id) {
+                    if let Some(org) = self.organizations.get(&previous.organization_id) {
+                        if let Some(accounts) =
+                            self.accounts_by_parent.get_mut(previous.parent(org))
+                        {
+                            accounts.remove(&previous.account_id);
+                        }
+                    }
+                }
+                if let Some(org) = self.organizations.get(&member.organization_id) {
+                    self.accounts_by_parent
+                        .entry(member.parent(org).into())
+                        .or_default()
+                        .insert(member.account_id.clone());
+                }
                 self.members.insert(member.account_id.clone(), member);
             }
             Change::DeleteMember(account) => {
                 if let Some(member) = self.members.remove(&account) {
+                    if let Some(org) = self.organizations.get(&member.organization_id) {
+                        if let Some(accounts) = self.accounts_by_parent.get_mut(member.parent(org))
+                        {
+                            accounts.remove(&account);
+                        }
+                    }
                     if let Some(accounts) = self.accounts_by_org.get_mut(&member.organization_id) {
                         accounts.remove(&account);
                     }
@@ -133,6 +221,12 @@ impl State {
     }
 }
 pub(crate) enum Change {
+    PutOu(OrganizationalUnit),
+    DeleteOu(String),
+    PutPolicy(Policy),
+    DeletePolicy(String),
+    PutAttachments(Attachments),
+    DeleteAttachments(String),
     PutOrganization(Organization),
     DeleteOrganization(String),
     PutMember(Member),
@@ -167,6 +261,26 @@ impl Change {
             })
         }
         match self {
+            Self::PutOu(ou) => put("ou", &ou.id, ou, cipher),
+            Self::DeleteOu(id) => Ok(Row {
+                kind: "ou",
+                id: id.clone(),
+                payload: None,
+            }),
+            Self::PutPolicy(policy) => put("policy", &policy.id, policy, cipher),
+            Self::DeletePolicy(id) => Ok(Row {
+                kind: "policy",
+                id: id.clone(),
+                payload: None,
+            }),
+            Self::PutAttachments(attachments) => {
+                put("attachments", &attachments.target_id, attachments, cipher)
+            }
+            Self::DeleteAttachments(id) => Ok(Row {
+                kind: "attachments",
+                id: id.clone(),
+                payload: None,
+            }),
             Self::PutOrganization(org) => put("organization", &org.id, org, cipher),
             Self::DeleteOrganization(id) => Ok(Row {
                 kind: "organization",
@@ -255,6 +369,27 @@ impl Store {
                         after = (kind.clone(), id.clone());
                         count += 1;
                         let change = match kind.as_str() {
+                            "ou" => {
+                                let ou = decode::<OrganizationalUnit>(&plain)?;
+                                if ou.id != id {
+                                    return Err(Error::Internal);
+                                }
+                                Change::PutOu(ou)
+                            }
+                            "policy" => {
+                                let policy = decode::<Policy>(&plain)?;
+                                if policy.id != id {
+                                    return Err(Error::Internal);
+                                }
+                                Change::PutPolicy(policy)
+                            }
+                            "attachments" => {
+                                let attachments = decode::<Attachments>(&plain)?;
+                                if attachments.target_id != id {
+                                    return Err(Error::Internal);
+                                }
+                                Change::PutAttachments(attachments)
+                            }
                             "organization" => {
                                 let org = decode::<Organization>(&plain)?;
                                 if org.id != id {
@@ -304,6 +439,31 @@ impl Store {
                     return Err(Error::Internal);
                 }
             }
+            // Legacy member records have no parent; their canonical parent is the root.
+            for member in state.members.values() {
+                let org = state
+                    .organizations
+                    .get(&member.organization_id)
+                    .ok_or(Error::Internal)?;
+                state.validate_parent(org, member.parent(org))?;
+            }
+            let State {
+                members,
+                organizations,
+                accounts_by_parent,
+                ..
+            } = &mut *state;
+            accounts_by_parent.clear();
+            for (account, member) in members {
+                let org = organizations
+                    .get(&member.organization_id)
+                    .ok_or(Error::Internal)?;
+                accounts_by_parent
+                    .entry(member.parent(org).into())
+                    .or_default()
+                    .insert(account.clone());
+            }
+            state.validate_governance()?;
         }
         Ok(store)
     }

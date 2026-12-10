@@ -10,8 +10,9 @@
 //! is the same one that powers the Simulate APIs.
 //! See Requirement 22.
 
+use locallycloud_core::registry::{Disposition, ServiceName, ServiceRegistry};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use locallycloud_core::integration::RequestIdentity;
 
@@ -79,9 +80,14 @@ pub(crate) struct CallerContext {
     pub(crate) session: Option<Vec<PolicyDocument>>,
     attributes: BTreeMap<String, Vec<String>>,
     mfa_present: Option<bool>,
+    service_control: Vec<Vec<PolicyDocument>>,
 }
 
 impl CallerContext {
+    pub(crate) fn service_control_allows(&self, request: &EvalRequest) -> bool {
+        crate::service_control::allows(&self.service_control, request)
+    }
+
     pub(crate) fn attribute(&self, name: &str) -> Option<&str> {
         self.attributes
             .get(name)
@@ -97,16 +103,18 @@ impl CallerContext {
     ) -> bool {
         let mut context = context.clone();
         self.apply_attributes(&mut context);
-        evaluate(
-            &self.identity,
-            self.boundary.as_deref(),
-            self.session.as_deref(),
-            &EvalRequest {
-                action: action.into(),
-                resource: resource.into(),
-                context,
-            },
-        ) == Decision::Allowed
+        let request = EvalRequest {
+            action: action.into(),
+            resource: resource.into(),
+            context,
+        };
+        self.service_control_allows(&request)
+            && evaluate(
+                &self.identity,
+                self.boundary.as_deref(),
+                self.session.as_deref(),
+                &request,
+            ) == Decision::Allowed
     }
 
     pub(crate) fn denies(
@@ -197,11 +205,87 @@ fn principal_attributes(
 pub struct EnforcementFilter {
     store: Arc<IamStore>,
     sessions: Arc<SessionStore>,
+    registry: Option<Weak<ServiceRegistry>>,
 }
 
 impl EnforcementFilter {
     pub fn new(store: Arc<IamStore>, sessions: Arc<SessionStore>) -> Self {
-        EnforcementFilter { store, sessions }
+        EnforcementFilter {
+            store,
+            sessions,
+            registry: None,
+        }
+    }
+
+    pub(crate) fn with_registry(
+        store: Arc<IamStore>,
+        sessions: Arc<SessionStore>,
+        registry: &Arc<ServiceRegistry>,
+    ) -> Self {
+        Self {
+            store,
+            sessions,
+            registry: Some(Arc::downgrade(registry)),
+        }
+    }
+
+    fn bind_organization(
+        &self,
+        account: &str,
+        mut caller: CallerContext,
+    ) -> Result<CallerContext, IamStsError> {
+        let unavailable =
+            || IamStsError::AccessDenied("Organization policy state is unavailable".into());
+        let Some(registry) = &self.registry else {
+            return Ok(caller);
+        };
+        let registry = registry.upgrade().ok_or_else(unavailable)?;
+        let name = ServiceName::new("organizations");
+        let Some(api) = registry.organizations_api(&name) else {
+            return if registry.disposition(&name) == Disposition::Native {
+                Err(unavailable())
+            } else {
+                Ok(caller)
+            };
+        };
+        let Some(policies) = api
+            .service_control_policies(account)
+            .map_err(|_| unavailable())?
+        else {
+            return Ok(caller);
+        };
+        caller
+            .attributes
+            .insert("aws:principalorgid".into(), vec![policies.organization_id]);
+        let linked_role = caller
+            .attribute("aws:principalarn")
+            .and_then(|arn| {
+                let name = arn.rsplit('/').next()?;
+                self.store
+                    .get_role(account, name)
+                    .filter(|role| role.arn == arn)
+            })
+            .is_some_and(|role| crate::service_linked::is_linked_role(&role, account));
+        if linked_role {
+            return Ok(caller);
+        }
+        if let Some(levels) = policies.levels {
+            if levels.is_empty() {
+                return Err(unavailable());
+            }
+            caller.service_control = levels
+                .into_iter()
+                .map(|level| {
+                    level
+                        .into_iter()
+                        .map(|document| {
+                            crate::service_control::parse(&document).map_err(|_| unavailable())
+                        })
+                        .collect()
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(caller)
     }
 
     /// Permissive never blocks. Strict denies callers or stored policy state that cannot be
@@ -265,6 +349,12 @@ impl EnforcementFilter {
             resource: resource.to_string(),
             context,
         };
+        if !caller.service_control_allows(&req) {
+            return Err(IamStsError::AccessDenied(
+                "Organization service control policies do not allow this action".into(),
+            )
+            .into());
+        }
         let Some(reason) = denial_reason(
             &caller.identity,
             caller.boundary.as_deref(),
@@ -409,22 +499,34 @@ impl EnforcementFilter {
             .transpose()?
             .map(|policy| vec![policy]);
         let user_id = session_name.map(|session| format!("{}:{session}", role.role_id));
-        Ok(CallerContext {
-            identity,
-            boundary,
-            session: None,
-            mfa_present: session_name.map(|_| false),
-            attributes: principal_attributes(
-                account,
-                &role.arn,
-                "AssumedRole",
-                user_id.as_deref(),
-                &role.tags,
-            ),
-        })
+        self.bind_organization(
+            account,
+            CallerContext {
+                identity,
+                boundary,
+                session: None,
+                mfa_present: session_name.map(|_| false),
+                service_control: Vec::new(),
+                attributes: principal_attributes(
+                    account,
+                    &role.arn,
+                    "AssumedRole",
+                    user_id.as_deref(),
+                    &role.tags,
+                ),
+            },
+        )
     }
 
     pub(crate) fn resolve_caller(
+        &self,
+        account: &str,
+        access_key_id: &str,
+    ) -> Result<CallerContext, IamStsError> {
+        self.bind_organization(account, self.resolve_identity(account, access_key_id)?)
+    }
+
+    fn resolve_identity(
         &self,
         account: &str,
         access_key_id: &str,
@@ -454,6 +556,7 @@ impl EnforcementFilter {
                     boundary: None,
                     session: session_policy,
                     mfa_present: Some(false),
+                    service_control: Vec::new(),
                     attributes: principal_attributes(
                         account,
                         &session.arn,
@@ -496,6 +599,7 @@ impl EnforcementFilter {
                 boundary,
                 session: session_policy,
                 mfa_present: Some(false),
+                service_control: Vec::new(),
                 attributes,
             });
         }
@@ -528,6 +632,7 @@ impl EnforcementFilter {
             boundary,
             session: None,
             mfa_present: None,
+            service_control: Vec::new(),
             attributes: principal_attributes(
                 account,
                 &user.arn,
@@ -579,7 +684,8 @@ fn parse_stored_policy(document: &str) -> Result<PolicyDocument, IamStsError> {
 }
 
 fn context_denies(caller: &CallerContext, request: &EvalRequest) -> bool {
-    evaluate(&caller.identity, None, None, request) == Decision::ExplicitDeny
+    !caller.service_control_allows(request)
+        || evaluate(&caller.identity, None, None, request) == Decision::ExplicitDeny
         || caller
             .boundary
             .as_ref()
@@ -605,6 +711,7 @@ fn root_context(account: &str, mfa_present: Option<bool>) -> CallerContext {
         boundary: None,
         session: None,
         mfa_present,
+        service_control: Vec::new(),
         attributes: principal_attributes(
             account,
             &format!("arn:aws:iam::{account}:root"),
@@ -1082,6 +1189,7 @@ mod tests {
                 session: None,
                 attributes: BTreeMap::new(),
                 mfa_present: None,
+                service_control: Vec::new(),
             };
             let forged = BTreeMap::from([
                 (

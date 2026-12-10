@@ -267,6 +267,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
             authorize("iam:PassRole", role.into(), conditions)?;
             evaluator.authorize_service_role_trust(
                 locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest {
+ execution_region: Some(req.region.clone()),
                     delegated_caller: locallycloud_core::integration::identity::trusted_role(req),
                     caller_context: BTreeMap::new(),
                     caller: identity.clone(),

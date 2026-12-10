@@ -80,8 +80,9 @@ pub(crate) fn authorize_role_execution(
     source_arn: Option<&str>,
     action: &str,
     resource: &str,
-    account: &str,
+    scope: (&str, &str),
 ) -> bool {
+    let (account, execution_region) = scope;
     let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
         return true;
     };
@@ -96,6 +97,7 @@ pub(crate) fn authorize_role_execution(
             );
     };
     let request = ServiceRoleAuthorizationRequest {
+        execution_region: Some(execution_region.into()),
         delegated_caller: None,
         caller_context: Default::default(),
         source_arn: source_arn.map(str::to_string),
@@ -123,6 +125,7 @@ fn authorize_target(
     request: &DeliveryRequest,
     mode: InvocationMode,
     account: &str,
+    execution_region: &str,
 ) -> bool {
     let action = match (arn_service(&request.arn), mode) {
         (Some("lambda"), _) => "lambda:InvokeFunction",
@@ -143,7 +146,7 @@ fn authorize_target(
         request.source_arn.as_deref(),
         action,
         &request.arn,
-        account,
+        (account, execution_region),
     )
 }
 
@@ -175,7 +178,13 @@ pub(crate) async fn deliver_logs(
     correlation: CorrelationContext,
 ) -> Result<(), ()> {
     if request.role_arn.is_some()
-        && !authorize_target(registry, request, InvocationMode::AsyncTarget, account)
+        && !authorize_target(
+            registry,
+            request,
+            InvocationMode::AsyncTarget,
+            account,
+            region,
+        )
     {
         return Err(());
     }
@@ -206,7 +215,13 @@ pub(crate) async fn deliver_logs(
                 break;
             }
             let result = tokio::time::timeout(remaining, async {
-                if !authorize_target(registry, request, InvocationMode::AsyncTarget, account) {
+                if !authorize_target(
+                    registry,
+                    request,
+                    InvocationMode::AsyncTarget,
+                    account,
+                    region,
+                ) {
                     return Err(SinkError::Rejected("execution role denied".into()));
                 }
                 let sink = registry
@@ -337,7 +352,15 @@ pub async fn deliver(
                 let delivery = engine.deliver_async_checked_with_backoff(
                     call,
                     &policy,
-                    || authorize_target(registry, request, InvocationMode::AsyncTarget, account),
+                    || {
+                        authorize_target(
+                            registry,
+                            request,
+                            InvocationMode::AsyncTarget,
+                            account,
+                            region,
+                        )
+                    },
                     retry_backoff(request),
                 );
                 if let Some(remaining) = remaining_age(request) {
@@ -383,7 +406,15 @@ pub async fn deliver(
                     max_attempts: 1,
                     on_failure: None,
                 },
-                || authorize_target(registry, &dlq_request, InvocationMode::AsyncTarget, account),
+                || {
+                    authorize_target(
+                        registry,
+                        &dlq_request,
+                        InvocationMode::AsyncTarget,
+                        account,
+                        region,
+                    )
+                },
             )
             .await
             .is_ok()
@@ -444,7 +475,13 @@ pub async fn deliver_sync(
     account: &str,
 ) -> Result<Value, DeliveryFailure> {
     let dispatcher = registry.internal_dispatcher().ok_or(DeliveryFailure)?;
-    if !authorize_target(registry, request, InvocationMode::SyncEnrichment, account) {
+    if !authorize_target(
+        registry,
+        request,
+        InvocationMode::SyncEnrichment,
+        account,
+        region,
+    ) {
         return Err(DeliveryFailure);
     }
     let response = DeliveryEngine::new(dispatcher)
@@ -505,7 +542,13 @@ async fn deliver_event_bus(
     let mut call = Some(initial);
     let attempts = request.retry.maximum_attempts.saturating_add(1);
     for attempt in 0..attempts {
-        if !authorize_target(registry, request, InvocationMode::AsyncTarget, account) {
+        if !authorize_target(
+            registry,
+            request,
+            InvocationMode::AsyncTarget,
+            account,
+            region,
+        ) {
             return Err(());
         }
         let next = match call.take() {
@@ -993,6 +1036,7 @@ mod tests {
                 &request(arn, json!({})),
                 InvocationMode::AsyncTarget,
                 "000000000000",
+                "us-east-1",
             ));
         }
         for arn in [
@@ -1007,6 +1051,7 @@ mod tests {
                 &request(arn, json!({})),
                 InvocationMode::AsyncTarget,
                 "000000000000",
+                "us-east-1",
             ));
         }
         let mut scheduler = request("arn:aws:sqs:us-east-1:000000000000:q", json!({}));
@@ -1016,6 +1061,7 @@ mod tests {
             &scheduler,
             InvocationMode::AsyncTarget,
             "000000000000",
+            "us-east-1",
         ));
     }
 

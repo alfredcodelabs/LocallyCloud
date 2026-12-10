@@ -327,6 +327,7 @@ pub(super) async fn check(
                 let source_arn = req.headers.get("x-locallycloud-source-arn").and_then(|value| value.to_str().ok()).ok_or_else(EventsError::unexplained_denial)?;
                 let Some(CallerIdentity::AssumedRole { role_arn, .. }) = delegated_identity.as_ref() else { return Err(EventsError::unexplained_denial()); };
                 evaluator.authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+        execution_region: Some(req.region.clone()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: Some(source_arn.into()),
@@ -466,6 +467,7 @@ pub(super) async fn check(
         if let Some(role) = body.get("RoleArn").and_then(Value::as_str) {
             evaluator
                 .authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                    execution_region: Some(req.region.clone()),
                     delegated_caller: locallycloud_core::integration::identity::trusted_role(req),
                     caller_context:
                         locallycloud_core::integration::request_context::verified_request_context(
@@ -495,6 +497,7 @@ pub(super) async fn check(
             if let Some(role) = target.get("RoleArn").and_then(Value::as_str) {
                 evaluator
                     .authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+        execution_region: Some(req.region.clone()),
 delegated_caller: locallycloud_core::integration::identity::trusted_role(req),
 caller_context: locallycloud_core::integration::request_context::verified_request_context(req),
                         source_arn: Some(rule(req, bus_name(default_bus), required(body, "Rule")?)),

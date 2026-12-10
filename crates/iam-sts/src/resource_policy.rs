@@ -165,6 +165,7 @@ fn parse_with_options(
                             | "aws:securetransport"
                             | "aws:principalarn"
                             | "aws:principalaccount"
+                            | "aws:principalorgid"
                             | "aws:principaltype"
                             | "aws:userid"
                             | "aws:principalisawsservice"

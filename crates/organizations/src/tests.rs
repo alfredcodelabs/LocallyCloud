@@ -34,6 +34,24 @@ impl Default for Iam {
     }
 }
 impl AuthorizationEvaluator for Iam {
+    fn validate_service_control_policy(
+        &self,
+        document: &str,
+    ) -> Result<(), locallycloud_core::integration::authorization::ResourcePolicyError> {
+        let parsed: Value = serde_json::from_str(document).map_err(|_| {
+            locallycloud_core::integration::authorization::ResourcePolicyError::Malformed(
+                "mock parser rejection".into(),
+            )
+        })?;
+        if parsed.get("Statement").is_none() {
+            return Err(
+                locallycloud_core::integration::authorization::ResourcePolicyError::Malformed(
+                    "missing Statement".into(),
+                ),
+            );
+        }
+        Ok(())
+    }
     fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError> {
         if request.action == "organizations:EnableAWSServiceAccess" {
             assert_eq!(
@@ -577,6 +595,7 @@ async fn retained_out_handshake_is_removed_before_describe_and_reinvite() {
                         management_account: OWNER.into(),
                         root_id: "r-12345678".into(),
                         created_at: 0.0,
+                        scp_enabled: true,
                         trusted_services: Default::default(),
                     }),
                     store::Change::PutMember(model::Member {
@@ -584,6 +603,7 @@ async fn retained_out_handshake_is_removed_before_describe_and_reinvite() {
                         organization_id: "o-expired123456".into(),
                         joined_method: model::JoinedMethod::Created,
                         joined_at: 0.0,
+                        parent_id: String::new(),
                     }),
                     store::Change::PutHandshake(retained_out_handshake(
                         "h-1234567890abcdef".into(),
@@ -696,4 +716,609 @@ fn retained_out_handshakes_prune_in_bounded_batches_and_on_durable_restore() {
     assert_eq!(remaining, 0);
     drop((restored, db));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+// Contracts: Organizations hierarchy CRUD and SCP path evaluation.
+// https://docs.aws.amazon.com/organizations/latest/APIReference/API_MoveAccount.html
+// https://docs.aws.amazon.com/organizations/latest/APIReference/API_DetachPolicy.html
+impl Fixture {
+    async fn root(&self) -> String {
+        self.ok(OWNER, "ListRoots", json!({})).await["Roots"][0]["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    async fn ou(&self, parent: &str, name: &str) -> String {
+        self.ok(
+            OWNER,
+            "CreateOrganizationalUnit",
+            json!({"ParentId":parent,"Name":name}),
+        )
+        .await["OrganizationalUnit"]["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    async fn policy(&self, name: &str, content: &str) -> String {
+        self.ok(OWNER,"CreatePolicy",json!({"Name":name,"Description":"test","Type":"SERVICE_CONTROL_POLICY","Content":content})).await["Policy"]["PolicySummary"]["Id"].as_str().unwrap().to_owned()
+    }
+    async fn move_account(&self, source: &str, target: &str) {
+        self.ok(
+            OWNER,
+            "MoveAccount",
+            json!({"AccountId":PARTICIPANT,"SourceParentId":source,"DestinationParentId":target}),
+        )
+        .await;
+    }
+    async fn deny(&self, account: &str, operation: &str, input: Value, code: &str) {
+        let (status, value) = self.call(account, operation, input).await;
+        assert_eq!(status, 400, "{operation}: {value}");
+        assert_eq!(value["__type"], code, "{operation}");
+    }
+}
+
+#[tokio::test]
+async fn hierarchy_and_scp_lifecycle_returns_one_coherent_path_and_resets_on_disable() {
+    let f = Fixture::new();
+    let org = f.create(OWNER).await;
+    let root = f.root().await;
+    let invite = f.invite(OWNER, PARTICIPANT).await;
+    f.ok(
+        PARTICIPANT,
+        "AcceptHandshake",
+        json!({"HandshakeId":invite}),
+    )
+    .await;
+    let outer = f.ou(&root, "production").await;
+    let inner = f.ou(&outer, "payments").await;
+    f.move_account(&root, &inner).await;
+    f.deny(
+        OWNER,
+        "MoveAccount",
+        json!({"AccountId":PARTICIPANT,"SourceParentId":inner,"DestinationParentId":"r-deadbeef"}),
+        "DestinationParentNotFoundException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "MoveAccount",
+        json!({"AccountId":PARTICIPANT,"SourceParentId":"r-deadbeef","DestinationParentId":root}),
+        "SourceParentNotFoundException",
+    )
+    .await;
+    assert_eq!(
+        f.ok(OWNER, "ListAccountsForParent", json!({"ParentId":root}))
+            .await["Accounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        f.ok(OWNER, "ListAccountsForParent", json!({"ParentId":inner}))
+            .await["Accounts"][0]["Id"],
+        PARTICIPANT
+    );
+    assert_eq!(
+        f.ok(OWNER, "ListParents", json!({"ChildId":PARTICIPANT}))
+            .await["Parents"][0]["Id"],
+        inner
+    );
+    f.deny(
+        PARTICIPANT,
+        "CreateOrganizationalUnit",
+        json!({"ParentId":root,"Name":"forged"}),
+        "AccessDeniedException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "DeleteOrganizationalUnit",
+        json!({"OrganizationalUnitId":outer}),
+        "OrganizationalUnitNotEmptyException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "DeleteOrganizationalUnit",
+        json!({"OrganizationalUnitId":inner}),
+        "OrganizationalUnitNotEmptyException",
+    )
+    .await;
+    let document = r#"{"Statement":{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}}"#;
+    let policy = f.policy("ReadOnly", document).await;
+    assert_eq!(
+        f.ok(
+            OWNER,
+            "UpdatePolicy",
+            json!({"PolicyId":policy,"Name":"ReadOnlyRenamed"})
+        )
+        .await["Policy"]["Content"],
+        document
+    );
+    assert_eq!(
+        f.ok(OWNER, "DescribePolicy", json!({"PolicyId":policy}))
+            .await["Policy"]["PolicySummary"]["Name"],
+        "ReadOnlyRenamed"
+    );
+    assert_eq!(
+        f.ok(
+            OWNER,
+            "UpdateOrganizationalUnit",
+            json!({"OrganizationalUnitId":outer})
+        )
+        .await["OrganizationalUnit"]["Name"],
+        "production"
+    );
+    assert_eq!(
+        f.ok(
+            OWNER,
+            "UpdateOrganizationalUnit",
+            json!({"OrganizationalUnitId":outer,"Name":"production-renamed"})
+        )
+        .await["OrganizationalUnit"]["Id"],
+        outer
+    );
+    f.ok(
+        OWNER,
+        "AttachPolicy",
+        json!({"PolicyId":policy,"TargetId":outer}),
+    )
+    .await;
+    f.ok(
+        OWNER,
+        "DetachPolicy",
+        json!({"PolicyId":"p-FullAWSAccess","TargetId":outer}),
+    )
+    .await;
+    let snapshot = f
+        .handler
+        .service_control_policies(PARTICIPANT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.ok(OWNER, "ListTargetsForPolicy", json!({"PolicyId":policy}))
+            .await["Targets"][0]["TargetId"],
+        outer
+    );
+    assert_eq!(snapshot.organization_id, org);
+    let levels = snapshot.levels.unwrap();
+    assert_eq!(levels.len(), 4);
+    assert_eq!(levels[1], vec![document]);
+    assert!(f
+        .handler
+        .service_control_policies(OWNER)
+        .unwrap()
+        .unwrap()
+        .levels
+        .is_none());
+    assert!(f
+        .handler
+        .service_control_policies(OUTSIDER)
+        .unwrap()
+        .is_none());
+    f.deny(
+        OWNER,
+        "DetachPolicy",
+        json!({"PolicyId":policy,"TargetId":outer}),
+        "ConstraintViolationException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "DeletePolicy",
+        json!({"PolicyId":policy}),
+        "PolicyInUseException",
+    )
+    .await;
+    f.ok(
+        OWNER,
+        "DisablePolicyType",
+        json!({"RootId":root,"PolicyType":"SERVICE_CONTROL_POLICY"}),
+    )
+    .await;
+    assert!(f
+        .handler
+        .service_control_policies(PARTICIPANT)
+        .unwrap()
+        .unwrap()
+        .levels
+        .is_none());
+    assert_eq!(
+        f.ok(OWNER, "ListRoots", json!({})).await["Roots"][0]["PolicyTypes"],
+        json!([])
+    );
+    f.deny(
+        OWNER,
+        "AttachPolicy",
+        json!({"PolicyId":policy,"TargetId":outer}),
+        "PolicyTypeNotEnabledException",
+    )
+    .await;
+    f.ok(
+        OWNER,
+        "EnablePolicyType",
+        json!({"RootId":root,"PolicyType":"SERVICE_CONTROL_POLICY"}),
+    )
+    .await;
+    let levels = f
+        .handler
+        .service_control_policies(PARTICIPANT)
+        .unwrap()
+        .unwrap()
+        .levels
+        .unwrap();
+    assert_eq!(levels.len(), 4);
+    assert!(levels
+        .iter()
+        .all(|group| group == &vec![model::FULL_ACCESS_DOCUMENT.to_owned()]));
+    f.ok(OWNER, "DeletePolicy", json!({"PolicyId":policy}))
+        .await;
+    f.move_account(&inner, &root).await;
+    f.ok(
+        OWNER,
+        "DeleteOrganizationalUnit",
+        json!({"OrganizationalUnitId":inner}),
+    )
+    .await;
+    f.ok(
+        OWNER,
+        "DeleteOrganizationalUnit",
+        json!({"OrganizationalUnitId":outer}),
+    )
+    .await;
+    assert_eq!(
+        f.handler
+            .service_control_policies(PARTICIPANT)
+            .unwrap()
+            .unwrap()
+            .levels
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn governance_boundaries_and_pagination_do_not_mutate_on_rejection() {
+    let f = Fixture::new();
+    f.create(OWNER).await;
+    let root = f.root().await;
+    f.deny(
+        OWNER,
+        "EnablePolicyType",
+        json!({"RootId":"r-deadbeef","PolicyType":"SERVICE_CONTROL_POLICY"}),
+        "RootNotFoundException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "CreateOrganizationalUnit",
+        json!({"ParentId":"ou-deadbeef-deadbeef","Name":"absent"}),
+        "ParentNotFoundException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "ListParents",
+        json!({"ChildId":PARTICIPANT}),
+        "ChildNotFoundException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "AttachPolicy",
+        json!({"PolicyId":"p-FullAWSAccess","TargetId":PARTICIPANT}),
+        "TargetNotFoundException",
+    )
+    .await;
+    let a = f.ou(&root, "a").await;
+    let _b = f.ou(&root, "b").await;
+    let first = f
+        .ok(
+            OWNER,
+            "ListOrganizationalUnitsForParent",
+            json!({"ParentId":root,"MaxResults":1}),
+        )
+        .await;
+    let token = first["NextToken"].as_str().unwrap();
+    let second = f
+        .ok(
+            OWNER,
+            "ListOrganizationalUnitsForParent",
+            json!({"ParentId":root,"MaxResults":1,"NextToken":token}),
+        )
+        .await;
+    assert_ne!(
+        first["OrganizationalUnits"][0]["Id"],
+        second["OrganizationalUnits"][0]["Id"]
+    );
+    f.deny(
+        OWNER,
+        "ListOrganizationalUnitsForParent",
+        json!({"ParentId":a,"MaxResults":1,"NextToken":token}),
+        "InvalidInputException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "CreateOrganizationalUnit",
+        json!({"ParentId":root,"Name":"a"}),
+        "DuplicateOrganizationalUnitException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "CreateOrganizationalUnit",
+        json!({"ParentId":root,"Name":"tagged","Tags":[{"Key":"x","Value":"y"}]}),
+        "UnsupportedOperation",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "CreateOrganizationalUnit",
+        json!({"ParentId":root,"Name":"unknown","Extra":true}),
+        "SerializationException",
+    )
+    .await;
+    let mut parent = a;
+    for n in 1..model::MAX_OU_DEPTH {
+        parent = f.ou(&parent, &format!("level-{n}")).await;
+    }
+    f.deny(
+        OWNER,
+        "CreateOrganizationalUnit",
+        json!({"ParentId":parent,"Name":"too-deep"}),
+        "ConstraintViolationException",
+    )
+    .await;
+    f.deny(OWNER,"CreatePolicy",json!({"Name":"invalid","Description":"","Type":"SERVICE_CONTROL_POLICY","Content":"not-json"}),"MalformedPolicyDocumentException").await;
+    let document = model::FULL_ACCESS_DOCUMENT;
+    let mut ids = Vec::new();
+    for n in 0..model::MAX_ATTACHED_SCPS {
+        ids.push(f.policy(&format!("policy-{n}"), document).await);
+    }
+    for id in ids.iter().take(model::MAX_ATTACHED_SCPS - 1) {
+        f.ok(
+            OWNER,
+            "AttachPolicy",
+            json!({"PolicyId":id,"TargetId":root}),
+        )
+        .await;
+    }
+    f.deny(
+        OWNER,
+        "AttachPolicy",
+        json!({"PolicyId":ids.last().unwrap(),"TargetId":root}),
+        "ConstraintViolationException",
+    )
+    .await;
+    assert_eq!(
+        f.ok(
+            OWNER,
+            "ListPoliciesForTarget",
+            json!({"TargetId":root,"Filter":"SERVICE_CONTROL_POLICY"})
+        )
+        .await["Policies"]
+            .as_array()
+            .unwrap()
+            .len(),
+        model::MAX_ATTACHED_SCPS
+    );
+    f.deny(
+        OWNER,
+        "UpdatePolicy",
+        json!({"PolicyId":"p-FullAWSAccess","Name":"changed"}),
+        "InvalidInputException",
+    )
+    .await;
+    f.deny(
+        OWNER,
+        "CreatePolicy",
+        json!({"Name":"unsupported","Description":"","Type":"TAG_POLICY","Content":document}),
+        "UnsupportedOperation",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn governance_sql_failure_preserves_committed_parent_and_restrictive_policy_across_restart() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-state")
+        .join(format!("organizations-governance-{}", uuid::Uuid::new_v4()))
+        .join("state.sqlite3");
+    let (db, store) = tokio::task::spawn_blocking(move || {
+        let db = Arc::new(locallycloud_state::StateDb::open(path).unwrap());
+        let store = store::Store::with_persistence(
+            Some(db.clone()),
+            locallycloud_state::StateCipher::with_key(&[0x71; 32]),
+        )
+        .unwrap();
+        (db, store)
+    })
+    .await
+    .unwrap();
+    let mut f = Fixture::with_store(store);
+    f.create(OWNER).await;
+    let root = f.root().await;
+    let ou = f.ou(&root, "restricted").await;
+    let invite = f.invite(OWNER, PARTICIPANT).await;
+    f.ok(
+        PARTICIPANT,
+        "AcceptHandshake",
+        json!({"HandshakeId":invite}),
+    )
+    .await;
+    let policy = f
+        .policy(
+            "DenyDelete",
+            r#"{"Statement":{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}}"#,
+        )
+        .await;
+    f.ok(
+        OWNER,
+        "AttachPolicy",
+        json!({"PolicyId":policy,"TargetId":ou}),
+    )
+    .await;
+    let fault = db.clone();
+    tokio::task::spawn_blocking(move||fault.connection().unwrap().execute_batch("CREATE TRIGGER reject_move BEFORE INSERT ON organizations_entities WHEN NEW.kind='member' BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap()).await.unwrap();
+    let (status, _) = f
+        .call(
+            OWNER,
+            "MoveAccount",
+            json!({"AccountId":PARTICIPANT,"SourceParentId":root,"DestinationParentId":ou}),
+        )
+        .await;
+    assert_eq!(status, 500);
+    assert_eq!(
+        f.ok(OWNER, "ListParents", json!({"ChildId":PARTICIPANT}))
+            .await["Parents"][0]["Id"],
+        root
+    );
+    let fixed = db.clone();
+    tokio::task::spawn_blocking(move || {
+        fixed
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_move;")
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    f.move_account(&root, &ou).await;
+    let before = f
+        .handler
+        .service_control_policies(PARTICIPANT)
+        .unwrap()
+        .unwrap()
+        .levels
+        .unwrap();
+    let fault = db.clone();
+    tokio::task::spawn_blocking(move||fault.connection().unwrap().execute_batch("CREATE TRIGGER reject_disable BEFORE DELETE ON organizations_entities WHEN OLD.kind='attachments' BEGIN SELECT RAISE(FAIL,'injected'); END;").unwrap()).await.unwrap();
+    assert_eq!(
+        f.call(
+            OWNER,
+            "DisablePolicyType",
+            json!({"RootId":root,"PolicyType":"SERVICE_CONTROL_POLICY"})
+        )
+        .await
+        .0,
+        500
+    );
+    assert_eq!(
+        f.handler
+            .service_control_policies(PARTICIPANT)
+            .unwrap()
+            .unwrap()
+            .levels
+            .unwrap(),
+        before
+    );
+    let reopen = db.clone();
+    let restored = tokio::task::spawn_blocking(move || {
+        store::Store::with_persistence(
+            Some(reopen),
+            locallycloud_state::StateCipher::with_key(&[0x71; 32]),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    f.handler = install(&f.registry, restored);
+    assert_eq!(
+        f.handler
+            .service_control_policies(PARTICIPANT)
+            .unwrap()
+            .unwrap()
+            .levels
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        f.ok(OWNER, "ListParents", json!({"ChildId":PARTICIPANT}))
+            .await["Parents"][0]["Id"],
+        ou
+    );
+}
+
+#[test]
+fn legacy_hierarchy_defaults_restore_and_cyclic_state_is_rejected() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-state")
+        .join(format!("organizations-legacy-{}", uuid::Uuid::new_v4()));
+    let db = Arc::new(locallycloud_state::StateDb::open(directory.join("state.sqlite3")).unwrap());
+    let cipher = || locallycloud_state::StateCipher::with_key(&[0x63; 32]);
+    drop(store::Store::with_persistence(Some(db.clone()), cipher()).unwrap());
+    let org = "o-legacy123456";
+    let root = "r-12345678";
+    for (kind, id, payload) in [
+        (
+            "organization",
+            org,
+            json!({"id":org,"management_account":OWNER,"root_id":root,"created_at":0.0,"trusted_services":{}}),
+        ),
+        (
+            "member",
+            OWNER,
+            json!({"account_id":OWNER,"organization_id":org,"joined_method":"CREATED","joined_at":0.0}),
+        ),
+        (
+            "member",
+            PARTICIPANT,
+            json!({"account_id":PARTICIPANT,"organization_id":org,"joined_method":"INVITED","joined_at":0.0}),
+        ),
+    ] {
+        let encrypted = cipher()
+            .seal(
+                &["organizations-entity-v1", kind, id],
+                &serde_json::to_vec(&payload).unwrap(),
+            )
+            .unwrap();
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO organizations_entities(kind,id,payload) VALUES (?1,?2,?3)",
+                rusqlite::params![kind, id, encrypted],
+            )
+            .unwrap();
+    }
+    let store = store::Store::with_persistence(Some(db.clone()), cipher()).unwrap();
+    {
+        let state = store.state.read().unwrap();
+        assert_eq!(state.accounts_by_parent.get(root).unwrap().len(), 2);
+        assert_eq!(
+            state
+                .service_control_policies(PARTICIPANT)
+                .unwrap()
+                .unwrap()
+                .levels
+                .unwrap(),
+            vec![vec![model::FULL_ACCESS_DOCUMENT.to_owned()]; 2]
+        );
+    }
+    let first = "ou-12345678-aaaaaaaa";
+    let second = "ou-12345678-bbbbbbbb";
+    store
+        .update(|_| {
+            Ok((
+                (),
+                vec![
+                    store::Change::PutOu(model::OrganizationalUnit {
+                        id: first.into(),
+                        organization_id: org.into(),
+                        parent_id: second.into(),
+                        name: "cycle-a".into(),
+                    }),
+                    store::Change::PutOu(model::OrganizationalUnit {
+                        id: second.into(),
+                        organization_id: org.into(),
+                        parent_id: first.into(),
+                        name: "cycle-b".into(),
+                    }),
+                ],
+            ))
+        })
+        .unwrap();
+    assert!(store::Store::with_persistence(Some(db), cipher()).is_err());
 }

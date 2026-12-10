@@ -77,6 +77,7 @@ impl EcrHandler {
             };
             let caller = RequestIdentity { account_id:account, access_key_id:None, arn:None };
             evaluator.authorize_service_role_trust(locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest {
+ execution_region: Some(request.region.clone()),
                 caller:caller.clone(), delegated_caller:None, caller_context:Default::default(), source_arn:None,
                 role_arn:role_arn.clone(), service_principal:"ecs-tasks.amazonaws.com".into(), action:"sts:AssumeRole".into(), resource:role_arn.clone(),
             }).map_err(|_| denied())?;

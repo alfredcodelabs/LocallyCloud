@@ -34,6 +34,7 @@ pub(crate) fn validate_role(
         return Ok(false);
     };
     let request = ServiceRoleAuthorizationRequest {
+        execution_region: Some(region.into()),
         delegated_caller: None,
         caller_context: Default::default(),
         source_arn: Some(source(arn)),

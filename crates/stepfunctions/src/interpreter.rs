@@ -2808,6 +2808,7 @@ impl Interpreter {
             return Ok(());
         }
         let request = ServiceRoleAuthorizationRequest {
+            execution_region: Some(self.region.clone()),
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: Some(self.sm_arn.clone()),

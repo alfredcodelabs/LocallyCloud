@@ -156,6 +156,7 @@ pub(super) fn check(
     if let Some(role) = role {
         evaluator
             .authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                execution_region: Some(request.region.clone()),
                 delegated_caller: locallycloud_core::integration::identity::trusted_role(request),
                 caller_context:
                     locallycloud_core::integration::request_context::verified_request_context(

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::authorization::AuthorizationRequest;
 
-pub const SHARING_INTERNAL_API_VERSION: u16 = 1;
+pub const SHARING_INTERNAL_API_VERSION: u16 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrganizationFeatureSet {
@@ -21,6 +21,16 @@ pub struct OrganizationMembership {
     pub organization_arn: String,
     pub management_account_id: String,
     pub feature_set: OrganizationFeatureSet,
+}
+
+/// One committed organization snapshot, ordered from root to the member account.
+/// Documents at one level form a union; every level must allow the operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceControlPolicySet {
+    pub organization_id: String,
+    /// None for management accounts or disabled SCPs; Some must contain the
+    /// complete applicable hierarchy. Membership and policies share one snapshot.
+    pub levels: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -44,6 +54,15 @@ pub trait OrganizationsApi: Send + Sync {
         &self,
         account: &str,
     ) -> Result<Option<OrganizationMembership>, SharingError>;
+
+    /// None means non-member. Management/disabled scopes retain their verified
+    /// organization ID with levels=None. Unavailable state must fail closed.
+    fn service_control_policies(
+        &self,
+        _account: &str,
+    ) -> Result<Option<ServiceControlPolicySet>, SharingError> {
+        Err(SharingError::Unsupported)
+    }
 
     fn service_access_enabled(
         &self,

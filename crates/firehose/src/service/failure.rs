@@ -226,6 +226,7 @@ impl Inner {
             .ok_or(FailureCode::InternalError)?;
         evaluator
             .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                execution_region: Some(batch.key.scope.region.clone()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 source_arn: None,

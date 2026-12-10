@@ -3019,6 +3019,7 @@ pub(crate) fn integration_headers(
                 if evaluator.strict_sigv4_required() {
                     evaluator
                         .authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+                            execution_region: Some(region.into()),
                             delegated_caller: None,
                             caller_context: Default::default(),
                             caller: RequestIdentity {

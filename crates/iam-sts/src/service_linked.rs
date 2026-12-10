@@ -80,6 +80,7 @@ impl LinkedService {
     pub(crate) fn valid_role(self, role: &IamRole, account: &str) -> bool {
         role.arn == self.arn(account)
             && role.path == self.path()
+            && self.canonical_trust(&role.assume_role_policy_document)
             && crate::policy::service_trust_allows(
                 &role.assume_role_policy_document,
                 self.principal(),
@@ -90,6 +91,43 @@ impl LinkedService {
                 role.attached_policies == [policy]
                     && role.inline_policies.is_empty()
                     && role.permission_boundary.is_none()
+            })
+    }
+
+    fn canonical_trust(self, document: &str) -> bool {
+        let Ok(document) = serde_json::from_str::<serde_json::Value>(document) else {
+            return false;
+        };
+        let statement = match document.get("Statement") {
+            Some(serde_json::Value::Object(_)) => document.get("Statement"),
+            Some(serde_json::Value::Array(statements)) if statements.len() == 1 => {
+                statements.first()
+            }
+            _ => None,
+        };
+        let Some(statement) = statement.and_then(serde_json::Value::as_object) else {
+            return false;
+        };
+        if statement
+            .keys()
+            .any(|key| !matches!(key.as_str(), "Effect" | "Action" | "Principal" | "Sid"))
+        {
+            return false;
+        }
+        let singleton = |value: Option<&serde_json::Value>, expected: &str| match value {
+            Some(serde_json::Value::String(value)) => value == expected,
+            Some(serde_json::Value::Array(values)) => {
+                matches!(values.as_slice(), [serde_json::Value::String(value)] if value == expected)
+            }
+            _ => false,
+        };
+        let principal = statement
+            .get("Principal")
+            .and_then(serde_json::Value::as_object);
+        statement.get("Effect").and_then(serde_json::Value::as_str) == Some("Allow")
+            && singleton(statement.get("Action"), "sts:AssumeRole")
+            && principal.is_some_and(|principal| {
+                principal.len() == 1 && singleton(principal.get("Service"), self.principal())
             })
     }
 
@@ -185,4 +223,26 @@ pub(crate) fn service_policy_attachment_allowed(policy: &str, role: Option<&IamR
                 role.role_name == service.role_name() && role.path == service.path()
             })
         })
+}
+
+/// Service-link exemptions require the stored role's canonical identity and protected policy shape.
+pub(crate) fn is_linked_role(role: &IamRole, account: &str) -> bool {
+    [
+        LinkedService::Athena,
+        LinkedService::Organizations,
+        LinkedService::Ram,
+    ]
+    .into_iter()
+    .any(|service| service.valid_role(role, account))
+}
+
+/// Ordinary role creation cannot manufacture a protected service-linked identity.
+pub(crate) fn custom_role_path(path: &str) -> Result<String, IamStsError> {
+    let path = crate::arn::normalize_path(path);
+    if path.starts_with("/aws-service-role/") {
+        return Err(IamStsError::AccessDenied(
+            "Use CreateServiceLinkedRole for the reserved service-linked-role path".into(),
+        ));
+    }
+    Ok(path)
 }

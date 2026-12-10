@@ -385,6 +385,7 @@ impl EcsHandler {
             };
             evaluator
                 .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some(scope.region.clone()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: None,
@@ -528,6 +529,7 @@ impl EcsHandler {
             }
             evaluator
                 .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some(scope.region.clone()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: None,
@@ -566,6 +568,7 @@ impl EcsHandler {
                 .ok_or(EcsError::AccessDenied)?;
             evaluator
                 .authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                    execution_region: Some(request.region.clone()),
                     delegated_caller: locallycloud_core::integration::identity::trusted_role(
                         request,
                     ),

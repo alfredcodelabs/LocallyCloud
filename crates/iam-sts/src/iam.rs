@@ -330,7 +330,7 @@ pub fn create_role(store: &IamStore, account: &str, q: &QueryRequest) -> OpResul
     let name = q.require("RoleName")?;
     let trust = q.require("AssumeRolePolicyDocument")?;
     PolicyDocument::parse_trust(trust)?;
-    let path = normalize_path(q.get("Path").unwrap_or("/"));
+    let path = crate::service_linked::custom_role_path(q.get("Path").unwrap_or("/"))?;
     let max_session = max_session_duration(q)?.unwrap_or(DEFAULT_MAX_SESSION_DURATION);
     let role = IamRole {
         role_name: name.to_string(),

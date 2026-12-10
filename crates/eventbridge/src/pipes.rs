@@ -1476,7 +1476,7 @@ async fn dispatch_json(
         Some(&pipe.arn),
         &permission,
         &pipe.source,
-        account,
+        (account, region),
     ) {
         return Err(());
     }

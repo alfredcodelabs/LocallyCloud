@@ -6518,6 +6518,7 @@ impl Provisioner {
                 let source = self.source_stack_arn.as_ref().ok_or(CfnError::Internal)?;
                 evaluator
                     .authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+                        execution_region: Some(self.region.clone()),
                         delegated_caller: None,
                         caller_context: Default::default(),
                         source_arn: Some(source.clone()),

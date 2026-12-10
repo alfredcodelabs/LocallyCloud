@@ -267,6 +267,7 @@ impl ApiGwHandler {
             }
             if segments == ["account"] {
                 evaluator.authorize_service_role_assignment(locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest {
+ execution_region: Some(request.region.clone()),
 delegated_caller: locallycloud_core::integration::identity::trusted_role(request),
 caller_context: locallycloud_core::integration::request_context::verified_request_context(request),
                     caller: caller.clone(), role_arn: role.into(), service_principal: "apigateway.amazonaws.com".into(),

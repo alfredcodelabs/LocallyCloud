@@ -108,6 +108,7 @@ impl locallycloud_region_switch::ExecutionRoleAuthorizer for IamExecutionRoleAut
             "route53-recovery-cluster:UpdateRoutingControlStates",
         ] {
             let auth = ServiceRoleAuthorizationRequest {
+                execution_region: Some(request.region.clone()),
                 delegated_caller: match phase {
                     locallycloud_region_switch::RoleAuthorizationPhase::PlanCreation => {
                         locallycloud_core::integration::identity::trusted_role(request)

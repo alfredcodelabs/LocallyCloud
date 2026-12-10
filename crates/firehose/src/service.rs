@@ -1079,6 +1079,7 @@ fn authorize_roles(
         .ok_or(FailureCode::InternalError)?;
     let authorize = |role_arn: &str, action: &str, resource: &str, denied: FailureCode| {
         let request = ServiceRoleAuthorizationRequest {
+            execution_region: Some(scope.region.clone()),
             delegated_caller: delegated_caller.clone(),
             caller_context: caller_context.cloned().unwrap_or_default(),
             source_arn: None,

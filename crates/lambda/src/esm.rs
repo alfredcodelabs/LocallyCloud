@@ -973,6 +973,7 @@ impl SqsBatchSource {
             .authorization_evaluator(&ServiceName::new("iam"))
             .ok_or("IAM is unavailable")?
             .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                execution_region: Some(self.region.clone()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 source_arn: None,

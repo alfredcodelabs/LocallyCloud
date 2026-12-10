@@ -1959,6 +1959,7 @@ impl DestinationRouter for RegistryDestinationRouter {
             .as_ref()
             .is_some_and(|evaluator| evaluator.strict_sigv4_required());
         let role_request = ServiceRoleAuthorizationRequest {
+            execution_region: Some((*region).into()),
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: None,

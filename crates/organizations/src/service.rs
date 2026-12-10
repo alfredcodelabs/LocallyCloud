@@ -1,3 +1,4 @@
+mod governance;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -143,6 +144,7 @@ impl OrganizationsHandler {
                         management_account: request.account_id.clone(),
                         root_id: random_id("r-", ROOT_ID_RANDOM_LENGTH),
                         created_at: now,
+                        scp_enabled: true,
                         trusted_services: BTreeMap::new(),
                     };
                     let member = Member {
@@ -150,6 +152,7 @@ impl OrganizationsHandler {
                         organization_id: org.id.clone(),
                         joined_method: JoinedMethod::Created,
                         joined_at: now,
+                        parent_id: String::new(),
                     };
                     Ok((
                         Some(json!({"Organization":org.output()})),
@@ -202,8 +205,7 @@ impl OrganizationsHandler {
             | Operation::ListAWSServiceAccessForOrganization
             | Operation::ListHandshakesForAccount
             | Operation::ListHandshakesForOrganization => self.read(request, operation, now),
-            Operation::CreateAccount
-            | Operation::CreateOrganizationalUnit
+            Operation::CreateOrganizationalUnit
             | Operation::DeleteOrganizationalUnit
             | Operation::MoveAccount
             | Operation::DescribeOrganizationalUnit
@@ -220,8 +222,9 @@ impl OrganizationsHandler {
             | Operation::ListPoliciesForTarget
             | Operation::ListTargetsForPolicy
             | Operation::DescribePolicy
+            | Operation::ListParents => self.governance(request, operation),
+            Operation::CreateAccount
             | Operation::DescribeEffectivePolicy
-            | Operation::ListParents
             | Operation::EnableAllFeatures
             | Operation::RegisterDelegatedAdministrator
             | Operation::DeregisterDelegatedAdministrator => {
@@ -369,6 +372,7 @@ impl OrganizationsHandler {
                     organization_id: handshake.organization_id.clone(),
                     joined_method: JoinedMethod::Invited,
                     joined_at: now,
+                    parent_id: String::new(),
                 }));
             }
             handshake.state = next;
@@ -415,10 +419,32 @@ impl OrganizationsHandler {
             {
                 return Err(Error::OrganizationNotEmpty);
             }
-            let mut changes = vec![
+            if state
+                .ous_by_org
+                .get(&org.id)
+                .is_some_and(|ous| !ous.is_empty())
+            {
+                return Err(Error::OrganizationNotEmpty);
+            }
+            let mut changes: Vec<_> = state
+                .policies_by_org
+                .get(&org.id)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .map(Change::DeletePolicy)
+                .collect();
+            changes.extend(
+                state
+                    .attachments
+                    .values()
+                    .filter(|set| set.organization_id == org.id)
+                    .map(|set| Change::DeleteAttachments(set.target_id.clone())),
+            );
+            changes.extend([
                 Change::DeleteMember(request.account_id.clone()),
                 Change::DeleteOrganization(org.id.clone()),
-            ];
+            ]);
             for id in state.handshakes_by_org.get(&org.id).into_iter().flatten() {
                 if let Some(handshake) = state
                     .handshakes
@@ -476,7 +502,13 @@ impl OrganizationsHandler {
                 .get(&account)
                 .filter(|member| member.organization_id == org.id)
                 .ok_or(Error::AccountNotFound)?;
-            Ok((None, vec![Change::DeleteMember(member.account_id.clone())]))
+            Ok((
+                None,
+                vec![
+                    Change::DeleteMember(member.account_id.clone()),
+                    Change::DeleteAttachments(member.account_id.clone()),
+                ],
+            ))
         })
     }
     fn set_service_access(
@@ -532,10 +564,7 @@ impl OrganizationsHandler {
         }
         let (input, parent) = if operation == Operation::ListAccountsForParent {
             let input: protocol::ParentPageRequest = decode(&request.body)?;
-            if input.parent_id.starts_with("ou-") {
-                return Err(Error::Unsupported("ParentId organizational unit"));
-            }
-            validate_root(&input.parent_id)?;
+            governance::validate_parent_id(&input.parent_id)?;
             (
                 protocol::PageRequest {
                     max_results: input.max_results,
@@ -556,20 +585,25 @@ impl OrganizationsHandler {
                 .clone()
         };
         let resource = if operation == Operation::ListAccountsForParent {
-            org.root_arn()
+            let state = self.store.state.read().map_err(|_| Error::Internal)?;
+            let parent = parent.as_deref().ok_or(Error::Internal)?;
+            state.validate_parent(&org, parent)?;
+            state.target_arn(&org, parent)?
         } else {
             "*".into()
         };
         self.authorization(request, operation, &resource)?;
-        if parent.as_ref().is_some_and(|parent| *parent != org.root_id) {
-            return Err(Error::ParentNotFound);
-        }
-        let page = self.page_input(request, operation, &org.id, input)?;
+        let scope = parent.as_deref().unwrap_or(&org.id);
+        let page = self.page_input(request, operation, scope, input)?;
         let state = self.store.state.read().map_err(|_| Error::Internal)?;
         let (field, values) = match operation {
             Operation::ListAccounts | Operation::ListAccountsForParent => {
                 let keys = page_keys(
-                    state.accounts_by_org.get(&org.id),
+                    if let Some(parent) = parent.as_deref() {
+                        state.accounts_by_parent.get(parent)
+                    } else {
+                        state.accounts_by_org.get(&org.id)
+                    },
                     page.after.as_deref(),
                     page.max,
                 );
@@ -611,7 +645,7 @@ impl OrganizationsHandler {
             }
             _ => return Err(Error::Internal),
         };
-        self.page_output(request, operation, &org.id, field, page, values)
+        self.page_output(request, operation, scope, field, page, values)
             .map(Some)
     }
     fn list_handshakes(
@@ -794,6 +828,21 @@ impl NativeHandler for OrganizationsHandler {
 }
 
 impl OrganizationsApi for OrganizationsHandler {
+    fn service_control_policies(
+        &self,
+        account: &str,
+    ) -> Result<
+        Option<locallycloud_core::integration::sharing::ServiceControlPolicySet>,
+        SharingError,
+    > {
+        validate_account(account).map_err(|_| SharingError::InvalidRequest)?;
+        self.store
+            .state
+            .read()
+            .map_err(|_| SharingError::Unavailable)?
+            .service_control_policies(account)
+            .map_err(|_| SharingError::Unavailable)
+    }
     fn organization_for_account(
         &self,
         account: &str,

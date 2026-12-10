@@ -287,6 +287,7 @@ pub fn authorize_role_assignment(
         verified_caller(evaluator.as_ref(), request).map_err(|_| SfnError::AccessDenied)?;
     evaluator
         .authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+            execution_region: Some(request.region.clone()),
             delegated_caller,
             caller_context:
                 locallycloud_core::integration::request_context::verified_request_context(request),

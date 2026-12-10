@@ -167,6 +167,7 @@ impl CfnHandler {
                 )
             })?;
         let authorization = ServiceRoleAuthorizationRequest {
+            execution_region: Some(region.into()),
             delegated_caller: self.delegated_caller.clone(),
             caller_context: self.caller_context.clone(),
             source_arn: Some(stack_arn.into()),

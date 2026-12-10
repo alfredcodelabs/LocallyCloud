@@ -7,7 +7,7 @@ use http::{HeaderMap, Method, Uri};
 use super::identity::CallerIdentity;
 use super::RequestIdentity;
 
-pub const AUTHORIZATION_EVALUATOR_VERSION: u16 = 1;
+pub const AUTHORIZATION_EVALUATOR_VERSION: u16 = 2;
 
 /// Secret material is returned only to Core's request verifier, never to a service handler.
 #[derive(Clone)]
@@ -74,6 +74,10 @@ pub struct ResourcePolicyEvaluationRequest {
 /// Authorization for a service to use one IAM role for one concrete operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRoleAuthorizationRequest {
+    /// Region of the downstream AWS request, supplied by the native adapter.
+    /// None is reserved for trust-only checks without a downstream request.
+    /// Never inherit the operator's region from caller_context.
+    pub execution_region: Option<String>,
     /// Only Core-attested delegation may identify an operator without signing credentials.
     pub delegated_caller: Option<CallerIdentity>,
     /// Verified operator context used for PassRole, never inherited by service execution.
@@ -266,6 +270,14 @@ pub trait AuthorizationEvaluator: Send + Sync {
     fn validate_resource_policy(&self, _document: &str) -> Result<(), ResourcePolicyError> {
         Err(ResourcePolicyError::Unsupported(
             "resource policies unavailable".into(),
+        ))
+    }
+
+    /// Parse SCP syntax with the same engine that will enforce the document.
+    /// Organizations calls this before committing policy content.
+    fn validate_service_control_policy(&self, _document: &str) -> Result<(), ResourcePolicyError> {
+        Err(ResourcePolicyError::Unsupported(
+            "service control policies unavailable".into(),
         ))
     }
 

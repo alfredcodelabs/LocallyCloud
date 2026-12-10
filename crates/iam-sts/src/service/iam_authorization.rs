@@ -325,14 +325,8 @@ impl IamStsState {
         action: &str,
         query: &QueryRequest,
     ) -> Result<(), IamStsError> {
-        if action == "CreateRole"
-            && query
-                .get("Path")
-                .is_some_and(|p| p.starts_with("/aws-service-role/"))
-        {
-            return Err(IamStsError::AccessDenied(
-                "Use CreateServiceLinkedRole for the reserved service-linked-role path".into(),
-            ));
+        if action == "CreateRole" {
+            crate::service_linked::custom_role_path(query.get("Path").unwrap_or("/"))?;
         }
         let target = self.iam_target(&request.account_id, action, query)?;
         let mut context =
