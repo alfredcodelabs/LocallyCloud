@@ -87,7 +87,7 @@ pub struct CfnHandler {
     registry: Weak<ServiceRegistry>,
     caller_access_key: Option<String>,
     response_endpoint: String,
-    permissive_s3_sources: Option<Arc<locallycloud_s3::S3CredentialSources>>,
+    permissive_s3_sources: Arc<locallycloud_s3::S3CredentialSources>,
     execution_role: Option<String>,
     source_stack_arn: Option<String>,
     caller_context: BTreeMap<String, Vec<String>>,
@@ -104,8 +104,8 @@ impl CfnHandler {
             source_stack_arn: None,
             caller_context: BTreeMap::new(),
             delegated_caller: None,
-            permissive_s3_sources: None,
-            response_endpoint: "http://127.0.0.1:4566".into(),
+            permissive_s3_sources: Default::default(),
+            response_endpoint: crate::config::DEFAULT_RESPONSE_ENDPOINT.into(),
         }
     }
 
@@ -3018,7 +3018,7 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     state: Arc<locallycloud_state::StateDb>,
 ) -> Result<(), String> {
-    register_with_state_and_endpoint(registry, state, "http://127.0.0.1:4566")
+    register_with_state_and_endpoint(registry, state, crate::config::DEFAULT_RESPONSE_ENDPOINT)
 }
 
 /// Register with the same endpoint advertised to compute guests.
@@ -3041,9 +3041,7 @@ pub fn register_with_state_and_endpoint_config(
     response_endpoint: &str,
     config: crate::CloudFormationConfig,
 ) -> Result<(), String> {
-    let sources = Arc::new(locallycloud_s3::S3CredentialSources::from_lookup(
-        &|name| std::env::var_os(name),
-    )?);
+    let sources = Arc::new(locallycloud_s3::S3CredentialSources::default());
     register_with_state_endpoint_config_and_s3_sources(
         registry,
         state,
@@ -3076,7 +3074,7 @@ pub fn register_with_state_endpoint_config_and_s3_sources(
             source_stack_arn: None,
             caller_context: BTreeMap::new(),
             delegated_caller: None,
-            permissive_s3_sources: Some(sources),
+            permissive_s3_sources: sources,
             response_endpoint: response_endpoint.into(),
         }),
     );
@@ -4206,7 +4204,7 @@ mod tests {
             source_stack_arn: None,
             caller_context: BTreeMap::new(),
             delegated_caller: None,
-            permissive_s3_sources: None,
+            permissive_s3_sources: Default::default(),
             response_endpoint: "http://127.0.0.1:4566".into(),
         };
         let region = "us-east-1";
@@ -4398,7 +4396,7 @@ mod tests {
                 source_stack_arn: None,
                 caller_context: BTreeMap::new(),
                 delegated_caller: None,
-                permissive_s3_sources: None,
+                permissive_s3_sources: Default::default(),
                 response_endpoint: "http://127.0.0.1:4566".into(),
             };
             (registry, handler)
@@ -6471,7 +6469,7 @@ mod interrupted_progress_tests {
             source_stack_arn: None,
             caller_context: BTreeMap::new(),
             delegated_caller: None,
-            permissive_s3_sources: None,
+            permissive_s3_sources: Default::default(),
             response_endpoint: "http://127.0.0.1:4566".into(),
         }
     }

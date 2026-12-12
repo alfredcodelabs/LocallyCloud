@@ -92,7 +92,7 @@ impl NativeHandler for Provider {
                     })
                     .unwrap();
                 assert!(
-                    locallycloud_s3::presign::validate_url_with_sources(&callback, &sources)
+                    locallycloud_s3::presign::validate_url(&callback, &sources)
                         .await
                         .is_ok(),
                     "custom resource URL must use the expected injected credential generation"
@@ -266,7 +266,7 @@ async fn public_stack_operations_presign_with_injected_live_profile_credentials(
     let expected = Arc::new(Mutex::new("first-generation".to_owned()));
     let (_registry, mut handler, requests, _control) =
         fixture_with_callback_secret(Some(expected.clone()));
-    handler.permissive_s3_sources = Some(sources);
+    handler.permissive_s3_sources = sources;
 
     async fn public_operation(
         handler: &CfnHandler,

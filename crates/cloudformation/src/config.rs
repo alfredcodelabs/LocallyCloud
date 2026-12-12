@@ -1,6 +1,8 @@
 //! Local orchestration capacity; AWS error contracts and quotas remain in the service.
 use serde::Deserialize;
 
+pub(crate) const DEFAULT_RESPONSE_ENDPOINT: &str = "http://127.0.0.1:4566";
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CloudFormationConfig {

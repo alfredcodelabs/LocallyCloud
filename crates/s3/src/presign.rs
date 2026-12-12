@@ -6,16 +6,16 @@ use base64::Engine;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use locallycloud_core::handler::ServiceRequest;
+use locallycloud_core::integration::{authorization::SigningCredentials, sigv4};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
-use time::{OffsetDateTime, PrimitiveDateTime};
+use time::OffsetDateTime;
 
 use crate::error::S3Error;
 use crate::S3CredentialSources;
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
-const MAX_EXPIRES: i64 = 604_800;
 
 pub struct PostUpload {
     pub key: String,
@@ -56,59 +56,21 @@ pub fn presign_put(
     secret: &str,
     expires: u32,
 ) -> Result<String, String> {
-    let uri: http::Uri = endpoint.parse().map_err(|_| "Invalid S3 endpoint")?;
-    if !matches!(uri.scheme_str(), Some("http" | "https"))
-        || !matches!(uri.path(), "" | "/")
-        || uri.query().is_some()
-        || !(1..=604_800).contains(&expires)
-    {
-        return Err("Invalid S3 endpoint or presign expiry".into());
-    }
-    let host = uri.authority().ok_or("S3 endpoint has no authority")?;
-    let format =
-        time::format_description::parse_borrowed::<2>("[year][month][day]T[hour][minute][second]Z")
-            .map_err(|_| "Invalid date format")?;
-    let date = OffsetDateTime::now_utc()
-        .format(&format)
-        .map_err(|_| "Invalid date")?;
-    let short_date = date.get(..8).ok_or("Invalid date")?;
-    let scope = format!("{short_date}/{region}/s3/aws4_request");
-    let credential = format!("{access_key}/{scope}");
-    let query = format!(
-        "X-Amz-Algorithm={ALGORITHM}&X-Amz-Credential={}&X-Amz-Date={date}&X-Amz-Expires={expires}&X-Amz-SignedHeaders=host",
-        uri_encode(credential.as_bytes(), false)
-    );
-    let canonical = format!(
-        "PUT\n{}\n{}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD",
-        canonical_uri(path),
-        canonical_query(&raw_query_pairs(&query))
-    );
-    let string_to_sign = format!(
-        "{ALGORITHM}\n{date}\n{scope}\n{}",
-        hex(&Sha256::digest(canonical.as_bytes()))
-    );
-    let signature = hex(&hmac_sha256(
-        &signing_key(secret, short_date, region, "s3"),
-        string_to_sign.as_bytes(),
-    ));
-    Ok(format!(
-        "{}{path}?{query}&X-Amz-Signature={signature}",
-        endpoint.trim_end_matches('/')
-    ))
+    sigv4::presign_s3_put(
+        endpoint,
+        path,
+        region,
+        access_key,
+        &SigningCredentials {
+            secret_access_key: secret.into(),
+            session_token: None,
+        },
+        expires,
+    )
+    .ok_or_else(|| "Invalid S3 endpoint, object path or presign expiry".into())
 }
 
-/// Standalone helper; server callers inject shared startup sources instead.
 pub async fn presign_local_put(
-    endpoint: &str,
-    path: &str,
-    region: &str,
-    expires: u32,
-) -> Result<String, String> {
-    let sources = S3CredentialSources::from_lookup(&|name| std::env::var_os(name))?;
-    presign_local_put_with_sources(endpoint, path, region, expires, &sources).await
-}
-
-pub async fn presign_local_put_with_sources(
     endpoint: &str,
     path: &str,
     region: &str,
@@ -123,14 +85,7 @@ pub async fn presign_local_put_with_sources(
     presign_put(endpoint, path, region, key, &secret, expires)
 }
 
-/// Standalone helper; native handlers inject shared startup sources instead.
-pub async fn validate_url(req: &ServiceRequest) -> Result<(), S3Error> {
-    let sources = S3CredentialSources::from_lookup(&|name| std::env::var_os(name))
-        .map_err(|_| S3Error::AccessDenied)?;
-    validate_url_with_sources(req, &sources).await
-}
-
-pub async fn validate_url_with_sources(
+pub async fn validate_url(
     req: &ServiceRequest,
     sources: &S3CredentialSources,
 ) -> Result<(), S3Error> {
@@ -143,77 +98,37 @@ pub async fn validate_url_with_sources(
     if required("X-Amz-Algorithm")? != ALGORITHM {
         return Err(S3Error::AccessDenied);
     }
-    let credential = required("X-Amz-Credential")?;
-    let scope = parse_scope(&credential)?;
-    if scope.service != "s3" || scope.terminal != "aws4_request" {
-        return Err(S3Error::AccessDenied);
-    }
-    let date = required("X-Amz-Date")?;
-    if !date.starts_with(&scope.date) {
-        return Err(S3Error::AccessDenied);
-    }
+    let access_key = sigv4::query_access_key(&req.uri).ok_or(S3Error::AccessDenied)?;
     let expires = required("X-Amz-Expires")?
         .parse::<i64>()
         .map_err(|_| S3Error::AuthorizationQueryParametersError)?;
-    if !(1..=MAX_EXPIRES).contains(&expires) {
+    if !(1..=i64::from(sigv4::MAX_PRESIGN_EXPIRES)).contains(&expires) {
         return Err(S3Error::AuthorizationQueryParametersError);
     }
-    let signed_at = parse_amz_date(&date)?;
-    let now = OffsetDateTime::now_utc();
-    if now > signed_at + time::Duration::seconds(expires) {
-        return Err(S3Error::AccessDenied);
-    }
-    if signed_at - now > time::Duration::minutes(15) {
-        return Err(S3Error::AccessDenied);
-    }
-
-    let signed_headers = required("X-Amz-SignedHeaders")?;
-    let canonical_headers = canonical_headers(&req.headers, &signed_headers)?;
-    let canonical_query = canonical_query(&pairs);
-    let payload_hash = req
-        .headers
-        .get("x-amz-content-sha256")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("UNSIGNED-PAYLOAD");
-    let canonical_request = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        req.method.as_str(),
-        canonical_uri(req.uri.path()),
-        canonical_query,
-        canonical_headers,
-        signed_headers,
-        payload_hash
-    );
-    let credential_scope = format!(
-        "{}/{}/{}/{}",
-        scope.date, scope.region, scope.service, scope.terminal
-    );
-    let string_to_sign = format!(
-        "{ALGORITHM}\n{date}\n{credential_scope}\n{}",
-        hex(&Sha256::digest(canonical_request.as_bytes()))
-    );
     let secret = sources
-        .resolve_secret(&scope.access_key)
+        .resolve_secret(&access_key)
         .await
         .ok_or(S3Error::AccessDenied)?;
-    let expected = hex(&hmac_sha256(
-        &signing_key(&secret, &scope.date, &scope.region, &scope.service),
-        string_to_sign.as_bytes(),
-    ));
-    let supplied = required("X-Amz-Signature")?;
-    if !constant_time_eq(expected.as_bytes(), supplied.as_bytes()) {
+    if !sigv4::verify(
+        &req.method,
+        &req.uri,
+        &req.headers,
+        &req.body,
+        &req.region,
+        "s3",
+        |key| {
+            (key == access_key).then(|| SigningCredentials {
+                secret_access_key: secret.to_string(),
+                session_token: None,
+            })
+        },
+    ) {
         return Err(S3Error::AccessDenied);
     }
     Ok(())
 }
 
-pub async fn parse_post(req: &ServiceRequest, bucket: &str) -> Result<PostUpload, S3Error> {
-    let sources = S3CredentialSources::from_lookup(&|name| std::env::var_os(name))
-        .map_err(|_| S3Error::AccessDenied)?;
-    parse_post_with_sources(req, bucket, &sources).await
-}
-
-pub async fn parse_post_with_sources(
+pub async fn parse_post(
     req: &ServiceRequest,
     bucket: &str,
     sources: &S3CredentialSources,
@@ -551,6 +466,7 @@ fn query_value(pairs: &[(Vec<u8>, Vec<u8>)], name: &str) -> Option<Vec<u8>> {
     values.next().is_none().then_some(first)
 }
 
+#[cfg(test)]
 fn canonical_query(pairs: &[(Vec<u8>, Vec<u8>)]) -> String {
     let mut encoded: Vec<(String, String)> = pairs
         .iter()
@@ -565,51 +481,10 @@ fn canonical_query(pairs: &[(Vec<u8>, Vec<u8>)]) -> String {
         .join("&")
 }
 
+#[cfg(test)]
 fn canonical_uri(path: &str) -> String {
     let path = if path.is_empty() { "/" } else { path };
     uri_encode(&percent_decode(path.as_bytes()), true)
-}
-
-fn canonical_headers(headers: &HeaderMap, signed: &str) -> Result<String, S3Error> {
-    let names: Vec<&str> = signed.split(';').collect();
-    if names.is_empty()
-        || names.iter().any(|name| {
-            name.is_empty()
-                || *name != name.to_ascii_lowercase()
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
-        })
-        || names.windows(2).any(|pair| pair[0] >= pair[1])
-    {
-        return Err(S3Error::AccessDenied);
-    }
-    let mut canonical = String::new();
-    for name in names {
-        let values = headers.get_all(name);
-        let mut found = false;
-        let mut joined = String::new();
-        for value in values {
-            let value = value.to_str().map_err(|_| S3Error::AccessDenied)?;
-            if found {
-                joined.push(',');
-            }
-            joined.push_str(&collapse_whitespace(value));
-            found = true;
-        }
-        if !found {
-            return Err(S3Error::AccessDenied);
-        }
-        canonical.push_str(name);
-        canonical.push(':');
-        canonical.push_str(&joined);
-        canonical.push('\n');
-    }
-    Ok(canonical)
-}
-
-fn collapse_whitespace(value: &str) -> String {
-    value.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn percent_decode(value: &[u8]) -> Vec<u8> {
@@ -662,15 +537,6 @@ fn parse_scope(credential: &str) -> Result<Scope, S3Error> {
         service: parts[3].to_string(),
         terminal: parts[4].to_string(),
     })
-}
-
-fn parse_amz_date(value: &str) -> Result<OffsetDateTime, S3Error> {
-    let format =
-        time::format_description::parse_borrowed::<2>("[year][month][day]T[hour][minute][second]Z")
-            .map_err(|_| S3Error::AccessDenied)?;
-    PrimitiveDateTime::parse(value, &format)
-        .map(PrimitiveDateTime::assume_utc)
-        .map_err(|_| S3Error::AccessDenied)
 }
 
 fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> [u8; 32] {
@@ -795,6 +661,24 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn put_presign_rejects_paths_that_cannot_form_a_single_object_url() {
+        for path in ["relative", "/bucket/key?injected=query"] {
+            assert!(
+                presign_put(
+                    "http://localhost:4599",
+                    path,
+                    "us-east-2",
+                    "locallycloud",
+                    "test",
+                    60
+                )
+                .is_err(),
+                "Presigning must reject a path that is not an absolute object path: {path}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn explicit_put_presign_round_trip_and_method_binding() {
         let url = presign_put(
@@ -814,10 +698,13 @@ mod tests {
             headers,
             Bytes::from_static(b"response"),
         );
-        assert!(validate_url(&put).await.is_ok());
+        put.region = "us-east-2".into();
+        assert!(validate_url(&put, &S3CredentialSources::default())
+            .await
+            .is_ok());
         put.method = Method::GET;
         assert!(matches!(
-            validate_url(&put).await,
+            validate_url(&put, &S3CredentialSources::default()).await,
             Err(S3Error::AccessDenied)
         ));
     }
@@ -832,7 +719,9 @@ mod tests {
             headers.clone(),
             Bytes::new(),
         );
-        assert!(validate_url(&valid).await.is_ok());
+        assert!(validate_url(&valid, &S3CredentialSources::default())
+            .await
+            .is_ok());
 
         let tampered = request(
             Method::GET,
@@ -855,7 +744,7 @@ mod tests {
             Bytes::new(),
         );
         assert!(matches!(
-            validate_url(&tampered).await,
+            validate_url(&tampered, &S3CredentialSources::default()).await,
             Err(S3Error::AccessDenied)
         ));
     }
@@ -913,9 +802,13 @@ mod tests {
 
     #[tokio::test]
     async fn presigned_post_validates_policy_and_filename() {
-        let upload = parse_post(&signed_post_request("test", "test"), "bucket")
-            .await
-            .unwrap();
+        let upload = parse_post(
+            &signed_post_request("test", "test"),
+            "bucket",
+            &S3CredentialSources::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(upload.key, "uploads/note.txt");
         assert_eq!(upload.body, "hello");
         assert_eq!(upload.headers.get("content-type").unwrap(), "text/plain");
@@ -940,24 +833,20 @@ mod tests {
         })
         .unwrap();
         let old = signed_post_request("KEY", "old");
-        assert!(parse_post_with_sources(&old, "bucket", &sources)
-            .await
-            .is_ok());
+        assert!(parse_post(&old, "bucket", &sources).await.is_ok());
         tokio::fs::write(&replacement, profile("new"))
             .await
             .unwrap();
         tokio::fs::rename(&replacement, &path).await.unwrap();
         assert!(matches!(
-            parse_post_with_sources(&old, "bucket", &sources).await,
+            parse_post(&old, "bucket", &sources).await,
             Err(S3Error::AccessDenied)
         ));
         let new = signed_post_request("KEY", "new");
-        assert!(parse_post_with_sources(&new, "bucket", &sources)
-            .await
-            .is_ok());
+        assert!(parse_post(&new, "bucket", &sources).await.is_ok());
         tokio::fs::write(&path, "malformed").await.unwrap();
         assert!(matches!(
-            parse_post_with_sources(&new, "bucket", &sources).await,
+            parse_post(&new, "bucket", &sources).await,
             Err(S3Error::AccessDenied)
         ));
     }

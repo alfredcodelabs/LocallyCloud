@@ -660,12 +660,12 @@ proptest! {
         let path = format!("/bucket/{key}");
         let valid = signed_request(method.clone(), &path, expires);
         prop_assert!(locallycloud_s3::presign::is_presigned_url(&valid));
-        prop_assert!(locallycloud_s3::presign::validate_url(&valid).await.is_ok());
+        prop_assert!(locallycloud_s3::presign::validate_url(&valid, &locallycloud_s3::S3CredentialSources::default()).await.is_ok());
         let mut tampered = valid.clone();
         tampered.uri = format!("/bucket/{key}x?{}", valid.uri.query().expect("signed query"))
             .parse()
             .expect("tampered URI");
-        let error = locallycloud_s3::presign::validate_url(&tampered).await.expect_err("tamper must fail");
+        let error = locallycloud_s3::presign::validate_url(&tampered, &locallycloud_s3::S3CredentialSources::default()).await.expect_err("tamper must fail");
         prop_assert_eq!(error.http_status(), 403);
         Ok(())
         })?;

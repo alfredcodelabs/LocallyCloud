@@ -13,6 +13,8 @@ use locallycloud_core::{
 };
 const HEALTH_RESPONSE_LIMIT: usize = 64 * 1024;
 const MAX_ENDPOINT_ID: usize = 50;
+const MAX_HEALTH_CHECK_ID_LENGTH: usize = 64;
+const MAX_HEALTH_RESPONSE_DEPTH: usize = 32;
 
 pub(super) async fn health(
     registry: &Weak<ServiceRegistry>,
@@ -24,7 +26,7 @@ pub(super) async fn health(
         .strip_prefix("arn:aws:route53:::healthcheck/")
         .filter(|id| {
             !id.is_empty()
-                && id.len() <= 64
+                && id.len() <= MAX_HEALTH_CHECK_ID_LENGTH
                 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
         .ok_or_else(|| validation("HealthCheck must be a Route 53 health-check ARN"))?;
@@ -74,7 +76,7 @@ pub(super) async fn health(
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(element)) => {
                 depth += 1;
-                if depth > 32 {
+                if depth > MAX_HEALTH_RESPONSE_DEPTH {
                     return Err(validation("Invalid health response"));
                 }
                 in_status = element.local_name().as_ref() == "Status";

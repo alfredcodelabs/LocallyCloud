@@ -66,15 +66,12 @@ pub struct SnsStore {
     uncommitted: StdMutex<BTreeSet<Key>>,
 }
 
-/// Public endpoint used in confirmation and unsubscribe links when none is configured.
-const DEFAULT_PUBLIC_ENDPOINT: &str = "http://localhost:4566";
-
 impl SnsStore {
     /// Base URL of links that subscribers follow back to this emulator.
     pub(crate) fn public_endpoint(&self) -> &str {
         self.confirmation_endpoint
             .as_deref()
-            .unwrap_or(DEFAULT_PUBLIC_ENDPOINT)
+            .unwrap_or(crate::config::DEFAULT_PUBLIC_ENDPOINT)
     }
 }
 

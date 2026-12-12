@@ -565,7 +565,6 @@ pub struct Executor {
     registry: Weak<ServiceRegistry>,
     /// Aggregates vended `AWS/Lambda` metrics; flushed lazily to Monitoring.
     metrics: LambdaMetrics,
-    install_host_runtime: bool,
     runtime_packs: Option<Arc<crate::runtime_pack::RuntimePacks>>,
     environment_runtime_packs: DashMap<String, Arc<crate::runtime_pack::RuntimePack>>,
     /// Unpacked container images of Image package functions, by manifest digest.
@@ -944,7 +943,6 @@ impl Executor {
             destination_router: None,
             registry: Weak::new(),
             metrics: LambdaMetrics::new(Weak::new()),
-            install_host_runtime: false,
             log_state: DashMap::new(),
             owned_envs: DashMap::new(),
             environment_functions: DashMap::new(),
@@ -1039,17 +1037,9 @@ impl Executor {
         self
     }
 
-    /// Install a host-provided managed runtime into OCI rootfses. In-process test backends do
-    /// not need this payload and leave the option disabled.
-    pub fn with_host_managed_runtime(mut self) -> Self {
-        self.install_host_runtime = true;
-        self
-    }
-
     /// Official filesystems are imported explicitly; invocation never downloads artifacts.
     pub fn with_official_runtime_packs(mut self, directory: PathBuf) -> Self {
         self.runtime_packs = Some(Arc::new(crate::runtime_pack::RuntimePacks::new(directory)));
-        self.install_host_runtime = false;
         self
     }
 
@@ -2333,19 +2323,6 @@ impl Executor {
         };
         // Official runtime packs and container images run the same isolated guest launch.
         let official = pack.is_some() || image_process.is_some();
-        if self.install_host_runtime && image_process.is_none() {
-            let cache_root = self.rootfs_root.with_file_name("runtime-cache");
-            if let Err(error) = crate::rootfs::install_managed_runtime_with_cache(
-                &rootfs.path,
-                func.runtime.as_deref(),
-                &cache_root,
-            )
-            .await
-            {
-                self.cleanup_owned_rootfs(&env_key);
-                return Err(error.to_string());
-            }
-        }
 
         let vpc_launch = if let Some(vpc) = &func.vpc_config {
             let prepared = (|| -> Result<_, String> {

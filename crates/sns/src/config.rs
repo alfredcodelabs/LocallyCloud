@@ -2,6 +2,8 @@
 use serde::Deserialize;
 use std::ffi::OsString;
 
+pub(crate) const DEFAULT_PUBLIC_ENDPOINT: &str = "http://localhost:4566";
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SnsConfig {

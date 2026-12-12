@@ -610,8 +610,8 @@ impl AccountStore {
         use dashmap::mapref::entry::Entry;
         match self.buckets.entry(name.to_string()) {
             Entry::Occupied(slot) if slot.get().0 == account => {
-                if region == "us-east-1"
-                    && slot.get().1.region == "us-east-1"
+                if region == crate::endpoint::LEGACY_GLOBAL_REGION
+                    && slot.get().1.region == crate::endpoint::LEGACY_GLOBAL_REGION
                     && !name.ends_with("-an")
                 {
                     Ok(())

@@ -1500,7 +1500,7 @@ impl S3Handler {
                 return Err(S3Error::AccessDenied);
             }
             if !Self::strict_external(req) {
-                presign::validate_url_with_sources(req, &self.credential_sources).await?;
+                presign::validate_url(req, &self.credential_sources).await?;
             }
         }
 
@@ -1912,8 +1912,7 @@ impl S3Handler {
                         })
                     }) =>
             {
-                let upload =
-                    presign::parse_post_with_sources(req, b, &self.credential_sources).await?;
+                let upload = presign::parse_post(req, b, &self.credential_sources).await?;
                 self.authorize_object_write(req, b, &upload.key).await?;
                 self.run_mutation(req, storage_account, async {
                     let mut result = ops::put_object_with_event(
@@ -2465,7 +2464,7 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     state: Arc<StateDb>,
 ) -> Result<Arc<S3Handler>, String> {
-    register_with_state_and_endpoint(registry, state, "https://aws.localhost:4566")
+    register_with_state_and_endpoint(registry, state, crate::config::DEFAULT_ENDPOINT)
 }
 
 pub fn register_with_state_and_endpoint(
@@ -2482,9 +2481,7 @@ pub fn register_with_state_endpoint_and_config(
     endpoint: &str,
     config: S3Config,
 ) -> Result<Arc<S3Handler>, String> {
-    let sources = Arc::new(S3CredentialSources::from_lookup(&|name| {
-        std::env::var_os(name)
-    })?);
+    let sources = Arc::new(S3CredentialSources::default());
     register_with_state_endpoint_config_and_sources(registry, state, endpoint, config, sources)
 }
 

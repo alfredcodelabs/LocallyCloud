@@ -706,7 +706,7 @@ pub async fn get_bucket_location(ctx: &Ctx<'_>, name: &str) -> Result<Response, 
     let b = bucket(ctx, name).await?;
     let region = b.read().await.region.clone();
     // us-east-1 is represented as an empty LocationConstraint.
-    let constraint = if region == "us-east-1" {
+    let constraint = if region == crate::endpoint::LEGACY_GLOBAL_REGION {
         String::new()
     } else {
         escape(&region)

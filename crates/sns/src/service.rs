@@ -305,7 +305,7 @@ pub fn register(registry: &Arc<ServiceRegistry>) -> Result<(), crate::persistenc
     register_with_config_and_endpoint(
         registry,
         crate::SnsConfig::default(),
-        "http://localhost:4566",
+        crate::config::DEFAULT_PUBLIC_ENDPOINT,
         &[],
     )
 }
@@ -335,7 +335,7 @@ pub fn register_with_state(
         registry,
         state,
         crate::SnsConfig::default(),
-        "http://localhost:4566",
+        crate::config::DEFAULT_PUBLIC_ENDPOINT,
         &[],
     )
 }

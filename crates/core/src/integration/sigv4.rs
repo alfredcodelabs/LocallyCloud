@@ -18,6 +18,9 @@ use super::authorization::SigningCredentials;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Maximum lifetime of an S3 SigV4 query signature (seven days).
+pub const MAX_PRESIGN_EXPIRES: u32 = 604_800;
+
 /// Sign local dashboard reads using server-held profile credentials and the verifier's
 /// canonicalization. Secrets and signatures never enter browser responses.
 #[allow(clippy::too_many_arguments)]

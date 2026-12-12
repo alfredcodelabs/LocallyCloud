@@ -157,7 +157,7 @@ pub struct Provisioner {
     source_stack_arn: Option<String>,
     stack_id: Option<String>,
     response_endpoint: String,
-    permissive_s3_sources: Option<std::sync::Arc<locallycloud_s3::S3CredentialSources>>,
+    permissive_s3_sources: std::sync::Arc<locallycloud_s3::S3CredentialSources>,
 }
 
 impl Provisioner {
@@ -170,14 +170,14 @@ impl Provisioner {
             execution_role: None,
             source_stack_arn: None,
             stack_id: None,
-            response_endpoint: "http://127.0.0.1:4566".into(),
-            permissive_s3_sources: None,
+            response_endpoint: crate::config::DEFAULT_RESPONSE_ENDPOINT.into(),
+            permissive_s3_sources: Default::default(),
         }
     }
 
     pub(crate) fn with_s3_sources(
         mut self,
-        sources: Option<std::sync::Arc<locallycloud_s3::S3CredentialSources>>,
+        sources: std::sync::Arc<locallycloud_s3::S3CredentialSources>,
     ) -> Self {
         self.permissive_s3_sources = sources;
         self
@@ -9643,9 +9643,11 @@ fn s3_bucket_headers(props: &Value) -> HeaderMap {
     headers
 }
 
-fn path_host() -> HeaderMap {
+const S3_PATH_STYLE_HOST: &str = "localhost";
+
+pub(crate) fn path_host() -> HeaderMap {
     let mut h = HeaderMap::new();
-    h.insert("host", HeaderValue::from_static("localhost:4566"));
+    h.insert("host", HeaderValue::from_static(S3_PATH_STYLE_HOST));
     h
 }
 

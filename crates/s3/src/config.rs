@@ -3,6 +3,8 @@ use std::ffi::OsString;
 
 use serde::Deserialize;
 
+pub(crate) const DEFAULT_ENDPOINT: &str = "https://aws.localhost:4566";
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct S3Config {

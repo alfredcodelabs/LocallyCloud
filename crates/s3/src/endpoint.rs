@@ -4,7 +4,7 @@ use crate::addr::Shape;
 use crate::error::S3Error;
 
 const LEGACY_GLOBAL_HOST: &str = "s3.amazonaws.com";
-const LEGACY_GLOBAL_REGION: &str = "us-east-1";
+pub(crate) const LEGACY_GLOBAL_REGION: &str = "us-east-1";
 const MAX_REGION_LENGTH: usize = 32;
 
 pub(crate) fn create_location(body: &[u8]) -> Result<Option<String>, S3Error> {

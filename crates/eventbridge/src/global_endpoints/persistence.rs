@@ -4,6 +4,7 @@ use locallycloud_state::StateDb;
 use rusqlite::{params, Connection};
 use std::{collections::BTreeMap, sync::Mutex};
 type Key = (String, String, String);
+const MAX_PAGINATION_TOKEN_BYTES: usize = 2048;
 #[derive(Clone, Copy)]
 pub(crate) enum WriteMode {
     Create,
@@ -187,7 +188,7 @@ impl Store {
         let binding = json!([account, region, prefix, max]);
         let marker = match body.get("NextToken") {
             None => None,
-            Some(Value::String(token)) if token.len() <= 2048 => {
+            Some(Value::String(token)) if token.len() <= MAX_PAGINATION_TOKEN_BYTES => {
                 let bytes = URL_SAFE_NO_PAD
                     .decode(token)
                     .map_err(|_| EventsError::InvalidToken("Invalid pagination token".into()))?;

@@ -371,10 +371,14 @@ async fn mutate(
         | Operation::GetRoutes
         | Operation::SubmitRoutes => return Err(S3Error::InternalError),
     };
-    if action == AsyncAction::Create {
-        public_access_block(details)?;
-        validate_members(details, ctx.account)?;
-    }
+    let creation = if action == AsyncAction::Create {
+        Some((
+            public_access_block(details)?,
+            parse_members(details, ctx.account)?,
+        ))
+    } else {
+        None
+    };
     if action == AsyncAction::PutPolicy {
         xml::text(details, "Policy")?;
     }
@@ -388,35 +392,37 @@ async fn mutate(
     }
     let mut change = Change::Keep;
     let result = match action {
-        AsyncAction::Create => match ctx.store.get(ctx.account, name) {
-            Ok(_) => OperationResult::Failed(AsyncFailure::AlreadyOwned),
-            Err(S3Error::NoSuchMultiRegionAccessPoint) => {
-                let block = public_access_block(details)?;
-                match members(ctx.buckets, ctx.account, details).await? {
-                    Ok(members) => {
-                        let regions = members.iter().map(|m| m.region.clone()).collect();
-                        change = Change::Put(AccessPoint {
-                            account: ctx.account.into(),
-                            name: name.into(),
-                            alias: format!(
-                                "{}.mrap",
-                                random_id()?
-                                    .chars()
-                                    .take(ALIAS_ID_LENGTH)
-                                    .collect::<String>()
-                            ),
-                            created_at: now()?,
-                            public_access_block: block,
-                            members,
-                            policy: None,
-                        });
-                        OperationResult::Succeeded { regions }
+        AsyncAction::Create => {
+            let (block, requested) = creation.ok_or(S3Error::InternalError)?;
+            match ctx.store.get(ctx.account, name) {
+                Ok(_) => OperationResult::Failed(AsyncFailure::AlreadyOwned),
+                Err(S3Error::NoSuchMultiRegionAccessPoint) => {
+                    match resolve_members(ctx.buckets, ctx.account, &requested).await? {
+                        Ok(members) => {
+                            let regions = members.iter().map(|m| m.region.clone()).collect();
+                            change = Change::Put(AccessPoint {
+                                account: ctx.account.into(),
+                                name: name.into(),
+                                alias: format!(
+                                    "{}.mrap",
+                                    random_id()?
+                                        .chars()
+                                        .take(ALIAS_ID_LENGTH)
+                                        .collect::<String>()
+                                ),
+                                created_at: now()?,
+                                public_access_block: block,
+                                members,
+                                policy: None,
+                            });
+                            OperationResult::Succeeded { regions }
+                        }
+                        Err(error) => OperationResult::Failed(error),
                     }
-                    Err(error) => OperationResult::Failed(error),
                 }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
-        },
+        }
         AsyncAction::Delete => match ctx.store.get(ctx.account, name) {
             Ok(point) => {
                 let regions = point.members.iter().map(|m| m.region.clone()).collect();
@@ -507,19 +513,21 @@ fn public_access_block(details: &XmlNode) -> Result<PublicAccessBlock, S3Error> 
     })
 }
 
-fn validate_members(details: &XmlNode, account: &str) -> Result<(), S3Error> {
+fn parse_members(details: &XmlNode, account: &str) -> Result<Vec<String>, S3Error> {
     let regions = xml::child(details, "Regions")?;
     if !(1..=MAX_MEMBERS).contains(&regions.children.len()) || !regions.text.trim().is_empty() {
         return Err(S3Error::InvalidRequest(format!(
             "MRAP requires 1..={MAX_MEMBERS} regional buckets"
         )));
     }
+    let mut members = Vec::with_capacity(regions.children.len());
     for node in &regions.children {
         if node.name != "Region" {
             return Err(S3Error::MalformedXML);
         }
         xml::only(node, &["Bucket", "BucketAccountId"])?;
-        crate::addr::validate_bucket_name(xml::text(node, "Bucket")?)?;
+        let bucket = xml::text(node, "Bucket")?;
+        crate::addr::validate_bucket_name(bucket)?;
         if xml::optional(node, "BucketAccountId")?.is_some_and(|account| {
             account.len() != ACCOUNT_ID_LENGTH || !account.bytes().all(|c| c.is_ascii_digit())
         }) {
@@ -530,36 +538,22 @@ fn validate_members(details: &XmlNode, account: &str) -> Result<(), S3Error> {
                 "MRAP BucketAccountId for an external account is unsupported".into(),
             ));
         }
+        members.push(bucket.into());
     }
-    Ok(())
+    Ok(members)
 }
 
-async fn members(
+async fn resolve_members(
     buckets: &AccountStore,
     account: &str,
-    details: &XmlNode,
+    requested: &[String],
 ) -> Result<Result<Vec<Member>, AsyncFailure>, S3Error> {
-    let regions = xml::child(details, "Regions")?;
-    if !(1..=MAX_MEMBERS).contains(&regions.children.len()) || !regions.text.trim().is_empty() {
-        return Err(S3Error::InvalidRequest(format!(
-            "Native MRAP requires 1..={MAX_MEMBERS} regional buckets"
-        )));
-    }
     let mut members = Vec::new();
     let mut names = BTreeSet::new();
     let mut locations = BTreeSet::new();
-    for node in &regions.children {
-        if node.name != "Region" {
-            return Err(S3Error::MalformedXML);
-        }
-        xml::only(node, &["Bucket", "BucketAccountId"])?;
-        let name = xml::text(node, "Bucket")?;
-        crate::addr::validate_bucket_name(name)?;
+    for name in requested {
         if !names.insert(name) {
             return Ok(Err(AsyncFailure::SameRegion));
-        }
-        if xml::optional(node, "BucketAccountId")?.is_some_and(|owner| owner != account) {
-            return Ok(Err(AsyncFailure::AccessDenied));
         }
         let Some((owner, bucket)) = buckets.resource_bucket(name) else {
             return Ok(Err(AsyncFailure::NoSuchBucket));
@@ -574,7 +568,7 @@ async fn members(
             return Ok(Err(AsyncFailure::SameRegion));
         }
         members.push(Member {
-            bucket: name.into(),
+            bucket: name.clone(),
             region,
             account: owner,
             active: true,
@@ -756,9 +750,11 @@ fn encode_token(account: &str, maximum: usize, name: &str) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{account}:{maximum}:{name}"))
 }
+const MAX_PAGINATION_TOKEN_BYTES: usize = 1024;
+
 fn decode_token(account: &str, maximum: usize, token: &str) -> Result<String, S3Error> {
     use base64::Engine;
-    if token.len() > 1024 {
+    if token.len() > MAX_PAGINATION_TOKEN_BYTES {
         return Err(S3Error::InvalidRequest("Invalid nextToken".into()));
     }
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD

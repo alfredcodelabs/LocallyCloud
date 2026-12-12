@@ -1748,9 +1748,11 @@ pub fn register_with_state_and_inputs(
 
 /// Compatibility registration for standalone permissive tests.
 pub fn register(registry: &Arc<ServiceRegistry>) {
+    let defaults = locallycloud_core::config::LocallyCloudConfig::resolve(&|_| None)
+        .expect("core configuration defaults are valid");
     register_inner(
         registry,
-        "000000000000",
+        &defaults.account_id,
         None,
         None,
         EnforcementMode::Permissive,
