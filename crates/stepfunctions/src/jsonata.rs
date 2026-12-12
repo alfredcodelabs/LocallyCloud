@@ -32,7 +32,7 @@ pub fn evaluate(expr: &str, vars: &BTreeMap<String, Value>) -> Result<Value, Asl
     let mut ast = jsonata_core::parser::parse(inner(expr))
         .map_err(|error| query_error(error.display_message()))?;
     preserve_empty_state_arrays(&mut ast, vars);
-    preserve_exists_on_variable_paths(&mut ast);
+    preserve_sequence_semantics(&mut ast);
     let mut context = Context::new();
     for (name, value) in vars {
         context.bind(
@@ -224,14 +224,28 @@ fn preserve_empty_state_arrays(node: &mut AstNode, vars: &BTreeMap<String, Value
 /// jsonata-core turns a missing property on a variable path into JSON null.
 /// For `$exists($v.field)`, inspect the parent object directly so missing and
 /// explicit null retain distinct meanings.
-fn preserve_exists_on_variable_paths(node: &mut AstNode) {
+fn preserve_sequence_semantics(node: &mut AstNode) {
     match node {
         AstNode::Function {
             name,
             args,
             is_builtin: true,
+        } if name == "match" => {
+            for arg in args {
+                preserve_sequence_semantics(arg);
+            }
+            *node = AstNode::Function {
+                name: "matchSequence".into(),
+                args: vec![node.clone()],
+                is_builtin: true,
+            };
+        }
+        AstNode::Function {
+            name,
+            args,
+            is_builtin: true,
         } if name == "exists" && args.len() == 1 => {
-            preserve_exists_on_variable_paths(&mut args[0]);
+            preserve_sequence_semantics(&mut args[0]);
             if let AstNode::Path { steps } = &args[0] {
                 if steps.len() >= 2
                     && matches!(
@@ -265,10 +279,10 @@ fn preserve_exists_on_variable_paths(node: &mut AstNode) {
         }
         AstNode::Path { steps } => {
             for step in steps {
-                preserve_exists_on_variable_paths(&mut step.node);
+                preserve_sequence_semantics(&mut step.node);
                 for stage in &mut step.stages {
                     if let Stage::Filter(filter) = stage {
-                        preserve_exists_on_variable_paths(filter);
+                        preserve_sequence_semantics(filter);
                     }
                 }
             }
@@ -278,51 +292,51 @@ fn preserve_exists_on_variable_paths(node: &mut AstNode) {
         | AstNode::ArrayGroup(args)
         | AstNode::Block(args) => {
             for arg in args {
-                preserve_exists_on_variable_paths(arg);
+                preserve_sequence_semantics(arg);
             }
         }
         AstNode::Call { procedure, args } => {
-            preserve_exists_on_variable_paths(procedure);
+            preserve_sequence_semantics(procedure);
             for arg in args {
-                preserve_exists_on_variable_paths(arg);
+                preserve_sequence_semantics(arg);
             }
         }
         AstNode::Object(pairs) => {
             for (key, value) in pairs {
-                preserve_exists_on_variable_paths(key);
-                preserve_exists_on_variable_paths(value);
+                preserve_sequence_semantics(key);
+                preserve_sequence_semantics(value);
             }
         }
         AstNode::Unary { operand, .. }
         | AstNode::Predicate(operand)
-        | AstNode::FunctionApplication(operand) => preserve_exists_on_variable_paths(operand),
+        | AstNode::FunctionApplication(operand) => preserve_sequence_semantics(operand),
         AstNode::Binary { lhs, rhs, .. } => {
-            preserve_exists_on_variable_paths(lhs);
-            preserve_exists_on_variable_paths(rhs);
+            preserve_sequence_semantics(lhs);
+            preserve_sequence_semantics(rhs);
         }
         AstNode::Conditional {
             condition,
             then_branch,
             else_branch,
         } => {
-            preserve_exists_on_variable_paths(condition);
-            preserve_exists_on_variable_paths(then_branch);
+            preserve_sequence_semantics(condition);
+            preserve_sequence_semantics(then_branch);
             if let Some(branch) = else_branch {
-                preserve_exists_on_variable_paths(branch);
+                preserve_sequence_semantics(branch);
             }
         }
-        AstNode::Lambda { body, .. } => preserve_exists_on_variable_paths(body),
+        AstNode::Lambda { body, .. } => preserve_sequence_semantics(body),
         AstNode::ObjectTransform { input, pattern } => {
-            preserve_exists_on_variable_paths(input);
+            preserve_sequence_semantics(input);
             for (key, value) in pattern {
-                preserve_exists_on_variable_paths(key);
-                preserve_exists_on_variable_paths(value);
+                preserve_sequence_semantics(key);
+                preserve_sequence_semantics(value);
             }
         }
         AstNode::Sort { input, terms } => {
-            preserve_exists_on_variable_paths(input);
+            preserve_sequence_semantics(input);
             for (term, _) in terms {
-                preserve_exists_on_variable_paths(term);
+                preserve_sequence_semantics(term);
             }
         }
         AstNode::Transform {
@@ -330,10 +344,10 @@ fn preserve_exists_on_variable_paths(node: &mut AstNode) {
             update,
             delete,
         } => {
-            preserve_exists_on_variable_paths(location);
-            preserve_exists_on_variable_paths(update);
+            preserve_sequence_semantics(location);
+            preserve_sequence_semantics(update);
             if let Some(delete) = delete {
-                preserve_exists_on_variable_paths(delete);
+                preserve_sequence_semantics(delete);
             }
         }
         _ => {}
@@ -391,6 +405,9 @@ pub fn process_for_field(
 fn register_aws_functions(evaluator: &mut Evaluator) -> Result<(), AslError> {
     evaluator.register_fn("hash", hash).map_err(engine_error)?;
     evaluator
+        .register_fn("matchSequence", match_sequence)
+        .map_err(engine_error)?;
+    evaluator
         .register_fn("existsField", exists_field)
         .map_err(engine_error)?;
     evaluator.register_fn("uuid", uuid).map_err(engine_error)?;
@@ -415,6 +432,15 @@ fn register_aws_functions(evaluator: &mut Evaluator) -> Result<(), AslError> {
 /// JSONata `$exists`: true when the argument yields a value, false only for an
 /// empty sequence. The engine's built-in also treats an explicit `null` as absent,
 /// which diverges from JSONata 2.0.6.
+// jsonata-core 2.2.10 returns null for an unmatched $match. Keep its matcher
+// implementation and restore the empty sequence before consumers evaluate it.
+fn match_sequence(args: &[JValue]) -> Result<JValue, EvaluatorError> {
+    Ok(match args.first() {
+        None | Some(JValue::Null) => JValue::Undefined,
+        Some(value) => value.clone(),
+    })
+}
+
 fn exists(args: &[JValue]) -> Result<JValue, EvaluatorError> {
     let present = match args.first() {
         None => false,
@@ -619,6 +645,37 @@ fn query_error(message: impl Into<String>) -> AslError {
 mod range_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unmatched_match_is_an_empty_sequence_and_explicit_null_exists() {
+        let vars = BTreeMap::new();
+        for (expression, expected) in [
+            (
+                r#"{% $exists($match("Presentation", /^presentation c\.a\.$/i)) %}"#,
+                json!(false),
+            ),
+            (
+                r#"{% $count($match("Presentation", /^presentation c\.a\.$/i)) %}"#,
+                json!(0),
+            ),
+            (
+                r#"{% $exists($type($match("Presentation", /^presentation c\.a\.$/i))) %}"#,
+                json!(false),
+            ),
+            (
+                r#"{% $exists($match("presentation c.a.", /^presentation c\.a\.$/i)) %}"#,
+                json!(true),
+            ),
+            ("{% $exists(null) %}", json!(true)),
+            ("{% $count(null) %}", json!(1)),
+        ] {
+            assert_eq!(
+                evaluate(expression, &vars).unwrap(),
+                expected,
+                "{expression}"
+            );
+        }
+    }
 
     #[test]
     fn inclusive_endpoints_and_observed_truncation() {

@@ -159,6 +159,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         | "AWS::EC2::VPCEndpoint"
         | "AWS::Lambda::EventSourceMapping"
         | "AWS::Route53::HostedZone"
+        | "AWS::SNS::TopicPolicy"
         | "AWS::SQS::QueuePolicy" => &["Id"],
         "AWS::EC2::InternetGateway" => &["InternetGatewayId"],
         "AWS::KMS::Key" => &["KeyId"],
@@ -166,6 +167,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::ElasticLoadBalancingV2::LoadBalancer" => &["LoadBalancerArn"],
         "AWS::Logs::LogGroup" => &["LogGroupName"],
         "AWS::Logs::LogStream" => &["LogGroupName,LogStreamName"],
+        "AWS::Logs::SubscriptionFilter" => &["FilterName,LogGroupName"],
         "AWS::Events::EventBus" | "AWS::Kinesis::Stream" | "AWS::Scheduler::Schedule" => &["Name"],
         "AWS::Pipes::Pipe" => &["Name", "Arn"],
         "AWS::Route53::RecordSet" => &["Name,HostedZoneId,Type,SetIdentifier"],
@@ -228,7 +230,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 5, // Authorizer v2, Athena, SSM and both Lambda layer types have public schema coverage below.
+            expected.len() + 7, // Additional resource identifiers have public schema coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -249,6 +251,39 @@ mod tests {
     fn every_native_resource_has_measured_or_schema_identifiers() {
         for kind in crate::provision::SUPPORTED_RESOURCE_TYPES {
             assert!(!resource_identifiers(kind).is_empty(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn sns_policy_and_logs_filter_identifiers_match_public_schemas() {
+        for fixture in [
+            include_str!("../../tests/fixtures/aws-sns-topicpolicy-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-logs-subscriptionfilter-identifiers.json"),
+        ] {
+            let schema: Value = serde_json::from_str(fixture).unwrap();
+            let kind = schema["typeName"].as_str().unwrap();
+            let mut fields = schema["primaryIdentifier"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| {
+                    field
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("/properties/")
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            fields.sort_unstable();
+            let identifiers = fields.join(",");
+            assert_eq!(resource_identifiers(kind), &[identifiers.as_str()]);
+            let template = Template::parse(
+                &serde_json::json!({"Resources":{"Resource":{"Type":kind}}}).to_string(),
+            )
+            .unwrap();
+            assert!(render_template_summary(&template, true).contains(&format!(
+                "<ResourceIdentifiers><member>{identifiers}</member></ResourceIdentifiers>"
+            )));
         }
     }
 

@@ -18,19 +18,27 @@ enum Kind<'a> {
     Symbol(u8),
 }
 
-struct Token<'a> {
-    start: usize,
-    end: usize,
+pub(super) struct Token<'a> {
+    pub(super) start: usize,
+    pub(super) end: usize,
     kind: Kind<'a>,
 }
 
 impl Token<'_> {
-    fn word(&self, expected: &str) -> bool {
+    pub(super) fn word(&self, expected: &str) -> bool {
         matches!(self.kind, Kind::Word(word) if word.eq_ignore_ascii_case(expected))
     }
 
-    fn symbol(&self, expected: u8) -> bool {
+    pub(super) fn symbol(&self, expected: u8) -> bool {
         matches!(self.kind, Kind::Symbol(symbol) if symbol == expected)
+    }
+
+    pub(super) fn string(&self, sql: &str) -> Option<String> {
+        if !matches!(self.kind, Kind::Quoted(b'\'')) {
+            return None;
+        }
+        sql.get(self.start + 1..self.end.checked_sub(1)?)
+            .map(|value| value.replace("''", "'"))
     }
 }
 
@@ -61,7 +69,7 @@ fn identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
 }
 
-fn tokens(sql: &str) -> Result<(Vec<Token<'_>>, bool), AthenaError> {
+pub(super) fn tokens(sql: &str) -> Result<(Vec<Token<'_>>, bool), AthenaError> {
     let bytes = sql.as_bytes();
     let mut result = Vec::new();
     let mut comments = false;

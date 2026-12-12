@@ -20,7 +20,7 @@ use crate::audit::DispatchOutcome;
 use crate::error_mapping::{AwsError, RenderedError};
 use crate::handler::{PrivateApiIngress, ServiceRequest};
 use crate::observability::log_routing_decision;
-use crate::proxy::{forward_to_legacy, LegacyHealth, ProxyConfig};
+use crate::proxy::{forward_to_legacy, LegacyHealth, ProxyConfig, ProxyError};
 use crate::registry::{AwsProtocol, ServiceName, ServiceRegistry};
 use crate::router::{
     cognito_public_region, extract_region_from_credential_scope, resolve_with_endpoint,
@@ -1027,7 +1027,8 @@ impl InternalDispatcher {
                             "legacy backend known unhealthy; fast-failing proxied request"
                         );
                         render(
-                            AwsError::new("BadGateway", "legacy backend is unhealthy", 502)
+                            ProxyError::Unhealthy
+                                .aws_error()
                                 .with_request_id(request_id.to_string())
                                 .render(protocol),
                         )
@@ -1040,13 +1041,10 @@ impl InternalDispatcher {
                                 tracing::warn!(request_id, service = decision.service_name.as_str(), cause = %error,
                                 "legacy backend forwarding failed");
                                 render(
-                                    AwsError::new(
-                                        error.code(),
-                                        error.to_string(),
-                                        error.http_status(),
-                                    )
-                                    .with_request_id(request_id.to_string())
-                                    .render(protocol),
+                                    error
+                                        .aws_error()
+                                        .with_request_id(request_id.to_string())
+                                        .render(protocol),
                                 )
                             }
                         }
@@ -2429,7 +2427,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxied_service_to_dead_backend_returns_502() {
+    async fn proxied_service_to_dead_backend_returns_aws_unsupported_operation() {
         let d = dispatcher("http://127.0.0.1:1");
         let mut headers = HeaderMap::new();
         headers.insert("authorization", auth("sns").parse().unwrap());
@@ -2442,7 +2440,7 @@ mod tests {
                 "rid",
             )
             .await;
-        assert_eq!(resp.status(), 502);
+        assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]
@@ -2470,11 +2468,11 @@ mod tests {
             let d = d.clone();
             handles.push(tokio::spawn(async move {
                 let (headers, expected): (HeaderMap, u16) = match i % 3 {
-                    // proxied to a dead backend -> 502
+                    // unavailable optional fallback -> AWS UnsupportedOperation
                     0 => {
                         let mut h = HeaderMap::new();
                         h.insert("authorization", auth("sns").parse().unwrap());
-                        (h, 502)
+                        (h, 400)
                     }
                     // native handler -> 200
                     1 => {
@@ -2509,7 +2507,7 @@ mod tests {
 
     #[tokio::test]
     async fn unhealthy_backend_fast_fails_without_forwarding() {
-        // Backend is live and would return 200, but health is marked unhealthy → 502.
+        // An unhealthy fallback exposes the native boundary without forwarding.
         let backend = spawn_ok_backend().await;
         let d = dispatcher_with_health(&backend, false);
         let mut headers = HeaderMap::new();
@@ -2525,9 +2523,39 @@ mod tests {
             .await;
         assert_eq!(
             resp.status(),
-            502,
+            400,
             "fast-fail should not forward to the live backend"
         );
+    }
+
+    #[tokio::test]
+    async fn oam_without_available_fallback_has_an_aws_rest_json_error() {
+        let d = dispatcher_with_health("http://127.0.0.1:1", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", auth("oam").parse().unwrap());
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        let response = d
+            .dispatch(
+                &Method::POST,
+                &"/ListLinks".parse().unwrap(),
+                &headers,
+                Bytes::from_static(b"{}"),
+                "oam-repro",
+            )
+            .await;
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.headers()["x-amzn-errortype"],
+            "UnsupportedOperation"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("optional fallback backend is unavailable"));
     }
 
     #[tokio::test]

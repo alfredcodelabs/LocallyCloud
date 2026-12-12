@@ -35,6 +35,9 @@ pub(crate) mod history;
 mod history_tests;
 mod parameters;
 mod sql;
+mod unload;
+#[cfg(test)]
+mod unload_tests;
 pub(crate) mod workgroups;
 pub use duckdb::DuckDbEngine;
 use duckdb::IcebergQueryEngine;
@@ -46,6 +49,7 @@ use sql::{
 pub(crate) const TARGET_PREFIX: &str = "AmazonAthena";
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const SCAN_LIMIT: u64 = 64 * 1024 * 1024;
+const MAX_S3_LIST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const JSON_INPUT_FORMAT: &str = "org.apache.hadoop.mapred.TextInputFormat";
 const JSON_SERDE: &str = "org.openx.data.jsonserde.JsonSerDe";
 const MIN_CLIENT_REQUEST_TOKEN: usize = 32;
@@ -580,7 +584,11 @@ impl AthenaHandler {
         };
         let effective_output_location = S3Location {
             bucket: output.bucket,
-            key: output_key(&output.key, &id),
+            key: if unload::is_unload(&spec.query_string) {
+                unload::manifest_key(&output.key, &id)
+            } else {
+                output_key(&output.key, &id)
+            },
         };
         let record = Arc::new(Mutex::new(QueryRecord {
             lazy_result: false,
@@ -653,7 +661,7 @@ impl AthenaHandler {
         } else {
             json!({ "OutputLocation": record.effective_output_location.uri() })
         };
-        Ok(json!({
+        let mut response = json!({
             "QueryExecution": {
                 "QueryExecutionId": record.id,
                 "Query": record.spec.query_string,
@@ -666,7 +674,15 @@ impl AthenaHandler {
                 "EngineVersion": { "SelectedEngineVersion": record.spec.selected_engine, "EffectiveEngineVersion": record.spec.engine.name() },
                 "ManagedQueryResultsConfiguration": { "Enabled": record.spec.managed_results }
             }
-        }))
+        });
+        if unload::is_unload(&record.spec.query_string) {
+            response["QueryExecution"]["SubstatementType"] = json!("UNLOAD");
+            if record.state == QueryState::Succeeded && !record.spec.managed_results {
+                response["QueryExecution"]["Statistics"]["DataManifestLocation"] =
+                    json!(record.effective_output_location.uri());
+            }
+        }
+        Ok(response)
     }
 
     fn stop_query_execution(
@@ -696,13 +712,7 @@ impl AthenaHandler {
         caller: Option<&AthenaCaller>,
     ) -> Result<Value, AthenaError> {
         match input.query_result_type.as_deref() {
-            None | Some("DATA_ROWS") => {}
-            Some("DATA_MANIFEST") => {
-                return Err(AthenaError::ModeledInvalidRequest {
-                    message: format!("Manifest files are only available for INSERT, CTAS (CREATE TABLE AS SELECT), and UNLOAD queries. query {} does not generate a manifest file.", input.query_execution_id),
-                    code: "RESULT_NOT_FOUND",
-                });
-            }
+            None | Some("DATA_ROWS" | "DATA_MANIFEST") => {}
             Some(_) => {
                 return Err(AthenaError::ModeledInvalidRequest {
                     message: "1 validation error detected: Value at 'queryResultType' failed to satisfy constraint: Member must satisfy enum value set: [DATA_MANIFEST, DATA_ROWS]".into(),
@@ -727,6 +737,22 @@ impl AthenaHandler {
             &request.region,
             &input.query_execution_id,
         )?;
+        let manifest = input.query_result_type.as_deref() == Some("DATA_MANIFEST");
+        let is_unload = {
+            let query = record.lock().map_err(|_| AthenaError::Internal)?;
+            unload::is_unload(&query.spec.query_string)
+        };
+        if manifest && !is_unload {
+            return Err(AthenaError::ModeledInvalidRequest {
+                message: format!("Manifest files are only available for INSERT, CTAS (CREATE TABLE AS SELECT), and UNLOAD queries. query {} does not generate a manifest file.", input.query_execution_id),
+                code: "RESULT_NOT_FOUND",
+            });
+        }
+        if is_unload && !manifest {
+            return Err(AthenaError::Unsupported(
+                "Native UNLOAD results require QueryResultType DATA_MANIFEST".into(),
+            ));
+        }
         let lazy = {
             let query = record.lock().map_err(|_| AthenaError::Internal)?;
             if query.state == QueryState::Succeeded
@@ -757,7 +783,11 @@ impl AthenaHandler {
             let columns = result.columns.iter().map(ResultColumn::metadata).collect();
             return result_page(
                 &input,
-                &result.rows,
+                if manifest {
+                    result.rows.get(1..).ok_or(AthenaError::Internal)?
+                } else {
+                    &result.rows
+                },
                 columns,
                 &result_token,
                 max_results as usize,
@@ -779,7 +809,11 @@ impl AthenaHandler {
             if record.spec.managed_results {
                 return result_page(
                     &input,
-                    &result.rows,
+                    if manifest {
+                        result.rows.get(1..).ok_or(AthenaError::Internal)?
+                    } else {
+                        &result.rows
+                    },
                     columns,
                     &record.result_token,
                     max_results as usize,
@@ -1473,9 +1507,36 @@ async fn execute_query(
     effective_output_location: &S3Location,
     engine: Option<&dyn IcebergQueryEngine>,
 ) -> Result<(), WorkerFailure> {
-    let (result, scanned) = read_query(registry, scope, caller, record, spec, engine).await?;
+    let unload =
+        unload::parse(&spec.query_string).map_err(|reason| WorkerFailure::failed(reason, 0))?;
+    let is_unload = unload.is_some();
+    let (result, scanned) = match unload {
+        Some(query) => {
+            unload::execute(
+                query,
+                duckdb::QueryAccess {
+                    registry,
+                    scope,
+                    caller,
+                    record,
+                },
+                spec,
+                engine,
+            )
+            .await?
+        }
+        None => read_query(registry, scope, caller, record, spec, engine).await?,
+    };
     ensure_running(record)?;
-    let csv = result.csv();
+    let csv = if is_unload {
+        QueryResult {
+            columns: result.columns.clone(),
+            rows: result.rows.iter().skip(1).cloned().collect(),
+        }
+        .csv()
+    } else {
+        result.csv()
+    };
     if csv.len() > MAX_RESULT_BYTES {
         return Err(WorkerFailure::failed(
             "Query exceeded the 64 MiB result limit",
@@ -2337,6 +2398,12 @@ fn parquet_typed_rows(
                 (&"varchar", ParquetField::Str(value)) => Some(value.clone()),
                 (&"integer", ParquetField::Int(value)) => Some(value.to_string()),
                 (&"boolean", ParquetField::Bool(value)) => Some(value.to_string()),
+                (&"double", ParquetField::Double(value)) if value.is_finite() => {
+                    Some(value.to_string())
+                }
+                (&"float", ParquetField::Float(value)) if value.is_finite() => {
+                    Some(value.to_string())
+                }
                 (&"date", ParquetField::Date(value)) => Some(
                     time::Date::from_julian_day(
                         value.checked_add(2_440_588).ok_or("date out of range")?,
@@ -2481,7 +2548,7 @@ async fn jsonl_count(
     let mut scanned = 0u64;
     for key in keys {
         ensure_running(record)?;
-        if !key.starts_with(&location.key) {
+        if !visible_table_object(&location, &key) {
             continue;
         }
         let body = get_object(registry, scope, caller, &location.bucket, &key, scanned).await?;
@@ -2634,35 +2701,7 @@ fn table_location(table: &GlueTableOutput) -> Result<S3Location, WorkerFailure> 
         .as_ref()
         .and_then(Value::as_object)
         .ok_or_else(|| WorkerFailure::failed("Glue table is missing StorageDescriptor", 0))?;
-    let input_format = descriptor
-        .get("InputFormat")
-        .and_then(Value::as_str)
-        .ok_or_else(|| WorkerFailure::failed("Glue table is missing InputFormat", 0))?;
-    if input_format != JSON_INPUT_FORMAT {
-        return Err(WorkerFailure::failed(
-            format!("Unsupported Glue InputFormat {input_format}"),
-            0,
-        ));
-    }
-    let serde = descriptor
-        .get("SerdeInfo")
-        .and_then(Value::as_object)
-        .and_then(|value| value.get("SerializationLibrary"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            WorkerFailure::failed("Glue table is missing SerdeInfo.SerializationLibrary", 0)
-        })?;
-    if !matches!(
-        serde,
-        JSON_SERDE
-            | "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
-            | "org.apache.hadoop.hive.serde2.OpenCSVSerde"
-    ) {
-        return Err(WorkerFailure::failed(
-            format!("Unsupported Glue serialization library {serde}"),
-            0,
-        ));
-    }
+    flat::format(descriptor)?;
     let location = descriptor
         .get("Location")
         .and_then(Value::as_str)
@@ -2764,6 +2803,17 @@ fn output_key(prefix: &str, query_id: &str) -> String {
     }
 }
 
+// https://docs.aws.amazon.com/athena/latest/ug/other-notable-limitations.html
+fn visible_table_object(location: &S3Location, key: &str) -> bool {
+    let Some(relative) = key.strip_prefix(&location.key) else {
+        return false;
+    };
+    !key.ends_with('/')
+        && !relative
+            .split('/')
+            .any(|name| name.starts_with('_') || name.starts_with('.'))
+}
+
 async fn list_objects(
     registry: &Weak<ServiceRegistry>,
     scope: &Scope,
@@ -2773,41 +2823,8 @@ async fn list_objects(
     let mut keys = Vec::new();
     let mut token: Option<String> = None;
     loop {
-        let mut uri = format!(
-            "/{}?list-type=2&prefix={}",
-            percent_encode(&location.bucket, false),
-            percent_encode(&location.key, false)
-        );
-        if let Some(token) = &token {
-            uri.push_str("&continuation-token=");
-            uri.push_str(&percent_encode(token, false));
-        }
-        let uri: Uri = uri
-            .parse()
-            .map_err(|_| WorkerFailure::failed("S3 list URI is invalid", 0))?;
-        let response = s3_request(
-            registry,
-            scope,
-            caller,
-            "s3:ListBucket",
-            format!("arn:aws:s3:::{}", location.bucket),
-            Method::GET,
-            uri,
-            HeaderMap::new(),
-            Bytes::new(),
-        )
-        .await?;
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .map_err(|_| WorkerFailure::failed("Failed to read S3 ListObjectsV2 response", 0))?;
-        if !status.is_success() {
-            return Err(WorkerFailure::failed(
-                format!("S3 ListObjectsV2 failed with status {status}"),
-                0,
-            ));
-        }
-        let page = parse_list_objects(&body)?;
+        let page =
+            list_objects_page(registry, scope, caller, location, token.as_deref(), None).await?;
         keys.extend(
             page.keys
                 .into_iter()
@@ -2828,6 +2845,68 @@ async fn list_objects(
         token = Some(next);
     }
     Ok(keys)
+}
+
+async fn list_objects_page(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    location: &S3Location,
+    token: Option<&str>,
+    max_keys: Option<usize>,
+) -> Result<ListPage, WorkerFailure> {
+    let mut uri = format!(
+        "/{}?list-type=2&prefix={}",
+        percent_encode(&location.bucket, false),
+        percent_encode(&location.key, false)
+    );
+    if let Some(max_keys) = max_keys {
+        uri.push_str(&format!("&max-keys={max_keys}"));
+    }
+    if let Some(token) = token {
+        uri.push_str("&continuation-token=");
+        uri.push_str(&percent_encode(token, false));
+    }
+    let uri: Uri = uri
+        .parse()
+        .map_err(|_| WorkerFailure::failed("S3 list URI is invalid", 0))?;
+    let response = s3_request(
+        registry,
+        scope,
+        caller,
+        "s3:ListBucket",
+        format!("arn:aws:s3:::{}", location.bucket),
+        Method::GET,
+        uri,
+        HeaderMap::new(),
+        Bytes::new(),
+    )
+    .await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), MAX_S3_LIST_RESPONSE_BYTES)
+        .await
+        .map_err(|_| WorkerFailure::failed("Failed to read S3 ListObjectsV2 response", 0))?;
+    if !status.is_success() {
+        return Err(WorkerFailure::failed(
+            format!("S3 ListObjectsV2 failed with status {status}"),
+            0,
+        ));
+    }
+    parse_list_objects(&body)
+}
+
+async fn destination_is_empty(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    location: &S3Location,
+) -> Result<bool, WorkerFailure> {
+    Ok(
+        list_objects_page(registry, scope, caller, location, None, Some(1))
+            .await?
+            .keys
+            .is_empty(),
+    )
 }
 
 async fn get_object(
@@ -5023,7 +5102,7 @@ mod preview_tests {
         let extensions = std::env::var_os("LOCALLYCLOUD_TEST_DUCKDB_EXTENSIONS_DIR")
             .expect("set LOCALLYCLOUD_TEST_DUCKDB_EXTENSIONS_DIR");
         let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.locallycloud-tmp")
+            .join("../../target/test-state")
             .join(format!("athena-preview-{}", Uuid::new_v4()));
         let (registry, _) = tests::analytics_registry();
         locallycloud_s3::register(&registry);
@@ -5137,6 +5216,96 @@ mod preview_tests {
             .lock()
             .unwrap()
             .state = QueryState::Running;
+        let cte = "WITH base AS (SELECT id, label, row_number() OVER (PARTITION BY label ORDER BY id DESC) AS rn FROM analytics_db.flat_items) SELECT id, label FROM base WHERE rn = 1 ORDER BY id";
+        let access = duckdb::QueryAccess {
+            registry: &weak,
+            scope: &scope,
+            caller: None,
+            record: &handler
+                .query(&request.account_id, &request.region, "preview-query")
+                .unwrap(),
+        };
+        let (deduplicated, _) = handler
+            .query_engine
+            .as_ref()
+            .unwrap()
+            .query_sql(access, cte, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            deduplicated.rows,
+            vec![
+                vec![Some("id".into()), Some("label".into())],
+                vec![Some("2".into()), Some("a".into())],
+                vec![Some("3".into()), Some("b".into())],
+                vec![Some("4".into()), Some("".into())],
+                vec![Some("5".into()), None],
+            ]
+        );
+        let mut unload_spec = spec.clone();
+        unload_spec.query_string = format!("UNLOAD ({cte}) TO 's3://analytics-data/dedup/' WITH (format='PARQUET', compression='SNAPPY')");
+        let record = handler
+            .query(&request.account_id, &request.region, "preview-query")
+            .unwrap();
+        record.lock().unwrap().spec = unload_spec.clone();
+        execute_query(
+            &weak,
+            &scope,
+            None,
+            &record,
+            &unload_spec,
+            &S3Location {
+                bucket: String::new(),
+                key: String::new(),
+            },
+            handler.query_engine.as_deref(),
+        )
+        .await
+        .unwrap();
+        let uri = record.lock().unwrap().result.as_ref().unwrap().rows[1][0]
+            .clone()
+            .unwrap();
+        let output = parse_s3_location(&uri).unwrap();
+        let body = get_object(&weak, &scope, None, &output.bucket, &output.key, 0)
+            .await
+            .unwrap();
+        let verification = work.join("verify.parquet");
+        tokio::fs::write(&verification, body).await.unwrap();
+        let inspected = tokio::process::Command::new(std::env::var_os("LOCALLYCLOUD_TEST_DUCKDB_BIN").unwrap())
+            .args(["-no-init","-json","-c", &format!("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SELECT * FROM read_parquet('{}') ORDER BY id;", verification.to_str().unwrap().replace('\'', "''"))])
+            .output().await.unwrap();
+        assert!(
+            inspected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&inspected.stderr)
+        );
+        let actual: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+        assert_eq!(
+            actual,
+            json!([{"id":2,"label":"a"},{"id":3,"label":"b"},{"id":4,"label":""},{"id":5,"label":null}])
+        );
+        let _: Value = glue_json_request(&weak,&scope,None,"CreateTable",json!({"CatalogId":scope.account_id(),"DatabaseName":"analytics_db","TableInput":{
+            "Name":"dedup_hive","StorageDescriptor":{"Columns":[{"Name":"id","Type":"int"},{"Name":"label","Type":"string"}],"Location":"s3://analytics-data/dedup/",
+            "InputFormat":flat::PARQUET_INPUT_FORMAT,"SerdeInfo":{"SerializationLibrary":flat::PARQUET_SERDE}}
+        }})).await.unwrap();
+        record.lock().unwrap().state = QueryState::Running;
+        let (hive, _) = handler
+            .query_engine
+            .as_ref()
+            .unwrap()
+            .query_sql(
+                duckdb::QueryAccess {
+                    registry: &weak,
+                    scope: &scope,
+                    caller: None,
+                    record: &record,
+                },
+                &cte.replace("flat_items", "dedup_hive"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hive.rows, deduplicated.rows);
         let error = handler
             .query_engine
             .as_ref()
@@ -5156,6 +5325,6 @@ mod preview_tests {
             .await;
         assert!(error.is_err());
         drop(handler);
-        std::fs::remove_dir_all(work).unwrap();
+        tokio::fs::remove_dir_all(work).await.unwrap();
     }
 }

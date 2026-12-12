@@ -524,3 +524,84 @@ async fn blocked_history_write_keeps_prior_state_readable() {
     drop(db);
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
+
+#[tokio::test]
+async fn managed_unload_manifest_and_idempotency_survive_athena_restore() {
+    let (root, db) = fixture().await;
+    let (registry, handler) = restore(db.clone()).await;
+    locallycloud_core::integration::InternalDispatcher::ensure_standalone(&registry);
+    locallycloud_s3::register(&registry);
+    let scope = Scope::new(OWNER, REGION);
+    let weak = Arc::downgrade(&registry);
+    let created = s3_request(
+        &weak,
+        &scope,
+        None,
+        "s3:CreateBucket",
+        "arn:aws:s3:::unload-history".into(),
+        Method::PUT,
+        "/unload-history".parse().unwrap(),
+        HeaderMap::new(),
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert!(created.status().is_success());
+    group(&handler, OWNER, REGION).await;
+    let request = json!({"QueryString":"UNLOAD (SELECT 1 AS id) TO 's3://unload-history/exported/' WITH (format='PARQUET', compression='SNAPPY')",
+        "WorkGroup":GROUP,"ClientRequestToken":Uuid::new_v4().to_string()});
+    let accepted = call(
+        &handler,
+        OWNER,
+        REGION,
+        "StartQueryExecution",
+        request.clone(),
+    )
+    .await
+    .unwrap();
+    let id = accepted["QueryExecutionId"].as_str().unwrap();
+    let status = completed(&handler, id).await;
+    assert_eq!(
+        status["QueryExecution"]["Status"]["State"], "SUCCEEDED",
+        "{status}"
+    );
+    let read = json!({"QueryExecutionId":id,"QueryResultType":"DATA_MANIFEST"});
+    let before = call(&handler, OWNER, REGION, "GetQueryResults", read.clone())
+        .await
+        .unwrap();
+    assert_eq!(before["ResultSet"]["Rows"].as_array().unwrap().len(), 1);
+    drop(handler);
+    let restore_db = db.clone();
+    let state = tokio::task::spawn_blocking(move || {
+        Arc::new(
+            crate::state::AnalyticsState::with_state(restore_db, StateCipher::with_key(&[39; 32]))
+                .unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    let handler = AthenaHandler::with_state(state, weak.clone(), None);
+    let after = call(&handler, OWNER, REGION, "GetQueryResults", read)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    assert_eq!(
+        call(&handler, OWNER, REGION, "StartQueryExecution", request)
+            .await
+            .unwrap(),
+        accepted
+    );
+    let objects = list_objects(
+        &weak,
+        &scope,
+        None,
+        &parse_s3_location("s3://unload-history/exported/").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(objects.len(), 1);
+    drop(handler);
+    drop(registry);
+    drop(db);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}

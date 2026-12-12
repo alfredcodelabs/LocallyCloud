@@ -418,6 +418,7 @@ mod tests {
                 let client = reqwest::Client::builder()
                     .no_proxy()
                     .resolve("aws.localhost", address)
+                    .resolve("localhost", address)
                     .resolve("bucket.aws.localhost", address)
                     .resolve("sync-aws.localhost", address)
                     .resolve("example.execute-api.localhost", address)
@@ -430,6 +431,7 @@ mod tests {
                     .unwrap();
                 for hostname in [
                     "aws.localhost",
+                    "localhost",
                     "bucket.aws.localhost",
                     "sync-aws.localhost",
                     "example.execute-api.localhost",

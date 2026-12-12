@@ -1,6 +1,10 @@
 //! Broader SELECT execution using DuckDB's parser, over authorized Glue snapshots only.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+const MAX_SELECT_AST_DEPTH: usize = 48;
+const MAX_GLUE_TABLE_REFERENCES: usize = 16;
+const MAX_CTE_ALIASES: usize = 64;
 
 impl DuckDbEngine {
     pub(super) async fn select_in(
@@ -228,7 +232,7 @@ fn dependencies(
         return Err(failure("DuckDB requires exactly one SELECT statement", 0));
     }
     let mut tables = BTreeMap::new();
-    visit(ast, database, &mut tables, 0)?;
+    visit(ast, database, &mut tables, 0, &HashSet::new())?;
     Ok(tables)
 }
 
@@ -237,18 +241,38 @@ fn visit(
     database: Option<&str>,
     tables: &mut BTreeMap<(String, String), bool>,
     depth: usize,
+    visible_ctes: &HashSet<String>,
 ) -> Result<(), WorkerFailure> {
-    if depth > 48 {
+    if depth > MAX_SELECT_AST_DEPTH {
         return Err(failure("DuckDB SELECT exceeds the AST depth limit", 0));
     }
     match value {
         Value::Object(object) => {
-            if object
-                .get("cte_map")
-                .and_then(|v| v["map"].as_array())
-                .is_some_and(|v| !v.is_empty())
-            {
-                return Err(failure("DuckDB CTEs are not supported", 0));
+            let mut scoped_ctes = visible_ctes.clone();
+            if let Some(ctes) = object.get("cte_map") {
+                let entries = ctes
+                    .get("map")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| failure("Invalid CTE definitions in DuckDB SELECT", 0))?;
+                if entries.len() > MAX_CTE_ALIASES {
+                    return Err(failure("SELECT exceeds the local CTE alias limit", 0));
+                }
+                for entry in entries {
+                    let name = entry
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .ok_or_else(|| failure("Invalid CTE name in DuckDB SELECT", 0))?;
+                    let query = entry
+                        .get("value")
+                        .and_then(|value| value.get("query"))
+                        .ok_or_else(|| failure("Missing CTE query in DuckDB SELECT", 0))?;
+                    visit(query, database, tables, depth + 1, &scoped_ctes)?;
+                    scoped_ctes.insert(name.to_ascii_lowercase());
+                    if scoped_ctes.len() > MAX_CTE_ALIASES {
+                        return Err(failure("SELECT exceeds the local CTE alias limit", 0));
+                    }
+                }
             }
             if object.contains_key("sample")
                 && object.contains_key("query_location")
@@ -260,6 +284,25 @@ fn visit(
                 return Err(failure("Unsupported table reference in DuckDB SELECT", 0));
             }
             match object.get("type").and_then(Value::as_str) {
+                Some("RECURSIVE_CTE_NODE" | "SET_OPERATION_NODE") => {
+                    return Err(failure(
+                        "Recursive CTEs and set operations are unsupported",
+                        0,
+                    ));
+                }
+                Some(kind) if object.get("class").and_then(Value::as_str) == Some("WINDOW") => {
+                    if kind != "WINDOW_ROW_NUMBER"
+                        || object.get("function_name").and_then(Value::as_str) != Some("row_number")
+                        || ["schema", "catalog"].iter().any(|key| {
+                            object
+                                .get(*key)
+                                .and_then(Value::as_str)
+                                .is_some_and(|value| !value.is_empty())
+                        })
+                    {
+                        return Err(failure("Unsupported window function in DuckDB SELECT", 0));
+                    }
+                }
                 Some(
                     "TABLE_FUNCTION" | "PIVOT" | "EXPRESSION_LIST" | "SHOW_REF" | "COLUMN_DATA"
                     | "DELIM_GET",
@@ -278,27 +321,32 @@ fn visit(
                         .get("schema_name")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let db = if schema.is_empty() {
-                        database.unwrap_or("")
-                    } else {
-                        schema
-                    };
-                    if !valid_name(name)
-                        || !valid_name(db)
+                    if object
+                        .get("catalog_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.is_empty())
                         || object
-                            .get("catalog_name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
-                        || object.get("at_clause").is_some_and(|v| !v.is_null())
+                            .get("at_clause")
+                            .is_some_and(|value| !value.is_null())
                     {
                         return Err(failure("Invalid Glue table reference in SELECT", 0));
                     }
-                    tables
-                        .entry((db.to_owned(), name.to_owned()))
-                        .and_modify(|unqualified| *unqualified |= schema.is_empty())
-                        .or_insert(schema.is_empty());
-                    if tables.len() > 16 {
-                        return Err(failure("SELECT exceeds the 16 table reference limit", 0));
+                    if !(schema.is_empty() && scoped_ctes.contains(&name.to_ascii_lowercase())) {
+                        let db = if schema.is_empty() {
+                            database.unwrap_or("")
+                        } else {
+                            schema
+                        };
+                        if !valid_name(name) || !valid_name(db) {
+                            return Err(failure("Invalid Glue table reference in SELECT", 0));
+                        }
+                        tables
+                            .entry((db.to_owned(), name.to_owned()))
+                            .and_modify(|unqualified| *unqualified |= schema.is_empty())
+                            .or_insert(schema.is_empty());
+                        if tables.len() > MAX_GLUE_TABLE_REFERENCES {
+                            return Err(failure("SELECT exceeds the 16 table reference limit", 0));
+                        }
                     }
                 }
                 Some("FUNCTION")
@@ -357,13 +405,15 @@ fn visit(
                 }
                 _ => {}
             }
-            for value in object.values() {
-                visit(value, database, tables, depth + 1)?;
+            for (key, value) in object {
+                if key != "cte_map" {
+                    visit(value, database, tables, depth + 1, &scoped_ctes)?;
+                }
             }
         }
         Value::Array(values) => {
             for value in values {
-                visit(value, database, tables, depth + 1)?;
+                visit(value, database, tables, depth + 1, visible_ctes)?;
             }
         }
         _ => {}
@@ -382,6 +432,31 @@ fn valid_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cte_names_remain_scoped_and_physical_tables_remain_authorized() {
+        let base = |schema: &str, name: &str| json!({"type":"BASE_TABLE","schema_name":schema,"table_name":name,"catalog_name":""});
+        let definition = |name: &str, from: Value| json!({"key":name,"value":{"query":{"node":{"type":"SELECT_NODE","from_table":from}}}});
+        let node = json!({"type":"SELECT_NODE","cte_map":{"map":[
+            definition("base",base("lake","items")),
+            definition("dedup",base("","base"))
+        ]},"from_table":base("","dedup"),"select_list":[{"class":"WINDOW","type":"WINDOW_ROW_NUMBER","function_name":"row_number","schema":"","catalog":""}]});
+        let ast = json!({"error":false,"statements":[{"node":node}]});
+        let actual = dependencies(&ast, None).unwrap();
+        assert_eq!(
+            actual,
+            BTreeMap::from([(("lake".into(), "items".into()), false)])
+        );
+        let mut escaped = ast.clone();
+        escaped["statements"][0]["node"]["cte_map"]["map"][0]["value"]["query"]["node"]
+            ["from_table"] =
+            json!({"type":"TABLE_FUNCTION","function":{"function_name":"unapproved_reader"}});
+        assert!(dependencies(&escaped, None).is_err());
+        let mut qualified = ast;
+        qualified["statements"][0]["node"]["from_table"] = base("lake", "dedup");
+        let actual = dependencies(&qualified, None).unwrap();
+        assert!(actual.contains_key(&("lake".into(), "dedup".into())));
+    }
 
     #[test]
     fn dependency_discovery_rejects_external_access_and_binds_nested_tables() {

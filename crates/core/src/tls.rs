@@ -106,6 +106,7 @@ pub fn endpoint_hostname_matches(name: &str, endpoint: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let endpoint = endpoint.to_ascii_lowercase();
     name == endpoint
+        || (endpoint == "aws.localhost" && name == "localhost")
         || (endpoint == "aws.localhost" && crate::endpoint::is_local_api_hostname(&name))
         || name == format!("sync-{endpoint}")
         || name
@@ -381,12 +382,18 @@ mod tests {
 
     #[test]
     fn endpoint_hostname_accepts_only_single_label_local_api_aliases() {
+        assert!(endpoint_hostname_matches("localhost", "aws.localhost"));
+        assert!(!endpoint_hostname_matches(
+            "localhost",
+            "custom.example.test"
+        ));
         assert!(endpoint_hostname_matches(
             "api123.execute-api.localhost",
             "aws.localhost"
         ));
         for host in [
             "execute-api.localhost",
+            "localhost.evil",
             "api123.execute-api.us-east-1.amazonaws.localhost.evil",
             "a.b.execute-api.us-east-1.amazonaws.localhost",
             "api123.execute-api.bad.amazonaws.localhost",
@@ -416,6 +423,30 @@ mod tests {
             "api123.execute-api.us-west-2.custom.example.test.evil",
             "custom.example.test"
         ));
+    }
+
+    #[tokio::test]
+    async fn disabled_plain_http_closes_before_client_timeout() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                DomainListener::new(tcp, None).with_plain_http(false),
+                axum::Router::new().route("/", axum::routing::get(|| async { "ok" })),
+            )
+            .await
+            .unwrap();
+        });
+        let result = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await;
+        server.abort();
+        let error = result.unwrap_err();
+        assert!(!error.is_timeout(), "{error}");
     }
 
     #[test]

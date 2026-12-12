@@ -1,0 +1,30 @@
+{
+  "observed_on": "2026-12-11",
+  "operation": "ValidateStateMachineDefinition",
+  "region": "us-east-1",
+  "severity_requested": "WARNING",
+  "definition": {
+    "StartAt": "Reachable",
+    "States": {
+      "Reachable": {
+        "Type": "Succeed"
+      },
+      "Unreachable": {
+        "Type": "Pass",
+        "End": true
+      }
+    }
+  },
+  "response": {
+    "result": "FAIL",
+    "diagnostics": [
+      {
+        "severity": "ERROR",
+        "code": "MISSING_TRANSITION_TARGET",
+        "message": "State \"Unreachable\" is not reachable.",
+        "location": "/States/Unreachable"
+      }
+    ],
+    "truncated": false
+  }
+}

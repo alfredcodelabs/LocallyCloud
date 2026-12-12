@@ -14,7 +14,7 @@ pub(super) struct Predicate {
     pub(super) value: String,
 }
 
-fn decimal_comparable(value: &str) -> Option<i128> {
+pub(super) fn decimal_comparable(value: &str) -> Option<i128> {
     let negative = value.starts_with('-');
     let value = value.strip_prefix('-').unwrap_or(value);
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));

@@ -49,7 +49,9 @@ mod s3_configuration;
 mod scheduler;
 mod ssm;
 pub(crate) use ssm::validate_ssm_parameter_properties;
+mod log_subscription;
 mod ses;
+mod sns_policy;
 pub(crate) use ec2::validate_network_property_names;
 
 /// How an update that changes a resource's physical identity must handle the old instance.
@@ -95,6 +97,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::KMS::Alias",
     "AWS::SES::EmailIdentity",
     "AWS::SNS::Topic",
+    "AWS::SNS::TopicPolicy",
     "AWS::SNS::Subscription",
     "AWS::Events::EventBus",
     "AWS::Events::Rule",
@@ -103,6 +106,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::CloudWatch::Alarm",
     "AWS::Logs::LogGroup",
     "AWS::Logs::LogStream",
+    "AWS::Logs::SubscriptionFilter",
     "AWS::StepFunctions::StateMachine",
     "AWS::IAM::Role",
     "AWS::Lambda::Function",
@@ -294,6 +298,7 @@ impl Provisioner {
             "AWS::KMS::Alias" => self.kms_alias(logical_id, properties).await,
             "AWS::SES::EmailIdentity" => self.ses_identity(logical_id, properties).await,
             "AWS::SNS::Topic" => self.sns_topic(logical_id, stack_name, properties).await,
+            "AWS::SNS::TopicPolicy" => self.sns_topic_policy(logical_id, properties, None).await,
             "AWS::SNS::Subscription" => self.sns_subscription(logical_id, properties).await,
             "AWS::Events::EventBus" => self.events_event_bus(logical_id, properties).await,
             "AWS::Events::Rule" => self.events_rule(logical_id, stack_name, properties).await,
@@ -308,6 +313,10 @@ impl Provisioner {
             }
             "AWS::Logs::LogGroup" => self.logs_group(logical_id, stack_name, properties).await,
             "AWS::Logs::LogStream" => self.logs_stream(logical_id, stack_name, properties).await,
+            "AWS::Logs::SubscriptionFilter" => {
+                self.logs_subscription(logical_id, stack_name, properties)
+                    .await
+            }
             "AWS::StepFunctions::StateMachine" => {
                 self.stepfunctions_state_machine(logical_id, stack_name, properties)
                     .await
@@ -603,6 +612,10 @@ impl Provisioner {
                 self.update_sns_topic(logical_id, current, previous_properties, properties)
                     .await
             }
+            "AWS::SNS::TopicPolicy" => {
+                self.sns_topic_policy(logical_id, properties, Some((current, previous_properties)))
+                    .await
+            }
             "AWS::SNS::Subscription" => {
                 self.update_sns_subscription(logical_id, current, previous_properties, properties)
                     .await
@@ -648,6 +661,10 @@ impl Provisioner {
             }
             "AWS::Logs::LogStream" => {
                 self.update_logs_stream(logical_id, current, previous_properties, properties)
+                    .await
+            }
+            "AWS::Logs::SubscriptionFilter" => {
+                self.update_logs_subscription(logical_id, current, previous_properties, properties)
                     .await
             }
             "AWS::StepFunctions::StateMachine" => {
@@ -991,6 +1008,7 @@ impl Provisioner {
             }
             "AWS::SQS::Queue" => self.delete_sqs_queue(physical_id).await,
             "AWS::SQS::QueuePolicy" => self.delete_sqs_queue_policy(properties).await,
+            "AWS::SNS::TopicPolicy" => self.delete_sns_topic_policy(properties).await,
             "AWS::DynamoDB::Table" => self.delete_dynamodb_table(physical_id).await,
             "AWS::DynamoDB::GlobalTable" => {
                 self.delete_dynamodb_global_table(physical_id, properties)
@@ -1017,6 +1035,9 @@ impl Provisioner {
             "AWS::Logs::LogStream" => {
                 self.delete_logs_stream(logs_stream_group(properties)?, physical_id)
                     .await
+            }
+            "AWS::Logs::SubscriptionFilter" => {
+                self.delete_logs_subscription(physical_id, properties).await
             }
             "AWS::StepFunctions::StateMachine" => {
                 self.delete_stepfunctions_state_machine(physical_id).await

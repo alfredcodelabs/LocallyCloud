@@ -808,6 +808,23 @@ fn transition_targets(state: &Value) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unreachable_states_match_the_observed_aws_validation_error() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/aws-unreachable-20261211.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture["response"]["result"], "FAIL");
+        assert_eq!(fixture["response"]["diagnostics"][0]["severity"], "ERROR");
+        let mut definition = fixture["definition"].clone();
+        let error = super::StateMachine::parse(&definition.to_string()).unwrap_err();
+        assert!(error.to_string().contains("unreachable"));
+        definition["States"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Unreachable");
+        assert!(super::StateMachine::parse(&definition.to_string()).is_ok());
+    }
     use super::*;
 
     #[test]

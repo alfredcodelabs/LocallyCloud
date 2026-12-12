@@ -1749,6 +1749,8 @@ pub async fn get_execution_history(ctx: &Ctx<'_>, v: &Value) -> Result<Value, Sf
     let mut page: Vec<Value> = history_page(&execution.history, offset, maximum, reverse)
         .iter()
         .map(|event| {
+            let timestamp = crate::clock::epoch_seconds(&event.timestamp)
+                .map_err(|_| SfnError::Internal("Execution history timestamp is invalid".into()))?;
             let mut details = event.details.clone();
             if let Some(object) = details.as_object_mut() {
                 if include_execution_data {
@@ -1766,7 +1768,7 @@ pub async fn get_execution_history(ctx: &Ctx<'_>, v: &Value) -> Result<Value, Sf
             let mut rendered = json!({
                 "id": event.id,
                 "type": event.event_type,
-                "timestamp": event.timestamp,
+                "timestamp": timestamp,
             });
             if let Some(previous_event_id) = event.previous_event_id {
                 rendered
@@ -1780,9 +1782,9 @@ pub async fn get_execution_history(ctx: &Ctx<'_>, v: &Value) -> Result<Value, Sf
                     .unwrap()
                     .insert(history_details_key(&event.event_type), details);
             }
-            rendered
+            Ok(rendered)
         })
-        .collect();
+        .collect::<Result<_, SfnError>>()?;
     if reverse {
         page.reverse();
     }

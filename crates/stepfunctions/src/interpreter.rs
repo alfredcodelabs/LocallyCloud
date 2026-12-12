@@ -2568,6 +2568,12 @@ impl Interpreter {
                 ],
             ),
             "sns" => ("sns", "AmazonSimpleNotificationService", &["publish"]),
+            "cloudwatch" => (
+                "monitoring",
+                "GraniteServiceVersion20100801",
+                &["putMetricData"],
+            ),
+            "cloudwatchlogs" => ("logs", "Logs_20140328", &["putLogEvents"]),
             "eventbridge" | "events" => ("events", "AWSEvents", &["putEvents"]),
             _ => {
                 return Err(AslError::runtime(format!(
@@ -2581,10 +2587,23 @@ impl Interpreter {
             )));
         }
         let operation = upper_camel(action);
+        let request = if canonical == "logs" {
+            logs_sdk_request(payload.clone())
+        } else {
+            payload.clone()
+        };
         let result = self
-            .dispatch_json(canonical, &format!("{prefix}.{operation}"), payload)
+            .dispatch_json(canonical, &format!("{prefix}.{operation}"), &request)
             .await;
-        result.map_err(|error| sdk_error(canonical, error))
+        result
+            .map(|output| {
+                if canonical == "logs" {
+                    logs_sdk_response(output)
+                } else {
+                    output
+                }
+            })
+            .map_err(|error| sdk_error(canonical, error))
     }
 
     async fn dispatch_ses(&self, payload: &Value) -> Result<Value, AslError> {
@@ -2825,7 +2844,11 @@ impl Interpreter {
         let native_policy_owner = action
             .split_once(':')
             .map(|(service, _)| service)
-            .filter(|service| matches!(*service, "s3" | "sqs" | "lambda" | "kms" | "ses"))
+            .and_then(|service| match service {
+                "cloudwatch" => Some("monitoring"),
+                "s3" | "sqs" | "lambda" | "kms" | "ses" | "logs" => Some(service),
+                _ => None,
+            })
             .is_some_and(|service| {
                 registry
                     .native_handler(&locallycloud_core::registry::ServiceName::new(service))
@@ -2864,6 +2887,28 @@ impl Interpreter {
         }
         let operation = target.rsplit('.').next().unwrap_or("");
         let (action, resource) = match service {
+            "monitoring" => (format!("cloudwatch:{operation}"), "*".into()),
+            "logs" => {
+                let group = payload
+                    .get("logGroupName")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AslError::runtime("CloudWatch Logs integration requires LogGroupName")
+                    })?;
+                let stream = payload
+                    .get("logStreamName")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AslError::runtime("CloudWatch Logs integration requires LogStreamName")
+                    })?;
+                (
+                    format!("logs:{operation}"),
+                    format!(
+                        "arn:aws:logs:{}:{}:log-group:{group}:log-stream:{stream}",
+                        self.region, self.account
+                    ),
+                )
+            }
             "sqs" => {
                 let url = payload
                     .get("QueueUrl")
@@ -3205,7 +3250,7 @@ impl Interpreter {
             "x-amz-target",
             HeaderValue::from_str(target).expect("static target"),
         );
-        let content_type = if service == "athena" {
+        let content_type = if matches!(service, "athena" | "logs") {
             "application/x-amz-json-1.1"
         } else {
             "application/x-amz-json-1.0"
@@ -3446,13 +3491,13 @@ mod sqs_authorization_tests {
                 let allowed = request.service_principal == "states.amazonaws.com"
                     && request.role_arn == "arn:aws:iam::111111111111:role/ledger"
                     && request.caller.account_id == "111111111111"
-                    && request.resource == "arn:aws:sqs:eu-west-1:111111111111:ledger"
-                    && matches!(
-                        request.action.as_str(),
-                        "sqs:ReceiveMessage"
+                    && matches!((request.action.as_str(), request.resource.as_str()),
+                        ("sqs:ReceiveMessage"
                             | "sqs:SendMessage"
                             | "sqs:DeleteMessage"
-                            | "sqs:ChangeMessageVisibility"
+                            | "sqs:ChangeMessageVisibility", "arn:aws:sqs:eu-west-1:111111111111:ledger")
+                            | ("cloudwatch:PutMetricData", "*")
+                            | ("logs:PutLogEvents", "arn:aws:logs:eu-west-1:111111111111:log-group:/taxes:log-stream:batch")
                     );
                 if allowed {
                     Ok(())
@@ -3528,6 +3573,31 @@ mod sqs_authorization_tests {
                 );
             }
         }
+        assert!(interpreter
+            .authorize_json_task(
+                "monitoring",
+                "GraniteServiceVersion20100801.PutMetricData",
+                &json!({"Namespace":"Taxes"})
+            )
+            .is_ok());
+        assert!(interpreter
+            .authorize_json_task(
+                "logs",
+                "Logs_20140328.PutLogEvents",
+                &json!({"logGroupName":"/taxes","logStreamName":"batch"})
+            )
+            .is_ok());
+        assert_eq!(
+            interpreter
+                .authorize_json_task(
+                    "logs",
+                    "Logs_20140328.PutLogEvents",
+                    &json!({"logGroupName":"/other","logStreamName":"batch"})
+                )
+                .unwrap_err()
+                .error,
+            "States.Permissions"
+        );
         // Proxied S3 retains the identity check; native S3 owns the resource-policy decision.
         assert_eq!(
             interpreter
@@ -3623,6 +3693,8 @@ fn sdk_error(service: &str, mut error: AslError) -> AslError {
         "sesv2" => "SesV2",
         "dynamodb" => "DynamoDb",
         "events" => "EventBridge",
+        "monitoring" => "CloudWatch",
+        "logs" => "CloudWatchLogs",
         _ => return error,
     };
     if let Some(code) = error
@@ -3652,6 +3724,8 @@ fn service_error_prefix(service: &str) -> &str {
         "events" => "EventBridge",
         "states" => "StepFunctions",
         "athena" => "Athena",
+        "monitoring" => "CloudWatch",
+        "logs" => "CloudWatchLogs",
         other => other,
     }
 }
@@ -3711,15 +3785,45 @@ fn nested_request(payload: &Value) -> Value {
 }
 
 fn pascalize_top_level(value: Value) -> Value {
+    map_top_level_keys(value, upper_camel)
+}
+
+fn map_top_level_keys(value: Value, rename: fn(&str) -> String) -> Value {
     let Value::Object(object) = value else {
         return value;
     };
     Value::Object(
         object
             .into_iter()
-            .map(|(key, value)| (upper_camel(&key), value))
+            .map(|(key, value)| (rename(&key), value))
             .collect(),
     )
+}
+
+fn lower_camel(value: &str) -> String {
+    let mut characters = value.chars();
+    match characters.next() {
+        Some(first) => format!("{}{}", first.to_ascii_lowercase(), characters.as_str()),
+        None => String::new(),
+    }
+}
+
+fn logs_sdk_request(payload: Value) -> Value {
+    let mut request = map_top_level_keys(payload, lower_camel);
+    if let Some(events) = request.get_mut("logEvents").and_then(Value::as_array_mut) {
+        for event in events {
+            *event = map_top_level_keys(std::mem::take(event), lower_camel);
+        }
+    }
+    request
+}
+
+fn logs_sdk_response(output: Value) -> Value {
+    let mut output = pascalize_top_level(output);
+    if let Some(info) = output.get_mut("RejectedLogEventsInfo") {
+        *info = pascalize_top_level(std::mem::take(info));
+    }
+    output
 }
 
 fn encode_path(value: &str) -> String {

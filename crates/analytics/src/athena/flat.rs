@@ -3,6 +3,36 @@ use super::*;
 
 pub(super) const LAZY_SERDE: &str = "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe";
 const CSV_SERDE: &str = "org.apache.hadoop.hive.serde2.OpenCSVSerde";
+pub(super) const PARQUET_SERDE: &str =
+    "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe";
+pub(super) const PARQUET_INPUT_FORMAT: &str =
+    "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
+    JsonLines,
+    Delimited,
+    Csv,
+    Parquet,
+}
+
+pub(super) fn format(descriptor: &serde_json::Map<String, Value>) -> Result<Format, WorkerFailure> {
+    let input = descriptor.get("InputFormat").and_then(Value::as_str);
+    let serde = descriptor
+        .get("SerdeInfo")
+        .and_then(|value| value.get("SerializationLibrary"))
+        .and_then(Value::as_str);
+    match (input, serde) {
+        (Some(JSON_INPUT_FORMAT), Some(JSON_SERDE)) => Ok(Format::JsonLines),
+        (Some(JSON_INPUT_FORMAT), Some(LAZY_SERDE)) => Ok(Format::Delimited),
+        (Some(JSON_INPUT_FORMAT), Some(CSV_SERDE)) => Ok(Format::Csv),
+        (Some(PARQUET_INPUT_FORMAT), Some(PARQUET_SERDE)) => Ok(Format::Parquet),
+        _ => Err(WorkerFailure::failed(
+            "Unsupported or missing Glue input format and serialization library",
+            0,
+        )),
+    }
+}
 
 fn descriptor(table: &GlueTableOutput) -> Result<&Value, WorkerFailure> {
     table
@@ -12,6 +42,11 @@ fn descriptor(table: &GlueTableOutput) -> Result<&Value, WorkerFailure> {
 }
 
 pub(super) fn columns(table: &GlueTableOutput) -> Result<Vec<ResultColumn>, WorkerFailure> {
+    let parquet = descriptor(table)?
+        .as_object()
+        .map(format)
+        .transpose()?
+        .is_some_and(|format| format == Format::Parquet);
     let fields = descriptor(table)?["Columns"]
         .as_array()
         .filter(|v| !v.is_empty() && v.len() <= 1024)
@@ -35,6 +70,11 @@ pub(super) fn columns(table: &GlueTableOutput) -> Result<Vec<ResultColumn>, Work
             Some("int" | "integer") => "integer",
             Some("bigint") => "bigint",
             Some("boolean") => "boolean",
+            Some("date") if parquet => "date",
+            Some("timestamp") if parquet => "timestamp",
+            Some("decimal(18,2)") if parquet => "decimal(18,2)",
+            Some("double") if parquet => "double",
+            Some("float") if parquet => "float",
             _ => {
                 return Err(WorkerFailure::failed(
                     "Unsupported Glue text column type",
@@ -85,11 +125,13 @@ pub(super) async fn query(
     let columns = columns(table)?;
     let location = table_location(table)?;
     let descriptor = descriptor(table)?;
-    let serde = descriptor["SerdeInfo"]["SerializationLibrary"]
-        .as_str()
-        .unwrap_or("");
+    let format = format(
+        descriptor
+            .as_object()
+            .ok_or_else(|| WorkerFailure::failed("Invalid Glue StorageDescriptor", 0))?,
+    )?;
     let parameters = &descriptor["SerdeInfo"]["Parameters"];
-    if serde == CSV_SERDE
+    if format == Format::Csv
         && ["separatorChar", "quoteChar", "escapeChar"]
             .iter()
             .any(|key| parameters.get(*key).is_some())
@@ -100,7 +142,7 @@ pub(super) async fn query(
         ));
     }
     let delimiter = parameters["field.delim"].as_str().unwrap_or("\u{1}");
-    if serde == LAZY_SERDE
+    if format == Format::Delimited
         && (delimiter.len() != 1 || matches!(delimiter.as_bytes().first(), Some(b'\n' | b'\r' | 0)))
     {
         return Err(WorkerFailure::failed("Invalid text field delimiter", 0));
@@ -121,12 +163,27 @@ pub(super) async fn query(
     let mut scanned = 0;
     for key in list_objects(registry, scope, caller, &location).await? {
         ensure_running(record)?;
-        if !key.starts_with(&location.key) {
+        if !visible_table_object(&location, &key) {
             continue;
         }
         let body = get_object(registry, scope, caller, &location.bucket, &key, scanned).await?;
         scanned = add_scan(record, scanned, body.len())?;
-        let rows = if serde == CSV_SERDE {
+        let rows = if format == Format::Parquet {
+            let names = result
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>();
+            let kinds = result
+                .columns
+                .iter()
+                .map(|column| column.kind)
+                .collect::<Vec<_>>();
+            tokio::task::spawn_blocking(move || parquet_typed_rows(body, &names, &kinds, None))
+                .await
+                .map_err(|_| WorkerFailure::failed("Parquet reader worker failed", scanned))?
+                .map_err(|reason| WorkerFailure::failed(reason, scanned))?
+        } else if format == Format::Csv {
             sql::result_csv_rows(&body, result.columns.len())
                 .map_err(|reason| WorkerFailure::failed(reason, scanned))?
         } else {
@@ -135,7 +192,7 @@ pub(super) async fn query(
             let mut rows = Vec::new();
             for line in text
                 .lines()
-                .filter(|line| serde != JSON_SERDE || !line.trim().is_empty())
+                .filter(|line| format != Format::JsonLines || !line.trim().is_empty())
             {
                 if (rows.len() + 1).saturating_mul(result.columns.len()) > 4_000_000
                     || rows.len() >= MAX_RESULT_ROWS
@@ -145,7 +202,7 @@ pub(super) async fn query(
                         scanned,
                     ));
                 }
-                let row = if serde == JSON_SERDE {
+                let row = if format == Format::JsonLines {
                     let value: Value = serde_json::from_str(line)
                         .map_err(|_| WorkerFailure::failed("Invalid JSON line", scanned))?;
                     let value = value.as_object().ok_or_else(|| {
@@ -187,6 +244,10 @@ pub(super) async fn query(
                     "Query exceeded the result cell limit",
                     scanned,
                 ));
+            }
+            if format == Format::Parquet {
+                result.rows.push(row);
+                continue;
             }
             result.rows.push(
                 row.into_iter()
