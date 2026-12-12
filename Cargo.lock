@@ -2823,7 +2823,11 @@ dependencies = [
  "axum",
  "http",
  "locallycloud-core",
+ "locallycloud-state",
+ "rusqlite",
+ "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 
@@ -3413,7 +3417,11 @@ dependencies = [
  "axum",
  "http",
  "locallycloud-core",
+ "locallycloud-state",
  "quick-xml",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "time",
  "tokio",
 ]

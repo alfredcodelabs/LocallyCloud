@@ -504,6 +504,10 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                     p,
                     &[
                         "CodeUri",
+                        "PackageType",
+                        "ImageUri",
+                        "ImageConfig",
+                        "Architectures",
                         "Handler",
                         "Runtime",
                         "Role",
@@ -524,6 +528,9 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                 for key in [
                     "Handler",
                     "Runtime",
+                    "Architectures",
+                    "PackageType",
+                    "ImageConfig",
                     "Role",
                     "Environment",
                     "VpcConfig",
@@ -580,10 +587,22 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                     }
                     add_generated(&mut generated, role_id, role)?;
                 }
-                let uri = p
-                    .get("CodeUri")
-                    .ok_or_else(|| unsupported(format!("{id} requires CodeUri")))?;
-                function.insert("Code".into(), code_uri(uri)?);
+                let package = crate::function_package::FunctionPackage::parse(&props)?;
+                let code = match package {
+                    crate::function_package::FunctionPackage::Zip => {
+                        let uri = p
+                            .get("CodeUri")
+                            .ok_or_else(|| unsupported(format!("{id} requires CodeUri")))?;
+                        code_uri(uri)?
+                    }
+                    crate::function_package::FunctionPackage::Image => {
+                        let uri = p
+                            .get("ImageUri")
+                            .ok_or_else(|| unsupported(format!("{id} requires ImageUri")))?;
+                        json!({"ImageUri": uri})
+                    }
+                };
+                function.insert("Code".into(), code);
                 let mut result = declaration.clone();
                 result["Type"] = json!("AWS::Lambda::Function");
                 result["Properties"] = Value::Object(function);
@@ -1041,6 +1060,43 @@ mod globals_tests {
     pub(super) fn template(globals: Value, properties: Value) -> Value {
         json!({"Transform":"AWS::Serverless-2016-10-31", "Globals":globals,
             "Resources":{"Worker":{"Type":"AWS::Serverless::Function", "Properties":properties}}})
+    }
+
+    #[test]
+    fn image_package_uses_image_uri_and_preserves_configuration_without_zip_artifacts() {
+        // https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-function.html
+        let uri =
+            json!({"Fn::Sub":"${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/app:v1"});
+        let config = json!({"Command":["index.handler"],"WorkingDirectory":"/var/task"});
+        let mut raw = template(
+            json!({}),
+            json!({"PackageType":"Image","ImageUri":uri,"ImageConfig":config,"CodeUri":{"ignored":"for image package"}}),
+        );
+        transform(&mut raw).unwrap();
+        let props = &raw["Resources"]["Worker"]["Properties"];
+        assert_eq!(props["PackageType"], "Image");
+        assert_eq!(props["Code"]["ImageUri"], uri);
+        assert_eq!(props["ImageConfig"], config);
+        assert!(props.get("Runtime").is_none());
+        assert!(props.get("CodeUri").is_none());
+        for architecture in ["x86_64", "arm64"] {
+            let mut image = template(
+                json!({}),
+                json!({"PackageType":"Image","ImageUri":"image", "Architectures":[architecture]}),
+            );
+            transform(&mut image).unwrap();
+            assert_eq!(
+                image["Resources"]["Worker"]["Properties"]["Architectures"],
+                json!([architecture])
+            );
+        }
+        for package in [json!(null), json!("unknown"), json!(true)] {
+            let mut invalid =
+                template(json!({}), json!({"PackageType":package,"ImageUri":"image"}));
+            let before = invalid.clone();
+            assert!(transform(&mut invalid).is_err());
+            assert_eq!(before, invalid);
+        }
     }
 
     #[test]

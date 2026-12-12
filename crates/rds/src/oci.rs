@@ -122,17 +122,7 @@ pub(super) struct Engine {
     slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
 }
 impl Engine {
-    pub fn new(root: PathBuf, root_lease: Arc<std::fs::File>) -> Self {
-        let directory = std::env::var_os("LOCALLYCLOUD_RUNTIME_PACKS_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("LOCALLYCLOUD_WORK_DIR")
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| locallycloud_compute::private_dir::work_dir("lambda"))
-                    .join("runtime-packs")
-            });
+    pub fn new(root: PathBuf, root_lease: Arc<std::fs::File>, directory: PathBuf) -> Self {
         Self {
             root,
             root_lease,

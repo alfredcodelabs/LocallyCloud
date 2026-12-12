@@ -205,6 +205,25 @@ impl Persistence {
         Ok(())
     }
 
+    pub(crate) fn delete_images(
+        &self,
+        key: &RepoKey,
+        removals: &[crate::registry_v2::ImageRemoval],
+    ) -> Result<(), EcrStateError> {
+        let mut connection = self.database.connection()?;
+        let transaction = connection.transaction()?;
+        for removal in removals {
+            for tag in &removal.tags {
+                transaction.execute("DELETE FROM ecr_records WHERE account=?1 AND region=?2 AND repository=?3 AND kind='tag' AND id=?4",params![key.account,key.region,key.name,tag])?;
+            }
+            if removal.remove_manifest {
+                transaction.execute("DELETE FROM ecr_records WHERE account=?1 AND region=?2 AND repository=?3 AND kind='manifest' AND id=?4",params![key.account,key.region,key.name,removal.digest])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn restore(&self, handler: &EcrHandler) -> Result<(), EcrStateError> {
         let connection = self.database.connection()?;
         // Read metadata one entity at a time; never SELECT encrypted blob payloads at startup.

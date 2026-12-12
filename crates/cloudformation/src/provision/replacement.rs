@@ -12,7 +12,12 @@ struct Rule {
     create_only: &'static [(&'static str, Option<&'static str>)],
 }
 
-const RULES: [Rule; 24] = [
+const RULES: &[Rule] = &[
+    Rule {
+        resource_type: "AWS::Lambda::Function",
+        name: Some("/FunctionName"),
+        create_only: &[("/FunctionName", None), ("/PackageType", Some("Zip"))],
+    },
     Rule {
         resource_type: "AWS::Lambda::LayerVersion",
         name: None,

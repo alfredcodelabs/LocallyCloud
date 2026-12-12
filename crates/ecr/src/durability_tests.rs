@@ -806,3 +806,105 @@ async fn image_api_resolves_references_and_streams_verified_blobs() {
         EcrImageError::Unavailable
     );
 }
+
+#[tokio::test]
+async fn batch_image_deletion_preserves_other_tags_and_rolls_back_failed_storage() {
+    // https://docs.aws.amazon.com/AmazonECR/latest/APIReference/API_BatchDeleteImage.html
+    let db = TestDb::new();
+    let handler = db.handler(19).unwrap();
+    assert_eq!(
+        control(
+            &handler,
+            "CreateRepository",
+            json!({"repositoryName":"team/app"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let auth = token(&handler).await;
+    let config = blob(&handler, &auth, b"{}").await;
+    let layer = blob(&handler, &auth, b"shared layer").await;
+    let body = manifest(&config, 2, &layer, b"shared layer".len());
+    let digest = sha256(body.as_bytes());
+    for tag in ["latest", "stable"] {
+        assert_eq!(
+            registry(
+                &handler,
+                &auth,
+                Method::PUT,
+                &format!("/v2/team/app/manifests/{tag}"),
+                body.as_bytes(),
+                Some(OCI_MANIFEST)
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+    }
+    let (status, result) = control(&handler, "BatchDeleteImage", json!({"repositoryName":"team/app","imageIds":[{"imageTag":"latest"},{"imageTag":"missing"}]})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["imageIds"],
+        json!([{"imageTag":"latest","imageDigest":digest}])
+    );
+    assert_eq!(result["failures"][0]["failureCode"], "ImageNotFound");
+    drop(handler);
+    let handler = db.handler(19).unwrap();
+    let (_, list) = control(&handler, "ListImages", json!({"repositoryName":"team/app"})).await;
+    assert_eq!(
+        list["imageIds"],
+        json!([{"imageTag":"stable","imageDigest":digest}])
+    );
+    let (status, _) = control(
+        &handler,
+        "BatchDeleteImage",
+        json!({"repositoryName":"team/app","imageIds":[{"imageTag":"stable"},{}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, mismatch) = control(&handler, "BatchDeleteImage", json!({"repositoryName":"team/app","imageIds":[{"imageTag":"stable","imageDigest":format!("sha256:{}", "0".repeat(64))}]})).await;
+    assert_eq!(
+        mismatch["failures"][0]["failureCode"],
+        "ImageTagDoesNotMatchDigest"
+    );
+    assert_eq!(mismatch["imageIds"], json!([]));
+    db.sql("CREATE TRIGGER reject_image_delete BEFORE DELETE ON ecr_records WHEN OLD.kind='manifest' BEGIN SELECT RAISE(ABORT,'injected'); END;");
+    let request = json!({"repositoryName":"team/app","imageIds":[{"imageDigest":digest}]});
+    let (status, _) = control(&handler, "BatchDeleteImage", request.clone()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (_, list) = control(&handler, "ListImages", json!({"repositoryName":"team/app"})).await;
+    assert_eq!(
+        list["imageIds"],
+        json!([{"imageTag":"stable","imageDigest":digest}])
+    );
+    drop(handler);
+    let handler = db.handler(19).unwrap();
+    let (_, list) = control(&handler, "ListImages", json!({"repositoryName":"team/app"})).await;
+    assert_eq!(
+        list["imageIds"],
+        json!([{"imageTag":"stable","imageDigest":digest}])
+    );
+    db.sql("DROP TRIGGER reject_image_delete;");
+    assert_eq!(
+        control(&handler, "BatchDeleteImage", request).await.0,
+        StatusCode::OK
+    );
+    drop(handler);
+    let handler = db.handler(19).unwrap();
+    let (_, list) = control(&handler, "ListImages", json!({"repositoryName":"team/app"})).await;
+    assert_eq!(list["imageIds"], json!([]));
+    assert_eq!(
+        registry(
+            &handler,
+            &token(&handler).await,
+            Method::GET,
+            &format!("/v2/team/app/blobs/{layer}"),
+            b"",
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+}

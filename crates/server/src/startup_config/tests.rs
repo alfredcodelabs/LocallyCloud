@@ -141,7 +141,7 @@ async fn file_read_is_bounded_errors_are_redacted_and_resolved_state_opens() {
         .unwrap()
         .to_string();
     assert!(!error.contains("synthetic-secret"));
-    tokio::fs::write(&path,serde_json::json!({"common":{"port":0},"state":{"path":root.join("private/state.sqlite3")}}).to_string()).await.unwrap();
+    tokio::fs::write(&path,serde_json::json!({"common":{"port":0},"state":{"path":root.join("private/state.sqlite3")},"rds":{"data_dir":root.join("private/rds")}}).to_string()).await.unwrap();
     let config = StartupConfig::load_with(&|name| {
         (name == "LOCALLYCLOUD_CONFIG_FILE").then(|| path.clone().into_os_string())
     })
@@ -652,4 +652,33 @@ fn batch_three_rejects_invalid_explicit_settings_without_echoing_values() {
     ] {
         assert!(serde_json::from_str::<FileConfig>(json).is_err(), "{json}");
     }
+}
+
+#[test]
+fn rds_startup_paths_use_file_then_environment_without_probing_executables() {
+    let config = resolve(r#"{"rds":{"data_dir":"/file/rds","pg_bin_dir":"relative-uninstalled-postgres"},"lambda":{"runtime_packs_dir":"/file/packs"}}"#, &[]).unwrap();
+    assert_eq!(config.rds.data_dir, PathBuf::from("/file/rds"));
+    assert_eq!(
+        config.rds.pg_bin_dir,
+        Some(
+            std::env::current_dir()
+                .unwrap()
+                .join("relative-uninstalled-postgres")
+        )
+    );
+    assert_eq!(
+        config.lambda.runtime_packs_dir,
+        PathBuf::from("/file/packs")
+    );
+    let overridden = resolve(
+        r#"{"rds":{"data_dir":"/file/rds","pg_bin_dir":"/file/tools"}}"#,
+        &[
+            ("LOCALLYCLOUD_RDS_DATA_DIR", "/env/rds"),
+            ("LOCALLYCLOUD_PG_BIN_DIR", "/env/tools"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(overridden.rds.data_dir, PathBuf::from("/env/rds"));
+    assert_eq!(overridden.rds.pg_bin_dir, Some(PathBuf::from("/env/tools")));
+    assert!(resolve("{}", &[("LOCALLYCLOUD_PG_BIN_DIR", "")]).is_err());
 }

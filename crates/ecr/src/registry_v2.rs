@@ -4,7 +4,8 @@
 //! requests here after validating a scoped, unexpired Basic token.
 use crate::blob_store::{BlobReader, BlobStore, Checkpoint, FileId, SealError, Spool, CHUNK};
 use crate::persistence::{EcrStateError, Persistence};
-use std::collections::BTreeMap;
+use crate::ImageId;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -341,6 +342,102 @@ impl RegistryV2Handler {
         }
         Ok(())
     }
+    pub(crate) fn delete_images(
+        &self,
+        account: &str,
+        region: &str,
+        name: &str,
+        identifiers: &[ImageId<'_>],
+    ) -> Result<Option<Value>, EcrStateError> {
+        let mut repos = self
+            .repos
+            .lock()
+            .map_err(|_| std::io::Error::other("ECR registry state unavailable"))?;
+        let key = RepoKey {
+            account: account.into(),
+            region: region.into(),
+            name: name.into(),
+        };
+        let Some(repo) = repos.get_mut(&key) else {
+            return Ok(None);
+        };
+        let mut removed_tags = BTreeSet::new();
+        let mut removed_manifests = BTreeSet::new();
+        let mut removals = Vec::new();
+        let mut deleted = Vec::new();
+        let mut failures = Vec::new();
+        for identifier in identifiers {
+            let digest = match identifier {
+                ImageId::Digest(digest) => repo
+                    .manifests
+                    .contains_key(*digest)
+                    .then(|| (*digest).to_owned()),
+                ImageId::Tag(tag) | ImageId::TaggedDigest { tag, .. } => repo
+                    .tags
+                    .get(*tag)
+                    .filter(|digest| {
+                        !removed_tags.contains(*tag) && repo.manifests.contains_key(*digest)
+                    })
+                    .cloned(),
+            }
+            .filter(|digest| !removed_manifests.contains(digest));
+            let Some(digest) = digest else {
+                failures.push(json!({"imageId":identifier.value(),"failureCode":"ImageNotFound","failureReason":"Requested image not found"}));
+                continue;
+            };
+            if let ImageId::TaggedDigest {
+                digest: expected, ..
+            } = identifier
+            {
+                if *expected != digest {
+                    failures.push(json!({"imageId":identifier.value(),"failureCode":"ImageTagDoesNotMatchDigest","failureReason":"Image tag does not match digest"}));
+                    continue;
+                }
+            }
+            let tags = match identifier.tag() {
+                Some(tag) => vec![tag.to_owned()],
+                None => repo
+                    .tags
+                    .iter()
+                    .filter(|(tag, target)| **target == digest && !removed_tags.contains(*tag))
+                    .map(|(tag, _)| tag.clone())
+                    .collect::<Vec<_>>(),
+            };
+            let remove_manifest = identifier.tag().is_none()
+                || !repo.tags.iter().any(|(tag, target)| {
+                    *target == digest && !removed_tags.contains(tag) && !tags.contains(tag)
+                });
+            removed_tags.extend(tags.iter().cloned());
+            if remove_manifest {
+                removed_manifests.insert(digest.clone());
+            }
+            let mut result = json!({"imageDigest":digest});
+            if let Some(tag) = identifier.tag() {
+                result["imageTag"] = json!(tag);
+            }
+            deleted.push(result);
+            removals.push(ImageRemoval {
+                digest,
+                tags,
+                remove_manifest,
+            });
+        }
+        if !removals.is_empty() {
+            if let Some(persistence) = &self.persistence {
+                persistence.delete_images(&key, &removals)?;
+            }
+            for removal in removals {
+                for tag in removal.tags {
+                    repo.tags.remove(&tag);
+                }
+                if removal.remove_manifest {
+                    repo.manifests.remove(&removal.digest);
+                }
+            }
+        }
+        Ok(Some(json!({"imageIds":deleted,"failures":failures})))
+    }
+
     pub(crate) fn image_ids(&self, account: &str, region: &str, name: &str) -> Option<Vec<Value>> {
         let repos = self.repos.lock().ok()?;
         let key = RepoKey {
@@ -986,6 +1083,12 @@ impl RegistryV2Handler {
         }
     }
 }
+pub(crate) struct ImageRemoval {
+    pub digest: String,
+    pub tags: Vec<String>,
+    pub remove_manifest: bool,
+}
+
 pub(crate) enum DeleteRepositoryError {
     Missing,
     NotEmpty,

@@ -4582,7 +4582,7 @@ impl Provisioner {
             .map(str::to_string)
             .unwrap_or_else(|| generate_name(stack_name, logical_id, 64));
 
-        // Resolve the code package into an inline base64 zip the Lambda service accepts.
+        // The owning Lambda service resolves image references through the ECR integration.
         let code = self.resolve_code(props).await?;
 
         let mut body = json!({
@@ -4593,6 +4593,8 @@ impl Provisioner {
         for (cfn, api) in [
             ("Handler", "Handler"),
             ("Runtime", "Runtime"),
+            ("PackageType", "PackageType"),
+            ("ImageConfig", "ImageConfig"),
             ("Role", "Role"),
             ("Description", "Description"),
             ("Architectures", "Architectures"),
@@ -4671,6 +4673,7 @@ impl Provisioner {
         previous_props: &Value,
         props: &Value,
     ) -> Result<(), CfnError> {
+        let package = crate::function_package::FunctionPackage::parse(props)?;
         let reserved = lambda_reserved_concurrency(logical_id, props)?;
         let tracing = lambda_tracing_mode(logical_id, props)?;
         // Stacks created before TracingConfig was forwarded may hold a value Lambda never saw.
@@ -4736,8 +4739,14 @@ impl Provisioner {
                         ("Description", "Description"),
                         ("Environment", "Environment"),
                         ("VpcConfig", "VpcConfig"),
+                        ("ImageConfig", "ImageConfig"),
                     ],
                 );
+                if package == crate::function_package::FunctionPackage::Image
+                    && properties.get("ImageConfig").is_none()
+                {
+                    configuration["ImageConfig"] = json!({});
+                }
                 if let Some(memory) = properties.get("MemorySize") {
                     configuration["MemorySize"] = coerce_number(memory);
                 }
@@ -5761,6 +5770,28 @@ impl Provisioner {
                 "Lambda function is missing Code".into(),
             ));
         };
+        if crate::function_package::FunctionPackage::parse(props)?
+            == crate::function_package::FunctionPackage::Image
+        {
+            let image = code
+                .get("ImageUri")
+                .and_then(Value::as_str)
+                .filter(|uri| !uri.is_empty())
+                .ok_or_else(|| {
+                    CfnError::Validation("Image function Code requires ImageUri".into())
+                })?;
+            if code.as_object().is_none_or(|fields| fields.len() != 1) {
+                return Err(CfnError::Validation(
+                    "Image function Code supports only ImageUri".into(),
+                ));
+            }
+            return Ok(json!({"ImageUri": image}));
+        }
+        if code.get("ImageUri").is_some() {
+            return Err(CfnError::Validation(
+                "Code.ImageUri requires PackageType Image".into(),
+            ));
+        }
         if let Some(source) = code.get("ZipFile") {
             const MAX_INLINE_BYTES: usize = 4 * 1024 * 1024;
             let source = source.as_str().ok_or_else(|| {
@@ -9826,6 +9857,47 @@ fn enc(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn image_code_adapter_preserves_uri_and_rejects_mixed_packages_before_dispatch() {
+        let p = super::Provisioner::new(
+            std::sync::Weak::new(),
+            "us-east-1".into(),
+            "123456789012".into(),
+        );
+        let props = serde_json::json!({"PackageType":"Image","Code":{"ImageUri":"123456789012.dkr.ecr.us-east-1.amazonaws.com/app:v1"}});
+        assert_eq!(p.resolve_code(&props).await.unwrap(), props["Code"]);
+        for invalid in [
+            serde_json::json!({"PackageType":"Image","Code":{"ZipFile":"ignored"}}),
+            serde_json::json!({"PackageType":"Image","Code":{"ImageUri":"image","ZipFile":"ignored"}}),
+            serde_json::json!({"PackageType":"Zip","Runtime":"nodejs22.x","Code":{"ImageUri":"image","ZipFile":"exports.handler=()=>{}"}}),
+            serde_json::json!({"PackageType":"other","Code":{"ImageUri":"image"}}),
+        ] {
+            assert!(p.resolve_code(&invalid).await.is_err());
+        }
+        let current = crate::template::ResolvedResource {
+            ref_value: "named-function".into(),
+            attributes: Default::default(),
+        };
+        let previous = serde_json::json!({"FunctionName":"named-function"});
+        let next = serde_json::json!({"FunctionName":"named-function","PackageType":"Image"});
+        let result = p
+            .replace_if_required(
+                "Function",
+                "AWS::Lambda::Function",
+                &current,
+                &previous,
+                &next,
+                super::Replacement::Update(crate::template::ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("custom-named resource"));
+    }
+
     #[test]
     fn api_gateway_response_statuses_are_validated_before_provisioning() {
         let fields = [

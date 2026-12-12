@@ -65,6 +65,7 @@ pub struct StartupConfig {
     pub firehose: FirehoseConfig,
     pub cognito: CognitoConfig,
     pub logs: LogsConfig,
+    pub rds: locallycloud_rds::ResolvedRdsConfig,
 }
 
 pub struct StateConfig {
@@ -140,6 +141,7 @@ struct FileConfig {
     firehose: FirehoseConfig,
     cognito: CognitoConfig,
     logs: LogsConfig,
+    rds: locallycloud_rds::RdsConfig,
 }
 
 fn invalid(setting: &str) -> StartupError {
@@ -277,6 +279,10 @@ impl StartupConfig {
         let iam_credentials = IamCredentials::from_lookup(&common.account_id, iam, get)
             .map_err(|error| StartupError::Invalid(error.to_string()))?;
         let current_dir = std::env::current_dir()?;
+        let rds = document
+            .rds
+            .resolve_with(get, &current_dir)
+            .map_err(StartupError::Invalid)?;
         let lambda = document
             .lambda
             .resolve_with(get, &current_dir)
@@ -366,6 +372,7 @@ impl StartupConfig {
             firehose,
             cognito,
             logs,
+            rds,
         })
     }
 }

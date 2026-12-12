@@ -578,6 +578,7 @@ async fn main() {
         std::time::Duration::from_millis(startup.lambda.state_events_delivery_timeout_ms);
     let state_events_retry_interval =
         std::time::Duration::from_millis(startup.lambda.state_events_retry_interval_ms);
+    let rds_packs = startup.lambda.runtime_packs_dir.clone();
     let lambda_handler = locallycloud_lambda::service::register_with_execution_settings(
         &registry,
         endpoint.guest_endpoint(),
@@ -957,7 +958,12 @@ async fn main() {
         std::process::exit(4);
     }
     locallycloud_xray::register(&registry);
-    let arc = locallycloud_arc::register(&registry);
+    let arc_registry = registry.clone();
+    let arc_state = state.clone();
+    let arc = initialize_persistent_service("route53-recovery-control", move || {
+        locallycloud_arc::register_with_state(&arc_registry, arc_state)
+    })
+    .await;
     {
         let registry = registry.clone();
         let state = state.clone();
@@ -977,7 +983,12 @@ async fn main() {
         })
         .await;
     }
-    let route53 = locallycloud_route53::register(&registry);
+    let route53_registry = registry.clone();
+    let route53_state = state.clone();
+    let route53 = initialize_persistent_service("route53", move || {
+        locallycloud_route53::register_with_state(&route53_registry, route53_state)
+    })
+    .await;
     route53.set_routing_control_resolver(Arc::new(move |arn| arc.is_on(arn)));
     let alias_gateway = gateway_waf.clone();
     let alias_address = if config.listen_addr.ip().is_unspecified() {
@@ -1082,18 +1093,11 @@ async fn main() {
         .await;
     }
     let rds_registry = registry.clone();
-    let rds_registration =
-        tokio::task::spawn_blocking(move || locallycloud_rds::register(&rds_registry))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result.map_err(|error| error.to_string()));
-    let rds = match rds_registration {
-        Ok(rds) => rds,
-        Err(error) => {
-            tracing::error!(%error, "failed to register RDS");
-            std::process::exit(4);
-        }
-    };
+    let rds_config = startup.rds;
+    let rds = initialize_persistent_service("rds", move || {
+        locallycloud_rds::register(&rds_registry, rds_config, rds_packs)
+    })
+    .await;
     if let Err(error) = rds.recover_runtime().await {
         tracing::error!(%error,"RDS runtime recovery failed; data retained");
         std::process::exit(4);

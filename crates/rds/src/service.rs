@@ -147,6 +147,7 @@ pub struct RdsHandler {
     root_lease: Arc<std::fs::File>,
     engine: Arc<OciEngine>,
     host_override: Option<PostgresRuntime>,
+    pg_bin_dir: Option<PathBuf>,
     instances: Arc<Mutex<HashMap<Key, Instance>>>,
     snapshots: Arc<Mutex<HashMap<Key, Snapshot>>>,
     clusters: Arc<Mutex<HashMap<Key, Cluster>>>,
@@ -189,6 +190,15 @@ impl RdsHandler {
     }
 
     pub fn new(root: PathBuf) -> Result<Self, locallycloud_state::StateError> {
+        let packs = root.join("runtime-packs");
+        Self::with_runtime_configuration(root, None, packs)
+    }
+
+    pub fn with_runtime_configuration(
+        root: PathBuf,
+        pg_bin_dir: Option<PathBuf>,
+        runtime_packs: PathBuf,
+    ) -> Result<Self, locallycloud_state::StateError> {
         let root_lease = Arc::new(locallycloud_state::StateDb::lock_directory(&root)?);
         let pending_oci = oci::pending(&root);
         let mut instances = HashMap::new();
@@ -364,11 +374,16 @@ impl RdsHandler {
             }
         }
         let subnet_groups = load_subnet_groups(&root);
-        let engine = Arc::new(OciEngine::new(root.clone(), root_lease.clone()));
+        let engine = Arc::new(OciEngine::new(
+            root.clone(),
+            root_lease.clone(),
+            runtime_packs,
+        ));
         Ok(Self {
             root,
             engine,
             host_override: None,
+            pg_bin_dir,
             root_lease,
             instances: Arc::new(Mutex::new(instances)),
             snapshots: Arc::new(Mutex::new(snapshots)),
@@ -397,11 +412,11 @@ impl RdsHandler {
         if let Some(runtime) = &self.host_override {
             return Ok(DatabaseRuntime::Host(runtime.clone()));
         }
-        if std::env::var_os("LOCALLYCLOUD_PG_BIN_DIR").is_some() {
-            return runtime::resolve_from_env()
+        if let Some(directory) = &self.pg_bin_dir {
+            return runtime::resolve(Some(directory), None, &[])
                 .await
                 .map(DatabaseRuntime::Host)
-                .map_err(|e| e.to_string());
+                .map_err(|_| runtime::RuntimeError::Missing.to_string());
         }
         Ok(DatabaseRuntime::Oci(self.engine.clone()))
     }
@@ -2341,21 +2356,14 @@ impl NativeHandler for RdsHandler {
 
 pub fn register(
     registry: &ServiceRegistry,
+    config: crate::ResolvedRdsConfig,
+    runtime_packs: PathBuf,
 ) -> Result<Arc<RdsHandler>, locallycloud_state::StateError> {
-    let root = match std::env::var_os("LOCALLYCLOUD_RDS_DATA_DIR").filter(|value| !value.is_empty())
-    {
-        Some(value) => {
-            let path = PathBuf::from(value);
-            if !path.is_absolute() {
-                return Err(locallycloud_state::StateError::InvalidPath(
-                    "LOCALLYCLOUD_RDS_DATA_DIR",
-                ));
-            }
-            path
-        }
-        None => locallycloud_state::StateDb::data_dir()?.join("rds"),
-    };
-    let handler = Arc::new(RdsHandler::new(root)?);
+    let handler = Arc::new(RdsHandler::with_runtime_configuration(
+        config.data_dir,
+        config.pg_bin_dir,
+        runtime_packs,
+    )?);
     let mut metadata = ServiceMetadata::new(AwsProtocol::Query, None);
     metadata.known_actions = [
         "CreateDBCluster",
@@ -3319,6 +3327,27 @@ impl Error {
 mod query_input_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn injected_host_selection_fails_lazily_without_switching_to_oci() {
+        let root = std::env::temp_dir().join(format!("lc-rds-selection-{}", uuid::Uuid::new_v4()));
+        let handler = RdsHandler::with_runtime_configuration(
+            root.clone(),
+            Some(root.join("missing-tools")),
+            root.join("missing-packs"),
+        )
+        .unwrap();
+        let error = handler
+            .resolve_runtime()
+            .await
+            .err()
+            .expect("missing injected tools must fail");
+        assert!(error.contains("initdb"), "{error}");
+        assert!(!error.contains(&root.to_string_lossy().to_string()));
+        assert!(handler.instances.lock().await.is_empty());
+        drop(handler);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
     #[test]
     fn empty_optional_members_are_absent() {
         let input = Input::parse(&ServiceRequest {
@@ -3417,7 +3446,6 @@ mod process_status_tests {
             let result = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "service::process_status_tests::delete_preserves_data_when_postgres_status_is_unknown", "--nocapture"])
                 .env(CHILD, &root)
-                .env("LOCALLYCLOUD_PG_BIN_DIR", root.join("bin"))
                 .kill_on_drop(true)
                 .output().await.unwrap();
             tokio::fs::remove_dir_all(root).await.unwrap();
@@ -3444,10 +3472,13 @@ mod process_status_tests {
                 .unwrap();
         }
         let opening = root.join("rds");
-        let handler = tokio::task::spawn_blocking(move || RdsHandler::new(opening))
-            .await
-            .unwrap()
-            .unwrap();
+        let packs = root.join("runtime-packs");
+        let handler = tokio::task::spawn_blocking(move || {
+            RdsHandler::with_runtime_configuration(opening, Some(bin), packs)
+        })
+        .await
+        .unwrap()
+        .unwrap();
         let instance = Instance {
             engine_version: None,
             id: "protected".into(),

@@ -13,6 +13,7 @@
 pub mod config;
 pub use config::CloudFormationConfig;
 pub mod error;
+mod function_package;
 pub mod model;
 mod persistence;
 pub mod proto;
