@@ -632,8 +632,11 @@ pub async fn create_bucket(
     ctx: &Ctx<'_>,
     name: &str,
     headers: &HeaderMap,
+    body: &[u8],
 ) -> Result<Response, S3Error> {
     crate::addr::validate_bucket_name(name)?;
+    let location = crate::endpoint::create_location(body)?;
+    let region = location.as_deref().unwrap_or(ctx.region);
     let account_regional = match headers.get("x-amz-bucket-namespace") {
         None => false,
         Some(value) if value == "global" => false,
@@ -648,12 +651,12 @@ pub async fn create_bucket(
         if ctx.account.len() != 12 || !ctx.account.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(S3Error::InvalidBucketName);
         }
-        if matches!(ctx.region, "me-south-1" | "me-central-1") {
+        if matches!(region, "me-south-1" | "me-central-1") {
             return Err(S3Error::InvalidRequest(
                 "Account regional buckets are unavailable in this Region".into(),
             ));
         }
-        let suffix = format!("-{}-{}-an", ctx.account, ctx.region);
+        let suffix = format!("-{}-{}-an", ctx.account, region);
         if name
             .strip_suffix(&suffix)
             .is_none_or(|prefix| prefix.is_empty())
@@ -674,7 +677,7 @@ pub async fn create_bucket(
         }
     };
     ctx.store
-        .create(ctx.account, name, ctx.region, object_lock_enabled)?;
+        .create(ctx.account, name, region, object_lock_enabled)?;
     Ok(Response::builder()
         .status(200)
         .header("Location", format!("/{name}"))

@@ -55,10 +55,28 @@ pub enum S3Error {
     BucketNotEmpty,
     #[error("The specified bucket is not valid.")]
     InvalidBucketName,
+    #[error("The specified location-constraint is not valid")]
+    InvalidLocationConstraint,
+    #[error("The request signature version is not supported")]
+    UnsupportedSignature,
+    #[error("The specified Multi-Region Access Point does not exist")]
+    NoSuchMultiRegionAccessPoint,
+    #[error("The specified request was not found")]
+    NoSuchAsyncRequest,
+    #[error(
+        "Your Multi-Region Access Point idempotency token was already used for a different request"
+    )]
+    ClientTokenConflict,
+    #[error("Please reduce your request rate")]
+    SlowDown,
+    #[error("The bucket you tried to delete has access points attached. Delete your access points before deleting your bucket.")]
+    BucketHasAccessPointsAttached,
     #[error("At least one of the pre-conditions you specified did not hold")]
     PreconditionFailed,
     #[error("Not Modified")]
     NotModified,
+    #[error("The bucket you are attempting to access must be addressed using the specified endpoint. Please send all future requests to this endpoint.")]
+    PermanentRedirect { endpoint: String },
     #[error("The requested range is not satisfiable")]
     InvalidRange,
     #[error("The Content-MD5 you specified did not match what we received.")]
@@ -138,6 +156,13 @@ impl From<Refusal> for S3Error {
 impl S3Error {
     pub fn code(&self) -> &'static str {
         match self {
+            S3Error::PermanentRedirect { .. } => "PermanentRedirect",
+            S3Error::InvalidLocationConstraint => "InvalidLocationConstraint",
+            S3Error::NoSuchMultiRegionAccessPoint => "NoSuchMultiRegionAccessPoint",
+            S3Error::NoSuchAsyncRequest => "NoSuchAsyncRequest",
+            S3Error::ClientTokenConflict => "ClientTokenConflict",
+            S3Error::SlowDown => "SlowDown",
+            S3Error::BucketHasAccessPointsAttached => "BucketHasAccessPointsAttached",
             S3Error::NoSuchBucket => "NoSuchBucket",
             S3Error::NoSuchBucketPolicy => "NoSuchBucketPolicy",
             S3Error::NoSuchCORSConfiguration => "NoSuchCORSConfiguration",
@@ -159,6 +184,7 @@ impl S3Error {
             S3Error::BucketAlreadyOwnedByYou => "BucketAlreadyOwnedByYou",
             S3Error::BucketAlreadyExists => "BucketAlreadyExists",
             S3Error::BucketNotEmpty => "BucketNotEmpty",
+            S3Error::UnsupportedSignature => "UnsupportedSignature",
             S3Error::InvalidBucketName => "InvalidBucketName",
             S3Error::PreconditionFailed => "PreconditionFailed",
             S3Error::NotModified => "NotModified",
@@ -197,6 +223,13 @@ impl S3Error {
 
     pub fn http_status(&self) -> u16 {
         match self {
+            S3Error::PermanentRedirect { .. } => 301,
+            S3Error::InvalidLocationConstraint => 400,
+            S3Error::NoSuchMultiRegionAccessPoint => 404,
+            S3Error::NoSuchAsyncRequest => 404,
+            S3Error::ClientTokenConflict => 409,
+            S3Error::SlowDown => 503,
+            S3Error::BucketHasAccessPointsAttached => 400,
             S3Error::NoSuchBucket
             | S3Error::NoSuchKey
             | S3Error::NoSuchKeyDeleteMarker
@@ -214,7 +247,8 @@ impl S3Error {
             S3Error::BucketAlreadyOwnedByYou
             | S3Error::BucketAlreadyExists
             | S3Error::BucketNotEmpty => 409,
-            S3Error::InvalidBucketName
+            S3Error::UnsupportedSignature
+            | S3Error::InvalidBucketName
             | S3Error::AccessControlListNotSupported
             | S3Error::BadDigest
             | S3Error::InvalidDigest
@@ -267,8 +301,14 @@ impl S3Error {
                 .body(Body::empty())
                 .expect("304 response is always valid");
         }
+        let endpoint = match &self {
+            Self::PermanentRedirect { endpoint } => {
+                format!("<Endpoint>{}</Endpoint>", escape(endpoint))
+            }
+            _ => String::new(),
+        };
         let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource><RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource><RequestId>{}</RequestId><HostId>{}</HostId>{endpoint}</Error>",
             self.code(),
             escape(&self.to_string()),
             escape(resource),

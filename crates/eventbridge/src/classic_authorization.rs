@@ -132,6 +132,7 @@ fn verified_service_source<'a>(
 use crate::delivery::{EVENT_BUS_FORWARDING_HEADER, FORWARDED_EVENT_FIELD};
 
 fn forwarded_event(
+    store: &EbStore,
     req: &ServiceRequest,
     operation: &str,
     body: &Value,
@@ -158,11 +159,13 @@ fn forwarded_event(
         .get("x-locallycloud-source-arn")
         .and_then(|value| value.to_str().ok())
         .ok_or_else(EventsError::unexplained_denial)?;
-    match crate::arn::EbArn::parse(source)? {
-        crate::arn::EbArn::Rule {
-            account, region, ..
-        } if account == req.account_id && region == req.region => {}
-        _ => return Err(EventsError::unexplained_denial()),
+    if !crate::global_endpoints::replication_source(store, req, source, body)? {
+        match crate::arn::EbArn::parse(source)? {
+            crate::arn::EbArn::Rule {
+                account, region, ..
+            } if account == req.account_id && region == req.region => {}
+            _ => return Err(EventsError::unexplained_denial()),
+        }
     }
     let entries = crate::events::event_entries(body)?;
     let [entry] = entries else {
@@ -218,7 +221,7 @@ pub(super) async fn check(
     operation: &str,
     body: &Value,
 ) -> Result<crate::events::RequestAuthorization, EventsError> {
-    let forwarded_event = forwarded_event(req, operation, body)?;
+    let forwarded_event = forwarded_event(store, req, operation, body)?;
     let producer = if let Some(producer) = service_producer(req) {
         if operation != "PutEvents" {
             return Err(EventsError::unexplained_denial());
@@ -235,6 +238,7 @@ pub(super) async fn check(
     };
     let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
         return Ok(crate::events::RequestAuthorization {
+            endpoint: None,
             forwarded_event: forwarded_event.clone(),
             producer,
             entry_results: None,
@@ -242,6 +246,7 @@ pub(super) async fn check(
     };
     if !evaluator.strict_sigv4_required() {
         return Ok(crate::events::RequestAuthorization {
+            endpoint: None,
             forwarded_event: forwarded_event.clone(),
             producer,
             entry_results: None,
@@ -380,6 +385,7 @@ pub(super) async fn check(
             entry_results.push(result);
         }
         return Ok(crate::events::RequestAuthorization {
+            endpoint: None,
             forwarded_event: forwarded_event.clone(),
             producer,
             entry_results: Some(entry_results),
@@ -390,6 +396,18 @@ pub(super) async fn check(
         .and_then(Value::as_str)
         .unwrap_or("default");
     let resource = match operation {
+        "CreateEndpoint" | "UpdateEndpoint" | "DeleteEndpoint" | "DescribeEndpoint" => {
+            let region = body
+                .get("HomeRegion")
+                .and_then(Value::as_str)
+                .unwrap_or(&req.region);
+            format!(
+                "arn:aws:events:{region}:{}:endpoint/{}",
+                req.account_id,
+                required(body, "Name")?
+            )
+        }
+        "ListEndpoints" => "*".into(),
         "CreateEventBus" | "DeleteEventBus" => bus(req, required(body, "Name")?),
         "UpdateEventBus" | "DescribeEventBus" => bus(
             req,
@@ -463,6 +481,31 @@ pub(super) async fn check(
         };
         authorize_action("events:TagResource", resource, BTreeMap::new())?;
     }
+    if matches!(operation, "CreateEndpoint" | "UpdateEndpoint") {
+        if let Some(role) = body.get("RoleArn").and_then(Value::as_str) {
+            evaluator
+                .authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                    execution_region: Some(req.region.clone()),
+                    delegated_caller: locallycloud_core::integration::identity::trusted_role(req),
+                    caller_context:
+                        locallycloud_core::integration::request_context::verified_request_context(
+                            req,
+                        ),
+                    source_arn: Some(crate::global_endpoints::assignment_source(
+                        store,
+                        &req.account_id,
+                        &req.region,
+                        body,
+                    )?),
+                    caller: identity.clone(),
+                    role_arn: role.into(),
+                    service_principal: "events.amazonaws.com".into(),
+                    action: "iam:PassRole".into(),
+                    resource: role.into(),
+                })
+                .map_err(|_| EventsError::unexplained_denial())?;
+        }
+    }
     if operation == "PutRule" {
         if let Some(role) = body.get("RoleArn").and_then(Value::as_str) {
             evaluator
@@ -516,6 +559,7 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
         }
     }
     Ok(crate::events::RequestAuthorization {
+        endpoint: None,
         forwarded_event: forwarded_event.clone(),
         producer,
         entry_results: None,
@@ -539,10 +583,12 @@ mod tests {
             region: "us-east-1".into(),
             request_id: "forward".into(),
         };
-        assert!(forwarded_event(&req, "PutEvents", &body).unwrap().is_none());
+        assert!(forwarded_event(&EbStore::new(), &req, "PutEvents", &body)
+            .unwrap()
+            .is_none());
         req.headers
             .insert(EVENT_BUS_FORWARDING_HEADER, "1".parse().unwrap());
-        assert!(forwarded_event(&req, "PutEvents", &body).is_err());
+        assert!(forwarded_event(&EbStore::new(), &req, "PutEvents", &body).is_err());
         locallycloud_core::integration::identity::IdentityPropagator::attach(
             &mut req.headers,
             &CallerIdentity::AssumedRole {
@@ -561,14 +607,14 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            forwarded_event(&req, "PutEvents", &body).unwrap(),
+            forwarded_event(&EbStore::new(), &req, "PutEvents", &body).unwrap(),
             Some(event)
         );
         req.headers.insert(
             "x-locallycloud-verified-external-sigv4",
             "1".parse().unwrap(),
         );
-        assert!(forwarded_event(&req, "PutEvents", &body).is_err());
+        assert!(forwarded_event(&EbStore::new(), &req, "PutEvents", &body).is_err());
     }
 
     #[tokio::test]

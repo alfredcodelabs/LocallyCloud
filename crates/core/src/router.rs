@@ -189,7 +189,22 @@ pub fn extract_service_from_credential_scope(
     x_amz_credential: Option<&str>,
 ) -> Option<ServiceName> {
     if let Some(auth) = authorization {
-        if auth.contains("AWS4-HMAC-SHA256") {
+        if auth.starts_with("AWS4-ECDSA-P256-SHA256 ") {
+            let credential = credential_value(auth)?;
+            let parts: Vec<_> = credential.split('/').collect();
+            return match parts.as_slice() {
+                [key, date, service, "aws4_request"]
+                    if !key.is_empty()
+                        && date.len() == 8
+                        && date.bytes().all(|b| b.is_ascii_digit())
+                        && !service.is_empty() =>
+                {
+                    Some(ServiceName::new(*service))
+                }
+                _ => None,
+            };
+        }
+        if auth.starts_with("AWS4-HMAC-SHA256 ") {
             if let Some(cred) = credential_value(auth) {
                 if let Some(name) = parse_scope(cred) {
                     return Some(name);

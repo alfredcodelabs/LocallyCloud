@@ -12,7 +12,7 @@ struct Rule {
     create_only: &'static [(&'static str, Option<&'static str>)],
 }
 
-const RULES: [Rule; 21] = [
+const RULES: [Rule; 24] = [
     Rule {
         resource_type: "AWS::Lambda::LayerVersion",
         name: None,
@@ -64,6 +64,25 @@ const RULES: [Rule; 21] = [
             ("/Endpoint", None),
             ("/Region", None),
         ],
+    },
+    Rule {
+        resource_type: "AWS::Events::Endpoint",
+        name: Some("/Name"),
+        create_only: &[("/Name", None)],
+    },
+    Rule {
+        resource_type: "AWS::S3::MultiRegionAccessPoint",
+        name: Some("/Name"),
+        create_only: &[
+            ("/Name", None),
+            ("/Regions", None),
+            ("/PublicAccessBlockConfiguration", None),
+        ],
+    },
+    Rule {
+        resource_type: "AWS::S3::MultiRegionAccessPointPolicy",
+        name: Some("/MrapName"),
+        create_only: &[("/MrapName", None)],
     },
     Rule {
         resource_type: "AWS::Events::Rule",

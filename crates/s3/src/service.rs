@@ -68,12 +68,13 @@ pub struct S3Handler {
     config: S3Config,
     credential_sources: Arc<S3CredentialSources>,
     store: Arc<AccountStore>,
+    mrap: Arc<crate::mrap::Store>,
     registry: Weak<ServiceRegistry>,
     notification_tx: mpsc::Sender<NotificationJob>,
     notification_rx: Mutex<Option<mpsc::Receiver<NotificationJob>>>,
     persistence: Option<S3Persistence>,
-    mutation_lock: tokio::sync::Mutex<()>,
-    namespace_gate: tokio::sync::RwLock<()>,
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
+    namespace_gate: Arc<tokio::sync::RwLock<()>>,
     persisted_in_route: AtomicBool,
     poisoned: AtomicBool,
 }
@@ -334,12 +335,13 @@ impl S3Handler {
             config,
             credential_sources,
             store: Arc::new(AccountStore::new()),
+            mrap: Arc::new(crate::mrap::Store::default()),
             registry,
             notification_tx,
             notification_rx: Mutex::new(Some(notification_rx)),
             persistence: None,
-            mutation_lock: tokio::sync::Mutex::new(()),
-            namespace_gate: tokio::sync::RwLock::new(()),
+            mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            namespace_gate: Arc::new(tokio::sync::RwLock::new(())),
             persisted_in_route: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
         })
@@ -409,9 +411,11 @@ impl S3Handler {
         config: S3Config,
         credential_sources: Arc<S3CredentialSources>,
     ) -> Result<Self, String> {
+        let mrap = Arc::new(crate::mrap::Store::with_state(state.clone())?);
         let persistence = S3Persistence::new(state)?;
         let mut handler =
             Self::with_registry_config_and_sources(registry, config, credential_sources)?;
+        handler.mrap = mrap;
         Arc::get_mut(&mut handler.store)
             .expect("new S3 store")
             .storage_keys = Arc::new(storage_keys);
@@ -543,6 +547,19 @@ impl S3Handler {
         Ok(migrated)
     }
 
+    fn request_shape(&self, request: &ServiceRequest) -> Result<Shape, S3Error> {
+        let host = request
+            .headers
+            .get("host")
+            .and_then(|value| value.to_str().ok());
+        Ok(
+            match crate::mrap::data::resolve(&self.mrap, host, request.uri.path())? {
+                Some((_, shape, _)) => shape,
+                None => resolve_with_endpoint(host, request.uri.path(), &self.endpoint_hostname),
+            },
+        )
+    }
+
     fn persist_request(
         &self,
         req: &ServiceRequest,
@@ -553,7 +570,7 @@ impl S3Handler {
         if is_s3_control(req, host) {
             return self.persist_bucket(&control_account(req, host), None, notifications);
         }
-        match resolve_with_endpoint(host, req.uri.path(), &self.endpoint_hostname) {
+        match self.request_shape(req)? {
             Shape::Bucket(name) | Shape::Object(name, _) => {
                 self.persist_bucket(storage_account, Some(&name), notifications)
             }
@@ -760,22 +777,17 @@ impl S3Handler {
         req: &ServiceRequest,
         storage_account: &str,
     ) -> Result<i64, S3Error> {
-        let host = req
-            .headers
-            .get("host")
-            .and_then(|value| value.to_str().ok());
-        let (bucket_name, event_count) =
-            match resolve_with_endpoint(host, req.uri.path(), &self.endpoint_hostname) {
-                Shape::Object(bucket, _) => (bucket, 1_usize),
-                Shape::Bucket(bucket)
-                    if req.method == Method::POST
-                        && QueryParams::parse(req.uri.query()).has("delete") =>
-                {
-                    let (objects, _) = ops::parse_delete_request(&req.body)?;
-                    (bucket, objects.len().min(1000))
-                }
-                _ => return Ok(0),
-            };
+        let (bucket_name, event_count) = match self.request_shape(req)? {
+            Shape::Object(bucket, _) => (bucket, 1_usize),
+            Shape::Bucket(bucket)
+                if req.method == Method::POST
+                    && QueryParams::parse(req.uri.query()).has("delete") =>
+            {
+                let (objects, _) = ops::parse_delete_request(&req.body)?;
+                (bucket, objects.len().min(1000))
+            }
+            _ => return Ok(0),
+        };
         let Some(bucket) = self.store.get(storage_account, &bucket_name) else {
             return Ok(0);
         };
@@ -1044,6 +1056,48 @@ impl S3Handler {
                     context.insert(key.into(), vec![value.into()]);
                 }
             }
+        }
+        let host = req
+            .headers
+            .get("host")
+            .and_then(|value| value.to_str().ok());
+        if let Some((point, shape, _)) =
+            crate::mrap::data::resolve(&self.mrap, host, req.uri.path())?
+        {
+            let point_resource = match shape {
+                Shape::Object(_, key) => format!("{}/object/{key}", point.arn()),
+                Shape::Bucket(_) => point.arn(),
+                Shape::Service => return Err(S3Error::AccessDenied),
+            };
+            context.insert("s3:dataaccesspointarn".into(), vec![point.arn()]);
+            context.insert(
+                "s3:dataaccesspointaccount".into(),
+                vec![point.account.clone()],
+            );
+            if (point.public_access_block.restrict_public_buckets
+                || self
+                    .store
+                    .account_public_access_block(&point.account)
+                    .is_some_and(|block| block.restrict_public_buckets))
+                && crate::mrap::control::policy_public(point.policy.as_deref())?
+                && req.account_id != point.account
+            {
+                return Err(S3Error::AccessDenied);
+            }
+            evaluator
+                .authorize_resource_policy_explained(
+                    AuthorizationRequest {
+                        request_identity: identity.clone(),
+                        delegated_identity: delegated.clone(),
+                        source_service: "s3".into(),
+                        action: action.into(),
+                        resource: point_resource,
+                        context: context.clone(),
+                    },
+                    point.policy.as_deref(),
+                    &point.account,
+                )
+                .map_err(S3Error::from)?;
         }
         evaluator
             .authorize_resource_policy_explained(
@@ -1450,7 +1504,7 @@ impl S3Handler {
             }
         }
 
-        let shape = resolve_with_endpoint(host, req.uri.path(), &self.endpoint_hostname);
+        let shape = self.request_shape(req)?;
         if let Shape::Bucket(bucket) | Shape::Object(bucket, _) = &shape {
             self.check_expected_owner(req, bucket, "x-amz-expected-bucket-owner")?;
             if req.method == Method::PUT && q.has("acl") {
@@ -1648,7 +1702,7 @@ impl S3Handler {
             (&Method::PUT, Shape::Bucket(b)) => {
                 self.authorize_action(req, "s3:CreateBucket", &format!("arn:aws:s3:::{b}"))
                     .await?;
-                ops::create_bucket(&ctx, b, &req.headers).await
+                ops::create_bucket(&ctx, b, &req.headers, &req.body).await
             }
             (&Method::DELETE, Shape::Bucket(b)) if q.has("encryption") => {
                 self.authorize_action(
@@ -1691,6 +1745,9 @@ impl S3Handler {
             (&Method::DELETE, Shape::Bucket(b)) => {
                 self.authorize_action(req, "s3:DeleteBucket", &format!("arn:aws:s3:::{b}"))
                     .await?;
+                if self.mrap.attached(storage_account, b)? {
+                    return Err(S3Error::BucketHasAccessPointsAttached);
+                }
                 ops::delete_bucket(&ctx, b).await
             }
             (&Method::HEAD, Shape::Bucket(b)) => {
@@ -2060,6 +2117,27 @@ impl S3Handler {
 
 #[async_trait]
 impl NativeHandler for S3Handler {
+    async fn global_endpoint_region(&self, host: &str) -> Option<String> {
+        let hostname = host.to_ascii_lowercase();
+        let Some(alias) = crate::mrap::data::alias(Some(&hostname)) else {
+            return crate::endpoint::global_region(&hostname, &self.store).await;
+        };
+        self.mrap
+            .alias(&alias)
+            .ok()?
+            .members
+            .iter()
+            .filter(|member| member.active)
+            .min_by(|a, b| a.region.cmp(&b.region))
+            .map(|member| member.region.clone())
+    }
+    async fn has_global_resources(&self, account: &str) -> Result<bool, &'static str> {
+        self.mrap
+            .list(account)
+            .map(|points| !points.is_empty())
+            .map_err(|_| "MRAP inventory unavailable")
+    }
+
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
         let _admission = self.mutation_lock.lock().await;
         if self.poisoned.load(Ordering::Acquire) {
@@ -2070,9 +2148,59 @@ impl NativeHandler for S3Handler {
         self.store.resource_regions(account).await
     }
 
-    async fn handle(&self, request: ServiceRequest) -> Response {
+    async fn handle(&self, mut request: ServiceRequest) -> Response {
         let host = request.headers.get("host").and_then(|v| v.to_str().ok());
-        let shape = resolve_with_endpoint(host, request.uri.path(), &self.endpoint_hostname);
+        if is_s3_control(&request, host) {
+            if let Some((operation, selector)) =
+                crate::mrap::operation(&request.method, request.uri.path())
+            {
+                if self.poisoned.load(Ordering::Acquire) {
+                    return S3Error::InternalError
+                        .into_response(request.uri.path(), &request.request_id);
+                }
+                if locallycloud_core::integration::sigv4::is_asymmetric(&request.headers) {
+                    return S3Error::UnsupportedSignature
+                        .into_response(request.uri.path(), &request.request_id);
+                }
+                let (store, buckets, registry) =
+                    (self.mrap.clone(), self.store.clone(), self.registry.clone());
+                let (mutation, namespace) =
+                    (self.mutation_lock.clone(), self.namespace_gate.clone());
+                let resource = request.uri.path().to_string();
+                let request_id = request.request_id.clone();
+                // Admission and commit survive a disconnected client together. In
+                // particular, member buckets cannot be deleted during a detached commit.
+                let result = tokio::spawn(async move {
+                    let _writer = if operation.mutating() {
+                        Some(mutation.lock_owned().await)
+                    } else {
+                        None
+                    };
+                    let _write = if operation.mutating() {
+                        Some(namespace.clone().write_owned().await)
+                    } else {
+                        None
+                    };
+                    let _read = if !operation.mutating() {
+                        Some(namespace.read_owned().await)
+                    } else {
+                        None
+                    };
+                    crate::mrap::handle(&store, &buckets, &registry, &request, operation, &selector)
+                        .await
+                })
+                .await;
+                return match result {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => error.into_response(&resource, &request_id),
+                    Err(_) => S3Error::InternalError.into_response(&resource, &request_id),
+                };
+            }
+        }
+        let shape = match self.request_shape(&request) {
+            Ok(shape) => shape,
+            Err(error) => return error.into_response(request.uri.path(), &request.request_id),
+        };
         let q = QueryParams::parse(request.uri.query());
         let unsigned_trailer = request
             .headers
@@ -2092,8 +2220,10 @@ impl NativeHandler for S3Handler {
             )
             .into_response(request.uri.path(), &request.request_id);
         }
-        let mutating = matches!(request.method, Method::PUT | Method::POST | Method::DELETE)
-            && !(request.method == Method::POST && q.has("select"));
+        let mutating = matches!(
+            request.method,
+            Method::PUT | Method::POST | Method::PATCH | Method::DELETE
+        ) && !(request.method == Method::POST && q.has("select"));
         // Immutable gate lookup does not read bucket metadata. Independent bucket
         // readers never wait on a different bucket's durable SQL mutation.
         let recovering = self.poisoned.load(Ordering::Acquire);
@@ -2117,6 +2247,46 @@ impl NativeHandler for S3Handler {
         };
         if recovering && self.recover_committed_state().is_err() {
             return S3Error::InternalError.into_response(request.uri.path(), &request.request_id);
+        }
+        let shape = match self.request_shape(&request) {
+            Ok(shape) => shape,
+            Err(error) => return error.into_response(request.uri.path(), &request.request_id),
+        };
+        let mrap = match crate::mrap::data::resolve(&self.mrap, host, request.uri.path()) {
+            Ok(point) => point,
+            Err(error) => return error.into_response(request.uri.path(), &request.request_id),
+        };
+        let asymmetric = locallycloud_core::integration::sigv4::is_asymmetric(&request.headers);
+        if asymmetric != mrap.is_some() {
+            return S3Error::UnsupportedSignature
+                .into_response(request.uri.path(), &request.request_id);
+        }
+        if let Some((point, _, region)) = mrap {
+            if let Err(error) = crate::mrap::data::validate_operation(&request.method, &shape, &q) {
+                return error.into_response(request.uri.path(), &request.request_id);
+            }
+            if (point.public_access_block.block_public_acls
+                || self
+                    .store
+                    .account_public_access_block(&point.account)
+                    .is_some_and(|block| block.block_public_acls))
+                && request
+                    .headers
+                    .get("x-amz-acl")
+                    .is_some_and(|value| value != "private" && value != "bucket-owner-full-control")
+            {
+                return S3Error::AccessDenied
+                    .into_response(request.uri.path(), &request.request_id);
+            }
+            if !locallycloud_core::integration::sigv4::region_permitted(&request.headers, &region) {
+                return S3Error::AccessDenied
+                    .into_response(request.uri.path(), &request.request_id);
+            }
+            if request.headers.contains_key("x-amz-copy-source") {
+                return S3Error::NotImplemented("MRAP CopyObject is not implemented".into())
+                    .into_response(request.uri.path(), &request.request_id);
+            }
+            request.region = region;
         }
         let storage_account = self.storage_account(&request, &shape);
         let gate = match &shape {
@@ -2142,10 +2312,31 @@ impl NativeHandler for S3Handler {
             None
         };
         let resource = request.uri.path().to_string();
+        let bucket_region = match &shape {
+            Shape::Bucket(name) | Shape::Object(name, _) if !is_s3_control(&request, host) => {
+                match self.store.resource_bucket(name) {
+                    Some((_, bucket)) => Some(bucket.read().await.region.clone()),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let creating_bucket = request.method == Method::PUT
+            && matches!(shape, Shape::Bucket(_))
+            && request.uri.query().is_none();
+        let redirect = if creating_bucket || crate::mrap::data::alias(host).is_some() {
+            None
+        } else {
+            bucket_region
+                .as_deref()
+                .and_then(|region| crate::endpoint::redirect(host, &shape, region))
+        };
         if mutating {
             self.persisted_in_route.store(false, Ordering::Release);
         }
-        let result = if self.poisoned.load(Ordering::Acquire) {
+        let result = if let Some(error) = redirect {
+            Err(error)
+        } else if self.poisoned.load(Ordering::Acquire) {
             Err(S3Error::InternalError)
         } else {
             self.route(&request, &storage_account).await
@@ -2165,12 +2356,19 @@ impl NativeHandler for S3Handler {
             Ok(response) => response,
             Err(err) => err.into_response(&resource, &request.request_id),
         };
+        if let Some(region) = bucket_region {
+            if let Ok(value) = HeaderValue::from_str(&region) {
+                response.headers_mut().insert("x-amz-bucket-region", value);
+            }
+        }
+        if request.method == Method::HEAD && matches!(shape, Shape::Bucket(_)) {
+            *response.body_mut() = Body::empty();
+        }
         let host = request
             .headers
             .get("host")
             .and_then(|value| value.to_str().ok());
         if request.method != Method::OPTIONS && !is_s3_control(&request, host) {
-            let shape = resolve_with_endpoint(host, request.uri.path(), &self.endpoint_hostname);
             let bucket = match &shape {
                 Shape::Bucket(bucket) | Shape::Object(bucket, _) => Some(bucket.as_str()),
                 Shape::Service => None,
@@ -7161,8 +7359,13 @@ mod restart_persistence_tests {
         let state = Arc::new(StateDb::open(root.path().join("state.sqlite3")).unwrap());
         let handler = super::tests::test_state_handler(Weak::new(), state.clone()).unwrap();
         for path in ["/first", "/second", "/first/untouched", "/second/untouched"] {
+            let body = if path.ends_with("/untouched") {
+                Bytes::from_static(b"old")
+            } else {
+                Bytes::new()
+            };
             assert!(handler
-                .handle(request(Method::PUT, path, Bytes::from_static(b"old")))
+                .handle(request(Method::PUT, path, body))
                 .await
                 .status()
                 .is_success());

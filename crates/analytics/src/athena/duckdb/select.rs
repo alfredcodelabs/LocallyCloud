@@ -290,18 +290,19 @@ fn visit(
                         0,
                     ));
                 }
-                Some(kind) if object.get("class").and_then(Value::as_str) == Some("WINDOW") => {
-                    if kind != "WINDOW_ROW_NUMBER"
-                        || object.get("function_name").and_then(Value::as_str) != Some("row_number")
-                        || ["schema", "catalog"].iter().any(|key| {
-                            object
-                                .get(*key)
-                                .and_then(Value::as_str)
-                                .is_some_and(|value| !value.is_empty())
-                        })
-                    {
-                        return Err(failure("Unsupported window function in DuckDB SELECT", 0));
-                    }
+                Some(kind)
+                    if object.get("class").and_then(Value::as_str) == Some("WINDOW")
+                        && (kind != "WINDOW_ROW_NUMBER"
+                            || object.get("function_name").and_then(Value::as_str)
+                                != Some("row_number")
+                            || ["schema", "catalog"].iter().any(|key| {
+                                object
+                                    .get(*key)
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|value| !value.is_empty())
+                            })) =>
+                {
+                    return Err(failure("Unsupported window function in DuckDB SELECT", 0));
                 }
                 Some(
                     "TABLE_FUNCTION" | "PIVOT" | "EXPRESSION_LIST" | "SHOW_REF" | "COLUMN_DATA"

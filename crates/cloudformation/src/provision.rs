@@ -32,6 +32,7 @@ pub(crate) use ecs_alb::validate_ecs_alb_property_names;
 mod dynamodb_multi_account;
 mod event_invoke_config;
 mod firehose;
+mod global_endpoints;
 #[cfg(test)]
 mod glue_tests;
 mod kinesis;
@@ -83,6 +84,8 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::Route53::RecordSet",
     "AWS::S3::Bucket",
     "AWS::S3::BucketPolicy",
+    "AWS::S3::MultiRegionAccessPoint",
+    "AWS::S3::MultiRegionAccessPointPolicy",
     "AWS::Kinesis::Stream",
     "AWS::KinesisFirehose::DeliveryStream",
     "AWS::SQS::Queue",
@@ -99,6 +102,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::SNS::Topic",
     "AWS::SNS::TopicPolicy",
     "AWS::SNS::Subscription",
+    "AWS::Events::Endpoint",
     "AWS::Events::EventBus",
     "AWS::Events::Rule",
     "AWS::Pipes::Pipe",
@@ -266,6 +270,17 @@ impl Provisioner {
             "AWS::Route53::RecordSet" => {
                 self.route53_record_set(logical_id, properties, "CREATE")
                     .await
+            }
+            "AWS::Events::Endpoint" => {
+                self.global_events_endpoint(logical_id, stack_name, properties, None)
+                    .await
+            }
+            "AWS::S3::MultiRegionAccessPoint" => {
+                self.global_s3_endpoint(logical_id, stack_name, properties)
+                    .await
+            }
+            "AWS::S3::MultiRegionAccessPointPolicy" => {
+                self.global_s3_policy(logical_id, properties).await
             }
             "AWS::S3::Bucket" => self.s3_bucket(logical_id, stack_name, properties).await,
             "AWS::S3::BucketPolicy" => self.s3_bucket_policy(properties).await,
@@ -619,6 +634,18 @@ impl Provisioner {
             "AWS::SNS::Subscription" => {
                 self.update_sns_subscription(logical_id, current, previous_properties, properties)
                     .await
+            }
+            "AWS::Events::Endpoint" => {
+                self.global_events_endpoint(
+                    logical_id,
+                    &self.stack_name(),
+                    properties,
+                    Some(current),
+                )
+                .await
+            }
+            "AWS::S3::MultiRegionAccessPointPolicy" => {
+                self.global_s3_policy(logical_id, properties).await
             }
             "AWS::Events::EventBus" => {
                 self.update_events_event_bus(logical_id, current, previous_properties, properties)
@@ -999,6 +1026,11 @@ impl Provisioner {
             "AWS::Route53::RecordSet" => {
                 self.change_route53_record_set(physical_id, properties, "DELETE")
                     .await
+            }
+            "AWS::Events::Endpoint" => self.delete_global_events_endpoint(physical_id).await,
+            "AWS::S3::MultiRegionAccessPoint" => self.delete_global_s3_endpoint(physical_id).await,
+            "AWS::S3::MultiRegionAccessPointPolicy" => {
+                self.delete_global_s3_policy(physical_id).await
             }
             "AWS::S3::Bucket" => self.delete_bucket(physical_id).await,
             "AWS::S3::BucketPolicy" => self.delete_bucket_policy(physical_id).await,
@@ -9082,6 +9114,19 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
 }
 
 fn s3_public_access_block_xml(logical_id: &str, value: &Value) -> Result<String, CfnError> {
+    public_access_block_xml(
+        logical_id,
+        "AWS::S3::Bucket",
+        "PublicAccessBlockConfiguration",
+        value,
+    )
+}
+fn public_access_block_xml(
+    logical_id: &str,
+    resource_type: &str,
+    root: &str,
+    value: &Value,
+) -> Result<String, CfnError> {
     let fields = [
         "BlockPublicAcls",
         "IgnorePublicAcls",
@@ -9090,23 +9135,23 @@ fn s3_public_access_block_xml(logical_id: &str, value: &Value) -> Result<String,
     ];
     if !value.is_object() {
         return Err(CfnError::Validation(format!(
-            "AWS::S3::Bucket {logical_id} PublicAccessBlockConfiguration must be an object"
+            "{resource_type} {logical_id} PublicAccessBlockConfiguration must be an object"
         )));
     }
     ensure_known_properties(
         logical_id,
-        "AWS::S3::Bucket.PublicAccessBlockConfiguration",
+        &format!("{resource_type}.PublicAccessBlockConfiguration"),
         value,
         &fields,
     )?;
-    let mut xml = String::from("<PublicAccessBlockConfiguration>");
+    let mut xml = format!("<{root}>");
     for field in fields {
         if let Some(value) = value.get(field) {
-            let boolean=match value { Value::Bool(v)=>*v, Value::String(v) if v=="true"=>true, Value::String(v) if v=="false"=>false, _=>return Err(CfnError::Validation(format!("AWS::S3::Bucket {logical_id} PublicAccessBlockConfiguration.{field} requires a boolean"))) };
+            let boolean=match value { Value::Bool(v)=>*v, Value::String(v) if v=="true"=>true, Value::String(v) if v=="false"=>false, _=>return Err(CfnError::Validation(format!("{resource_type} {logical_id} PublicAccessBlockConfiguration.{field} requires a boolean"))) };
             xml.push_str(&format!("<{field}>{boolean}</{field}>"));
         }
     }
-    xml.push_str("</PublicAccessBlockConfiguration>");
+    xml.push_str(&format!("</{root}>"));
     Ok(xml)
 }
 

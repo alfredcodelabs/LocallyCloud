@@ -44,6 +44,7 @@ pub(crate) enum ProducerScope {
 
 #[derive(Default)]
 pub(crate) struct RequestAuthorization {
+    pub endpoint: Option<crate::global_endpoints::Endpoint>,
     pub producer: ProducerScope,
     pub entry_results: Option<Vec<Result<(), EventsError>>>,
     pub forwarded_event: Option<Value>,
@@ -145,6 +146,17 @@ impl EventsService {
         body: &Value,
         authorization: RequestAuthorization,
     ) -> Result<Value, EventsError> {
+        if let Some(endpoint_operation) = crate::global_endpoints::Operation::parse(operation) {
+            let _admission = self.control_plane_gate.write().await;
+            return crate::global_endpoints::control(
+                &self.store,
+                &self.registry,
+                endpoint_operation,
+                ctx,
+                body,
+            )
+            .await;
+        }
         let mutation = durable_bus_mutation(operation);
         let _write = if mutation {
             Some(self.control_plane_gate.write().await)
@@ -161,6 +173,49 @@ impl EventsService {
             return Err(EventsError::Internal(
                 "durable EventBridge state is unavailable".into(),
             ));
+        }
+        if operation == "DeleteEventBus"
+            && !self
+                .store
+                .endpoints
+                .managed_rules(ctx.account, ctx.region, required(body, "Name")?)?
+                .is_empty()
+        {
+            return Err(EventsError::ConcurrentModification(
+                "Delete the endpoint's managed replication rules before deleting its event bus"
+                    .into(),
+            ));
+        }
+        if matches!(
+            operation,
+            "PutRule"
+                | "DeleteRule"
+                | "EnableRule"
+                | "DisableRule"
+                | "PutTargets"
+                | "RemoveTargets"
+        ) {
+            let name = required(
+                body,
+                if matches!(operation, "PutTargets" | "RemoveTargets") {
+                    "Rule"
+                } else {
+                    "Name"
+                },
+            )?;
+            if self
+                .store
+                .endpoints
+                .managed_rule(ctx.account, ctx.region, &bus_name(body), name)?
+                .is_some()
+            {
+                if body.get("Force").is_some_and(|force| force == true) {
+                    return Err(EventsError::NotImplemented("Force changes to endpoint-managed rules are unsupported; update or delete the endpoint".into()));
+                }
+                return Err(EventsError::ManagedRule(
+                    "This rule is managed by an EventBridge global endpoint".into(),
+                ));
+            }
         }
         let snapshot = if mutation {
             Some(self.store.bus_snapshot(ctx.account, ctx.region).await)
@@ -739,6 +794,15 @@ impl EventsService {
     ) -> Result<Value, EventsError> {
         let name = required(body, "Name")?;
         let bus_name = bus_name(body);
+        if let Some(rule) =
+            self.store
+                .endpoints
+                .managed_rule(ctx.account, ctx.region, &bus_name, name)?
+        {
+            let mut output = rule_json(&rule, Some(&bus_name));
+            output["ManagedBy"] = json!("events.amazonaws.com");
+            return Ok(output);
+        }
         let scope = self.store.scope(ctx.account, ctx.region).await;
         let state = scope.read().await;
         let rule = state
@@ -761,12 +825,24 @@ impl EventsService {
         let bus = state.buses.get(&bus_name).ok_or_else(|| {
             EventsError::ResourceNotFound(format!("Event bus {bus_name} does not exist"))
         })?;
-        let rules: Vec<_> = bus
+        let mut rules: BTreeMap<String, Value> = bus
             .rules
             .values()
             .filter(|rule| rule.name.starts_with(&prefix))
-            .map(|rule| rule_json(rule, None))
+            .map(|rule| (rule.name.clone(), rule_json(rule, None)))
             .collect();
+        for rule in self
+            .store
+            .endpoints
+            .managed_rules(ctx.account, ctx.region, &bus_name)?
+        {
+            if rule.name.starts_with(&prefix) {
+                let mut value = rule_json(&rule, None);
+                value["ManagedBy"] = json!("events.amazonaws.com");
+                rules.insert(rule.name, value);
+            }
+        }
+        let rules = rules.into_values().collect();
         paginated_response(body, "Rules", rules, "Limit")
     }
 
@@ -787,6 +863,20 @@ impl EventsService {
             .filter(|rule| rule.targets.iter().any(|target| target.arn == arn))
             .map(|rule| Value::String(rule.name.clone()))
             .collect();
+        for name in state
+            .buses
+            .keys()
+            .filter(|name| bus_filter.as_ref().is_none_or(|filter| filter == *name))
+        {
+            names.extend(
+                self.store
+                    .endpoints
+                    .managed_rules(ctx.account, ctx.region, name)?
+                    .into_iter()
+                    .filter(|rule| rule.targets.iter().any(|target| target.arn == arn))
+                    .map(|rule| json!(rule.name)),
+            );
+        }
         names.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
         paginated_response(body, "RuleNames", names, "Limit")
     }
@@ -1030,6 +1120,18 @@ impl EventsService {
     ) -> Result<Value, EventsError> {
         let name = required(body, "Rule")?;
         let bus_name = bus_name(body);
+        if let Some(rule) =
+            self.store
+                .endpoints
+                .managed_rule(ctx.account, ctx.region, &bus_name, name)?
+        {
+            return paginated_response(
+                body,
+                "Targets",
+                rule.targets.iter().map(target_json).collect(),
+                "Limit",
+            );
+        }
         let scope = self.store.scope(ctx.account, ctx.region).await;
         let state = scope.read().await;
         let rule = state
@@ -1297,7 +1399,13 @@ impl EventsService {
                 continue;
             }
             match self
-                .process_entry(ctx, entry, partner, authorization.forwarded_event.as_ref())
+                .process_entry(
+                    ctx,
+                    entry,
+                    partner,
+                    authorization.forwarded_event.as_ref(),
+                    authorization.endpoint.as_ref(),
+                )
                 .await
             {
                 Ok(id) => output.push(json!({"EventId":id})),
@@ -1316,6 +1424,7 @@ impl EventsService {
         entry: &Value,
         partner: bool,
         forwarded_event: Option<&Value>,
+        endpoint: Option<&crate::global_endpoints::Endpoint>,
     ) -> Result<String, EventsError> {
         let source = required(entry, "Source")?;
         let detail_type = required(entry, "DetailType")?;
@@ -1332,7 +1441,7 @@ impl EventsService {
             Some(value) => event_time(Some(value))?,
             None => self.clock.now(),
         };
-        let resources: Vec<String> = entry
+        let mut resources: Vec<String> = entry
             .get("Resources")
             .and_then(Value::as_array)
             .into_iter()
@@ -1340,6 +1449,11 @@ impl EventsService {
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect();
+        if let Some(endpoint) = endpoint {
+            if !resources.contains(&endpoint.arn) {
+                resources.push(endpoint.arn.clone());
+            }
+        }
         let event = forwarded_event.cloned().unwrap_or_else(|| {
             json!({
                 "version":"0","id":id,"detail-type":detail_type,"source":source,
@@ -1381,7 +1495,12 @@ impl EventsService {
                 return Ok(id);
             };
             let bus_arn = bus.arn.clone();
-            let rules: Vec<Rule> = bus.rules.values().cloned().collect();
+            let mut rules: Vec<Rule> = bus.rules.values().cloned().collect();
+            rules.extend(self.store.endpoints.managed_rules(
+                destination.account(),
+                destination.region(),
+                selected_bus,
+            )?);
             let now = self.clock.now();
             let mut archived = Vec::new();
             for archive in state
@@ -2131,10 +2250,16 @@ impl EventsService {
                         {
                             return;
                         }
-                        state
-                            .buses
-                            .get(&destination)
-                            .map(|bus| bus.rules.values().cloned().collect::<Vec<_>>())
+                        state.buses.get(&destination).and_then(|bus| {
+                            let mut rules = bus.rules.values().cloned().collect::<Vec<_>>();
+                            rules.extend(
+                                store
+                                    .endpoints
+                                    .managed_rules(&account, &region, &destination)
+                                    .ok()?,
+                            );
+                            Some(rules)
+                        })
                     };
                     let delivered =
                         if let (Some(rules), Some(registry)) = (rules, registry.upgrade()) {
@@ -3186,7 +3311,37 @@ async fn deliver_event_target(
     if registry.internal_dispatcher().is_none() {
         return false;
     }
-    let result = delivery::deliver(registry, &request, region, account).await;
+    let target_region = match EbArn::parse(rule_arn) {
+        Ok(EbArn::Rule {
+            region: source_region,
+            account: owner,
+            bus,
+            name,
+        }) if source_region == region && owner == account => {
+            match store.endpoints.managed_rule(account, region, &bus, &name) {
+                Ok(Some(rule))
+                    if rule.targets.iter().any(|configured| {
+                        configured.arn == request.arn && configured.role_arn == request.role_arn
+                    }) =>
+                {
+                    match EbArn::parse(&request.arn) {
+                        Ok(destination) => Some(destination.region().to_string()),
+                        Err(_) => return true,
+                    }
+                }
+                Ok(Some(_)) | Err(_) => return true,
+                Ok(None) => None,
+            }
+        }
+        _ => None,
+    };
+    let result = delivery::deliver(
+        registry,
+        &request,
+        target_region.as_deref().unwrap_or(region),
+        account,
+    )
+    .await;
     if result.is_err() && matches!(EbArn::parse(&target.arn), Ok(EbArn::EventBus { .. })) {
         warn!(
             service = "events",
@@ -4288,6 +4443,7 @@ mod tests {
                 &caller,
                 &body,
                 RequestAuthorization {
+                    endpoint: None,
                     forwarded_event: None,
                     producer: ProducerScope::Untrusted,
                     entry_results: Some(vec![Err(EventsError::unexplained_denial()), Ok(())]),
@@ -4308,6 +4464,7 @@ mod tests {
                 &caller,
                 &body,
                 RequestAuthorization {
+                    endpoint: None,
                     forwarded_event: None,
                     producer: ProducerScope::Untrusted,
                     entry_results: Some(vec![Ok(())]),

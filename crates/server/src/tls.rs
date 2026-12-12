@@ -18,6 +18,8 @@ pub(crate) struct ControlPlaneResolver {
     domains: Option<Arc<dyn TlsIdentityResolver>>,
     #[cfg(feature = "services")]
     regions: Option<automatic::RegionIdentities>,
+    #[cfg(feature = "services")]
+    global_scopes: Vec<Arc<dyn locallycloud_core::handler::NativeHandler>>,
 }
 
 impl ControlPlaneResolver {
@@ -41,6 +43,7 @@ impl ControlPlaneResolver {
                 hostname: "aws.localhost".into(),
                 identity,
                 domains,
+                global_scopes: Vec::new(),
                 regions: Some(automatic::RegionIdentities::new(
                     issuer_state,
                     cipher,
@@ -49,6 +52,15 @@ impl ControlPlaneResolver {
             },
             ca_path,
         ))
+    }
+
+    #[cfg(feature = "services")]
+    pub(super) fn with_global_scopes(
+        mut self,
+        scopes: Vec<Arc<dyn locallycloud_core::handler::NativeHandler>>,
+    ) -> Self {
+        self.global_scopes = scopes;
+        self
     }
 
     pub async fn load(
@@ -99,6 +111,8 @@ impl ControlPlaneResolver {
             domains,
             #[cfg(feature = "services")]
             regions: None,
+            #[cfg(feature = "services")]
+            global_scopes: Vec::new(),
         })
     }
 }
@@ -113,6 +127,22 @@ impl TlsIdentityResolver for ControlPlaneResolver {
             if let Some(regions) = &self.regions {
                 return regions.get(region).await;
             }
+        }
+        #[cfg(feature = "services")]
+        if normalized == "s3.amazonaws.com"
+            || normalized.ends_with(".s3.amazonaws.com")
+            || normalized.ends_with(".accesspoint.s3-global.amazonaws.com")
+            || normalized.ends_with(".endpoint.events.amazonaws.com")
+        {
+            for handler in &self.global_scopes {
+                if handler.global_endpoint_region(&normalized).await.is_some() {
+                    return match &self.regions {
+                        Some(issuer) => issuer.get_hostname(&normalized).await,
+                        None => self.resolve_without_sni().await,
+                    };
+                }
+            }
+            return None;
         }
         if locallycloud_core::tls::endpoint_hostname_matches(server_name, &self.hostname) {
             return self.resolve_without_sni().await;

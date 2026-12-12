@@ -134,6 +134,7 @@ fn identity_with_names(
         "*.execute-api.localhost".into(),
         "sync-aws.localhost".into(),
         "localhost".into(),
+        "*.localhost".into(),
         "127.0.0.1".into(),
         "::1".into(),
     ];
@@ -172,7 +173,7 @@ fn identity_with_names(
 }
 
 // Defensive bound on certificates and concurrent issuance, not an AWS region quota.
-const MAX_REGION_IDENTITIES: usize = 64;
+const MAX_DYNAMIC_IDENTITIES: usize = 64;
 
 type IdentityCell = std::sync::Arc<tokio::sync::OnceCell<std::sync::Arc<TlsIdentity>>>;
 
@@ -198,8 +199,7 @@ impl RegionIdentities {
     }
 
     pub(super) async fn get(&self, region: &str) -> Option<TlsIdentity> {
-        let cached = self.cache.lock().await.contains_key(region);
-        if !cached {
+        {
             let (handler, account) = self.scope.as_ref()?;
             if !handler
                 .resource_regions(account)
@@ -211,12 +211,17 @@ impl RegionIdentities {
                 return None;
             }
         }
+        self.get_hostname(&format!("*.execute-api.{region}.amazonaws.localhost"))
+            .await
+    }
+
+    pub(super) async fn get_hostname(&self, name: &str) -> Option<TlsIdentity> {
         let cell = {
             let mut cache = self.cache.lock().await;
-            if let Some(cell) = cache.get(region) {
+            if let Some(cell) = cache.get(name) {
                 cell.clone()
             } else {
-                if cache.len() >= MAX_REGION_IDENTITIES {
+                if cache.len() >= MAX_DYNAMIC_IDENTITIES {
                     let ready = cache
                         .iter()
                         .find(|(_, cell)| cell.initialized())
@@ -224,13 +229,13 @@ impl RegionIdentities {
                     cache.remove(&ready);
                 }
                 let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
-                cache.insert(region.to_owned(), cell.clone());
+                cache.insert(name.to_owned(), cell.clone());
                 cell
             }
         };
         let state = self.state.clone();
         let cipher = self.cipher.clone();
-        let name = format!("*.execute-api.{region}.amazonaws.localhost");
+        let name = name.to_string();
         let identity = cell
             .get_or_try_init(|| async move {
                 tokio::task::spawn_blocking(move || {
@@ -322,6 +327,17 @@ mod tests {
             panic!("region lookup fixture does not dispatch requests")
         }
 
+        async fn global_endpoint_region(&self, host: &str) -> Option<String> {
+            matches!(
+                host,
+                "s3.amazonaws.com"
+                    | "existing.s3.amazonaws.com"
+                    | "example.mrap.accesspoint.s3-global.amazonaws.com"
+                    | "primary.secondary.endpoint.events.amazonaws.com"
+            )
+            .then(|| "us-east-1".into())
+        }
+
         async fn resource_regions(&self, _: &str) -> Result<Vec<String>, &'static str> {
             Ok(vec!["us-east-1".into(), "us-west-2".into()])
         }
@@ -382,6 +398,7 @@ mod tests {
                     hostname: "aws.localhost".into(),
                     identity: restored,
                     domains: None,
+                    global_scopes: vec![Arc::new(ApiRegions)],
                     regions: Some(RegionIdentities::new(
                         state,
                         cipher,
@@ -424,6 +441,12 @@ mod tests {
                     .resolve("example.execute-api.localhost", address)
                     .resolve("example.execute-api.us-east-1.amazonaws.localhost", address)
                     .resolve("example.execute-api.us-west-2.amazonaws.localhost", address)
+                    .resolve("example.mrap.accesspoint.s3-global.amazonaws.com", address)
+                    .resolve("primary.secondary.endpoint.events.amazonaws.com", address)
+                    .resolve("s3.amazonaws.com", address)
+                    .resolve("existing.s3.amazonaws.com", address)
+                    .resolve("unknown.s3.amazonaws.com", address)
+                    .resolve("unknown.mrap.accesspoint.s3-global.amazonaws.com", address)
                     .resolve("foreign.invalid", address)
                     .add_root_certificate(reqwest::Certificate::from_pem(&ca).unwrap())
                     .timeout(std::time::Duration::from_secs(2))
@@ -437,6 +460,10 @@ mod tests {
                     "example.execute-api.localhost",
                     "example.execute-api.us-east-1.amazonaws.localhost",
                     "example.execute-api.us-west-2.amazonaws.localhost",
+                    "example.mrap.accesspoint.s3-global.amazonaws.com",
+                    "primary.secondary.endpoint.events.amazonaws.com",
+                    "s3.amazonaws.com",
+                    "existing.s3.amazonaws.com",
                 ] {
                     assert_eq!(
                         client
@@ -450,6 +477,22 @@ mod tests {
                         hostname
                     );
                 }
+                assert!(client
+                    .get(format!(
+                        "https://unknown.s3.amazonaws.com:{}/",
+                        address.port()
+                    ))
+                    .send()
+                    .await
+                    .is_err());
+                assert!(client
+                    .get(format!(
+                        "https://unknown.mrap.accesspoint.s3-global.amazonaws.com:{}/",
+                        address.port()
+                    ))
+                    .send()
+                    .await
+                    .is_err());
                 assert!(client
                     .get(format!("https://foreign.invalid:{}/", address.port()))
                     .send()

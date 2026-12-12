@@ -5,6 +5,7 @@ pub mod config;
 pub mod delivery;
 pub mod error;
 pub mod events;
+mod global_endpoints;
 pub mod http_client;
 pub mod model;
 pub mod pattern;

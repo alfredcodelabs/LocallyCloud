@@ -68,7 +68,9 @@ impl EbStore {
             );",
             )
             .map_err(|error| error.to_string())?;
+        let endpoints = crate::global_endpoints::Store::restore(state.clone(), &connection)?;
         let store = Self {
+            endpoints,
             persistence: Some(state),
             connection_crypto: crypto,
             ..Self::default()

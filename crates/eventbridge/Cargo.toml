@@ -12,6 +12,7 @@ locallycloud-core.workspace = true
 locallycloud-state.workspace = true
 aws-lc-rs.workspace = true
 base64.workspace = true
+quick-xml = "=0.42.0"
 zeroize.workspace = true
 zip.workspace = true
 rusqlite.workspace = true
@@ -22,6 +23,7 @@ axum.workspace = true
 http.workspace = true
 bytes.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 dashmap.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -30,6 +32,7 @@ time = { workspace = true, features = ["serde"] }
 reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
 
 [dev-dependencies]
+locallycloud-route53.workspace = true
 tempfile = "3"
 proptest = "=1.11.0"
 locallycloud-s3.workspace = true

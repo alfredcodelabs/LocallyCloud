@@ -133,18 +133,26 @@ impl LocallyCloudServer {
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
         startup: impl FnOnce() + Send,
     ) -> Result<(), ServerError> {
+        #[cfg(feature = "services")]
+        let global_scopes: Vec<_> = ["s3", "events"]
+            .iter()
+            .filter_map(|service| {
+                self.registry
+                    .native_handler(&crate::registry::ServiceName::new(*service))
+            })
+            .collect();
         let (tls_resolver, control_plane_tls_hostname): (
             Option<Arc<dyn crate::tls::TlsIdentityResolver>>,
             Option<String>,
         ) = match &self.config.tls {
-            Some(config) => (
-                Some(Arc::new(
-                    crate::tls::ControlPlaneResolver::load(config, self.tls_resolver)
-                        .await
-                        .map_err(ServerError::Tls)?,
-                )),
-                Some(config.hostname.clone()),
-            ),
+            Some(config) => {
+                let resolver = crate::tls::ControlPlaneResolver::load(config, self.tls_resolver)
+                    .await
+                    .map_err(ServerError::Tls)?;
+                #[cfg(feature = "services")]
+                let resolver = resolver.with_global_scopes(global_scopes.clone());
+                (Some(Arc::new(resolver)), Some(config.hostname.clone()))
+            }
             None => {
                 #[cfg(feature = "services")]
                 {
@@ -162,7 +170,10 @@ impl LocallyCloudServer {
                             .await
                             .map_err(ServerError::Tls)?;
                             tracing::info!(path = %ca_path.display(), "local SDK CA bundle");
-                            (Some(Arc::new(resolver)), Some("aws.localhost".into()))
+                            (
+                                Some(Arc::new(resolver.with_global_scopes(global_scopes))),
+                                Some("aws.localhost".into()),
+                            )
                         }
                         None if self.config.allow_http => (self.tls_resolver, None),
                         None => {
@@ -1004,6 +1015,17 @@ async fn tls_domain_handler(
         .headers()
         .get(http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
+    if let Some(service) =
+        crate::router::extract_service_from_credential_scope(authorization, credential.as_deref())
+    {
+        if matches!(service.as_str(), "s3" | "events") && !dashboard_path {
+            if let Some(handler) = state.registry.native_handler(&service) {
+                if handler.global_endpoint_region(server_name).await.is_some() {
+                    return dispatch_handler(State(state), req).await;
+                }
+            }
+        }
+    }
     if crate::integration::claims_sigv4_identity(authorization, credential.as_deref())
         && crate::router::extract_service_from_credential_scope(
             authorization,

@@ -107,6 +107,10 @@ pub fn endpoint_hostname_matches(name: &str, endpoint: &str) -> bool {
     let endpoint = endpoint.to_ascii_lowercase();
     name == endpoint
         || (endpoint == "aws.localhost" && name == "localhost")
+        || (endpoint == "aws.localhost"
+            && name.strip_suffix(".localhost").is_some_and(|account| {
+                account.len() == 12 && account.bytes().all(|c| c.is_ascii_digit())
+            }))
         || (endpoint == "aws.localhost" && crate::endpoint::is_local_api_hostname(&name))
         || name == format!("sync-{endpoint}")
         || name
@@ -383,6 +387,18 @@ mod tests {
     #[test]
     fn endpoint_hostname_accepts_only_single_label_local_api_aliases() {
         assert!(endpoint_hostname_matches("localhost", "aws.localhost"));
+        assert!(endpoint_hostname_matches(
+            "000000000000.localhost",
+            "aws.localhost"
+        ));
+        assert!(!endpoint_hostname_matches(
+            "account.localhost",
+            "aws.localhost"
+        ));
+        assert!(!endpoint_hostname_matches(
+            "000000000000.localhost.evil",
+            "aws.localhost"
+        ));
         assert!(!endpoint_hostname_matches(
             "localhost",
             "custom.example.test"

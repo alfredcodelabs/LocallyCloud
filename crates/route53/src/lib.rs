@@ -293,6 +293,10 @@ impl Route53Service {
         let Some(check) = account.health_checks.get(id) else {
             return false;
         };
+        self.check_healthy(check)
+    }
+
+    fn check_healthy(&self, check: &HealthCheck) -> bool {
         self.routing_control
             .lock()
             .ok()
@@ -383,6 +387,9 @@ impl Route53Service {
                 self.create_health_check(account_id, &request.body)
             }
             ("GET", ["2013-04-01", "healthcheck"]) => self.list_health_checks(account_id),
+            ("GET", ["2013-04-01", "healthcheck", id, "status"]) => {
+                self.health_check_status(account_id, id)
+            }
             ("GET", ["2013-04-01", "healthcheck", id]) => self.get_health_check(account_id, id),
             ("DELETE", ["2013-04-01", "healthcheck", id]) => {
                 self.delete_health_check(account_id, id)
@@ -472,6 +479,27 @@ impl Route53Service {
             .map(|check| format!("<HealthCheck>{}</HealthCheck>", health_check_fields(check)))
             .collect::<String>();
         Ok(Output::new(200, "ListHealthChecksResponse", format!("<HealthChecks>{xml}</HealthChecks><IsTruncated>false</IsTruncated><MaxItems>100</MaxItems>")))
+    }
+
+    fn health_check_status(&self, account_id: &str, id: &str) -> Result<Output, Error> {
+        let accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let account = accounts
+            .get(account_id)
+            .ok_or_else(Error::no_health_check)?;
+        let check = account
+            .health_checks
+            .get(id)
+            .ok_or_else(Error::no_health_check)?;
+        let healthy = self.check_healthy(check);
+        let status = if healthy {
+            "Success: routing control is ON"
+        } else {
+            "Failure: routing control is OFF or unavailable"
+        };
+        let checked = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| Error::internal())?;
+        Ok(Output::new(200, "GetHealthCheckStatusResponse", format!("<HealthCheckObservations><HealthCheckObservation><StatusReport><Status>{status}</Status><CheckedTime>{checked}</CheckedTime></StatusReport></HealthCheckObservation></HealthCheckObservations>")))
     }
 
     fn get_health_check(&self, account_id: &str, id: &str) -> Result<Output, Error> {

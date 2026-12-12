@@ -139,7 +139,11 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::Glue::Table" => &["CatalogId,DatabaseName,Name"],
         "AWS::ECS::Cluster" => &["ClusterName"],
         "AWS::Glue::Database" => &["DatabaseName"],
-        "AWS::Athena::WorkGroup" | "AWS::SSM::Parameter" => &["Name"],
+        "AWS::Athena::WorkGroup"
+        | "AWS::SSM::Parameter"
+        | "AWS::Events::Endpoint"
+        | "AWS::S3::MultiRegionAccessPoint" => &["Name"],
+        "AWS::S3::MultiRegionAccessPointPolicy" => &["MrapName"],
         "AWS::KinesisFirehose::DeliveryStream" => &["DeliveryStreamName"],
         "AWS::ApiGateway::Deployment" => &["DeploymentId,RestApiId"],
         "AWS::ApiGateway::DomainName" | "AWS::ApiGatewayV2::DomainName" => &["DomainName"],
@@ -230,7 +234,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 7, // Additional resource identifiers have public schema coverage below.
+            expected.len() + 10, // Additional resource identifiers have public schema coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -255,10 +259,15 @@ mod tests {
     }
 
     #[test]
-    fn sns_policy_and_logs_filter_identifiers_match_public_schemas() {
+    fn additional_resource_identifiers_match_public_schemas() {
         for fixture in [
             include_str!("../../tests/fixtures/aws-sns-topicpolicy-identifiers.json"),
             include_str!("../../tests/fixtures/aws-logs-subscriptionfilter-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-events-endpoint-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-s3-multiregionaccesspoint-identifiers.json"),
+            include_str!(
+                "../../tests/fixtures/aws-s3-multiregionaccesspointpolicy-identifiers.json"
+            ),
         ] {
             let schema: Value = serde_json::from_str(fixture).unwrap();
             let kind = schema["typeName"].as_str().unwrap();

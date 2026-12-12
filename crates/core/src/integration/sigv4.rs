@@ -3,6 +3,7 @@
 //! S3's unsigned checksum-trailer mode authenticates the canonical payload marker and
 //! framing headers; the S3 handler validates the decoded payload checksum. Signed chunk
 //! chains remain unsupported. S3 query authentication uses the same active IAM/STS keys.
+mod asymmetric;
 mod presign;
 #[cfg(test)]
 mod streaming_tests;
@@ -132,9 +133,14 @@ fn verify_at(
     let Some(auth) = header(headers, "authorization") else {
         return false;
     };
-    let Some(attrs) = auth.strip_prefix("AWS4-HMAC-SHA256 ") else {
-        return false;
+    let (algorithm, attrs) = match auth.split_once(' ') {
+        Some(("AWS4-HMAC-SHA256", attrs)) => ("AWS4-HMAC-SHA256", attrs),
+        Some((asymmetric::ALGORITHM, attrs)) if matches!(expected_service, "s3" | "events") => {
+            (asymmetric::ALGORITHM, attrs)
+        }
+        _ => return false,
     };
+    let asymmetric = algorithm == asymmetric::ALGORITHM;
     let mut credential = None;
     let mut signed_headers = None;
     let mut signature = None;
@@ -155,14 +161,23 @@ fn verify_at(
         return false;
     };
     let parts: Vec<_> = credential.split('/').collect();
-    if parts.len() != 5
-        || parts[0].is_empty()
-        || parts[1].len() != 8
-        || !parts[1].bytes().all(|b| b.is_ascii_digit())
-        || parts[2] != expected_region
-        || parts[3] != expected_service
-        || parts[4] != "aws4_request"
-    {
+    let valid_scope = match parts.as_slice() {
+        [key, date, service, "aws4_request"] if asymmetric => {
+            !key.is_empty()
+                && date.len() == 8
+                && date.bytes().all(|b| b.is_ascii_digit())
+                && *service == expected_service
+        }
+        [key, date, region, service, "aws4_request"] if !asymmetric => {
+            !key.is_empty()
+                && date.len() == 8
+                && date.bytes().all(|b| b.is_ascii_digit())
+                && *region == expected_region
+                && *service == expected_service
+        }
+        _ => false,
+    };
+    if !valid_scope {
         return false;
     }
     let Some(credentials) = credentials(parts[0]) else {
@@ -199,6 +214,13 @@ fn verify_at(
         || (!names.contains(&"host") && !names.contains(&":authority"))
         || !names.contains(&"x-amz-date")
         || (headers.contains_key("x-amz-target") && !names.contains(&"x-amz-target"))
+    {
+        return false;
+    }
+    if asymmetric
+        && (!names.contains(&"x-amz-region-set")
+            || headers.get_all("x-amz-region-set").iter().count() != 1
+            || !header(headers, "x-amz-region-set").is_some_and(asymmetric::valid_region_set))
     {
         return false;
     }
@@ -313,8 +335,23 @@ fn verify_at(
         payload_hash
     );
     let canonical_hash = Sha256::digest(canonical.as_bytes());
-    let scope = format!("{}/{}/{}/aws4_request", parts[1], parts[2], parts[3]);
-    let to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_hash:x}");
+    let scope = parts[1..].join("/");
+    let to_sign = format!("{algorithm}\n{amz_date}\n{scope}\n{canonical_hash:x}");
+    let Ok(signature_bytes) = (if asymmetric {
+        asymmetric::decode(signature)
+    } else {
+        hex_decode(signature)
+    }) else {
+        return false;
+    };
+    if asymmetric {
+        return asymmetric::verify(
+            parts[0],
+            &credentials.secret_access_key,
+            to_sign.as_bytes(),
+            &signature_bytes,
+        );
+    }
     let Some(date_key) = hmac(
         format!("AWS4{}", credentials.secret_access_key).as_bytes(),
         parts[1].as_bytes(),
@@ -330,14 +367,25 @@ fn verify_at(
     let Some(signing_key) = hmac(&service_key, b"aws4_request") else {
         return false;
     };
-    let Ok(signature_bytes) = hex_decode(signature) else {
-        return false;
-    };
     let Ok(mut verifier) = HmacSha256::new_from_slice(&signing_key) else {
         return false;
     };
     verifier.update(to_sign.as_bytes());
     verifier.verify_slice(&signature_bytes).is_ok()
+}
+
+/// Whether this request selects the region-independent asymmetric signing scheme.
+pub fn is_asymmetric(headers: &HeaderMap) -> bool {
+    header(headers, "authorization")
+        .is_some_and(|value| value.starts_with("AWS4-ECDSA-P256-SHA256 "))
+}
+
+/// Check the authenticated region set after a global endpoint chooses its destination.
+/// Native endpoint handlers must call this before producing effects.
+pub fn region_permitted(headers: &HeaderMap, region: &str) -> bool {
+    !is_asymmetric(headers)
+        || header(headers, "x-amz-region-set")
+            .is_some_and(|value| asymmetric::permits(value, region))
 }
 
 /// AWS SDKs escape the already encoded wire path again for ordinary SigV4 services.

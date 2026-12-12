@@ -71,6 +71,11 @@ struct PipesHandler(Arc<Services>);
 
 #[async_trait]
 impl NativeHandler for EventsHandler {
+    async fn global_endpoint_region(&self, host: &str) -> Option<String> {
+        let hostname = host.to_ascii_lowercase();
+        let id = hostname.strip_suffix(".endpoint.events.amazonaws.com")?;
+        self.0.events.store.endpoints.home_for_id(id).ok().flatten()
+    }
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
         self.0
             .events
@@ -79,7 +84,7 @@ impl NativeHandler for EventsHandler {
             .await
     }
 
-    async fn handle(&self, request: ServiceRequest) -> Response {
+    async fn handle(&self, mut request: ServiceRequest) -> Response {
         let operation = match request
             .headers
             .get("x-amz-target")
@@ -88,31 +93,44 @@ impl NativeHandler for EventsHandler {
             .and_then(|rest| rest.strip_prefix('.'))
             .filter(|operation| !operation.is_empty() && !operation.contains('.'))
         {
-            Some(operation) => operation,
+            Some(operation) => operation.to_string(),
             None => {
                 return EventsError::UnknownOperation("missing or invalid X-Amz-Target".into())
                     .into_response(&request.request_id, None)
             }
         };
-        let body = match parse_body(&request) {
+        let mut body = match parse_body(&request) {
             Ok(body) => body,
             Err(message) => {
                 return EventsError::Validation(message)
-                    .into_response(&request.request_id, Some(operation))
+                    .into_response(&request.request_id, Some(&operation))
             }
         };
-        let authorization = match classic_authorization::check(
+        let endpoint = match crate::global_endpoints::prepare(
+            &self.0.events.store,
+            &self.0.registry,
+            &mut request,
+            &operation,
+            &mut body,
+        )
+        .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(error) => return error.into_response(&request.request_id, Some(&operation)),
+        };
+        let mut authorization = match classic_authorization::check(
             &self.0.events.store,
             &self.0.registry,
             &request,
-            operation,
+            &operation,
             &body,
         )
         .await
         {
             Ok(authorization) => authorization,
-            Err(error) => return error.into_response(&request.request_id, Some(operation)),
+            Err(error) => return error.into_response(&request.request_id, Some(&operation)),
         };
+        authorization.endpoint = endpoint;
         // Complete the state commit even if the client disconnects mid-request.
         let services = self.0.clone();
         let owned_operation = operation.to_string();
@@ -133,9 +151,9 @@ impl NativeHandler for EventsHandler {
         .await;
         match result {
             Ok(Ok(value)) => json_response(value, "application/x-amz-json-1.1"),
-            Ok(Err(error)) => error.into_response(&request.request_id, Some(operation)),
+            Ok(Err(error)) => error.into_response(&request.request_id, Some(&operation)),
             Err(_) => EventsError::Internal("EventBridge operation failed".into())
-                .into_response(&request.request_id, Some(operation)),
+                .into_response(&request.request_id, Some(&operation)),
         }
     }
 }
