@@ -24,6 +24,9 @@ use zeroize::Zeroizing;
 const PREFIX: &str = "CertificateManager.";
 const MAX_BODY: usize = 3 * 1024 * 1024;
 const MAX_CERTS: usize = 1000;
+const DEFAULT_LIST_ITEMS: usize = 100;
+const MAX_LIST_ITEMS: u64 = 1000;
+const MAX_LIST_FILTER_VALUES: usize = 100;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Scope {
@@ -286,10 +289,10 @@ impl AcmHandler {
             return Err(invalid_parameter());
         }
         let max = match body.get("MaxItems") {
-            None => 100,
+            None => DEFAULT_LIST_ITEMS,
             Some(v) => v
                 .as_u64()
-                .filter(|n| (1..=1000).contains(n))
+                .filter(|n| (1..=MAX_LIST_ITEMS).contains(n))
                 .ok_or_else(invalid_parameter)? as usize,
         };
         let statuses = optional_strings(body, "CertificateStatuses")?;
@@ -725,7 +728,7 @@ fn optional_strings(body: &Map<String, Value>, key: &str) -> Result<Option<Vec<S
         return Ok(None);
     };
     let array = value.as_array().ok_or_else(invalid_parameter)?;
-    if array.is_empty() || array.len() > 100 {
+    if array.is_empty() || array.len() > MAX_LIST_FILTER_VALUES {
         return Err(invalid_parameter());
     }
     array

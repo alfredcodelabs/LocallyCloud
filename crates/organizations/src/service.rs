@@ -965,26 +965,25 @@ fn validate_account(account: &str) -> Result<(), Error> {
     Ok(())
 }
 fn validate_handshake(id: &str) -> Result<(), Error> {
-    if !id.strip_prefix("h-").is_some_and(|tail| {
-        (8..=32).contains(&tail.len())
-            && tail
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-    }) {
-        return Err(Error::InvalidInput("HandshakeId"));
-    }
-    Ok(())
+    validate_prefixed_id(id, "h-", 8..=32, "HandshakeId")
 }
 fn validate_root(id: &str) -> Result<(), Error> {
-    if !id.strip_prefix("r-").is_some_and(|tail| {
-        (4..=32).contains(&tail.len())
-            && tail
-                .bytes()
+    validate_prefixed_id(id, "r-", 4..=32, "ParentId")
+}
+fn validate_prefixed_id(
+    id: &str,
+    prefix: &str,
+    length: std::ops::RangeInclusive<usize>,
+    field: &'static str,
+) -> Result<(), Error> {
+    id.strip_prefix(prefix)
+        .filter(|tail| length.contains(&tail.len()))
+        .filter(|tail| {
+            tail.bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-    }) {
-        return Err(Error::InvalidInput("ParentId"));
-    }
-    Ok(())
+        })
+        .map(|_| ())
+        .ok_or(Error::InvalidInput(field))
 }
 fn validate_service(service: &str) -> Result<(), Error> {
     if service.is_empty()

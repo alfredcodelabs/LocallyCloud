@@ -1066,7 +1066,11 @@ async fn main() {
         let registry = Arc::downgrade(&registry);
         let state = state.clone();
         match tokio::task::spawn_blocking(move || {
-            locallycloud_cloudtrail::CloudTrailService::with_state(registry, state)
+            locallycloud_cloudtrail::CloudTrailService::with_state_and_config(
+                registry,
+                state,
+                startup.cloudtrail,
+            )
         })
         .await
         {

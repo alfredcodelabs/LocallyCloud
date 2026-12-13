@@ -17,6 +17,10 @@ use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+const MAX_LIST_PLANS: u64 = 100;
+const MAX_PLAN_CURSOR_BYTES: usize = 4096;
+
 /// Implement with ARC's real data-plane operations, preserving its safety rules.
 pub trait RoutingControls: Send + Sync {
     fn get(&self, arn: &str) -> Result<bool, String>;
@@ -366,16 +370,19 @@ impl RegionSwitchHandler {
                     return Err(Error::invalid("Unsupported list field"));
                 }
                 let limit = match body.get("maxResults") {
-                    None => 100,
+                    None => MAX_LIST_PLANS as usize,
                     Some(v) => v
                         .as_u64()
-                        .filter(|v| (1..=100).contains(v))
-                        .ok_or_else(|| Error::invalid("maxResults must be between 1 and 100"))?
-                        as usize,
+                        .filter(|v| (1..=MAX_LIST_PLANS).contains(v))
+                        .ok_or_else(|| {
+                            Error::invalid(format!(
+                                "maxResults must be between 1 and {MAX_LIST_PLANS}"
+                            ))
+                        })? as usize,
                 };
                 let cursor = match body.get("nextToken") {
                     None => None,
-                    Some(Value::String(token)) if token.len() <= 4096 => {
+                    Some(Value::String(token)) if token.len() <= MAX_PLAN_CURSOR_BYTES => {
                         let (account, cursor): (String, String) = serde_json::from_str(token)
                             .map_err(|_| Error::invalid("Invalid nextToken"))?;
                         if account != request.account_id
@@ -695,8 +702,12 @@ impl NativeHandler for RegionSwitchHandler {
         if request.method != Method::POST || request.uri.path() != "/" {
             return Error::invalid("Only POST / is supported").response();
         }
-        if request.body.len() > 1024 * 1024 {
-            return Error::invalid("Request body exceeds 1 MiB").response();
+        if request.body.len() > MAX_REQUEST_BODY_BYTES {
+            return Error::invalid(format!(
+                "Request body exceeds {} MiB",
+                MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+            ))
+            .response();
         }
         let body: Value = match serde_json::from_slice::<Value>(&request.body) {
             Ok(value) if value.is_object() => value,

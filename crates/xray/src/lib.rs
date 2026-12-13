@@ -27,6 +27,7 @@ const MAX_SCOPE_SEGMENTS: usize = 10_000;
 const MAX_TRACE_SEGMENTS: usize = 500;
 const MAX_TELEMETRY_BUCKETS_PER_SCOPE: usize = 1440;
 const MAX_SUMMARY_RESULTS: usize = 100;
+const MAX_BATCH_TRACE_IDS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Scope {
@@ -507,15 +508,17 @@ impl XrayHandler {
             .get("TraceIds")
             .and_then(Value::as_array)
             .ok_or(ApiError::InvalidRequest)?;
-        if ids.is_empty() || ids.len() > 5 || ids.iter().any(|id| !id.is_string()) {
+        if ids.is_empty() || ids.len() > MAX_BATCH_TRACE_IDS {
             return Err(ApiError::InvalidRequest);
         }
-        for id in ids {
-            let id = id.as_str().expect("preflight checked string");
-            if !valid_trace_id(id) {
-                return Err(ApiError::InvalidRequest);
-            }
-        }
+        let ids = ids
+            .iter()
+            .map(|id| {
+                id.as_str()
+                    .filter(|id| valid_trace_id(id))
+                    .ok_or(ApiError::InvalidRequest)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let scope = Scope {
             account_id: request.account_id.clone(),
             region: request.region.clone(),
@@ -529,7 +532,6 @@ impl XrayHandler {
             if let Some(traces) = scopes.get(&scope) {
                 let now = unix_now();
                 for id in ids {
-                    let id = id.as_str().expect("preflight checked string");
                     if !seen.insert(id) {
                         continue;
                     }

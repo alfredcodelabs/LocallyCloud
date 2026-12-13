@@ -3,7 +3,10 @@
 //! Supports persisted S3 trail lifecycle and bounded delivery of the management operations
 //! captured below. Data-event selectors, organization trails and log digests are unavailable.
 
+mod config;
 mod trails;
+
+pub use config::CloudTrailConfig;
 
 use locallycloud_core::integration::authorization::Refusal;
 use std::collections::{HashMap, VecDeque};
@@ -71,9 +74,18 @@ impl CloudTrailService {
         registry: std::sync::Weak<locallycloud_core::registry::ServiceRegistry>,
         db: Arc<locallycloud_state::StateDb>,
     ) -> Result<Arc<Self>, String> {
+        Self::with_state_and_config(registry, db, CloudTrailConfig::default())
+    }
+
+    pub fn with_state_and_config(
+        registry: std::sync::Weak<locallycloud_core::registry::ServiceRegistry>,
+        db: Arc<locallycloud_state::StateDb>,
+        config: CloudTrailConfig,
+    ) -> Result<Arc<Self>, String> {
+        config.validate()?;
         Ok(Arc::new(Self {
             state: Mutex::new(State::default()),
-            trails: trails::Trails::with_state(registry, db)?,
+            trails: trails::Trails::with_state(registry, db, config)?,
         }))
     }
 
