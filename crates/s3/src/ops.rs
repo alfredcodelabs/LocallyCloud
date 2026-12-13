@@ -62,6 +62,7 @@ pub struct Ctx<'a> {
     pub identity: Option<RequestIdentity>,
     pub delegated_identity: Option<CallerIdentity>,
     pub strict_external: bool,
+    pub kms_call_timeout: std::time::Duration,
 }
 
 pub struct MutationResult {
@@ -379,7 +380,7 @@ pub(crate) async fn encrypt_body(
                         number_of_bytes: 32,
                         encryption_context: context.clone(),
                     },
-                    crate::bucket_keys::KMS_CALL_TIMEOUT,
+                    ctx.kms_call_timeout,
                 )
                 .await
                 .map_err(kms_error)?;
@@ -456,7 +457,7 @@ pub(crate) async fn open_body(
                     ciphertext: SensitiveBytes::new(encrypted.wrapped_key.clone()),
                     encryption_context: context,
                 },
-                crate::bucket_keys::KMS_CALL_TIMEOUT,
+                ctx.kms_call_timeout,
             )
             .await
             .map_err(kms_error)?

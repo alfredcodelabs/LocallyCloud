@@ -17,6 +17,8 @@ use crate::model::{RetryPolicy, Schedule, ScheduleGroup};
 use crate::schedule::{self, Clock, ScheduleExpr};
 use crate::store::EbStore;
 
+const MAX_PAGE_SIZE: u64 = 100;
+
 pub struct SchedulerService {
     pub store: Arc<EbStore>,
     registry: Weak<ServiceRegistry>,
@@ -181,15 +183,13 @@ fn paginate(body: &Value, key: &str, values: Vec<Value>) -> Result<Value, Schedu
             .map_err(|_| SchedulerError::Validation("NextToken is invalid".into()))?,
         _ => return Err(SchedulerError::Validation("NextToken is invalid".into())),
     };
-    let limit = match body.get("MaxResults") {
-        None => 100,
-        Some(value) => value
-            .as_u64()
-            .filter(|value| (1..=100).contains(value))
-            .ok_or_else(|| {
-                SchedulerError::Validation("MaxResults must be between 1 and 100".into())
-            })? as usize,
-    };
+    let limit = body
+        .get("MaxResults")
+        .map_or(Some(MAX_PAGE_SIZE), Value::as_u64)
+        .filter(|limit| (1..=MAX_PAGE_SIZE).contains(limit))
+        .ok_or_else(|| {
+            SchedulerError::Validation(format!("MaxResults must be between 1 and {MAX_PAGE_SIZE}"))
+        })? as usize;
     let total = values.len();
     if start > total {
         return Err(SchedulerError::Validation("NextToken is invalid".into()));
@@ -821,8 +821,8 @@ impl SchedulerService {
                     break;
                 };
                 let scheduled_due = due;
-                if item.start_date.is_some_and(|start| due < start) {
-                    cursor = item.start_date.unwrap_or(due) - time::Duration::minutes(1);
+                if let Some(start) = item.start_date.filter(|start| due < *start) {
+                    cursor = start - time::Duration::minutes(1);
                     continue;
                 }
                 if item.end_date.is_some_and(|end| due > end) {

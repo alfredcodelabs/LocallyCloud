@@ -469,6 +469,7 @@ impl S3Handler {
                 dispatcher,
                 delegated_identity: None,
                 strict_external: false,
+                kms_call_timeout: self.config.kms_call_timeout(),
                 identity: Some(RequestIdentity {
                     account_id: request.account_id.clone(),
                     access_key_id: request
@@ -1455,6 +1456,7 @@ impl S3Handler {
             dispatcher,
             delegated_identity: locallycloud_core::integration::identity::trusted_role(req),
             strict_external: Self::strict_external(req),
+            kms_call_timeout: self.config.kms_call_timeout(),
             identity: Some(RequestIdentity {
                 account_id: req.account_id.clone(),
                 access_key_id: req
@@ -2384,6 +2386,7 @@ impl NativeHandler for S3Handler {
                     identity: None,
                     delegated_identity: None,
                     strict_external: false,
+                    kms_call_timeout: self.config.kms_call_timeout(),
                 };
                 ops::apply_cors_headers(
                     &ctx,
@@ -2900,6 +2903,7 @@ mod tests {
             S3Config {
                 notification_queue_capacity: 2,
                 notification_retry_interval_ms: 2000,
+                ..Default::default()
             },
         )
         .unwrap();

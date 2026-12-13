@@ -923,6 +923,7 @@ mod body_tests {
             identity: None,
             delegated_identity: None,
             strict_external: false,
+            kms_call_timeout: crate::S3Config::default().kms_call_timeout(),
         };
         let encryption = ServerSideEncryption::default();
         for len in [

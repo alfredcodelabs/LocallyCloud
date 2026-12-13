@@ -40,16 +40,20 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    fn generate(duration_seconds: i64) -> Credentials {
-        let expiration = (OffsetDateTime::now_utc() + Duration::seconds(duration_seconds))
-            .format(&Rfc3339)
-            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
-        Credentials {
+    fn generate(duration_seconds: i64) -> Result<(Self, OffsetDateTime), IamStsError> {
+        let expires_at = OffsetDateTime::now_utc() + Duration::seconds(duration_seconds);
+        // Session storage serializes timestamps at second precision.
+        let expires_at = expires_at - Duration::nanoseconds(i64::from(expires_at.nanosecond()));
+        let expiration = expires_at.format(&Rfc3339).map_err(|_| {
+            IamStsError::InternalFailure("Could not format session expiration".into())
+        })?;
+        let credentials = Self {
             access_key_id: ids::unique_id(ids::TEMP_CREDENTIAL),
             secret_access_key: ids::secret_access_key(),
             session_token: ids::session_token(),
             expiration,
-        }
+        };
+        Ok((credentials, expires_at))
     }
 
     fn xml(&self) -> String {
@@ -207,7 +211,7 @@ struct SessionRegistration<'a> {
     account: &'a str,
     arn: &'a str,
     user_id: &'a str,
-    duration: i64,
+    expires_at: OffsetDateTime,
     root_account: bool,
     role_arn: Option<&'a str>,
     session_policy: Option<&'a str>,
@@ -231,7 +235,7 @@ fn register_session(
             role_arn: registration.role_arn.map(str::to_string),
             session_policy: registration.session_policy.map(str::to_string),
             attributes: registration.attributes,
-            expires_at: OffsetDateTime::now_utc() + Duration::seconds(registration.duration),
+            expires_at: registration.expires_at,
         },
     )
 }
@@ -304,7 +308,7 @@ pub fn issue_service_role_credentials(
     let role = resolve_role(store, account, role_arn)?;
     let role_name = role_name_from_arn(role_arn);
     let session_name = format!("locallycloud-lambda-{}", uuid::Uuid::new_v4().simple());
-    let creds = Credentials::generate(ASSUME_ROLE_DEFAULT);
+    let (creds, expires_at) = Credentials::generate(ASSUME_ROLE_DEFAULT)?;
     let assumed_arn = format!("arn:aws:sts::{account}:assumed-role/{role_name}/{session_name}");
     let user_id = format!("{}:{session_name}", role.role_id);
     register_session(
@@ -314,7 +318,7 @@ pub fn issue_service_role_credentials(
             account,
             arn: &assumed_arn,
             user_id: &user_id,
-            duration: ASSUME_ROLE_DEFAULT,
+            expires_at,
             root_account: false,
             role_arn: Some(role_arn),
             session_policy: None,
@@ -409,7 +413,7 @@ pub(crate) fn issue_assumed_role(
         .as_deref()
         .map(|value| text_el("SourceIdentity", value))
         .unwrap_or_default();
-    let creds = Credentials::generate(duration);
+    let (creds, expires_at) = Credentials::generate(duration)?;
     let assumed_arn = format!("arn:aws:sts::{account}:assumed-role/{role_name}/{session_name}");
     let assumed_role_id = format!("{}:{session_name}", role.role_id);
     register_session(
@@ -419,7 +423,7 @@ pub(crate) fn issue_assumed_role(
             account: &account,
             arn: &assumed_arn,
             user_id: &assumed_role_id,
-            duration,
+            expires_at,
             root_account: false,
             role_arn: Some(&role_arn),
             session_policy: session_policy.as_deref(),
@@ -447,7 +451,7 @@ pub fn assume_role_with_web_identity(
     let duration = assume_role_duration(q, &role, false)?;
     let session_policy = session_policy(q)?;
     let role_name = role_name_from_arn(role_arn);
-    let creds = Credentials::generate(duration);
+    let (creds, expires_at) = Credentials::generate(duration)?;
     let assumed_arn = format!("arn:aws:sts::{account}:assumed-role/{role_name}/{session_name}");
     let assumed_role_id = format!("{}:{session_name}", role.role_id);
     register_session(
@@ -457,7 +461,7 @@ pub fn assume_role_with_web_identity(
             account,
             arn: &assumed_arn,
             user_id: &assumed_role_id,
-            duration,
+            expires_at,
             root_account: false,
             role_arn: Some(role_arn),
             session_policy,
@@ -490,7 +494,7 @@ pub fn assume_role_with_saml(
     let session_policy = session_policy(q)?;
     let role_name = role_name_from_arn(role_arn);
     let session_name = "saml";
-    let creds = Credentials::generate(duration);
+    let (creds, expires_at) = Credentials::generate(duration)?;
     let assumed_arn = format!("arn:aws:sts::{account}:assumed-role/{role_name}/{session_name}");
     let assumed_role_id = format!("{}:{session_name}", role.role_id);
     register_session(
@@ -500,7 +504,7 @@ pub fn assume_role_with_saml(
             account,
             arn: &assumed_arn,
             user_id: &assumed_role_id,
-            duration,
+            expires_at,
             root_account: false,
             role_arn: Some(role_arn),
             session_policy,
@@ -563,7 +567,7 @@ pub(crate) fn get_session_token_for_issuer(
     root_account: bool,
 ) -> Result<String, IamStsError> {
     let duration = long_term_session_duration(q, root_account)?;
-    let creds = Credentials::generate(duration);
+    let (creds, expires_at) = Credentials::generate(duration)?;
     register_session(
         sessions,
         &creds,
@@ -571,7 +575,7 @@ pub(crate) fn get_session_token_for_issuer(
             account,
             arn,
             user_id,
-            duration,
+            expires_at,
             root_account,
             role_arn: None,
             session_policy: None,
@@ -590,7 +594,7 @@ pub fn get_federation_token(
     let name = q.require("Name")?;
     let duration = long_term_session_duration(q, root_issuer)?;
     let session_policy = session_policy(q)?;
-    let creds = Credentials::generate(duration);
+    let (creds, expires_at) = Credentials::generate(duration)?;
     let federated_arn = format!("arn:aws:sts::{account}:federated-user/{name}");
     let federated_id = format!("{account}:{name}");
     register_session(
@@ -600,7 +604,7 @@ pub fn get_federation_token(
             account,
             arn: &federated_arn,
             user_id: &federated_id,
-            duration,
+            expires_at,
             root_account: false,
             role_arn: None,
             session_policy,
@@ -716,6 +720,31 @@ mod tests {
         drop(writer);
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn issued_session_expires_at_the_timestamp_in_the_response_after_restart() {
+        use locallycloud_state::{StateCipher, StateDb};
+
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.locallycloud-tmp")
+            .join(format!("iam-issued-session-{}", uuid::Uuid::new_v4()));
+        let db = Arc::new(StateDb::open(directory.join("state.sqlite3")).unwrap());
+        let persistence =
+            Arc::new(IamPersistence::with_cipher(db, StateCipher::with_key(&[0x51; 32])).unwrap());
+        let sessions = SessionStore::durable(persistence.clone()).unwrap();
+        let store = IamStore::new();
+        let role = add_role(&store, "1", "/", "app");
+        let credentials = issue_service_role_credentials(&store, &sessions, "1", &role).unwrap();
+        let expected = OffsetDateTime::parse(&credentials.expiration, &Rfc3339).unwrap();
+        let live = sessions.resolve(&credentials.access_key_id).unwrap();
+        drop(sessions);
+        let restored = SessionStore::durable(persistence).unwrap();
+        let persisted = restored.resolve(&credentials.access_key_id).unwrap();
+        drop(restored);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(live.expires_at, expected, "live session expiry");
+        assert_eq!(persisted.expires_at, expected, "restored session expiry");
     }
 
     #[test]

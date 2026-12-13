@@ -36,6 +36,9 @@ pub(crate) enum SchemasError {
 }
 
 const UNEXPLAINED_DENIAL: &str = "User is not authorized to perform this operation";
+const MAX_CONTENT_BYTES: usize = 100_000;
+const DEFAULT_PAGE_SIZE: usize = 100;
+const MAX_PAGE_SIZE: usize = 1000;
 
 /// AWS explains same-account IAM denials; other refusals keep the generic message.
 impl From<Refusal> for SchemasError {
@@ -148,17 +151,19 @@ impl NativeHandler for SchemasService {
             if let Some(result) = bindings::source(&service, &request, &parts, &query) {
                 return result.map(|bytes| (StatusCode::OK, bytes, "application/zip"));
             }
-            service.dispatch(&request).map(|(status, body)| {
-                (
-                    status,
-                    if status == StatusCode::NO_CONTENT {
-                        Vec::new()
-                    } else {
-                        body.to_string().into_bytes()
-                    },
-                    "application/json",
-                )
-            })
+            service
+                .dispatch(&request, &parts, &query)
+                .map(|(status, body)| {
+                    (
+                        status,
+                        if status == StatusCode::NO_CONTENT {
+                            Vec::new()
+                        } else {
+                            body.to_string().into_bytes()
+                        },
+                        "application/json",
+                    )
+                })
         })
         .await;
         match result {
@@ -316,7 +321,12 @@ impl SchemasService {
         Some(target)
     }
 
-    fn dispatch(&self, request: &ServiceRequest) -> SchemaResult {
+    fn dispatch(
+        &self,
+        request: &ServiceRequest,
+        parts: &[&str],
+        query: &HashMap<String, String>,
+    ) -> SchemaResult {
         let body: Value = if request.body.is_empty() {
             json!({})
         } else {
@@ -328,57 +338,47 @@ impl SchemasService {
                 "request body must be an object".into(),
             ));
         }
-        let query = parse_query(request.uri.query());
-        let segments: Vec<String> = request
-            .uri
-            .path()
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(decode)
-            .collect();
-        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-        if let Some(result) = discovery::dispatch(self, request, &parts, &body, &query) {
+        if let Some(result) = discovery::dispatch(self, request, parts, &body, query)
+            .or_else(|| bindings::dispatch(self, request, parts, &body, query))
+        {
             return result;
         }
-        if let Some(result) = bindings::dispatch(self, request, &parts, &body, &query) {
-            return result;
-        }
-        match (request.method.clone(), parts.as_slice()) {
-            (Method::GET, ["v1", "registries"]) => self.list_registries(request, &query),
-            (Method::POST, ["v1", "registries", "name", name]) => {
+        match (&request.method, parts) {
+            (&Method::GET, ["v1", "registries"]) => self.list_registries(request, query),
+            (&Method::POST, ["v1", "registries", "name", name]) => {
                 self.put_registry(request, name, &body, false)
             }
-            (Method::PUT, ["v1", "registries", "name", name]) => {
+            (&Method::PUT, ["v1", "registries", "name", name]) => {
                 self.put_registry(request, name, &body, true)
             }
-            (Method::GET, ["v1", "registries", "name", name]) => self.get_registry(request, name),
-            (Method::DELETE, ["v1", "registries", "name", name]) => {
+            (&Method::GET, ["v1", "registries", "name", name]) => self.get_registry(request, name),
+            (&Method::DELETE, ["v1", "registries", "name", name]) => {
                 self.delete_registry(request, name)
             }
-            (Method::GET, ["v1", "registries", "name", registry, "schemas"]) => {
-                self.list_schemas(request, registry, &query)
+            (&Method::GET, ["v1", "registries", "name", registry, "schemas"]) => {
+                self.list_schemas(request, registry, query)
             }
-            (Method::GET, ["v1", "registries", "name", registry, "schemas", "search"]) => {
-                self.search_schemas(request, registry, &query)
+            (&Method::GET, ["v1", "registries", "name", registry, "schemas", "search"]) => {
+                self.search_schemas(request, registry, query)
             }
-            (Method::POST, ["v1", "registries", "name", registry, "schemas", "name", name]) => {
+            (&Method::POST, ["v1", "registries", "name", registry, "schemas", "name", name]) => {
                 self.put_schema(request, registry, name, &body, false)
             }
-            (Method::PUT, ["v1", "registries", "name", registry, "schemas", "name", name]) => {
+            (&Method::PUT, ["v1", "registries", "name", registry, "schemas", "name", name]) => {
                 self.put_schema(request, registry, name, &body, true)
             }
-            (Method::GET, ["v1", "registries", "name", registry, "schemas", "name", name]) => {
-                self.get_schema(request, registry, name, &query)
+            (&Method::GET, ["v1", "registries", "name", registry, "schemas", "name", name]) => {
+                self.get_schema(request, registry, name, query)
             }
-            (Method::DELETE, ["v1", "registries", "name", registry, "schemas", "name", name]) => {
+            (&Method::DELETE, ["v1", "registries", "name", registry, "schemas", "name", name]) => {
                 self.delete_schema(request, registry, name)
             }
             (
-                Method::GET,
+                &Method::GET,
                 ["v1", "registries", "name", registry, "schemas", "name", name, "versions"],
-            ) => self.list_versions(request, registry, name, &query),
+            ) => self.list_versions(request, registry, name, query),
             (
-                Method::DELETE,
+                &Method::DELETE,
                 ["v1", "registries", "name", registry, "schemas", "name", name, "version", version],
             ) => self.delete_version(request, registry, name, version),
             _ => Err(SchemasError::NotFound("operation not found".into())),
@@ -597,10 +597,10 @@ impl SchemasService {
                     .and_then(|value| value.get("Content").and_then(Value::as_str))
             })
             .ok_or_else(|| SchemasError::Validation("Content required".into()))?;
-        if content.is_empty() || content.len() > 100000 {
-            return Err(SchemasError::Validation(
-                "Content length must be 1..100000".into(),
-            ));
+        if content.is_empty() || content.len() > MAX_CONTENT_BYTES {
+            return Err(SchemasError::Validation(format!(
+                "Content length must be 1..{MAX_CONTENT_BYTES}"
+            )));
         }
         serde_json::from_str::<Value>(content)
             .map_err(|_| SchemasError::Validation("Content must be JSON".into()))?;
@@ -915,8 +915,8 @@ fn paginate<T>(
                 .map_err(|_| SchemasError::Validation("invalid limit".into()))
         })
         .transpose()?
-        .unwrap_or(100);
-    if limit == 0 || limit > 1000 || offset > items.len() {
+        .unwrap_or(DEFAULT_PAGE_SIZE);
+    if !(1..=MAX_PAGE_SIZE).contains(&limit) || offset > items.len() {
         return Err(SchemasError::Validation("invalid pagination".into()));
     }
     let end = offset.saturating_add(limit).min(items.len());

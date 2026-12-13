@@ -24,6 +24,8 @@ use crate::state::{
 
 pub(crate) const TARGET_PREFIX: &str = "AWSGlue";
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
+const MAX_PAGE_SIZE: i64 = 100;
+const MAX_PAGE_TOKEN_BYTES: usize = 4096;
 
 #[cfg(test)]
 #[path = "glue/durability_tests.rs"]
@@ -659,7 +661,7 @@ fn operation(headers: &HeaderMap) -> Result<&str, AnalyticsError> {
     headers
         .get("x-amz-target")
         .and_then(|value| value.to_str().ok())
-        .and_then(|target| target.strip_prefix(&format!("{TARGET_PREFIX}.")))
+        .and_then(|target| target.strip_prefix(TARGET_PREFIX)?.strip_prefix('.'))
         .filter(|operation| !operation.is_empty() && !operation.contains('.'))
         .ok_or(AnalyticsError::UnknownOperation)
 }
@@ -676,9 +678,8 @@ fn validate_catalog_id<'a>(
 }
 
 fn page_limit(max_results: Option<i64>) -> Result<usize, AnalyticsError> {
-    match max_results {
-        Some(value @ 1..=100) => Ok(value as usize),
-        None => Ok(100),
+    match max_results.unwrap_or(MAX_PAGE_SIZE) {
+        value @ 1..=MAX_PAGE_SIZE => Ok(value as usize),
         _ => Err(AnalyticsError::InvalidInput),
     }
 }
@@ -702,14 +703,15 @@ fn page_cursor(
     let Some(token) = token else {
         return Ok(None);
     };
-    if token.len() > 4096 {
+    if token.len() > MAX_PAGE_TOKEN_BYTES {
         return Err(AnalyticsError::InvalidInput);
     }
     let prefix = page_token(request, collection, "");
-    let last_name = token.strip_prefix(&prefix).filter(|name| !name.is_empty());
-    last_name
-        .map(|name| Some(name.to_owned()))
-        .ok_or(AnalyticsError::InvalidInput)
+    let last_name = token
+        .strip_prefix(&prefix)
+        .filter(|name| !name.is_empty())
+        .ok_or(AnalyticsError::InvalidInput)?;
+    Ok(Some(last_name.to_owned()))
 }
 
 fn validate_name(name: &str) -> Result<(), AnalyticsError> {

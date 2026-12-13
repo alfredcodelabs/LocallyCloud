@@ -183,7 +183,7 @@ impl NativeHandler for SchedulerHandler {
                 return SchedulerError::Validation(message).into_response(&request.request_id, None)
             }
         };
-        merge_query(&mut body, request.uri.query());
+        merge_query(&mut body, request.uri.query(), RestQuery::Scheduler);
         if let Err(refusal) = rest_authorization::check(
             &self.0.registry,
             &request,
@@ -234,7 +234,7 @@ impl NativeHandler for PipesHandler {
                 return PipesError::Validation(message).into_response(&request.request_id, None)
             }
         };
-        merge_query(&mut body, request.uri.query());
+        merge_query(&mut body, request.uri.query(), RestQuery::Pipes);
         if let Err(refusal) = rest_authorization::check(
             &self.0.registry,
             &request,
@@ -354,7 +354,13 @@ fn pipes_route(method: &Method, path: &str) -> Option<(&'static str, Option<Stri
     None
 }
 
-fn merge_query(body: &mut Value, query: Option<&str>) {
+#[derive(Clone, Copy)]
+enum RestQuery {
+    Scheduler,
+    Pipes,
+}
+
+fn merge_query(body: &mut Value, query: Option<&str>, protocol: RestQuery) {
     let Some(map) = body.as_object_mut() else {
         return;
     };
@@ -365,10 +371,21 @@ fn merge_query(body: &mut Value, query: Option<&str>) {
     {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode_query(key);
-        let Some(member) = query_member_name(&key) else {
+        let member = match (protocol, key.as_str()) {
+            (RestQuery::Scheduler, "MaxResults" | "NamePrefix" | "NextToken") => Some(key.clone()),
+            (RestQuery::Scheduler, "ScheduleGroup") => Some("GroupName".into()),
+            _ => query_member_name(&key),
+        };
+        let Some(member) = member else {
             continue;
         };
-        let value = Value::String(percent_decode_query(value));
+        let value = percent_decode_query(value);
+        let value = match (protocol, member.as_str()) {
+            (RestQuery::Scheduler, "MaxResults") => value
+                .parse::<u64>()
+                .map_or_else(|_| Value::String(value), Value::from),
+            _ => Value::String(value),
+        };
         if key == "tagKeys" {
             match map
                 .entry(member)
@@ -454,10 +471,29 @@ mod query_tests {
         merge_query(
             &mut body,
             Some("nextToken=a+b&maxResults=10&tagKeys=one&tagKeys=two&NextToken=ignored"),
+            RestQuery::Pipes,
         );
         assert_eq!(body["NextToken"], "a b");
         assert_eq!(body["MaxResults"], "10");
         assert_eq!(body["TagKeys"], json!(["one", "two"]));
+    }
+
+    #[test]
+    fn scheduler_lists_decode_aws_query_names_and_preserve_invalid_limits() {
+        // https://docs.aws.amazon.com/scheduler/latest/APIReference/API_ListSchedules.html
+        let mut body = json!({});
+        merge_query(
+            &mut body,
+            Some("MaxResults=1&NamePrefix=job&NextToken=2&ScheduleGroup=work"),
+            RestQuery::Scheduler,
+        );
+        assert_eq!(
+            body,
+            json!({"MaxResults": 1, "NamePrefix": "job", "NextToken": "2", "GroupName": "work"})
+        );
+        let mut body = json!({});
+        merge_query(&mut body, Some("maxResults=invalid"), RestQuery::Scheduler);
+        assert_eq!(body, json!({"MaxResults": "invalid"}));
     }
 
     #[test]
