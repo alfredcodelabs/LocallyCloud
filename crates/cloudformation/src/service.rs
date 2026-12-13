@@ -33,7 +33,7 @@ use crate::model::{
     Output, PendingRollback, ReconcileAction, Stack, StackEvent, StackResource, StackStatus,
 };
 use crate::proto::Query;
-use crate::provision::{Provisioner, Replacement};
+use crate::provision::{same_physical_resource, Provisioner, Replacement};
 use crate::store::{CfnStore, ChangeSet, ChangeSetChange};
 use crate::template::{resolve, ResolveCtx, ResolvedResource, ResourcePolicy, Template};
 use crate::xml::{query_envelope, text_el, xml_escape};
@@ -2000,7 +2000,14 @@ impl CfnHandler {
                     .await
                 {
                     Ok(updated) => {
-                        let replacement_failure = if current.ref_value != updated.ref_value {
+                        let replaced = !same_physical_resource(
+                            &decl.resource_type,
+                            &current.ref_value,
+                            Some(&previous_properties),
+                            &updated.ref_value,
+                            Some(&props),
+                        );
+                        let replacement_failure = if replaced {
                             policy
                                 .and_then(|policy| {
                                     policy
@@ -2015,8 +2022,8 @@ impl CfnHandler {
                         } else {
                             None
                         };
-                        let deferred = crate::provision::defers_replacement(&decl.resource_type)
-                            && current.ref_value != updated.ref_value;
+                        let deferred =
+                            replaced && crate::provision::defers_replacement(&decl.resource_type);
                         if let Some(resource) = resources
                             .iter_mut()
                             .find(|resource| resource.logical_id == decl.logical_id)
@@ -2409,6 +2416,7 @@ impl CfnHandler {
                     ReconcileAction::Updated {
                         logical_id,
                         resource_type,
+                        previous_properties,
                         ..
                     } => {
                         events.push(event(
@@ -2442,7 +2450,13 @@ impl CfnHandler {
                                     resource.status = "UPDATE_ROLLBACK_COMPLETE".into();
                                     resource.rollback = None;
                                     resource.pending_cleanup.retain(|retired| {
-                                        retired.physical_id != restored.ref_value
+                                        !same_physical_resource(
+                                            resource_type,
+                                            &retired.physical_id,
+                                            Some(&retired.properties),
+                                            &restored.ref_value,
+                                            Some(previous_properties),
+                                        )
                                     });
                                     resource.lifecycle = existing
                                         .iter()
@@ -3693,6 +3707,16 @@ async fn cleanup_network_replacements(
         let mut remaining = Vec::new();
         while let Some(retired) = resource.pending_cleanup.pop() {
             let event_start = events.len();
+            let retires_active = same_physical_resource(
+                &resource.resource_type,
+                &retired.physical_id,
+                Some(&retired.properties),
+                &resource.physical_id,
+                resource
+                    .lifecycle
+                    .as_ref()
+                    .map(|lifecycle| &lifecycle.properties),
+            );
             match provisioner
                 .deprovision_named(
                     &resource.logical_id,
@@ -3703,7 +3727,7 @@ async fn cleanup_network_replacements(
                 .await
             {
                 Ok(()) => {
-                    if retired.physical_id == resource.physical_id {
+                    if retires_active {
                         removed.insert(resource.logical_id.clone());
                         resource.status = "DELETE_COMPLETE".into();
                     }
@@ -3715,7 +3739,7 @@ async fn cleanup_network_replacements(
                     ));
                 }
                 Err(error) => {
-                    if retired.physical_id == resource.physical_id {
+                    if retires_active {
                         resource.status = "DELETE_FAILED".into();
                     }
                     events.push(event(

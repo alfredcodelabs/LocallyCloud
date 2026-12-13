@@ -17,7 +17,7 @@ use crate::model::{
     RejectedEventIndexes, ScopeKey, StoredEvent, SubscriptionDeliveryStatus, SubscriptionFilter,
 };
 use crate::protocol::PUT_LOG_EVENTS_MAX_SPAN_MS;
-use crate::subscriptions::deliveries_for_events;
+use crate::subscriptions::{deliveries_for_events, SubscriptionWrite};
 
 fn query_event_owned_bytes(event: &QuerySnapshotEvent) -> usize {
     event
@@ -712,20 +712,25 @@ impl LogsStore {
         Ok(())
     }
 
-    pub fn put_subscription_filter(
+    pub(crate) fn put_subscription_filter(
         &self,
         key: &GroupKey,
         mut filter: SubscriptionFilter,
         max_filters: usize,
         max_regex: usize,
+        mode: SubscriptionWrite,
     ) -> Result<(), LogsError> {
         let mut state = self.write()?;
         let group = state.groups.get(key).ok_or_else(|| {
             LogsError::ResourceNotFound(format!("log group '{}' does not exist", key.name))
         })?;
-        if !group.subscription_filters.contains_key(&filter.name)
-            && group.subscription_filters.len() >= max_filters
-        {
+        let existing = group.subscription_filters.get(&filter.name);
+        if existing.is_some() && mode == SubscriptionWrite::CreateOnly {
+            return Err(LogsError::ResourceAlreadyExists(
+                "subscription filter already exists in this log group".into(),
+            ));
+        }
+        if existing.is_none() && group.subscription_filters.len() >= max_filters {
             return Err(LogsError::LimitExceeded(format!(
                 "a log group cannot have more than {max_filters} subscription filters"
             )));
@@ -743,7 +748,7 @@ impl LogsStore {
             ));
         }
         let revision = next_revision(state.revision)?;
-        if let Some(existing) = group.subscription_filters.get(&filter.name) {
+        if let Some(existing) = existing {
             filter.creation_time_ms = existing.creation_time_ms;
         }
         filter.revision = revision;

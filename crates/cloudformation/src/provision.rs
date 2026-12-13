@@ -44,7 +44,9 @@ mod lambda_layers;
 pub(crate) use lambda_layers::validate_lambda_layer_properties;
 mod monitoring;
 mod replacement;
-pub(crate) use replacement::defers_replacement;
+pub(crate) use replacement::{
+    changes_create_only_properties, defers_replacement, same_physical_resource,
+};
 mod athena;
 mod s3_configuration;
 mod scheduler;
@@ -701,7 +703,7 @@ impl Provisioner {
                     .await
             }
             "AWS::Logs::SubscriptionFilter" => {
-                self.update_logs_subscription(logical_id, current, previous_properties, properties)
+                self.update_logs_subscription(logical_id, current, properties)
                     .await
             }
             "AWS::StepFunctions::StateMachine" => {
@@ -6519,7 +6521,17 @@ impl Provisioner {
         body: Value,
         logical_id: &str,
     ) -> Result<Value, CfnError> {
-        let mut headers = json_11_host();
+        self.call_logs_with_headers(operation, body, logical_id, json_11_host())
+            .await
+    }
+
+    async fn call_logs_with_headers(
+        &self,
+        operation: &str,
+        body: Value,
+        logical_id: &str,
+        mut headers: HeaderMap,
+    ) -> Result<Value, CfnError> {
         headers.insert(
             "x-amz-target",
             HeaderValue::from_str(&format!("Logs_20140328.{operation}"))

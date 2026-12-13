@@ -2,7 +2,7 @@
 use super::*;
 use serde::Deserialize;
 
-const RESOURCE_TYPE: &str = "AWS::Logs::SubscriptionFilter";
+pub(super) const RESOURCE_TYPE: &str = "AWS::Logs::SubscriptionFilter";
 const FILTER_NAME_MAX: usize = 512;
 
 #[derive(Deserialize)]
@@ -75,11 +75,11 @@ impl Provisioner {
         props: &Value,
     ) -> Result<ResolvedResource, CfnError> {
         let props = properties(logical, props)?;
-        let name = props
-            .filter_name
-            .clone()
-            .unwrap_or_else(|| generate_name(stack, logical, FILTER_NAME_MAX));
-        self.put_logs_subscription(logical, &name, &props).await?;
+        let name = filter_name(stack, logical, props.filter_name.as_deref());
+        let mut headers = json_11_host();
+        headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        self.put_logs_subscription(logical, &name, &props, headers)
+            .await?;
         Ok(ResolvedResource {
             ref_value: name,
             attributes: BTreeMap::new(),
@@ -90,19 +90,10 @@ impl Provisioner {
         &self,
         logical: &str,
         current: &ResolvedResource,
-        previous: &Value,
         props: &Value,
     ) -> Result<ResolvedResource, CfnError> {
-        let previous = properties(logical, previous)?;
         let props = properties(logical, props)?;
-        if previous.filter_name != props.filter_name
-            || previous.log_group_name != props.log_group_name
-        {
-            return Err(CfnError::Unsupported(format!(
-                "{RESOURCE_TYPE} FilterName and LogGroupName replacement is not implemented"
-            )));
-        }
-        self.put_logs_subscription(logical, &current.ref_value, &props)
+        self.put_logs_subscription(logical, &current.ref_value, &props, json_11_host())
             .await?;
         Ok(current.clone())
     }
@@ -112,12 +103,13 @@ impl Provisioner {
         logical: &str,
         name: &str,
         props: &Properties,
+        headers: HeaderMap,
     ) -> Result<(), CfnError> {
         let mut body = json!({"filterName":name,"logGroupName":props.log_group_name,"filterPattern":props.filter_pattern,"destinationArn":props.destination_arn});
         if let Some(distribution) = &props.distribution {
             body["distribution"] = json!(distribution);
         }
-        self.call_logs("PutSubscriptionFilter", body, logical)
+        self.call_logs_with_headers("PutSubscriptionFilter", body, logical, headers)
             .await?;
         Ok(())
     }
@@ -137,4 +129,11 @@ impl Provisioner {
         )
         .await
     }
+}
+
+pub(super) fn filter_name(stack: &str, logical: &str, specified: Option<&str>) -> String {
+    specified.map_or_else(
+        || generate_name(stack, logical, FILTER_NAME_MAX),
+        str::to_owned,
+    )
 }

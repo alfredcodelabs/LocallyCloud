@@ -25,12 +25,19 @@ const MAX_REGEX_PER_GROUP: usize = 5;
 const MAX_DESCRIBE_LIMIT: u16 = 50;
 const MAX_SUBSCRIPTION_TOKEN_BYTES: usize = 8192;
 
-pub async fn put(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubscriptionWrite {
+    Upsert,
+    CreateOnly,
+}
+
+pub(crate) async fn put(
     store: &LogsStore,
     registry: &ServiceRegistry,
     request: PutSubscriptionFilterRequest,
     scope: ScopeKey,
     now_ms: i64,
+    mode: SubscriptionWrite,
 ) -> Result<(), LogsError> {
     validate_group_name(&request.log_group_name)?;
     validate_filter_name(&request.filter_name)?;
@@ -97,6 +104,7 @@ pub async fn put(
         },
         MAX_FILTERS_PER_GROUP,
         MAX_REGEX_PER_GROUP,
+        mode,
     )
 }
 

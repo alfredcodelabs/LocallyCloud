@@ -148,6 +148,11 @@ const RULES: &[Rule] = &[
         create_only: &[("/AlarmName", None)],
     },
     Rule {
+        resource_type: super::log_subscription::RESOURCE_TYPE,
+        name: None,
+        create_only: &[("/FilterName", None), ("/LogGroupName", None)],
+    },
+    Rule {
         resource_type: "AWS::ApiGateway::Authorizer",
         name: None,
         create_only: &[("/RestApiId", None)],
@@ -216,6 +221,33 @@ fn effective(props: &Value, pointer: &str, default: Option<&str>) -> Option<Valu
         .or_else(|| default.map(Value::from))
 }
 
+pub(crate) fn same_physical_resource(
+    resource_type: &str,
+    prior_id: &str,
+    prior_properties: Option<&Value>,
+    next_id: &str,
+    next_properties: Option<&Value>,
+) -> bool {
+    prior_id == next_id
+        && (resource_type != super::log_subscription::RESOURCE_TYPE
+            || prior_properties
+                .and_then(|props| props.get("LogGroupName"))
+                .zip(next_properties.and_then(|props| props.get("LogGroupName")))
+                .is_none_or(|(prior, next)| prior == next))
+}
+
+pub(crate) fn changes_create_only_properties(
+    resource_type: &str,
+    previous: &Value,
+    props: &Value,
+) -> bool {
+    rule(resource_type).is_some_and(|rule| {
+        rule.create_only.iter().any(|(pointer, default)| {
+            effective(previous, pointer, *default) != effective(props, pointer, *default)
+        })
+    })
+}
+
 impl Provisioner {
     /// `Some` when a create-only property changed: a forward update creates the replacement;
     /// a rollback has nothing to undo because the stack still owns the previous resource.
@@ -229,14 +261,21 @@ impl Provisioner {
         replacement: Replacement,
     ) -> Option<Result<ResolvedResource, CfnError>> {
         let rule = rule(resource_type)?;
-        let changed = rule.create_only.iter().any(|(pointer, default)| {
-            effective(previous, pointer, *default) != effective(props, pointer, *default)
-        });
-        if !changed {
+        if !changes_create_only_properties(resource_type, previous, props) {
             return None;
         }
         if matches!(replacement, Replacement::Rollback) {
             return Some(Ok(current.clone()));
+        }
+        if resource_type == super::log_subscription::RESOURCE_TYPE
+            && props.get("LogGroupName") == previous.get("LogGroupName")
+            && super::log_subscription::filter_name(
+                &self.stack_name(),
+                logical_id,
+                props.get("FilterName").and_then(Value::as_str),
+            ) == current.ref_value
+        {
+            return None;
         }
         let kept_name = rule.name.and_then(|pointer| {
             props

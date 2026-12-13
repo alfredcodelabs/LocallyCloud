@@ -182,7 +182,7 @@ impl LogsApi {
         }
         let scope = ScopeKey::new(&request.account_id, &request.region);
         self.authorize(request, operation, &body, &scope)?;
-        self.dispatch(operation, body, scope)
+        self.dispatch(operation, body, scope, &request.headers)
             .await
             .map(|value| (value, operation))
     }
@@ -451,6 +451,7 @@ impl LogsApi {
         operation: Operation,
         body: Value,
         scope: ScopeKey,
+        headers: &http::HeaderMap,
     ) -> Result<Value, LogsError> {
         match operation {
             Operation::PutResourcePolicy => {
@@ -580,12 +581,24 @@ impl LogsApi {
                 let registry = self.registry.upgrade().ok_or_else(|| {
                     LogsError::OperationUnavailable("Lambda is unavailable".into())
                 })?;
+                let mode = if headers
+                    .get("x-locallycloud-verified-internal-scope")
+                    .is_some_and(|value| value == "1")
+                    && headers
+                        .get(http::header::IF_NONE_MATCH)
+                        .is_some_and(|value| value == "*")
+                {
+                    subscriptions::SubscriptionWrite::CreateOnly
+                } else {
+                    subscriptions::SubscriptionWrite::Upsert
+                };
                 subscriptions::put(
                     &self.store,
                     &registry,
                     decode(body)?,
                     scope,
                     self.clock.now_ms(),
+                    mode,
                 )
                 .await?;
                 Ok(json!({}))

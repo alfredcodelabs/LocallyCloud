@@ -758,14 +758,34 @@ async fn aws_sdk_observability_tasks_write_native_metrics_and_logs() {
     assert_eq!(denied["error"], "CloudWatchLogs.ResourceNotFoundException");
 }
 
-struct SubscriptionDryRun(Arc<AtomicUsize>);
+#[derive(Default)]
+struct SubscriptionLambda {
+    checks: AtomicUsize,
+    delivered_sources: Mutex<Vec<String>>,
+}
+
 #[async_trait]
-impl NativeHandler for SubscriptionDryRun {
+impl NativeHandler for SubscriptionLambda {
     async fn handle(&self, request: ServiceRequest) -> Response {
-        assert_eq!(request.headers["x-amz-invocation-type"], "DryRun");
-        self.0.fetch_add(1, Ordering::Relaxed);
+        let status = match request.headers["x-amz-invocation-type"].to_str().unwrap() {
+            "DryRun" => {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+                204
+            }
+            "Event" => {
+                assert!(!request.body.is_empty());
+                self.delivered_sources.lock().unwrap().push(
+                    request.headers["x-locallycloud-source-arn"]
+                        .to_str()
+                        .unwrap()
+                        .into(),
+                );
+                202
+            }
+            invocation_type => panic!("unexpected invocation type {invocation_type}"),
+        };
         http::Response::builder()
-            .status(204)
+            .status(status)
             .body(Body::empty())
             .unwrap()
     }
@@ -777,11 +797,11 @@ async fn cloudformation_subscription_filter_updates_and_deletes_native_logs_stat
     use locallycloud_cloudformation::template::{ResourcePolicy, Template};
     let registry = registry();
     locallycloud_cloudwatch_logs::register(&registry).unwrap();
-    let checks = Arc::new(AtomicUsize::new(0));
+    let lambda = Arc::new(SubscriptionLambda::default());
     registry.register_native(
         ServiceName::new("lambda"),
         ServiceMetadata::new(AwsProtocol::RestJson, None),
-        Arc::new(SubscriptionDryRun(checks.clone())),
+        lambda.clone(),
     );
     let provisioner = Provisioner::new(
         Arc::downgrade(&registry),
@@ -858,7 +878,7 @@ async fn cloudformation_subscription_filter_updates_and_deletes_native_logs_stat
     )
     .await;
     assert_eq!(actual["subscriptionFilters"][0]["filterPattern"], "ERROR");
-    assert_eq!(checks.load(Ordering::Relaxed), 2);
+    assert_eq!(lambda.checks.load(Ordering::Relaxed), 2);
     provisioner
         .deprovision("AWS::Logs::SubscriptionFilter", &resource.ref_value, &next)
         .await
@@ -875,6 +895,121 @@ async fn cloudformation_subscription_filter_updates_and_deletes_native_logs_stat
     )
     .await;
     assert_eq!(actual["subscriptionFilters"], json!([]));
+}
+
+#[tokio::test]
+async fn cloudformation_subscription_filter_replaces_the_group_and_delivers_only_from_the_new_group(
+) {
+    let registry = registry();
+    locallycloud_cloudwatch_logs::register(&registry).unwrap();
+    locallycloud_cloudformation::register(&registry);
+    let lambda = Arc::new(SubscriptionLambda::default());
+    registry.register_native(
+        ServiceName::new("lambda"),
+        ServiceMetadata::new(AwsProtocol::RestJson, None),
+        lambda.clone(),
+    );
+    let cfn = registry
+        .native_handler(&ServiceName::new("cloudformation"))
+        .unwrap();
+    for group in ["/subscription-old", "/subscription-new"] {
+        api(
+            &registry,
+            "logs",
+            "CreateLogGroup",
+            json!({"logGroupName":group}),
+        )
+        .await;
+        api(
+            &registry,
+            "logs",
+            "CreateLogStream",
+            json!({"logGroupName":group,"logStreamName":"input"}),
+        )
+        .await;
+    }
+
+    for (action, group, expected) in [
+        ("CreateStack", "/subscription-old", "CREATE_COMPLETE"),
+        ("UpdateStack", "/subscription-new", "UPDATE_COMPLETE"),
+    ] {
+        let template = json!({"Resources":{"Filter":{
+            "Type":"AWS::Logs::SubscriptionFilter",
+            "Properties":{"LogGroupName":group,"FilterName":"ship","FilterPattern":"ERROR",
+                "DestinationArn":"arn:aws:lambda:us-east-1:000000000000:function:receiver"}
+        }}, "Outputs":{"Name":{"Value":{"Ref":"Filter"}}}});
+        let encoded: String = template
+            .to_string()
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect();
+        let request_body =
+            format!("Action={action}&StackName=subscription-move&TemplateBody={encoded}");
+        let response = cfn.handle(request(Method::POST, "/", request_body)).await;
+        assert_eq!(response.status(), 200);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = cfn
+                    .handle(request(
+                        Method::POST,
+                        "/",
+                        "Action=DescribeStacks&StackName=subscription-move",
+                    ))
+                    .await;
+                let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let view = std::str::from_utf8(&body).unwrap();
+                assert!(
+                    !view.contains("ROLLBACK") && !view.contains("_FAILED"),
+                    "{view}"
+                );
+                if view.contains(&format!("<StackStatus>{expected}</StackStatus>")) {
+                    assert!(view.contains("<OutputValue>ship</OutputValue>"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let old = api(
+        &registry,
+        "logs",
+        "DescribeSubscriptionFilters",
+        json!({"logGroupName":"/subscription-old"}),
+    )
+    .await;
+    assert_eq!(old["subscriptionFilters"], json!([]));
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    for group in ["/subscription-old", "/subscription-new"] {
+        api(
+            &registry,
+            "logs",
+            "PutLogEvents",
+            json!({"logGroupName":group,"logStreamName":"input",
+            "logEvents":[{"timestamp":timestamp,"message":"ERROR example"}]}),
+        )
+        .await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !lambda.delivered_sources.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *lambda.delivered_sources.lock().unwrap(),
+        ["arn:aws:logs:us-east-1:000000000000:log-group:/subscription-new"]
+    );
 }
 
 #[tokio::test]

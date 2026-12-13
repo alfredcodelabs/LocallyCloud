@@ -199,6 +199,11 @@ fn denied(id: &str, action: UpdateKind) -> CfnError {
 }
 
 pub(super) fn update_kind(kind: &str, previous: &Value, next: &Value) -> UpdateKind {
+    if kind == "AWS::Logs::SubscriptionFilter"
+        && crate::provision::changes_create_only_properties(kind, previous, next)
+    {
+        return UpdateKind::Replace;
+    }
     let keys: &[&str] = match kind {
         "AWS::Lambda::Version"
         | "AWS::Lambda::Permission"
