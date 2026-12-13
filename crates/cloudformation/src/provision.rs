@@ -576,8 +576,14 @@ impl Provisioner {
                     .await
             }
             "AWS::KinesisFirehose::DeliveryStream" => {
-                self.update_firehose_stream(logical_id, current, previous_properties, properties)
-                    .await
+                self.update_firehose_stream(
+                    logical_id,
+                    current,
+                    previous_properties,
+                    properties,
+                    replacement,
+                )
+                .await
             }
             "AWS::DynamoDB::Table" => {
                 self.update_dynamodb_table(logical_id, current, previous_properties, properties)

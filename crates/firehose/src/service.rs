@@ -52,6 +52,8 @@ const COALESCE_SIZE_BYTES: usize = 1024 * 1024;
 const MAX_DELIVERY_ATTEMPTS: u8 = 6;
 const DESTINATION_ID: &str = "destinationId-000000000001";
 const MAX_VERSION_ID_BYTES: usize = 50;
+const MAX_EXTENDED_S3_PREFIX_BYTES: usize = 512;
+const MAX_DESTINATION_FIELD_NAME_BYTES: usize = 64;
 
 fn initial_version() -> u64 {
     1
@@ -148,6 +150,8 @@ struct DeliveryStream {
     /// Includes pending, retained, and records owned by an in-flight batch.
     buffered_bytes: usize,
     retry_token: Option<Uuid>,
+    /// S3 object prefix for the claimed batch, including retries after a lost ACK.
+    batch_s3_prefix: Option<String>,
     in_flight: Option<InFlight>,
     delivery_attempts: u8,
     retry_at: Option<Instant>,
@@ -346,24 +350,53 @@ impl FirehoseHandler {
                 "DestinationId does not match the delivery stream destination".into(),
             ));
         }
-        let mut policy = stream
-            .iceberg_policy()
-            .ok_or_else(|| unsupported("Only Iceberg buffering updates are supported"))?;
-        if let Some(hints) = &request.iceberg_destination_update.buffering_hints {
-            if hints.size_in_m_bs.is_some() || hints.interval_in_seconds.is_some() {
-                let buffering = IcebergDeliveryPolicy::parse(Some(hints), None)?;
-                policy.size_mib = buffering.size_mib;
-                policy.interval_seconds = buffering.interval_seconds;
+        let mut destination = stream.destination.clone();
+        match (
+            request.iceberg_destination_update,
+            request.extended_s3_destination_update,
+            stream.iceberg_policy(),
+        ) {
+            (Some(update), None, Some(mut policy)) => {
+                if let Some(hints) = update.buffering_hints.as_ref().filter(|hints| {
+                    hints.size_in_m_bs.is_some() || hints.interval_in_seconds.is_some()
+                }) {
+                    let buffering = IcebergDeliveryPolicy::parse(Some(hints), None)?;
+                    policy.size_mib = buffering.size_mib;
+                    policy.interval_seconds = buffering.interval_seconds;
+                }
+                destination.iceberg_delivery = Some(policy);
+            }
+            (None, Some(update), None) => {
+                if let Some(field) = update.unsupported_fields.keys().next() {
+                    let field = field
+                        .get(..field.len().min(MAX_DESTINATION_FIELD_NAME_BYTES))
+                        .filter(|name| name.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+                        .unwrap_or("unknown field");
+                    return Err(FirehoseError::UnsupportedOperation(format!(
+                        "ExtendedS3DestinationUpdate does not support {field}"
+                    )));
+                }
+                if let Some(prefix) = update.prefix {
+                    destination.prefix = validate_extended_s3_prefix(prefix)?;
+                }
+            }
+            (Some(_), None, None) | (None, Some(_), Some(_)) => {
+                return Err(unsupported("Changing the delivery stream destination type"));
+            }
+            (None, None, _) | (Some(_), Some(_), _) => {
+                return Err(FirehoseError::InvalidArgument(
+                    "Specify exactly one destination update".into(),
+                ));
             }
         }
         let next_version = stream
             .version
             .checked_add(1)
             .ok_or(FirehoseError::Internal)?;
-        let previous_policy = stream.destination.iceberg_delivery.replace(policy);
+        let previous_destination = std::mem::replace(&mut stream.destination, destination);
         let previous_version = std::mem::replace(&mut stream.version, next_version);
         if let Err(error) = self.inner.persist_create(&key, stream) {
-            stream.destination.iceberg_delivery = previous_policy;
+            stream.destination = previous_destination;
             stream.version = previous_version;
             return Err(error);
         }
@@ -604,6 +637,7 @@ impl FirehoseHandler {
             retained: VecDeque::new(),
             buffered_bytes: 0,
             retry_token: None,
+            batch_s3_prefix: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
@@ -1830,11 +1864,22 @@ impl Inner {
                 };
                 let token = stream.retry_token.unwrap_or_else(Uuid::new_v4);
                 let previous_pending = stream.pending_since;
+                let mut destination = stream.destination.clone();
+                let pin_prefix =
+                    stream.iceberg_policy().is_none() && stream.batch_s3_prefix.is_none();
+                if pin_prefix {
+                    stream.batch_s3_prefix = Some(destination.prefix.clone());
+                } else if let Some(prefix) = &stream.batch_s3_prefix {
+                    destination.prefix.clone_from(prefix);
+                }
                 if queue == "pending" {
                     stream.pending_since = None;
                 }
                 if self.persist_take(key, queue, count, token, stream).is_err() {
                     stream.pending_since = previous_pending;
+                    if pin_prefix {
+                        stream.batch_s3_prefix = None;
+                    }
                     stream.retry_at = Some(
                         Instant::now() + Duration::from_millis(self.config.source_poll_interval_ms),
                     );
@@ -1865,7 +1910,7 @@ impl Inner {
                     key: key.clone(),
                     generation: stream.generation,
                     token,
-                    destination: stream.destination.clone(),
+                    destination,
                     role_caller: stream.role_caller.clone(),
                     records,
                 })
@@ -2091,6 +2136,7 @@ impl Inner {
         let mut updated = stream.take_for_update();
         updated.in_flight = None;
         if delivered {
+            updated.batch_s3_prefix = None;
             updated.buffered_bytes = updated.buffered_bytes.saturating_sub(delivered_bytes);
             if let Some(source) = updated
                 .source
@@ -2434,7 +2480,16 @@ struct UpdateDestinationRequest {
     delivery_stream_name: String,
     current_delivery_stream_version_id: String,
     destination_id: String,
-    iceberg_destination_update: IcebergBufferingUpdate,
+    iceberg_destination_update: Option<IcebergBufferingUpdate>,
+    extended_s3_destination_update: Option<ExtendedS3PrefixUpdate>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExtendedS3PrefixUpdate {
+    prefix: Option<String>,
+    #[serde(flatten)]
+    unsupported_fields: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -2511,17 +2566,9 @@ impl DestinationConfig {
         {
             return Err(unsupported("CompressionFormat must be UNCOMPRESSED"));
         }
-        let prefix = config.prefix.unwrap_or_default();
-        if prefix.is_empty() {
-            return Err(unsupported("The automatic AWS UTC time Prefix is not supported; provide an explicit nonempty Prefix"));
-        }
+        let prefix = validate_extended_s3_prefix(config.prefix.unwrap_or_default())?;
         let bucket = validate_bucket_arn(&config.bucket_arn)?;
         validate_role_arn(&config.role_arn, &scope.account_id)?;
-        if prefix.len() > 512 {
-            return Err(FirehoseError::InvalidArgument(
-                "Prefix must contain 1-512 bytes".into(),
-            ));
-        }
         Ok(Self {
             s3_role_arn: config.role_arn.clone(),
             role_arn: config.role_arn,
@@ -2536,6 +2583,20 @@ impl DestinationConfig {
             logging: None,
         })
     }
+}
+
+fn validate_extended_s3_prefix(prefix: String) -> Result<String, FirehoseError> {
+    if prefix.is_empty() {
+        return Err(unsupported(
+            "The automatic AWS UTC time Prefix is not supported; provide an explicit nonempty Prefix",
+        ));
+    }
+    if prefix.len() > MAX_EXTENDED_S3_PREFIX_BYTES {
+        return Err(FirehoseError::InvalidArgument(format!(
+            "Prefix must contain 1-{MAX_EXTENDED_S3_PREFIX_BYTES} bytes"
+        )));
+    }
+    Ok(prefix)
 }
 
 fn validate_iceberg_configuration(
@@ -2888,6 +2949,7 @@ mod tests {
             retained: VecDeque::new(),
             buffered_bytes: 0,
             retry_token: None,
+            batch_s3_prefix: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
@@ -3061,6 +3123,7 @@ mod tests {
                 retained: VecDeque::new(),
                 buffered_bytes: b"first".len(),
                 retry_token: None,
+                batch_s3_prefix: None,
                 in_flight: None,
                 delivery_attempts: 0,
                 retry_at: None,
@@ -3154,6 +3217,7 @@ mod tests {
                 retained: VecDeque::from([b"failed".to_vec()]),
                 buffered_bytes: b"later".len() + b"failed".len(),
                 retry_token: None,
+                batch_s3_prefix: None,
                 in_flight: None,
                 delivery_attempts: MAX_DELIVERY_ATTEMPTS,
                 retry_at: None,
@@ -3222,6 +3286,7 @@ mod tests {
                 retained: VecDeque::new(),
                 buffered_bytes: b"first".len(),
                 retry_token: None,
+                batch_s3_prefix: None,
                 in_flight: None,
                 delivery_attempts: 0,
                 retry_at: None,

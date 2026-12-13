@@ -60,6 +60,9 @@ pub(super) async fn restore_updated(
     };
     if resource_type == "AWS::KinesisFirehose::DeliveryStream"
         && applied_properties == previous_properties
+        && previous_properties
+            .get("IcebergDestinationConfiguration")
+            .is_some()
     {
         return provisioner
             .restore_firehose_buffering(logical_id, current, previous_properties)

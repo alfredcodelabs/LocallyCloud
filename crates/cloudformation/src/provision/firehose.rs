@@ -1,6 +1,11 @@
 //! Firehose resources are backed by the owning service's native control plane.
 use super::*;
 
+enum DestinationUpdate<'a> {
+    Apply(&'static str, Value),
+    RestoreExtendedS3(&'a Value),
+}
+
 impl Provisioner {
     /// Recover pre-journal Iceberg buffering rollbacks using the actual service configuration.
     pub(crate) async fn restore_firehose_buffering(
@@ -79,7 +84,7 @@ impl Provisioner {
         }
         let mut applied = previous.clone();
         applied["IcebergDestinationConfiguration"]["BufferingHints"] = actual.clone();
-        self.update_firehose_stream(logical, current, &applied, previous)
+        self.update_firehose_stream(logical, current, &applied, previous, Replacement::Rollback)
             .await
     }
 
@@ -139,32 +144,20 @@ impl Provisioner {
         current: &ResolvedResource,
         previous: &Value,
         props: &Value,
+        replacement: Replacement,
     ) -> Result<ResolvedResource, CfnError> {
-        if previous == props {
-            return Ok(current.clone());
-        }
-        let mut old = firehose_api_properties(previous)?;
-        let mut new = firehose_api_properties(props)?;
-        let buffering = new
-            .get_mut("IcebergDestinationConfiguration")
-            .and_then(Value::as_object_mut)
-            .and_then(|destination| destination.remove("BufferingHints"))
-            .ok_or_else(|| {
-                CfnError::ResourceFailed(format!(
-                    "Only Iceberg BufferingHints updates are supported for {logical}"
-                ))
-            })?;
-        if let Some(destination) = old
-            .get_mut("IcebergDestinationConfiguration")
-            .and_then(Value::as_object_mut)
-        {
-            destination.remove("BufferingHints");
-        }
-        if old != new {
-            return Err(CfnError::ResourceFailed(format!(
-                "Only Iceberg BufferingHints updates are supported for {logical}"
-            )));
-        }
+        let update = match (replacement, props.get("ExtendedS3DestinationConfiguration")) {
+            (Replacement::Rollback, Some(expected)) => {
+                DestinationUpdate::RestoreExtendedS3(expected)
+            }
+            _ => {
+                let Some((member, config)) = firehose_destination_update(logical, previous, props)?
+                else {
+                    return Ok(current.clone());
+                };
+                DestinationUpdate::Apply(member, config)
+            }
+        };
         let described = self
             .call_aws_json_11(
                 "firehose",
@@ -180,6 +173,16 @@ impl Provisioner {
             .and_then(|destinations| destinations.first())
             .ok_or(CfnError::Internal)?;
         let id = required_response_string(destination, "DestinationId", logical)?;
+        let (member, configuration) = match update {
+            DestinationUpdate::Apply(member, config) => (member, config),
+            DestinationUpdate::RestoreExtendedS3(expected) => {
+                let Some(update) = restore_extended_s3_prefix(destination, expected, logical)?
+                else {
+                    return Ok(current.clone());
+                };
+                ("ExtendedS3DestinationUpdate", update)
+            }
+        };
         self.call_aws_json_11(
             "firehose",
             "Firehose_20150804.UpdateDestination",
@@ -187,7 +190,7 @@ impl Provisioner {
                 "DeliveryStreamName":current.ref_value,
                 "CurrentDeliveryStreamVersionId":version,
                 "DestinationId":id,
-                "IcebergDestinationUpdate":{"BufferingHints":buffering}
+                (member):configuration
             }),
             logical,
         )
@@ -205,6 +208,82 @@ impl Provisioner {
         )
         .await
     }
+}
+
+fn firehose_destination_update(
+    logical: &str,
+    previous: &Value,
+    props: &Value,
+) -> Result<Option<(&'static str, Value)>, CfnError> {
+    let mut old = firehose_api_properties(previous)?;
+    let mut new = firehose_api_properties(props)?;
+    if old == new {
+        return Ok(None);
+    }
+    let unsupported = || {
+        CfnError::ResourceFailed(format!(
+            "Only Iceberg BufferingHints and Extended S3 Prefix updates are supported for {logical}"
+        ))
+    };
+    let (destination, field, update) = match (
+        new.contains_key("IcebergDestinationConfiguration"),
+        new.contains_key("ExtendedS3DestinationConfiguration"),
+    ) {
+        (true, false) => (
+            "IcebergDestinationConfiguration",
+            "BufferingHints",
+            "IcebergDestinationUpdate",
+        ),
+        (false, true) => (
+            "ExtendedS3DestinationConfiguration",
+            "Prefix",
+            "ExtendedS3DestinationUpdate",
+        ),
+        _ => return Err(unsupported()),
+    };
+    let remove_field = |properties: &mut serde_json::Map<String, Value>| {
+        properties
+            .get_mut(destination)
+            .and_then(Value::as_object_mut)
+            .and_then(|config| config.remove(field))
+    };
+    let desired = remove_field(&mut new).ok_or_else(unsupported)?;
+    remove_field(&mut old);
+    if old != new {
+        return Err(unsupported());
+    }
+    if field == "Prefix" && !desired.is_string() {
+        return Err(CfnError::Validation("Prefix must be a string".into()));
+    }
+    Ok(Some((update, json!({ (field): desired }))))
+}
+
+fn restore_extended_s3_prefix(
+    destination: &Value,
+    expected: &Value,
+    logical: &str,
+) -> Result<Option<Value>, CfnError> {
+    let actual = destination
+        .get("ExtendedS3DestinationDescription")
+        .and_then(Value::as_object)
+        .ok_or(CfnError::Internal)?;
+    let expected = expected.as_object().ok_or(CfnError::Internal)?;
+    for (field, value) in expected {
+        if field != "Prefix" && !value.is_null() && actual.get(field) != Some(value) {
+            return Err(CfnError::Validation(format!(
+                "{logical}: rollback cannot verify the prior Extended S3 {field}"
+            )));
+        }
+    }
+    let prefix = expected
+        .get("Prefix")
+        .and_then(Value::as_str)
+        .ok_or(CfnError::Internal)?;
+    let actual_prefix = actual
+        .get("Prefix")
+        .and_then(Value::as_str)
+        .ok_or(CfnError::Internal)?;
+    Ok((actual_prefix != prefix).then(|| json!({"Prefix": prefix})))
 }
 
 fn firehose_api_properties(props: &Value) -> Result<serde_json::Map<String, Value>, CfnError> {

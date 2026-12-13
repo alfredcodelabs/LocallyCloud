@@ -22,6 +22,8 @@ struct SavedStream {
     destination: DestinationConfig,
     role_caller: Option<SavedIdentity>,
     retry_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_s3_prefix: Option<String>,
     delivery_attempts: u8,
     terminal_failure: bool,
     #[serde(default)]
@@ -58,6 +60,7 @@ impl SavedStream {
                 arn: caller.arn.clone(),
             }),
             retry_token: stream.retry_token.map(|token| token.to_string()),
+            batch_s3_prefix: stream.batch_s3_prefix.clone(),
             delivery_attempts: stream.delivery_attempts,
             terminal_failure: stream.terminal_failure,
             phase: stream.phase,
@@ -134,6 +137,7 @@ impl SavedStream {
                 .retry_token
                 .map(|token| Uuid::parse_str(&token))
                 .transpose()?,
+            batch_s3_prefix: self.batch_s3_prefix,
             in_flight: None,
             delivery_attempts: self.delivery_attempts,
             retry_at: self.retry_due_ms.map(StartedAt::restore_deadline),
@@ -245,6 +249,13 @@ pub(super) fn load(state: &StateDb) -> Result<HashMap<StreamKey, DeliveryStream>
     }
     for (key, stream) in &mut streams {
         let mut migrated = false;
+        if !stream.retained.is_empty()
+            && stream.iceberg_policy().is_none()
+            && stream.batch_s3_prefix.is_none()
+        {
+            migrated = true;
+            stream.batch_s3_prefix = Some(stream.destination.prefix.clone());
+        }
         // Legacy state has no acceptance clock; start one conservative interval on restore.
         if !stream.pending.is_empty() && stream.pending_since.is_none() {
             migrated = true;

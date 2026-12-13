@@ -209,6 +209,7 @@ mod tests {
             retained: VecDeque::new(),
             buffered_bytes: 1,
             retry_token: None,
+            batch_s3_prefix: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
@@ -283,12 +284,13 @@ mod tests {
             delivery_stream_name: "update".into(),
             current_delivery_stream_version_id: version.into(),
             destination_id: DESTINATION_ID.into(),
-            iceberg_destination_update: IcebergBufferingUpdate {
+            iceberg_destination_update: Some(IcebergBufferingUpdate {
                 buffering_hints: Some(BufferingHints {
                     size_in_m_bs: Some(128),
                     interval_in_seconds: Some(120),
                 }),
-            },
+            }),
+            extended_s3_destination_update: None,
         };
         handler.update_destination(update("1"), &scope).unwrap();
         assert_eq!(records(), before_records);
@@ -314,6 +316,8 @@ mod tests {
                     let mut request = update("2");
                     request
                         .iceberg_destination_update
+                        .as_mut()
+                        .unwrap()
                         .buffering_hints
                         .as_mut()
                         .unwrap()
@@ -361,6 +365,96 @@ mod tests {
             .unwrap();
         drop(connection);
         assert_eq!(persistence::load(&state).unwrap()[&key].version, 1);
+        drop(handle);
+        drop(handler);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_s3_prefix_update_keeps_the_object_key_of_a_replayed_batch() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.kiro/localcloud-tmp/firehose-prefix-tests")
+            .join(Uuid::new_v4().to_string());
+        let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+        let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        let scope = Scope {
+            account_id: "000000000000".into(),
+            region: "us-east-1".into(),
+        };
+        let key = StreamKey::new(&scope, "update");
+        let now = Instant::now();
+        let mut original = stream(now);
+        original.pending.clear();
+        original.buffered_bytes = 0;
+        original.destination.iceberg = None;
+        original.destination.iceberg_delivery = None;
+        original.destination.prefix = "before/".into();
+        handler.inner.persist_create(&key, &original).unwrap();
+        handler
+            .inner
+            .append_pending(&key, &mut original, vec![b"claimed".to_vec()])
+            .unwrap();
+        handler
+            .inner
+            .lock_streams()
+            .unwrap()
+            .insert(key.clone(), original);
+
+        let flush = now + Duration::from_secs(10);
+        let batch = handler.inner.take_batches_at(flush).pop().unwrap();
+        let token = batch.token;
+        let update = |version: &str, prefix: &str| {
+            decode::<UpdateDestinationRequest>(
+                &serde_json::to_vec(&json!({
+                    "DeliveryStreamName":key.name,
+                    "DestinationId":DESTINATION_ID,
+                    "CurrentDeliveryStreamVersionId":version,
+                    "ExtendedS3DestinationUpdate":{"Prefix":prefix}
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        handler
+            .update_destination(update("1", "after/"), &scope)
+            .unwrap();
+        let connection = state.connection().unwrap();
+        connection.execute_batch("CREATE TRIGGER fail_prefix_update BEFORE UPDATE ON firehose_streams BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        assert!(matches!(
+            handler.update_destination(update("2", "uncommitted/"), &scope),
+            Err(FirehoseError::Persistence)
+        ));
+        connection
+            .execute_batch("DROP TRIGGER fail_prefix_update;")
+            .unwrap();
+        {
+            let mut streams = handler.inner.lock_streams().unwrap();
+            let stream = streams.get_mut(&key).unwrap();
+            assert_eq!(stream.destination.prefix, "after/");
+            assert_eq!(stream.version, 2);
+            handler
+                .inner
+                .append_pending(&key, stream, vec![b"queued".to_vec()])
+                .unwrap();
+        }
+        drop(connection);
+        drop(handle);
+        drop(handler);
+
+        let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        let replay = handler.inner.take_batches_at(flush).pop().unwrap();
+        assert_eq!(replay.token, token);
+        assert_eq!(replay.records, [b"claimed".to_vec()]);
+        assert_eq!(
+            object_key(&replay.destination.prefix, &key.name, replay.token),
+            object_key("before/", &key.name, token)
+        );
+        handler.inner.complete_batch_at(replay, true, flush);
+        let next = handler.inner.take_batches_at(flush).pop().unwrap();
+        assert_eq!(next.records, [b"queued".to_vec()]);
+        assert_eq!(next.destination.prefix, "after/");
+        assert_ne!(next.token, token);
         drop(handle);
         drop(handler);
         drop(state);

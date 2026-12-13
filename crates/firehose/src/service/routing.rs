@@ -942,6 +942,7 @@ mod tests {
             retained: VecDeque::new(),
             buffered_bytes: 0,
             retry_token: None,
+            batch_s3_prefix: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
