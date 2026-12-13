@@ -33,13 +33,6 @@ pub async fn register_with_state(
     Ok(())
 }
 
-pub fn register_with_query_engine(
-    registry: &Arc<ServiceRegistry>,
-    engine: Option<Arc<DuckDbEngine>>,
-) {
-    register_handlers(registry, Arc::new(AnalyticsState::new()), engine);
-}
-
 pub async fn register_with_state_and_query_engine(
     registry: &Arc<ServiceRegistry>,
     database: Arc<locallycloud_state::StateDb>,

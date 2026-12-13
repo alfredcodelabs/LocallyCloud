@@ -143,7 +143,8 @@ impl Ec2Handler {
 
     /// Active listeners in the source VPC, including those currently denied by policy.
     /// Call `private_tcp_access` again before forwarding each connection.
-    pub fn private_tcp_destinations(
+    #[cfg(test)]
+    pub(crate) fn private_tcp_destinations(
         &self,
         account: &str,
         region: &str,

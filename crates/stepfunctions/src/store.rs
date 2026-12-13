@@ -461,7 +461,8 @@ impl SfnStore {
         out
     }
 
-    pub fn insert_execution(&self, exec: Execution) -> Arc<ExecutionCell> {
+    #[cfg(test)]
+    pub(crate) fn insert_execution(&self, exec: Execution) -> Arc<ExecutionCell> {
         if self.persistence.as_ref().is_some_and(|persistence| {
             persistence::blocking_commit(|| persistence.save_execution(&exec)).is_err()
         }) {

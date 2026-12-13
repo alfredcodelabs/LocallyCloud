@@ -553,8 +553,8 @@ impl Ec2Handler {
             })
     }
 
-    /// Read-only, scoped VPC check for typed consumers such as ELBv2.
-    pub fn vpc_exists(&self, account: &str, region: &str, vpc_id: &str) -> bool {
+    #[cfg(test)]
+    fn vpc_exists(&self, account: &str, region: &str, vpc_id: &str) -> bool {
         self.scopes.lock().ok().is_some_and(|state| {
             self.vpc_network_key(&state, account, region, vpc_id)
                 .is_some()
@@ -3231,7 +3231,8 @@ pub fn register(registry: &Arc<ServiceRegistry>) -> Arc<Ec2Handler> {
     register_handler(registry, Arc::new(handler))
 }
 
-pub fn register_with_instance_runtime(
+#[cfg(test)]
+fn register_with_instance_runtime(
     registry: &Arc<ServiceRegistry>,
     runtime: Arc<dyn InstanceRuntime>,
 ) -> Arc<Ec2Handler> {

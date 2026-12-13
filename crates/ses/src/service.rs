@@ -117,14 +117,22 @@ impl Handler {
                 }
                 Ok(None) => match self.store.run(|s| s.has_pending()).await {
                     Ok(false) => return,
-                    Ok(true) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+                    Ok(true) => {
+                        tokio::time::sleep(std::time::Duration::from_secs(
+                            self.config.delivery_poll_interval_secs,
+                        ))
+                        .await
+                    }
                     Err(_) => {
                         tracing::error!(
                             service = "ses",
                             cause_code = "state_unavailable",
                             "SES delivery state unavailable"
                         );
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(
+                            self.config.state_error_retry_secs,
+                        ))
+                        .await;
                     }
                 },
                 Err(_) => {
@@ -133,7 +141,10 @@ impl Handler {
                         cause_code = "state_unavailable",
                         "SES delivery state unavailable"
                     );
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        self.config.state_error_retry_secs,
+                    ))
+                    .await;
                 }
             }
         }

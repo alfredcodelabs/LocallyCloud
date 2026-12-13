@@ -120,18 +120,28 @@ struct AthenaCaller {
     delegated_identity: Option<CallerIdentity>,
 }
 
-impl AthenaCaller {
-    fn attach(&self, headers: &mut HeaderMap, service: &str) {
-        if let Some(identity) = &self.delegated_identity {
+fn attach_dispatch_identity(
+    headers: &mut HeaderMap,
+    caller: Option<&AthenaCaller>,
+    region: &str,
+    service: &str,
+) -> Result<(), http::header::InvalidHeaderValue> {
+    let delegated = caller.and_then(|caller| caller.delegated_identity.as_ref());
+    let access_key = match delegated {
+        Some(identity) => {
             IdentityPropagator::attach(headers, identity);
-        } else if let Some(access_key_id) = &self.request_identity.access_key_id {
-            if let Ok(value) = HeaderValue::from_str(&format!(
-                "AWS4-HMAC-SHA256 Credential={access_key_id}/19700101/us-east-1/{service}/aws4_request"
-            )) {
-                headers.insert(http::header::AUTHORIZATION, value);
-            }
+            None
         }
-    }
+        None => caller.and_then(|caller| caller.request_identity.access_key_id.as_deref()),
+    };
+    let access_key = access_key.unwrap_or("locallycloud");
+    headers.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!(
+            "AWS4-HMAC-SHA256 Credential={access_key}/19700101/{region}/{service}/aws4_request"
+        ))?,
+    );
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -301,15 +311,8 @@ impl AthenaHandler {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
-        headers.insert(
-            http::header::AUTHORIZATION,
-            HeaderValue::from_static(
-                "AWS4-HMAC-SHA256 Credential=locallycloud/19700101/us-east-1/iam/aws4_request",
-            ),
-        );
-        if let Some(caller) = caller {
-            caller.attach(&mut headers, "iam");
-        }
+        attach_dispatch_identity(&mut headers, caller, scope.region(), "iam")
+            .map_err(|_| AthenaError::Internal)?;
         let response = dispatcher.dispatch_scoped(&Method::POST,&Uri::from_static("/"),&headers,Bytes::from_static(b"Action=CreateServiceLinkedRole&Version=2010-05-08&AWSServiceName=ops.athena.amazonaws.com"),&Uuid::new_v4().to_string(),scope.account_id(),scope.region()).await;
         let status = response.status();
         if status.is_success()
@@ -3111,15 +3114,8 @@ async fn glue_json_request<T: DeserializeOwned>(
         HeaderValue::from_str(&format!("AWSGlue.{operation}"))
             .map_err(|_| WorkerFailure::failed("Glue operation target is invalid", 0))?,
     );
-    headers.insert(
-        "authorization",
-        HeaderValue::from_static(
-            "AWS4-HMAC-SHA256 Credential=locallycloud/19700101/us-east-1/glue/aws4_request",
-        ),
-    );
-    if let Some(caller) = caller {
-        caller.attach(&mut headers, "glue");
-    }
+    attach_dispatch_identity(&mut headers, caller, scope.region(), "glue")
+        .map_err(|_| WorkerFailure::failed("Invalid Glue dispatch scope", 0))?;
     let request_body = serde_json::to_vec(&body)
         .map(Bytes::from)
         .map_err(|_| WorkerFailure::failed("Failed to serialize Glue request", 0))?;
@@ -3170,15 +3166,8 @@ async fn s3_request(
     let dispatcher = registry
         .internal_dispatcher()
         .ok_or_else(|| WorkerFailure::failed("Internal dispatcher is unavailable", 0))?;
-    headers.insert(
-        "authorization",
-        HeaderValue::from_static(
-            "AWS4-HMAC-SHA256 Credential=locallycloud/19700101/us-east-1/s3/aws4_request",
-        ),
-    );
-    if let Some(caller) = caller {
-        caller.attach(&mut headers, "s3");
-    }
+    attach_dispatch_identity(&mut headers, caller, scope.region(), "s3")
+        .map_err(|_| WorkerFailure::failed("Invalid S3 dispatch scope", 0))?;
     let request_id = Uuid::new_v4().to_string();
     Ok(dispatcher
         .dispatch_scoped(
@@ -3533,7 +3522,7 @@ mod tests {
             .iter()
             .all(|call| call.delegated_identity == caller.delegated_identity));
         let mut headers = HeaderMap::new();
-        caller.attach(&mut headers, "s3");
+        attach_dispatch_identity(&mut headers, Some(&caller), scope.region(), "s3").unwrap();
         assert_eq!(
             headers[locallycloud_core::integration::identity::PRINCIPAL_HEADER],
             "arn:aws:iam::000000000000:role/reader/sfn"
@@ -3574,14 +3563,14 @@ mod tests {
         assert_eq!(evaluator.calls.lock().unwrap()[0].delegated_identity, None);
         for service in ["s3", "glue"] {
             let mut headers = HeaderMap::new();
-            caller.attach(&mut headers, service);
+            attach_dispatch_identity(&mut headers, Some(&caller), "eu-west-1", service).unwrap();
             assert_eq!(
                 headers.get(locallycloud_core::integration::identity::PRINCIPAL_HEADER),
                 None
             );
             assert_eq!(
                 headers[http::header::AUTHORIZATION],
-                format!("AWS4-HMAC-SHA256 Credential=AKIAREADER/19700101/us-east-1/{service}/aws4_request")
+                format!("AWS4-HMAC-SHA256 Credential=AKIAREADER/19700101/eu-west-1/{service}/aws4_request")
             );
         }
     }
