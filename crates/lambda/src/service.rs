@@ -101,7 +101,8 @@ impl LambdaHandler {
         Self::with_config_parts(registry, executor, LambdaConcurrencyConfig::default())
     }
 
-    pub fn with_concurrency_config(config: LambdaConcurrencyConfig) -> Self {
+    #[cfg(test)]
+    fn with_concurrency_config(config: LambdaConcurrencyConfig) -> Self {
         Self::with_config_parts(Weak::new(), None, config)
     }
 
@@ -310,7 +311,8 @@ impl LambdaHandler {
     }
 
     /// Build a handler with the data plane wired to `executor`.
-    pub fn with_executor(executor: Arc<Executor>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_executor(executor: Arc<Executor>) -> Self {
         Self::with_parts(Weak::new(), Some(executor))
     }
 

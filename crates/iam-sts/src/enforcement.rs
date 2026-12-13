@@ -413,7 +413,8 @@ impl EnforcementFilter {
     }
 
     /// Evaluate one role's stored identity policies and permission boundary.
-    pub fn check_role(
+    #[cfg(test)]
+    pub(crate) fn check_role(
         &self,
         account: &str,
         role_arn: &str,
@@ -443,7 +444,8 @@ impl EnforcementFilter {
         }
     }
 
-    pub fn role_policy_denies(
+    #[cfg(test)]
+    fn role_policy_denies(
         &self,
         account: &str,
         role_arn: &str,

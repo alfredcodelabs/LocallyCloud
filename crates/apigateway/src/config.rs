@@ -9,6 +9,7 @@ pub struct ApiGatewayConfig {
     pub http_client_cache_capacity: usize,
     pub http_max_idle_per_host: usize,
     pub http_idle_timeout_secs: usize,
+    pub websocket_send_timeout_ms: usize,
     pub websocket_outbound_channel_capacity: usize,
     pub websocket_outbound_history_capacity: usize,
     pub authorizer_cache_capacity: usize,
@@ -21,6 +22,7 @@ impl Default for ApiGatewayConfig {
             http_client_cache_capacity: 16,
             http_max_idle_per_host: 1,
             http_idle_timeout_secs: 30,
+            websocket_send_timeout_ms: 1000,
             websocket_outbound_channel_capacity: 32,
             websocket_outbound_history_capacity: 64,
             authorizer_cache_capacity: 1024,
@@ -50,6 +52,11 @@ impl ApiGatewayConfig {
                 1024,
             ),
             (
+                "websocket_send_timeout_ms",
+                self.websocket_send_timeout_ms,
+                300_000,
+            ),
+            (
                 "authorizer_cache_capacity",
                 self.authorizer_cache_capacity,
                 65536,
@@ -70,6 +77,7 @@ mod tests {
     #[test]
     fn rejects_invalid_capacities_and_unknown_settings() {
         for field in [
+            "websocket_send_timeout_ms",
             "websocket_outbound_channel_capacity",
             "websocket_outbound_history_capacity",
             "authorizer_cache_capacity",

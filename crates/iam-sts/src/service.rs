@@ -1648,15 +1648,6 @@ fn seed_durable_bootstrap(store: &IamStore, account: &str, credentials: Bootstra
     }
 }
 
-/// Register IAM and STS for the configured account. Validate bootstrap before publishing
-/// either service, so strict mode never starts with an unreachable control plane.
-pub fn register_with_account(
-    registry: &Arc<ServiceRegistry>,
-    account: &str,
-) -> Result<(), BootstrapError> {
-    register_with_account_and_config(registry, account, crate::config::IamConfig::from_env()?)
-}
-
 /// Register in-memory handlers with an explicitly resolved startup configuration.
 pub fn register_with_account_and_config(
     registry: &Arc<ServiceRegistry>,

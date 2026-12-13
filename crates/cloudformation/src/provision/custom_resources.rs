@@ -9,8 +9,7 @@ use bytes::Bytes;
 use http::{HeaderValue, Method};
 use serde_json::{json, Value};
 
-/// Pause between checks for a custom resource provider response.
-const RESPONSE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_SERVICE_TIMEOUT_SECONDS: u32 = 3600;
 
 pub(crate) fn is_custom_resource(kind: &str) -> bool {
     kind == "AWS::CloudFormation::CustomResource"
@@ -49,13 +48,17 @@ pub(crate) fn validate_custom_resource(
 
 fn service_timeout(props: &Value) -> Result<u32, CfnError> {
     let seconds = match props.get("ServiceTimeout") {
-        None => Some(3600),
+        None => Some(MAX_SERVICE_TIMEOUT_SECONDS),
         Some(Value::String(value)) => value.parse::<u32>().ok(),
         Some(value) => value.as_u64().and_then(|v| u32::try_from(v).ok()),
     };
-    seconds.filter(|v| (1..=3600).contains(v)).ok_or_else(|| {
-        CfnError::Validation("ServiceTimeout must be between 1 and 3600 seconds".into())
-    })
+    seconds
+        .filter(|v| (1..=MAX_SERVICE_TIMEOUT_SECONDS).contains(v))
+        .ok_or_else(|| {
+            CfnError::Validation(format!(
+                "ServiceTimeout must be between 1 and {MAX_SERVICE_TIMEOUT_SECONDS} seconds"
+            ))
+        })
 }
 
 impl Provisioner {
@@ -207,7 +210,7 @@ impl Provisioner {
                                 Err(error) => invocation_error = Some(error),
                             }
                         }
-                        _ = tokio::time::sleep(RESPONSE_POLL_INTERVAL) => {},
+                        _ = tokio::time::sleep(self.custom_resource_poll_interval) => {},
                     }
                 }
             };

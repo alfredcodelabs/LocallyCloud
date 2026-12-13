@@ -17,6 +17,7 @@ use crate::store::{KeyType, StreamRecord};
 use crate::value::item_to_json;
 
 /// The single shard id exposed per stream.
+const MAX_GET_RECORDS: u64 = 1000;
 const SHARD_ID: &str = "shardId-00000000000000000000-00000000";
 
 fn b64() -> base64::engine::GeneralPurpose {
@@ -222,16 +223,16 @@ pub async fn get_records(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
 
 pub(crate) fn get_records_limit(body: &Value) -> Result<usize, DdbError> {
     let Some(value) = body.get("Limit") else {
-        return Ok(1000);
+        return Ok(MAX_GET_RECORDS as usize);
     };
     let limit = value
         .as_u64()
         .filter(|limit| *limit > 0)
         .ok_or_else(|| DdbError::Validation("Limit must be a positive integer".into()))?;
-    if limit > 1000 {
-        return Err(DdbError::LimitExceeded(
-            "GetRecords cannot return more than 1000 records".into(),
-        ));
+    if limit > MAX_GET_RECORDS {
+        return Err(DdbError::LimitExceeded(format!(
+            "GetRecords cannot return more than {MAX_GET_RECORDS} records"
+        )));
     }
     Ok(limit as usize)
 }

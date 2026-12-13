@@ -476,7 +476,8 @@ impl InvocationBroker {
     }
 
     /// Number of currently in-flight invocations (test/observability aid).
-    pub fn inflight_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn inflight_count(&self) -> usize {
         self.inflight.len()
     }
 }

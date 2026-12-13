@@ -157,6 +157,7 @@ pub struct Provisioner {
     source_stack_arn: Option<String>,
     stack_id: Option<String>,
     response_endpoint: String,
+    custom_resource_poll_interval: std::time::Duration,
     permissive_s3_sources: std::sync::Arc<locallycloud_s3::S3CredentialSources>,
 }
 
@@ -171,8 +172,17 @@ impl Provisioner {
             source_stack_arn: None,
             stack_id: None,
             response_endpoint: crate::config::DEFAULT_RESPONSE_ENDPOINT.into(),
+            custom_resource_poll_interval: std::time::Duration::from_millis(
+                crate::CloudFormationConfig::default().custom_resource_poll_interval_ms,
+            ),
             permissive_s3_sources: Default::default(),
         }
+    }
+
+    pub(crate) fn with_config(mut self, config: crate::CloudFormationConfig) -> Self {
+        self.custom_resource_poll_interval =
+            std::time::Duration::from_millis(config.custom_resource_poll_interval_ms);
+        self
     }
 
     pub(crate) fn with_s3_sources(

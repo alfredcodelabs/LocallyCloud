@@ -20,13 +20,16 @@ pub struct CfnStore {
     mutation: Mutex<()>,
     operations: Mutex<std::collections::BTreeSet<String>>,
     operation_limit: Arc<tokio::sync::Semaphore>,
+    pub(crate) config: crate::CloudFormationConfig,
     /// Stacks whose running update was asked to stop (`CancelUpdateStack`).
     cancellations: dashmap::DashSet<String>,
 }
 
 impl Default for CfnStore {
     fn default() -> Self {
+        let config = crate::CloudFormationConfig::default();
         Self {
+            config,
             stacks: DashMap::new(),
             change_sets: DashMap::new(),
             deleted: DashMap::new(),
@@ -34,9 +37,7 @@ impl Default for CfnStore {
             mutation: Mutex::new(()),
             operations: Mutex::new(Default::default()),
             cancellations: dashmap::DashSet::new(),
-            operation_limit: Arc::new(tokio::sync::Semaphore::new(
-                crate::CloudFormationConfig::default().operation_capacity,
-            )),
+            operation_limit: Arc::new(tokio::sync::Semaphore::new(config.operation_capacity)),
         }
     }
 }
@@ -277,6 +278,7 @@ impl CfnStore {
         let persistence = Persistence::new(db, cipher)?;
         let store = Self {
             persistence: Some(persistence),
+            config,
             operation_limit: Arc::new(tokio::sync::Semaphore::new(config.operation_capacity)),
             ..Self::default()
         };
@@ -1126,6 +1128,7 @@ mod tests {
             StateCipher::with_key(&[47; 32]),
             crate::CloudFormationConfig {
                 operation_capacity: 2,
+                ..Default::default()
             },
         )
         .unwrap();

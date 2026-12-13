@@ -115,6 +115,7 @@ impl CfnHandler {
             region.to_string(),
             account.to_string(),
         )
+        .with_config(self.store.config)
         .with_caller_access_key(self.caller_access_key.clone())
         .with_s3_sources(self.permissive_s3_sources.clone())
         .with_execution_role(self.execution_role.clone(), self.source_stack_arn.clone())

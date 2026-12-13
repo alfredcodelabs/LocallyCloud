@@ -348,6 +348,14 @@ impl StartupConfig {
                 .and_then(|value| value.parse().ok())
                 .ok_or_else(|| invalid("LOCALLYCLOUD_CLOUDFORMATION_OPERATION_CAPACITY"))?;
         }
+        if let Some(value) = get("LOCALLYCLOUD_CLOUDFORMATION_CUSTOM_RESOURCE_POLL_INTERVAL_MS") {
+            cloudformation.custom_resource_poll_interval_ms = value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| {
+                    invalid("LOCALLYCLOUD_CLOUDFORMATION_CUSTOM_RESOURCE_POLL_INTERVAL_MS")
+                })?;
+        }
         cloudformation.validate().map_err(StartupError::Invalid)?;
         let mut apigateway = document.apigateway;
         for (name, target) in [
@@ -362,6 +370,10 @@ impl StartupConfig {
             (
                 "LOCALLYCLOUD_APIGATEWAY_HTTP_IDLE_TIMEOUT_SECS",
                 &mut apigateway.http_idle_timeout_secs,
+            ),
+            (
+                "LOCALLYCLOUD_APIGATEWAY_WEBSOCKET_SEND_TIMEOUT_MS",
+                &mut apigateway.websocket_send_timeout_ms,
             ),
             (
                 "LOCALLYCLOUD_APIGATEWAY_WEBSOCKET_OUTBOUND_CHANNEL_CAPACITY",
