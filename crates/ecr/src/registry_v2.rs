@@ -33,6 +33,8 @@ pub(super) const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.ma
 const OCI_IMAGE_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 const DOCKER_IMAGE_CONFIG: &str = "application/vnd.docker.container.image.v1+json";
 const MAX_IMAGE_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_EXECUTION_LAYERS: usize = 32;
+const MAX_EXECUTION_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct RepoKey {
@@ -1424,7 +1426,7 @@ pub(super) fn sha256(body: &[u8]) -> String {
 fn execution_blob_budget(manifest: &Value) -> bool {
     let Some(layers) = manifest["layers"]
         .as_array()
-        .filter(|layers| layers.len() <= 32)
+        .filter(|layers| layers.len() <= MAX_EXECUTION_LAYERS)
     else {
         return false;
     };
@@ -1433,7 +1435,7 @@ fn execution_blob_budget(manifest: &Value) -> bool {
         .try_fold(0u64, |total, entry| {
             total.checked_add(entry["size"].as_u64()?)
         })
-        .is_some_and(|total| total <= 256 * 1024 * 1024)
+        .is_some_and(|total| total <= MAX_EXECUTION_BLOB_BYTES)
 }
 
 fn unavailable() -> Response {

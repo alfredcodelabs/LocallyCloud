@@ -20,6 +20,12 @@ use crate::runtime_api::{
     ExtensionError, FunctionErrorType, InitError, InvocationBroker, Outcome, SupervisedExit,
 };
 
+const MAX_RUNTIME_LOG_BYTES: usize = 1024 * 1024;
+const MAX_RUNTIME_LOG_LINES: usize = 10_000;
+const MAX_RUNTIME_INIT_ERROR_BYTES: usize = 256 * 1024;
+const MAX_EXTENSION_BODY_BYTES: usize = 64 * 1024;
+const MAX_ERROR_TYPE_BYTES: usize = 128;
+
 /// Build the Runtime API router bound to `broker`.
 pub fn router(broker: Arc<InvocationBroker>) -> Router {
     Router::new()
@@ -155,13 +161,11 @@ async fn init_logs(
 }
 
 fn parse_log_lines(body: &[u8]) -> Result<Vec<String>, StatusCode> {
-    const MAX_LOG_BODY_BYTES: usize = 1_048_576;
-    const MAX_LOG_LINES: usize = 10_000;
-    if body.len() > MAX_LOG_BODY_BYTES {
+    if body.len() > MAX_RUNTIME_LOG_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let lines = serde_json::from_slice::<Vec<String>>(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if lines.len() > MAX_LOG_LINES || lines.iter().any(|line| line.len() > MAX_LOG_BODY_BYTES) {
+    if lines.len() > MAX_RUNTIME_LOG_LINES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     Ok(lines)
@@ -194,8 +198,7 @@ async fn init_error(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    const MAX_INIT_ERROR_BYTES: usize = 256 * 1024;
-    let payload = if body.len() > MAX_INIT_ERROR_BYTES {
+    let payload = if body.len() > MAX_RUNTIME_INIT_ERROR_BYTES {
         Vec::new()
     } else {
         body.to_vec()
@@ -242,7 +245,7 @@ fn normalize_error_type(header: Option<&http::HeaderValue>) -> String {
             .strip_prefix(category)
             .and_then(|rest| rest.strip_prefix('.'))
             .is_some_and(|reason| {
-                reason.len() <= 128
+                reason.len() <= MAX_ERROR_TYPE_BYTES
                     && reason.starts_with(|c: char| c.is_ascii_uppercase())
                     && reason.chars().all(|c| c.is_ascii_alphanumeric())
             })
@@ -651,7 +654,7 @@ async fn extension_register(
     let Ok(name) = required_header(&headers, "Lambda-Extension-Name") else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if body.len() > 65536 {
+    if body.len() > MAX_EXTENSION_BODY_BYTES {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let value: serde_json::Value = if body.is_empty() {
@@ -721,7 +724,7 @@ async fn extension_error(
     let Ok(error_type) = required_header(&headers, "Lambda-Extension-Function-Error-Type") else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if body.len() > 65536 {
+    if body.len() > MAX_EXTENSION_BODY_BYTES {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let request = if body.is_empty() {
@@ -734,7 +737,7 @@ async fn extension_error(
     };
     // Lambda accepts any string; keep it log-safe because it is written to `INIT_REPORT`.
     let error_type = if !error_type.is_empty()
-        && error_type.len() <= 128
+        && error_type.len() <= MAX_ERROR_TYPE_BYTES
         && error_type.bytes().all(|b| b.is_ascii_graphic())
     {
         error_type.to_owned()
@@ -883,8 +886,8 @@ mod extension_tests {
         }
         runtime_rearm.abort();
         let _ = runtime_rearm.await;
-        broker.extension_exited("a", "one", true);
-        broker.extension_exited("a", "two", true);
+        broker.extension_exited("a", "one");
+        broker.extension_exited("a", "two");
         broker
             .wait_shutdown_done("a", Instant::now() + Duration::from_secs(1))
             .await

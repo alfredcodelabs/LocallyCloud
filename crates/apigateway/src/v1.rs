@@ -80,6 +80,13 @@ fn coerced_patch_value(value: &Value, current: Option<&Value>) -> Result<Value, 
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum PatchOperation {
+    Add,
+    Replace,
+    Remove,
+}
+
 fn apply_patch_operations<F>(target: &mut Value, body: &Value, allowed: F) -> Result<(), ApiGwError>
 where
     F: Fn(&str) -> bool,
@@ -89,17 +96,26 @@ where
         .and_then(Value::as_array)
         .ok_or_else(|| ApiGwError::BadRequest("patchOperations is required".into()))?;
     for operation in operations {
-        let op = req_str(operation, "op")?;
+        let operation_name = req_str(operation, "op")?;
         let path = req_str(operation, "path")?;
-        if !matches!(op, "add" | "replace" | "remove") {
-            return Err(ApiGwError::BadRequest(format!(
-                "Unsupported patch operation: {op}"
-            )));
-        }
+        let op = match operation_name {
+            "add" => PatchOperation::Add,
+            "replace" => PatchOperation::Replace,
+            "remove" => PatchOperation::Remove,
+            _ => {
+                return Err(ApiGwError::BadRequest(format!(
+                    "Unsupported patch operation: {operation_name}"
+                )))
+            }
+        };
+        let invalid_path = || ApiGwError::BadRequest(format!("Invalid patch path: {path}"));
+        let value = || {
+            operation.get("value").ok_or_else(|| {
+                ApiGwError::BadRequest(format!("value is required for patch {operation_name}"))
+            })
+        };
         if !allowed(path) {
-            return Err(ApiGwError::BadRequest(format!(
-                "Invalid patch path: {path}"
-            )));
+            return Err(invalid_path());
         }
         let segments = patch_segments(path)?;
         let (last, parents) = segments
@@ -115,35 +131,23 @@ where
                     .and_then(|index| items.get_mut(index)),
                 _ => None,
             }
-            .ok_or_else(|| ApiGwError::BadRequest(format!("Invalid patch path: {path}")))?;
+            .ok_or_else(invalid_path)?;
         }
         match parent {
             Value::Object(map) => {
-                if op == "remove" {
-                    if map.remove(last).is_none() {
-                        return Err(ApiGwError::BadRequest(format!(
-                            "Invalid patch path: {path}"
-                        )));
-                    }
+                if op == PatchOperation::Remove {
+                    map.remove(last).ok_or_else(invalid_path)?;
                 } else {
-                    if op == "replace" && !map.contains_key(last) {
-                        return Err(ApiGwError::BadRequest(format!(
-                            "Invalid patch path: {path}"
-                        )));
+                    let current = map.get(last);
+                    if op == PatchOperation::Replace && current.is_none() {
+                        return Err(invalid_path());
                     }
-                    let raw = operation.get("value").ok_or_else(|| {
-                        ApiGwError::BadRequest(format!("value is required for patch {op}"))
-                    })?;
-                    let value = coerced_patch_value(raw, map.get(last))?;
-                    map.insert(last.clone(), value);
+                    map.insert(last.clone(), coerced_patch_value(value()?, current)?);
                 }
             }
             Value::Array(items) => {
-                if last == "-" && op == "add" {
-                    let raw = operation.get("value").ok_or_else(|| {
-                        ApiGwError::BadRequest("value is required for patch add".into())
-                    })?;
-                    items.push(coerced_patch_value(raw, None)?);
+                if last == "-" && op == PatchOperation::Add {
+                    items.push(coerced_patch_value(value()?, None)?);
                     continue;
                 }
                 let index = last
@@ -154,34 +158,24 @@ where
                             .then(|| items.iter().position(|item| item.as_str() == Some(last)))
                             .flatten()
                     })
-                    .ok_or_else(|| ApiGwError::BadRequest(format!("Invalid patch path: {path}")))?;
-                if op == "remove" {
+                    .ok_or_else(invalid_path)?;
+                if op == PatchOperation::Remove {
                     if index >= items.len() {
-                        return Err(ApiGwError::BadRequest(format!(
-                            "Invalid patch path: {path}"
-                        )));
+                        return Err(invalid_path());
                     }
                     items.remove(index);
                 } else {
-                    let raw = operation.get("value").ok_or_else(|| {
-                        ApiGwError::BadRequest(format!("value is required for patch {op}"))
-                    })?;
-                    if op == "add" && index == items.len() {
+                    let raw = value()?;
+                    if op == PatchOperation::Add && index == items.len() {
                         items.push(coerced_patch_value(raw, None)?);
                     } else if index < items.len() {
                         items[index] = coerced_patch_value(raw, items.get(index))?;
                     } else {
-                        return Err(ApiGwError::BadRequest(format!(
-                            "Invalid patch path: {path}"
-                        )));
+                        return Err(invalid_path());
                     }
                 }
             }
-            _ => {
-                return Err(ApiGwError::BadRequest(format!(
-                    "Invalid patch path: {path}"
-                )));
-            }
+            _ => return Err(invalid_path()),
         }
     }
     Ok(())

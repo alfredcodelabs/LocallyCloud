@@ -2049,6 +2049,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_streams_resumes_after_the_returned_stream_and_checks_scope() {
+        use serde_json::json;
+
+        // https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_streams_ListStreams.html
+        let h = DynamoHandler::new();
+        for (name, enabled) in [
+            ("aaa-stream", true),
+            ("bbb-no-stream", false),
+            ("ccc-stream", true),
+        ] {
+            let mut input = json!({
+                "TableName": name,
+                "KeySchema": [{"AttributeName":"id","KeyType":"HASH"}],
+                "AttributeDefinitions": [{"AttributeName":"id","AttributeType":"S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            });
+            if enabled {
+                input["StreamSpecification"] =
+                    json!({"StreamEnabled":true,"StreamViewType":"NEW_IMAGE"});
+            }
+            let (status, reply) = call_json(&h, "CreateTable", &input.to_string()).await;
+            assert_eq!(status, 200, "{reply}");
+        }
+        let (status, first) = call_json(&h, "ListStreams", r#"{"Limit":1}"#).await;
+        assert_eq!(status, 200);
+        assert_eq!(first["Streams"].as_array().unwrap().len(), 1);
+        assert_eq!(first["Streams"][0]["TableName"], "aaa-stream");
+        assert_eq!(
+            first["LastEvaluatedStreamArn"],
+            first["Streams"][0]["StreamArn"]
+        );
+
+        let cursor = first["LastEvaluatedStreamArn"].as_str().unwrap();
+        let input = json!({"Limit":1,"ExclusiveStartStreamArn":cursor});
+        let (status, second) = call_json(&h, "ListStreams", &input.to_string()).await;
+        assert_eq!(status, 200);
+        assert_eq!(second["Streams"].as_array().unwrap().len(), 1);
+        assert_eq!(second["Streams"][0]["TableName"], "ccc-stream");
+        assert!(second.get("LastEvaluatedStreamArn").is_none());
+
+        assert_validation(
+            &h,
+            "ListStreams",
+            json!({"ExclusiveStartStreamArn":cursor.replace("us-east-1", "us-west-2")}),
+        )
+        .await;
+        assert_validation(&h, "ListStreams", json!({"Limit":"1"})).await;
+    }
+
+    #[tokio::test]
     async fn streams_capture_changes_and_read_in_order() {
         let h = DynamoHandler::new();
         create_streamed(&h).await;
