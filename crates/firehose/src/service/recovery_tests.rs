@@ -169,6 +169,9 @@ async fn worker_restart_case(expire: bool) {
             crate::iceberg::append(
                 crate::iceberg::Context {
                     dispatcher: &dispatcher,
+                    dispatch_timeout: std::time::Duration::from_secs(
+                        crate::FirehoseConfig::default().s3_dispatch_timeout_secs,
+                    ),
                     account: "000000000000",
                     region: "us-east-1",
                     bucket: "ack-loss-lake",

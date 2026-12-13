@@ -684,7 +684,12 @@ async fn main() {
         let registry = registry.clone();
         let state = state.clone();
         initialize_persistent_service("sqs", move || {
-            locallycloud_sqs::register_with_state_and_queue_urls(&registry, state, queue_urls)
+            locallycloud_sqs::register_with_state_and_runtime_config(
+                &registry,
+                state,
+                queue_urls,
+                startup.sqs.runtime,
+            )
         })
         .await;
     }

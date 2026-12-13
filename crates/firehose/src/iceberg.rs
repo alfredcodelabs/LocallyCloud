@@ -120,6 +120,7 @@ pub(super) struct Target {
 
 pub(super) struct Context<'a> {
     pub dispatcher: &'a InternalDispatcher,
+    pub dispatch_timeout: std::time::Duration,
     pub account: &'a str,
     pub region: &'a str,
     pub bucket: &'a str,
@@ -232,20 +233,16 @@ impl Context<'_> {
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/x-amz-json-1.1"),
             );
-            headers.insert(
-                http::header::AUTHORIZATION,
-                HeaderValue::from_static(
-                    "AWS4-HMAC-SHA256 Credential=local/19700101/us-east-1/glue/aws4_request",
-                ),
-            );
-        } else {
-            headers.insert(
-                http::header::AUTHORIZATION,
-                HeaderValue::from_static(
-                    "AWS4-HMAC-SHA256 Credential=local/19700101/us-east-1/s3/aws4_request",
-                ),
-            );
         }
+        let service = if target.is_some() { "glue" } else { "s3" };
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "AWS4-HMAC-SHA256 Credential=local/19700101/{}/{service}/aws4_request",
+                self.region
+            ))
+            .map_err(|_| Error::Unsupported)?,
+        );
         IdentityPropagator::attach(
             &mut headers,
             &CallerIdentity::AssumedRole {
@@ -254,7 +251,7 @@ impl Context<'_> {
             },
         );
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            self.dispatch_timeout,
             self.dispatcher.dispatch_scoped(
                 &method,
                 &uri,
@@ -1398,5 +1395,67 @@ mod tests {
         let row = reader.get_row_iter(None).unwrap().next().unwrap().unwrap();
         assert_eq!(row.len(), MAX_SCHEMA_FIELDS);
         assert_eq!(row.get_string(MAX_SCHEMA_FIELDS - 1).unwrap(), "last");
+    }
+}
+
+#[cfg(test)]
+mod dispatch_config_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::response::Response;
+    use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+    use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
+    use std::time::Duration;
+
+    struct Stalled(std::sync::Mutex<Vec<String>>);
+    #[async_trait]
+    impl NativeHandler for Stalled {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            self.0.lock().unwrap().push(
+                request.headers[http::header::AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            std::future::pending().await
+        }
+    }
+    #[tokio::test]
+    async fn iceberg_dispatch_uses_injected_scope_and_deadline() {
+        let registry = ServiceRegistry::with_known_services();
+        InternalDispatcher::ensure_standalone(&registry);
+        let handler = Arc::new(Stalled(std::sync::Mutex::new(Vec::new())));
+        for (service, protocol) in [("s3", AwsProtocol::RestXml), ("glue", AwsProtocol::Json11)] {
+            registry.register_native(
+                ServiceName::new(service),
+                ServiceMetadata::new(protocol, None),
+                handler.clone(),
+            );
+        }
+        let dispatcher = registry.internal_dispatcher().unwrap();
+        let context = Context {
+            dispatcher: &dispatcher,
+            dispatch_timeout: Duration::from_millis(20),
+            account: "123456789012",
+            region: "eu-west-1",
+            bucket: "deadline-test",
+            role_arn: "arn:aws:iam::123456789012:role/firehose",
+        };
+        for (target, service) in [(None, "s3"), (Some("AWSGlue.GetTable"), "glue")] {
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                context.call(Method::POST, "/".parse().unwrap(), target, Bytes::new()),
+            )
+            .await
+            .expect("injected deadline must precede the former ten-second limit");
+            assert!(matches!(result, Err(Error::Transient)));
+            assert!(handler
+                .0
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains(&format!("/eu-west-1/{service}/aws4_request")));
+        }
     }
 }

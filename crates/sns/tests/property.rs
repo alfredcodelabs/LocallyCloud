@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 use serde_json::json;
 
-use locallycloud_sns::digest::{md5_hex, sha256_hex};
+use locallycloud_sns::digest::sha256_hex;
 use locallycloud_sns::envelope::Notification;
 use locallycloud_sns::filter;
 use locallycloud_sns::model::TopicArn;
@@ -45,14 +45,13 @@ proptest! {
         prop_assert!(env.get("Subject").is_none());
     }
 
-    // Digests are deterministic and well-formed.
+    // The content-based deduplication digest is deterministic and well-formed.
     #[test]
-    fn digests_are_deterministic(s in "[ -~]{0,128}") {
+    fn content_digest_is_deterministic(s in "[ -~]{0,128}") {
         prop_assert_eq!(sha256_hex(&s), sha256_hex(&s));
-        prop_assert_eq!(md5_hex(&s), md5_hex(&s));
-        let md5 = md5_hex(&s);
-        prop_assert_eq!(md5.len(), 32);
-        prop_assert!(md5.chars().all(|c| c.is_ascii_hexdigit()));
+        let digest = sha256_hex(&s);
+        prop_assert_eq!(digest.len(), 64);
+        prop_assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     // Body filter is deterministic and matches an exact attribute value.

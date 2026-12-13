@@ -3542,7 +3542,6 @@ dependencies = [
  "locallycloud-core",
  "locallycloud-sqs",
  "locallycloud-state",
- "md-5 0.10.6",
  "proptest",
  "reqwest",
  "rusqlite",

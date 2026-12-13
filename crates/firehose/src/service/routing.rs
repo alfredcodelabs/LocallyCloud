@@ -7,7 +7,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_ROUTING_BYTES: usize = 2 * 1024 * 1024;
-const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct RoutingConfiguration {
@@ -229,29 +228,31 @@ pub(super) trait MetadataEvaluator: Send + Sync {
 
 pub(super) struct JqEvaluator {
     executable: PathBuf,
+    timeout: Duration,
     capacity: Arc<tokio::sync::Semaphore>,
 }
 
-impl Default for JqEvaluator {
-    fn default() -> Self {
+impl JqEvaluator {
+    pub fn with_config(config: &crate::FirehoseConfig) -> Self {
         Self {
-            executable: PathBuf::from("/usr/bin/jq"),
-            capacity: Arc::new(tokio::sync::Semaphore::new(2)),
+            executable: config.metadata_jq_path.clone(),
+            timeout: Duration::from_secs(config.metadata_query_timeout_secs),
+            capacity: Arc::new(tokio::sync::Semaphore::new(
+                config.metadata_max_concurrency as usize,
+            )),
         }
     }
-}
 
-impl JqEvaluator {
     #[cfg(test)]
     pub fn new(executable: PathBuf) -> Self {
-        Self {
-            executable,
-            capacity: Arc::new(tokio::sync::Semaphore::new(2)),
-        }
+        Self::with_config(&crate::FirehoseConfig {
+            metadata_jq_path: executable,
+            ..Default::default()
+        })
     }
 
     async fn execute(&self, program: &str, input: Vec<u8>) -> Result<Vec<u8>, ExtractionError> {
-        let _permit = tokio::time::timeout(QUERY_TIMEOUT, self.capacity.acquire())
+        let _permit = tokio::time::timeout(self.timeout, self.capacity.acquire())
             .await
             .map_err(|_| ExtractionError::Limit)?
             .map_err(|_| ExtractionError::Unavailable)?;
@@ -296,7 +297,7 @@ impl JqEvaluator {
         let mut stdin = child.stdin.take().ok_or(ExtractionError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(ExtractionError::Unavailable)?;
         let stderr = child.stderr.take().ok_or(ExtractionError::Unavailable)?;
-        let result = tokio::time::timeout(QUERY_TIMEOUT, async {
+        let result = tokio::time::timeout(self.timeout, async {
             tokio::try_join!(
                 async move {
                     stdin.write_all(&input).await?;
@@ -677,6 +678,7 @@ impl Inner {
             iceberg::write(
                 iceberg::Context {
                     dispatcher,
+                    dispatch_timeout: Duration::from_secs(self.config.s3_dispatch_timeout_secs),
                     account: &batch.key.scope.account_id,
                     region: &batch.key.scope.region,
                     bucket: &target.bucket,
@@ -772,6 +774,31 @@ impl Inner {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn configured_metadata_executable_and_deadline_bound_real_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            std::env::temp_dir().join(format!("firehose-jq-deadline-{}", Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let executable = directory.join("slow-jq");
+        std::fs::write(&executable, "#!/bin/sh\nexec /usr/bin/sleep 5\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let evaluator = JqEvaluator::with_config(&crate::FirehoseConfig {
+            metadata_jq_path: executable,
+            metadata_query_timeout_secs: 1,
+            ..Default::default()
+        });
+        let result = tokio::time::timeout(
+            Duration::from_millis(1500),
+            evaluator.execute(".", Vec::new()),
+        )
+        .await
+        .expect("configured deadline must precede the old three-second limit");
+        assert!(matches!(result, Err(ExtractionError::Limit)));
+        assert_eq!(evaluator.capacity.available_permits(), 2);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
     fn table(name: &str) -> DestinationTableConfiguration {
         DestinationTableConfiguration {
             destination_database_name: "ledger".into(),
@@ -815,7 +842,7 @@ mod tests {
             eprintln!("jq integration not executed: optional jq capability is not installed");
             return;
         }
-        let evaluator = JqEvaluator::default();
+        let evaluator = JqEvaluator::with_config(&crate::FirehoseConfig::default());
         let config = config();
         let query = config.query.as_deref().unwrap();
         evaluator.validate(query).await.unwrap();
@@ -1031,7 +1058,13 @@ mod tests {
         assert_eq!(pending, 4);
         let now = Instant::now();
         retained.exhaust_primary_at(now, pending);
-        assert_eq!(retained.delivery_delay(now), Some(Duration::from_secs(300)));
+        assert_eq!(
+            retained.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::from_secs(300))
+        );
         drop(restored);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
@@ -1044,9 +1077,18 @@ mod tests {
         stream.buffered_bytes += b"{}".len();
         let bytes = stream.retained.iter().map(Vec::len).sum();
         stream.exhaust_primary_at(now, bytes);
-        assert_eq!(stream.delivery_delay(now), Some(Duration::from_secs(300)));
         assert_eq!(
-            stream.delivery_delay(now + Duration::from_secs(300)),
+            stream.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            stream.delivery_delay(
+                now + Duration::from_secs(300),
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
             Some(Duration::ZERO)
         );
         stream.destination.s3_buffering_hints = Some(BufferingHints {
@@ -1057,6 +1099,12 @@ mod tests {
         stream.buffered_bytes = 1024 * 1024;
         let bytes = stream.retained.iter().map(Vec::len).sum();
         stream.exhaust_primary_at(now, bytes);
-        assert_eq!(stream.delivery_delay(now), Some(Duration::ZERO));
+        assert_eq!(
+            stream.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::ZERO)
+        );
     }
 }

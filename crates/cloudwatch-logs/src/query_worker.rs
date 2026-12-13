@@ -12,13 +12,15 @@ pub struct QueryWorker {
     store: Arc<LogsStore>,
     clock: Arc<dyn Clock>,
     notify: Arc<Notify>,
+    start_delay: Duration,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl QueryWorker {
-    pub fn new(store: Arc<LogsStore>, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(store: Arc<LogsStore>, clock: Arc<dyn Clock>, start_delay: Duration) -> Self {
         Self {
             store,
+            start_delay,
             clock,
             notify: Arc::new(Notify::new()),
             handle: Mutex::new(None),
@@ -38,8 +40,9 @@ impl QueryWorker {
             let store = self.store.clone();
             let clock = self.clock.clone();
             let notify = self.notify.clone();
+            let start_delay = self.start_delay;
             *handle = Some(tokio::spawn(async move {
-                run(store, clock, notify).await;
+                run(store, clock, notify, start_delay).await;
             }));
         }
         self.notify.notify_one();
@@ -57,11 +60,16 @@ impl Drop for QueryWorker {
     }
 }
 
-async fn run(store: Arc<LogsStore>, clock: Arc<dyn Clock>, notify: Arc<Notify>) {
+async fn run(
+    store: Arc<LogsStore>,
+    clock: Arc<dyn Clock>,
+    notify: Arc<Notify>,
+    start_delay: Duration,
+) {
     loop {
         notify.notified().await;
         // Keep Scheduled observable and give StopQuery a deterministic cancellation window.
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(start_delay).await;
         loop {
             let owned = store.clone();
             let query =

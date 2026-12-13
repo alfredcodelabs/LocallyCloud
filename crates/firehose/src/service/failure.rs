@@ -178,7 +178,12 @@ pub(super) fn backup_configuration(
 }
 
 pub(super) fn backoff(attempt: u8, maximum: Duration) -> Duration {
-    Duration::from_secs(1_u64 << attempt.saturating_sub(1).min(5)).min(maximum)
+    Duration::from_secs(
+        1_u64
+            .checked_shl(u32::from(attempt.saturating_sub(1)))
+            .unwrap_or(u64::MAX),
+    )
+    .min(maximum)
 }
 
 impl DeliveryStream {
@@ -319,7 +324,7 @@ impl Inner {
             loop_depth: 0,
         };
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(self.config.error_log_timeout_secs),
             sink.append(
                 LogScope::new(&batch.key.scope.account_id, &batch.key.scope.region),
                 StreamRef {
@@ -341,6 +346,27 @@ impl Inner {
                 &batch.token.to_string(),
                 "log_write_not_acknowledged",
                 503,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod backoff_budget_tests {
+    use super::*;
+    #[test]
+    fn retry_growth_obeys_configured_cap_without_overflow() {
+        for (attempt, maximum, expected) in [
+            (1, 30, 1),
+            (5, 30, 16),
+            (6, 30, 30),
+            (7, 120, 64),
+            (8, 120, 120),
+            (255, 3600, 3600),
+        ] {
+            assert_eq!(
+                backoff(attempt, Duration::from_secs(maximum)),
+                Duration::from_secs(expected)
             );
         }
     }

@@ -106,7 +106,11 @@ impl LogsHandler {
             registry.clone(),
             std::time::Duration::from_millis(config.delivery_retry_interval_ms),
         );
-        let query_worker = QueryWorker::new(store.clone(), clock.clone());
+        let query_worker = QueryWorker::new(
+            store.clone(),
+            clock.clone(),
+            std::time::Duration::from_millis(config.query_start_delay_ms),
+        );
         let (retention_pending, metrics_pending, subscriptions_pending, queries_pending) = store
             .background_work()
             .map_err(|_| RegistrationError::StateUnavailable)?;

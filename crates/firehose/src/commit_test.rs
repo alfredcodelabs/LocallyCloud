@@ -101,6 +101,9 @@ impl Fixture {
         iceberg::append(
             Context {
                 dispatcher: &self.dispatcher,
+                dispatch_timeout: std::time::Duration::from_secs(
+                    crate::FirehoseConfig::default().s3_dispatch_timeout_secs,
+                ),
                 account: "000000000000",
                 region: "us-east-1",
                 bucket: &self.target.bucket,
@@ -1168,6 +1171,9 @@ async fn native_glue_nullable_identity_partitions_round_trip_through_firehose_an
             iceberg::append(
                 Context {
                     dispatcher: &fixture.dispatcher,
+                    dispatch_timeout: std::time::Duration::from_secs(
+                        crate::FirehoseConfig::default().s3_dispatch_timeout_secs,
+                    ),
                     account: "000000000000",
                     region: "us-east-1",
                     bucket: &target.bucket,
@@ -1228,6 +1234,9 @@ async fn native_glue_nullable_identity_partitions_round_trip_through_firehose_an
         let invalid = iceberg::append(
             Context {
                 dispatcher: &fixture.dispatcher,
+                dispatch_timeout: std::time::Duration::from_secs(
+                    crate::FirehoseConfig::default().s3_dispatch_timeout_secs,
+                ),
                 account: "000000000000",
                 region: "us-east-1",
                 bucket: &target.bucket,

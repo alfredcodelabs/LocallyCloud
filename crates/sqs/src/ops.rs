@@ -1234,13 +1234,8 @@ fn queue_key_id(state: &QueueState) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
-const KMS_WAIT_LIMIT: Duration = Duration::from_secs(2);
-
 /// Operation name logged by the background message-move task.
 const MOVE_TASK_OPERATION: &str = "MoveMessages";
-/// Backoff of a message-move task while the destination is temporarily unavailable.
-const MOVE_RETRY_INITIAL: Duration = Duration::from_millis(100);
-const MOVE_RETRY_MAXIMUM: Duration = Duration::from_secs(2);
 
 fn kms_context(arn: &str) -> BTreeMap<String, String> {
     BTreeMap::from([("aws:sqs:queuearn".into(), arn.into())])
@@ -1261,7 +1256,7 @@ async fn kms_call(
             action,
             key_id,
             &kms_context(arn),
-            KMS_WAIT_LIMIT,
+            ctx.store.runtime.kms_timeout(),
         )
         .await
         .map_err(move_kms_failure)
@@ -1316,7 +1311,7 @@ async fn encrypt_body_classified(
                 number_of_bytes: 32,
                 encryption_context: kms_context(arn),
             },
-            KMS_WAIT_LIMIT,
+            ctx.store.runtime.kms_timeout(),
         )
         .await
         .map_err(move_kms_failure)?;
@@ -1358,7 +1353,7 @@ async fn decrypt_body_classified(
                 ciphertext: SensitiveBytes::new(encrypted.encrypted_data_key.clone()),
                 encryption_context: kms_context(arn),
             },
-            KMS_WAIT_LIMIT,
+            ctx.store.runtime.kms_timeout(),
         )
         .await
         .map_err(move_kms_failure)?;
@@ -2802,7 +2797,7 @@ pub async fn start_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value, 
                 trace_header: None,
             };
             let interval = Duration::from_secs_f64(1.0 / rate as f64);
-            let mut retry_delay = MOVE_RETRY_INITIAL;
+            let mut retry_delay = worker_ctx.store.runtime.move_retry_initial();
             loop {
                 if store.move_task_status(&task_handle).as_deref() != Some("RUNNING") {
                     return;
@@ -2810,7 +2805,7 @@ pub async fn start_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value, 
                 match move_one_message(&worker_ctx, lifecycle.clone(), &source, &destination).await
                 {
                     MoveOneResult::Moved => {
-                        retry_delay = MOVE_RETRY_INITIAL;
+                        retry_delay = worker_ctx.store.runtime.move_retry_initial();
                         match store.record_message_moved(&task_handle).await {
                             Ok(true) => {}
                             Ok(false) => return,
@@ -2823,7 +2818,9 @@ pub async fn start_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value, 
                     }
                     MoveOneResult::Retryable => {
                         tokio::time::sleep(retry_delay).await;
-                        retry_delay = retry_delay.saturating_mul(2).min(MOVE_RETRY_MAXIMUM);
+                        retry_delay = retry_delay
+                            .saturating_mul(2)
+                            .min(worker_ctx.store.runtime.move_retry_max());
                     }
                     MoveOneResult::Blocked => {
                         if let Err(error) = store.finish_move_task(&task_handle, "FAILED").await {
@@ -2832,7 +2829,10 @@ pub async fn start_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value, 
                         return;
                     }
                     MoveOneResult::Waiting => {
-                        tokio::time::sleep(interval.max(MOVE_RETRY_INITIAL)).await;
+                        tokio::time::sleep(
+                            interval.max(worker_ctx.store.runtime.move_retry_initial()),
+                        )
+                        .await;
                     }
                     MoveOneResult::Empty => {
                         if let Err(error) = store.finish_move_task(&task_handle, "COMPLETED").await

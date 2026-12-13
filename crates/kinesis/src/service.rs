@@ -31,7 +31,8 @@ use crate::TARGET_PREFIX;
 
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const MAX_REQUEST_BODY: usize = 15 * 1024 * 1024;
-const MAX_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_RECORD_KIB: usize = 1024;
+const MAX_RECORD_BYTES: usize = MAX_RECORD_KIB * 1024;
 const MAX_RECORDS: usize = 10_000;
 const MAX_GET_RECORD_BYTES: usize = 10 * 1024 * 1024;
 #[cfg(test)]
@@ -338,11 +339,11 @@ impl KinesisHandler {
         }
         if request
             .max_record_size_in_ki_b
-            .is_some_and(|size| size != 1024)
+            .is_some_and(|size| size != MAX_RECORD_KIB as i64)
         {
-            return Err(KinesisError::InvalidArgument(
-                "The maximum record size supported is 1024 KiB".into(),
-            ));
+            return Err(KinesisError::InvalidArgument(format!(
+                "The maximum record size supported is {MAX_RECORD_KIB} KiB"
+            )));
         }
         control::validate_tags(&request.tags)?;
         let key = StreamKey::new(scope, &request.stream_name);

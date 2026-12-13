@@ -48,7 +48,6 @@ const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_RECORDS: usize = 500;
 const MAX_BUFFERED_RECORDS: usize = 1_000;
 const MAX_BUFFERED_BYTES: usize = 10 * 1024 * 1024;
-const LOCAL_COALESCE_DELAY: Duration = Duration::from_secs(2);
 const COALESCE_SIZE_BYTES: usize = 1024 * 1024;
 const MAX_DELIVERY_ATTEMPTS: u8 = 6;
 const DESTINATION_ID: &str = "destinationId-000000000001";
@@ -216,12 +215,13 @@ pub struct FirehoseHandle {
 
 impl FirehoseHandler {
     pub(crate) fn new(registry: Weak<ServiceRegistry>) -> (Self, FirehoseHandle) {
+        let config = crate::FirehoseConfig::default();
         Self::from_parts(
             registry,
             None,
             HashMap::new(),
-            Arc::new(routing::JqEvaluator::default()),
-            crate::FirehoseConfig::default(),
+            Arc::new(routing::JqEvaluator::with_config(&config)),
+            config,
         )
     }
 
@@ -268,7 +268,7 @@ impl FirehoseHandler {
             registry,
             Some(state),
             streams,
-            Arc::new(routing::JqEvaluator::default()),
+            Arc::new(routing::JqEvaluator::with_config(&config)),
             config,
         ))
     }
@@ -558,6 +558,7 @@ impl FirehoseHandler {
             iceberg::preflight(
                 iceberg::Context {
                     dispatcher: &dispatcher,
+                    dispatch_timeout: Duration::from_secs(self.inner.config.s3_dispatch_timeout_secs),
                     account: &scope.account_id,
                     region: &scope.region,
                     bucket: &target.bucket,
@@ -1357,7 +1358,10 @@ impl Inner {
             let now = Instant::now();
             let due = streams
                 .values()
-                .filter_map(|stream| stream.delivery_delay(now))
+                .filter_map(|stream| {
+                    stream
+                        .delivery_delay(now, Duration::from_millis(inner.config.coalesce_delay_ms))
+                })
                 .min();
             if streams.values().any(|stream| {
                 stream.source.as_ref().is_some_and(|source| !source.stopped)
@@ -1785,7 +1789,7 @@ impl Inner {
             .iter_mut()
             .filter_map(|(key, stream)| {
                 if stream
-                    .delivery_delay(now)
+                    .delivery_delay(now, Duration::from_millis(self.config.coalesce_delay_ms))
                     .is_none_or(|delay| !delay.is_zero())
                 {
                     return None;
@@ -1945,6 +1949,7 @@ impl Inner {
             return iceberg::append(
                 iceberg::Context {
                     dispatcher: &dispatcher,
+                    dispatch_timeout: Duration::from_secs(self.config.s3_dispatch_timeout_secs),
                     account: &batch.key.scope.account_id,
                     region: &batch.key.scope.region,
                     bucket: &target.bucket,
@@ -2092,11 +2097,6 @@ impl Inner {
                 .as_mut()
                 .filter(|_| batch.phase == DeliveryPhase::Primary)
             {
-                if let Some(sequence) = source.fetched.take() {
-                    source
-                        .checkpoints
-                        .insert("shardId-000000000000".into(), sequence);
-                }
                 source.checkpoints.append(&mut source.fetched_shards);
             }
             if batch.phase == DeliveryPhase::Backup {

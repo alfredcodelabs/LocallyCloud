@@ -127,7 +127,11 @@ impl DeliveryStream {
             .map(|_| self.destination.iceberg_delivery.unwrap_or_default())
     }
 
-    pub(super) fn delivery_delay(&self, now: Instant) -> Option<Duration> {
+    pub(super) fn delivery_delay(
+        &self,
+        now: Instant,
+        coalesce_delay: Duration,
+    ) -> Option<Duration> {
         if self.terminal_failure
             || self.in_flight.is_some()
             || (self.pending.is_empty() && self.retained.is_empty())
@@ -148,7 +152,7 @@ impl DeliveryStream {
         {
             return Some(Duration::ZERO);
         }
-        let interval = policy.map_or(LOCAL_COALESCE_DELAY, |p| {
+        let interval = policy.map_or(coalesce_delay, |p| {
             Duration::from_secs(u64::from(p.interval_seconds))
         });
         Some(self.pending_since.map_or(Duration::ZERO, |first| {
@@ -980,12 +984,27 @@ mod tests {
         let mut sized = stream(now);
         sized.pending = VecDeque::from([vec![1; 1024 * 1024 - 1]]);
         sized.buffered_bytes = 1024 * 1024 - 1;
-        assert_eq!(sized.delivery_delay(now), Some(Duration::from_secs(60)));
+        assert_eq!(
+            sized.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::from_secs(60))
+        );
         sized.pending.push_back(vec![2]);
         sized.buffered_bytes += 1;
-        assert_eq!(sized.delivery_delay(now), Some(Duration::ZERO));
         assert_eq!(
-            sized.delivery_delay(now + Duration::from_secs(60)),
+            sized.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            sized.delivery_delay(
+                now + Duration::from_secs(60),
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
             Some(Duration::ZERO)
         );
     }
@@ -1103,7 +1122,10 @@ mod tests {
         assert_eq!(buffered_usage(&loaded), (1, b"row".len()));
         assert_eq!(loaded.iceberg_policy().unwrap().interval_seconds, 60);
         assert_eq!(
-            loaded.delivery_delay(loaded.pending_since.unwrap().monotonic),
+            loaded.delivery_delay(
+                loaded.pending_since.unwrap().monotonic,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
             Some(Duration::from_secs(60))
         );
         handler
