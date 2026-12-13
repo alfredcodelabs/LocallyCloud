@@ -42,6 +42,7 @@ jobs:
           PROPOSED_TAG: ${{ inputs.release_tag }}
         run: |
           bash scripts/check-package-version.sh
+          python3 scripts/tests/test-ci-install-apt-packages.py
           python3 scripts/tests/test-release-packaging.py
           # Branches and tags validate all release tags already on this commit.
           bash scripts/check-release-version.sh
@@ -363,7 +364,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config clang libclang-dev perl python3
+        run: >-
+          bash scripts/ci-install-apt-packages.sh
+          build-essential cmake pkg-config clang libclang-dev perl python3
       - name: Install declared Rust toolchain and license scanner
         env:
           RUST_VERSION: ${{ needs.version.outputs.rust }}
