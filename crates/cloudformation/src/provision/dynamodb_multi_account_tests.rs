@@ -142,7 +142,14 @@ async fn multi_account_stacks_create_inherit_update_and_delete_only_their_local_
     let mut updated = target_props.clone();
     updated["Replicas"][0]["Tags"] = json!([{"Key":"team","Value":"payments"}]);
     target
-        .update_dynamodb_global_table("Orders", &target_resource, &target_props, &updated)
+        .update(
+            "Orders",
+            "AWS::DynamoDB::GlobalTable",
+            &target_resource,
+            &target_props,
+            &updated,
+            Replacement::Update(ResourcePolicy::Delete),
+        )
         .await
         .unwrap();
     let tags = ddb(
@@ -165,7 +172,14 @@ async fn multi_account_stacks_create_inherit_update_and_delete_only_their_local_
     invalid["Replicas"][0]["Tags"][0]["Value"] = json!("must-not-apply");
     invalid["BillingMode"] = json!("PAY_PER_REQUEST");
     assert!(target
-        .update_dynamodb_global_table("Orders", &target_resource, &updated, &invalid)
+        .update(
+            "Orders",
+            "AWS::DynamoDB::GlobalTable",
+            &target_resource,
+            &updated,
+            &invalid,
+            Replacement::Update(ResourcePolicy::Delete),
+        )
         .await
         .is_err());
     assert_eq!(

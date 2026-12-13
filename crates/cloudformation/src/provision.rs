@@ -67,6 +67,13 @@ pub enum Replacement {
     Rollback,
 }
 
+enum GlobalTableChange {
+    ReplicaSettings,
+    AddReplica(String),
+    RemoveReplica(String),
+    Stream(Value),
+}
+
 /// Built-in resource types supported by this provisioner; custom types are checked separately.
 pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::EC2::SecurityGroupIngress",
@@ -582,6 +589,7 @@ impl Provisioner {
                     current,
                     previous_properties,
                     properties,
+                    replacement,
                 )
                 .await
             }
@@ -2079,6 +2087,7 @@ impl Provisioner {
         current: &ResolvedResource,
         previous: &Value,
         props: &Value,
+        replacement: Replacement,
     ) -> Result<ResolvedResource, CfnError> {
         if dynamodb_multi_account::is_multi_account(previous)
             || dynamodb_multi_account::is_multi_account(props)
@@ -2087,32 +2096,76 @@ impl Provisioner {
                 .update_dynamodb_multi_account_table(logical_id, current, previous, props)
                 .await;
         }
-        let (old_table, old_replicas) = self.global_table_properties(logical_id, previous)?;
-        let (new_table, new_replicas) = self.global_table_properties(logical_id, props)?;
-        if old_table != new_table {
-            return Err(CfnError::ResourceFailed(format!(
-                "AWS::DynamoDB::GlobalTable {logical_id} only supports changing Replicas"
-            )));
-        }
-        let removed: Vec<_> = old_replicas.difference(&new_replicas).collect();
-        let added: Vec<_> = new_replicas.difference(&old_replicas).collect();
-        if removed.len() + added.len() > 1 {
-            return Err(CfnError::Validation(format!(
-                "AWS::DynamoDB::GlobalTable {logical_id} supports one replica change per update"
-            )));
-        }
-        if let Some(region) = removed.first() {
-            self.dynamodb_replica_update(logical_id, &current.ref_value, region, false)
+        match self.global_table_change(logical_id, previous, props) {
+            // The plan validates both templates and checks symmetric constraints before
+            // any writes. A refused plan leaves no DynamoDB changes to reverse.
+            Err(_) if matches!(replacement, Replacement::Rollback) => return Ok(current.clone()),
+            Err(error) => return Err(error),
+            Ok(GlobalTableChange::ReplicaSettings) => {}
+            Ok(GlobalTableChange::AddReplica(region)) => {
+                self.dynamodb_replica_update(logical_id, &current.ref_value, &region, true)
+                    .await?;
+            }
+            Ok(GlobalTableChange::RemoveReplica(region)) => {
+                self.dynamodb_replica_update(logical_id, &current.ref_value, &region, false)
+                    .await?;
+            }
+            Ok(GlobalTableChange::Stream(specification)) => {
+                self.call_aws_json(
+                    "dynamodb",
+                    "DynamoDB_20120810.UpdateTable",
+                    json!({"TableName": current.ref_value, "StreamSpecification": specification}),
+                    logical_id,
+                )
                 .await?;
-        }
-        if let Some(region) = added.first() {
-            self.dynamodb_replica_update(logical_id, &current.ref_value, region, true)
-                .await?;
+            }
         }
         self.configure_global_table_replicas(logical_id, &current.ref_value, Some(previous), props)
             .await?;
         self.describe_dynamodb_table(&current.ref_value, logical_id)
             .await
+    }
+
+    fn global_table_change(
+        &self,
+        logical_id: &str,
+        previous: &Value,
+        next: &Value,
+    ) -> Result<GlobalTableChange, CfnError> {
+        let (old_table, old_replicas) = self.global_table_properties(logical_id, previous)?;
+        let (new_table, new_replicas) = self.global_table_properties(logical_id, next)?;
+        ensure_only_supported_changes(
+            logical_id,
+            "AWS::DynamoDB::GlobalTable",
+            &old_table,
+            &new_table,
+            &["StreamSpecification"],
+        )?;
+        let old_stream = old_table.get("StreamSpecification");
+        let new_stream = new_table.get("StreamSpecification");
+        if old_stream != new_stream {
+            if old_replicas.len() != 1 || new_replicas.len() != 1 {
+                return Err(CfnError::Validation(format!(
+                    "AWS::DynamoDB::GlobalTable {logical_id} can change StreamSpecification only in a single-Region update"
+                )));
+            }
+            return dynamodb_stream_update_specification(logical_id, new_stream)
+                .map(GlobalTableChange::Stream);
+        }
+        let mut removed = old_replicas.difference(&new_replicas);
+        let mut added = new_replicas.difference(&old_replicas);
+        match (removed.next(), added.next()) {
+            (None, None) => Ok(GlobalTableChange::ReplicaSettings),
+            (Some(region), None) if removed.next().is_none() => {
+                Ok(GlobalTableChange::RemoveReplica(region.clone()))
+            }
+            (None, Some(region)) if added.next().is_none() => {
+                Ok(GlobalTableChange::AddReplica(region.clone()))
+            }
+            _ => Err(CfnError::Validation(format!(
+                "AWS::DynamoDB::GlobalTable {logical_id} supports one replica change per update"
+            ))),
+        }
     }
 
     async fn delete_dynamodb_global_table(
@@ -2280,18 +2333,13 @@ impl Provisioner {
             return Err(CfnError::Validation(format!("AWS::DynamoDB::GlobalTable {logical_id} requires StreamSpecification for multiple replicas")));
         }
         let mut table = props.clone();
-        table
-            .as_object_mut()
-            .ok_or_else(|| {
-                CfnError::Validation(format!(
-                    "AWS::DynamoDB::GlobalTable {logical_id} Properties must be an object"
-                ))
-            })?
-            .remove("Replicas");
-        table
-            .as_object_mut()
-            .unwrap()
-            .remove("MultiRegionConsistency");
+        let table_fields = table.as_object_mut().ok_or_else(|| {
+            CfnError::Validation(format!(
+                "AWS::DynamoDB::GlobalTable {logical_id} Properties must be an object"
+            ))
+        })?;
+        table_fields.remove("Replicas");
+        table_fields.remove("MultiRegionConsistency");
         validate_dynamodb_table_properties(logical_id, &table)?;
         Ok((table, replicas))
     }
@@ -2394,10 +2442,8 @@ impl Provisioner {
             )?;
         }
         if previous.get("StreamSpecification") != props.get("StreamSpecification") {
-            update["StreamSpecification"] = match props.get("StreamSpecification") {
-                Some(value) => dynamodb_stream_specification(logical_id, value)?,
-                None => json!({ "StreamEnabled": false }),
-            };
+            update["StreamSpecification"] =
+                dynamodb_stream_update_specification(logical_id, props.get("StreamSpecification"))?;
         }
         if previous.get("SSESpecification") != props.get("SSESpecification") {
             update["SSESpecification"] = match props.get("SSESpecification") {
@@ -7868,6 +7914,16 @@ fn dynamodb_stream_specification(logical_id: &str, value: &Value) -> Result<Valu
     }))
 }
 
+fn dynamodb_stream_update_specification(
+    logical_id: &str,
+    value: Option<&Value>,
+) -> Result<Value, CfnError> {
+    match value {
+        Some(value) => dynamodb_stream_specification(logical_id, value),
+        None => Ok(json!({"StreamEnabled": false})),
+    }
+}
+
 fn dynamodb_tags(
     logical_id: &str,
     props: &Value,
@@ -11451,6 +11507,54 @@ mod tests {
         assert!(provisioner
             .global_table_properties("Orders", &unsupported)
             .is_err());
+    }
+
+    #[test]
+    fn global_table_stream_updates_are_independent_of_replica_changes() {
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-dynamodb-globaltable.html
+        let (provisioner, _, _registry) = recorder_provisioner(None);
+        let regional = json!({
+            "TableName": "orders",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "Replicas": [{"Region": "us-east-1"}]
+        });
+        let mut stream = regional.clone();
+        stream["StreamSpecification"] = json!({"StreamViewType":"NEW_AND_OLD_IMAGES"});
+        let mut replicated = stream.clone();
+        replicated["Replicas"] = json!([{"Region":"us-east-1"},{"Region":"us-west-2"}]);
+
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &regional, &stream),
+            Ok(GlobalTableChange::Stream(request))
+                if request == json!({"StreamEnabled":true,"StreamViewType":"NEW_AND_OLD_IMAGES"})
+        ));
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &stream, &regional),
+            Ok(GlobalTableChange::Stream(request)) if request == json!({"StreamEnabled":false})
+        ));
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &stream, &replicated),
+            Ok(GlobalTableChange::AddReplica(region)) if region == "us-west-2"
+        ));
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &replicated, &stream),
+            Ok(GlobalTableChange::RemoveReplica(region)) if region == "us-west-2"
+        ));
+        let mut changed_view = replicated.clone();
+        changed_view["StreamSpecification"]["StreamViewType"] = json!("NEW_IMAGE");
+        for (previous, next) in [
+            (&regional, &replicated),
+            (&replicated, &regional),
+            (&replicated, &changed_view),
+            (&changed_view, &replicated),
+        ] {
+            assert!(matches!(
+                provisioner.global_table_change("Orders", previous, next),
+                Err(CfnError::Validation(_))
+            ));
+        }
     }
 
     #[test]
