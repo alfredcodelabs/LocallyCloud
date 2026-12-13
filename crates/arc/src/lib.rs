@@ -17,6 +17,12 @@ use uuid::Uuid;
 
 const CONFIG: &str = "route53-recovery-control-config";
 const CLUSTER: &str = "route53-recovery-cluster";
+const MAX_RESOURCE_NAME_BYTES: usize = 64;
+const MAX_ROUTING_CONTROL_UPDATES: usize = 10;
+const MIN_ASSERTED_CONTROLS: usize = 2;
+const SUPPORTED_ASSERTION_THRESHOLD: u64 = 1;
+// Local request safeguard, separate from ARC resource quotas.
+const MAX_REQUEST_BYTES: usize = 128 * 1024;
 const REGIONS: [&str; 5] = [
     "us-east-1",
     "us-west-2",
@@ -276,14 +282,15 @@ impl ArcService {
                     .get("RuleConfig")
                     .ok_or_else(|| Error::invalid("RuleConfig is required"))?;
                 if config.get("Type").and_then(Value::as_str) != Some("ATLEAST")
-                    || config.get("Threshold").and_then(Value::as_u64) != Some(1)
+                    || config.get("Threshold").and_then(Value::as_u64)
+                        != Some(SUPPORTED_ASSERTION_THRESHOLD)
                     || config
                         .get("Inverted")
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                 {
                     return Err(Error::invalid(
-                        "Only ATLEAST 1 assertion rules are supported",
+                        format!("Only ATLEAST {SUPPORTED_ASSERTION_THRESHOLD} assertion rules are supported"),
                     ));
                 }
                 let asserted = rule
@@ -297,7 +304,7 @@ impl ArcService {
                             .ok_or_else(|| Error::invalid("Invalid asserted control"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                if asserted.len() < 2
+                if asserted.len() < MIN_ASSERTED_CONTROLS
                     || asserted.iter().collect::<BTreeSet<_>>().len() != asserted.len()
                     || asserted.iter().any(|arn| {
                         !state
@@ -399,8 +406,10 @@ impl ArcService {
                     .ok_or_else(|| {
                         Error::invalid("UpdateRoutingControlStateEntries is required")
                     })?;
-                if entries.is_empty() || entries.len() > 10 {
-                    return Err(Error::invalid("Expected 1 to 10 routing control updates"));
+                if entries.is_empty() || entries.len() > MAX_ROUTING_CONTROL_UPDATES {
+                    return Err(Error::invalid(format!(
+                        "Expected 1 to {MAX_ROUTING_CONTROL_UPDATES} routing control updates"
+                    )));
                 }
                 let updates = entries
                     .iter()
@@ -468,7 +477,7 @@ fn parse_state(value: &str) -> Result<bool, Error> {
 }
 
 fn parse_body(request: &ServiceRequest) -> Result<Value, Error> {
-    if request.body.len() > 128 * 1024 {
+    if request.body.len() > MAX_REQUEST_BYTES {
         return Err(Error::invalid("Request body is too large"));
     }
     if request.body.is_empty() {
@@ -492,7 +501,10 @@ fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
 }
 
 fn valid_name(name: &str) -> Result<(), Error> {
-    if name.len() > 64 || !name.is_ascii() || name.chars().any(char::is_whitespace) {
+    if name.len() > MAX_RESOURCE_NAME_BYTES
+        || !name.is_ascii()
+        || name.chars().any(char::is_whitespace)
+    {
         return Err(Error::invalid("Invalid resource name"));
     }
     Ok(())
@@ -511,7 +523,7 @@ fn control_json(c: &Control) -> Value {
 }
 
 fn rule_json(r: &Rule) -> Value {
-    json!({"SafetyRuleArn": r.arn, "ControlPanelArn": r.panel, "Name": r.name, "Status": "DEPLOYED", "Owner": r.account, "AssertedControls": r.asserted, "RuleConfig": {"Type": "ATLEAST", "Threshold": 1, "Inverted": false}, "WaitPeriodMs": 0})
+    json!({"SafetyRuleArn": r.arn, "ControlPanelArn": r.panel, "Name": r.name, "Status": "DEPLOYED", "Owner": r.account, "AssertedControls": r.asserted, "RuleConfig": {"Type": "ATLEAST", "Threshold": SUPPORTED_ASSERTION_THRESHOLD, "Inverted": false}, "WaitPeriodMs": 0})
 }
 
 #[derive(Debug)]

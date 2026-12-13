@@ -782,10 +782,11 @@ async fn main() {
         );
         std::process::exit(4);
     }
-    let ecr = match locallycloud_ecr::register_with_state_and_endpoint(
+    let ecr = match locallycloud_ecr::register_with_state_and_config(
         &registry,
         state.clone(),
-        endpoint.guest_endpoint(),
+        Some(endpoint.guest_endpoint().to_owned()),
+        startup.ecr,
     )
     .await
     {
@@ -1001,33 +1002,26 @@ async fn main() {
             .regional_alias_registered(account, target, zone)
             .then(|| vec![alias_address])
     }));
-    let dns = match std::env::var("LOCALLYCLOUD_ROUTE53_DNS_BIND") {
-        Ok(value) => {
-            let bind: SocketAddr = match value.parse() {
-                Ok(bind) => bind,
-                Err(error) => {
-                    tracing::error!(%error, "invalid LOCALLYCLOUD_ROUTE53_DNS_BIND");
-                    std::process::exit(6);
-                }
-            };
-            match locallycloud_route53::DnsServer::start(route53, config.account_id.clone(), bind)
-                .await
-            {
-                Ok(dns) => {
-                    tracing::info!(addr = %dns.local_addr(), "Route 53 DNS listening");
-                    Some(dns)
-                }
-                Err(error) => {
-                    tracing::error!(%error, "Route 53 DNS failed to bind");
-                    std::process::exit(6);
-                }
+    let dns = if let Some(bind) = startup.route53.dns_bind {
+        match locallycloud_route53::DnsServer::start(
+            route53,
+            config.account_id.clone(),
+            bind,
+            &startup.route53,
+        )
+        .await
+        {
+            Ok(dns) => {
+                tracing::info!(addr = %dns.local_addr(), "Route 53 DNS listening");
+                Some(dns)
+            }
+            Err(error) => {
+                tracing::error!(%error, "Route 53 DNS failed to bind");
+                std::process::exit(6);
             }
         }
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => {
-            tracing::error!(%error, "invalid LOCALLYCLOUD_ROUTE53_DNS_BIND");
-            std::process::exit(6);
-        }
+    } else {
+        None
     };
     let cognito = {
         let registry = registry.clone();

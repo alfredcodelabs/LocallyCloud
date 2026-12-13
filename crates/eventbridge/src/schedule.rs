@@ -2,8 +2,7 @@ use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::{Duration as StdDuration, SystemTime};
+use std::time::Duration as StdDuration;
 
 use time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset, Weekday};
 
@@ -45,8 +44,7 @@ impl Clock for SystemClock {
     }
 }
 
-#[derive(Clone)]
-pub struct SharedClock(pub Arc<dyn Clock>);
+const MAX_CRON_LOOKAHEAD_MINUTES: usize = 60 * 24 * 366 * 8;
 
 pub fn parse(expression: &str, allow_at: bool) -> Result<ScheduleExpr, String> {
     let expression = expression.trim();
@@ -821,7 +819,8 @@ pub fn timezone_offset(timezone: &str, instant: OffsetDateTime) -> Result<UtcOff
     TimeZone::load(timezone)?.offset_at(instant)
 }
 
-pub fn next_after(
+#[cfg(test)]
+fn next_after(
     expr: &ScheduleExpr,
     after: OffsetDateTime,
     timezone: &str,
@@ -863,7 +862,7 @@ pub fn next_after_anchored(
                 .replace_nanosecond(0)
                 .map_err(|_| "invalid time")?
                 + Duration::minutes(1);
-            for _ in 0..(60 * 24 * 366 * 8) {
+            for _ in 0..MAX_CRON_LOOKAHEAD_MINUTES {
                 let offset = timezone.offset_at(candidate)?;
                 let local = PrimitiveDateTime::new(
                     candidate.to_offset(offset).date(),
@@ -883,13 +882,6 @@ pub async fn sleep_until(clock: &dyn Clock, due: OffsetDateTime) {
     clock.sleep_until(due).await;
 }
 
-pub fn system_time(value: SystemTime) -> OffsetDateTime {
-    let duration = value
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    OffsetDateTime::from_unix_timestamp(duration.as_secs() as i64)
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
-}
 #[cfg(test)]
 mod tests {
     use super::*;

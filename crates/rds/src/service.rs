@@ -97,17 +97,6 @@ struct DbSubnetGroup {
     subnets: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
-pub struct RdsInstanceEndpoint {
-    pub account: String,
-    pub region: String,
-    pub id: String,
-    pub db_name: String,
-    pub username: String,
-    pub socket_dir: PathBuf,
-    pub port: u16,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 struct Cluster {
     id: String,
@@ -146,8 +135,10 @@ pub struct RdsHandler {
     root: PathBuf,
     root_lease: Arc<std::fs::File>,
     engine: Arc<OciEngine>,
+    #[cfg(test)]
     host_override: Option<PostgresRuntime>,
     pg_bin_dir: Option<PathBuf>,
+    runtime_config: crate::RdsRuntimeConfig,
     instances: Arc<Mutex<HashMap<Key, Instance>>>,
     snapshots: Arc<Mutex<HashMap<Key, Snapshot>>>,
     clusters: Arc<Mutex<HashMap<Key, Cluster>>>,
@@ -158,46 +149,17 @@ pub struct RdsHandler {
 }
 
 impl RdsHandler {
-    pub async fn instance_by_arn(&self, arn: &str) -> Option<RdsInstanceEndpoint> {
-        let (prefix, id) = arn.rsplit_once(":db:")?;
-        let mut parts = prefix.split(':');
-        if parts.next()? != "arn" || parts.next()? != "aws" || parts.next()? != "rds" {
-            return None;
-        }
-        let region = parts.next()?;
-        let account = parts.next()?;
-        if parts.next().is_some() || id.is_empty() {
-            return None;
-        }
-        let instance = self
-            .instances
-            .lock()
-            .await
-            .get(&(account.to_owned(), region.to_owned(), id.to_owned()))?
-            .clone();
-        if instance.status != "available" || instance.replica_source.is_some() {
-            return None;
-        }
-        Some(RdsInstanceEndpoint {
-            account: instance.account.clone(),
-            region: instance.region.clone(),
-            id: instance.id.clone(),
-            db_name: instance.db_name.clone(),
-            username: instance.username.clone(),
-            socket_dir: socket_dir(&instance),
-            port: instance.port,
-        })
-    }
-
+    #[cfg(test)]
     pub fn new(root: PathBuf) -> Result<Self, locallycloud_state::StateError> {
         let packs = root.join("runtime-packs");
-        Self::with_runtime_configuration(root, None, packs)
+        Self::with_runtime_configuration(root, None, packs, Default::default())
     }
 
     pub fn with_runtime_configuration(
         root: PathBuf,
         pg_bin_dir: Option<PathBuf>,
         runtime_packs: PathBuf,
+        runtime_config: crate::RdsRuntimeConfig,
     ) -> Result<Self, locallycloud_state::StateError> {
         let root_lease = Arc::new(locallycloud_state::StateDb::lock_directory(&root)?);
         let pending_oci = oci::pending(&root);
@@ -378,12 +340,15 @@ impl RdsHandler {
             root.clone(),
             root_lease.clone(),
             runtime_packs,
+            runtime_config,
         ));
         Ok(Self {
             root,
             engine,
+            #[cfg(test)]
             host_override: None,
             pg_bin_dir,
+            runtime_config,
             root_lease,
             instances: Arc::new(Mutex::new(instances)),
             snapshots: Arc::new(Mutex::new(snapshots)),
@@ -395,6 +360,7 @@ impl RdsHandler {
         })
     }
 
+    #[cfg(test)]
     pub fn with_postgres(
         root: PathBuf,
         runtime: PostgresRuntime,
@@ -409,13 +375,14 @@ impl RdsHandler {
     }
 
     async fn resolve_runtime(&self) -> Result<DatabaseRuntime, String> {
+        #[cfg(test)]
         if let Some(runtime) = &self.host_override {
-            return Ok(DatabaseRuntime::Host(runtime.clone()));
+            return Ok(DatabaseRuntime::Host(runtime.clone(), self.runtime_config));
         }
         if let Some(directory) = &self.pg_bin_dir {
-            return runtime::resolve(Some(directory), None, &[])
+            return runtime::validate(directory, self.runtime_config.tool_check_timeout())
                 .await
-                .map(DatabaseRuntime::Host)
+                .map(|runtime| DatabaseRuntime::Host(runtime, self.runtime_config))
                 .map_err(|_| runtime::RuntimeError::Missing.to_string());
         }
         Ok(DatabaseRuntime::Oci(self.engine.clone()))
@@ -2363,6 +2330,7 @@ pub fn register(
         config.data_dir,
         config.pg_bin_dir,
         runtime_packs,
+        config.runtime,
     )?);
     let mut metadata = ServiceMetadata::new(AwsProtocol::Query, None);
     metadata.known_actions = [
@@ -3328,12 +3296,50 @@ mod query_input_tests {
     use super::*;
 
     #[tokio::test]
+    async fn injected_deadlines_bound_tool_validation_and_host_commands() {
+        let root = std::env::temp_dir().join(format!("lc-rds-deadlines-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let binary = root.join("initdb");
+        tokio::fs::write(&binary, b"#!/bin/sh\nexec sleep 5\n")
+            .await
+            .unwrap();
+        tokio::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+            .await
+            .unwrap();
+        let settings = crate::RdsRuntimeConfig {
+            tool_check_timeout_secs: 1,
+            command_timeout_secs: 1,
+            ..Default::default()
+        };
+        let failure = runtime::validate(&root, settings.tool_check_timeout())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            failure,
+            runtime::RuntimeError::Execution { tool: "initdb", .. }
+        ));
+        let runtime = DatabaseRuntime::Host(
+            PostgresRuntime {
+                bin_dir: root.clone(),
+                version: "18.3".into(),
+            },
+            settings,
+        );
+        assert_eq!(
+            runtime.command("initdb").output().await.unwrap_err(),
+            "PostgreSQL command timed out"
+        );
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn injected_host_selection_fails_lazily_without_switching_to_oci() {
         let root = std::env::temp_dir().join(format!("lc-rds-selection-{}", uuid::Uuid::new_v4()));
         let handler = RdsHandler::with_runtime_configuration(
             root.clone(),
             Some(root.join("missing-tools")),
             root.join("missing-packs"),
+            Default::default(),
         )
         .unwrap();
         let error = handler
@@ -3383,10 +3389,13 @@ mod process_status_tests {
         let root = std::env::temp_dir().join(format!("rds-stop-{}", uuid::Uuid::new_v4()));
         let bin = root.join("bin");
         tokio::fs::create_dir_all(&bin).await.unwrap();
-        let runtime = DatabaseRuntime::Host(PostgresRuntime {
-            bin_dir: bin.clone(),
-            version: "16.4".into(),
-        });
+        let runtime = DatabaseRuntime::Host(
+            PostgresRuntime {
+                bin_dir: bin.clone(),
+                version: "16.4".into(),
+            },
+            Default::default(),
+        );
         let directory = root.join("instance");
         let marker = directory.join("data/important");
         for (status, stop, permitted, stop_called) in [
@@ -3474,7 +3483,7 @@ mod process_status_tests {
         let opening = root.join("rds");
         let packs = root.join("runtime-packs");
         let handler = tokio::task::spawn_blocking(move || {
-            RdsHandler::with_runtime_configuration(opening, Some(bin), packs)
+            RdsHandler::with_runtime_configuration(opening, Some(bin), packs, Default::default())
         })
         .await
         .unwrap()
@@ -3797,7 +3806,7 @@ mod replica_tests {
         let Ok(host_runtime) = runtime::resolve_from_env().await else {
             return;
         };
-        let runtime = DatabaseRuntime::Host(host_runtime.clone());
+        let runtime = DatabaseRuntime::Host(host_runtime.clone(), Default::default());
         let root =
             std::env::temp_dir().join(format!("locallycloud-rds-restart-{}", uuid::Uuid::new_v4()));
         let handler = RdsHandler::with_postgres(root.clone(), host_runtime.clone()).unwrap();
@@ -3892,7 +3901,7 @@ mod replica_tests {
         let Ok(host_runtime) = runtime::resolve_from_env().await else {
             return;
         };
-        let runtime = DatabaseRuntime::Host(host_runtime.clone());
+        let runtime = DatabaseRuntime::Host(host_runtime.clone(), Default::default());
         let root = std::env::temp_dir().join(format!(
             "lcr-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -3967,10 +3976,6 @@ mod replica_tests {
         )
         .await
         .is_err());
-        assert!(handler
-            .instance_by_arn("arn:aws:rds:us-east-1:000000000000:db:replica")
-            .await
-            .is_none());
         handler
             .promote_replica(&req, &input(&[("DBInstanceIdentifier", "replica")]))
             .await
@@ -3997,10 +4002,6 @@ mod replica_tests {
             .trim(),
             "2"
         );
-        assert!(handler
-            .instance_by_arn("arn:aws:rds:us-east-1:000000000000:db:replica")
-            .await
-            .is_some());
         handler.shutdown().await;
         let _ = tokio::fs::remove_dir_all(root).await;
     }

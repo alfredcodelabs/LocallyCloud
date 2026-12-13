@@ -5,6 +5,8 @@
 //! authentication before reaching the shared repository store.
 
 mod authorization;
+mod config;
+pub use config::EcrConfig;
 mod blob_store;
 #[cfg(test)]
 mod durability_tests;
@@ -1113,28 +1115,37 @@ impl NativeHandler for EcrHandler {
     }
 }
 
-/// Restore durable repositories and committed images before registering ECR.
+/// Restore durable repositories with default local upload settings.
 pub async fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     database: Arc<StateDb>,
 ) -> Result<Arc<EcrHandler>, EcrStateError> {
-    register_with_state_config(registry, database, None).await
+    register_with_state_and_config(registry, database, None, EcrConfig::default()).await
 }
 
-/// Register durable ECR advertising the server's canonical SDK endpoint.
+/// Register a canonical endpoint using the default local upload settings.
 pub async fn register_with_state_and_endpoint(
     registry: &Arc<ServiceRegistry>,
     database: Arc<StateDb>,
     endpoint: &str,
 ) -> Result<Arc<EcrHandler>, EcrStateError> {
-    register_with_state_config(registry, database, Some(endpoint.to_owned())).await
+    register_with_state_and_config(
+        registry,
+        database,
+        Some(endpoint.to_owned()),
+        EcrConfig::default(),
+    )
+    .await
 }
 
-async fn register_with_state_config(
+/// Register durable ECR with the resolved endpoint and upload settings.
+pub async fn register_with_state_and_config(
     registry: &Arc<ServiceRegistry>,
     database: Arc<StateDb>,
     endpoint: Option<String>,
+    config: EcrConfig,
 ) -> Result<Arc<EcrHandler>, EcrStateError> {
+    config.validate().map_err(std::io::Error::other)?;
     let registry_for_restore = registry.clone();
     let handle = tokio::task::spawn_blocking(move || {
         let mut handler = EcrHandler::with_registry(&registry_for_restore);
@@ -1144,6 +1155,7 @@ async fn register_with_state_config(
         let persistence = Arc::new(Persistence::new(database, StateCipher::from_env()?)?);
         handler.registry_v2 = Arc::new(registry_v2::RegistryV2Handler::with_persistence(
             persistence.clone(),
+            config,
         ));
         persistence.restore(&handler)?;
         Ok::<_, EcrStateError>(Arc::new(handler))

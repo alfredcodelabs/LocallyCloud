@@ -18,6 +18,8 @@ use quick_xml::Reader;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+mod config;
+pub use config::Route53Config;
 pub mod dns;
 pub use dns::DnsServer;
 
@@ -337,9 +339,8 @@ impl Route53Service {
         records.first().map(|r| (*r).clone())
     }
 
-    /// Read-only DNS evidence for ACM and other in-process consumers.
-    /// Only committed simple records are exposed; the ordinary AWS region is irrelevant.
-    pub fn resolve_records(&self, account_id: &str, name: &str, record_type: &str) -> Vec<String> {
+    #[cfg(test)]
+    fn resolve_records(&self, account_id: &str, name: &str, record_type: &str) -> Vec<String> {
         let Ok(name) = canonical_name(name) else {
             return Vec::new();
         };

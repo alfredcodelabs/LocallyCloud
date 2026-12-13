@@ -23,6 +23,7 @@ impl TestDb {
         let mut handler = EcrHandler::new();
         handler.registry_v2 = Arc::new(registry_v2::RegistryV2Handler::with_persistence(
             persistence.clone(),
+            crate::EcrConfig::default(),
         ));
         persistence.restore(&handler)?;
         Ok(Arc::new(handler))

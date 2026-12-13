@@ -1,6 +1,7 @@
 //! RDS paths resolved at startup; PostgreSQL tools are checked lazily on first use.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -11,6 +12,7 @@ pub struct RdsConfig {
     pub data_dir: Option<PathBuf>,
     #[serde(deserialize_with = "path_override")]
     pub pg_bin_dir: Option<PathBuf>,
+    pub runtime: RdsRuntimeConfig,
 }
 
 fn path_override<'de, D: serde::Deserializer<'de>>(
@@ -22,6 +24,84 @@ fn path_override<'de, D: serde::Deserializer<'de>>(
 pub struct ResolvedRdsConfig {
     pub data_dir: PathBuf,
     pub pg_bin_dir: Option<PathBuf>,
+    pub runtime: RdsRuntimeConfig,
+}
+
+/// Local runtime deadlines; these are emulator settings, not AWS quotas.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RdsRuntimeConfig {
+    pub tool_check_timeout_secs: u64,
+    pub command_timeout_secs: u64,
+    pub connect_timeout_secs: u64,
+    pub startup_timeout_secs: u64,
+    pub shutdown_timeout_secs: u64,
+    pub poll_interval_ms: u64,
+}
+impl Default for RdsRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            tool_check_timeout_secs: 5,
+            command_timeout_secs: 60,
+            connect_timeout_secs: 5,
+            startup_timeout_secs: 30,
+            shutdown_timeout_secs: 30,
+            poll_interval_ms: 25,
+        }
+    }
+}
+impl RdsRuntimeConfig {
+    fn resolve_with(mut self, get: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+        for (field, target, maximum) in [
+            (
+                "TOOL_CHECK_TIMEOUT_SECS",
+                &mut self.tool_check_timeout_secs,
+                300,
+            ),
+            ("COMMAND_TIMEOUT_SECS", &mut self.command_timeout_secs, 3600),
+            ("CONNECT_TIMEOUT_SECS", &mut self.connect_timeout_secs, 300),
+            ("STARTUP_TIMEOUT_SECS", &mut self.startup_timeout_secs, 3600),
+            (
+                "SHUTDOWN_TIMEOUT_SECS",
+                &mut self.shutdown_timeout_secs,
+                3600,
+            ),
+            ("POLL_INTERVAL_MS", &mut self.poll_interval_ms, 10000),
+        ] {
+            let name = format!("LOCALLYCLOUD_RDS_{field}");
+            if let Some(value) = get(&name) {
+                *target = value
+                    .to_str()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| format!("{name} must be an integer"))?;
+            }
+            if !(1..=maximum).contains(target) {
+                return Err(format!(
+                    "rds.runtime.{} must be between 1 and {maximum}",
+                    field.to_ascii_lowercase()
+                ));
+            }
+        }
+        Ok(self)
+    }
+    pub(crate) fn tool_check_timeout(self) -> Duration {
+        Duration::from_secs(self.tool_check_timeout_secs)
+    }
+    pub(crate) fn command_timeout(self) -> Duration {
+        Duration::from_secs(self.command_timeout_secs)
+    }
+    pub(crate) fn connect_timeout(self) -> Duration {
+        Duration::from_secs(self.connect_timeout_secs)
+    }
+    pub(crate) fn startup_timeout(self) -> Duration {
+        Duration::from_secs(self.startup_timeout_secs)
+    }
+    pub(crate) fn shutdown_timeout(self) -> Duration {
+        Duration::from_secs(self.shutdown_timeout_secs)
+    }
+    pub(crate) fn poll_interval(self) -> Duration {
+        Duration::from_millis(self.poll_interval_ms)
+    }
 }
 
 impl RdsConfig {
@@ -55,6 +135,7 @@ impl RdsConfig {
         Ok(ResolvedRdsConfig {
             data_dir,
             pg_bin_dir,
+            runtime: self.runtime.resolve_with(get)?,
         })
     }
 }
@@ -62,6 +143,33 @@ impl RdsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_overrides_are_bounded_and_environment_wins() {
+        let config: RdsConfig = serde_json::from_str(r#"{"data_dir":"/private/rds","runtime":{"command_timeout_secs":90,"poll_interval_ms":40}}"#).unwrap();
+        let resolved = config
+            .resolve_with(
+                &|key| (key == "LOCALLYCLOUD_RDS_COMMAND_TIMEOUT_SECS").then(|| "120".into()),
+                Path::new("/startup"),
+            )
+            .unwrap();
+        assert_eq!(resolved.runtime.command_timeout_secs, 120);
+        assert_eq!(resolved.runtime.poll_interval_ms, 40);
+        for value in ["0", "3601", "invalid", ""] {
+            assert!(RdsConfig {
+                data_dir: Some("/private/rds".into()),
+                ..Default::default()
+            }
+            .resolve_with(
+                &|key| (key == "LOCALLYCLOUD_RDS_COMMAND_TIMEOUT_SECS").then(|| value.into()),
+                Path::new("/startup")
+            )
+            .is_err());
+        }
+        for document in [r#"{"runtime":null}"#, r#"{"runtime":{"unknown":1}}"#] {
+            assert!(serde_json::from_str::<RdsConfig>(document).is_err());
+        }
+    }
 
     #[test]
     fn environment_wins_and_resolved_paths_do_not_follow_later_input_changes() {

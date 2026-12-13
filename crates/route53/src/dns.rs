@@ -16,7 +16,6 @@ use super::{Record, RecordKey, Route53Service};
 
 const MAX_PACKET: usize = 4096;
 const UDP_LIMIT: usize = 512;
-const TCP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A DNS listener bound to one explicit account's public zones. Both transports use the
 /// same local port. Dropping this handle also stops its tasks; `shutdown` joins them.
@@ -32,7 +31,11 @@ impl DnsServer {
         service: Arc<Route53Service>,
         account_id: String,
         bind: SocketAddr,
+        config: &crate::Route53Config,
     ) -> io::Result<Self> {
+        config
+            .validate()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         if !bind.ip().is_loopback() || account_id.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -49,7 +52,14 @@ impl DnsServer {
             account_id.clone(),
             stop.subscribe(),
         ));
-        let tcp_task = tokio::spawn(run_tcp(tcp, service, account_id, stop.subscribe()));
+        let tcp_task = tokio::spawn(run_tcp(
+            tcp,
+            service,
+            account_id,
+            stop.subscribe(),
+            Duration::from_secs(config.dns_tcp_timeout_secs),
+            config.dns_max_tcp_connections,
+        ));
         Ok(Self {
             addr,
             stop,
@@ -102,8 +112,10 @@ async fn run_tcp(
     service: Arc<Route53Service>,
     account: String,
     mut stop: watch::Receiver<bool>,
+    tcp_timeout: Duration,
+    max_connections: usize,
 ) {
-    let permits = Arc::new(Semaphore::new(32));
+    let permits = Arc::new(Semaphore::new(max_connections));
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -115,7 +127,7 @@ async fn run_tcp(
                 let account = account.clone();
                 connections.spawn(async move {
                     let _permit = permit;
-                    let _ = timeout(TCP_TIMEOUT, serve_tcp(stream, &service, &account)).await;
+                    let _ = timeout(tcp_timeout, serve_tcp(stream, &service, &account)).await;
                 });
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -738,11 +750,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn injected_tcp_deadline_closes_stalled_connection_and_releases_admission() {
+        let config = crate::Route53Config {
+            dns_tcp_timeout_secs: 1,
+            dns_max_tcp_connections: 1,
+            ..Default::default()
+        };
+        let server = DnsServer::start(
+            fixture(),
+            "111111111111".into(),
+            "127.0.0.1:0".parse().unwrap(),
+            &config,
+        )
+        .await
+        .unwrap();
+        let mut stalled = TcpStream::connect(server.local_addr()).await.unwrap();
+        stalled.write_all(&[0]).await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(3), stalled.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let mut next = TcpStream::connect(server.local_addr()).await.unwrap();
+        let packet = query("api.example.test.", 1);
+        next.write_u16(packet.len() as u16).await.unwrap();
+        next.write_all(&packet).await.unwrap();
+        let length = timeout(Duration::from_secs(3), next.read_u16())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(length > 0);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn udp_tcp_and_shutdown_share_port() {
         let server = DnsServer::start(
             fixture(),
             "111111111111".into(),
             "127.0.0.1:0".parse().unwrap(),
+            &crate::Route53Config::default(),
         )
         .await
         .unwrap();

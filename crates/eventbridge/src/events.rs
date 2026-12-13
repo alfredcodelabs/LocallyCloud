@@ -30,9 +30,8 @@ use crate::schemas;
 use crate::store::{EbStore, PendingFanout};
 use crate::transform::{self, Context, InputMode};
 
-/// Pause before retrying a pending rule delivery or replay batch that could not complete.
-pub(crate) const PENDING_DELIVERY_RETRY_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(1);
+// https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-api-destinations.html
+const API_DESTINATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) enum ProducerScope {
@@ -1589,6 +1588,7 @@ impl EventsService {
         })
     }
 
+    #[cfg(test)]
     pub async fn resume_pending(&self) -> bool {
         let pending = match self.store.pending_fanouts().await {
             Ok(pending) => pending,
@@ -1750,6 +1750,7 @@ impl EventsService {
         }
     }
 
+    #[cfg(test)]
     async fn fanout(&self, ctx: &RequestContext<'_>, work: &PendingFanout) -> bool {
         let Some(registry) = self.registry.upgrade() else {
             return false;
@@ -2298,7 +2299,7 @@ impl EventsService {
                             }
                         }
                     }
-                    tokio::time::sleep(PENDING_DELIVERY_RETRY_INTERVAL).await;
+                    tokio::time::sleep(store.config.pending_delivery_retry_interval()).await;
                 }
             }
             match store
@@ -2905,7 +2906,7 @@ impl EventsService {
                 if !deliver_pending_rule(&store, &registry, http.as_ref(), &account, &region, &rule)
                     .await
                 {
-                    tokio::time::sleep(PENDING_DELIVERY_RETRY_INTERVAL).await;
+                    tokio::time::sleep(store.config.pending_delivery_retry_interval()).await;
                     continue;
                 }
                 if !rule.enabled() {
@@ -3544,7 +3545,7 @@ async fn invoke_api_destination_with_response(
         ResponseMode::Body => http.send(request),
         ResponseMode::StatusOnly => http.send_for_status(request),
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(5), delivery)
+    match tokio::time::timeout(API_DESTINATION_TIMEOUT, delivery)
         .await
         .unwrap_or(Err(HttpError::Transport))
     {

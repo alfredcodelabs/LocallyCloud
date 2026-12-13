@@ -804,7 +804,7 @@ impl SchedulerService {
                 .unwrap_or(initial_anchor);
             loop {
                 if !deliver_pending_schedule(&store, &registry, &account, &region, &item).await {
-                    tokio::time::sleep(crate::events::PENDING_DELIVERY_RETRY_INTERVAL).await;
+                    tokio::time::sleep(store.config.pending_delivery_retry_interval()).await;
                     continue;
                 }
                 if item.state != "ENABLED" {

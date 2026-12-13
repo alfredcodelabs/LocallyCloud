@@ -66,6 +66,8 @@ pub struct StartupConfig {
     pub cognito: CognitoConfig,
     pub logs: LogsConfig,
     pub rds: locallycloud_rds::ResolvedRdsConfig,
+    pub route53: locallycloud_route53::Route53Config,
+    pub ecr: locallycloud_ecr::EcrConfig,
 }
 
 pub struct StateConfig {
@@ -142,6 +144,8 @@ struct FileConfig {
     cognito: CognitoConfig,
     logs: LogsConfig,
     rds: locallycloud_rds::RdsConfig,
+    route53: locallycloud_route53::Route53Config,
+    ecr: locallycloud_ecr::EcrConfig,
 }
 
 fn invalid(setting: &str) -> StartupError {
@@ -279,6 +283,14 @@ impl StartupConfig {
         let iam_credentials = IamCredentials::from_lookup(&common.account_id, iam, get)
             .map_err(|error| StartupError::Invalid(error.to_string()))?;
         let current_dir = std::env::current_dir()?;
+        let ecr = document
+            .ecr
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let route53 = document
+            .route53
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
         let rds = document
             .rds
             .resolve_with(get, &current_dir)
@@ -373,6 +385,8 @@ impl StartupConfig {
             cognito,
             logs,
             rds,
+            route53,
+            ecr,
         })
     }
 }

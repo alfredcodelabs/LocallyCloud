@@ -614,6 +614,7 @@ impl EbStore {
             .collect()
     }
 
+    #[cfg(test)]
     pub async fn persist_buses(&self, account: &str, region: &str) -> Result<(), String> {
         self.persist_buses_at(account, region, OffsetDateTime::now_utc())
             .await

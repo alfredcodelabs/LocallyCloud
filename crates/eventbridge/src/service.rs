@@ -1,4 +1,5 @@
 use std::sync::{Arc, Weak};
+#[cfg(test)]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -517,21 +518,6 @@ pub fn register_with_state(
     state: Arc<StateDb>,
 ) -> Result<(), String> {
     register_with_state_and_config(registry, state, crate::EventBridgeConfig::default())
-}
-
-pub fn register_with_state_and_retry_timing(
-    registry: &Arc<ServiceRegistry>,
-    state: Arc<StateDb>,
-    retry_second: Duration,
-) -> Result<(), String> {
-    register_with_state_and_config(
-        registry,
-        state,
-        crate::EventBridgeConfig {
-            retry_time_scale: retry_second.as_secs_f64(),
-            ..Default::default()
-        },
-    )
 }
 
 pub fn register_with_state_and_config(

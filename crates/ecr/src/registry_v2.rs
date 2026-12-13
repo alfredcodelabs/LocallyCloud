@@ -26,8 +26,6 @@ use zeroize::Zeroizing;
 
 pub(super) const MAX_MANIFEST: usize = 4 * 1024 * 1024;
 const MAX_UPLOADS: usize = 32;
-/// Expired sessions are reclaimed on upload admission/access; no idle background task.
-const UPLOAD_IDLE_LIMIT: Duration = Duration::from_secs(3600);
 /// Streamed blob responses keep at most this many decrypted chunks in flight.
 const STREAM_CHUNKS_IN_FLIGHT: usize = 2;
 pub(super) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -112,6 +110,7 @@ struct Repository {
 }
 #[derive(Clone, Default)]
 pub(crate) struct RegistryV2Handler {
+    config: crate::EcrConfig,
     repos: Arc<Mutex<BTreeMap<RepoKey, Repository>>>,
     persistence: Option<Arc<Persistence>>,
     /// Durable stores come from persistence; registries without state create one lazily.
@@ -121,10 +120,14 @@ impl RegistryV2Handler {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-    pub(super) fn with_persistence(persistence: Arc<Persistence>) -> Self {
+    pub(super) fn with_persistence(
+        persistence: Arc<Persistence>,
+        config: crate::EcrConfig,
+    ) -> Self {
         Self {
             blobs: Arc::new(Mutex::new(Some(persistence.blobs()))),
             persistence: Some(persistence),
+            config,
             ..Self::default()
         }
     }
@@ -626,7 +629,7 @@ impl RegistryV2Handler {
     fn upload(&self, key: &RepoKey, id: &str) -> Result<UploadSlot, BlobFailure> {
         let mut repos = self.repos.lock().map_err(|_| BlobFailure::Unavailable)?;
         let repo = repos.get_mut(key).ok_or(BlobFailure::RepositoryUnknown)?;
-        expire_uploads(repo);
+        expire_uploads(repo, self.config.upload_idle_timeout());
         repo.uploads
             .get(id)
             .cloned()
@@ -670,7 +673,13 @@ impl RegistryV2Handler {
                 Ok(Err(failure)) => return failure.into_response(),
                 Err(_) => return unavailable(),
             };
-            let (spool, received) = receive(spool, body, data_allowed).await;
+            let (spool, received) = receive(
+                spool,
+                body,
+                data_allowed,
+                handler.config.upload_idle_timeout(),
+            )
+            .await;
             tokio::task::spawn_blocking(move || {
                 let Some(spool) = spool else {
                     handler.forget_upload(&key, &id);
@@ -881,7 +890,7 @@ impl RegistryV2Handler {
         };
         if matches!(action, Action::Upload("")) && request.method == Method::POST {
             for repo in repos.values_mut() {
-                expire_uploads(repo);
+                expire_uploads(repo, self.config.upload_idle_timeout());
             }
         }
         let Some(repo) = repos.get_mut(&key) else {
@@ -1187,10 +1196,10 @@ struct UploadSession {
 type UploadSlot = Arc<Mutex<UploadSession>>;
 type Claim = (UploadSlot, Spool, Checkpoint);
 
-fn expire_uploads(repo: &mut Repository) {
+fn expire_uploads(repo: &mut Repository, idle_timeout: Duration) {
     repo.uploads.retain(|_, slot| {
         slot.lock().is_ok_and(|session| {
-            session.spool.is_none() || session.touched.elapsed() < UPLOAD_IDLE_LIMIT
+            session.spool.is_none() || session.touched.elapsed() < idle_timeout
         })
     });
 }
@@ -1281,11 +1290,12 @@ async fn receive(
     mut spool: Spool,
     body: Body,
     data_allowed: bool,
+    idle_timeout: Duration,
 ) -> (Option<Spool>, Result<(), UploadError>) {
     let mut frames = body.into_data_stream();
     let mut batch = Zeroizing::new(Vec::with_capacity(CHUNK));
     loop {
-        let end = match tokio::time::timeout(UPLOAD_IDLE_LIMIT, frames.next()).await {
+        let end = match tokio::time::timeout(idle_timeout, frames.next()).await {
             Err(_) => return (Some(spool), Err(UploadError::Interrupted)),
             Ok(Some(Ok(bytes))) if !data_allowed && !bytes.is_empty() => {
                 return (Some(spool), Err(UploadError::UndeclaredContent));
@@ -1585,6 +1595,26 @@ impl NativeHandler for RegistryV2Handler {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn configured_upload_deadline_returns_spool_after_stalled_stream() {
+        let store = super::BlobStore::ephemeral().unwrap();
+        let key = super::RepoKey {
+            account: "111111111111".into(),
+            region: "us-east-1".into(),
+            name: "deadline".into(),
+        };
+        let spool = store.begin(&key).unwrap();
+        let body = axum::body::Body::from_stream(futures_util::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >());
+        let config = crate::EcrConfig {
+            upload_idle_timeout_secs: 1,
+        };
+        let (spool, result) = super::receive(spool, body, true, config.upload_idle_timeout()).await;
+        assert!(matches!(result, Err(super::UploadError::Interrupted)));
+        assert!(spool.is_some());
+    }
+
     use super::*;
     use http::{HeaderMap, HeaderValue};
 
@@ -1706,7 +1736,8 @@ mod tests {
         {
             let repos = handler.repos.lock().unwrap();
             for slot in repos[&key].uploads.values() {
-                slot.lock().unwrap().touched = Instant::now() - UPLOAD_IDLE_LIMIT;
+                slot.lock().unwrap().touched =
+                    Instant::now() - crate::EcrConfig::default().upload_idle_timeout();
             }
         }
         let expired = handler

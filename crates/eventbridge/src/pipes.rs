@@ -142,9 +142,6 @@ fn pipe_tags(body: &Value) -> BTreeMap<String, String> {
         })
         .collect()
 }
-/// Pause between pipe source polls, and after a failed poll.
-const SOURCE_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
 /// Kinesis stream retention when DescribeStream omits it (AWS default: 24 hours).
 const KINESIS_DEFAULT_RETENTION_HOURS: f64 = 24.0;
 
@@ -768,13 +765,15 @@ impl PipesService {
                         account.clone(),
                     )
                     .await;
-                    tokio::time::sleep(SOURCE_POLL_INTERVAL).await;
+                    tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
                     continue;
                 }
-                let batch = match poll_source(&registry, &current, &region, &account).await {
+                let batch = match poll_source(&registry, &current, &region, &account, &store.config)
+                    .await
+                {
                     Ok(batch) => batch,
                     Err(()) => {
-                        tokio::time::sleep(SOURCE_POLL_INTERVAL).await;
+                        tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
                         continue;
                     }
                 };
@@ -818,7 +817,7 @@ impl PipesService {
                         }
                     }
                 }
-                tokio::time::sleep(SOURCE_POLL_INTERVAL).await;
+                tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
             }
         });
         if let Ok(mut workers) = self.workers.lock() {
@@ -878,6 +877,7 @@ async fn poll_source(
     pipe: &Pipe,
     region: &str,
     account: &str,
+    config: &crate::EventBridgeConfig,
 ) -> Result<PollBatch, ()> {
     let kind = PipeSource::of(&pipe.source).ok_or(())?;
     if kind == PipeSource::Sqs {
@@ -1035,7 +1035,12 @@ async fn poll_source(
                 break;
             };
             cursor = next.to_string();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(
+                config
+                    .pipe_batch_poll_interval()
+                    .min(Duration::from_secs(window).saturating_sub(started.elapsed())),
+            )
+            .await;
         }
     }
     Ok(PollBatch {

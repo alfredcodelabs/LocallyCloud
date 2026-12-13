@@ -5,5 +5,5 @@ pub mod runtime;
 mod service;
 mod version;
 
-pub use config::{RdsConfig, ResolvedRdsConfig};
-pub use service::{register, RdsClusterEndpoint, RdsHandler, RdsInstanceEndpoint};
+pub use config::{RdsConfig, RdsRuntimeConfig, ResolvedRdsConfig};
+pub use service::{register, RdsClusterEndpoint, RdsHandler};

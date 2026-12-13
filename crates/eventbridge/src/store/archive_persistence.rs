@@ -137,6 +137,7 @@ impl EbStore {
         result
     }
 
+    #[cfg(test)]
     pub async fn persist_replay(
         &self,
         account: &str,
