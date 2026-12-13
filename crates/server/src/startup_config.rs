@@ -63,6 +63,10 @@ pub struct StartupConfig {
     pub sns: SnsConfig,
     pub kinesis: KinesisConfig,
     pub firehose: FirehoseConfig,
+    pub ssm: locallycloud_ssm::SsmConfig,
+    pub secretsmanager: locallycloud_secretsmanager::SecretsManagerConfig,
+    pub kms: locallycloud_kms::KmsConfig,
+    pub monitoring: locallycloud_cloudwatch_monitoring::MonitoringConfig,
     pub cognito: CognitoConfig,
     pub logs: LogsConfig,
     pub rds: locallycloud_rds::ResolvedRdsConfig,
@@ -141,6 +145,10 @@ struct FileConfig {
     sns: SnsConfig,
     kinesis: KinesisConfig,
     firehose: FirehoseConfig,
+    ssm: locallycloud_ssm::SsmConfig,
+    secretsmanager: locallycloud_secretsmanager::SecretsManagerConfig,
+    kms: locallycloud_kms::KmsConfig,
+    monitoring: locallycloud_cloudwatch_monitoring::MonitoringConfig,
     cognito: CognitoConfig,
     logs: LogsConfig,
     rds: locallycloud_rds::RdsConfig,
@@ -237,6 +245,24 @@ impl StartupConfig {
             .map_err(StartupError::Invalid)?;
         let firehose = document
             .firehose
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let ssm = document
+            .ssm
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let secretsmanager = document
+            .secretsmanager
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let kms = document
+            .kms
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        kms.validate_bind(common.listen_addr)
+            .map_err(StartupError::Invalid)?;
+        let monitoring = document
+            .monitoring
             .resolve_with(get)
             .map_err(StartupError::Invalid)?;
         let cognito = document
@@ -382,6 +408,10 @@ impl StartupConfig {
             sns,
             kinesis,
             firehose,
+            ssm,
+            secretsmanager,
+            kms,
+            monitoring,
             cognito,
             logs,
             rds,

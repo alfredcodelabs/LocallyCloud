@@ -630,7 +630,8 @@ mod tests {
         domain.commit(observations).unwrap();
         let handler = MonitoringHandler {
             registry: std::sync::Weak::new(),
-            _worker: Arc::new(WorkerGuard(None)),
+            _worker: Arc::new(WorkerGuard::default()),
+            config: crate::MonitoringConfig::default(),
             domain,
             alarms: Arc::new(alarms::Alarms::new(None).unwrap()),
         };

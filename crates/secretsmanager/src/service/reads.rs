@@ -64,7 +64,7 @@ impl SecretsManagerHandler {
             )
         };
         let plaintext = self
-            .decrypt_value(request, scope, &arn, &version_id, &key_arn, ciphertext)
+            .decrypt_value(request, &arn, &version_id, &key_arn, ciphertext)
             .await?;
         let (secret_string, secret_binary) = match kind {
             ValueKind::String => (Some(plaintext), None),

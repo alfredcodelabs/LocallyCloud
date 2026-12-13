@@ -72,7 +72,6 @@ impl SecretsManagerHandler {
             let version = self
                 .encrypt_version(
                     request,
-                    scope,
                     &arn,
                     version_id,
                     value,
@@ -153,7 +152,6 @@ impl SecretsManagerHandler {
         let version = self
             .encrypt_version(
                 request,
-                scope,
                 &arn,
                 &version_id,
                 value,
@@ -231,7 +229,6 @@ impl SecretsManagerHandler {
             Some(
                 self.encrypt_version(
                     request,
-                    scope,
                     &arn,
                     version_id,
                     value,

@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use locallycloud_state::StateDb;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -40,8 +42,6 @@ mod sharing;
 #[cfg(test)]
 mod sharing_tests;
 
-const KMS_CALL_LIMIT: Duration = Duration::from_secs(2);
-
 #[derive(PartialEq, Eq)]
 enum ParameterType {
     String,
@@ -74,6 +74,7 @@ fn request_tag_context(tags: Option<&BTreeMap<String, String>>) -> BTreeMap<Stri
 }
 
 pub(crate) struct SsmHandler {
+    config: crate::SsmConfig,
     registry: Weak<ServiceRegistry>,
     store: Arc<ParameterStore>,
     persistence_failed: AtomicBool,
@@ -83,6 +84,7 @@ pub(crate) struct SsmHandler {
 impl SsmHandler {
     pub(crate) fn new(registry: Weak<ServiceRegistry>) -> Self {
         Self {
+            config: crate::SsmConfig::default(),
             registry,
             persistence_failed: AtomicBool::new(false),
             store: Arc::new(ParameterStore::new()),
@@ -95,11 +97,17 @@ impl SsmHandler {
         state: Arc<StateDb>,
     ) -> Result<Self, SsmError> {
         Ok(Self {
+            config: crate::SsmConfig::default(),
             registry,
             persistence_failed: AtomicBool::new(false),
             store: Arc::new(ParameterStore::with_state(state)?),
             path_tokens: by_path::token_cipher(),
         })
+    }
+
+    pub(crate) fn with_config(mut self, config: crate::SsmConfig) -> Self {
+        self.config = config;
+        self
     }
 
     async fn process(&self, request: &ServiceRequest) -> Result<Value, SsmError> {
@@ -252,7 +260,7 @@ impl SsmHandler {
                         "kms:Encrypt",
                         request.key_id.as_deref().unwrap_or("alias/aws/ssm"),
                         &context,
-                        KMS_CALL_LIMIT,
+                        self.config.kms_timeout(),
                     )
                     .await
                     .map_err(map_kms_error)?;
@@ -264,7 +272,7 @@ impl SsmHandler {
                             plaintext: SensitiveBytes::new(request.value.into_bytes()),
                             encryption_context: context,
                         },
-                        KMS_CALL_LIMIT,
+                        self.config.kms_timeout(),
                     )
                     .await
                     .map_err(map_kms_error)?;
@@ -368,7 +376,7 @@ impl SsmHandler {
                             "kms:Decrypt",
                             &key_arn,
                             &context,
-                            KMS_CALL_LIMIT,
+                            self.config.kms_timeout(),
                         )
                         .await
                         .map_err(map_kms_error)?;
@@ -380,7 +388,7 @@ impl SsmHandler {
                                 ciphertext: SensitiveBytes::new(ciphertext),
                                 encryption_context: context,
                             },
-                            KMS_CALL_LIMIT,
+                            self.config.kms_timeout(),
                         )
                         .await
                         .map_err(map_kms_error)?;

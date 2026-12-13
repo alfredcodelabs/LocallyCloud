@@ -1,5 +1,8 @@
 use super::*;
 
+const CONFIRMATION_LIFETIME: i64 = 24 * 60 * 60;
+const MAX_CONFIRMATION_FAILURES: u8 = 5;
+
 impl CognitoHandler {
     pub(super) fn authorize_management(
         &self,
@@ -168,7 +171,7 @@ impl CognitoHandler {
                 .ok_or(CognitoError::InvalidParameter)?;
             use rand::Rng;
             let code = format!("{:06}", rand::rngs::OsRng.gen_range(0..1_000_000u32));
-            let expires = now()? + 86400;
+            let expires = now()? + CONFIRMATION_LIFETIME;
             delivery = if let Some(settings) = &pool.email {
                 email::Delivery::Ses {
                     settings: settings.clone(),
@@ -284,7 +287,7 @@ impl CognitoHandler {
         if confirmation.expires <= now()? {
             return Err(CognitoError::ExpiredCode);
         }
-        if confirmation.failures >= 5 {
+        if confirmation.failures >= MAX_CONFIRMATION_FAILURES {
             return Err(CognitoError::TooManyFailedAttempts);
         }
         if code.len() != 6

@@ -555,7 +555,7 @@ impl Alarms {
         }
     }
 
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.state
             .lock()
             .is_ok_and(|s| !s.records.is_empty() || !s.pending.is_empty())

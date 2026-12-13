@@ -173,7 +173,6 @@ impl KmsService {
         &self,
         operation: &str,
         body: &Map<String, Value>,
-        _account: &str,
         region: &str,
     ) -> Result<String, KmsError> {
         if operation != "Decrypt" || body.contains_key("KeyId") {

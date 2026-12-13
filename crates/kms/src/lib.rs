@@ -1,3 +1,6 @@
+mod config;
+pub use config::{InternalFaultMode, KmsConfig};
+
 mod crypto;
 mod error;
 mod model;
@@ -54,16 +57,24 @@ enum InternalFault {
 }
 
 impl KmsHandler {
-    fn new(db: Arc<StateDb>) -> Result<Self, KmsError> {
+    fn with_config(db: Arc<StateDb>, config: KmsConfig) -> Result<Self, KmsError> {
         Ok(Self {
             service: Arc::new(KmsService::new(db)?),
             registry: Weak::new(),
-            internal_fault: InternalFault::from_env(),
+            internal_fault: InternalFault::from_config(config),
             internal_call_count: AtomicU64::new(0),
         })
     }
+    #[cfg(test)]
     fn with_registry(registry: &Arc<ServiceRegistry>, db: Arc<StateDb>) -> Result<Self, KmsError> {
-        let mut handler = Self::new(db)?;
+        Self::with_registry_and_config(registry, db, KmsConfig::default())
+    }
+    fn with_registry_and_config(
+        registry: &Arc<ServiceRegistry>,
+        db: Arc<StateDb>,
+        config: KmsConfig,
+    ) -> Result<Self, KmsError> {
+        let mut handler = Self::with_config(db, config)?;
         handler.registry = Arc::downgrade(registry);
         Ok(handler)
     }
@@ -208,7 +219,7 @@ impl KmsService {
         body: &mut serde_json::Map<String, Value>,
         operation: &str,
     ) -> Result<(), KmsError> {
-        let key_id = self.request_key_id(operation, body, &request.account_id, &request.region)?;
+        let key_id = self.request_key_id(operation, body, &request.region)?;
         if matches!(
             operation,
             "EnableKey"
@@ -395,22 +406,15 @@ impl KmsService {
 }
 
 impl InternalFault {
-    fn from_env() -> Option<Self> {
-        // Keep this gate-only fault control unavailable on externally bound servers.
-        if std::env::var("LOCALLYCLOUD_HOST").ok().as_deref() != Some("127.0.0.1") {
-            return None;
-        }
-        let mode = std::env::var("LOCALLYCLOUD_KMS_INTERNAL_FAULT").ok()?;
-        let after_calls = std::env::var("LOCALLYCLOUD_KMS_INTERNAL_FAULT_AFTER_CALLS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())?;
-        match mode.as_str() {
-            "unavailable" => Some(Self::Unavailable { after_calls }),
-            "delay" => Some(Self::Delay {
+    fn from_config(config: KmsConfig) -> Option<Self> {
+        let after_calls = config.internal_fault_after_calls;
+        match config.internal_fault {
+            Some(InternalFaultMode::Unavailable) => Some(Self::Unavailable { after_calls }),
+            Some(InternalFaultMode::Delay) => Some(Self::Delay {
                 after_calls,
-                duration: Duration::from_secs(5),
+                duration: Duration::from_millis(config.internal_fault_delay_ms),
             }),
-            _ => None,
+            None => None,
         }
     }
 }
@@ -622,8 +626,24 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     db: Arc<StateDb>,
 ) -> Result<(), &'static str> {
-    let handler =
-        Arc::new(KmsHandler::with_registry(registry, db).map_err(KmsError::startup_message)?);
+    register_configured(registry, db, KmsConfig::default()).map_err(KmsError::startup_message)
+}
+
+pub fn register_with_state_and_config(
+    registry: &Arc<ServiceRegistry>,
+    db: Arc<StateDb>,
+    config: KmsConfig,
+) -> Result<(), String> {
+    config.validate()?;
+    register_configured(registry, db, config).map_err(|error| error.startup_message().to_owned())
+}
+
+fn register_configured(
+    registry: &Arc<ServiceRegistry>,
+    db: Arc<StateDb>,
+    config: KmsConfig,
+) -> Result<(), KmsError> {
+    let handler = Arc::new(KmsHandler::with_registry_and_config(registry, db, config)?);
     let native_handler: Arc<dyn NativeHandler> = handler.clone();
     let kms_api: Arc<dyn KmsInternalApi> = handler;
     registry.register_native_with_kms_api(

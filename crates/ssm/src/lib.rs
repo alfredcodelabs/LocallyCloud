@@ -1,3 +1,6 @@
+mod config;
+pub use config::SsmConfig;
+
 mod error;
 mod model;
 mod protocol;
@@ -26,9 +29,19 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     state: Arc<locallycloud_state::StateDb>,
 ) -> Result<(), String> {
+    register_with_state_and_config(registry, state, SsmConfig::default())
+}
+
+pub fn register_with_state_and_config(
+    registry: &Arc<ServiceRegistry>,
+    state: Arc<locallycloud_state::StateDb>,
+    config: SsmConfig,
+) -> Result<(), String> {
+    config.validate()?;
     let handler = Arc::new(
         SsmHandler::with_state(Arc::downgrade(registry), state)
-            .map_err(|_| "SSM state initialization failed".to_owned())?,
+            .map_err(|_| "SSM state initialization failed".to_owned())?
+            .with_config(config),
     );
     registry.register_native_with_parameter_inventory(
         ServiceName::new("ssm"),

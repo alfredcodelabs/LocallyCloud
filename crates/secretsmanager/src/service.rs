@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use locallycloud_state::StateDb;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -39,12 +41,9 @@ use crate::store::SecretStore;
 
 const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_SECRET_BYTES: usize = 65_536;
-#[cfg(not(test))]
-const KMS_WAIT_LIMIT: Duration = Duration::from_secs(2);
-#[cfg(test)]
-const KMS_WAIT_LIMIT: Duration = Duration::from_millis(100);
 
 pub(crate) struct SecretsManagerHandler {
+    config: crate::SecretsManagerConfig,
     registry: Weak<ServiceRegistry>,
     store: Arc<SecretStore>,
     persistence_failed: AtomicBool,
@@ -53,6 +52,7 @@ pub(crate) struct SecretsManagerHandler {
 impl SecretsManagerHandler {
     pub(crate) fn new(registry: Weak<ServiceRegistry>) -> Self {
         Self {
+            config: crate::SecretsManagerConfig::default(),
             registry,
             persistence_failed: AtomicBool::new(false),
             store: Arc::new(SecretStore::new()),
@@ -64,10 +64,16 @@ impl SecretsManagerHandler {
         state: Arc<StateDb>,
     ) -> Result<Self, SecretsError> {
         Ok(Self {
+            config: crate::SecretsManagerConfig::default(),
             registry,
             persistence_failed: AtomicBool::new(false),
             store: Arc::new(SecretStore::with_state(state)?),
         })
+    }
+
+    pub(crate) fn with_config(mut self, config: crate::SecretsManagerConfig) -> Self {
+        self.config = config;
+        self
     }
 
     async fn process(&self, request: &ServiceRequest) -> Result<Vec<u8>, SecretsError> {
@@ -275,7 +281,6 @@ impl SecretsManagerHandler {
     async fn encrypt_version(
         &self,
         request: &ServiceRequest,
-        _scope: &Scope,
         arn: &str,
         version_id: &str,
         value: PlainValue,
@@ -299,7 +304,7 @@ impl SecretsManagerHandler {
                 "kms:Encrypt",
                 kms_key_id.unwrap_or("alias/aws/secretsmanager"),
                 &context,
-                KMS_WAIT_LIMIT,
+                self.config.kms_timeout(),
             )
             .await
             .map_err(SecretsError::from_encrypt)?;
@@ -311,7 +316,7 @@ impl SecretsManagerHandler {
                     plaintext: KmsSensitiveBytes::new(bytes.into_vec()),
                     encryption_context: context,
                 },
-                KMS_WAIT_LIMIT,
+                self.config.kms_timeout(),
             )
             .await
             .map_err(SecretsError::from_encrypt)?;
@@ -331,7 +336,6 @@ impl SecretsManagerHandler {
     async fn decrypt_value(
         &self,
         request: &ServiceRequest,
-        _scope: &Scope,
         arn: &str,
         version_id: &str,
         key_arn: &str,
@@ -346,7 +350,7 @@ impl SecretsManagerHandler {
                 "kms:Decrypt",
                 key_arn,
                 &context,
-                KMS_WAIT_LIMIT,
+                self.config.kms_timeout(),
             )
             .await
             .map_err(SecretsError::from_decrypt)?;
@@ -358,7 +362,7 @@ impl SecretsManagerHandler {
                     ciphertext: KmsSensitiveBytes::new(ciphertext.into_vec()),
                     encryption_context: context,
                 },
-                KMS_WAIT_LIMIT,
+                self.config.kms_timeout(),
             )
             .await
             .map_err(SecretsError::from_decrypt)?;
@@ -725,7 +729,11 @@ mod kms_boundary_tests {
             "000000000000".into(),
         )));
         (
-            SecretsManagerHandler::new(Arc::downgrade(&registry)),
+            SecretsManagerHandler::new(Arc::downgrade(&registry)).with_config(
+                crate::SecretsManagerConfig {
+                    kms_timeout_ms: 100,
+                },
+            ),
             kms,
             registry,
         )

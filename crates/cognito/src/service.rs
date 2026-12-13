@@ -18,6 +18,8 @@ mod email;
 
 const MAX_BODY: usize = 128 * 1024;
 const TOKEN_LIFETIME: i64 = 3600;
+const AUTH_SESSION_LIFETIME: i64 = 3 * 60;
+const MAX_CHALLENGE_SESSIONS: usize = 10_000;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct PoolScope {
@@ -91,13 +93,11 @@ impl CognitoHandler {
         Self::default()
     }
 
+    #[cfg(test)]
     pub(crate) fn with_registry(
         registry: std::sync::Weak<locallycloud_core::registry::ServiceRegistry>,
     ) -> Self {
-        Self {
-            registry,
-            ..Self::new()
-        }
+        Self::with_registry_and_mailbox(registry, None)
     }
 
     pub(crate) fn with_registry_and_mailbox(
@@ -696,12 +696,12 @@ impl CognitoHandler {
                 sub: user.sub.clone(),
                 generation: user.password_generation.clone(),
                 admin,
-                expires: issued + 180,
+                expires: issued + AUTH_SESSION_LIFETIME,
             };
             pool.challenges
                 .retain(|_, session| session.expires > issued);
             // ponytail: bounded per-pool ephemeral sessions; no runtime state survives restart.
-            if pool.challenges.len() >= 10_000 {
+            if pool.challenges.len() >= MAX_CHALLENGE_SESSIONS {
                 return Err(CognitoError::Internal);
             }
             let session = opaque_token();

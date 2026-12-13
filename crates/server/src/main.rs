@@ -877,7 +877,9 @@ async fn main() {
         tracing::error!(%error, "failed to restore durable ALB state");
         std::process::exit(4);
     }
-    if let Err(error) = locallycloud_kms::register_with_state(&registry, state.clone()) {
+    if let Err(error) =
+        locallycloud_kms::register_with_state_and_config(&registry, state.clone(), startup.kms)
+    {
         tracing::error!(%error, "failed to register KMS");
         std::process::exit(4);
     }
@@ -898,11 +900,17 @@ async fn main() {
         })
         .await;
     }
-    if let Err(error) = locallycloud_ssm::register_with_state(&registry, state.clone()) {
+    if let Err(error) =
+        locallycloud_ssm::register_with_state_and_config(&registry, state.clone(), startup.ssm)
+    {
         tracing::error!(%error, "failed to register SSM");
         std::process::exit(4);
     }
-    if let Err(error) = locallycloud_secretsmanager::register_with_state(&registry, state.clone()) {
+    if let Err(error) = locallycloud_secretsmanager::register_with_state_and_config(
+        &registry,
+        state.clone(),
+        startup.secretsmanager,
+    ) {
         tracing::error!(%error, "failed to register Secrets Manager");
         std::process::exit(4);
     }
@@ -957,9 +965,11 @@ async fn main() {
         })
         .await
     };
-    if let Err(error) =
-        locallycloud_cloudwatch_monitoring::register_with_state(&registry, state.clone())
-    {
+    if let Err(error) = locallycloud_cloudwatch_monitoring::register_with_state_and_config(
+        &registry,
+        state.clone(),
+        startup.monitoring,
+    ) {
         tracing::error!(%error, "failed to initialize durable CloudWatch Monitoring");
         std::process::exit(4);
     }
