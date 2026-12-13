@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use tracing::error;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -13,7 +14,7 @@ use locallycloud_core::registry::ServiceRegistry;
 use crate::arn::EbArn;
 use crate::delivery::{self, DeliveryRequest};
 use crate::error::SchedulerError;
-use crate::model::{RetryPolicy, Schedule, ScheduleGroup};
+use crate::model::{RetryPolicy, Schedule, ScheduleGroup, ScheduleState};
 use crate::schedule::{self, Clock, ScheduleExpr};
 use crate::store::EbStore;
 
@@ -143,6 +144,13 @@ fn group(body: &Value) -> String {
         .filter(|value| !value.is_empty())
         .unwrap_or("default")
         .to_string()
+}
+
+fn schedule_state(body: &Value) -> Result<Option<ScheduleState>, SchedulerError> {
+    body.get("State")
+        .map(ScheduleState::deserialize)
+        .transpose()
+        .map_err(|_| SchedulerError::Validation("invalid State".into()))
 }
 
 fn parse_time(value: Option<&Value>) -> Result<Option<OffsetDateTime>, SchedulerError> {
@@ -316,13 +324,7 @@ impl SchedulerService {
             .map_err(SchedulerError::Validation)?;
         let window = flexible_window(body.get("FlexibleTimeWindow"))?;
         let target = validate_target(body.get("Target"))?;
-        let state_name = body
-            .get("State")
-            .and_then(Value::as_str)
-            .unwrap_or("ENABLED");
-        if !matches!(state_name, "ENABLED" | "DISABLED") {
-            return Err(SchedulerError::Validation("invalid State".into()));
-        }
+        let schedule_state = schedule_state(body)?.unwrap_or(ScheduleState::Enabled);
         let action = body
             .get("ActionAfterCompletion")
             .and_then(Value::as_str)
@@ -365,7 +367,7 @@ impl SchedulerService {
             flexible_window: window,
             start_date,
             end_date,
-            state: state_name.into(),
+            state: schedule_state,
             action_after_completion: action.into(),
             kms_key_arn: body
                 .get("KmsKeyArn")
@@ -425,13 +427,7 @@ impl SchedulerService {
             .map_err(SchedulerError::Validation)?;
         let window = flexible_window(body.get("FlexibleTimeWindow"))?;
         let target = validate_target(body.get("Target"))?;
-        let updated_state = body
-            .get("State")
-            .and_then(Value::as_str)
-            .unwrap_or("ENABLED");
-        if !matches!(updated_state, "ENABLED" | "DISABLED") {
-            return Err(SchedulerError::Validation("invalid State".into()));
-        }
+        let updated_state = schedule_state(body)?.unwrap_or(ScheduleState::Enabled);
         let action = body
             .get("ActionAfterCompletion")
             .and_then(Value::as_str)
@@ -458,7 +454,7 @@ impl SchedulerService {
         schedule.flexible_window = window;
         schedule.start_date = start_date;
         schedule.end_date = end_date;
-        schedule.state = updated_state.into();
+        schedule.state = updated_state;
         schedule.action_after_completion = action.into();
         schedule.kms_key_arn = body
             .get("KmsKeyArn")
@@ -504,6 +500,7 @@ impl SchedulerService {
     ) -> Result<Value, SchedulerError> {
         let group_filter = body.get("GroupName").and_then(Value::as_str);
         let prefix = body.get("NamePrefix").and_then(Value::as_str).unwrap_or("");
+        let state_filter = schedule_state(body)?;
         let scope = self.store.scope(account, region).await;
         let state = scope.read().await;
         let schedules: Vec<_> = state
@@ -512,6 +509,7 @@ impl SchedulerService {
             .filter(|schedule| {
                 group_filter.is_none_or(|group| group == schedule.group)
                     && schedule.name.starts_with(prefix)
+                    && state_filter.is_none_or(|state| state == schedule.state)
             })
             .map(schedule_summary)
             .collect();
@@ -759,7 +757,7 @@ impl SchedulerService {
             .store
             .pending_firings("scheduler", &schedule.arn)
             .is_ok_and(|rows| !rows.is_empty());
-        if schedule.state != "ENABLED" && !has_pending {
+        if schedule.state != ScheduleState::Enabled && !has_pending {
             return;
         }
         let Ok(expression) = schedule::parse(&schedule.expression, true) else {
@@ -807,7 +805,7 @@ impl SchedulerService {
                     tokio::time::sleep(store.config.pending_delivery_retry_interval()).await;
                     continue;
                 }
-                if item.state != "ENABLED" {
+                if item.state != ScheduleState::Enabled {
                     break;
                 }
                 let Some(mut due) =
@@ -846,7 +844,8 @@ impl SchedulerService {
                     .schedules
                     .get(&(item.group.clone(), item.name.clone()))
                     .filter(|current| {
-                        current.state == "ENABLED" && current.generation == item.generation
+                        current.state == ScheduleState::Enabled
+                            && current.generation == item.generation
                     })
                     .cloned();
                 let Some(current) = current else {
@@ -1167,7 +1166,7 @@ mod tests {
             flexible_window: json!({"Mode":"OFF"}),
             start_date: None,
             end_date: None,
-            state: "ENABLED".into(),
+            state: ScheduleState::Enabled,
             action_after_completion: "NONE".into(),
             kms_key_arn: None,
             target: base,
@@ -1217,7 +1216,7 @@ mod tests {
             flexible_window: json!({"Mode":"OFF"}),
             start_date: None,
             end_date: Some(OffsetDateTime::UNIX_EPOCH),
-            state: "ENABLED".into(),
+            state: ScheduleState::Enabled,
             action_after_completion: "DELETE".into(),
             kms_key_arn: None,
             target: json!({}),
@@ -1267,6 +1266,11 @@ mod tests {
         let schedule = store.scope("a", "r").await.read().await.schedules
             [&("default".into(), "job".into())]
             .clone();
+        let enabled = service
+            .dispatch("ListSchedules", None, "a", "r", &json!({"State":"ENABLED"}))
+            .await
+            .unwrap();
+        assert_eq!(enabled["Schedules"][0]["Name"], "job");
         let due_ns = 2_000_000_000_i64 * 1_000_000_000;
         store
             .enqueue_firing(
@@ -1284,6 +1288,28 @@ mod tests {
             .dispatch("UpdateSchedule", Some("job"), "a", "r", &disabled)
             .await
             .unwrap();
+        let enabled = service
+            .dispatch("ListSchedules", None, "a", "r", &json!({"State":"ENABLED"}))
+            .await
+            .unwrap();
+        assert_eq!(enabled["Schedules"], json!([]));
+        let disabled_page = service
+            .dispatch(
+                "ListSchedules",
+                None,
+                "a",
+                "r",
+                &json!({"State":"DISABLED"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled_page["Schedules"][0]["Name"], "job");
+        assert!(matches!(
+            service
+                .dispatch("ListSchedules", None, "a", "r", &json!({"State":"RUNNING"}))
+                .await,
+            Err(SchedulerError::Validation(_))
+        ));
         assert!(service
             .dispatch("GetSchedule", Some("job"), "a", "r", &json!({}))
             .await

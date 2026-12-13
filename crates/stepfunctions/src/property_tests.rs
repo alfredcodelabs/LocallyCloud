@@ -719,11 +719,13 @@ proptest! {
             assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
             for index in 0..state_count {
                 let name = format!("State{index}");
-                for event_type in ["PassStateEntered", "PassStateExited"] {
+                for (event_type, path) in [
+                    ("PassStateEntered", "/stateEnteredEventDetails/name"),
+                    ("PassStateExited", "/stateExitedEventDetails/name"),
+                ] {
                     assert!(events.iter().any(|event| {
                         event["type"] == event_type
-                            && event.pointer(&format!("/passState{}EventDetails/name", if event_type.ends_with("Entered") { "Entered" } else { "Exited" }))
-                                == Some(&Value::String(name.clone()))
+                            && event.pointer(path).and_then(Value::as_str) == Some(name.as_str())
                     }), "missing {event_type} for {name}: {events:?}");
                 }
             }

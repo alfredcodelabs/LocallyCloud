@@ -132,6 +132,13 @@ pub struct ScheduleGroup {
     pub tags: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ScheduleState {
+    Enabled,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Schedule {
     pub name: String,
@@ -144,7 +151,7 @@ pub struct Schedule {
     pub flexible_window: Value,
     pub start_date: Option<OffsetDateTime>,
     pub end_date: Option<OffsetDateTime>,
-    pub state: String,
+    pub state: ScheduleState,
     pub action_after_completion: String,
     pub kms_key_arn: Option<String>,
     pub target: Value,

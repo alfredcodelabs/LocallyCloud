@@ -3,6 +3,8 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
+use crate::model::ScheduleState;
+
 impl EbStore {
     pub fn with_state(state: Arc<StateDb>) -> Result<Self, String> {
         Self::with_state_and_crypto(state, ConnectionCrypto::from_env()?)
@@ -335,7 +337,7 @@ impl EbStore {
         let cursors: Vec<_> = guard
             .schedules
             .values()
-            .filter(|item| item.state == "ENABLED")
+            .filter(|item| item.state == ScheduleState::Enabled)
             .map(|item| {
                 let initial = if item.expression.starts_with("at(") {
                     now - time::Duration::nanoseconds(1)

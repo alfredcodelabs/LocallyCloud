@@ -1812,6 +1812,12 @@ fn history_page<T>(history: &[T], offset: usize, maximum: usize, reverse: bool) 
 }
 
 fn history_details_key(event_type: &str) -> String {
+    // State kinds share the same detail members in the HistoryEvent wire shape.
+    let event_type = match event_type.rsplit_once("State") {
+        Some((_, "Entered")) => "StateEntered",
+        Some((_, "Exited")) => "StateExited",
+        _ => event_type,
+    };
     let mut characters = event_type.chars();
     match characters.next() {
         Some(first) => format!(

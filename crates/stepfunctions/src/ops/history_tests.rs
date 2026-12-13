@@ -75,7 +75,7 @@ async fn history_pages_preserve_order_tokens_details_and_scope() {
                     assert_eq!(event["timestamp"].as_f64(), Some(1.125));
                     let id = event["id"].as_u64().unwrap();
                     ids.push(id);
-                    let details = &event["passStateExitedEventDetails"];
+                    let details = &event["stateExitedEventDetails"];
                     assert_eq!(details["name"], "state");
                     if include {
                         assert_eq!(details["output"], json!({"id":id}).to_string());

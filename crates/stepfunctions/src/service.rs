@@ -1736,6 +1736,14 @@ mod tests {
         )
         .await;
         let events = history["events"].as_array().unwrap();
+        // HistoryEvent shares these wire members across all ASL state kinds.
+        for (kind, member) in [
+            ("TaskStateEntered", "stateEnteredEventDetails"),
+            ("TaskStateExited", "stateExitedEventDetails"),
+        ] {
+            let event = events.iter().find(|event| event["type"] == kind).unwrap();
+            assert_eq!(event[member]["name"], "Send");
+        }
         let ids: std::collections::HashSet<u64> = events
             .iter()
             .filter_map(|event| event["id"].as_u64())

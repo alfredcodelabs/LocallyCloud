@@ -851,31 +851,43 @@ impl EventsService {
         body: &Value,
     ) -> Result<Value, EventsError> {
         let arn = required(body, "TargetArn")?;
-        let bus_filter = optional(body, "EventBusName");
+        let selector = body
+            .get("EventBusName")
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    EventsError::Validation("EventBusName must identify an event bus".into())
+                })
+            })
+            .transpose()?
+            .unwrap_or("default");
+        let bus = EbArn::event_bus(selector, ctx.account, ctx.region)?;
+        let EbArn::EventBus {
+            account,
+            region,
+            name,
+        } = bus
+        else {
+            return Err(EventsError::Internal("Expected an event bus".into()));
+        };
+        let not_found =
+            || EventsError::ResourceNotFound(format!("Event bus {name} does not exist"));
+        if account != ctx.account || region != ctx.region {
+            return Err(not_found());
+        }
         let scope = self.store.scope(ctx.account, ctx.region).await;
         let state = scope.read().await;
-        let mut names: Vec<_> = state
-            .buses
-            .iter()
-            .filter(|(name, _)| bus_filter.as_ref().is_none_or(|filter| filter == *name))
-            .flat_map(|(_, bus)| bus.rules.values())
+        let bus = state.buses.get(&name).ok_or_else(not_found)?;
+        let managed = self
+            .store
+            .endpoints
+            .managed_rules(ctx.account, ctx.region, &name)?;
+        let mut names: Vec<_> = bus
+            .rules
+            .values()
+            .chain(&managed)
             .filter(|rule| rule.targets.iter().any(|target| target.arn == arn))
             .map(|rule| Value::String(rule.name.clone()))
             .collect();
-        for name in state
-            .buses
-            .keys()
-            .filter(|name| bus_filter.as_ref().is_none_or(|filter| filter == *name))
-        {
-            names.extend(
-                self.store
-                    .endpoints
-                    .managed_rules(ctx.account, ctx.region, name)?
-                    .into_iter()
-                    .filter(|rule| rule.targets.iter().any(|target| target.arn == arn))
-                    .map(|rule| json!(rule.name)),
-            );
-        }
         names.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
         paginated_response(body, "RuleNames", names, "Limit")
     }
@@ -4369,6 +4381,77 @@ mod tests {
             Arc::new(FixedClock(now)),
             Arc::new(crate::http_client::CurlHttpClient::default()),
         )
+    }
+
+    #[tokio::test]
+    async fn target_rules_are_listed_only_for_the_selected_event_bus() {
+        let service = test_service(OffsetDateTime::now_utc());
+        let ctx = RequestContext {
+            account: "111111111111",
+            region: "us-east-1",
+            request_id: "list-target-rules",
+        };
+        let target = "arn:aws:sqs:us-east-1:111111111111:orders";
+        let custom = service
+            .dispatch("CreateEventBus", &ctx, &json!({"Name":"custom"}))
+            .await
+            .unwrap();
+        for (bus, rule) in [("default", "default-rule"), ("custom", "custom-rule")] {
+            service
+                .dispatch(
+                    "PutRule",
+                    &ctx,
+                    &json!({
+                        "EventBusName":bus, "Name":rule, "EventPattern":"{\"source\":[\"orders\"]}"
+                    }),
+                )
+                .await
+                .unwrap();
+            service
+                .dispatch(
+                    "PutTargets",
+                    &ctx,
+                    &json!({
+                        "EventBusName":bus, "Rule":rule, "Targets":[{"Id":"queue", "Arn":target}]
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        for (selector, expected) in [
+            (json!({"TargetArn":target}), "default-rule"),
+            (
+                json!({"TargetArn":target,"EventBusName":"custom"}),
+                "custom-rule",
+            ),
+            (
+                json!({"TargetArn":target,"EventBusName":custom["EventBusArn"]}),
+                "custom-rule",
+            ),
+        ] {
+            let page = service
+                .dispatch("ListRuleNamesByTarget", &ctx, &selector)
+                .await
+                .unwrap();
+            assert_eq!(page["RuleNames"], json!([expected]));
+        }
+        for bus in [
+            "missing",
+            "arn:aws:events:us-east-1:222222222222:event-bus/custom",
+        ] {
+            assert!(matches!(
+                service
+                    .dispatch(
+                        "ListRuleNamesByTarget",
+                        &ctx,
+                        &json!({
+                            "TargetArn": target, "EventBusName":bus
+                        })
+                    )
+                    .await,
+                Err(EventsError::ResourceNotFound(_))
+            ));
+        }
     }
 
     #[tokio::test]

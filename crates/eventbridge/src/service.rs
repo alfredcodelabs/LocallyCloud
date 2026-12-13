@@ -378,7 +378,7 @@ fn merge_query(body: &mut Value, query: Option<&str>, protocol: RestQuery) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode_query(key);
         let member = match (protocol, key.as_str()) {
-            (RestQuery::Scheduler, "MaxResults" | "NamePrefix" | "NextToken")
+            (RestQuery::Scheduler, "MaxResults" | "NamePrefix" | "NextToken" | "State")
             | (
                 RestQuery::ListPipes,
                 PIPE_LIST_LIMIT | "NamePrefix" | "NextToken" | "CurrentState" | "DesiredState"
@@ -495,12 +495,12 @@ mod query_tests {
         let mut body = json!({});
         merge_query(
             &mut body,
-            Some("MaxResults=1&NamePrefix=job&NextToken=2&ScheduleGroup=work"),
+            Some("MaxResults=1&NamePrefix=job&NextToken=2&ScheduleGroup=work&State=DISABLED"),
             RestQuery::Scheduler,
         );
         assert_eq!(
             body,
-            json!({"MaxResults": 1, "NamePrefix": "job", "NextToken": "2", "GroupName": "work"})
+            json!({"MaxResults": 1, "NamePrefix": "job", "NextToken": "2", "GroupName": "work", "State": "DISABLED"})
         );
         let mut body = json!({});
         merge_query(&mut body, Some("maxResults=invalid"), RestQuery::Scheduler);
