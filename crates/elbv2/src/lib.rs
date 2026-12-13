@@ -1515,59 +1515,56 @@ impl Elbv2Handler {
             &["Action", "Version", "Marker", "PageSize", "LoadBalancerArn"],
             &["Names.member", "TargetGroupArns.member"],
         )?;
-        if q.get("LoadBalancerArn").is_some() {
-            return Err(Error::invalid("Load balancer filtering is unavailable"));
-        }
+        let load_balancer = q.get("LoadBalancerArn");
         let names = q.list("Names.member")?;
         let arns = q.list("TargetGroupArns.member")?;
         if !names.is_empty() && !arns.is_empty() {
             return Err(Error::invalid("Specify names or ARNs, not both"));
         }
-        let size = match q.get("PageSize") {
-            Some(s) => {
-                let n = s
-                    .parse::<usize>()
-                    .map_err(|_| Error::invalid("Invalid PageSize"))?;
-                if !(1..=400).contains(&n) {
-                    return Err(Error::invalid("Invalid PageSize"));
-                }
-                n
-            }
-            None => 400,
-        };
-        let marker = match q.get("Marker") {
-            Some(s) => s
-                .strip_prefix("tg:")
-                .and_then(|x| x.parse::<usize>().ok())
-                .ok_or_else(|| Error::invalid("Invalid marker"))?,
-            None => 0,
-        };
+        if load_balancer.is_some() && (!names.is_empty() || !arns.is_empty()) {
+            return Err(Error::invalid("Specify only one target group filter"));
+        }
+        let size = page_size(q)?;
+        let marker = page_marker(q, "tg:")?;
+        let scope = (req.account_id.clone(), req.region.clone());
         let state = self.groups.lock().map_err(|_| Error::internal())?;
-        let groups = state.get(&(req.account_id.clone(), req.region.clone()));
-        let all: Vec<&TargetGroup> = groups.into_iter().flat_map(|g| g.values()).collect();
-        let selected: Vec<&TargetGroup> = if !names.is_empty() {
-            let mut selected = Vec::new();
-            for name in names {
-                let group = groups
-                    .and_then(|g| g.get(&name))
-                    .ok_or_else(Error::not_found)?;
-                selected.push(group);
-            }
-            selected
-        } else if !arns.is_empty() {
-            let mut selected = Vec::new();
-            for arn in arns {
-                let group = all
-                    .iter()
-                    .copied()
-                    .find(|g| g.arn == arn)
-                    .ok_or_else(Error::not_found)?;
-                selected.push(group);
-            }
-            selected
-        } else {
-            all
-        };
+        let groups = state.get(&scope);
+        let all = groups.into_iter().flat_map(|g| g.values());
+        let selected: Vec<&TargetGroup> =
+            if let Some(arn) = load_balancer {
+                let albs = self.albs.lock().map_err(|_| Error::internal())?;
+                if !albs.load_balancers.get(&scope).is_some_and(|items| {
+                    items.values().any(|load_balancer| load_balancer.arn == arn)
+                }) {
+                    return Err(Error::new(
+                        "LoadBalancerNotFound",
+                        "Load balancer not found",
+                    ));
+                }
+                all.filter(|group| group.associated_lb.as_deref() == Some(arn))
+                    .collect()
+            } else if !names.is_empty() {
+                let mut selected = Vec::new();
+                for name in names {
+                    let group = groups
+                        .and_then(|g| g.get(&name))
+                        .ok_or_else(Error::not_found)?;
+                    selected.push(group);
+                }
+                selected
+            } else if !arns.is_empty() {
+                let mut selected = Vec::new();
+                for arn in arns {
+                    let group = all
+                        .clone()
+                        .find(|g| g.arn == arn)
+                        .ok_or_else(Error::not_found)?;
+                    selected.push(group);
+                }
+                selected
+            } else {
+                all.collect()
+            };
         if marker > selected.len() {
             return Err(Error::invalid("Invalid marker"));
         }
@@ -2963,8 +2960,17 @@ mod tests {
             .next()
             .unwrap();
         let create_listener = format!("Action=CreateListener&Version=2015-12-01&LoadBalancerArn={lb_arn}&Protocol=HTTP&Port={listener_port}&DefaultActions.member.1.Type=forward&DefaultActions.member.1.TargetGroupArn={tg_arn}");
+        let describe_groups = format!(
+            "Action=DescribeTargetGroups&Version=2015-12-01&LoadBalancerArn={lb_arn}&PageSize=1"
+        );
+        let (status, groups) = run(&handler, &describe_groups, "111111111111", "us-east-1").await;
+        assert_eq!(status, 200, "{groups}");
+        assert!(!groups.contains("<TargetGroupArn>"), "{groups}");
         let (status, created) = run(&handler, &create_listener, "111111111111", "us-east-1").await;
         assert_eq!(status, 200, "{created}");
+        let (status, groups) = run(&handler, &describe_groups, "111111111111", "us-east-1").await;
+        assert_eq!(status, 200, "{groups}");
+        assert!(groups.contains(&format!("<TargetGroupArn>{tg_arn}</TargetGroupArn>")));
         let listener_arn = created
             .split("<ListenerArn>")
             .nth(1)
@@ -3055,6 +3061,9 @@ mod tests {
                 .0,
             200
         );
+        let (status, groups) = run(&handler, &describe_groups, "111111111111", "us-east-1").await;
+        assert_eq!(status, 400, "{groups}");
+        assert!(groups.contains("<Code>LoadBalancerNotFound</Code>"));
         backend_task.await.unwrap();
     }
 

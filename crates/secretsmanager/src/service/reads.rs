@@ -87,10 +87,10 @@ impl SecretsManagerHandler {
         scope: &Scope,
         request: &ServiceRequest,
     ) -> Result<Vec<u8>, SecretsError> {
+        const OPERATION: &str = "ListSecretVersionIds";
         let max = validate_max_results(input.max_results)?;
         let include_deprecated = input.include_deprecated.unwrap_or(false);
-        let slot =
-            self.resolve_and_authorize(scope, &input.secret_id, request, "ListSecretVersionIds")?;
+        let slot = self.resolve_and_authorize(scope, &input.secret_id, request, OPERATION)?;
         let guard = lock(&slot)?;
         let record = active_record(&guard)?;
         let ids: Vec<String> = record
@@ -102,7 +102,7 @@ impl SecretsManagerHandler {
         let query = format!("{}:{include_deprecated}:{max}", record.arn);
         let page = self.store.paginate(
             scope,
-            "ListSecretVersionIds",
+            OPERATION,
             query,
             ids,
             max,
@@ -117,7 +117,7 @@ impl SecretsManagerHandler {
                     "VersionId": version.id,
                     "VersionStages": version.stages,
                     "CreatedDate": version.created_date,
-                    "KmsKeyIds": [version.key_arn.clone()]
+                    "KmsKeyIds": [version.key_arn]
                 })
             })
             .collect();
@@ -127,10 +127,7 @@ impl SecretsManagerHandler {
             "Versions": versions
         });
         if let Some(next_token) = page.next_token {
-            response
-                .as_object_mut()
-                .ok_or(SecretsError::Internal)?
-                .insert("NextToken".to_owned(), next_token.into());
+            response["NextToken"] = next_token.into();
         }
         serialize(response)
     }

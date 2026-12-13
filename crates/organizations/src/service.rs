@@ -673,7 +673,8 @@ impl OrganizationsHandler {
         };
         validate_page(&input)?;
         self.authorization(request, operation, "*")?;
-        let scope = if operation == Operation::ListHandshakesForOrganization {
+        let organization_listing = operation == Operation::ListHandshakesForOrganization;
+        let scope = if organization_listing {
             self.store
                 .state
                 .read()
@@ -686,7 +687,7 @@ impl OrganizationsHandler {
         };
         let page = self.page_input(request, operation, &scope, input)?;
         let state = self.store.state.read().map_err(|_| Error::Internal)?;
-        let index = if operation == Operation::ListHandshakesForOrganization {
+        let index = if organization_listing {
             state.handshakes_by_org.get(&scope)
         } else {
             state.handshakes_by_account.get(&scope)
@@ -705,6 +706,7 @@ impl OrganizationsHandler {
             })
             .take(page.max + 1)
             .collect();
+        drop(state);
         self.page_output(request, operation, &scope, "Handshakes", page, values)
             .map(Some)
     }

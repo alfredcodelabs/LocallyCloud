@@ -26,6 +26,7 @@ const MAX_RESOURCES: usize = 1000;
 const MAX_RULES: usize = 100;
 const MAX_LIST_RESULTS: u64 = 100;
 const MAX_ADDRESSES: usize = 10_000;
+const MAX_BYTE_MATCH_SEARCH_BYTES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WafDecision {
@@ -1104,12 +1105,12 @@ fn parse_rules(value: Option<&Value>) -> Result<Vec<Rule>, WafError> {
                 "VisibilityConfig",
             ],
         )?;
-        let name = name(rule)?.to_string();
+        let name = name(rule)?;
         let priority = rule
             .get("Priority")
             .and_then(Value::as_u64)
             .ok_or_else(WafError::invalid)?;
-        if !names.insert(name.clone()) || !priorities.insert(priority) {
+        if !names.insert(name) || !priorities.insert(priority) {
             return Err(WafError::invalid());
         }
         let action = action(rule.get("Action"))?;
@@ -1152,7 +1153,7 @@ fn parse_statement(value: Option<&Value>) -> Result<Statement, WafError> {
         let search = base64::engine::general_purpose::STANDARD
             .decode(search)
             .map_err(|_| WafError::invalid())?;
-        if search.is_empty() || search.len() > 200 {
+        if search.is_empty() || search.len() > MAX_BYTE_MATCH_SEARCH_BYTES {
             return Err(WafError::invalid());
         }
         let field = spec
@@ -1187,7 +1188,11 @@ fn parse_statement(value: Option<&Value>) -> Result<Statement, WafError> {
             .get("TextTransformations")
             .and_then(Value::as_array)
             .ok_or_else(WafError::invalid)?;
-        if transforms.len() != 1 || transforms[0] != json!({"Priority":0,"Type":"NONE"}) {
+        if !matches!(transforms.as_slice(), [transform] if
+            transform.as_object().is_some_and(|fields| fields.len() == 2)
+            && transform.get("Priority").and_then(Value::as_u64) == Some(0)
+            && transform.get("Type").and_then(Value::as_str) == Some("NONE"))
+        {
             return Err(WafError::unsupported());
         }
         let position = match string(spec, "PositionalConstraint")? {

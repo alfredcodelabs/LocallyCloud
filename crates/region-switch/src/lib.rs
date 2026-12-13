@@ -20,6 +20,7 @@ use uuid::Uuid;
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 const MAX_LIST_PLANS: u64 = 100;
 const MAX_PLAN_CURSOR_BYTES: usize = 4096;
+const MAX_EXECUTION_TOKEN_BYTES: usize = 128;
 
 /// Implement with ARC's real data-plane operations, preserving its safety rules.
 pub trait RoutingControls: Send + Sync {
@@ -76,6 +77,29 @@ struct State {
     plans: BTreeMap<String, Plan>,
     executions: BTreeMap<(String, String), Execution>,
     tokens: BTreeMap<(String, String), String>,
+}
+
+impl State {
+    fn execution_retry(
+        &self,
+        arn: &str,
+        token: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Value>, Error> {
+        let Some(id) = self.tokens.get(&(arn.to_owned(), token.to_owned())) else {
+            return Ok(None);
+        };
+        let previous = self
+            .executions
+            .get(&(arn.to_owned(), id.clone()))
+            .ok_or_else(Error::internal)?;
+        if previous.fingerprint != fingerprint {
+            return Err(Error::conflict(
+                "clientToken already used with different parameters",
+            ));
+        }
+        Ok(Some(previous.response.clone()))
+    }
 }
 
 pub struct RegionSwitchHandler {
@@ -474,7 +498,9 @@ impl RegionSwitchHandler {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 if token.as_ref().is_some_and(|t| {
-                    t.is_empty() || t.len() > 128 || !t.bytes().all(|b| (33..=126).contains(&b))
+                    t.is_empty()
+                        || t.len() > MAX_EXECUTION_TOKEN_BYTES
+                        || !t.bytes().all(|b| (33..=126).contains(&b))
                 }) {
                     return Err(Error::invalid("Invalid clientToken"));
                 }
@@ -483,14 +509,8 @@ impl RegionSwitchHandler {
                 let fingerprint = fingerprint.to_string();
                 if let Some(token) = &token {
                     let state = self.state.lock().await;
-                    if let Some(id) = state.tokens.get(&(arn.clone(), token.clone())) {
-                        let previous = &state.executions[&(arn.clone(), id.clone())];
-                        if previous.fingerprint != fingerprint {
-                            return Err(Error::conflict(
-                                "clientToken already used with different parameters",
-                            ));
-                        }
-                        return Ok(previous.response.clone());
+                    if let Some(response) = state.execution_retry(&arn, token, &fingerprint)? {
+                        return Ok(response);
                     }
                 }
                 for control in plan.controls.values() {
@@ -514,14 +534,8 @@ impl RegionSwitchHandler {
                 tokio::task::spawn_blocking(move || {
 
                 if let Some(token) = &token {
-                    if let Some(id) = state.tokens.get(&(arn.clone(), token.clone())) {
-                        let previous = &state.executions[&(arn.clone(), id.clone())];
-                        if previous.fingerprint != fingerprint {
-                            return Err(Error::conflict(
-                                "clientToken already used with different parameters",
-                            ));
-                        }
-                        return Ok(previous.response.clone());
+                    if let Some(response) = state.execution_retry(&arn, token, &fingerprint)? {
+                        return Ok(response);
                     }
                 }
                 let destination = if action == "activate" {

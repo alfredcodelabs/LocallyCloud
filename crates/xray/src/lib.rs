@@ -454,6 +454,9 @@ impl XrayHandler {
                 }) {
                     continue;
                 }
+                if matches.len() == MAX_SUMMARY_RESULTS {
+                    return Err(ApiError::InvalidRequest);
+                }
                 let first = segments
                     .values()
                     .map(|s| s.start)
@@ -488,9 +491,6 @@ impl XrayHandler {
                 }
                 matches.push((trace_time as u64, id.clone(), summary));
             }
-        }
-        if matches.len() > MAX_SUMMARY_RESULTS {
-            return Err(ApiError::InvalidRequest);
         }
         matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         Ok(json!({

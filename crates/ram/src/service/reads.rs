@@ -11,11 +11,12 @@ impl RamHandler {
     ) -> Result<Value, RamError> {
         let input: protocol::GetShares = decode(body)?;
         validate_share_filters(&input.resource_share_arns)?;
-        if let Some(arn) = &input.permission_arn {
-            permission(arn, input.permission_version)?;
-        }
-        if input.permission_arn.is_none() && input.permission_version.is_some() {
-            return Err(RamError::InvalidParameter);
+        match (input.permission_arn.as_deref(), input.permission_version) {
+            (Some(arn), version) => {
+                permission(arn, version)?;
+            }
+            (None, Some(_)) => return Err(RamError::InvalidParameter),
+            (None, None) => {}
         }
         if input.tag_filters.len() > MAX_TAGS {
             return Err(RamError::TagLimit);
@@ -60,9 +61,9 @@ impl RamHandler {
             {
                 continue;
             }
-            if input.tag_filters.iter().any(|filter| {
-                share.tags.get(&filter.tag_key).is_none_or(|value| {
-                    !filter.tag_values.is_empty() && !filter.tag_values.contains(value)
+            if !input.tag_filters.iter().all(|filter| {
+                share.tags.get(&filter.tag_key).is_some_and(|value| {
+                    filter.tag_values.is_empty() || filter.tag_values.contains(value)
                 })
             }) {
                 continue;
