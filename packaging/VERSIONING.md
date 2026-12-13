@@ -49,6 +49,39 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.1.8 release
+
+Proposed tag `v0.1.8`, packaging revision 1.
+
+- EventBridge Global Endpoints and S3 Multi-Region Access Points add native
+  control and data paths for supported operations. S3 also routes global
+  bucket requests to their home region.
+- CloudFormation adds SNS topic policies and extends updates for DynamoDB
+  GlobalTable streams, CloudWatch Logs subscription filters and Firehose
+  Extended S3 prefixes. Pipe creation and replacement preserve existing
+  pipes when a name conflicts. See the [resource update matrix](../docs/SERVICES.md#resource-update-matrix).
+- Athena reads supported Hive Parquet tables and can write Parquet to S3
+  with `UNLOAD`. Configured DuckDB supports bounded CTE and window queries.
+  See [Athena and DuckDB](../docs/SERVICES.md#athena-and-duckdb).
+- Step Functions improves JSONata matching, execution history timestamps and
+  CloudWatch SDK integrations. EventBridge, Route 53, DynamoDB Streams and
+  load balancer listings improve filtering or pagination.
+- Service settings are resolved during startup. Review the
+  [configuration reference](../docs/SETUP.md#configuration) if you override
+  service limits or timeouts.
+
+Back up state and keep the original master key before upgrading. See
+[state backup guidance](../docs/FAQ.md#will-my-resources-survive-a-restart)
+and [service limits](../docs/SERVICES.md).
+
+The local Arch x86_64 candidate passed Rust 1.95 formatting and Clippy, with
+2,821 workspace tests passed and five ignored. The optimized binary passed the
+upgrade from the published 0.1.7 package, rootless Lambda delivery to S3, and
+restart. The extracted Arch package passed its startup check. Rust dependency
+audits passed, with the existing `chrono` and `unsafe-libyaml` maintenance warnings.
+Complete the release-diff security review, the final-commit CI matrix, and the
+Ubuntu 24.04 or WSL 2 checks before tagging.
+
 ## 0.1.7 release
 
 Proposed tag: `v0.1.7`; packaging revision: 1.

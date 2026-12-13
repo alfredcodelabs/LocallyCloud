@@ -19,6 +19,11 @@
 | 🔎 Infrastructure and observability | CloudFormation, Organizations, Resource Access Manager (RAM), CloudWatch Logs and Metrics, CloudTrail, X-Ray |
 | 🔄 Recovery | ARC configuration and routing controls, manual Region Switch |
 
+Services without a native handler use the optional fallback backend. If it cannot
+be reached or is marked unhealthy, requests return protocol-shaped
+`UnsupportedOperation` errors. A responding fallback still handles proxied requests;
+its presence does not imply native support, including for OAM.
+
 Example workflows include S3 → Lambda → SQS, EventBridge → Step Functions → DynamoDB, and Kinesis → Firehose → S3. DynamoDB Global Tables MREC supports eventual replication; ARC can manually change a local Route 53 DNS target.
 
 ## Tool compatibility
@@ -30,13 +35,15 @@ Use LocallyCloud's endpoint with existing AWS tools. Compatibility is limited to
 | AWS CLI and SDKs | AWS wire protocols for implemented operations. |
 | Terraform with the AWS provider | AWS provider 6.x: `apply`, `plan` with no changes, restart, and `destroy` for S3 buckets, SQS queues, SNS topics, DynamoDB tables, IAM roles, Lambda functions, KMS keys, SSM parameters, Secrets Manager secrets, CloudWatch log groups, EventBridge rules, HTTP APIs, Kinesis streams, and ECS clusters, plus specific integration workflows. |
 | Serverless Framework with `serverless-localstack` | Specific integration workflows pointing at the local endpoint. |
-| AWS SAM CLI 1.166.2 | `sam deploy` for HTTP API → Lambda ZIP → DynamoDB SimpleTable, including creation, deployment without changes, updates, and cleanup. |
+| AWS SAM CLI 1.175.0 | ZIP deployments with HTTP API and SimpleTable; prebuilt ECR image deployments, code/configuration updates, no-change deploys, invocation, restart and cleanup. |
 
-CloudFormation also supports the bounded ECS service → internal HTTP ALB lifecycle, including desired-count updates and recovery after restart. This does not establish Terraform ECS service compatibility.
+CloudFormation also supports the bounded ECS service → internal HTTP ALB
+lifecycle, including desired-count updates and recovery after restart.
 
-The SAM workflow supports explicit/implicit roles, S3-packaged `CodeUri`, HttpApi
-events and supported `Globals.Function` defaults. Unsupported properties and resource
-types are rejected; nonempty `Globals.HttpApi` settings are not supported.
+The SAM workflow supports explicit/implicit roles, S3-packaged `CodeUri`, prebuilt
+ECR `ImageUri` with literal `PackageType: Image`, HttpApi events and supported
+`Globals.Function` defaults. Use an empty `Globals.HttpApi` section or omit it.
+See [image function setup](LAMBDA.md#container-image-functions).
 
 Some `LOCALSTACK_*` configuration aliases and `/_localstack/health` are accepted. Other LocalStack plugins may require APIs that LocallyCloud does not implement.
 
@@ -210,7 +217,7 @@ bus in another account in the same region, using a sending role and the receiver
 policy. Receiver storage and rule selection use the destination scope; the event's
 original account and envelope are retained. A forwarded event cannot reach a third
 bus. Permission changes do not revive a delivery after terminal retry/DLQ handling.
-Cross-region forwarding and bus-target input transformations remain unsupported;
+Cross-region rule forwarding and bus-target input transformations remain unsupported;
 cross-account bus targets require a role and reject transformations. A non-string
 `EventBusName` still falls back to the default bus; use a string selector.
 
@@ -218,7 +225,90 @@ API destinations do not follow redirects, including OAuth token endpoint redirec
 Destination requests time out after five seconds. Delivery retries `401`, `407`,
 `409`, `429` and `5xx`; other `3xx` and `4xx` responses are terminal.
 
+### EventBridge global endpoints
+
+The [AWS global endpoint contract](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-global-endpoints.html)
+uses paired buses, health checks and managed replication rules.
+
+`CreateEndpoint`, `DescribeEndpoint`, `UpdateEndpoint`, `ListEndpoints` and
+`DeleteEndpoint` manage persisted Classic endpoints. Both buses must exist in the
+same account, have the same name, and belong to the primary and secondary Regions.
+`PutEvents.EndpointId` selects the endpoint; an unknown ID fails without publishing
+to the default bus. Strict IAM authorizes the selected destination and requires
+`iam:PassRole` when assigning the replication role.
+
+Native failover reads a Route 53 `RECOVERY_CONTROL` health check backed by an ARC
+routing control. Changes take effect on the next request, without AWS propagation
+latency. Replication uses the durable event outbox and the configured role; both
+Regions receive the original event ID, Region and endpoint ARN. This does not add
+arbitrary cross-region rule targets or `event-busv2` support. Managed rules in each
+configured bus replicate custom events, including those published directly to a
+regional bus. `ListRules`, `DescribeRule` and `ListTargetsByRule` expose the same
+rules used by delivery. The replication role receives the generated source rule
+ARN in its trust context. Manage these rules through the endpoint that owns them.
+
+Endpoint metadata, ARC topology and routing-control states, and Route 53 health
+checks survive restart with the same state database. If the health check is
+unavailable, publication through the endpoint fails. Native endpoint inventory
+is capped at 1,000 per account as a local safeguard.
+
+### S3 global endpoints and MRAP
+
+`CreateBucket` honors `LocationConstraint`. Bucket responses include
+`x-amz-bucket-region`; wrong-region requests to `s3.amazonaws.com` in path style or
+a regional AWS hostname return `301 PermanentRedirect` before mutation. The legacy
+virtual hostname models stable routing. DNS propagation delays, temporary `307`
+redirects and region-launch-specific legacy DNS restrictions are not simulated.
+A custom emulator endpoint continues to reach buckets through one address.
+
+[S3 Control](https://docs.aws.amazon.com/AmazonS3/latest/API/API_control_CreateMultiRegionAccessPoint.html)
+supports Multi-Region Access Point create/get/list/delete, operation
+status, policy get/put/status, and active/passive routes. MRAP records, operation
+tokens and routes survive restart. Async status reflects the committed result,
+including failed operations. A repeated client token returns its original operation;
+reusing it with different parameters fails. Native safeguards retain at most 100
+points and 10,000 operation records per account; capacity rejection uses `SlowDown`.
+
+The standard `{alias}.accesspoint.s3-global.amazonaws.com` hostname routes object
+operations to the first active Region in lexical order. Routing does not replicate
+objects. Native MRAP creation currently requires buckets owned by the same account.
+MRAP CopyObject and bucket configuration through the access point are unsupported.
+In strict mode, MRAP and selected-bucket policies both apply; caller identity is
+retained for KMS. Conditional wildcard public policies, `NotPrincipal` allow
+grants and `NotResource` are explicitly unsupported by the native policy classifier.
+
+EventBridge global endpoints and MRAP accept header-based SigV4a, including signed
+region sets and session credentials. SigV4a presigned URLs remain unsupported.
+Automatic TLS covers existing native global endpoint names, `s3.amazonaws.com`,
+existing legacy virtual bucket names, and S3 Control's account-prefixed `localhost`.
+Configure the client's DNS or a local CONNECT proxy to route the standard global
+hostnames to the emulator, and trust its [local CA](SETUP.md). AWS SDK endpoint
+overrides do not replace MRAP's global hostname. No system DNS or trust-store
+changes are automatic.
+
+CloudFormation supports `AWS::Events::Endpoint`, `AWS::S3::MultiRegionAccessPoint`
+and `AWS::S3::MultiRegionAccessPointPolicy`. MRAP `Ref` returns its name and
+`GetAtt Alias` returns the data-plane alias; EventBridge `GetAtt EndpointId`
+returns the ID for `PutEvents`. Deleting an MRAP policy restores an owner-account
+policy, following the resource's AWS deletion contract. The policy resource exposes
+`GetAtt PolicyStatus.IsPublic` from the committed native policy status.
+
+### Step Functions execution and SDK integrations
+
+`GetExecutionHistory` returns event timestamps in epoch seconds, including
+fractional seconds. When JSONata `$match` finds no match, it yields an empty
+sequence. `$exists` returns `false` and `$count` returns `0` for that result.
+
+`aws-sdk:cloudwatch:putMetricData` and `aws-sdk:cloudwatchlogs:putLogEvents`
+use native Monitoring and Logs with the execution role's permissions. Logs groups
+and streams must already exist. Other actions in these two SDK integrations
+remain unsupported.
+
 ### ECR authorization and upload limits
+
+`BatchDeleteImage` removes requested tags or digests and persists the change.
+Deleting the last tag removes the manifest; shared tags and layers remain usable.
+Uploaded blob storage is retained until repository cleanup.
 
 ECR registry tokens retain their issuing identity. Registry operations recheck
 repository permissions, identity denies, boundaries and session limits. Repository
@@ -233,8 +323,9 @@ Each layer is limited to 52,000 MiB. Pending uploads also share local safeguards
 with at most 32 sessions per repository. Completed blobs do not count toward this
 pending-upload budget.
 
-Starting or continuing an upload reclaims sessions idle for an hour; a stalled body
-also times out after an hour. Capacity rejections return registry
+Starting or continuing an upload reclaims idle sessions; stalled request bodies use
+the same inactivity deadline. The default is one hour; set `ecr.upload_idle_timeout_secs`
+or its environment override in [setup](SETUP.md#configuration). Capacity rejections return registry
 `429 TOOMANYREQUESTS` and roll back that request's bytes. Retry after other uploads
 finish or expired sessions are reclaimed.
 
@@ -280,10 +371,7 @@ the resource. The previous resource is deleted only after the update succeeds, s
 rollback keeps it and its data. A custom name that stays the same cannot be replaced.
 See the [resource update matrix](#resource-update-matrix).
 
-Firehose Iceberg `BufferingHints` can be updated in place through CloudFormation
-or `UpdateDestination`. The API checks and increments the persisted stream version;
-omitted destination settings, buffered records and delivery retries are preserved.
-Other Firehose destination updates remain unsupported.
+For in-place delivery stream changes, see [Firehose destinations](#firehose-destinations).
 
 `ContinueUpdateRollback` retries persisted resource compensation after
 `UPDATE_ROLLBACK_FAILED`, including after a restart. Legacy Iceberg buffer
@@ -303,6 +391,11 @@ PassRole; scope stack-management permissions accordingly. Change sets retain the
 validated role assignment. Legacy change sets require assignment validation before
 activating a role that earlier versions ignored.
 
+Image-based Lambda resources forward `Code.ImageUri` and `ImageConfig` to the native
+Lambda API. Changing `PackageType` replaces the resource; code and configuration
+updates retain its identity. SAM and Terraform image lifecycles were verified with
+real OCI execution; see [image functions](LAMBDA.md#container-image-functions).
+
 `Code.ZipFile` accepts Node.js/Python source in `index.js`/`index.py`, with an
 `index.<export>` handler. Source and ZIP are each limited to 4 MiB;
 `cfn-response` is not bundled. Lambda guests reach the local endpoint on port 443
@@ -313,6 +406,31 @@ too, so helpers that post to the `ResponseURL` host without a port, as
 `email` and `email-json` go through the [SES provider](SES.md). Protocols without a
 local delivery backend (`sms`, `firehose`, `application`) fail the resource and
 delete the topic it created.
+
+[`AWS::SNS::TopicPolicy`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-sns-topicpolicy.html)
+sets a policy on each ARN in `Topics` through native SNS. Updates preserve the
+resource ID and clear the policy from removed topics; deletion clears the policy
+without deleting the topics. `Fn::GetAtt Id` returns the resource ID. Failed
+multi-topic writes attempt to restore the policies already changed. Policy snapshots
+are limited to 8 MiB per resource operation as a local memory safeguard.
+
+`AWS::Logs::SubscriptionFilter` creates, updates and deletes native Logs filters
+for direct Lambda destinations. `Ref` returns the filter name. Pattern and
+destination changes update in place. Changing `FilterName` or `LogGroupName`
+installs the replacement before retiring the previous filter. If the destination
+already has a filter with that name, the update fails before overwriting it.
+The native Lambda path rejects a stream role, transformed-log filtering,
+field-selection criteria and system-field emission.
+
+For `AWS::Pipes::Pipe`, a name conflict fails creation or replacement while
+preserving the existing Pipe. A failed replacement also keeps the stack's
+original Pipe.
+
+CloudFormation can enable, change, or disable `StreamSpecification` on a
+same-account MREC `AWS::DynamoDB::GlobalTable` while it has one replica. Use
+separate stack updates for stream settings and replica membership. Enable the
+stream before adding a second replica and remove other replicas before
+disabling it.
 
 A change set keeps its execution outcome after later updates. Executing one deletes
 the stack's other change sets, and a change set created before a later update is
@@ -340,6 +458,7 @@ changes their handler does not support before any effect.
 | `AWS::IAM::Role` | `RoleName`, `Path` | — |
 | `AWS::Lambda::EventSourceMapping` | `EventSourceArn`, `StartingPosition`, `StartingPositionTimestamp` | `FunctionName` |
 | `AWS::CloudWatch::Alarm` | `AlarmName` | — |
+| `AWS::Logs::SubscriptionFilter` | `FilterName`, `LogGroupName` | — |
 | `AWS::ApiGateway::Authorizer` | `RestApiId` | — |
 | `AWS::EC2::SecurityGroupIngress` / `Egress` | every rule property except `Description` | `Description` |
 | `AWS::Kinesis::Stream` | `Name` | `ShardCount` (native Kinesis has no resharding) |
@@ -370,6 +489,15 @@ Pagination reads the live inventory, so resources added before a cursor during
 paging may be missing from later pages. An import that arrives while its producer
 stack is changing fails validation; retry it.
 
+### Firehose destinations
+
+CloudFormation and `UpdateDestination` support in-place changes to Iceberg
+`BufferingHints` and Extended S3 `Prefix`. Use an explicit, nonempty Extended
+S3 prefix of up to 512 bytes. Other Extended S3 update fields return
+`UnsupportedOperation` in the native API. Updates preserve the stream ARN,
+omitted settings and buffered records. An Extended S3 batch already claimed
+for delivery keeps its original S3 key on retry, including after a restart.
+
 ### Firehose Iceberg schemas
 
 The local Iceberg writer accepts 1–1,000 flat columns. Empty or wider schemas fail
@@ -385,11 +513,37 @@ separators and quoting. Text columns support string, integer, bigint and Boolean
 nested values and other types fail explicitly. Scans are limited to 64 MiB,
 100,000 result rows and four million cells.
 
-DuckDB adds bounded joins,
-subqueries, `IN`, `GROUP BY`, `HAVING` and `ORDER BY` over authorized Glue Iceberg
-snapshots. CTEs, UNION, table functions and non-SELECT statements are unsupported;
-functions and result types are restricted. Queries are limited to one statement
-and 256 KiB, with bounded scans, results and execution time.
+Nonpartitioned Glue Hive tables with `ParquetHiveSerDe` and
+`MapredParquetInputFormat` use the native Parquet reader. Supported scalar types
+are the text column types above, plus date, timestamp, float, double and
+`decimal(18,2)`. Hidden files and directories are skipped. Hive partitions and
+nested columns remain unsupported.
+
+An explicitly configured DuckDB adds bounded joins, subqueries, nonrecursive CTEs,
+`row_number() OVER (PARTITION BY ... ORDER BY ...)`, `IN`, `GROUP BY`, `HAVING`
+and `ORDER BY` over authorized Glue text/Parquet tables and Iceberg snapshots.
+Recursive CTEs, UNION, other window functions and table functions remain
+unsupported; scalar functions and result types are restricted. Queries are
+limited to one statement and 256 KiB, with bounded scans, results and execution time.
+
+Use `UNLOAD` to export a query to an empty prefix in an existing S3 bucket:
+
+```sql
+UNLOAD (SELECT * FROM sample_table)
+TO 's3://example-bucket/export/'
+WITH (format = 'PARQUET', compression = 'SNAPPY')
+```
+
+Native UNLOAD writes one nonpartitioned Parquet file through the authorized S3
+path. The supported output format is `PARQUET` with SNAPPY or the default GZIP.
+Input values and encoded output each have a 64 MiB local limit. CTEs inside UNLOAD
+require DuckDB.
+
+`GetQueryExecution.Statistics.DataManifestLocation` identifies the S3 manifest for
+customer-managed query results. Use `GetQueryResults` with `QueryResultType=DATA_MANIFEST`;
+`DATA_ROWS` for UNLOAD is not implemented. Managed workgroups retain their manifests
+in query history. Query and manifest idempotency survive restart. A failure after
+a data file was written can leave an orphaned object, as on AWS.
 
 `ExecutionParameters` bind SQL constants to supported placeholders; expressions,
 named parameters and mixed positional/numbered placeholders fail explicitly.
@@ -437,10 +591,10 @@ The two-region routing-control subset supports `ListPlans` with account-scoped
 pagination. Plans, execution results and client-token replay persist across restarts.
 Plan ARNs are global; listing does not filter them by the request region. Execution
 still requires an existing IAM role and the supported ARC permissions, and turns
-the destination On before turning the origin Off. ARC configuration and routing
-controls currently remain in memory: a restored plan can be listed and its saved
-execution replayed, but a new execution after restart fails when its controls are
-missing. Full restart recovery requires durable ARC topology and control state.
+the destination On before turning the origin Off. ARC clusters, control panels,
+routing controls and safety rules persist together with routing-control states,
+so restored plans can use their original controls. Route 53 health checks also
+persist; hosted zones and DNS records currently remain process-local.
 
 ### API Gateway endpoints and custom domains
 
@@ -591,7 +745,8 @@ traffic are outside that reference. Validate additional consumer requirements se
 
 Keep the state directory and KMS master key across restarts. The [restart reference](FAQ.md#will-my-resources-survive-a-restart)
 lists persisted resources, process-local services and workload recovery behavior.
-Regional failover is manual. Local load results reflect your workstation rather than
+EventBridge endpoint routing follows native ARC health controls; other regional
+failover remains manual. Local load results reflect your workstation rather than
 AWS scale, quotas or performance. See [throttling and backpressure](THROTTLING.md)
 for supported simulations and gaps. Use test data; LocallyCloud provides no AWS security,
 availability or durability guarantees.

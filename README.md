@@ -62,10 +62,11 @@ For an installed Debian, Arch, or user-only executable, run `locallycloud` inste
 In another terminal:
 
 ```sh
-curl -fsS http://localhost:4566/_locallycloud/health
+curl -fsS http://127.0.0.1:4566/_locallycloud/health
 ```
 
-Open the dashboard at [http://localhost:4566/_locallycloud/ui](http://localhost:4566/_locallycloud/ui), or inspect registered services at `http://localhost:4566/_locallycloud/status`.
+Open the [dashboard](http://127.0.0.1:4566/_locallycloud/ui) or check registered
+services at `http://127.0.0.1:4566/_locallycloud/status`.
 
 For HTTPS, trust the generated local CA once. See [HTTPS setup](docs/SETUP.md#https-for-aws-clients).
 
@@ -77,7 +78,7 @@ In that second terminal, save local test credentials, the region, and the endpoi
 aws configure set aws_access_key_id test --profile locallycloud
 aws configure set aws_secret_access_key test --profile locallycloud
 aws configure set region us-east-1 --profile locallycloud
-aws configure set endpoint_url http://localhost:4566 --profile locallycloud
+aws configure set endpoint_url http://127.0.0.1:4566 --profile locallycloud
 aws --profile locallycloud sts get-caller-identity
 ```
 
@@ -107,7 +108,7 @@ One local endpoint for your AWS workflows.
 | ⚡ Compute | 📦 Storage & data | 🔀 Events & workflows |
 | --- | --- | --- |
 | Lambda · ECS/Fargate · EC2 | S3 · DynamoDB · RDS | SQS · SNS · SES · EventBridge |
-| ECR | Kinesis · Firehose | Step Functions |
+| ECR | Kinesis · Firehose · Glue · Athena | Step Functions |
 
 **[Explore all services and compatibility →](docs/SERVICES.md)**
 
@@ -159,8 +160,7 @@ Work on one service with `cargo test -j 4 -p locallycloud-ssm --locked`. Test th
 HTTP transport and dashboard with `cargo test -j 4 -p locallycloud --no-default-features --lib --test dashboard_strict_iam --locked`.
 The default `services` feature builds the complete emulator. Scenarios that combine
 CloudFormation with Firehose or Step Functions with Analytics live in
-`crates/server/tests/` and run with the workspace suite. Analytics and Firehose
-still need Iceberg's full Parquet dependency tree; their supported formats are unchanged.
+`crates/server/tests/` and run with the workspace suite.
 
 The HTTP front door, dashboard assets and compression build script live in
 `crates/server/`. Shared dispatch, service contracts, architecture read ports and

@@ -109,8 +109,16 @@ aws lambda create-function --function-name app --package-type Image \
   cold start unpacks the image once and later starts reuse it.
 - The image architecture must match the function and the host CPU. The image needs
   `/bin/bash`.
-- Use the Lambda API or the CLI. CloudFormation, SAM and Terraform support for
-  `PackageType: Image` is not available yet.
+- CloudFormation accepts `PackageType: Image`, `Code.ImageUri` and `ImageConfig`.
+  For SAM, build and push the image before deployment. Use its prebuilt
+  `ImageUri` and literal `PackageType: Image` in the template. Pass
+  `--image-repository` to `sam deploy` for a single image function.
+- Updating the URI updates the function code. Changing or removing `ImageConfig`
+  updates or resets the overrides. Changing `PackageType` requires replacement;
+  choose a new function name when replacing an explicitly named function.
+- Creation, code/configuration updates, invocation, restart and cleanup were tested
+  with SAM CLI 1.175.0 and Terraform AWS provider 6.12.0 on Linux x86_64. Image builds
+  through SAM and ARM execution were not part of that validation.
 
 See [ECR upload limits](SERVICES.md#ecr-authorization-and-upload-limits) for pending
 upload capacity and session expiry.
