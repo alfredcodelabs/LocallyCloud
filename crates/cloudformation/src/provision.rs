@@ -3393,25 +3393,25 @@ impl Provisioner {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| generate_name(stack_name, logical_id, 64));
-        let result = async {
-            let response = self
-                .call_json(
-                    "pipes",
-                    Method::POST,
-                    &format!("/v1/pipes/{name}"),
-                    pipe_body(props),
-                    logical_id,
-                )
-                .await?;
-            pipe_resolution(&response, &name, logical_id)
-        }
-        .await;
+        let (status, response) = self
+            .call(
+                "pipes",
+                Method::POST,
+                &format!("/v1/pipes/{name}"),
+                json_host(),
+                Bytes::from(pipe_body(props).to_string()),
+            )
+            .await?;
+        let result = provisioning_json_response("pipes", logical_id, status, &response)
+            .and_then(|response| pipe_resolution(&response, &name, logical_id));
         match result {
-            Ok(resource) => Ok(resource),
-            Err(error) => match self.delete_pipes_pipe(&name).await {
+            // A failed create, including a name collision, does not establish ownership.
+            Err(error) if (200..300).contains(&status) => match self.delete_pipes_pipe(&name).await
+            {
                 Ok(()) => Err(error),
                 Err(cleanup_error) => Err(with_cleanup_failure(error, cleanup_error)),
             },
+            result => result,
         }
     }
 
@@ -6626,21 +6626,7 @@ impl Provisioner {
                 Bytes::from(body.to_string()),
             )
             .await?;
-        if !(200..300).contains(&status) {
-            return Err(CfnError::ResourceFailed(format!(
-                "{service} provisioning for {logical_id} failed ({status}): {}",
-                String::from_utf8_lossy(&response)
-            )));
-        }
-        if response.is_empty() {
-            Ok(Value::Null)
-        } else {
-            serde_json::from_slice(&response).map_err(|error| {
-                CfnError::ResourceFailed(format!(
-                    "{service} returned invalid JSON for {logical_id}: {error}"
-                ))
-            })
-        }
+        provisioning_json_response(service, logical_id, status, &response)
     }
 
     pub(crate) async fn call(
@@ -7952,6 +7938,29 @@ fn dynamodb_tags(
         }
     }
     Ok(output)
+}
+
+fn provisioning_json_response(
+    service: &str,
+    logical_id: &str,
+    status: u16,
+    response: &[u8],
+) -> Result<Value, CfnError> {
+    if !(200..300).contains(&status) {
+        return Err(CfnError::ResourceFailed(format!(
+            "{service} provisioning for {logical_id} failed ({status}): {}",
+            String::from_utf8_lossy(response)
+        )));
+    }
+    if response.is_empty() {
+        Ok(Value::Null)
+    } else {
+        serde_json::from_slice(response).map_err(|error| {
+            CfnError::ResourceFailed(format!(
+                "{service} returned invalid JSON for {logical_id}: {error}"
+            ))
+        })
+    }
 }
 
 fn pipe_body(props: &Value) -> Value {
@@ -9935,6 +9944,72 @@ fn enc(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn pipe_creation_only_cleans_up_confirmed_creates() {
+        struct PipesFixture {
+            create_status: u16,
+            create_body: &'static str,
+            calls: Mutex<Vec<Method>>,
+        }
+        #[async_trait]
+        impl NativeHandler for PipesFixture {
+            async fn handle(&self, request: ServiceRequest) -> axum::response::Response {
+                assert_eq!(request.uri.path(), "/v1/pipes/fixture");
+                self.calls.lock().unwrap().push(request.method.clone());
+                let (status, body) = match request.method {
+                    Method::POST => (self.create_status, self.create_body),
+                    Method::DELETE => (204, ""),
+                    method => panic!("unexpected method {method}"),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        }
+
+        // https://docs.aws.amazon.com/eventbridge/latest/pipes-reference/API_CreatePipe.html
+        for (status, body, success, cleanup) in [
+            (409, r#"{"message":"already exists"}"#, false, false),
+            (400, r#"{"message":"invalid source"}"#, false, false),
+            (200, "not JSON", false, true),
+            (200, "{}", false, true),
+            (
+                200,
+                r#"{"Arn":"arn:aws:pipes:us-east-1:123456789012:pipe/fixture"}"#,
+                true,
+                false,
+            ),
+        ] {
+            let registry = ServiceRegistry::with_known_services();
+            let fixture = Arc::new(PipesFixture {
+                create_status: status,
+                create_body: body,
+                calls: Mutex::new(Vec::new()),
+            });
+            registry.register_native(
+                ServiceName::new("pipes"),
+                ServiceMetadata::new(AwsProtocol::RestJson, None),
+                fixture.clone(),
+            );
+            let provisioner = Provisioner::new(
+                Arc::downgrade(&registry),
+                "us-east-1".into(),
+                "123456789012".into(),
+            );
+            let result = provisioner
+                .pipes_pipe("Pipe", "stack", &json!({"Name":"fixture"}))
+                .await;
+            assert_eq!(result.is_ok(), success, "{status} {body}: {result:?}");
+            let expected = if cleanup {
+                vec![Method::POST, Method::DELETE]
+            } else {
+                vec![Method::POST]
+            };
+            assert_eq!(*fixture.calls.lock().unwrap(), expected, "{status} {body}");
+        }
+    }
 
     #[tokio::test]
     async fn image_code_adapter_preserves_uri_and_rejects_mixed_packages_before_dispatch() {
