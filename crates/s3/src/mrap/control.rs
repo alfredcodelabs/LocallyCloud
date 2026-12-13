@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
+const ACTIVE_TRAFFIC_DIAL: &str = "100";
+const PASSIVE_TRAFFIC_DIAL: &str = "0";
+
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
     Create,
@@ -56,13 +59,17 @@ impl Operation {
 
 pub(crate) fn operation(method: &Method, path: &str) -> Option<(Operation, String)> {
     let path = path.strip_prefix("/v20180820/")?;
-    match (method.as_str(), path) {
-        ("POST", "async-requests/mrap/create") => return Some((Operation::Create, String::new())),
-        ("POST", "async-requests/mrap/delete") => return Some((Operation::Delete, String::new())),
-        ("POST", "async-requests/mrap/put-policy") => {
+    match (method, path) {
+        (&Method::POST, "async-requests/mrap/create") => {
+            return Some((Operation::Create, String::new()))
+        }
+        (&Method::POST, "async-requests/mrap/delete") => {
+            return Some((Operation::Delete, String::new()))
+        }
+        (&Method::POST, "async-requests/mrap/put-policy") => {
             return Some((Operation::PutPolicy, String::new()))
         }
-        ("GET", "mrap/instances") => return Some((Operation::List, String::new())),
+        (&Method::GET, "mrap/instances") => return Some((Operation::List, String::new())),
         _ => {}
     }
     if *method == Method::GET {
@@ -74,21 +81,12 @@ pub(crate) fn operation(method: &Method, path: &str) -> Option<(Operation, Strin
         }
     }
     let name = path.strip_prefix("mrap/instances/")?;
-    let (operation, name) = match (method.as_str(), name) {
-        ("GET", value) if value.ends_with("/policy") => {
-            (Operation::GetPolicy, value.strip_suffix("/policy")?)
-        }
-        ("GET", value) if value.ends_with("/policystatus") => (
-            Operation::PolicyStatus,
-            value.strip_suffix("/policystatus")?,
-        ),
-        ("GET", value) if value.ends_with("/routes") => {
-            (Operation::GetRoutes, value.strip_suffix("/routes")?)
-        }
-        ("PATCH", value) if value.ends_with("/routes") => {
-            (Operation::SubmitRoutes, value.strip_suffix("/routes")?)
-        }
-        ("GET", value) => (Operation::Get, value),
+    let (operation, name) = match (method, name.rsplit_once('/')) {
+        (&Method::GET, Some((name, "policy"))) => (Operation::GetPolicy, name),
+        (&Method::GET, Some((name, "policystatus"))) => (Operation::PolicyStatus, name),
+        (&Method::GET, Some((name, "routes"))) => (Operation::GetRoutes, name),
+        (&Method::PATCH, Some((name, "routes"))) => (Operation::SubmitRoutes, name),
+        (&Method::GET, _) => (Operation::Get, name),
         _ => return None,
     };
     Some((operation, crate::addr::percent_decode(name)))
@@ -258,11 +256,16 @@ pub(crate) async fn handle(
                 .members
                 .iter()
                 .map(|member| {
+                    let dial = if member.active {
+                        ACTIVE_TRAFFIC_DIAL
+                    } else {
+                        PASSIVE_TRAFFIC_DIAL
+                    };
                     format!(
                         "<Route>{}{}<TrafficDialPercentage>{}</TrafficDialPercentage></Route>",
                         text_el("Bucket", &member.bucket),
                         text_el("Region", &member.region),
-                        if member.active { 100 } else { 0 }
+                        dial
                     )
                 })
                 .collect::<String>();
@@ -724,12 +727,12 @@ async fn submit_routes(
             return Err(S3Error::InvalidRequest("Duplicate route update".into()));
         }
         member.active = match xml::text(update, "TrafficDialPercentage")? {
-            "0" => false,
-            "100" => true,
+            PASSIVE_TRAFFIC_DIAL => false,
+            ACTIVE_TRAFFIC_DIAL => true,
             _ => {
-                return Err(S3Error::InvalidRequest(
-                    "TrafficDialPercentage must be 0 or 100".into(),
-                ))
+                return Err(S3Error::InvalidRequest(format!(
+                    "TrafficDialPercentage must be {PASSIVE_TRAFFIC_DIAL} or {ACTIVE_TRAFFIC_DIAL}"
+                )))
             }
         };
     }

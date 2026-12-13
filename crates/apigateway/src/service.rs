@@ -958,7 +958,7 @@ pub(crate) async fn custom_domain_target(
     Some((rewritten_host, rewritten_uri))
 }
 
-fn management_target<'a>(host: &str, path: &'a str) -> Option<(&'a str, &'a str, String)> {
+fn management_target<'a>(host: &'a str, path: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
     let api_id = host
         .split(':')
         .next()
@@ -970,10 +970,8 @@ fn management_target<'a>(host: &str, path: &'a str) -> Option<(&'a str, &'a str,
     }
     let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     match segments.as_slice() {
-        ["@connections", connection_id] => Some(("$default", *connection_id, api_id.to_string())),
-        [stage, "@connections", connection_id] => {
-            Some((*stage, *connection_id, api_id.to_string()))
-        }
+        ["@connections", connection_id] => Some(("$default", *connection_id, api_id)),
+        [stage, "@connections", connection_id] => Some((*stage, *connection_id, api_id)),
         _ => None,
     }
 }
@@ -1192,11 +1190,11 @@ impl ApiGwHandler {
             return ApiGwError::Forbidden("Forbidden".into())
                 .into_response(&request.request_id, None);
         }
-        if private_ingress.is_some() && management_target(host, request.uri.path()).is_some() {
-            return ApiGwError::Forbidden("Forbidden".into())
-                .into_response(&request.request_id, None);
-        }
         if let Some((stage, connection_id, api_id)) = management_target(host, request.uri.path()) {
+            if private_ingress.is_some() {
+                return ApiGwError::Forbidden("Forbidden".into())
+                    .into_response(&request.request_id, None);
+            }
             let decoded_id = crate::proxy_event::percent_decode(connection_id);
             if decoded_id.is_empty()
                 || decoded_id.chars().any(|character| {
@@ -1222,7 +1220,7 @@ impl ApiGwHandler {
                 &self.store,
                 &request.account_id,
                 &request.region,
-                &api_id,
+                api_id,
                 stage,
                 connection_id,
             )

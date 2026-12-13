@@ -26,6 +26,9 @@ mod pipe_persistence;
 #[path = "pipe_stream.rs"]
 mod pipe_stream;
 
+pub(crate) const PIPE_LIST_LIMIT: &str = "Limit";
+const MAX_PIPE_LIST_RESULTS: u64 = 100;
+
 pub struct PipesService {
     pub store: Arc<EbStore>,
     registry: Weak<ServiceRegistry>,
@@ -536,15 +539,15 @@ impl PipesService {
         )
     }
     async fn list(&self, account: &str, region: &str, body: &Value) -> Result<Value, PipesError> {
-        let max_results = body
-            .get("MaxResults")
-            .and_then(Value::as_u64)
-            .unwrap_or(100);
-        if !(1..=100).contains(&max_results) {
-            return Err(PipesError::Validation(
-                "MaxResults must be between 1 and 100".into(),
-            ));
-        }
+        let limit = body
+            .get(PIPE_LIST_LIMIT)
+            .map_or(Some(MAX_PIPE_LIST_RESULTS), Value::as_u64)
+            .filter(|limit| (1..=MAX_PIPE_LIST_RESULTS).contains(limit))
+            .ok_or_else(|| {
+                PipesError::Validation(format!(
+                    "{PIPE_LIST_LIMIT} must be between 1 and {MAX_PIPE_LIST_RESULTS}"
+                ))
+            })? as usize;
         let scope = self.store.scope(account, region).await;
         let state = scope.read().await;
         let prefix = body.get("NamePrefix").and_then(Value::as_str).unwrap_or("");
@@ -553,7 +556,7 @@ impl PipesService {
         let source = body.get("SourcePrefix").and_then(Value::as_str);
         let target = body.get("TargetPrefix").and_then(Value::as_str);
         let next_token = body.get("NextToken").and_then(Value::as_str);
-        let mut pipes: Vec<_> = state
+        let page: Vec<_> = state
             .pipes
             .values()
             .filter(|pipe| {
@@ -564,19 +567,13 @@ impl PipesService {
                     && source.is_none_or(|value| pipe.source.starts_with(value))
                     && target.is_none_or(|value| pipe.target.starts_with(value))
             })
-            .take(max_results as usize + 1)
-            .map(pipe_summary)
+            .take(limit + 1)
             .collect();
-        let next_token = if pipes.len() > max_results as usize {
-            pipes.truncate(max_results as usize);
-            pipes
-                .last()
-                .and_then(|pipe| pipe.get("Name"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        } else {
-            None
-        };
+        let next_token = page
+            .get(limit)
+            .and_then(|_| page.get(limit - 1))
+            .map(|pipe| &pipe.name);
+        let pipes: Vec<_> = page.into_iter().take(limit).map(pipe_summary).collect();
         let mut response = json!({"Pipes":pipes});
         if let Some(token) = next_token {
             response["NextToken"] = json!(token);
@@ -2137,7 +2134,7 @@ mod tests {
                 None,
                 "000000000000",
                 "us-east-1",
-                &json!({"MaxResults":2}),
+                &json!({"Limit":2}),
             )
             .await
             .unwrap();
@@ -2164,7 +2161,7 @@ mod tests {
                 None,
                 "000000000000",
                 "us-east-1",
-                &json!({"MaxResults":2,"NextToken":first["NextToken"]}),
+                &json!({"Limit":2,"NextToken":first["NextToken"]}),
             )
             .await
             .unwrap();

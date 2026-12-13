@@ -15,7 +15,7 @@ use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, Ser
 use crate::error::{EventsError, PipesError, SchedulerError};
 use crate::events::{EventsService, RequestContext};
 use crate::http_client::{CurlHttpClient, HttpClient};
-use crate::pipes::PipesService;
+use crate::pipes::{PipesService, PIPE_LIST_LIMIT};
 use crate::schedule::{Clock, SystemClock};
 use crate::scheduler::SchedulerService;
 use crate::store::EbStore;
@@ -234,7 +234,12 @@ impl NativeHandler for PipesHandler {
                 return PipesError::Validation(message).into_response(&request.request_id, None)
             }
         };
-        merge_query(&mut body, request.uri.query(), RestQuery::Pipes);
+        let query = if operation == "ListPipes" {
+            RestQuery::ListPipes
+        } else {
+            RestQuery::Default
+        };
+        merge_query(&mut body, request.uri.query(), query);
         if let Err(refusal) = rest_authorization::check(
             &self.0.registry,
             &request,
@@ -357,7 +362,8 @@ fn pipes_route(method: &Method, path: &str) -> Option<(&'static str, Option<Stri
 #[derive(Clone, Copy)]
 enum RestQuery {
     Scheduler,
-    Pipes,
+    ListPipes,
+    Default,
 }
 
 fn merge_query(body: &mut Value, query: Option<&str>, protocol: RestQuery) {
@@ -372,7 +378,12 @@ fn merge_query(body: &mut Value, query: Option<&str>, protocol: RestQuery) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode_query(key);
         let member = match (protocol, key.as_str()) {
-            (RestQuery::Scheduler, "MaxResults" | "NamePrefix" | "NextToken") => Some(key.clone()),
+            (RestQuery::Scheduler, "MaxResults" | "NamePrefix" | "NextToken")
+            | (
+                RestQuery::ListPipes,
+                PIPE_LIST_LIMIT | "NamePrefix" | "NextToken" | "CurrentState" | "DesiredState"
+                | "SourcePrefix" | "TargetPrefix",
+            ) => Some(key.clone()),
             (RestQuery::Scheduler, "ScheduleGroup") => Some("GroupName".into()),
             _ => query_member_name(&key),
         };
@@ -381,7 +392,7 @@ fn merge_query(body: &mut Value, query: Option<&str>, protocol: RestQuery) {
         };
         let value = percent_decode_query(value);
         let value = match (protocol, member.as_str()) {
-            (RestQuery::Scheduler, "MaxResults") => value
+            (RestQuery::Scheduler, "MaxResults") | (RestQuery::ListPipes, PIPE_LIST_LIMIT) => value
                 .parse::<u64>()
                 .map_or_else(|_| Value::String(value), Value::from),
             _ => Value::String(value),
@@ -471,7 +482,7 @@ mod query_tests {
         merge_query(
             &mut body,
             Some("nextToken=a+b&maxResults=10&tagKeys=one&tagKeys=two&NextToken=ignored"),
-            RestQuery::Pipes,
+            RestQuery::Default,
         );
         assert_eq!(body["NextToken"], "a b");
         assert_eq!(body["MaxResults"], "10");
@@ -617,7 +628,7 @@ pub fn register_with_state_config_and_network(
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use http::{HeaderMap, HeaderValue};
+    use http::{HeaderMap, HeaderValue, StatusCode};
     use locallycloud_core::registry::Disposition;
     use serde_json::json;
     fn request(method: Method, path: &str, body: Value) -> ServiceRequest {
@@ -670,6 +681,56 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn list_pipes_applies_wire_limit_filters_and_continuation() {
+        // https://docs.aws.amazon.com/eventbridge/latest/pipes-reference/API_ListPipes.html
+        let registry = ServiceRegistry::with_known_services();
+        register(&registry);
+        let pipes = registry.native_handler(&ServiceName::new("pipes")).unwrap();
+        for name in ["audit-first", "audit-second", "outside"] {
+            let create = request(
+                Method::POST,
+                &format!("/v1/pipes/{name}"),
+                json!({
+                    "Source": "arn:aws:sqs:us-east-1:000000000000:source",
+                    "Target": "arn:aws:sqs:us-east-1:000000000000:target",
+                    "RoleArn": "arn:aws:iam::000000000000:role/pipe",
+                    "DesiredState": "STOPPED"
+                }),
+            );
+            assert_eq!(pipes.handle(create).await.status(), StatusCode::OK);
+        }
+
+        let list = request(
+            Method::GET,
+            "/v1/pipes?Limit=1&NamePrefix=audit-",
+            json!({}),
+        );
+        let (status, first) = body(pipes.handle(list).await).await;
+        assert_eq!(status, 200);
+        assert_eq!(first["Pipes"].as_array().unwrap().len(), 1);
+        assert_eq!(first["Pipes"][0]["Name"], "audit-first");
+        let token = first["NextToken"].as_str().unwrap();
+
+        let next = format!("/v1/pipes?Limit=1&NamePrefix=audit-&NextToken={token}");
+        let (status, last) = body(pipes.handle(request(Method::GET, &next, json!({}))).await).await;
+        assert_eq!(status, 200);
+        assert_eq!(last["Pipes"].as_array().unwrap().len(), 1);
+        assert_eq!(last["Pipes"][0]["Name"], "audit-second");
+        assert!(last.get("NextToken").is_none());
+
+        for invalid in ["0", "101", "bad"] {
+            let path = format!("/v1/pipes?Limit={invalid}");
+            assert_eq!(
+                pipes
+                    .handle(request(Method::GET, &path, json!({})))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
     #[tokio::test]
     async fn scheduler_and_pipes_rest_routes_round_trip() {
         let registry = ServiceRegistry::with_known_services();

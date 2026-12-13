@@ -45,6 +45,7 @@ const INTEGRATION_FIELDS: &[&str] = &[
 const INTERNAL_MAPPINGS: &str = "__apiMappings";
 const INTERNAL_BASE_PATH_MAPPINGS: &str = "__basePathMappings";
 const DEFAULT_HTTP_AUTHORIZER_TTL_SECONDS: u64 = 0;
+const MAX_AUTHORIZER_TTL_SECONDS: u64 = 3600;
 
 fn now_iso() -> String {
     OffsetDateTime::now_utc()
@@ -1010,7 +1011,7 @@ pub(crate) fn http_authorizer_ttl(value: &Value) -> u64 {
 
 fn identity_source_required(value: &Value, protocol: &str) -> bool {
     let uncached_request = value.get("authorizerType").and_then(Value::as_str) == Some("REQUEST")
-        && http_authorizer_ttl(value) == 0;
+        && http_authorizer_ttl(value) == DEFAULT_HTTP_AUTHORIZER_TTL_SECONDS;
     protocol == "WEBSOCKET" || !uncached_request
 }
 
@@ -1085,10 +1086,10 @@ fn validate_authorizer(value: &Value, protocol: &str) -> Result<(), ApiGwError> 
         let ttl = ttl.as_u64().ok_or_else(|| {
             ApiGwError::BadRequest("authorizerResultTtlInSeconds must be an integer".into())
         })?;
-        if ttl > 3600 {
-            return Err(ApiGwError::BadRequest(
-                "authorizerResultTtlInSeconds must be between 0 and 3600".into(),
-            ));
+        if ttl > MAX_AUTHORIZER_TTL_SECONDS {
+            return Err(ApiGwError::BadRequest(format!(
+                "authorizerResultTtlInSeconds must be between 0 and {MAX_AUTHORIZER_TTL_SECONDS}"
+            )));
         }
     }
     Ok(())

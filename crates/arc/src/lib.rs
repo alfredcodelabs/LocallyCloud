@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 const CONFIG: &str = "route53-recovery-control-config";
 const CLUSTER: &str = "route53-recovery-cluster";
+const CLUSTER_TARGET_PREFIX: &str = "ToggleCustomerAPI";
 const MAX_RESOURCE_NAME_BYTES: usize = 64;
 const MAX_ROUTING_CONTROL_UPDATES: usize = 10;
 const MIN_ASSERTED_CONTROLS: usize = 2;
@@ -375,14 +376,18 @@ impl ArcService {
             .headers
             .get("x-amz-target")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("ToggleCustomerAPI."))
+            .and_then(|target| {
+                target
+                    .strip_prefix(CLUSTER_TARGET_PREFIX)?
+                    .strip_prefix('.')
+            })
             .ok_or_else(|| Error::invalid("Invalid X-Amz-Target"))?;
         let body = parse_body(&request)?;
-        let state = self.state.lock().map_err(|_| Error::internal())?;
         let account = request.account_id.as_str();
         match target {
             "GetRoutingControlState" => {
                 let arn = required(&body, "RoutingControlArn")?;
+                let state = self.state.lock().map_err(|_| Error::internal())?;
                 let control = state
                     .controls
                     .get(arn)
@@ -395,7 +400,6 @@ impl ArcService {
             "UpdateRoutingControlState" => {
                 let arn = required(&body, "RoutingControlArn")?;
                 let on = parse_state(required(&body, "RoutingControlState")?)?;
-                drop(state);
                 self.apply_updates(account, &[(arn.to_owned(), on)])?;
                 Ok(json!({}))
             }
@@ -420,7 +424,6 @@ impl ArcService {
                         ))
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
-                drop(state);
                 self.apply_updates(account, &updates)?;
                 Ok(json!({}))
             }
@@ -657,7 +660,7 @@ fn register_service(registry: &Arc<ServiceRegistry>, service: Arc<ArcService>) -
     );
     registry.register_native(
         ServiceName::new(CLUSTER),
-        ServiceMetadata::new(AwsProtocol::Json10, Some("ToggleCustomerAPI")),
+        ServiceMetadata::new(AwsProtocol::Json10, Some(CLUSTER_TARGET_PREFIX)),
         Arc::new(Handler {
             service: service.clone(),
             config: false,
