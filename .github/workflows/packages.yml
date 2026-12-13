@@ -358,6 +358,8 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    # Use one clean, glibc 2.39 build environment for both architectures.
+    container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -366,13 +368,15 @@ jobs:
       - name: Install build tools
         run: >-
           bash scripts/ci-install-apt-packages.sh
-          build-essential cmake pkg-config clang libclang-dev perl python3
+          build-essential ca-certificates curl git cmake pkg-config clang libclang-dev perl python3
       - name: Install declared Rust toolchain and license scanner
         env:
           RUST_VERSION: ${{ needs.version.outputs.rust }}
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
-          rustup override set "$RUST_VERSION"
+          curl --fail --show-error --silent --location https://sh.rustup.rs -o "$RUNNER_TEMP/extenddb-rustup-init.sh"
+          bash "$RUNNER_TEMP/extenddb-rustup-init.sh" -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           cargo install --locked cargo-about@0.8.4
           cargo install --locked cargo-cyclonedx@0.5.10
       - name: Build and verify the optional component

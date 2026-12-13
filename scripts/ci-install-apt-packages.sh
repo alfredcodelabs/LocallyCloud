@@ -3,10 +3,13 @@
 set -euo pipefail
 
 readonly max_attempts=3
-apt=(sudo -n env DEBIAN_FRONTEND=noninteractive apt-get
+apt=(env DEBIAN_FRONTEND=noninteractive apt-get
     -o Acquire::Retries=1
     -o Acquire::http::Timeout=20
     -o Acquire::https::Timeout=20)
+if ((EUID != 0)); then
+    apt=(sudo -n "${apt[@]}")
+fi
 
 for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     phase=update

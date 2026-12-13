@@ -35,7 +35,10 @@ class CiAptTests(unittest.TestCase):
         self.environment = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"}
         for name, body in {
             "apt-get": APT,
-            "sudo": '#!/bin/sh\nif [ "$1" = -n ]; then shift; fi\nexec "$@"\n',
+            "sudo": (
+                '#!/bin/sh\n[ "$1" = -n ] || exit 98\n'
+                'printf "%s\\n" "$1" >> elevations\nshift\nexec "$@"\n'
+            ),
             "timeout": (
                 '#!/bin/sh\nprintf "%s %s\\n" "$1" "$2" >> deadlines\n'
                 'shift 2\nexec "$@"\n'
@@ -72,6 +75,11 @@ class CiAptTests(unittest.TestCase):
             for option in ("Acquire::Retries=1", "Acquire::http::Timeout=20",
                            "Acquire::https::Timeout=20"):
                 self.assertIn(option, call["args"])
+        elevations = self.directory / "elevations"
+        if os.geteuid() == 0:
+            self.assertFalse(elevations.exists())
+        else:
+            self.assertEqual(elevations.read_text().splitlines(), ["-n", "-n"])
 
     def test_failed_index_update_never_installs_from_that_index(self):
         result = self.install(100, 0, 0)
