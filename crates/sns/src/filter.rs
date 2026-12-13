@@ -192,11 +192,10 @@ fn operator_matches(map: &serde_json::Map<String, Value>, candidate: Option<&Val
     if let Some(anything_but) = map.get("anything-but") {
         // Matches when present and not equal to any listed value.
         let Some(c) = candidate else { return false };
-        let excluded: Vec<&Value> = match anything_but {
-            Value::Array(a) => a.iter().collect(),
-            other => vec![other],
+        return match anything_but {
+            Value::Array(excluded) => !excluded.iter().any(|value| values_equal(value, c)),
+            other => !values_equal(other, c),
         };
-        return !excluded.iter().any(|e| values_equal(e, c));
     }
     if let Some(numeric) = map.get("numeric").and_then(Value::as_array) {
         return numeric_matches(numeric, candidate);
@@ -220,27 +219,19 @@ fn numeric_matches(rule: &[Value], candidate: Option<&Value>) -> bool {
     let Some(value) = candidate.and_then(Value::as_f64) else {
         return false;
     };
-    let mut i = 0;
-    while i + 1 < rule.len() {
-        let op = rule[i].as_str().unwrap_or("");
-        let bound = match rule[i + 1].as_f64() {
-            Some(b) => b,
-            None => return false,
-        };
-        let ok = match op {
-            "=" => value == bound,
-            ">" => value > bound,
-            ">=" => value >= bound,
-            "<" => value < bound,
-            "<=" => value <= bound,
-            _ => return false,
-        };
-        if !ok {
+    rule.as_chunks::<2>().0.iter().all(|[op, bound]| {
+        let Some(bound) = bound.as_f64() else {
             return false;
+        };
+        match op.as_str() {
+            Some("=") => value == bound,
+            Some(">") => value > bound,
+            Some(">=") => value >= bound,
+            Some("<") => value < bound,
+            Some("<=") => value <= bound,
+            _ => false,
         }
-        i += 2;
-    }
-    true
+    })
 }
 
 #[cfg(test)]

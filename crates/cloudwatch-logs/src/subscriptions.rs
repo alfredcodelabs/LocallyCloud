@@ -23,6 +23,7 @@ use crate::subscription_delivery::lambda_call;
 const MAX_FILTERS_PER_GROUP: usize = 5;
 const MAX_REGEX_PER_GROUP: usize = 5;
 const MAX_DESCRIBE_LIMIT: u16 = 50;
+const MAX_SUBSCRIPTION_TOKEN_BYTES: usize = 8192;
 
 pub async fn put(
     store: &LogsStore,
@@ -110,9 +111,9 @@ pub fn describe(
     }
     let limit = request.limit.unwrap_or(MAX_DESCRIBE_LIMIT);
     if !(1..=MAX_DESCRIBE_LIMIT).contains(&limit) {
-        return Err(LogsError::InvalidParameter(
-            "limit must be between 1 and 50".into(),
-        ));
+        return Err(LogsError::InvalidParameter(format!(
+            "limit must be between 1 and {MAX_DESCRIBE_LIMIT}"
+        )));
     }
     let key = GroupKey {
         scope: scope.clone(),
@@ -259,6 +260,9 @@ fn encode_token(binding: &TokenBinding, offset: usize) -> Result<String, LogsErr
 }
 
 fn decode_token(token: &str, binding: &TokenBinding) -> Result<usize, LogsError> {
+    if token.len() > MAX_SUBSCRIPTION_TOKEN_BYTES {
+        return Err(LogsError::InvalidParameter("nextToken is invalid".into()));
+    }
     let bytes = URL_SAFE_NO_PAD
         .decode(token)
         .map_err(|_| LogsError::InvalidParameter("nextToken is invalid".into()))?;

@@ -178,13 +178,9 @@ impl Store {
         };
         let max = body
             .get("MaxResults")
-            .map(|v| {
-                v.as_u64()
-                    .filter(|v| (1..=MAX_PAGE as u64).contains(v))
-                    .ok_or_else(|| validation("Invalid MaxResults"))
-            })
-            .transpose()?
-            .unwrap_or(MAX_PAGE as u64) as usize;
+            .map_or(Some(MAX_PAGE), Value::as_u64)
+            .filter(|v| (1..=MAX_PAGE).contains(v))
+            .ok_or_else(|| validation("Invalid MaxResults"))? as usize;
         let binding = json!([account, region, prefix, max]);
         let marker = match body.get("NextToken") {
             None => None,
@@ -211,20 +207,21 @@ impl Store {
             }
             _ => return Err(EventsError::InvalidToken("Invalid pagination token".into())),
         };
-        let points = self.points.lock().map_err(|_| internal())?;
-        let mut page = points
-            .iter()
-            .filter(|((owner, home, name), _)| {
+        let (page, more) = {
+            let points = self.points.lock().map_err(|_| internal())?;
+            let mut matching = points.iter().filter(|((owner, home, name), _)| {
                 owner == account
                     && home == region
                     && name.starts_with(prefix)
                     && marker.as_ref().is_none_or(|marker| name > marker)
-            })
-            .take(max + 1)
-            .map(|(_, p)| p.clone())
-            .collect::<Vec<_>>();
-        let more = page.len() > max;
-        page.truncate(max);
+            });
+            let page = matching
+                .by_ref()
+                .take(max)
+                .map(|(_, point)| point.clone())
+                .collect::<Vec<_>>();
+            (page, matching.next().is_some())
+        };
         let token = if more {
             page.last().map(|point| {
                 URL_SAFE_NO_PAD.encode(json!({"binding":binding,"last":point.name}).to_string())

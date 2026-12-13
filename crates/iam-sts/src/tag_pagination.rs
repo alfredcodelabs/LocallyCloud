@@ -11,6 +11,9 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 
 // AWS permits returning fewer than MaxItems. Fifty also bounds responses for legacy stores.
 const PAGE_LIMIT: usize = 50;
+const DEFAULT_MAX_ITEMS: usize = 100;
+const MAX_ITEMS: usize = 1000;
+const TAG_CURSOR_VERSION: u8 = 1;
 // Includes a 2,048-byte policy ARN, Unicode tag key and serialized scope metadata.
 const MAX_MARKER_BYTES: usize = 8192;
 
@@ -63,8 +66,9 @@ fn encode_cursor(
     arn: &str,
     position: &Position,
 ) -> Result<String, IamStsError> {
-    let encoded = serde_json::to_vec(&(1u8, account, kind.operation(), arn, position))
-        .map_err(|_| IamStsError::InternalFailure("Tag cursor could not be encoded".into()))?;
+    let encoded =
+        serde_json::to_vec(&(TAG_CURSOR_VERSION, account, kind.operation(), arn, position))
+            .map_err(|_| IamStsError::InternalFailure("Tag cursor could not be encoded".into()))?;
     Ok(URL_SAFE_NO_PAD.encode(encoded))
 }
 
@@ -76,15 +80,15 @@ pub(crate) fn list(
 ) -> Result<String, IamStsError> {
     let name = query.require(kind.parameter())?;
     let maximum = match query.get_raw("MaxItems") {
-        None => 100,
+        None => DEFAULT_MAX_ITEMS,
         Some(value) => value
             .parse::<usize>()
             .ok()
-            .filter(|value| (1..=1000).contains(value))
+            .filter(|value| (1..=MAX_ITEMS).contains(value))
             .ok_or_else(|| {
-                IamStsError::ValidationError(
-                    "MaxItems must be an integer between 1 and 1000".into(),
-                )
+                IamStsError::ValidationError(format!(
+                    "MaxItems must be an integer between 1 and {MAX_ITEMS}"
+                ))
             })?,
     }
     .min(PAGE_LIMIT);
@@ -104,7 +108,7 @@ pub(crate) fn list(
                 String,
                 Position,
             ) = serde_json::from_slice(&decoded).map_err(|_| invalid_marker())?;
-            if version != 1
+            if version != TAG_CURSOR_VERSION
                 || owner != account
                 || operation != kind.operation()
                 || resource.is_empty()

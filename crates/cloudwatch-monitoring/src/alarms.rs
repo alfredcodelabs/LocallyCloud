@@ -742,9 +742,9 @@ fn transition(
     r.reason = reason.into();
     r.changed = now;
     r.reason_data = None;
-    r.history.retain(|h| {
-        h["Timestamp"].as_f64().unwrap_or(0.0) > ((now - 30 * 86400 * 1000) as f64 / 1000.0)
-    });
+    let cutoff_seconds = (now - HISTORY_RETENTION_MS) as f64 / 1000.0;
+    r.history
+        .retain(|entry| entry["Timestamp"].as_f64().unwrap_or(0.0) > cutoff_seconds);
     r.history.push(history(
         &r.config.alarm_name,
         "StateUpdate",

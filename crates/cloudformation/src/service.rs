@@ -911,9 +911,9 @@ impl CfnHandler {
         let entries = cs.changes.iter().map(|change| {
             let physical = change.physical_id.as_deref()
                 .map(|id| text_el("PhysicalResourceId", id)).unwrap_or_default();
-            (change.logical_id.clone(),format!("<member><Type>Resource</Type><ResourceChange>{}{}{}<Action>{}</Action></ResourceChange></member>",
+            (change.logical_id.clone(),format!("<member><Type>Resource</Type><ResourceChange>{}{}{}{}</ResourceChange></member>",
                 text_el("LogicalResourceId", &change.logical_id),
-                text_el("ResourceType", &change.resource_type), physical, change.action))
+                text_el("ResourceType", &change.resource_type), physical, text_el("Action", &change.action)))
         });
         let changes = pagination::page(
             q,
@@ -3237,10 +3237,10 @@ fn change_set_changes(
         .iter()
         .map(|r| (r.logical_id.as_str(), r))
         .collect::<BTreeMap<_, _>>();
-    let new = next
+    let next_ids: BTreeSet<_> = next
         .iter()
-        .map(|r| (r.logical_id.as_str(), r))
-        .collect::<BTreeMap<_, _>>();
+        .map(|resource| resource.logical_id.as_str())
+        .collect();
     let params_changed = existing.is_some_and(|stack| stack.parameters != *params);
     let mut changes = Vec::new();
     for resource in next {
@@ -3270,7 +3270,7 @@ fn change_set_changes(
         }
     }
     for resource in previous {
-        if !new.contains_key(resource.logical_id.as_str()) {
+        if !next_ids.contains(resource.logical_id.as_str()) {
             changes.push(ChangeSetChange {
                 logical_id: resource.logical_id.clone(),
                 resource_type: resource.resource_type,

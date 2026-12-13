@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 const MAX_NAME: usize = 64;
 const MAX_DESCRIPTION: usize = 512;
 const MAX_ROLE: usize = 256;
-const MAX_PAGE: usize = 100;
+const MAX_PAGE: u64 = 100;
 const MIN_REGION_LENGTH: usize = 9;
 const MAX_REGION_LENGTH: usize = 20;
 // Bounded native inventory; independent of adjustable AWS account quotas.

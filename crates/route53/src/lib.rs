@@ -18,6 +18,10 @@ use quick_xml::Reader;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+const DEFAULT_HEALTH_CHECK_PAGE_SIZE: usize = 100;
+const MAX_HEALTH_CHECK_PAGE_SIZE: usize = 1000;
+const MAX_HEALTH_CHECK_MARKER_BYTES: usize = 64;
+
 mod config;
 pub use config::Route53Config;
 pub mod dns;
@@ -394,7 +398,9 @@ impl Route53Service {
             ("POST", ["2013-04-01", "healthcheck"]) => {
                 self.create_health_check(account_id, &request.body)
             }
-            ("GET", ["2013-04-01", "healthcheck"]) => self.list_health_checks(account_id),
+            ("GET", ["2013-04-01", "healthcheck"]) => {
+                self.list_health_checks(account_id, request.uri.query())
+            }
             ("GET", ["2013-04-01", "healthcheck", id, "status"]) => {
                 self.health_check_status(account_id, id)
             }
@@ -486,15 +492,53 @@ impl Route53Service {
             .header("Location", format!("{ROOT}/healthcheck/{id}")))
     }
 
-    fn list_health_checks(&self, account_id: &str) -> Result<Output, Error> {
+    fn list_health_checks(&self, account_id: &str, query: Option<&str>) -> Result<Output, Error> {
+        let params = query_params(query)?;
+        if params
+            .keys()
+            .any(|key| !matches!(key.as_str(), "marker" | "maxitems"))
+        {
+            return Err(Error::invalid("Unsupported ListHealthChecks filter"));
+        }
+        let max_items = params
+            .get("maxitems")
+            .map_or(Some(DEFAULT_HEALTH_CHECK_PAGE_SIZE), |value| {
+                value.parse::<usize>().ok().filter(|value| *value > 0)
+            })
+            .ok_or_else(|| Error::invalid("Invalid MaxItems"))?;
+        let limit = max_items.min(MAX_HEALTH_CHECK_PAGE_SIZE);
+        let marker = params.get("marker").map(String::as_str);
+        if marker.is_some_and(|value| value.len() > MAX_HEALTH_CHECK_MARKER_BYTES) {
+            return Err(Error::invalid("Invalid Marker"));
+        }
         let accounts = self.accounts.lock().map_err(|_| Error::internal())?;
-        let checks = accounts.get(account_id).map(|a| &a.health_checks);
-        let xml = checks
-            .into_iter()
-            .flat_map(|checks| checks.values())
+        let mut checks = accounts.get(account_id).into_iter().flat_map(|account| {
+            account
+                .health_checks
+                .range::<str, _>((
+                    marker.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included),
+                    std::ops::Bound::Unbounded,
+                ))
+                .map(|(_, check)| check)
+        });
+        let listed = checks
+            .by_ref()
+            .take(limit)
             .map(|check| format!("<HealthCheck>{}</HealthCheck>", health_check_fields(check)))
             .collect::<String>();
-        Ok(Output::new(200, "ListHealthChecksResponse", format!("<HealthChecks>{xml}</HealthChecks><IsTruncated>false</IsTruncated><MaxItems>100</MaxItems>")))
+        let next = checks.next().map(|check| check.id.as_str());
+        let mut xml = format!(
+            "<HealthChecks>{listed}</HealthChecks><IsTruncated>{}</IsTruncated>",
+            next.is_some()
+        );
+        if let Some(marker) = marker {
+            xml.push_str(&format!("<Marker>{}</Marker>", escape(marker)));
+        }
+        xml.push_str(&format!("<MaxItems>{max_items}</MaxItems>"));
+        if let Some(next) = next {
+            xml.push_str(&format!("<NextMarker>{}</NextMarker>", escape(next)));
+        }
+        Ok(Output::new(200, "ListHealthChecksResponse", xml))
     }
 
     fn health_check_status(&self, account_id: &str, id: &str) -> Result<Output, Error> {
@@ -1474,6 +1518,50 @@ mod tests {
 
     fn item(action: &str, name: &str, kind: &str, value: &str) -> String {
         format!("<Change><Action>{action}</Action><ResourceRecordSet><Name>{name}</Name><Type>{kind}</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>{value}</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change>")
+    }
+
+    #[tokio::test]
+    async fn health_check_page_marker_includes_the_first_unreturned_check() {
+        // https://docs.aws.amazon.com/Route53/latest/APIReference/API_ListHealthChecks.html
+        let service = Route53Service::new();
+        service.set_routing_control_resolver(Arc::new(|_| Some(true)));
+        let account = "123456789012";
+        for caller in ["first", "second"] {
+            let body = format!("<CreateHealthCheckRequest xmlns=\"{XMLNS}\"><CallerReference>{caller}</CallerReference><HealthCheckConfig><Type>RECOVERY_CONTROL</Type><RoutingControlArn>arn:aws:route53-recovery-control::{account}:controlpanel/p/routingcontrol/c</RoutingControlArn></HealthCheckConfig></CreateHealthCheckRequest>");
+            let create = request(
+                Method::POST,
+                "/2013-04-01/healthcheck",
+                account,
+                "us-east-1",
+                &body,
+            );
+            assert_eq!(call(&service, create).await.0, StatusCode::CREATED);
+        }
+        let first = request(
+            Method::GET,
+            "/2013-04-01/healthcheck?maxitems=1",
+            account,
+            "us-east-1",
+            "",
+        );
+        let (status, page) = call(&service, first).await;
+        assert_eq!(status, StatusCode::OK);
+        let xml = parse_xml(page.as_bytes(), "ListHealthChecksResponse").unwrap();
+        let marker = xml.required_value("NextMarker").unwrap();
+        assert!(page.contains("<CallerReference>first</CallerReference>"));
+        assert!(!page.contains("<CallerReference>second</CallerReference>"));
+        assert!(page.contains("<IsTruncated>true</IsTruncated>"));
+        let next = format!("/2013-04-01/healthcheck?maxitems=1&marker={marker}");
+        let (status, page) = call(
+            &service,
+            request(Method::GET, &next, account, "us-east-1", ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!page.contains("<CallerReference>first</CallerReference>"));
+        assert!(page.contains("<CallerReference>second</CallerReference>"));
+        assert!(page.contains("<IsTruncated>false</IsTruncated>"));
+        assert!(!page.contains("<NextMarker>"));
     }
 
     #[test]
