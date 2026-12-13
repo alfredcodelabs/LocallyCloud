@@ -5931,6 +5931,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multipart_listing_encodes_keys_and_excludes_prefixes_at_the_marker() {
+        let h = S3Handler::new();
+        h.handle(req(Method::PUT, "/buck", "", &[])).await;
+        for key in ["photos/a", "reading%20space.txt", "videos/a"] {
+            let path = format!("/buck/{key}?uploads");
+            assert_eq!(
+                h.handle(req(Method::POST, &path, "", &[])).await.status(),
+                200
+            );
+        }
+        let response = h
+            .handle(req(
+                Method::GET,
+                "/buck?uploads&key-marker=photos%2F&delimiter=%2F&encoding-type=url",
+                "",
+                &[],
+            ))
+            .await;
+        let (status, body) = body_string(response).await;
+        assert_eq!(status, 200);
+        assert_eq!(xml_value(&body, "Delimiter"), "/");
+        assert_eq!(xml_value(&body, "EncodingType"), "url");
+        assert_eq!(xml_value(&body, "Key"), "reading%20space.txt");
+        assert!(!body.contains("<CommonPrefixes><Prefix>photos/</Prefix>"));
+        assert!(body.contains("<CommonPrefixes><Prefix>videos/</Prefix>"));
+    }
+
+    #[tokio::test]
     async fn upload_part_checksums_replacement_abort_and_upload_listing() {
         let h = S3Handler::new();
         h.handle(req(Method::PUT, "/buck", "", &[])).await;

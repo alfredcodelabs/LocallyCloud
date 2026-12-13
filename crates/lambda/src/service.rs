@@ -1043,25 +1043,15 @@ impl LambdaHandler {
                 }
                 Method::GET => {
                     let query = req.uri.query().unwrap_or("");
-                    let function_filter = query_value(query, "FunctionName")
-                        .and_then(|n| resolve_function_name(&n, region).ok())
-                        .map(|n| function_arn(region, account, &n));
-                    let source_filter = query_value(query, "EventSourceArn");
-                    let list: Vec<Value> = self
-                        .esm
-                        .list(function_filter.as_deref(), source_filter.as_deref())
-                        .iter()
-                        .filter(|mapping| {
-                            mapping.function_arn.starts_with(&format!(
-                                "arn:aws:lambda:{region}:{account}:function:"
-                            ))
-                        })
-                        .map(|e| e.to_json())
-                        .collect();
-                    Ok((
-                        200,
-                        Some(serde_json::json!({ "EventSourceMappings": list })),
-                    ))
+                    let page = self.esm.list_page(
+                        account,
+                        region,
+                        query_value(query, "FunctionName").as_deref(),
+                        query_value(query, "EventSourceArn").as_deref(),
+                        query_value(query, "Marker").as_deref(),
+                        query_value(query, "MaxItems").as_deref(),
+                    )?;
+                    Ok((200, Some(page)))
                 }
                 _ => Err(unsupported()),
             },

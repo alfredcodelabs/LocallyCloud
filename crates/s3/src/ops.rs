@@ -1,5 +1,6 @@
 //! S3 operation handlers. Each builds an `axum` `Response` or returns an `S3Error`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -2543,6 +2544,31 @@ use crate::query::QueryParams;
 
 const DEFAULT_MAX_KEYS: usize = 1000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListingEncoding {
+    Plain,
+    Url,
+}
+
+impl ListingEncoding {
+    fn from_query(q: &QueryParams) -> Result<Self, S3Error> {
+        match q.get("encoding-type") {
+            None => Ok(Self::Plain),
+            Some("url") => Ok(Self::Url),
+            Some(other) => Err(S3Error::InvalidArgument(format!(
+                "Invalid EncodingType: {other}"
+            ))),
+        }
+    }
+
+    fn value(self, input: &str) -> Cow<'_, str> {
+        match self {
+            Self::Plain => Cow::Borrowed(input),
+            Self::Url => Cow::Owned(crate::presign::uri_encode(input.as_bytes(), true)),
+        }
+    }
+}
+
 pub(crate) fn parse_max_keys(q: &QueryParams) -> Result<usize, S3Error> {
     if !q.has("max-keys") {
         return Ok(DEFAULT_MAX_KEYS);
@@ -2633,44 +2659,28 @@ pub async fn list_objects_v2(
     let prefix = q.get("prefix").unwrap_or("");
     let delimiter = q.get("delimiter");
     let max_keys = parse_max_keys(q)?;
+    let encoding = ListingEncoding::from_query(q)?;
     // continuation-token takes precedence over start-after.
     let start_after = q.get("continuation-token").or_else(|| q.get("start-after"));
 
     let result = compute_listing(&guard.objects, prefix, delimiter, start_after, max_keys);
     let fetch_owner = q.get("fetch-owner") == Some("true");
-    let encode = match q.get("encoding-type") {
-        None => false,
-        Some("url") => true,
-        Some(other) => {
-            return Err(S3Error::InvalidArgument(format!(
-                "Invalid EncodingType: {other}"
-            )))
-        }
-    };
-    let response_value = |value: &str| {
-        if encode {
-            crate::presign::uri_encode(value.as_bytes(), true)
-        } else {
-            value.to_string()
-        }
-    };
-
     let mut body = format!(
         "{DECL}<ListBucketResult><Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{}</MaxKeys><IsTruncated>{}</IsTruncated>",
         escape(bucket_name),
-        escape(&response_value(prefix)),
+        escape(&encoding.value(prefix)),
         result.keys.len() + result.common_prefixes.len(),
         max_keys,
         result.is_truncated,
     );
     if let Some(d) = delimiter {
-        body.push_str(&text_el("Delimiter", &response_value(d)));
+        body.push_str(&text_el("Delimiter", &encoding.value(d)));
     }
-    if encode {
+    if encoding == ListingEncoding::Url {
         body.push_str("<EncodingType>url</EncodingType>");
     }
     if let Some(start_after) = q.get("start-after") {
-        body.push_str(&text_el("StartAfter", &response_value(start_after)));
+        body.push_str(&text_el("StartAfter", &encoding.value(start_after)));
     }
     if let Some(token) = q.get("continuation-token") {
         body.push_str(&text_el("ContinuationToken", token));
@@ -2680,7 +2690,7 @@ pub async fn list_objects_v2(
     }
     for (key, obj) in &result.keys {
         body.push_str(&contents_xml(
-            &response_value(key),
+            &encoding.value(key),
             obj,
             ctx.storage_account,
             fetch_owner,
@@ -2689,7 +2699,7 @@ pub async fn list_objects_v2(
     for cp in &result.common_prefixes {
         body.push_str(&format!(
             "<CommonPrefixes>{}</CommonPrefixes>",
-            text_el("Prefix", &response_value(cp))
+            text_el("Prefix", &encoding.value(cp))
         ));
     }
     body.push_str("</ListBucketResult>");
@@ -3646,6 +3656,7 @@ pub async fn list_multipart_uploads(
     let delimiter = q.get("delimiter");
     let key_marker = q.get("key-marker");
     let upload_marker = q.get("upload-id-marker");
+    let encoding = ListingEncoding::from_query(q)?;
     let max_uploads = q
         .get("max-uploads")
         .and_then(|value| value.parse::<usize>().ok())
@@ -3673,6 +3684,9 @@ pub async fn list_multipart_uploads(
                 .map(|index| format!("{prefix}{}", &rest[..index + delimiter.len()]))
         });
         if let Some(common) = common {
+            if key_marker.is_some_and(|marker| common.as_str() <= marker) {
+                continue;
+            }
             if let Some(Item::Common {
                 prefix,
                 cursor_key,
@@ -3699,7 +3713,7 @@ pub async fn list_multipart_uploads(
     let mut body = format!(
         "{DECL}<ListMultipartUploadsResult>{}<KeyMarker>{}</KeyMarker><UploadIdMarker>{}</UploadIdMarker><MaxUploads>{max_uploads}</MaxUploads><IsTruncated>{truncated}</IsTruncated>",
         text_el("Bucket", bucket_name),
-        escape(key_marker.unwrap_or("")),
+        escape(&encoding.value(key_marker.unwrap_or(""))),
         escape(upload_marker.unwrap_or("")),
     );
     if truncated {
@@ -3712,22 +3726,31 @@ pub async fn list_multipart_uploads(
                     ..
                 } => (*cursor_key, *cursor_id),
             };
-            body.push_str(&text_el("NextKeyMarker", key));
+            body.push_str(&text_el("NextKeyMarker", &encoding.value(key)));
             body.push_str(&text_el("NextUploadIdMarker", id));
         }
+    }
+    if let Some(delimiter) = delimiter {
+        body.push_str(&text_el("Delimiter", &encoding.value(delimiter)));
+    }
+    if let Some(prefix) = q.get("prefix") {
+        body.push_str(&text_el("Prefix", &encoding.value(prefix)));
+    }
+    if encoding == ListingEncoding::Url {
+        body.push_str("<EncodingType>url</EncodingType>");
     }
     for item in shown {
         match item {
             Item::Upload(upload) => body.push_str(&format!(
                 "<Upload>{}<UploadId>{}</UploadId><Initiated>{}</Initiated><StorageClass>{}</StorageClass></Upload>",
-                text_el("Key", &upload.key),
+                text_el("Key", &encoding.value(&upload.key)),
                 escape(&upload.id),
                 iso8601(upload.initiated),
                 escape(&upload.storage_class),
             )),
             Item::Common { prefix, .. } => body.push_str(&format!(
                 "<CommonPrefixes>{}</CommonPrefixes>",
-                text_el("Prefix", prefix)
+                text_el("Prefix", &encoding.value(prefix))
             )),
         }
     }

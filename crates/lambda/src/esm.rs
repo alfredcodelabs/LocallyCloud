@@ -122,6 +122,10 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::error::LambdaError;
+use crate::model::{function_arn, resolve_function_name, validate_function_scope};
+
+const LIST_MAPPINGS_MAX_ITEMS: usize = 10_000;
+const LIST_MAPPINGS_PAGE_SIZE: usize = 100;
 
 /// The kind of event source, resolved from its ARN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,6 +455,58 @@ impl EsmStore {
             .collect();
         out.sort_by(|a, b| a.uuid.cmp(&b.uuid));
         out
+    }
+
+    pub(crate) fn list_page(
+        &self,
+        account: &str,
+        region: &str,
+        function: Option<&str>,
+        source_arn: Option<&str>,
+        marker: Option<&str>,
+        max_items: Option<&str>,
+    ) -> Result<Value, LambdaError> {
+        let limit = match max_items {
+            None => LIST_MAPPINGS_PAGE_SIZE,
+            Some(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|value| (1..=LIST_MAPPINGS_MAX_ITEMS).contains(value))
+                .ok_or_else(|| {
+                    LambdaError::InvalidParameterValue(format!(
+                        "MaxItems must be an integer between 1 and {LIST_MAPPINGS_MAX_ITEMS}"
+                    ))
+                })?
+                .min(LIST_MAPPINGS_PAGE_SIZE),
+        };
+        let marker = marker
+            .map(|value| Uuid::parse_str(value).map(|uuid| uuid.to_string()))
+            .transpose()
+            .map_err(|_| LambdaError::InvalidParameterValue("Invalid pagination marker".into()))?;
+        let function = function
+            .map(|reference| {
+                validate_function_scope(reference, region, account)?;
+                let name = resolve_function_name(reference, region)?;
+                Ok::<_, LambdaError>(function_arn(region, account, &name))
+            })
+            .transpose()?;
+        let prefix = function_arn(region, account, "");
+        let mappings = self.list(function.as_deref(), source_arn);
+        let start = marker.as_ref().map_or(0, |marker| {
+            mappings.partition_point(|entry| &entry.uuid <= marker)
+        });
+        let mut matching = mappings
+            .iter()
+            .skip(start)
+            .filter(|entry| entry.function_arn.starts_with(&prefix));
+        let page: Vec<_> = matching.by_ref().take(limit).collect();
+        let mut body = json!({
+            "EventSourceMappings": page.iter().map(|entry| entry.to_json()).collect::<Vec<_>>()
+        });
+        if let (Some(_), Some(last)) = (matching.next(), page.last()) {
+            body["NextMarker"] = json!(last.uuid);
+        }
+        Ok(body)
     }
 }
 
@@ -1445,6 +1501,51 @@ mod tests {
             starting_timestamp: now(),
             last_processing_result: None,
         }
+    }
+
+    #[test]
+    fn list_page_bounds_and_resumes_only_matching_mappings() {
+        let store = EsmStore::new();
+        let account = "111111111111";
+        let region = "us-east-1";
+        for id in 0..=LIST_MAPPINGS_PAGE_SIZE {
+            let mut entry = mapping(Vec::new());
+            entry.uuid = Uuid::from_u128(id as u128).to_string();
+            entry.function_arn = function_arn(region, account, "selected");
+            store.insert(entry).unwrap();
+        }
+        let mut foreign = mapping(Vec::new());
+        foreign.uuid = Uuid::from_u128(u128::MAX).to_string();
+        foreign.function_arn = function_arn(region, "222222222222", "selected");
+        store.insert(foreign).unwrap();
+
+        let first = store
+            .list_page(account, region, Some("selected"), None, None, Some("10000"))
+            .unwrap();
+        assert_eq!(
+            first["EventSourceMappings"].as_array().unwrap().len(),
+            LIST_MAPPINGS_PAGE_SIZE
+        );
+        let marker = first["NextMarker"].as_str().unwrap();
+        store.remove(marker).unwrap();
+        let next = store
+            .list_page(account, region, Some("selected"), None, Some(marker), None)
+            .unwrap();
+        let entries = next["EventSourceMappings"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["FunctionArn"],
+            function_arn(region, account, "selected")
+        );
+        assert!(next.get("NextMarker").is_none());
+        assert!(matches!(
+            store.list_page(account, region, None, None, None, Some("10001")),
+            Err(LambdaError::InvalidParameterValue(_))
+        ));
+        assert!(matches!(
+            store.list_page(account, region, Some("invalid/name"), None, None, None),
+            Err(LambdaError::InvalidParameterValue(_))
+        ));
     }
 
     #[test]

@@ -2730,16 +2730,16 @@ impl CfnHandler {
             .ok_or_else(|| CfnError::Validation(format!("Stack with id {name} does not exist")))?;
         let stack = resource_view(stack);
         let entries = stack.resources.iter().map(|r| {
+            let (reason, timestamp) = resource_status_fields(&stack, r);
             (
                 r.logical_id.clone(),
                 format!(
-                    "<member>{}{}{}{}{}<LastUpdatedTimestamp>{}</LastUpdatedTimestamp></member>",
+                    "<member>{}{}{}{}{reason}{}</member>",
                     text_el("LogicalResourceId", &r.logical_id),
                     physical_resource_id(r),
                     text_el("ResourceType", &r.resource_type),
                     text_el("ResourceStatus", &r.status),
-                    resource_status_reason(&stack, r),
-                    xml_escape(&stack.creation_time),
+                    text_el("LastUpdatedTimestamp", timestamp),
                 ),
             )
         });
@@ -3519,30 +3519,32 @@ fn render_resource_detail(stack: &Stack, r: &StackResource) -> String {
     format!("<member>{}</member>", resource_detail_inner(stack, r))
 }
 
-fn resource_status_reason(stack: &Stack, r: &StackResource) -> String {
-    stack
-        .events
-        .iter()
-        .rev()
-        .find(|event| event.logical_id == r.logical_id && event.status == r.status)
+fn resource_status_fields<'a>(stack: &'a Stack, r: &StackResource) -> (String, &'a str) {
+    let event = stack.events.iter().rev().find(|event| {
+        event.logical_id == r.logical_id
+            && event.resource_type == r.resource_type
+            && event.status == r.status
+    });
+    let reason = event
         .and_then(|event| event.reason.as_deref())
         .map(|reason| text_el("ResourceStatusReason", reason))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let timestamp = event.map_or(stack.creation_time.as_str(), |event| &event.timestamp);
+    (reason, timestamp)
 }
 
 fn resource_detail_inner(stack: &Stack, r: &StackResource) -> String {
-    let reason = resource_status_reason(stack, r);
+    let (reason, timestamp) = resource_status_fields(stack, r);
     format!(
-        "{}{}{}{}{}{}{}<Timestamp>{}</Timestamp><LastUpdatedTimestamp>{}</LastUpdatedTimestamp>",
+        "{}{}{}{}{}{}{reason}{}{}",
         text_el("StackId", &stack.stack_id),
         text_el("StackName", &stack.stack_name),
         text_el("LogicalResourceId", &r.logical_id),
         physical_resource_id(r),
         text_el("ResourceType", &r.resource_type),
         text_el("ResourceStatus", &r.status),
-        reason,
-        xml_escape(&stack.creation_time),
-        xml_escape(&stack.creation_time),
+        text_el("Timestamp", timestamp),
+        text_el("LastUpdatedTimestamp", timestamp),
     )
 }
 
@@ -3799,11 +3801,16 @@ mod tests {
             last_updated_time: None,
             disable_rollback: false,
         };
+        stack.events[1].timestamp = "2026-01-02T03:04:05Z".into();
         let view = resource_view(stack.clone());
         let pending = view.resource("Custom").unwrap();
         assert_eq!(pending.status, "CREATE_IN_PROGRESS");
         assert!(pending.physical_id.is_empty());
-        assert!(!resource_detail_inner(&view, pending).contains("<PhysicalResourceId>"));
+        let detail = resource_detail_inner(&view, pending);
+        assert!(!detail.contains("<PhysicalResourceId>"));
+        assert!(
+            detail.contains("<LastUpdatedTimestamp>2026-01-02T03:04:05Z</LastUpdatedTimestamp>")
+        );
         assert!(
             stack.resources.is_empty(),
             "reading must not create provider ownership"
