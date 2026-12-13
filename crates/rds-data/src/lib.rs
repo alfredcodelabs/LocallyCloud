@@ -9,7 +9,7 @@ mod service;
 
 use std::sync::Arc;
 
-pub use config::{IdentityMode, RdsDataConfig, RdsDataLimits};
+pub use config::{IdentityMode, RdsDataConfig, RdsDataLimits, RdsDataRuntimeConfig};
 use locallycloud_core::handler::NativeHandler;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 pub use postgres::{ClusterResolver, PgClusterEndpoint};

@@ -28,6 +28,7 @@ const XMLNS: &str = "http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/";
 const VERSION: &str = "2015-12-01";
 const MAX_BODY: usize = 128 * 1024;
 const MAX_TARGETS: usize = 16;
+#[cfg(test)]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 macro_rules! elb_actions {
@@ -565,34 +566,20 @@ impl Elbv2Handler {
 
     pub fn with_vpc_preflight(vpc: Arc<dyn VpcPreflight>) -> Arc<Self> {
         Arc::new(Self {
-            groups: Arc::new(Mutex::new(BTreeMap::new())),
-            albs: Arc::new(Mutex::new(AlbState::default())),
-            persistence: None,
-            ready: Arc::new(AtomicBool::new(true)),
-            operation_limit: Arc::new(tokio::sync::Semaphore::new(32)),
-            registry: Weak::new(),
             vpc: Some(vpc),
-            resolver: None,
-            alb_network: None,
-            alb_endpoint: None,
+            ..Self::default()
         })
     }
 
-    pub fn with_integrations(
+    #[cfg(test)]
+    fn with_integrations(
         vpc: Arc<dyn VpcPreflight>,
         resolver: Arc<dyn TargetEndpointResolver>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            groups: Arc::new(Mutex::new(BTreeMap::new())),
-            albs: Arc::new(Mutex::new(AlbState::default())),
-            persistence: None,
-            ready: Arc::new(AtomicBool::new(true)),
-            operation_limit: Arc::new(tokio::sync::Semaphore::new(32)),
-            registry: Weak::new(),
             vpc: Some(vpc),
             resolver: Some(resolver),
-            alb_network: None,
-            alb_endpoint: None,
+            ..Self::default()
         })
     }
 
@@ -603,16 +590,11 @@ impl Elbv2Handler {
         endpoint: Arc<dyn AlbEndpointAllocator>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            groups: Arc::new(Mutex::new(BTreeMap::new())),
-            albs: Arc::new(Mutex::new(AlbState::default())),
-            persistence: None,
-            ready: Arc::new(AtomicBool::new(true)),
-            operation_limit: Arc::new(tokio::sync::Semaphore::new(32)),
-            registry: Weak::new(),
             vpc: Some(vpc),
             resolver: Some(resolver),
             alb_network: Some(network),
             alb_endpoint: Some(endpoint),
+            ..Self::default()
         })
     }
 
@@ -759,7 +741,8 @@ impl Elbv2Handler {
 
     /// Explicit diagnostic probe; DescribeTargetHealth only reads periodic cached state.
     /// Standalone target groups report Target.NotInUse.
-    pub async fn probe_registered_target(
+    #[cfg(test)]
+    async fn probe_registered_target(
         &self,
         account: &str,
         region: &str,
@@ -1954,7 +1937,8 @@ pub async fn register_with_state_and_alb_integrations(
 }
 
 /// Register the ALB slice with explicit network, target and local endpoint owners.
-pub fn register_with_alb_integrations(
+#[cfg(test)]
+fn register_with_alb_integrations(
     registry: &Arc<ServiceRegistry>,
     vpc: Arc<dyn VpcPreflight>,
     resolver: Arc<dyn TargetEndpointResolver>,
@@ -1962,16 +1946,6 @@ pub fn register_with_alb_integrations(
     endpoint: Arc<dyn AlbEndpointAllocator>,
 ) -> Arc<Elbv2Handler> {
     let handler = Elbv2Handler::with_alb_integrations(vpc, resolver, network, endpoint);
-    register_handler(registry, handler)
-}
-
-/// Register with both a scoped VPC lease and an owned local target resolver.
-pub fn register_with_integrations(
-    registry: &Arc<ServiceRegistry>,
-    vpc: Arc<dyn VpcPreflight>,
-    resolver: Arc<dyn TargetEndpointResolver>,
-) -> Arc<Elbv2Handler> {
-    let handler = Elbv2Handler::with_integrations(vpc, resolver);
     register_handler(registry, handler)
 }
 
@@ -2347,6 +2321,7 @@ async fn read_http_head(client: &mut TcpStream) -> Option<Vec<u8>> {
     timeout(Duration::from_secs(2), read).await.ok().flatten()
 }
 
+#[cfg(test)]
 async fn probe_http(endpoint: SocketAddr) -> ProbeHealth {
     if endpoint.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) {
         return ProbeHealth::FailedHealthChecks;

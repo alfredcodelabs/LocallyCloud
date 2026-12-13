@@ -68,6 +68,7 @@ pub struct StartupConfig {
     pub kms: locallycloud_kms::KmsConfig,
     pub monitoring: locallycloud_cloudwatch_monitoring::MonitoringConfig,
     pub cognito: CognitoConfig,
+    pub rds_data: locallycloud_rds_data::RdsDataRuntimeConfig,
     pub cloudtrail: locallycloud_cloudtrail::CloudTrailConfig,
     pub logs: LogsConfig,
     pub rds: locallycloud_rds::ResolvedRdsConfig,
@@ -151,6 +152,7 @@ struct FileConfig {
     kms: locallycloud_kms::KmsConfig,
     monitoring: locallycloud_cloudwatch_monitoring::MonitoringConfig,
     cognito: CognitoConfig,
+    rds_data: locallycloud_rds_data::RdsDataRuntimeConfig,
     cloudtrail: locallycloud_cloudtrail::CloudTrailConfig,
     logs: LogsConfig,
     rds: locallycloud_rds::RdsConfig,
@@ -269,6 +271,10 @@ impl StartupConfig {
             .map_err(StartupError::Invalid)?;
         let cognito = document
             .cognito
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let rds_data = document
+            .rds_data
             .resolve_with(get)
             .map_err(StartupError::Invalid)?;
         let cloudtrail = document
@@ -419,6 +425,7 @@ impl StartupConfig {
             kms,
             monitoring,
             cognito,
+            rds_data,
             cloudtrail,
             logs,
             rds,

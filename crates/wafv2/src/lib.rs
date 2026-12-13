@@ -24,6 +24,7 @@ const PREFIX: &str = "AWSWAF_20190729.";
 const MAX_BODY: usize = 256 * 1024;
 const MAX_RESOURCES: usize = 1000;
 const MAX_RULES: usize = 100;
+const MAX_LIST_RESULTS: u64 = 100;
 const MAX_ADDRESSES: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,21 +179,19 @@ pub struct WafHandler {
 
 impl WafHandler {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Arc::new(Mutex::new(State::default())),
-            published: Arc::default(),
-            persistence: None,
-            stage_resolver: None,
-            registry: Weak::new(),
-        })
+        Self::in_memory(None)
     }
 
     pub fn new_with_stage_resolver(resolver: Arc<dyn StageResolver>) -> Arc<Self> {
+        Self::in_memory(Some(resolver))
+    }
+
+    fn in_memory(stage_resolver: Option<Arc<dyn StageResolver>>) -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(Mutex::new(State::default())),
             published: Arc::default(),
             persistence: None,
-            stage_resolver: Some(resolver),
+            stage_resolver,
             registry: Weak::new(),
         })
     }
@@ -1278,10 +1277,10 @@ fn stage_arn(req: &ServiceRequest, arn: &str) -> Result<(), WafError> {
 }
 fn list_limit(body: &Map<String, Value>) -> Result<usize, WafError> {
     match body.get("Limit") {
-        None => Ok(100),
+        None => Ok(MAX_LIST_RESULTS as usize),
         Some(value) => value
             .as_u64()
-            .filter(|limit| (1..=100).contains(limit))
+            .filter(|limit| (1..=MAX_LIST_RESULTS).contains(limit))
             .map(|limit| limit as usize)
             .ok_or_else(WafError::invalid),
     }

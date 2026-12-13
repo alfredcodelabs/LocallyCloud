@@ -99,13 +99,18 @@ impl ManagedPermission {
             Self::SsmParameterReadOnly => Some(PARAMETER_PERMISSION_ARN),
         }
     }
+    pub(crate) fn name_and_version(self) -> Option<(&'static str, i32)> {
+        match self {
+            Self::None => None,
+            Self::Subnet => Some((SUBNET_PERMISSION_NAME, SUBNET_PERMISSION_VERSION)),
+            Self::SsmParameterReadOnly => {
+                Some((PARAMETER_PERMISSION_NAME, PARAMETER_PERMISSION_VERSION))
+            }
+        }
+    }
     pub(crate) fn summary(self) -> Option<serde_json::Value> {
         let kind = self.kind()?;
-        let (name, version) = match self {
-            Self::None => return None,
-            Self::Subnet => (SUBNET_PERMISSION_NAME, SUBNET_PERMISSION_VERSION),
-            Self::SsmParameterReadOnly => (PARAMETER_PERMISSION_NAME, PARAMETER_PERMISSION_VERSION),
-        };
+        let (name, version) = self.name_and_version()?;
         Some(
             serde_json::json!({"arn":self.arn()?,"version":version.to_string(),"defaultVersion":true,"name":name,"resourceType":kind.as_str(),"status":"ATTACHABLE","isResourceTypeDefault":true,"permissionType":"AWS_MANAGED","featureSet":"STANDARD"}),
         )

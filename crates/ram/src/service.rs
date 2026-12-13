@@ -752,11 +752,9 @@ fn permission(arn: &str, version: Option<i32>) -> Result<ManagedPermission, RamE
             ))
         }
     };
-    let expected = match permission {
-        ManagedPermission::Subnet => SUBNET_PERMISSION_VERSION,
-        ManagedPermission::SsmParameterReadOnly => PARAMETER_PERMISSION_VERSION,
-        ManagedPermission::None => return Err(RamError::InvalidParameter),
-    };
+    let (_, expected) = permission
+        .name_and_version()
+        .ok_or(RamError::InvalidParameter)?;
     if version.is_some_and(|value| value != expected) {
         return Err(RamError::UnknownResource);
     }

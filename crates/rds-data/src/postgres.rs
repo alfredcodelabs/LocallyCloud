@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
@@ -113,10 +113,14 @@ impl PgState {
         if reaper.is_some() {
             return;
         }
-        let state = self.clone();
+        let owner = Arc::downgrade(self);
+        let interval = self.config.runtime.reaper_interval();
         *reaper = Some(tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(interval).await;
+                let Some(state) = owner.upgrade() else {
+                    break;
+                };
                 if state.shutdown.load(Ordering::Acquire) {
                     break;
                 }
@@ -131,8 +135,12 @@ impl PgState {
                         .map(|(id, transaction)| (id.clone(), transaction.clone()))
                         .collect::<Vec<_>>()
                 };
+                drop(state);
                 for (id, transaction) in candidates {
                     let _operation = transaction.operation_lock.lock().await;
+                    let Some(state) = owner.upgrade() else {
+                        return;
+                    };
                     if !transaction.closed.load(Ordering::Acquire)
                         && !state.expired(&transaction, Instant::now())
                     {
@@ -144,6 +152,7 @@ impl PgState {
                         .lock()
                         .expect("transactions lock")
                         .remove(&id);
+                    drop(state);
                     let _ = transaction.client.simple_query("ROLLBACK").await;
                 }
             }
@@ -859,6 +868,16 @@ mod tests {
             account_id: "000000000000".to_owned(),
             request_id: "test".to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn removing_service_owners_releases_reaper_state() {
+        let state = Arc::new(PgState::new(RdsDataConfig::default()));
+        let observer = Arc::downgrade(&state);
+        state.ensure_reaper().await;
+        tokio::task::yield_now().await;
+        drop(state);
+        assert!(observer.upgrade().is_none());
     }
 
     #[tokio::test]

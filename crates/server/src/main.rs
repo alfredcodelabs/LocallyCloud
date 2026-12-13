@@ -1133,7 +1133,10 @@ async fn main() {
             }
         }
     };
-    let rds_data_config = locallycloud_rds_data::RdsDataConfig::default();
+    let rds_data_config = locallycloud_rds_data::RdsDataConfig {
+        runtime: startup.rds_data,
+        ..Default::default()
+    };
     let rds_data_handle = match locallycloud_rds_data::register_with_cluster_resolver(
         &registry,
         rds_data_config,
