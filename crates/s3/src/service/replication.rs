@@ -10,9 +10,8 @@ use locallycloud_core::integration::request_context::verified_request_context;
 use super::*;
 use crate::notifications::{DeliveryRequest, EventType};
 use crate::replication::{
-    Configuration, Job, MarkerReplication, Status, ACTION_PUT, ACTION_READ_TAGS,
-    ACTION_READ_VERSION, ACTION_REPLICATE, ACTION_REPLICATE_DELETE, ACTION_REPLICATE_TAGS,
-    JOB_QUERY, SERVICE_PRINCIPAL,
+    Configuration, Job, MarkerReplication, Status, ACTION_PUT, ACTION_READ_VERSION,
+    ACTION_REPLICATE, ACTION_REPLICATE_DELETE, ACTION_REPLICATE_TAGS, JOB_QUERY, SERVICE_PRINCIPAL,
 };
 use crate::store::{SseAlgorithm, StoredVersion, VersionValue, VersioningState};
 
@@ -395,7 +394,7 @@ impl S3Handler {
                 .await?;
             if matches!(&version.value, VersionValue::Object(object) if !object.tags.is_empty()) {
                 authorized_request.region = source_region;
-                self.authorize_action(&authorized_request, ACTION_READ_TAGS, &source_arn)
+                self.authorize_action(&authorized_request, GET_OBJECT_VERSION_TAGGING, &source_arn)
                     .await?;
                 authorized_request.region = destination_region.clone();
                 self.authorize_action(&authorized_request, ACTION_REPLICATE_TAGS, &destination_arn)

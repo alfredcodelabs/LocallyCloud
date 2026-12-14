@@ -12,7 +12,6 @@ pub(crate) const QUERY: &str = "replication";
 pub(crate) const ACTION_GET: &str = "s3:GetReplicationConfiguration";
 pub(crate) const ACTION_PUT: &str = "s3:PutReplicationConfiguration";
 pub(crate) const ACTION_READ_VERSION: &str = "s3:GetObjectVersionForReplication";
-pub(crate) const ACTION_READ_TAGS: &str = "s3:GetObjectVersionTagging";
 pub(crate) const ACTION_REPLICATE: &str = "s3:ReplicateObject";
 pub(crate) const ACTION_REPLICATE_TAGS: &str = "s3:ReplicateTags";
 pub(crate) const ACTION_REPLICATE_DELETE: &str = "s3:ReplicateDelete";

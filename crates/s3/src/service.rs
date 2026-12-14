@@ -43,6 +43,10 @@ mod replication;
 
 mod lifecycle;
 
+const OBJECT_TAGGING_QUERY: &str = "tagging";
+const GET_OBJECT_TAGGING: &str = "s3:GetObjectTagging";
+const GET_OBJECT_VERSION_TAGGING: &str = "s3:GetObjectVersionTagging";
+
 const OBJECT_LOCK_QUERY: &str = "object-lock";
 const GET_BUCKET_OBJECT_LOCK: &str = "s3:GetBucketObjectLockConfiguration";
 const PUT_BUCKET_OBJECT_LOCK: &str = "s3:PutBucketObjectLockConfiguration";
@@ -1002,15 +1006,39 @@ impl S3Handler {
                 }
             })
         });
-        let bucket = resource
-            .strip_prefix("arn:aws:s3:::")
-            .map(|value| value.split('/').next().unwrap_or(value));
+        let (bucket, key) = match resource.strip_prefix("arn:aws:s3:::") {
+            Some(value) => match value.split_once('/') {
+                Some((bucket, key)) => (Some(bucket), Some(key)),
+                None => (Some(value), None),
+            },
+            None => (None, None),
+        };
+        let mut context =
+            BTreeMap::from([("aws:requestedregion".into(), vec![req.region.clone()])]);
+        let tagging_query = (req.method == Method::GET
+            && matches!(action, GET_OBJECT_TAGGING | GET_OBJECT_VERSION_TAGGING))
+        .then(|| QueryParams::parse(req.uri.query()));
+        let tagging_version = tagging_query
+            .as_ref()
+            .and_then(|query| query.get("versionId"));
+        if let Some(version) = tagging_version {
+            context.insert("s3:versionid".into(), vec![version.into()]);
+        }
+        let tagging_key = key.filter(|_| tagging_query.is_some());
         let (owner, policy) = if action == "s3:CreateBucket" {
             (req.account_id.clone(), None)
         } else if let Some(bucket) = bucket {
             if let Some((owner, state)) = self.store.resource_bucket(bucket) {
-                let policy = state.read().await.policy.clone();
-                (owner, policy)
+                let state = state.read().await;
+                // Evaluate IAM before returning a missing object or version error.
+                if let Some((object, _)) = tagging_key
+                    .and_then(|key| ops::selected_object(&state, key, tagging_version).ok())
+                {
+                    context.extend(object.tags.iter().map(|(key, value)| {
+                        (format!("s3:existingobjecttag/{key}"), vec![value.clone()])
+                    }));
+                }
+                (owner, state.policy.clone())
             } else {
                 (req.account_id.clone(), None)
             }
@@ -1029,8 +1057,6 @@ impl S3Handler {
         {
             return Ok(());
         }
-        let mut context =
-            BTreeMap::from([("aws:requestedregion".into(), vec![req.region.clone()])]);
         if let Some(value) = req
             .headers
             .get("x-amz-content-sha256")
@@ -1327,7 +1353,7 @@ impl S3Handler {
             }
             (&Method::PUT, Shape::Object(_, _)) => q.only_keys(&["uploadId", "partNumber"]),
             (&Method::GET, Shape::Object(_, _)) => {
-                q.only_keys(&["versionId"])
+                q.only_keys(&["versionId", OBJECT_TAGGING_QUERY])
                     || (q.has("uploadId")
                         && q.only_keys(&["uploadId", "part-number-marker", "max-parts"]))
             }
@@ -2126,8 +2152,15 @@ impl S3Handler {
                 })
                 .await
             }
-            (&Method::GET, Shape::Object(b, k)) if q.has("tagging") => {
-                ops::get_object_tagging(&ctx, b, k, q.get("versionId")).await
+            (&Method::GET, Shape::Object(b, k)) if q.has(OBJECT_TAGGING_QUERY) => {
+                let version = q.get("versionId");
+                let action = match version {
+                    Some(_) => GET_OBJECT_VERSION_TAGGING,
+                    None => GET_OBJECT_TAGGING,
+                };
+                self.authorize_action(req, action, &format!("arn:aws:s3:::{b}/{k}"))
+                    .await?;
+                ops::get_object_tagging(&ctx, b, k, version).await
             }
             (&Method::GET, Shape::Object(b, k)) if q.has("retention") => {
                 ops::get_object_retention(&ctx, b, k, q.get("versionId")).await
@@ -3158,6 +3191,108 @@ mod tests {
         ("x-locallycloud-verified-external-sigv4", "1"),
         ("authorization", "AWS4-HMAC-SHA256 Credential=AKIATEST/20260925/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000"),
     ];
+
+    // https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectTagging.html
+    #[tokio::test]
+    async fn strict_get_object_tagging_authorizes_the_selected_version() {
+        let (handler, _registry, policy) = write_policy_handler();
+        for (path, body) in [
+            ("/tagged", ""),
+            (
+                "/tagged?versioning",
+                "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+            ),
+        ] {
+            assert_eq!(
+                handler
+                    .handle(req(Method::PUT, path, body, &[]))
+                    .await
+                    .status(),
+                200
+            );
+        }
+        let first = handler
+            .handle(req(
+                Method::PUT,
+                "/tagged/key",
+                "old",
+                &[("x-amz-tagging", "stage=old")],
+            ))
+            .await;
+        let version = first.headers()["x-amz-version-id"].to_str().unwrap();
+        assert_eq!(
+            handler
+                .handle(req(
+                    Method::PUT,
+                    "/tagged/key",
+                    "new",
+                    &[("x-amz-tagging", "stage=new")]
+                ))
+                .await
+                .status(),
+            200,
+        );
+        let version_path = format!("/tagged/key?tagging&versionId={version}");
+        for (path, action, tag, expected_version) in [
+            (
+                "/tagged/key?tagging&x-id=GetObjectTagging",
+                "s3:GetObjectTagging",
+                "new",
+                None,
+            ),
+            (
+                version_path.as_str(),
+                "s3:GetObjectVersionTagging",
+                "old",
+                Some(version),
+            ),
+        ] {
+            policy.allow.store(false, Ordering::SeqCst);
+            let (status, body) = body_string(
+                handler
+                    .handle(req(Method::GET, path, "", VERIFIED_WRITE_HEADERS))
+                    .await,
+            )
+            .await;
+            assert_eq!(status, 403);
+            assert!(body.contains("<Code>AccessDenied</Code>"));
+            policy.allow.store(true, Ordering::SeqCst);
+            let response = handler
+                .handle(req(Method::GET, path, "", VERIFIED_WRITE_HEADERS))
+                .await;
+            if let Some(version) = expected_version {
+                assert_eq!(response.headers()["x-amz-version-id"], version);
+            }
+            let (status, body) = body_string(response).await;
+            assert_eq!(status, 200);
+            assert!(body.contains(&format!("<Value>{tag}</Value>")));
+            let seen = policy.requests.lock().unwrap();
+            for request in seen.iter().rev().take(2) {
+                assert_eq!(request.action, action);
+                assert_eq!(request.resource, "arn:aws:s3:::tagged/key");
+                assert_eq!(request.context["s3:existingobjecttag/stage"], [tag]);
+                assert_eq!(
+                    request
+                        .context
+                        .get("s3:versionid")
+                        .map(|values| values[0].as_str()),
+                    expected_version,
+                );
+            }
+        }
+        assert_eq!(
+            handler
+                .handle(req(
+                    Method::GET,
+                    "/tagged/key?tagging&uploadId=other",
+                    "",
+                    VERIFIED_WRITE_HEADERS
+                ))
+                .await
+                .status(),
+            501,
+        );
+    }
 
     #[tokio::test]
     async fn sdk_v3_x_id_preserves_strict_action_authorization_and_unknown_rejection() {

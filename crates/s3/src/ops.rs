@@ -1688,16 +1688,19 @@ pub async fn get_object_retention(
     let b = bucket(ctx, bucket_name).await?;
     let guard = b.read().await;
     let (object, resolved) = selected_object(&guard, key, version_id)?;
-    let content = object.retention.map_or_else(String::new, |retention| {
-        format!(
-            "{}{}",
-            text_el("Mode", retention.mode.as_str()),
-            text_el(
-                "RetainUntilDate",
-                &retention.retain_until.format(&Rfc3339).unwrap_or_default()
+    let content = object
+        .retention
+        .as_ref()
+        .map_or_else(String::new, |retention| {
+            format!(
+                "{}{}",
+                text_el("Mode", retention.mode.as_str()),
+                text_el(
+                    "RetainUntilDate",
+                    &retention.retain_until.format(&Rfc3339).unwrap_or_default()
+                )
             )
-        )
-    });
+        });
     let mut response = xml_ok(
         format!("{DECL}<Retention xmlns=\"{S3_XMLNS}\">{content}</Retention>"),
         ctx.request_id,
@@ -2051,11 +2054,11 @@ fn prepare_put_body(
     Ok((body, checksums))
 }
 
-fn selected_object(
-    bucket: &BucketState,
+pub(super) fn selected_object<'a>(
+    bucket: &'a BucketState,
     key: &str,
     version_id: Option<&str>,
-) -> Result<(StoredObject, Option<String>), S3Error> {
+) -> Result<(&'a StoredObject, Option<String>), S3Error> {
     if let Some(version_id) = version_id {
         if let Some(version) = bucket
             .versions
@@ -2063,9 +2066,7 @@ fn selected_object(
             .and_then(|chain| chain.iter().find(|version| version.id == version_id))
         {
             return match &version.value {
-                VersionValue::Object(object) => {
-                    Ok((object.as_ref().clone(), Some(version.id.clone())))
-                }
+                VersionValue::Object(object) => Ok((object.as_ref(), Some(version.id.clone()))),
                 VersionValue::DeleteMarker => Err(S3Error::DeleteMarkerVersion(version.id.clone())),
             };
         }
@@ -2073,7 +2074,6 @@ fn selected_object(
             return bucket
                 .objects
                 .get(key)
-                .cloned()
                 .map(|object| (object, Some("null".to_string())))
                 .ok_or(S3Error::NoSuchKey);
         }
@@ -2087,7 +2087,7 @@ fn selected_object(
     {
         return Err(S3Error::NoSuchKeyDeleteMarker);
     }
-    let object = bucket.objects.get(key).cloned().ok_or(S3Error::NoSuchKey)?;
+    let object = bucket.objects.get(key).ok_or(S3Error::NoSuchKey)?;
     let version_id = if bucket.versioning == VersioningState::NeverEnabled {
         None
     } else {
@@ -2108,7 +2108,7 @@ pub(crate) async fn read_object_body(
 ) -> Result<Bytes, S3Error> {
     let bucket = bucket(ctx, bucket_name).await?;
     let guard = bucket.read().await;
-    let object = selected_object(&guard, key, version_id)?.0;
+    let object = selected_object(&guard, key, version_id)?.0.clone();
     drop(guard);
     open_body(ctx, bucket_name, key, &object.body, &object.encryption)
         .await?
@@ -2125,7 +2125,8 @@ pub async fn get_object(
     let b = bucket(ctx, bucket_name).await?;
     let guard = b.read().await;
     let (object, resolved_version) = selected_object(&guard, key, version_id)?;
-    check_read_conditions(headers, &object)?;
+    check_read_conditions(headers, object)?;
+    let object = object.clone();
     drop(guard);
 
     let opened = open_body(ctx, bucket_name, key, &object.body, &object.encryption).await?;
@@ -2163,9 +2164,9 @@ pub async fn head_object(
     let b = bucket(ctx, bucket_name).await?;
     let guard = b.read().await;
     let (object, resolved_version) = selected_object(&guard, key, version_id)?;
-    check_read_conditions(headers, &object)?;
+    check_read_conditions(headers, object)?;
     Ok(object_response(
-        &object,
+        object,
         None,
         Body::empty(),
         ctx.request_id,
@@ -2861,7 +2862,9 @@ pub async fn copy_object(
     let src = copy_source_bucket(ctx, &src_bucket)?;
     let (source_object, source_is_current) = {
         let guard = src.read().await;
-        let selected = selected_object(&guard, &src_key, src_version.as_deref())?.0;
+        let selected = selected_object(&guard, &src_key, src_version.as_deref())?
+            .0
+            .clone();
         let source_is_current = src_version.as_deref().is_none_or(|version_id| {
             guard
                 .versions
@@ -3279,7 +3282,9 @@ pub async fn upload_part_copy(
     let src = copy_source_bucket(ctx, &src_bucket)?;
     let source_object = {
         let guard = src.read().await;
-        selected_object(&guard, &src_key, src_version.as_deref())?.0
+        selected_object(&guard, &src_key, src_version.as_deref())?
+            .0
+            .clone()
     };
     check_copy_conditions(headers, &source_object)?;
     let source_body = open_body(
