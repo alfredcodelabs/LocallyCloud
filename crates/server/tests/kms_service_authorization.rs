@@ -145,6 +145,8 @@ impl Fixture {
             "sqs" => "AmazonSQS",
             "states" => "AWSStepFunctions",
             "kms" => "TrentService",
+            "kinesis" => "Kinesis_20131202",
+            "logs" => "Logs_20140328",
             "secretsmanager" => "secretsmanager",
             _ => unreachable!(),
         };
@@ -228,6 +230,141 @@ impl Fixture {
         let created = self.ok(ADMIN, "kms", "CreateKey", json!({"Policy":json!({"Statement":{"Effect":"Allow","Principal":{"AWS":principals},"Action":"kms:*","Resource":"*"}}).to_string()})).await;
         created["KeyMetadata"]["KeyId"].as_str().unwrap().into()
     }
+}
+
+// https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/SubscriptionFilters.html
+#[tokio::test]
+async fn log_subscription_assumes_scoped_role_and_delivers_gzip_to_kinesis() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use locallycloud_iam_sts::model::IamRole;
+    use std::io::Read;
+
+    let fixture = Fixture::new();
+    locallycloud_cloudwatch_logs::register(&fixture.registry).unwrap();
+    locallycloud_kinesis::register(&fixture.registry);
+    let stream_arn = format!("arn:aws:kinesis:us-east-1:{ACCOUNT}:stream/log-events");
+    let role_arn = format!("arn:aws:iam::{ACCOUNT}:role/log-subscription");
+    let group_arn = format!("arn:aws:logs:us-east-1:{ACCOUNT}:log-group:forwarded");
+    assert!(matches!(fixture.iam.create_role(ACCOUNT, IamRole {
+        role_name: "log-subscription".into(),
+        role_id: "AROALOGSUBSCRIPTION".into(),
+        arn: role_arn.clone(),
+        path: "/".into(),
+        create_date: "2026-01-01T00:00:00Z".into(),
+        assume_role_policy_document: json!({"Statement":{"Effect":"Allow","Principal":{"Service":"logs.amazonaws.com"},"Action":"sts:AssumeRole","Condition":{"ArnEquals":{"aws:SourceArn":group_arn}}}}).to_string(),
+        description: None,
+        max_session_duration: 3600,
+        permission_boundary: None,
+        tags: BTreeMap::new(),
+        attached_policies: Vec::new(),
+        inline_policies: BTreeMap::from([("delivery".into(), json!({"Statement":{"Effect":"Allow","Action":"kinesis:PutRecord","Resource":stream_arn}}).to_string())]),
+    }), locallycloud_iam_sts::store::Created::Inserted(_)));
+    fixture
+        .ok(
+            ADMIN,
+            "kinesis",
+            "CreateStream",
+            json!({"StreamName":"log-events","ShardCount":1}),
+        )
+        .await;
+    fixture
+        .ok(
+            ADMIN,
+            "logs",
+            "CreateLogGroup",
+            json!({"logGroupName":"forwarded"}),
+        )
+        .await;
+    fixture
+        .ok(
+            ADMIN,
+            "logs",
+            "CreateLogGroup",
+            json!({"logGroupName":"different"}),
+        )
+        .await;
+    fixture
+        .ok(
+            ADMIN,
+            "logs",
+            "CreateLogStream",
+            json!({"logGroupName":"forwarded","logStreamName":"application"}),
+        )
+        .await;
+    let filter = json!({"logGroupName":"forwarded","filterName":"destination","filterPattern":"ERROR","destinationArn":stream_arn,"roleArn":role_arn});
+    fixture.actor_policy(
+        json!([{"Effect":"Allow","Action":"logs:PutSubscriptionFilter","Resource":"*"}]),
+    );
+    let (status, denial) = fixture
+        .call(ACTOR, "logs", "PutSubscriptionFilter", filter.clone())
+        .await;
+    assert_eq!(status, 400, "{denial}");
+    assert_eq!(denial["__type"], "AccessDeniedException");
+    fixture.actor_policy(json!([
+        {"Effect":"Allow","Action":"logs:PutSubscriptionFilter","Resource":"*"},
+        {"Effect":"Allow","Action":"iam:PassRole","Resource":role_arn,"Condition":{"StringEquals":{"iam:PassedToService":"logs.amazonaws.com"}}}
+    ]));
+    let mut unrelated = filter.clone();
+    unrelated["logGroupName"] = json!("different");
+    let (status, denial) = fixture
+        .call(ACTOR, "logs", "PutSubscriptionFilter", unrelated)
+        .await;
+    assert_eq!(status, 400, "{denial}");
+    assert_eq!(denial["__type"], "AccessDeniedException");
+    fixture
+        .ok(ACTOR, "logs", "PutSubscriptionFilter", filter)
+        .await;
+    let description = fixture
+        .ok(
+            ADMIN,
+            "logs",
+            "DescribeSubscriptionFilters",
+            json!({"logGroupName":"forwarded"}),
+        )
+        .await;
+    assert_eq!(description["subscriptionFilters"][0]["roleArn"], role_arn);
+
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    fixture.ok(ADMIN,"logs","PutLogEvents",json!({"logGroupName":"forwarded","logStreamName":"application","logEvents":[{"timestamp":timestamp,"message":"INFO ignored"},{"timestamp":timestamp,"message":"ERROR subscribed"}]})).await;
+    let shards = fixture
+        .ok(
+            ADMIN,
+            "kinesis",
+            "ListShards",
+            json!({"StreamName":"log-events"}),
+        )
+        .await;
+    let iterator = fixture.ok(ADMIN,"kinesis","GetShardIterator",json!({"StreamName":"log-events","ShardId":shards["Shards"][0]["ShardId"],"ShardIteratorType":"TRIM_HORIZON"})).await;
+    let mut cursor = iterator["ShardIterator"].as_str().unwrap().to_owned();
+    let data = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let records = fixture
+                .ok(
+                    ADMIN,
+                    "kinesis",
+                    "GetRecords",
+                    json!({"ShardIterator":cursor}),
+                )
+                .await;
+            if let Some(data) = records["Records"][0]["Data"].as_str() {
+                break STANDARD.decode(data).unwrap();
+            }
+            cursor = records["NextShardIterator"].as_str().unwrap().to_owned();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut decoded = String::new();
+    flate2::read::GzDecoder::new(data.as_slice())
+        .read_to_string(&mut decoded)
+        .unwrap();
+    let payload: Value = serde_json::from_str(&decoded).unwrap();
+    assert_eq!(payload["messageType"], "DATA_MESSAGE");
+    assert_eq!(payload["logGroup"], "forwarded");
+    assert_eq!(payload["logEvents"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["logEvents"][0]["message"], "ERROR subscribed");
 }
 
 // https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-targets.html

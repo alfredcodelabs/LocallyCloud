@@ -179,6 +179,7 @@ impl IamStsState {
                 "scheduler.amazonaws.com" => ("scheduler", "schedule-group/"),
                 "apigateway.amazonaws.com" => ("execute-api", ""),
                 "cloudformation.amazonaws.com" => ("cloudformation", "stack/"),
+                "logs.amazonaws.com" => ("logs", "log-group:"),
                 _ => return Err(AuthorizationError::InvalidRequest),
             };
             if parts.len() != 6

@@ -19,6 +19,8 @@ use crate::protocol::{
 };
 use crate::store::LogsStore;
 use crate::subscription_delivery::lambda_call;
+use crate::subscription_target::Destination;
+use locallycloud_core::handler::ServiceRequest;
 
 const MAX_FILTERS_PER_GROUP: usize = 5;
 const MAX_REGEX_PER_GROUP: usize = 5;
@@ -38,14 +40,10 @@ pub(crate) async fn put(
     scope: ScopeKey,
     now_ms: i64,
     mode: SubscriptionWrite,
+    operator: &ServiceRequest,
 ) -> Result<(), LogsError> {
     validate_group_name(&request.log_group_name)?;
     validate_filter_name(&request.filter_name)?;
-    if request.role_arn.is_some() {
-        return Err(LogsError::InvalidParameter(
-            "roleArn is not supported for direct Lambda subscriptions".into(),
-        ));
-    }
     if request.apply_on_transformed_logs.is_some()
         || request.field_selection_criteria.is_some()
         || request.emit_system_fields.is_some()
@@ -60,9 +58,44 @@ pub(crate) async fn put(
             "distribution must be ByLogStream or Random".into(),
         ));
     }
-    let function_name = lambda_function_name(&request.destination_arn, &scope)?;
+    let destination = Destination::parse(&request.destination_arn, request.role_arn, &scope)?;
     let pattern = Arc::new(FilterPattern::compile(Some(&request.filter_pattern))?);
 
+    match &destination {
+        Destination::Lambda(function_name) => {
+            validate_lambda(registry, &scope, &request.log_group_name, function_name).await?;
+        }
+        Destination::Stream(stream) => {
+            stream.validate(registry, &scope, &request.log_group_name, operator)?;
+        }
+    }
+    store.put_subscription_filter(
+        &GroupKey {
+            scope,
+            name: request.log_group_name,
+        },
+        SubscriptionFilter {
+            name: request.filter_name,
+            pattern_text: request.filter_pattern,
+            pattern,
+            destination_arn: request.destination_arn,
+            destination,
+            distribution,
+            creation_time_ms: now_ms,
+            revision: 0,
+        },
+        MAX_FILTERS_PER_GROUP,
+        MAX_REGEX_PER_GROUP,
+        mode,
+    )
+}
+
+async fn validate_lambda(
+    registry: &ServiceRegistry,
+    scope: &ScopeKey,
+    group: &str,
+    function_name: &str,
+) -> Result<(), LogsError> {
     let lambda = ServiceName::new("lambda");
     if registry.native_handler(&lambda).is_none() {
         return Err(LogsError::OperationUnavailable(
@@ -74,9 +107,9 @@ pub(crate) async fn put(
     })?;
     let response = DeliveryEngine::new(dispatcher)
         .deliver_sync(lambda_call(
-            &scope,
-            &request.log_group_name,
-            &function_name,
+            scope,
+            group,
+            function_name,
             b"{}".to_vec(),
             "DryRun",
         )?)
@@ -87,25 +120,7 @@ pub(crate) async fn put(
         ));
     }
 
-    store.put_subscription_filter(
-        &GroupKey {
-            scope,
-            name: request.log_group_name,
-        },
-        SubscriptionFilter {
-            name: request.filter_name,
-            pattern_text: request.filter_pattern,
-            pattern,
-            destination_arn: request.destination_arn,
-            function_name,
-            distribution,
-            creation_time_ms: now_ms,
-            revision: 0,
-        },
-        MAX_FILTERS_PER_GROUP,
-        MAX_REGEX_PER_GROUP,
-        mode,
-    )
+    Ok(())
 }
 
 pub fn describe(
@@ -160,6 +175,7 @@ pub fn describe(
             filter_pattern: filter.pattern_text.clone(),
             destination_arn: filter.destination_arn.clone(),
             distribution: filter.distribution.clone(),
+            role_arn: filter.destination.role_arn().map(str::to_owned),
             creation_time: filter.creation_time_ms,
         })
         .collect();
@@ -203,33 +219,12 @@ pub(crate) fn deliveries_for_events(
             (!matches.is_empty()).then(|| SubscriptionDeliveryCandidate {
                 filter_name: filter.name.clone(),
                 filter_revision: filter.revision,
-                function_name: filter.function_name.clone(),
+                destination: filter.destination.clone(),
+                random_distribution: filter.distribution == "Random",
                 events: matches,
             })
         })
         .collect()
-}
-
-fn lambda_function_name(arn: &str, scope: &ScopeKey) -> Result<String, LogsError> {
-    let parts: Vec<_> = arn.split(':').collect();
-    if parts.len() != 7
-        || parts[0] != "arn"
-        || parts[1] != "aws"
-        || parts[2] != "lambda"
-        || parts[3] != scope.region
-        || parts[4] != scope.account_id
-        || parts[5] != "function"
-        || parts[6].is_empty()
-        || parts[6].len() > 64
-        || !parts[6]
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(LogsError::InvalidParameter(
-            "destinationArn must be a same-scope unqualified Lambda function ARN".into(),
-        ));
-    }
-    Ok(parts[6].to_owned())
 }
 
 fn validate_filter_name(name: &str) -> Result<(), LogsError> {

@@ -33,13 +33,6 @@ fn properties(logical: &str, props: &Value) -> Result<Properties, CfnError> {
     }
     for (field, present) in [
         (
-            "RoleArn",
-            props
-                .role_arn
-                .as_ref()
-                .is_some_and(|value| !value.is_empty()),
-        ),
-        (
             "ApplyOnTransformedLogs",
             props.apply_on_transformed_logs == Some(true),
         ),
@@ -108,6 +101,9 @@ impl Provisioner {
         let mut body = json!({"filterName":name,"logGroupName":props.log_group_name,"filterPattern":props.filter_pattern,"destinationArn":props.destination_arn});
         if let Some(distribution) = &props.distribution {
             body["distribution"] = json!(distribution);
+        }
+        if let Some(role) = &props.role_arn {
+            body["roleArn"] = json!(role);
         }
         self.call_logs_with_headers("PutSubscriptionFilter", body, logical, headers)
             .await?;

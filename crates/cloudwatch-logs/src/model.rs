@@ -148,7 +148,8 @@ pub struct SubscriptionFilter {
     #[serde(skip, default = "empty_pattern")]
     pub pattern: Arc<FilterPattern>,
     pub destination_arn: String,
-    pub function_name: String,
+    #[serde(alias = "function_name")]
+    pub(crate) destination: crate::subscription_target::Destination,
     pub distribution: String,
     pub creation_time_ms: i64,
     pub revision: u64,
@@ -160,7 +161,10 @@ pub struct PendingSubscriptionDelivery {
     pub group_key: GroupKey,
     pub filter_name: String,
     pub filter_revision: u64,
-    pub function_name: String,
+    #[serde(alias = "function_name")]
+    pub(crate) destination: crate::subscription_target::Destination,
+    #[serde(default)]
+    pub(crate) random_distribution: bool,
     pub log_stream_name: String,
     pub events: Vec<StoredEvent>,
     pub status: SubscriptionDeliveryStatus,
@@ -175,7 +179,8 @@ pub enum SubscriptionDeliveryStatus {
 pub struct SubscriptionDeliveryCandidate {
     pub filter_name: String,
     pub filter_revision: u64,
-    pub function_name: String,
+    pub(crate) destination: crate::subscription_target::Destination,
+    pub(crate) random_distribution: bool,
     pub events: Vec<StoredEvent>,
 }
 

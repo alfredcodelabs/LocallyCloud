@@ -23,7 +23,7 @@ use crate::model::{PendingSubscriptionDelivery, ScopeKey, StoredEvent};
 use crate::store::LogsStore;
 
 const DELIVERY_BATCH_SIZE: usize = 100;
-use locallycloud_core::integration::lambda::MAX_ASYNC_PAYLOAD_BYTES;
+use crate::subscription_target::{source_arn, Destination};
 
 pub struct SubscriptionDeliveryWorker {
     retry_interval: std::time::Duration,
@@ -113,11 +113,12 @@ async fn run(
             };
             let mut failed = false;
             for delivery in deliveries {
-                let delivered = deliver(&registry, &delivery).await;
+                let id = delivery.id;
+                let delivered = deliver(&registry, delivery).await;
                 let owned = store.clone();
-                let correlation = format!("logs-subscription:{}", delivery.id);
+                let correlation = format!("logs-subscription:{id}");
                 let finished = tokio::task::spawn_blocking(move || {
-                    owned.finish_subscription_delivery(delivery.id, delivered)
+                    owned.finish_subscription_delivery(id, delivered)
                 })
                 .await;
                 if !matches!(finished, Ok(Ok(()))) {
@@ -151,16 +152,20 @@ async fn run(
     }
 }
 
-async fn deliver(registry: &Weak<ServiceRegistry>, delivery: &PendingSubscriptionDelivery) -> bool {
+async fn deliver(registry: &Weak<ServiceRegistry>, delivery: PendingSubscriptionDelivery) -> bool {
     let Some(registry) = registry.upgrade() else {
         return false;
     };
     let Some(dispatcher) = registry.internal_dispatcher() else {
         return false;
     };
-    let payloads = match split_payloads(delivery) {
-        Ok(payloads) => payloads,
-        Err(_) => return false,
+    let delivery = Arc::new(delivery);
+    let payloads = {
+        let delivery = delivery.clone();
+        match tokio::task::spawn_blocking(move || split_payloads(&delivery)).await {
+            Ok(Ok(payloads)) => payloads,
+            _ => return false,
+        }
     };
     let engine = DeliveryEngine::new(dispatcher);
     let policy = AsyncDeliveryPolicy {
@@ -168,17 +173,35 @@ async fn deliver(registry: &Weak<ServiceRegistry>, delivery: &PendingSubscriptio
         on_failure: None,
     };
     for payload in payloads {
-        let call = match lambda_call(
-            &delivery.group_key.scope,
-            &delivery.group_key.name,
-            &delivery.function_name,
-            payload,
-            "Event",
-        ) {
-            Ok(call) => call,
-            Err(_) => return false,
+        let call = match &delivery.destination {
+            Destination::Lambda(function) => lambda_call(
+                &delivery.group_key.scope,
+                &delivery.group_key.name,
+                function,
+                payload,
+                "Event",
+            ),
+            Destination::Stream(stream) => stream.call(&delivery, payload),
         };
-        if engine.deliver_async(call, &policy).await.is_err() {
+        let Ok(call) = call else {
+            return false;
+        };
+        let allowed = || match &delivery.destination {
+            Destination::Lambda(_) => true,
+            Destination::Stream(stream) => stream
+                .authorize(
+                    &registry,
+                    &delivery.group_key.scope,
+                    &delivery.group_key.name,
+                    None,
+                )
+                .is_ok(),
+        };
+        if engine
+            .deliver_async_checked(call, &policy, allowed)
+            .await
+            .is_err()
+        {
             return false;
         }
     }
@@ -195,7 +218,7 @@ fn split_payloads(delivery: &PendingSubscriptionDelivery) -> Result<Vec<Vec<u8>>
         while low <= high {
             let middle = low + (high - low) / 2;
             let payload = encode_payload(delivery, &delivery.events[start..middle])?;
-            if payload.len() <= MAX_ASYNC_PAYLOAD_BYTES {
+            if payload.len() <= delivery.destination.payload_limit() {
                 accepted = Some((middle, payload));
                 low = middle + 1;
             } else {
@@ -204,7 +227,7 @@ fn split_payloads(delivery: &PendingSubscriptionDelivery) -> Result<Vec<Vec<u8>>
         }
         let Some((end, payload)) = accepted else {
             return Err(LogsError::InvalidParameter(
-                "a subscription event exceeds the Lambda async payload limit".into(),
+                "a subscription event exceeds the destination payload limit".into(),
             ));
         };
         payloads.push(payload);
@@ -241,8 +264,15 @@ fn encode_payload(
     let compressed = encoder
         .finish()
         .map_err(|_| LogsError::ServiceUnavailable("subscription gzip failed".into()))?;
-    serde_json::to_vec(&json!({ "awslogs": { "data": STANDARD.encode(compressed) } }))
-        .map_err(|_| LogsError::ServiceUnavailable("subscription serialization failed".into()))
+    match &delivery.destination {
+        Destination::Lambda(_) => {
+            serde_json::to_vec(&json!({ "awslogs": { "data": STANDARD.encode(compressed) } }))
+                .map_err(|_| {
+                    LogsError::ServiceUnavailable("subscription serialization failed".into())
+                })
+        }
+        Destination::Stream(_) => Ok(compressed),
+    }
 }
 
 pub(crate) fn lambda_call(
@@ -262,11 +292,8 @@ pub(crate) fn lambda_call(
     );
     headers.insert(
         "x-locallycloud-source-arn",
-        HeaderValue::from_str(&format!(
-            "arn:aws:logs:{}:{}:log-group:{log_group}",
-            scope.region, scope.account_id,
-        ))
-        .map_err(|_| LogsError::ServiceUnavailable("invalid subscription source ARN".into()))?,
+        HeaderValue::from_str(&source_arn(scope, log_group))
+            .map_err(|_| LogsError::ServiceUnavailable("invalid subscription source ARN".into()))?,
     );
     headers.insert(
         "x-locallycloud-source-account",

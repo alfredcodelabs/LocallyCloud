@@ -182,7 +182,7 @@ impl LogsApi {
         }
         let scope = ScopeKey::new(&request.account_id, &request.region);
         self.authorize(request, operation, &body, &scope)?;
-        self.dispatch(operation, body, scope, &request.headers)
+        self.dispatch(operation, body, scope, request)
             .await
             .map(|value| (value, operation))
     }
@@ -451,8 +451,9 @@ impl LogsApi {
         operation: Operation,
         body: Value,
         scope: ScopeKey,
-        headers: &http::HeaderMap,
+        request: &ServiceRequest,
     ) -> Result<Value, LogsError> {
+        let headers = &request.headers;
         match operation {
             Operation::PutResourcePolicy => {
                 let input: crate::resource_policies::Put = decode(body)?;
@@ -579,7 +580,9 @@ impl LogsApi {
             }
             Operation::PutSubscriptionFilter => {
                 let registry = self.registry.upgrade().ok_or_else(|| {
-                    LogsError::OperationUnavailable("Lambda is unavailable".into())
+                    LogsError::OperationUnavailable(
+                        "subscription destination is unavailable".into(),
+                    )
                 })?;
                 let mode = if headers
                     .get("x-locallycloud-verified-internal-scope")
@@ -599,6 +602,7 @@ impl LogsApi {
                     scope,
                     self.clock.now_ms(),
                     mode,
+                    request,
                 )
                 .await?;
                 Ok(json!({}))

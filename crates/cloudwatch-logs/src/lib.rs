@@ -24,6 +24,7 @@ mod service;
 mod store;
 mod streams;
 mod subscription_delivery;
+mod subscription_target;
 mod subscriptions;
 
 use std::sync::{Arc, Weak};
