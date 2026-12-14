@@ -217,6 +217,8 @@ pub(super) fn logging(logical: &str, value: &Value) -> Result<String, CfnError> 
         element("TargetPrefix", prefix)
     ))
 }
+const MAX_LIFECYCLE_SIZE_DIGITS: usize = 20;
+
 pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError> {
     known(logical, value, &["Rules"])?;
     let rules = value
@@ -234,12 +236,17 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
                 "Status",
                 "Prefix",
                 "TagFilters",
+                "ObjectSizeGreaterThan",
+                "ObjectSizeLessThan",
                 "ExpirationInDays",
                 "ExpirationDate",
                 "ExpiredObjectDeleteMarker",
                 "Transitions",
+                "Transition",
                 "NoncurrentVersionExpiration",
+                "NoncurrentVersionExpirationInDays",
                 "NoncurrentVersionTransitions",
+                "NoncurrentVersionTransition",
                 "AbortIncompleteMultipartUpload",
             ],
         )?;
@@ -249,6 +256,16 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
         let mut filters = String::new();
         optional(&mut filters, rule, "Prefix", "Prefix", false)?;
         let mut count = usize::from(rule.get("Prefix").is_some());
+        for field in ["ObjectSizeGreaterThan", "ObjectSizeLessThan"] {
+            if let Some(size) = rule.get(field) {
+                let size = size
+                    .as_str()
+                    .filter(|size| size.len() <= MAX_LIFECYCLE_SIZE_DIGITS)
+                    .ok_or_else(invalid)?;
+                filters.push_str(&element(field, size));
+                count += 1;
+            }
+        }
         if let Some(tags) = rule.get("TagFilters") {
             let tags = tags
                 .as_array()
@@ -296,7 +313,12 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
             }
             xml.push_str("</Expiration>");
         }
-        if let Some(expiration) = rule.get("NoncurrentVersionExpiration") {
+        let legacy_expiration = "NoncurrentVersionExpirationInDays";
+        let noncurrent_expiration = rule.get("NoncurrentVersionExpiration");
+        if rule.get(legacy_expiration).is_some() && noncurrent_expiration.is_some() {
+            return Err(invalid());
+        }
+        if let Some(expiration) = noncurrent_expiration {
             known(
                 logical,
                 expiration,
@@ -321,6 +343,10 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
                 true,
             )?;
             xml.push_str("</NoncurrentVersionExpiration>");
+        } else if rule.get(legacy_expiration).is_some() {
+            xml.push_str("<NoncurrentVersionExpiration>");
+            optional(&mut xml, rule, legacy_expiration, "NoncurrentDays", true)?;
+            xml.push_str("</NoncurrentVersionExpiration>");
         }
         for (field, tag, noncurrent) in [
             ("Transitions", "Transition", false),
@@ -330,50 +356,54 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
                 true,
             ),
         ] {
-            if let Some(transitions) = rule.get(field) {
-                let transitions = transitions
+            let transitions = match (rule.get(tag), rule.get(field)) {
+                (None, None) => continue,
+                (Some(single), None) => std::slice::from_ref(single),
+                (None, Some(many)) => many
                     .as_array()
                     .filter(|values| !values.is_empty() && values.len() <= 10)
-                    .ok_or_else(invalid)?;
-                for transition in transitions {
-                    known(
-                        logical,
-                        transition,
-                        if noncurrent {
-                            &[
-                                "StorageClass",
-                                "TransitionInDays",
-                                "NewerNoncurrentVersions",
-                            ]
-                        } else {
-                            &["StorageClass", "TransitionInDays", "TransitionDate"]
-                        },
-                    )?;
-                    xml.push_str(&format!("<{tag}>"));
-                    xml.push_str(&element(
-                        "StorageClass",
-                        string(transition, "StorageClass")?,
-                    ));
+                    .ok_or_else(invalid)?
+                    .as_slice(),
+                (Some(_), Some(_)) => return Err(invalid()),
+            };
+            for transition in transitions {
+                known(
+                    logical,
+                    transition,
+                    if noncurrent {
+                        &[
+                            "StorageClass",
+                            "TransitionInDays",
+                            "NewerNoncurrentVersions",
+                        ]
+                    } else {
+                        &["StorageClass", "TransitionInDays", "TransitionDate"]
+                    },
+                )?;
+                xml.push_str(&format!("<{tag}>"));
+                xml.push_str(&element(
+                    "StorageClass",
+                    string(transition, "StorageClass")?,
+                ));
+                optional(
+                    &mut xml,
+                    transition,
+                    "TransitionInDays",
+                    if noncurrent { "NoncurrentDays" } else { "Days" },
+                    true,
+                )?;
+                if noncurrent {
                     optional(
                         &mut xml,
                         transition,
-                        "TransitionInDays",
-                        if noncurrent { "NoncurrentDays" } else { "Days" },
+                        "NewerNoncurrentVersions",
+                        "NewerNoncurrentVersions",
                         true,
                     )?;
-                    if noncurrent {
-                        optional(
-                            &mut xml,
-                            transition,
-                            "NewerNoncurrentVersions",
-                            "NewerNoncurrentVersions",
-                            true,
-                        )?;
-                    } else {
-                        optional(&mut xml, transition, "TransitionDate", "Date", false)?;
-                    }
-                    xml.push_str(&format!("</{tag}>"));
+                } else {
+                    optional(&mut xml, transition, "TransitionDate", "Date", false)?;
                 }
+                xml.push_str(&format!("</{tag}>"));
             }
         }
         if let Some(abort) = rule.get("AbortIncompleteMultipartUpload") {
@@ -417,6 +447,10 @@ mod tests {
             json!({"Rules":[{"Status":"Enabled","ExpirationInDays":-1}]}),
             json!({"Rules":[{"Status":"Enabled","ExpirationInDays":1,"ExpiredObjectDeleteMarker":true}]}),
             json!({"Rules":[{"Status":"Enabled","Transitions":[{"StorageClass":"UNKNOWN","TransitionInDays":1}]}]}),
+            json!({"Rules":[{"Status":"Enabled","ExpirationInDays":3,"ObjectSizeGreaterThan":"100","ObjectSizeLessThan":"100"}]}),
+            json!({"Rules":[{"Status":"Enabled","ExpirationInDays":3,"ObjectSizeLessThan":100}]}),
+            json!({"Rules":[{"Status":"Enabled","NoncurrentVersionExpiration":{"NoncurrentDays":3},"NoncurrentVersionExpirationInDays":3}]}),
+            json!({"Rules":[{"Status":"Enabled","Transition":{"StorageClass":"GLACIER","TransitionInDays":1},"Transitions":[{"StorageClass":"GLACIER","TransitionInDays":1}]}]}),
         ] {
             assert!(lifecycle("Bucket", &properties).is_err(), "{properties}");
         }
@@ -474,7 +508,22 @@ mod tests {
             )
             .await
             .unwrap();
-        let properties = json!({"BucketName":"review-source", "LifecycleConfiguration":{"Rules":[{"Id":"expire","Status":"Enabled","ExpirationInDays":2}]},"OwnershipControls":{"Rules":[{"ObjectOwnership":"BucketOwnerEnforced"}]},"LoggingConfiguration":{"DestinationBucketName":"review-access-logs","LogFilePrefix":"access/"}});
+        let properties = json!({
+            "BucketName": "review-source",
+            "LifecycleConfiguration": {"Rules": [{
+                "Id": "archive",
+                "Status": "Enabled",
+                "Prefix": "parquet/",
+                "ObjectSizeGreaterThan": "128",
+                "ObjectSizeLessThan": "1048576",
+                "ExpirationInDays": 365,
+                "Transition": {"StorageClass": "GLACIER", "TransitionInDays": 60},
+                "NoncurrentVersionExpirationInDays": 365,
+                "NoncurrentVersionTransition": {"StorageClass": "GLACIER_IR", "TransitionInDays": 30}
+            }]},
+            "OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]},
+            "LoggingConfiguration": {"DestinationBucketName": "review-access-logs", "LogFilePrefix": "access/"}
+        });
         let resource = provisioner
             .s3_bucket("Source", "review", &properties)
             .await
@@ -490,6 +539,23 @@ mod tests {
                 200
             );
         }
+        let (_, lifecycle_xml) = provisioner
+            .call(
+                "s3",
+                Method::GET,
+                &get("lifecycle"),
+                path_host(),
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+        let lifecycle_xml = std::str::from_utf8(&lifecycle_xml).unwrap();
+        assert!(lifecycle_xml.contains("<And><Prefix>parquet/</Prefix><ObjectSizeGreaterThan>128</ObjectSizeGreaterThan><ObjectSizeLessThan>1048576</ObjectSizeLessThan></And>"));
+        assert!(lifecycle_xml.contains("<NoncurrentVersionExpiration><NoncurrentDays>365</NoncurrentDays></NoncurrentVersionExpiration>"));
+        assert!(lifecycle_xml.contains(
+            "<Transition><StorageClass>GLACIER</StorageClass><Days>60</Days></Transition>"
+        ));
+        assert!(lifecycle_xml.contains("<NoncurrentVersionTransition><StorageClass>GLACIER_IR</StorageClass><NoncurrentDays>30</NoncurrentDays></NoncurrentVersionTransition>"));
         let out_of_band = lifecycle(
             "Source",
             &json!({"Rules":[{"Id":"manual","Status":"Enabled","ExpirationInDays":7}]}),
@@ -506,7 +572,7 @@ mod tests {
             .await
             .unwrap();
         let mut changed = properties.clone();
-        changed["LifecycleConfiguration"]["Rules"][0]["ExpirationInDays"] = json!(9);
+        changed["LifecycleConfiguration"]["Rules"][0]["ExpirationInDays"] = json!(366);
         changed["LoggingConfiguration"]["DestinationBucketName"] = json!("missing-access-logs");
         assert!(provisioner
             .update_s3_bucket(

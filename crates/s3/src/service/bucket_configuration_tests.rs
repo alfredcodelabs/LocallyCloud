@@ -33,7 +33,16 @@ async fn call(
         .unwrap();
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
-const LIFECYCLE: &str = "<LifecycleConfiguration><Rule><ID>archive &amp; expire</ID><Filter><And><Prefix>ledger/</Prefix><Tag><Key>archive</Key><Value>true</Value></Tag></And></Filter><Status>Enabled</Status><Expiration><Days>365</Days></Expiration><Transition><Days>60</Days><StorageClass>GLACIER</StorageClass></Transition><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration><NoncurrentVersionTransition><NoncurrentDays>60</NoncurrentDays><StorageClass>GLACIER_IR</StorageClass></NoncurrentVersionTransition></Rule></LifecycleConfiguration>";
+const LIFECYCLE: &str = concat!(
+    "<LifecycleConfiguration><Rule><ID>archive &amp; expire</ID><Filter><And>",
+    "<Prefix>ledger/</Prefix><Tag><Key>archive</Key><Value>true</Value></Tag>",
+    "<ObjectSizeGreaterThan>0</ObjectSizeGreaterThan><ObjectSizeLessThan>65536</ObjectSizeLessThan>",
+    "</And></Filter><Status>Enabled</Status><Expiration><Days>365</Days></Expiration>",
+    "<Transition><Days>60</Days><StorageClass>GLACIER</StorageClass></Transition>",
+    "<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>",
+    "<NoncurrentVersionTransition><NoncurrentDays>60</NoncurrentDays><StorageClass>GLACIER_IR</StorageClass></NoncurrentVersionTransition>",
+    "</Rule></LifecycleConfiguration>",
+);
 const OWNERSHIP: &str = "<OwnershipControls><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>";
 const LOGGING: &str = "<BucketLoggingStatus><LoggingEnabled><TargetBucket>config-logs</TargetBucket><TargetPrefix>access/</TargetPrefix></LoggingEnabled></BucketLoggingStatus>";
 #[tokio::test]
@@ -94,6 +103,11 @@ async fn configuration_roundtrip_restart_updates_and_removals() {
         .await;
         assert_eq!(result.0, 200);
         assert!(result.1.contains(needle));
+        if query == "lifecycle" {
+            assert!(result
+                .1
+                .contains("<ObjectSizeLessThan>65536</ObjectSizeLessThan>"));
+        }
     }
     let updated = LIFECYCLE.replace("<Days>365</Days>", "<Days>7</Days>");
     assert_eq!(
@@ -269,6 +283,12 @@ async fn malformed_configuration_is_bounded_and_does_not_overwrite() {
         ),
         LIFECYCLE.replace("<Status>", "<Status ignored=\"yes\">"),
         LIFECYCLE.replace("<ID>", "<Unknown>"),
+        LIFECYCLE.replace("<ObjectSizeLessThan>65536", "<ObjectSizeLessThan>0"),
+        LIFECYCLE.replace(
+            "<ObjectSizeLessThan>65536",
+            "<ObjectSizeLessThan>9223372036854775808",
+        ),
+        LIFECYCLE.replace("<ObjectSizeGreaterThan>0", "<ObjectSizeGreaterThan>+1"),
         format!("{}{}", "<x>".repeat(33), "</x>".repeat(33)),
         format!("<x>{}</x>", "<y/>".repeat(20_001)),
         " ".repeat(1_048_577),

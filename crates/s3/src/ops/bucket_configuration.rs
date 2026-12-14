@@ -77,15 +77,19 @@ fn date(node: &XmlNode, name: &str) -> Result<(), S3Error> {
     Ok(())
 }
 fn filter(node: &XmlNode, conjunction: bool) -> Result<(), S3Error> {
+    const MINIMUM_SIZE: &str = "ObjectSizeGreaterThan";
+    const MAXIMUM_SIZE: &str = "ObjectSizeLessThan";
     fields(
         node,
-        &["Prefix", "Tag", "And"],
+        &["Prefix", "Tag", "And", MINIMUM_SIZE, MAXIMUM_SIZE],
         if conjunction { &["Tag"] } else { &[] },
     )?;
     if (!conjunction && node.children.len() > 1) || (conjunction && node.children.len() < 2) {
         return Err(S3Error::MalformedXML);
     }
     let mut keys = BTreeSet::new();
+    let mut minimum = None;
+    let mut maximum = None;
     for child in &node.children {
         match child.name.as_str() {
             "Prefix" => text(child, 1024)?,
@@ -100,9 +104,28 @@ fn filter(node: &XmlNode, conjunction: bool) -> Result<(), S3Error> {
                     return Err(S3Error::MalformedXML);
                 }
             }
+            MINIMUM_SIZE | MAXIMUM_SIZE => {
+                if !child.children.is_empty() || !child.text.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(S3Error::MalformedXML);
+                }
+                let size = child
+                    .text
+                    .parse::<i64>()
+                    .map_err(|_| S3Error::MalformedXML)?;
+                if child.name == MINIMUM_SIZE {
+                    minimum = Some(size);
+                } else {
+                    maximum = Some(size);
+                }
+            }
             "And" if !conjunction => filter(child, true)?,
             _ => return Err(S3Error::MalformedXML),
         }
+    }
+    if minimum.zip(maximum).is_some_and(|(min, max)| min >= max) {
+        return Err(S3Error::InvalidArgument(
+            "Lifecycle ObjectSizeGreaterThan must be less than ObjectSizeLessThan".into(),
+        ));
     }
     Ok(())
 }
