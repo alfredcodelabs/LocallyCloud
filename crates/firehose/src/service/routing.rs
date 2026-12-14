@@ -7,6 +7,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_ROUTING_BYTES: usize = 2 * 1024 * 1024;
+const MAX_JSON_ESCAPE_BYTES: usize = 6;
+const JSON_ITEM_OVERHEAD_BYTES: usize = 3;
+const JSON_ARRAY_OVERHEAD_BYTES: usize = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct RoutingConfiguration {
@@ -235,6 +238,12 @@ pub(super) trait MetadataEvaluator: Send + Sync {
         query: &str,
         records: &[Vec<u8>],
     ) -> Result<Vec<Value>, ExtractionError>;
+    async fn extract_partition_keys(
+        &self,
+        query: &str,
+        keys: &[&str],
+        records: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<Value>>>, ExtractionError>;
 }
 
 pub(super) struct JqEvaluator {
@@ -262,21 +271,21 @@ impl JqEvaluator {
         })
     }
 
-    async fn execute(&self, program: &str, input: Vec<u8>) -> Result<Vec<u8>, ExtractionError> {
+    async fn execute(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: Vec<u8>,
+    ) -> Result<Vec<u8>, ExtractionError> {
         let _permit = tokio::time::timeout(self.timeout, self.capacity.acquire())
             .await
             .map_err(|_| ExtractionError::Limit)?
             .map_err(|_| ExtractionError::Unavailable)?;
         let mut command = tokio::process::Command::new(&self.executable);
         command
-            .args([
-                "--compact-output",
-                "--slurp",
-                "-L",
-                "/dev/null",
-                "--",
-                program,
-            ])
+            .args(["--compact-output", "--slurp", "-L", "/dev/null"])
+            .args(args)
+            .args(["--", program])
             .env_clear()
             .current_dir("/")
             .stdin(Stdio::piped())
@@ -332,6 +341,26 @@ impl JqEvaluator {
             }
         }
     }
+
+    async fn extract_results<T: serde::de::DeserializeOwned>(
+        &self,
+        program: &str,
+        args: &[&str],
+        records: &[Vec<u8>],
+    ) -> Result<Vec<T>, ExtractionError> {
+        let mut input = Vec::new();
+        for record in records {
+            input.extend(record);
+            input.push(b'\n');
+        }
+        let output = self.execute(program, args, input).await?;
+        let results: Vec<T> =
+            serde_json::from_slice(&output).map_err(|_| ExtractionError::Invalid)?;
+        if results.len() != records.len() {
+            return Err(ExtractionError::Invalid);
+        }
+        Ok(results)
+    }
 }
 
 async fn bounded_output(reader: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -350,9 +379,13 @@ async fn bounded_output(reader: impl AsyncRead + Unpin, limit: usize) -> std::io
 impl MetadataEvaluator for JqEvaluator {
     async fn validate(&self, query: &str) -> Result<(), ExtractionError> {
         validate_query(query).map_err(|_| ExtractionError::Invalid)?;
-        self.execute(&format!("if false then ({query}) else null end"), vec![])
-            .await
-            .map(|_| ())
+        self.execute(
+            &format!("if false then ({query}) else null end"),
+            &[],
+            vec![],
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn extract(
@@ -361,23 +394,53 @@ impl MetadataEvaluator for JqEvaluator {
         records: &[Vec<u8>],
     ) -> Result<Vec<Value>, ExtractionError> {
         validate_query(query).map_err(|_| ExtractionError::Invalid)?;
-        let mut input = Vec::new();
-        for record in records {
-            input.extend(record);
-            input.push(b'\n');
-        }
-        let output = self
-            .execute(
-                &format!(
-                    "map(try ([({query})] | if length == 1 then .[0] else null end) catch null)"
-                ),
-                input,
-            )
-            .await?;
-        let results: Vec<Value> =
-            serde_json::from_slice(&output).map_err(|_| ExtractionError::Invalid)?;
-        if results.len() != records.len() {
-            return Err(ExtractionError::Invalid);
+        self.extract_results(
+            &format!("map(try ([({query})] | if length == 1 then .[0] else null end) catch null)"),
+            &[],
+            records,
+        )
+        .await
+    }
+
+    async fn extract_partition_keys(
+        &self,
+        query: &str,
+        keys: &[&str],
+        records: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<Value>>>, ExtractionError> {
+        validate_query(query).map_err(|_| ExtractionError::Invalid)?;
+        let key_names = serde_json::to_string(keys).map_err(|_| ExtractionError::Invalid)?;
+        let prefix_limit = MAX_EXTENDED_S3_PREFIX_BYTES.to_string();
+        let args = [
+            "--argjson",
+            "lc_keys",
+            &key_names,
+            "--argjson",
+            "lc_prefix_limit",
+            &prefix_limit,
+        ];
+        let program = format!(
+            "map(try ([limit(2; (\n{query}\n))]
+                      | if length == 1 and (.[0] | type == \"object\") then
+                          .[0] as $metadata
+                          | [$lc_keys[] | $metadata[.]]
+                          | if any(.[]; type != \"string\" and type != \"number\")
+                               or (map(tostring | utf8bytelength) | add) > $lc_prefix_limit
+                            then null else . end
+                        else null end) catch null)"
+        );
+        // The selected values occupy at most one prefix before JSON escaping.
+        // Bound each invocation's output even when every value needs escaping.
+        let row_bound = MAX_EXTENDED_S3_PREFIX_BYTES * MAX_JSON_ESCAPE_BYTES
+            + keys.len() * JSON_ITEM_OVERHEAD_BYTES
+            + JSON_ARRAY_OVERHEAD_BYTES;
+        let chunk_size = (MAX_ROUTING_BYTES - JSON_ARRAY_OVERHEAD_BYTES) / row_bound;
+        let mut results = Vec::with_capacity(records.len());
+        for chunk in records.chunks(chunk_size.max(1)) {
+            results.extend(
+                self.extract_results::<Option<Vec<Value>>>(&program, &args, chunk)
+                    .await?,
+            );
         }
         Ok(results)
     }
@@ -808,7 +871,7 @@ mod tests {
         });
         let result = tokio::time::timeout(
             Duration::from_millis(1500),
-            evaluator.execute(".", Vec::new()),
+            evaluator.execute(".", &[], Vec::new()),
         )
         .await
         .expect("configured deadline must precede the old three-second limit");

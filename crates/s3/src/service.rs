@@ -39,6 +39,10 @@ use crate::select;
 use crate::store::AccountStore;
 use crate::{S3Config, S3CredentialSources};
 
+mod replication;
+
+mod lifecycle;
+
 const OBJECT_LOCK_QUERY: &str = "object-lock";
 const GET_BUCKET_OBJECT_LOCK: &str = "s3:GetBucketObjectLockConfiguration";
 const PUT_BUCKET_OBJECT_LOCK: &str = "s3:PutBucketObjectLockConfiguration";
@@ -55,7 +59,6 @@ enum BucketRead {
     Cors,
     Tagging,
     Lifecycle,
-    Replication,
     Encryption,
     Website,
     RequestPayment,
@@ -82,6 +85,7 @@ pub struct S3Handler {
     namespace_gate: Arc<tokio::sync::RwLock<()>>,
     persisted_in_route: AtomicBool,
     poisoned: AtomicBool,
+    lifecycle_worker: lifecycle::Worker,
 }
 
 // A bounded queue wakes the worker. Persistent handlers replay committed outbox rows.
@@ -228,6 +232,17 @@ async fn deliver_notification(
         max_attempts: 3,
         on_failure: None,
     };
+    if target == DeliveryTarget::Replication {
+        let result = DeliveryEngine::new(dispatcher)
+            .deliver_async(call(), &policy)
+            .await;
+        return match result {
+            Ok(()) => true,
+            Err(ref error) => {
+                error.class == locallycloud_core::integration::delivery::FailureClass::Terminal
+            }
+        };
+    }
     match DeliveryEngine::new(dispatcher)
         .deliver_async(call(), &policy)
         .await
@@ -349,6 +364,7 @@ impl S3Handler {
             namespace_gate: Arc::new(tokio::sync::RwLock::new(())),
             persisted_in_route: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
+            lifecycle_worker: lifecycle::Worker::default(),
         })
     }
 
@@ -599,15 +615,28 @@ impl S3Handler {
         bucket: Option<&str>,
         notifications: Vec<StoredDelivery>,
     ) -> Result<(), S3Error> {
+        self.persist_buckets(account, &[bucket], notifications)
+    }
+
+    fn persist_buckets(
+        &self,
+        account: &str,
+        buckets: &[Option<&str>],
+        notifications: Vec<StoredDelivery>,
+    ) -> Result<(), S3Error> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
         // No yield after mutation: cancellation cannot release mutation_lock while a
         // transaction is still running and let a later request overwrite it.
         let commit = || {
-            let rows = self
-                .store
-                .durable_delta(account, bucket, &persistence.blobs)?;
+            let mut rows = Vec::new();
+            for bucket in buckets {
+                rows.extend(
+                    self.store
+                        .durable_delta(account, *bucket, &persistence.blobs)?,
+                );
+            }
             persistence
                 .save_delta(&rows, &notifications, self.store.durable_next_id())
                 .map_err(|_| S3Error::InternalError)
@@ -801,13 +830,22 @@ impl S3Handler {
         let configuration = &guard.notification_configuration;
         let destinations =
             configuration.queues.len() + configuration.topics.len() + configuration.lambdas.len();
+        let replication_count = guard
+            .replication
+            .as_ref()
+            .map_or(0, |replication| replication.rules.len());
         let direct = destinations.saturating_mul(event_count);
         let event_bridge = if configuration.event_bridge {
             event_count.div_ceil(10)
         } else {
             0
         };
-        Ok(i64::try_from(direct.saturating_add(event_bridge)).unwrap_or(i64::MAX))
+        Ok(i64::try_from(
+            direct
+                .saturating_add(event_bridge)
+                .saturating_add(replication_count.saturating_mul(event_count)),
+        )
+        .unwrap_or(i64::MAX))
     }
 
     async fn run_mutation<F>(
@@ -841,7 +879,15 @@ impl S3Handler {
             }
         }
         let result = mutation.await?;
-        let deliveries = Self::prepare_deliveries(req, storage_account, &result.events);
+        let mut deliveries = Self::prepare_deliveries(req, storage_account, &result.events);
+        let replication = self
+            .queue_replication(storage_account, &result.events)
+            .inspect_err(|_| {
+                if self.persistence.is_some() {
+                    self.poisoned.store(true, Ordering::Release);
+                }
+            })?;
+        deliveries.extend(replication);
         let stored = deliveries
             .iter()
             .map(|delivery| StoredDelivery::from_request(req, storage_account, delivery))
@@ -1375,6 +1421,7 @@ impl S3Handler {
                 DeliveryTarget::Queue => "sqs",
                 DeliveryTarget::Topic => "sns",
                 DeliveryTarget::EventBridge => "events",
+                DeliveryTarget::Replication => "s3",
             };
             if let Ok(value) = HeaderValue::from_str(&format!(
                 "AWS4-HMAC-SHA256 Credential={}/19700101/{}/{}/aws4_request",
@@ -1593,6 +1640,35 @@ impl S3Handler {
                 return ops::multipart_read::read(&ctx, bucket, key, part, &req.headers).await;
             }
         }
+        if let Shape::Bucket(name) = &shape {
+            use crate::replication::{ACTION_GET, ACTION_PUT, JOB_QUERY, QUERY};
+            if q.has(JOB_QUERY) {
+                if !q.only_keys(&[JOB_QUERY]) {
+                    return Err(S3Error::AccessDenied);
+                }
+                return self.receive_replication(req, &ctx, name).await;
+            }
+            if q.has(QUERY) {
+                if !q.only_keys(&[QUERY]) {
+                    return Err(S3Error::InvalidArgument(
+                        "Conflicting bucket subresources".into(),
+                    ));
+                }
+                let action = match req.method {
+                    Method::GET => ACTION_GET,
+                    Method::PUT | Method::DELETE => ACTION_PUT,
+                    _ => return Err(S3Error::MethodNotAllowed),
+                };
+                self.authorize_action(req, action, &format!("arn:aws:s3:::{name}"))
+                    .await?;
+                return match req.method {
+                    Method::GET => ops::get_bucket_replication(&ctx, name).await,
+                    Method::PUT => self.put_replication(req, storage_account, name).await,
+                    Method::DELETE => ops::delete_bucket_replication(&ctx, name).await,
+                    _ => Err(S3Error::MethodNotAllowed),
+                };
+            }
+        }
         if self.strict_request(req) && !Self::known_strict_operation(req, &shape, &q) {
             return Err(S3Error::NotImplemented(
                 "strict IAM authorization is not mapped for this S3 operation".into(),
@@ -1790,7 +1866,6 @@ impl S3Handler {
                     ("cors", BucketRead::Cors),
                     ("tagging", BucketRead::Tagging),
                     ("lifecycle", BucketRead::Lifecycle),
-                    ("replication", BucketRead::Replication),
                     ("encryption", BucketRead::Encryption),
                     ("website", BucketRead::Website),
                     ("requestPayment", BucketRead::RequestPayment),
@@ -1859,7 +1934,6 @@ impl S3Handler {
                         ops::get_bucket_tagging(&ctx, b).await
                     }
                     Some(BucketRead::Lifecycle) => ops::get_bucket_lifecycle(&ctx, b).await,
-                    Some(BucketRead::Replication) => ops::get_bucket_replication(&ctx, b).await,
                     Some(BucketRead::Encryption) => {
                         self.authorize_action(
                             req,
@@ -2383,6 +2457,16 @@ impl NativeHandler for S3Handler {
             }
             other => other,
         };
+        if request.method == Method::PUT
+            && matches!(shape, Shape::Bucket(_))
+            && q.only_keys(&["lifecycle"])
+            && q.has("lifecycle")
+            && result
+                .as_ref()
+                .is_ok_and(|response| response.status().is_success())
+        {
+            self.lifecycle_worker.changed();
+        }
         let mut response = match result {
             Ok(response) => response,
             Err(err) => err.into_response(&resource, &request.request_id),
@@ -2539,6 +2623,7 @@ pub fn register_with_state_endpoint_config_and_sources(
     )?;
     handler.endpoint_hostname = hostname;
     let handler = Arc::new(handler);
+    handler.lifecycle_worker.attach(&handler);
     registry.register_native_with_s3_delivery_api(
         ServiceName::new("s3"),
         ServiceMetadata::new(AwsProtocol::RestXml, None),
@@ -2550,6 +2635,7 @@ pub fn register_with_state_endpoint_config_and_sources(
 
 pub fn register(registry: &Arc<ServiceRegistry>) {
     let handler = Arc::new(S3Handler::with_registry(Arc::downgrade(registry)));
+    handler.lifecycle_worker.attach(&handler);
     registry.register_native_with_s3_delivery_api(
         ServiceName::new("s3"),
         ServiceMetadata::new(AwsProtocol::RestXml, None),
@@ -4693,6 +4779,248 @@ mod tests {
         assert_eq!(
             handler
                 .handle(req(Method::GET, "/batch-cap/retained", "", &[]))
+                .await
+                .status(),
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn replication_replays_after_restart_without_replicating_existing_versions() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = Arc::new(StateDb::open(root.path().join("state.sqlite3")).unwrap());
+        let registry = ServiceRegistry::with_known_services();
+        let first = test_state_handler(Arc::downgrade(&registry), state.clone()).unwrap();
+        for bucket in ["replication-source", "replication-destination"] {
+            assert_eq!(
+                first
+                    .handle(req(Method::PUT, &format!("/{bucket}"), "", &[]))
+                    .await
+                    .status(),
+                200
+            );
+            assert_eq!(first.handle(req(Method::PUT, &format!("/{bucket}?versioning"), "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>", &[])).await.status(), 200);
+        }
+        assert_eq!(
+            first
+                .handle(req(
+                    Method::PUT,
+                    "/replication-source/archive/existing",
+                    "old",
+                    &[]
+                ))
+                .await
+                .status(),
+            200
+        );
+        let xml = concat!(
+            "<ReplicationConfiguration><Role>arn:aws:iam::000000000000:role/replicator</Role>",
+            "<Rule><ID>archive</ID><Status>Enabled</Status><Priority>10</Priority>",
+            "<Filter><Prefix>archive/</Prefix></Filter>",
+            "<DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>",
+            "<Destination><Bucket>arn:aws:s3:::replication-destination</Bucket></Destination></Rule>",
+            "</ReplicationConfiguration>"
+        );
+        assert_eq!(
+            first
+                .handle(req(
+                    Method::PUT,
+                    "/replication-source?replication",
+                    xml,
+                    &[]
+                ))
+                .await
+                .status(),
+            200
+        );
+        assert_eq!(
+            first
+                .handle(req(
+                    Method::PUT,
+                    "/replication-source?versioning",
+                    "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+                    &[]
+                ))
+                .await
+                .status(),
+            400
+        );
+        let uploaded = first
+            .handle(req(
+                Method::PUT,
+                "/replication-source/archive/new",
+                "replicate",
+                &[],
+            ))
+            .await;
+        assert_eq!(uploaded.status(), 200);
+        let version = uploaded.headers()["x-amz-version-id"].clone();
+        let pending = first
+            .handle(req(
+                Method::HEAD,
+                "/replication-source/archive/new",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(pending.headers()["x-amz-replication-status"], "PENDING");
+        let forged = first
+            .handle(req(
+                Method::POST,
+                "/replication-destination?locallycloud-replication",
+                "{}",
+                &[],
+            ))
+            .await;
+        assert_eq!(forged.status(), 403);
+        drop(first);
+
+        registry.set_internal_dispatcher(Arc::new(InternalDispatcher::new_shared(
+            &registry,
+            ProxyConfig {
+                backend_url: "http://127.0.0.1:1".into(),
+                upstream_timeout: Duration::from_secs(1),
+            },
+            LegacyHealth::new(false),
+            "us-east-1".into(),
+            "000000000000".into(),
+        )));
+        let reopened =
+            Arc::new(test_state_handler(Arc::downgrade(&registry), state.clone()).unwrap());
+        registry.register_native(
+            ServiceName::new("s3"),
+            ServiceMetadata::new(AwsProtocol::RestXml, None),
+            reopened.clone(),
+        );
+        let config = reopened
+            .handle(req(Method::GET, "/replication-source?replication", "", &[]))
+            .await;
+        assert_eq!(
+            axum::body::to_bytes(config.into_body(), 2048)
+                .await
+                .unwrap(),
+            xml
+        );
+        let replica = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = reopened
+                    .handle(req(
+                        Method::GET,
+                        "/replication-destination/archive/new",
+                        "",
+                        &[],
+                    ))
+                    .await;
+                if response.status() == 200 {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(replica.headers()["x-amz-version-id"], version);
+        assert_eq!(replica.headers()["x-amz-replication-status"], "REPLICA");
+        assert_eq!(
+            axum::body::to_bytes(replica.into_body(), 64).await.unwrap(),
+            "replicate"
+        );
+        let source = reopened
+            .handle(req(
+                Method::HEAD,
+                "/replication-source/archive/new",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(source.headers()["x-amz-replication-status"], "COMPLETED");
+        assert_eq!(
+            reopened
+                .handle(req(
+                    Method::GET,
+                    "/replication-destination/archive/existing",
+                    "",
+                    &[]
+                ))
+                .await
+                .status(),
+            404
+        );
+        let marker = reopened
+            .handle(req(
+                Method::DELETE,
+                "/replication-source/archive/new",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(marker.status(), 204);
+        let marker_version = marker.headers()["x-amz-version-id"].clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = reopened
+                    .handle(req(
+                        Method::GET,
+                        "/replication-destination/archive/new",
+                        "",
+                        &[],
+                    ))
+                    .await;
+                if response.status() == 404 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let versions = reopened
+            .handle(req(
+                Method::GET,
+                "/replication-destination?versions",
+                "",
+                &[],
+            ))
+            .await;
+        let body = axum::body::to_bytes(versions.into_body(), 4096)
+            .await
+            .unwrap();
+        let xml = std::str::from_utf8(&body).unwrap();
+        let marker_version = marker_version.to_str().unwrap();
+        assert!(xml.contains(&format!(
+            "<DeleteMarker><Key>archive/new</Key><VersionId>{marker_version}</VersionId>"
+        )));
+        let persisted = test_state_handler(Arc::downgrade(&registry), state).unwrap();
+        let source = persisted
+            .store
+            .get("000000000000", "replication-source")
+            .unwrap();
+        let guard = source.read().await;
+        let source_marker = &guard.versions["archive/new"][0];
+        assert_eq!(source_marker.id, marker_version);
+        assert!(matches!(
+            source_marker.marker_replication,
+            Some(crate::replication::MarkerReplication::Tracked(
+                crate::replication::Status::Completed
+            ))
+        ));
+        drop(guard);
+        assert_eq!(
+            reopened
+                .handle(req(
+                    Method::DELETE,
+                    "/replication-source?replication",
+                    "",
+                    &[]
+                ))
+                .await
+                .status(),
+            204
+        );
+        assert_eq!(
+            reopened
+                .handle(req(Method::GET, "/replication-source?replication", "", &[]))
                 .await
                 .status(),
             404
@@ -7363,6 +7691,7 @@ mod restart_persistence_tests {
             id: "null".into(),
             last_modified: serde_json::from_value(legacy["last_modified"].clone()).unwrap(),
             value: VersionValue::Object(Box::new(object)),
+            marker_replication: None,
         };
         let mut chain = serde_json::to_value(vec![version]).unwrap();
         chain[0]["value"]["Object"] = legacy.clone();

@@ -191,6 +191,7 @@ pub enum DeliveryTarget {
     Queue,
     Topic,
     EventBridge,
+    Replication,
 }
 
 pub struct DeliveryRequest {

@@ -136,6 +136,18 @@ impl MonitoringDomain {
         end_ms: i64,
         unit: Option<&str>,
     ) -> Result<Vec<MetricPoint>, MonitoringError> {
+        self.points_bounded(scope, key, start_ms, end_ms, unit, usize::MAX)
+    }
+
+    fn points_bounded(
+        &self,
+        scope: &ScopeKey,
+        key: &MetricKey,
+        start_ms: i64,
+        end_ms: i64,
+        unit: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MetricPoint>, MonitoringError> {
         let series = self
             .series
             .read()
@@ -149,6 +161,7 @@ impl MonitoringDomain {
             .unwrap_or_default();
         let first = points.partition_point(|point| point.timestamp_ms < start_ms);
         let last = points.partition_point(|point| point.timestamp_ms < end_ms);
+        let first = first.max(last.saturating_sub(limit));
         Ok(points[first..last.max(first)]
             .iter()
             .filter(|point| {

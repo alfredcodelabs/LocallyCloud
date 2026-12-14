@@ -13,6 +13,7 @@ const PROPERTIES: &[&str] = &[
     "EvaluationPeriods",
     "DatapointsToAlarm",
     "Threshold",
+    "ThresholdMetricId",
     "ComparisonOperator",
     "TreatMissingData",
     "ActionsEnabled",
@@ -48,7 +49,15 @@ fn alarm_form(logical: &str, name: &str, props: &Value) -> Result<String, CfnErr
     } {
         required_property(props, key, logical)?;
     }
-    for key in if metric_math {
+    let anomaly_alarm = props.get("ThresholdMetricId").is_some();
+    if anomaly_alarm && (!metric_math || props.get("Threshold").is_some()) {
+        return Err(CfnError::Validation(
+            "Alarm ThresholdMetricId requires Metrics without Threshold".into(),
+        ));
+    }
+    for key in if anomaly_alarm {
+        &["EvaluationPeriods"][..]
+    } else if metric_math {
         &["EvaluationPeriods", "Threshold"][..]
     } else {
         &["Period", "EvaluationPeriods", "Threshold"][..]
@@ -342,6 +351,38 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn anomaly_alarm_provisions_without_static_threshold() {
+        let registry = ServiceRegistry::with_known_services();
+        let monitoring = Arc::new(Monitoring::default());
+        registry.register_native(
+            ServiceName::new("monitoring"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            monitoring.clone(),
+        );
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-west-2".into(),
+            "123456789012".into(),
+        );
+        let props = json!({
+            "Metrics":[
+                {"Id":"metric","ReturnData":true,"MetricStat":{"Metric":{"Namespace":"Demo","MetricName":"Latency"},"Period":60,"Stat":"Average"}},
+                {"Id":"band","Expression":"ANOMALY_DETECTION_BAND(metric, 3)"}
+            ],
+            "ThresholdMetricId":"band","EvaluationPeriods":2,"ComparisonOperator":"GreaterThanUpperThreshold"
+        });
+        provisioner
+            .provision("Latency", "demo", "AWS::CloudWatch::Alarm", &props)
+            .await
+            .unwrap();
+        let form = monitoring.calls.lock().unwrap().last().unwrap().clone();
+        assert!(form.contains("&ThresholdMetricId=band"));
+        assert!(form.contains("&ComparisonOperator=GreaterThanUpperThreshold"));
+        assert!(form.contains("ANOMALY_DETECTION_BAND%28metric%2C%203%29"));
+        assert!(!form.contains("&Threshold="));
+    }
+
+    #[tokio::test]
     async fn math_alarm_lifecycle_serializes_native_query_and_propagates_failure() {
         let registry = ServiceRegistry::with_known_services();
         let monitoring = Arc::new(Monitoring::default());
@@ -468,7 +509,6 @@ mod tests {
         assert!(!updated.contains("AlarmActions.member"));
         for key in [
             "Metrics",
-            "ThresholdMetricId",
             "ExtendedStatistic",
             "EvaluateLowSampleCountPercentile",
             "Tags",

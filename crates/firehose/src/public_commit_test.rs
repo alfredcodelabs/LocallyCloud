@@ -1929,7 +1929,7 @@ async fn http_extended_s3_partitions_using_jq_and_isolates_invalid_records() {
             "ProcessingConfiguration": {"Enabled": true, "Processors": [{
                 "Type": "MetadataExtraction",
                 "Parameters": [
-                    {"ParameterName": "MetadataExtractionQuery", "ParameterValue": "{storage_date: .date}"},
+                    {"ParameterName": "MetadataExtractionQuery", "ParameterValue": r#"{storage_date: (if .oversize then "x" * 2048 else .date end), unused: ("x" * 1750000)}"#},
                     {"ParameterName": "JsonParsingEngine", "ParameterValue": "JQ-1.6"}
                 ]
             }]}
@@ -1942,6 +1942,7 @@ async fn http_extended_s3_partitions_using_jq_and_isolates_invalid_records() {
         "{\"date\":\"2026-12-15\",\"index\":2}\n",
         "{broken",
         "{\"date\":\"2026-12-14\",\"index\":3}\n",
+        "{\"oversize\":true,\"index\":4}\n",
     ];
     let put = wire.call("Firehose_20150804.PutRecordBatch", json!({
         "DeliveryStreamName": "partitioned-events",
@@ -1983,14 +1984,21 @@ async fn http_extended_s3_partitions_using_jq_and_isolates_invalid_records() {
         .find(|key| key.starts_with("raw-errors/processing-failed/date="))
         .unwrap();
     let body = wire.get(&format!("s3://ack-loss-lake/{key}")).await;
-    let error: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        error["errorCode"],
-        "DynamicPartitioning.MetadataExtractionFailed"
-    );
-    assert_eq!(
-        error["rawData"],
-        base64::engine::general_purpose::STANDARD.encode(records[2])
-    );
+    let failures: Vec<_> = std::str::from_utf8(&body)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    assert_eq!(failures.len(), 2);
+    for (failure, record) in failures.iter().zip([records[2], records[4]]) {
+        assert_eq!(
+            failure["errorCode"],
+            "DynamicPartitioning.MetadataExtractionFailed"
+        );
+        assert_eq!(
+            failure["rawData"],
+            base64::engine::general_purpose::STANDARD.encode(record)
+        );
+    }
     wire.stop().await;
 }

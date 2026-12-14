@@ -258,11 +258,16 @@ fn lifecycle(root: &XmlNode) -> Result<(), S3Error> {
     Ok(())
 }
 pub(super) fn validate_lifecycle(body: &[u8]) -> Result<(), S3Error> {
+    parse_lifecycle(body).map(|_| ())
+}
+
+pub(crate) fn parse_lifecycle(body: &[u8]) -> Result<XmlNode, S3Error> {
     let root = parse_xml_with_limits(body, 1_048_576, 20_000)?;
     if root.name != "LifecycleConfiguration" {
         return Err(S3Error::MalformedXML);
     }
-    lifecycle(&root)
+    lifecycle(&root)?;
+    Ok(root)
 }
 fn render(node: &XmlNode, root: bool) -> String {
     let mut xml = if root {

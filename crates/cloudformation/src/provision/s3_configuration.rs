@@ -1,5 +1,6 @@
 //! Translate the supported S3 control-plane configuration and preflight before creating buckets.
 use super::*;
+pub(super) mod replication;
 
 fn invalid() -> CfnError {
     CfnError::Validation("Invalid or unsupported S3 bucket configuration".into())

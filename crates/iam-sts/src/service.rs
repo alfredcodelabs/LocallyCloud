@@ -180,14 +180,24 @@ impl IamStsState {
                 "apigateway.amazonaws.com" => ("execute-api", ""),
                 "cloudformation.amazonaws.com" => ("cloudformation", "stack/"),
                 "logs.amazonaws.com" => ("logs", "log-group:"),
+                "s3.amazonaws.com" => ("s3", ""),
                 _ => return Err(AuthorizationError::InvalidRequest),
             };
             if parts.len() != 6
                 || parts[0] != "arn"
                 || parts[1] != "aws"
                 || parts[2] != expected_service
-                || parts[4] != account
-                || parts[3].is_empty()
+                || (expected_service != "s3" && (parts[4] != account || parts[3].is_empty()))
+                || (expected_service == "s3"
+                    && (!parts[4].is_empty()
+                        || !parts[3].is_empty()
+                        || parts[5].len() < 3
+                        || parts[5].len() > 63
+                        || !parts[5].bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || matches!(byte, b'.' | b'-')
+                        })))
                 || !parts[5].starts_with(resource_prefix)
                 || parts[5].len() == resource_prefix.len()
                 || (expected_service == "execute-api"

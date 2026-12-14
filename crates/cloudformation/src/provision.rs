@@ -3628,22 +3628,31 @@ impl Provisioner {
         previous: &Value,
         props: &Value,
     ) -> Result<(), CfnError> {
+        use s3_configuration::replication::{PROPERTY as REPLICATION, QUERY as REPLICATION_QUERY};
         use s3_configuration::{OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_QUERY};
         // Snapshot backend state, not template values: manual changes and defaults
         // must also survive a failed in-place multi-operation update.
         let mut changes = Vec::new();
-        for (property, query) in [
-            ("DefaultStorageClass", "default-storage-class"),
-            ("BucketEncryption", "encryption"),
-            ("VersioningConfiguration", "versioning"),
-            ("PublicAccessBlockConfiguration", "publicAccessBlock"),
-            ("Tags", "tagging"),
-            ("NotificationConfiguration", "notification"),
-            ("LifecycleConfiguration", "lifecycle"),
-            ("OwnershipControls", "ownershipControls"),
-            (OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_QUERY),
-            ("LoggingConfiguration", "logging"),
-        ] {
+        let remove_replication =
+            previous.get(REPLICATION).is_some() && props.get(REPLICATION).is_none();
+        let replication = (REPLICATION, REPLICATION_QUERY);
+        for (property, query) in remove_replication
+            .then_some(replication)
+            .into_iter()
+            .chain([
+                ("DefaultStorageClass", "default-storage-class"),
+                ("BucketEncryption", "encryption"),
+                ("VersioningConfiguration", "versioning"),
+                ("PublicAccessBlockConfiguration", "publicAccessBlock"),
+                ("Tags", "tagging"),
+                ("NotificationConfiguration", "notification"),
+                ("LifecycleConfiguration", "lifecycle"),
+                ("OwnershipControls", "ownershipControls"),
+                (OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_QUERY),
+                ("LoggingConfiguration", "logging"),
+            ])
+            .chain((!remove_replication).then_some(replication))
+        {
             if previous.get(property) == props.get(property) {
                 continue;
             }
@@ -3931,6 +3940,28 @@ impl Provisioner {
                 xml,
             )
             .await?;
+        }
+
+        use s3_configuration::replication::{
+            self, PROPERTY as REPLICATION, QUERY as REPLICATION_QUERY,
+        };
+        let replication = props.get(REPLICATION);
+        if previous.map_or(replication.is_some(), |old| {
+            old.get(REPLICATION) != replication
+        }) {
+            if let Some(value) = replication {
+                self.put_s3_bucket_configuration(
+                    logical_id,
+                    bucket,
+                    REPLICATION_QUERY,
+                    "PutBucketReplication",
+                    replication::configuration(logical_id, value)?,
+                )
+                .await?;
+            } else {
+                self.delete_s3_call(&format!("/{bucket}?{REPLICATION_QUERY}"), bucket)
+                    .await?;
+            }
         }
 
         for (property, query, operation) in [
@@ -9232,6 +9263,7 @@ fn mapped_properties(props: &Value, fields: &[(&str, &str)]) -> Value {
 }
 
 fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), CfnError> {
+    use s3_configuration::replication::{self, PROPERTY as REPLICATION};
     use s3_configuration::{object_lock_requested, OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_ENABLED};
     if !props.is_object() {
         return Err(CfnError::Validation(format!(
@@ -9253,6 +9285,7 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
             "VersioningConfiguration",
             "NotificationConfiguration",
             "LifecycleConfiguration",
+            REPLICATION,
             "OwnershipControls",
             "LoggingConfiguration",
             OBJECT_LOCK_CONFIGURATION,
@@ -9303,6 +9336,18 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
     }
     if let Some(value) = props.get("VersioningConfiguration") {
         s3_bucket_versioning_xml(logical_id, value)?;
+    }
+    if let Some(value) = props.get(REPLICATION) {
+        if props
+            .pointer("/VersioningConfiguration/Status")
+            .and_then(Value::as_str)
+            != Some("Enabled")
+        {
+            return Err(CfnError::Validation(format!(
+                "AWS::S3::Bucket {logical_id} requires enabled versioning for ReplicationConfiguration"
+            )));
+        }
+        replication::configuration(logical_id, value)?;
     }
     if props
         .get(OBJECT_LOCK_ENABLED)

@@ -858,6 +858,11 @@ pub async fn put_bucket_versioning(
             "Cannot suspend versioning on a bucket with Object Lock enabled".into(),
         ));
     }
+    if state == VersioningState::Suspended && guard.replication.is_some() {
+        return Err(S3Error::InvalidRequest(
+            "Cannot suspend versioning while replication is configured".into(),
+        ));
+    }
     if guard.versioning == VersioningState::NeverEnabled {
         for (key, object) in guard.objects.clone() {
             guard.versions.insert(
@@ -866,6 +871,7 @@ pub async fn put_bucket_versioning(
                     id: "null".to_string(),
                     last_modified: object.last_modified,
                     value: VersionValue::Object(Box::new(object)),
+                    marker_replication: None,
                 }],
             );
         }
@@ -998,8 +1004,18 @@ pub async fn get_bucket_lifecycle(ctx: &Ctx<'_>, name: &str) -> Result<Response,
 }
 
 pub async fn get_bucket_replication(ctx: &Ctx<'_>, name: &str) -> Result<Response, S3Error> {
-    bucket(ctx, name).await?;
-    Err(S3Error::ReplicationConfigurationNotFoundError)
+    let bucket = bucket(ctx, name).await?;
+    let guard = bucket.read().await;
+    let configuration = guard
+        .replication
+        .as_ref()
+        .ok_or(S3Error::ReplicationConfigurationNotFoundError)?;
+    Ok(xml_ok(configuration.xml.clone(), ctx.request_id))
+}
+
+pub async fn delete_bucket_replication(ctx: &Ctx<'_>, name: &str) -> Result<Response, S3Error> {
+    bucket(ctx, name).await?.write().await.replication = None;
+    Ok(status_only(204, ctx.request_id))
 }
 
 pub async fn put_bucket_website(
@@ -1779,6 +1795,7 @@ fn persist_object(
                     id: "null".to_string(),
                     last_modified: object.last_modified,
                     value: VersionValue::Object(Box::new(object.clone())),
+                    marker_replication: None,
                 }],
             );
             None
@@ -1797,6 +1814,7 @@ fn persist_object(
                 id: id.clone(),
                 last_modified: object.last_modified,
                 value: VersionValue::Object(Box::new(object.clone())),
+                marker_replication: None,
             },
         );
     }
@@ -1804,8 +1822,12 @@ fn persist_object(
     version_id
 }
 
-fn persist_delete_marker(
-    ctx: &Ctx<'_>,
+fn has_object_consumers(bucket: &BucketState) -> bool {
+    !bucket.notification_configuration.is_empty() || bucket.replication.is_some()
+}
+
+pub(crate) fn persist_delete_marker(
+    store: &AccountStore,
     bucket: &mut BucketState,
     key: &str,
     now: OffsetDateTime,
@@ -1818,7 +1840,7 @@ fn persist_delete_marker(
         }
         VersioningState::Enabled | VersioningState::Suspended => {
             let id = if bucket.versioning == VersioningState::Enabled {
-                ctx.store.next_version_id()
+                store.next_version_id()
             } else {
                 "null".to_string()
             };
@@ -1832,6 +1854,7 @@ fn persist_delete_marker(
                     id: id.clone(),
                     last_modified: now,
                     value: VersionValue::DeleteMarker,
+                    marker_replication: Some(crate::replication::MarkerReplication::NotReplicated),
                 },
             );
             bucket.objects.remove(key);
@@ -1917,10 +1940,11 @@ pub(crate) async fn put_object_with_event(
         encryption,
         parts: Vec::new(),
         multipart_upload: None,
+        replication_status: None,
     };
     let etag_value = object.etag.clone();
     let version_id = persist_object(ctx, &mut guard, key, object.clone());
-    let event = (!guard.notification_configuration.is_empty()).then(|| ObjectEvent {
+    let event = has_object_consumers(&guard).then(|| ObjectEvent {
         bucket: bucket_name.to_string(),
         key: key.to_string(),
         event_type,
@@ -2197,10 +2221,10 @@ pub async fn delete_object(
             Some(version_id.to_string())
         }
     } else {
-        persist_delete_marker(ctx, &mut guard, key, now)
+        persist_delete_marker(ctx.store, &mut guard, key, now)
     };
     let created_marker = version_id.is_none() && response_version.is_some();
-    let event = (!guard.notification_configuration.is_empty()).then(|| ObjectEvent {
+    let event = has_object_consumers(&guard).then(|| ObjectEvent {
         bucket: bucket_name.to_string(),
         key: key.to_string(),
         event_type: if created_marker {
@@ -2275,6 +2299,9 @@ fn object_response(
     if let Some(version_id) = version_id {
         builder = builder.header("x-amz-version-id", version_id);
     }
+    if let Some(status) = &object.replication_status {
+        builder = builder.header("x-amz-replication-status", status.header());
+    }
     for (k, v) in &object.metadata {
         builder = builder.header(format!("x-amz-meta-{k}"), v);
     }
@@ -2307,7 +2334,7 @@ fn xml_ok(body: String, request_id: &str) -> Response {
         .expect("xml response is valid")
 }
 
-fn status_only(status: u16, request_id: &str) -> Response {
+pub(crate) fn status_only(status: u16, request_id: &str) -> Response {
     Response::builder()
         .status(status)
         .header("x-amz-request-id", request_id)
@@ -2922,9 +2949,10 @@ pub async fn copy_object(
         encryption,
         parts: source_object.parts.clone(),
         multipart_upload: None,
+        replication_status: None,
     };
     let version_id = persist_object(ctx, &mut guard, dest_key, new_object.clone());
-    let event = (!guard.notification_configuration.is_empty()).then(|| ObjectEvent {
+    let event = has_object_consumers(&guard).then(|| ObjectEvent {
         bucket: dest_bucket.to_string(),
         key: dest_key.to_string(),
         event_type: EventType::ObjectCreatedCopy,
@@ -3508,10 +3536,11 @@ pub async fn complete_multipart_upload(
             id: upload_id.to_string(),
             initiated: upload.initiated,
         }),
+        replication_status: None,
     };
     let version_id = persist_object(ctx, &mut guard, key, object.clone());
     guard.uploads.remove(upload_id);
-    let event = (!guard.notification_configuration.is_empty()).then(|| ObjectEvent {
+    let event = has_object_consumers(&guard).then(|| ObjectEvent {
         bucket: bucket_name.to_string(),
         key: key.to_string(),
         event_type: EventType::ObjectCreatedCompleteMultipartUpload,
@@ -3953,9 +3982,10 @@ pub async fn delete_objects(
             }
             Some(version_id.clone())
         } else {
-            persist_delete_marker(ctx, &mut guard, key, now)
+            persist_delete_marker(ctx.store, &mut guard, key, now)
         };
-        if !configuration.is_empty() {
+        if !configuration.is_empty() || (requested_version.is_none() && guard.replication.is_some())
+        {
             events.push(ObjectEvent {
                 bucket: bucket_name.to_string(),
                 key: key.clone(),

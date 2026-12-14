@@ -435,11 +435,19 @@ pub struct StoredObject {
     pub parts: Vec<StoredObjectPart>,
     #[serde(default)]
     pub multipart_upload: Option<CompletedMultipartUpload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replication_status: Option<crate::replication::Status>,
 }
 
 impl StoredObject {
     pub fn size(&self) -> usize {
         self.body.len()
+    }
+
+    pub(crate) fn blocks_lifecycle(&self) -> bool {
+        self.replication_status
+            .as_ref()
+            .is_some_and(crate::replication::Status::blocks_lifecycle)
     }
 }
 
@@ -461,6 +469,8 @@ pub struct StoredVersion {
     pub id: String,
     pub last_modified: OffsetDateTime,
     pub value: VersionValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) marker_replication: Option<crate::replication::MarkerReplication>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,6 +515,8 @@ pub struct BucketState {
     pub website: Option<String>,
     #[serde(default)]
     pub lifecycle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replication: Option<crate::replication::Configuration>,
     #[serde(default)]
     pub logging: Option<String>,
     #[serde(default)]
@@ -564,6 +576,13 @@ impl Default for AccountStore {
 }
 
 impl AccountStore {
+    pub(crate) fn bucket_names(&self) -> Vec<(String, String)> {
+        self.buckets
+            .iter()
+            .map(|entry| (entry.value().0.clone(), entry.key().clone()))
+            .collect()
+    }
+
     pub(crate) async fn resource_regions(
         &self,
         account: &str,
@@ -634,6 +653,7 @@ impl AccountStore {
                         policy: None,
                         website: None,
                         lifecycle: None,
+                        replication: None,
                         logging: None,
                         ownership_controls: None,
                         object_lock: object_lock_enabled.then_some(ObjectLockConfiguration {
@@ -1219,6 +1239,7 @@ impl AccountStore {
                             id: "null".into(),
                             last_modified: object.last_modified,
                             value: VersionValue::Object(Box::new(object.clone())),
+                            marker_replication: None,
                         }],
                     );
                 }
@@ -1267,6 +1288,7 @@ impl BucketState {
             policy: &'a Option<String>,
             website: &'a Option<String>,
             lifecycle: &'a Option<String>,
+            replication: &'a Option<crate::replication::Configuration>,
             logging: &'a Option<String>,
             ownership_controls: &'a Option<String>,
             object_lock: &'a Option<ObjectLockConfiguration>,
@@ -1285,6 +1307,7 @@ impl BucketState {
             policy: &self.policy,
             website: &self.website,
             lifecycle: &self.lifecycle,
+            replication: &self.replication,
             logging: &self.logging,
             ownership_controls: &self.ownership_controls,
             object_lock: &self.object_lock,

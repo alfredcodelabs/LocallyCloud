@@ -134,16 +134,17 @@ fn safe_key(key: &str) -> bool {
 
 fn render_prefix(
     parts: &[Part<'_>],
-    metadata: &Value,
+    keys: &[Value],
     arrival: time::OffsetDateTime,
 ) -> Option<String> {
     let mut prefix = String::new();
+    let mut keys = keys.iter();
     for part in parts {
         match part {
             Part::Text(text) => prefix.push_str(text),
             Part::Date(pattern) => prefix.push_str(&pattern.render(arrival)),
             Part::ErrorType => prefix.push_str(ERROR_TYPE),
-            Part::Key(name) => match metadata.get(*name)? {
+            Part::Key(_) => match keys.next()? {
                 Value::String(value) if !value.is_empty() => prefix.push_str(value),
                 Value::Number(value) => prefix.push_str(&value.to_string()),
                 _ => return None,
@@ -211,7 +212,7 @@ impl Inner {
             true,
         )
         .ok()
-        .and_then(|parts| render_prefix(&parts, &Value::Null, arrival))
+        .and_then(|parts| render_prefix(&parts, &[], arrival))
         .ok_or(FailureCode::InternalError)?;
 
         // Exclude malformed JSON before passing the batch to jq so one bad record
@@ -227,11 +228,18 @@ impl Inner {
                 failed.push(index);
             }
         }
+        let key_names: Vec<_> = prefix
+            .iter()
+            .filter_map(|part| match part {
+                Part::Key(name) => Some(*name),
+                Part::Text(_) | Part::Date(_) | Part::ErrorType => None,
+            })
+            .collect();
         let metadata = if input.is_empty() {
             Vec::new()
         } else {
             self.metadata_evaluator
-                .extract(&config.query, &input)
+                .extract_partition_keys(&config.query, &key_names, &input)
                 .await
                 .map_err(|_| FailureCode::MetadataExtractionFailed)?
         };
@@ -242,7 +250,10 @@ impl Inner {
         // https://docs.aws.amazon.com/firehose/latest/dev/limits.html
         const MAX_ACTIVE_PARTITIONS: usize = 500;
         for (index, metadata) in indices.into_iter().zip(metadata) {
-            match render_prefix(&prefix, &metadata, arrival) {
+            match metadata
+                .as_deref()
+                .and_then(|keys| render_prefix(&prefix, keys, arrival))
+            {
                 Some(prefix)
                     if grouped.len() < MAX_ACTIVE_PARTITIONS || grouped.contains_key(&prefix) =>
                 {
