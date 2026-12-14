@@ -817,6 +817,10 @@ fn internal_policy_allows(
             encryption.keys().cloned().collect(),
         ),
     ]);
+    if let Some(source) = &call.source {
+        context.insert("aws:sourcearn".into(), vec![source.arn.clone()]);
+        context.insert("aws:sourceaccount".into(), vec![source.account_id.clone()]);
+    }
     for (key, value) in encryption {
         context
             .entry(format!(

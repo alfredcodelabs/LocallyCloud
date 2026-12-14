@@ -131,6 +131,35 @@ fn tag_list(tags: &BTreeMap<String, String>) -> Value {
 }
 
 impl Provisioner {
+    pub(crate) async fn resolve_ssm_string(&self, key: &str) -> Result<String, CfnError> {
+        // CloudFormation's parameter type uses ssm:GetParameters. Never decrypt here.
+        let result = self
+            .call_aws_json_11(
+                "ssm",
+                "AmazonSSM.GetParameters",
+                json!({"Names": [key], "WithDecryption": false}),
+                "stack parameters",
+            )
+            .await
+            .map_err(|_| {
+                CfnError::Validation("Unable to read a stack parameter from SSM".into())
+            })?;
+        let parameter = result
+            .get("Parameters")
+            .and_then(|items| items.get(0))
+            .ok_or_else(|| CfnError::Validation("An SSM stack parameter was not found".into()))?;
+        if parameter.get("Type").and_then(Value::as_str) != Some("String") {
+            return Err(CfnError::Validation(
+                "An SSM stack parameter must be a String".into(),
+            ));
+        }
+        parameter
+            .get("Value")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or(CfnError::Internal)
+    }
+
     pub(super) async fn ssm_parameter(
         &self,
         logical: &str,

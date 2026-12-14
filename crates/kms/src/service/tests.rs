@@ -185,6 +185,7 @@ fn internal_call(account: &str, region: &str) -> KmsCallContext {
         region: region.to_owned(),
         request_id: "request-id".to_owned(),
         caller_arn: None,
+        source: None,
         iam_policy_allowed: false,
         iam_policy_denied: false,
     }
@@ -976,6 +977,7 @@ fn cross_account_customer_keys_require_both_grants_and_managed_keys_stay_private
         region: REGION.into(),
         request_id: "cross-account".into(),
         caller_arn: Some(role),
+        source: None,
         iam_policy_allowed: true,
         iam_policy_denied: false,
     };

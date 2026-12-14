@@ -948,6 +948,17 @@ impl EventsService {
             .ok_or_else(|| EventsError::Validation("Targets is required".into()))?;
         let parsed: Result<Vec<_>, _> = entries.iter().map(parse_target).collect();
         let mut parsed = parsed?;
+        if parsed.iter().any(|target| {
+            target
+                .dead_letter_arn
+                .as_deref()
+                .is_some_and(|arn| !delivery::valid_rule_dead_letter_arn(arn, ctx.region))
+        }) {
+            return Err(EventsError::Validation(
+                "DeadLetterConfig.Arn must identify a standard SQS queue in the rule's Region"
+                    .into(),
+            ));
+        }
         let bus_name = bus_name(body);
         let scope = self
             .store
@@ -1321,11 +1332,22 @@ fn parse_target(value: &Value) -> Result<Target, EventsError> {
                 .and_then(Value::as_u64)
                 .or(Some(RetryPolicy::MAX_EVENT_AGE_SECS)),
         },
-        dead_letter_arn: value
-            .get("DeadLetterConfig")
-            .and_then(|dlq| dlq.get("Arn"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        dead_letter_arn: match value.get("DeadLetterConfig") {
+            None => None,
+            Some(Value::Object(config)) => config
+                .get("Arn")
+                .map(|arn| {
+                    arn.as_str().map(str::to_owned).ok_or_else(|| {
+                        EventsError::Validation("DeadLetterConfig.Arn must be a string".into())
+                    })
+                })
+                .transpose()?,
+            Some(_) => {
+                return Err(EventsError::Validation(
+                    "DeadLetterConfig must be an object".into(),
+                ))
+            }
+        },
         extra: value.clone(),
     })
 }
@@ -3288,23 +3310,7 @@ async fn deliver_event_target(
             }
         }
         if !delivered {
-            if let Some(dlq) = &target.dead_letter_arn {
-                let request = DeliveryRequest {
-                    source_service: "events",
-                    source_arn: Some(rule_arn.into()),
-                    arn: dlq.clone(),
-                    payload,
-                    role_arn: target.role_arn.clone(),
-                    sqs_parameters: None,
-                    target_parameters: None,
-                    retry: RetryPolicy {
-                        maximum_attempts: 0,
-                        maximum_age_seconds: None,
-                    },
-                    dead_letter_arn: None,
-                    scheduled_at: None,
-                    retry_second: None,
-                };
+            if let Some(request) = request.dead_letter_request(region) {
                 // Exhausted target/DLQ outcomes must not reopen the original fanout.
                 let _ = delivery::deliver(registry, &request, region, account).await;
                 return true;

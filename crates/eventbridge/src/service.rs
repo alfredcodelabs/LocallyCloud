@@ -797,6 +797,51 @@ mod tests {
         assert_eq!(stopped["CurrentState"], "STOPPED");
     }
     #[tokio::test]
+    async fn put_targets_requires_same_region_standard_sqs_rule_dead_letter_queue() {
+        // https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-rule-dlq.html
+        let registry = ServiceRegistry::with_known_services();
+        register(&registry);
+        let eventbridge = registry
+            .native_handler(&ServiceName::new("events"))
+            .unwrap();
+        events(
+            &eventbridge,
+            "PutRule",
+            json!({"Name":"orders","EventPattern":"{\"source\":[\"app.orders\"]}"}),
+        )
+        .await;
+        let put_target = |config: Value| {
+            json!({"Rule":"orders","Targets":[{
+                "Id":"queue",
+                "Arn":"arn:aws:sqs:us-east-1:000000000000:target",
+                "DeadLetterConfig": config,
+            }]})
+        };
+        for config in [
+            json!({"Arn":"arn:aws:sns:us-east-1:000000000000:failures"}),
+            json!({"Arn":"arn:aws:sqs:us-east-1:000000000000:failures.fifo"}),
+            json!({"Arn":"arn:aws:sqs:us-west-2:000000000000:failures"}),
+            json!({"Arn":false}),
+        ] {
+            let (status, error) = body(
+                eventbridge
+                    .handle(json_request("AWSEvents", "PutTargets", put_target(config)))
+                    .await,
+            )
+            .await;
+            assert_eq!(status, 400, "{error}");
+            assert_eq!(error["__type"], "ValidationException");
+        }
+        let listed = events(&eventbridge, "ListTargetsByRule", json!({"Rule":"orders"})).await;
+        assert_eq!(listed["Targets"], json!([]));
+        let dlq = json!({"Arn":"arn:aws:sqs:us-east-1:111111111111:failures"});
+        let result = events(&eventbridge, "PutTargets", put_target(dlq.clone())).await;
+        assert_eq!(result["FailedEntryCount"], 0);
+        let listed = events(&eventbridge, "ListTargetsByRule", json!({"Rule":"orders"})).await;
+        assert_eq!(listed["Targets"][0]["DeadLetterConfig"], dlq);
+    }
+
+    #[tokio::test]
     async fn matching_event_reaches_real_sqs_through_internal_dispatcher() {
         let registry = ServiceRegistry::with_known_services();
         locallycloud_sqs::register(&registry);

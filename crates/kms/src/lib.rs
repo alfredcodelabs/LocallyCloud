@@ -935,6 +935,7 @@ mod tests {
             region: region.into(),
             request_id: "fixture".into(),
             caller_arn: Some(format!("arn:aws:iam::{account}:root")),
+            source: None,
             iam_policy_allowed: false,
             iam_policy_denied: false,
         };

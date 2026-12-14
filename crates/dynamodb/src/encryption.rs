@@ -223,6 +223,7 @@ impl TableKeys {
             region: scope.region.clone(),
             request_id: request_id.into(),
             caller_arn: self.caller(scope, &identity, &delegated)?,
+            source: None,
             iam_policy_allowed: false,
             iam_policy_denied: false,
         };
@@ -305,6 +306,7 @@ impl TableKeys {
             region: scope.region.clone(),
             request_id: request_id.into(),
             caller_arn: caller,
+            source: None,
             iam_policy_allowed: self.dispatcher.identity_policy_allows(authorization),
             iam_policy_denied: denied,
         })

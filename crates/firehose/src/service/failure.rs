@@ -187,6 +187,17 @@ pub(super) fn backoff(attempt: u8, maximum: Duration) -> Duration {
 }
 
 impl DeliveryStream {
+    pub(super) fn reset_batch(&mut self) {
+        self.phase = DeliveryPhase::Primary;
+        self.primary_failure = FailureCode::InternalError;
+        self.backup_attempts = 0;
+        self.delivery_attempts = 0;
+        self.retry_started = None;
+        self.retry_at = None;
+        self.retry_token = None;
+        self.batch_s3_prefix = None;
+    }
+
     pub(super) fn exhaust_primary_at(&mut self, now: Instant, buffered_bytes: usize) {
         self.phase = if self.destination.error_backup.is_some() {
             DeliveryPhase::Backup
@@ -267,7 +278,7 @@ impl Inner {
                 body.push(b'\n');
             }
             let token = if batch.destination.routing.is_some() {
-                routing::backup_token(batch.token, &prefix)
+                routing::prefix_token(batch.token, &prefix)
             } else {
                 batch.token
             };

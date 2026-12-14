@@ -8,6 +8,7 @@ const PATTERN_BACKTRACK_LIMIT: usize = 10_000;
 #[derive(Clone, Copy)]
 enum Kind {
     String,
+    SsmString,
     Number,
     Strings,
     Numbers,
@@ -16,6 +17,7 @@ impl Kind {
     fn parse(definition: &Value) -> Result<Self, CfnError> {
         match definition.get("Type").and_then(Value::as_str) {
             Some("String") => Ok(Self::String),
+            Some("AWS::SSM::Parameter::Value<String>") => Ok(Self::SsmString),
             Some("Number") => Ok(Self::Number),
             Some("CommaDelimitedList") => Ok(Self::Strings),
             Some("List<Number>") => Ok(Self::Numbers),
@@ -34,6 +36,14 @@ impl Kind {
 }
 
 impl Template {
+    pub(crate) fn ssm_parameter_names(&self) -> impl Iterator<Item = String> {
+        self.parameter_declarations()
+            .into_iter()
+            .filter_map(|(name, definition)| {
+                matches!(Kind::parse(&definition), Ok(Kind::SsmString)).then_some(name)
+            })
+    }
+
     pub(crate) fn validate_parameter_definitions(&self) -> Result<(), CfnError> {
         let definitions = self.parameter_declarations();
         if definitions.len() > MAX_PARAMETERS {

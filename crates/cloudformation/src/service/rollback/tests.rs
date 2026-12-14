@@ -350,7 +350,7 @@ stack_policy: None,
 links: Default::default(),
 request_tokens: Default::default(),
 current_token: None,
-rollback_token: None,role_arn:Some("arn:aws:iam::000000000000:role/recovery".into()),stack_id:make_stack_id("us-east-1","000000000000","recovery"),stack_name:"recovery".into(),status:StackStatus::UpdateRollbackFailed,template_body:serde_json::json!({"Resources":{"LedgerFirehoseStream":{"Type":"AWS::KinesisFirehose::DeliveryStream","Properties":properties}}}).to_string(),parameters:Default::default(),resources:vec![resource],outputs:vec![],events:vec![],tags:vec![],creation_time:now_iso(),last_updated_time:None,disable_rollback:false};
+rollback_token: None,role_arn:Some("arn:aws:iam::000000000000:role/recovery".into()),stack_id:make_stack_id("us-east-1","000000000000","recovery"),stack_name:"recovery".into(),status:StackStatus::UpdateRollbackFailed,template_body:serde_json::json!({"Resources":{"LedgerFirehoseStream":{"Type":"AWS::KinesisFirehose::DeliveryStream","Properties":properties}}}).to_string(),parameters:Default::default(),ssm_keys:Default::default(),resources:vec![resource],outputs:vec![],events:vec![],tags:vec![],creation_time:now_iso(),last_updated_time:None,disable_rollback:false};
     handler
         .store
         .put("000000000000", "us-east-1", stack)

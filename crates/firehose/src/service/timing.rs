@@ -1,5 +1,8 @@
-//! Per-stream Iceberg buffering and retry clocks; legacy S3 keeps its bounded policy.
+//! Per-stream buffering and retry clocks.
 use super::*;
+
+// https://docs.aws.amazon.com/firehose/latest/dev/retry.html
+const DIRECT_S3_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct IcebergDeliveryPolicy {
@@ -10,9 +13,10 @@ pub(super) struct IcebergDeliveryPolicy {
 
 impl Default for IcebergDeliveryPolicy {
     fn default() -> Self {
+        let (size_mib, interval_seconds) = BufferingHints::DEFAULT;
         Self {
-            size_mib: 5,
-            interval_seconds: 300,
+            size_mib,
+            interval_seconds,
             retry_seconds: 300,
         }
     }
@@ -23,27 +27,12 @@ impl IcebergDeliveryPolicy {
         hints: Option<&BufferingHints>,
         retry: Option<&RetryOptions>,
     ) -> Result<Self, FirehoseError> {
-        let mut policy = Self::default();
-        match hints.map(|h| (h.size_in_m_bs, h.interval_in_seconds)) {
-            None | Some((None, None)) => {}
-            Some((Some(size), Some(interval)))
-                if (1..=128).contains(&size) && (0..=900).contains(&interval) =>
-            {
-                policy.size_mib = size as u32;
-                policy.interval_seconds = interval as u32;
-            }
-            Some((Some(_), Some(_))) => {
-                return Err(FirehoseError::InvalidArgument(
-                    "Iceberg BufferingHints requires SizeInMBs=1-128 and IntervalInSeconds=0-900"
-                        .into(),
-                ))
-            }
-            _ => {
-                return Err(FirehoseError::InvalidArgument(
-                    "BufferingHints requires both SizeInMBs and IntervalInSeconds".into(),
-                ))
-            }
-        }
+        let (size_mib, interval_seconds) = BufferingHints::policy(hints)?;
+        let mut policy = Self {
+            size_mib,
+            interval_seconds,
+            ..Self::default()
+        };
         if let Some(seconds) = retry.and_then(|r| r.duration_in_seconds) {
             if !(0..=7200).contains(&seconds) {
                 return Err(FirehoseError::InvalidArgument(
@@ -53,6 +42,34 @@ impl IcebergDeliveryPolicy {
             policy.retry_seconds = seconds as u32;
         }
         Ok(policy)
+    }
+}
+
+impl BufferingHints {
+    const DEFAULT: (u32, u32) = (5, 300);
+    const SIZE_MIB: std::ops::RangeInclusive<i64> = 1..=128;
+    const INTERVAL_SECONDS: std::ops::RangeInclusive<i64> = 0..=900;
+
+    // https://docs.aws.amazon.com/firehose/latest/APIReference/API_BufferingHints.html
+    pub(super) fn policy(hints: Option<&Self>) -> Result<(u32, u32), FirehoseError> {
+        match hints.map(|hints| (hints.size_in_m_bs, hints.interval_in_seconds)) {
+            None | Some((None, None)) => Ok(Self::DEFAULT),
+            Some((Some(size), Some(interval)))
+                if Self::SIZE_MIB.contains(&size) && Self::INTERVAL_SECONDS.contains(&interval) =>
+            {
+                Ok((size as u32, interval as u32))
+            }
+            Some((Some(_), Some(_))) => Err(FirehoseError::InvalidArgument(format!(
+                "BufferingHints requires SizeInMBs={}-{} and IntervalInSeconds={}-{}",
+                Self::SIZE_MIB.start(),
+                Self::SIZE_MIB.end(),
+                Self::INTERVAL_SECONDS.start(),
+                Self::INTERVAL_SECONDS.end(),
+            ))),
+            _ => Err(FirehoseError::InvalidArgument(
+                "BufferingHints requires both SizeInMBs and IntervalInSeconds".into(),
+            )),
+        }
     }
 }
 
@@ -111,7 +128,7 @@ impl StartedAt {
         // Only the longest supported retry window matters; bound corrupt/ancient timestamps.
         let elapsed = current_ms
             .saturating_sub(u128::from(unix_ms))
-            .min(7_201_000) as u64;
+            .min(DIRECT_S3_RETENTION.as_millis()) as u64;
         Self {
             unix_ms,
             monotonic: now - Duration::from_millis(elapsed),
@@ -120,6 +137,10 @@ impl StartedAt {
 }
 
 impl DeliveryStream {
+    pub(super) fn is_direct_s3(&self) -> bool {
+        self.source.is_none() && self.destination.iceberg.is_none()
+    }
+
     pub(super) fn iceberg_policy(&self) -> Option<IcebergDeliveryPolicy> {
         self.destination
             .iceberg
@@ -145,27 +166,39 @@ impl DeliveryStream {
             return Some(Duration::ZERO);
         }
         let policy = self.iceberg_policy();
-        let size = policy.map_or(COALESCE_SIZE_BYTES, |p| p.size_mib as usize * 1024 * 1024);
+        let (size, interval) = if let Some(policy) = policy {
+            (
+                policy.size_mib as usize * 1024 * 1024,
+                Duration::from_secs(u64::from(policy.interval_seconds)),
+            )
+        } else {
+            let (size_mib, interval_seconds) = self.destination.extended_s3_hints();
+            (
+                (size_mib as usize * 1024 * 1024).min(MAX_BUFFERED_BYTES),
+                Duration::from_secs(u64::from(interval_seconds)).min(coalesce_delay),
+            )
+        };
         if self.buffered_bytes >= size
             || (policy.is_none()
                 && (self.source.is_some() || self.pending.len() >= MAX_BUFFERED_RECORDS))
         {
             return Some(Duration::ZERO);
         }
-        let interval = policy.map_or(coalesce_delay, |p| {
-            Duration::from_secs(u64::from(p.interval_seconds))
-        });
         Some(self.pending_since.map_or(Duration::ZERO, |first| {
             (first.monotonic + interval).saturating_duration_since(now)
         }))
     }
 
     pub(super) fn retry_remaining(&self, now: Instant) -> Option<Duration> {
-        let policy = self.iceberg_policy()?;
+        let retention = if self.is_direct_s3() {
+            DIRECT_S3_RETENTION
+        } else {
+            Duration::from_secs(u64::from(self.iceberg_policy()?.retry_seconds))
+        };
         let elapsed = self.retry_started.map_or(Duration::ZERO, |start| {
             now.saturating_duration_since(start.monotonic)
         });
-        Some(Duration::from_secs(u64::from(policy.retry_seconds)).saturating_sub(elapsed))
+        Some(retention.saturating_sub(elapsed))
     }
 
     pub(super) fn retry_expired(&self, now: Instant) -> bool {
@@ -190,6 +223,8 @@ mod tests {
                 bucket: "lake".into(),
                 prefix: String::new(),
                 routing: None,
+                s3_partitioning: None,
+                s3_error_output_prefix: None,
                 s3_buffering_hints: None,
                 iceberg: Some(iceberg::Target {
                     database: "lake".into(),

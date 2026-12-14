@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 pub struct Query {
     #[serde(default)]
     pub(crate) documents: BTreeMap<String, String>,
+    /// Trusted SSM results captured during change-set creation or lifecycle admission.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) resolved_ssm: BTreeMap<String, String>,
     pub params: BTreeMap<String, String>,
 }
 
@@ -14,6 +17,7 @@ impl Query {
     pub fn parse(body: &[u8]) -> Self {
         Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: parse_form(body),
         }
     }

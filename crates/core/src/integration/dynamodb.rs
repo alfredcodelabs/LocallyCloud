@@ -3,6 +3,9 @@ use async_trait::async_trait;
 
 pub const DYNAMODB_STREAMS_API_VERSION: u16 = 1;
 
+/// Maximum size of the UTF-8 attribute name in TimeToLiveSpecification.
+pub const TTL_ATTRIBUTE_NAME_MAX_BYTES: usize = 255;
+
 #[async_trait]
 pub trait DynamoDbStreamsApi: Send + Sync {
     fn version(&self) -> u16 {

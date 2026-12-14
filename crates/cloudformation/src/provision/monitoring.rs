@@ -468,6 +468,7 @@ mod tests {
         assert!(!updated.contains("AlarmActions.member"));
         for key in [
             "Metrics",
+            "ThresholdMetricId",
             "ExtendedStatistic",
             "EvaluateLowSampleCountPercentile",
             "Tags",
@@ -475,10 +476,17 @@ mod tests {
             let mut unsupported = props.clone();
             unsupported[key] = json!([]);
             let before = monitoring.calls.lock().unwrap().len();
-            assert!(provisioner
+            let error = provisioner
                 .provision("Bad", "ledger", "AWS::CloudWatch::Alarm", &unsupported)
                 .await
-                .is_err());
+                .unwrap_err();
+            if key != "Metrics" {
+                assert!(matches!(
+                    error,
+                    CfnError::ResourceFailed(message)
+                        if message.ends_with(&format!("unsupported property {key}"))
+                ));
+            }
             assert_eq!(monitoring.calls.lock().unwrap().len(), before);
         }
         // AlarmName is create-only: a rename creates the replacement alarm; the stack

@@ -341,6 +341,28 @@ impl CfnHandler {
                 .as_ref()
                 .is_none_or(|s| s.status == StackStatus::DeleteComplete)
         {
+            if let Some(change) = self
+                .store
+                .review_change_set(account, region, &requested_name)
+            {
+                if !request.members("RetainResources")?.is_empty() {
+                    return Err(CfnError::Validation(
+                        "RetainResources can only be specified for a stack in DELETE_FAILED".into(),
+                    ));
+                }
+                let _permit = self.store.operation(account, region, &change.stack_name)?;
+                let mut stack = review_stack(&change);
+                stack.status = StackStatus::DeleteComplete;
+                stack.events.push(event(
+                    &stack.stack_name,
+                    STACK_TYPE,
+                    stack.status.as_str(),
+                    None,
+                ));
+                self.store
+                    .delete_review_stack(account, region, stack)
+                    .await?;
+            }
             return Ok(String::new());
         }
         let name = existing
@@ -488,6 +510,7 @@ impl CfnHandler {
                 status: StackStatus::CreateInProgress,
                 template_body: String::new(),
                 parameters: Default::default(),
+                ssm_keys: Default::default(),
                 resources: Vec::new(),
                 outputs: Vec::new(),
                 events: Vec::new(),
@@ -550,7 +573,13 @@ impl CfnHandler {
                 .await?;
             let template = Template::parse(&body)?;
             check_capabilities(&request, &template)?;
-            let parameters = effective_parameters(&request, &template, existing.as_ref())?;
+            let StackParameters {
+                inputs,
+                values: parameters,
+                ssm_keys,
+            } = self
+                .resolve_parameters(&request, &template, existing.as_ref(), region, account)
+                .await?;
             let conditions = template.evaluate_conditions(region, account, &parameters)?;
             let active = template.active_resources(&conditions)?;
             template.active_outputs(&conditions, &active)?;
@@ -565,6 +594,7 @@ impl CfnHandler {
                     .is_some_and(|old| old.role_arn == stack.role_arn)
                 && stack.template_body == body
                 && stack.parameters == parameters
+                && stack.ssm_keys == ssm_keys
                 && (!request.tags_specified() || stack.tags == request.tags())
                 && desired_policy
                     .as_ref()
@@ -580,9 +610,11 @@ impl CfnHandler {
             request
                 .documents
                 .insert("TemplateBody".into(), body.clone());
+            snapshot_parameters(&mut request, &inputs, &parameters, &ssm_keys);
             if operation == "CreateStack" {
                 stack.template_body = body;
                 stack.parameters = parameters;
+                stack.ssm_keys = ssm_keys;
             }
         } else {
             Template::parse(&stack.template_body)?;
@@ -606,6 +638,7 @@ impl CfnHandler {
         {
             stack.template_body = stable.template_body;
             stack.parameters = stable.parameters;
+            stack.ssm_keys = stable.ssm_keys;
         }
         if !matches!(
             operation,
@@ -744,6 +777,17 @@ impl CfnHandler {
             .map(|existing| existing.stack_name.clone())
             .or_else(|| review.as_ref().map(|change| change.stack_name.clone()))
             .unwrap_or(stack);
+        // Initial change sets for the same stack must share the same review ID.
+        let review_permit = if change_type == "CREATE" {
+            Some(self.store.operation(account, region, &stack)?)
+        } else {
+            None
+        };
+        let existing = if review_permit.is_some() {
+            self.store.get(account, region, &stack).or(existing)
+        } else {
+            existing
+        };
         if existing.is_none()
             && (stack.len() > 128
                 || !stack
@@ -790,13 +834,20 @@ impl CfnHandler {
         let body = execution.resolve_template_body(q, region, account).await?;
         let template = Template::parse(&body)?;
         check_capabilities(q, &template)?;
-        let params = effective_parameters(q, &template, existing.as_ref())?;
+        let StackParameters {
+            inputs,
+            values: params,
+            ssm_keys,
+        } = execution
+            .resolve_parameters(q, &template, existing.as_ref(), region, account)
+            .await?;
         let conditions = template.evaluate_conditions(region, account, &params)?;
         let active = template.active_resources(&conditions)?;
         let changes = change_set_changes(existing.as_ref(), &active, region, account, &params)?;
         let unchanged = existing.as_ref().is_some_and(|old| {
             old.template_body == body
                 && old.parameters == params
+                && old.ssm_keys == ssm_keys
                 && old.role_arn == execution.execution_role
                 && (!q.tags_specified() || old.tags == q.tags())
         });
@@ -823,19 +874,7 @@ impl CfnHandler {
             }
         }
         request.params.remove("TemplateURL");
-        request
-            .params
-            .retain(|key, _| !key.starts_with("Parameters.member."));
-        for (index, (name, value)) in params.iter().enumerate() {
-            request.params.insert(
-                format!("Parameters.member.{}.ParameterKey", index + 1),
-                name.clone(),
-            );
-            request.params.insert(
-                format!("Parameters.member.{}.ParameterValue", index + 1),
-                value.clone(),
-            );
-        }
+        snapshot_parameters(&mut request, &inputs, &params, &ssm_keys);
         let inserted = self
             .store
             .insert_change(
@@ -924,8 +963,21 @@ impl CfnHandler {
             entries,
             "Changes",
         )?;
+        let parameters = cs
+            .request
+            .documents
+            .get("TemplateBody")
+            .and_then(|body| Template::parse(body).ok())
+            .map(|template| {
+                render_parameters(
+                    &cs.request.parameters(),
+                    &cs.request.resolved_ssm,
+                    Some(&template.parameter_declarations().into_iter().collect()),
+                )
+            })
+            .unwrap_or_default();
         Ok(format!(
-            "{}{}{}{}{}{}{}{}{}{changes}",
+            "{}{}{}{}{}{}{}{}{}<Parameters>{parameters}</Parameters>{changes}",
             text_el("ChangeSetId", &cs.id),
             text_el("ChangeSetName", &cs.name),
             text_el("StackId", &cs.stack_id),
@@ -978,7 +1030,13 @@ impl CfnHandler {
         let body = self.resolve_template_body(q, region, account).await?;
         let template = Template::parse(&body)?;
         check_capabilities(q, &template)?;
-        let parameters = effective_parameters(q, &template, None)?;
+        let StackParameters {
+            values: parameters,
+            ssm_keys,
+            ..
+        } = self
+            .resolve_parameters(q, &template, None, region, account)
+            .await?;
         let conditions = template.evaluate_conditions(region, account, &parameters)?;
         let active = template.active_resources(&conditions)?;
         let outputs = template.active_outputs(&conditions, &active)?;
@@ -1043,6 +1101,7 @@ impl CfnHandler {
             status,
             template_body: body,
             parameters,
+            ssm_keys,
             resources,
             outputs,
             events,
@@ -1076,7 +1135,13 @@ impl CfnHandler {
         let template = Template::parse(&body)?;
         check_capabilities(q, &template)?;
         let previous_template = Template::parse(&existing.template_body)?;
-        let parameters = effective_parameters(q, &template, Some(&existing))?;
+        let StackParameters {
+            values: parameters,
+            ssm_keys,
+            ..
+        } = self
+            .resolve_parameters(q, &template, Some(&existing), region, account)
+            .await?;
         let conditions = template.evaluate_conditions(region, account, &parameters)?;
         let active = template.active_resources(&conditions)?;
         let output_exprs = template.active_outputs(&conditions, &active)?;
@@ -1190,6 +1255,7 @@ impl CfnHandler {
                     .unwrap_or_else(|| crate::model::StableTemplate {
                         template_body: existing.template_body.clone(),
                         parameters: existing.parameters.clone(),
+                        ssm_keys: existing.ssm_keys.clone(),
                     })
             });
         let stack = Stack {
@@ -1228,6 +1294,11 @@ impl CfnHandler {
                 existing.parameters.clone()
             } else {
                 parameters
+            },
+            ssm_keys: if update_failed {
+                existing.ssm_keys.clone()
+            } else {
+                ssm_keys
             },
             resources,
             outputs: if update_failed {
@@ -3150,7 +3221,7 @@ fn parameter_no_echo(definition: &Value) -> bool {
         .is_some_and(|value| value == true || value.as_str() == Some("true"))
 }
 
-fn effective_parameters(
+fn input_parameters(
     q: &Query,
     template: &Template,
     previous: Option<&Stack>,
@@ -3158,8 +3229,11 @@ fn effective_parameters(
     let declarations: BTreeMap<_, _> = template.parameter_declarations().into_iter().collect();
     let previous = previous
         .map(|stack| {
-            Template::parse(&stack.template_body)
-                .map(|template| template.effective_parameters(&stack.parameters))
+            Template::parse(&stack.template_body).map(|template| {
+                let mut values = template.effective_parameters(&stack.parameters);
+                values.extend(stack.ssm_keys.clone());
+                values
+            })
         })
         .transpose()?;
     let mut supplied = BTreeMap::new();
@@ -3224,6 +3298,73 @@ fn effective_parameters(
     }
     template.validate_parameters(&parameters)?;
     Ok(parameters)
+}
+
+struct StackParameters {
+    inputs: BTreeMap<String, String>,
+    values: BTreeMap<String, String>,
+    ssm_keys: BTreeMap<String, String>,
+}
+
+impl CfnHandler {
+    async fn resolve_parameters(
+        &self,
+        q: &Query,
+        template: &Template,
+        previous: Option<&Stack>,
+        region: &str,
+        account: &str,
+    ) -> Result<StackParameters, CfnError> {
+        let inputs = input_parameters(q, template, previous)?;
+        let mut values = inputs.clone();
+        let mut ssm_keys = BTreeMap::new();
+        let mut fetched: BTreeMap<&String, String> = BTreeMap::new();
+        let provisioner = self
+            .provisioner(region, account)
+            .with_delegated_caller(self.delegated_caller.clone());
+        for name in template.ssm_parameter_names() {
+            let key = inputs.get(&name).ok_or(CfnError::Internal)?;
+            let value = match (q.resolved_ssm.get(&name), fetched.entry(key)) {
+                (Some(value), _) => value.clone(),
+                (None, std::collections::btree_map::Entry::Occupied(entry)) => entry.get().clone(),
+                (None, std::collections::btree_map::Entry::Vacant(entry)) => entry
+                    .insert(provisioner.resolve_ssm_string(key).await?)
+                    .clone(),
+            };
+            values.insert(name.clone(), value);
+            ssm_keys.insert(name, key.clone());
+        }
+        Ok(StackParameters {
+            inputs,
+            values,
+            ssm_keys,
+        })
+    }
+}
+
+fn snapshot_parameters(
+    q: &mut Query,
+    inputs: &BTreeMap<String, String>,
+    values: &BTreeMap<String, String>,
+    ssm_keys: &BTreeMap<String, String>,
+) {
+    q.params
+        .retain(|key, _| !key.starts_with("Parameters.member."));
+    for (index, (name, value)) in inputs.iter().enumerate() {
+        q.params.insert(
+            format!("Parameters.member.{}.ParameterKey", index + 1),
+            name.clone(),
+        );
+        q.params.insert(
+            format!("Parameters.member.{}.ParameterValue", index + 1),
+            value.clone(),
+        );
+    }
+    q.resolved_ssm = values
+        .iter()
+        .filter(|(name, _)| ssm_keys.contains_key(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
 }
 
 fn value_to_text(value: &Value) -> String {
@@ -3314,6 +3455,7 @@ fn review_stack(cs: &ChangeSet) -> Stack {
         status: StackStatus::ReviewInProgress,
         template_body: String::new(),
         parameters: Default::default(),
+        ssm_keys: Default::default(),
         resources: Vec::new(),
         outputs: Vec::new(),
         events: vec![event(
@@ -3327,6 +3469,30 @@ fn review_stack(cs: &ChangeSet) -> Stack {
         last_updated_time: None,
         disable_rollback: false,
     }
+}
+
+fn render_parameters(
+    inputs: &BTreeMap<String, String>,
+    resolved_ssm: &BTreeMap<String, String>,
+    declarations: Option<&BTreeMap<String, Value>>,
+) -> String {
+    inputs
+        .iter()
+        .map(|(key, value)| {
+            // Corrupt stored templates must not reveal values when masking metadata is unavailable.
+            let hidden = declarations
+                .is_none_or(|declarations| declarations.get(key).is_some_and(parameter_no_echo));
+            let resolved = resolved_ssm
+                .get(key)
+                .map(|value| text_el("ResolvedValue", if hidden { "*****" } else { value }))
+                .unwrap_or_default();
+            format!(
+                "<member>{}{}{resolved}</member>",
+                text_el("ParameterKey", key),
+                text_el("ParameterValue", if hidden { "*****" } else { value })
+            )
+        })
+        .collect()
 }
 
 fn render_stack(stack: &Stack) -> String {
@@ -3348,28 +3514,22 @@ fn render_stack(stack: &Stack) -> String {
         })
         .collect();
     // Report effective defaults without mutating the stored values used by Ref/provisioning.
-    let declarations = Template::parse(&stack.template_body)
-        .ok()
-        .map(|template| template.parameter_declarations());
-    let parameters = Template::parse(&stack.template_body)
+    let template = Template::parse(&stack.template_body).ok();
+    let declarations = template
+        .as_ref()
+        .map(|template| template.parameter_declarations().into_iter().collect());
+    let mut inputs = template
+        .as_ref()
         .map(|template| template.effective_parameters(&stack.parameters))
-        .unwrap_or_else(|_| stack.parameters.clone());
-    let params: String = parameters
+        .unwrap_or_else(|| stack.parameters.clone());
+    inputs.extend(stack.ssm_keys.clone());
+    let resolved_ssm = stack
+        .parameters
         .iter()
-        .map(|(key, value)| {
-            // Corrupt stored templates must not reveal values when masking metadata is unavailable.
-            let hidden = declarations.as_ref().is_none_or(|declarations| {
-                declarations
-                    .iter()
-                    .any(|(name, definition)| name == key && parameter_no_echo(definition))
-            });
-            format!(
-                "<member>{}{}</member>",
-                text_el("ParameterKey", key),
-                text_el("ParameterValue", if hidden { "*****" } else { value })
-            )
-        })
+        .filter(|(name, _)| stack.ssm_keys.contains_key(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    let params = render_parameters(&inputs, &resolved_ssm, declarations.as_ref());
     let tags: String = stack
         .tags
         .iter()
@@ -3814,6 +3974,7 @@ mod tests {
             status: StackStatus::CreateInProgress,
             template_body: String::new(),
             parameters: BTreeMap::new(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: vec![
@@ -4055,6 +4216,7 @@ mod tests {
         };
         let query = |name: &str, enabled: bool| Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: [
                 ("StackName".into(), name.into()),
                 ("TemplateBody".into(), template(name, enabled)),
@@ -4442,6 +4604,7 @@ mod tests {
         });
         let mut query = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: [
                 ("StackName".into(), "orders".into()),
                 ("TemplateBody".into(), template.to_string()),
@@ -4871,6 +5034,7 @@ mod tests {
         });
         let query = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: BTreeMap::from([
                 ("StackName".into(), "noecho-stack".into()),
                 ("TemplateBody".into(), raw.to_string()),
@@ -4981,6 +5145,7 @@ mod tests {
     fn failure_options_validate_without_inheriting_previous_stack_flags() {
         let q = |pairs: &[(&str, &str)]| Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: pairs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -5031,7 +5196,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
             });
             let (_registry, handler) = handler_with_s3(s3.clone());
-            let mut query = Query { documents: Default::default(), params: [
+            let mut query = Query { documents: Default::default(), resolved_ssm: Default::default(), params: [
                 ("StackName".into(), "stack".into()),
                 ("TemplateBody".into(), r#"{"Resources":{"First":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"first"}},"Second":{"Type":"AWS::S3::Bucket","DependsOn":"First","Properties":{"BucketName":"second"}}}}"#.into()),
             ].into() };
@@ -5090,6 +5255,7 @@ mod tests {
             let initial = serde_json::json!({"Parameters":{"Marker":{"Type":"String","Default":"old"}},"Resources":{"First":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"first"}}},"Outputs":{"Marker":{"Value":{"Ref":"Marker"}}}});
             let mut query = Query {
                 documents: Default::default(),
+                resolved_ssm: Default::default(),
                 params: [
                     ("StackName".into(), "stack".into()),
                     ("TemplateBody".into(), initial.to_string()),
@@ -5288,6 +5454,7 @@ mod tests {
                     status: StackStatus::CreateComplete,
                     template_body,
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources: vec![StackResource {
                         rollback: None,
                         logical_id: "Bucket".into(),
@@ -5803,6 +5970,7 @@ mod tests {
                     status: StackStatus::CreateComplete,
                     template_body: body,
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources,
                     outputs: Vec::new(),
                     events: Vec::new(),
@@ -5895,6 +6063,7 @@ mod tests {
                     status: StackStatus::CreateComplete,
                     template_body,
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources: vec![
                         StackResource {
                             rollback: None,
@@ -6168,6 +6337,7 @@ mod tests {
         });
         let mut query = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: [
                 ("StackName".into(), "traced".into()),
                 ("TemplateBody".into(), template.to_string()),
@@ -6426,6 +6596,7 @@ mod tests {
                     status: StackStatus::UpdateComplete,
                     template_body: changed_body,
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources: updated,
                     outputs: Vec::new(),
                     events,
@@ -6587,6 +6758,7 @@ mod interrupted_progress_tests {
                     .create_stack(
                         &Query {
                             documents: Default::default(),
+                            resolved_ssm: Default::default(),
                             params: [
                                 ("StackName".into(), name.into()),
                                 ("TemplateBody".into(), baseline.to_string()),
@@ -6604,6 +6776,7 @@ mod interrupted_progress_tests {
             }
             let query = Query {
                 documents: Default::default(),
+                resolved_ssm: Default::default(),
                 params: [
                     ("StackName".into(), name.into()),
                     ("TemplateBody".into(), desired.to_string()),
@@ -6627,6 +6800,7 @@ mod interrupted_progress_tests {
                     status: StackStatus::CreateInProgress,
                     template_body: desired.to_string(),
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources: Vec::new(),
                     outputs: Vec::new(),
                     events: Vec::new(),

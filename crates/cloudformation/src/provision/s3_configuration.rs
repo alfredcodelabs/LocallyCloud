@@ -16,6 +16,63 @@ fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str, CfnError> {
 fn element(name: &str, value: &str) -> String {
     format!("<{name}>{}</{name}>", xml_escape(value))
 }
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-configure.html
+const MAX_RETENTION_DAYS: u64 = 36_500;
+const MAX_RETENTION_YEARS: u64 = 100;
+pub(super) const OBJECT_LOCK_QUERY: &str = "object-lock";
+pub(super) const OBJECT_LOCK_CONFIGURATION: &str = "ObjectLockConfiguration";
+pub(super) const OBJECT_LOCK_ENABLED: &str = "ObjectLockEnabled";
+pub(super) const PUT_OBJECT_LOCK: &str = "PutObjectLockConfiguration";
+pub(super) const NO_DEFAULT_RETENTION: &str =
+    "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>";
+
+pub(super) fn object_lock_requested(props: &Value) -> bool {
+    props.get(OBJECT_LOCK_ENABLED).and_then(Value::as_bool) == Some(true)
+}
+
+pub(super) fn object_lock(logical: &str, value: &Value) -> Result<String, CfnError> {
+    let invalid = || {
+        CfnError::Validation(format!(
+        "AWS::S3::Bucket {logical} ObjectLockConfiguration requires Enabled and a default retention Mode with either Days or Years"
+    ))
+    };
+    known(logical, value, &[OBJECT_LOCK_ENABLED, "Rule"])?;
+    if value
+        .get(OBJECT_LOCK_ENABLED)
+        .is_some_and(|enabled| enabled.as_str() != Some("Enabled"))
+    {
+        return Err(invalid());
+    }
+    let Some(rule) = value.get("Rule") else {
+        return Ok(NO_DEFAULT_RETENTION.into());
+    };
+    known(logical, rule, &["DefaultRetention"])?;
+    let retention = rule.get("DefaultRetention").ok_or_else(invalid)?;
+    known(logical, retention, &["Mode", "Days", "Years"])?;
+    let mode = retention
+        .get("Mode")
+        .and_then(Value::as_str)
+        .filter(|mode| matches!(*mode, "GOVERNANCE" | "COMPLIANCE"))
+        .ok_or_else(invalid)?;
+    let (unit, duration, limit) = match (retention.get("Days"), retention.get("Years")) {
+        (Some(days), None) => ("Days", days, MAX_RETENTION_DAYS),
+        (None, Some(years)) => ("Years", years, MAX_RETENTION_YEARS),
+        _ => return Err(invalid()),
+    };
+    let duration = duration
+        .as_u64()
+        .filter(|value| (1..=limit).contains(value))
+        .ok_or_else(|| {
+            CfnError::Validation(format!(
+            "AWS::S3::Bucket {logical} ObjectLockConfiguration {unit} must be between 1 and {limit}"
+        ))
+        })?;
+    Ok(format!(
+        "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>{}{}</DefaultRetention></Rule></ObjectLockConfiguration>",
+        element("Mode", mode), element(unit, &duration.to_string())
+    ))
+}
+
 pub(super) fn default_storage_class(logical: &str, value: &Value) -> Result<String, CfnError> {
     let class = value
         .as_str()
@@ -514,6 +571,188 @@ mod tests {
             .delete_bucket("review-access-logs")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn object_lock_configuration_is_applied_updated_and_removed_without_disabling_lock() {
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_s3::register(&registry);
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-2".into(),
+            "000000000000".into(),
+        );
+        let original = json!({
+            "BucketName": "cfn-object-lock",
+            "ObjectLockEnabled": true,
+            "VersioningConfiguration": {"Status": "Enabled"},
+            "ObjectLockConfiguration": {
+                "ObjectLockEnabled": "Enabled",
+                "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 5}}
+            },
+        });
+        let mut invalid = original.clone();
+        invalid["ObjectLockConfiguration"]["Rule"]["DefaultRetention"]["Years"] = json!(1);
+        assert!(provisioner
+            .s3_bucket("Bucket", "test", &invalid)
+            .await
+            .is_err());
+        assert_eq!(
+            provisioner
+                .call(
+                    "s3",
+                    Method::HEAD,
+                    "/cfn-object-lock",
+                    path_host(),
+                    Bytes::new()
+                )
+                .await
+                .unwrap()
+                .0,
+            404
+        );
+
+        let resource = provisioner
+            .s3_bucket("Bucket", "test", &original)
+            .await
+            .unwrap();
+        let get = || {
+            provisioner.call(
+                "s3",
+                Method::GET,
+                "/cfn-object-lock?object-lock",
+                path_host(),
+                Bytes::new(),
+            )
+        };
+        let (status, xml) = get().await.unwrap();
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&xml).contains("<Mode>GOVERNANCE</Mode><Days>5</Days>"));
+
+        // Out-of-band changes to the live retention rule must survive a failed update.
+        let drift = json!({"Rule": {"DefaultRetention": {"Mode":"GOVERNANCE", "Days": 7}}});
+        provisioner
+            .put_s3_bucket_configuration(
+                "Bucket",
+                &resource.ref_value,
+                OBJECT_LOCK_QUERY,
+                PUT_OBJECT_LOCK,
+                object_lock("Bucket", &drift).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut next = original.clone();
+        next[OBJECT_LOCK_CONFIGURATION] =
+            json!({"Rule": {"DefaultRetention": {"Mode":"COMPLIANCE", "Years": 1}}});
+        let mut rejected = next.clone();
+        rejected["LoggingConfiguration"] =
+            json!({"DestinationBucketName": "nonexistent-lock-logs"});
+        assert!(provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &rejected,
+                Replacement::Update(ResourcePolicy::Delete)
+            )
+            .await
+            .is_err());
+        let (_, restored) = get().await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&restored).contains("<Mode>GOVERNANCE</Mode><Days>7</Days>")
+        );
+
+        provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &next,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        let (_, updated) = get().await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&updated).contains("<Mode>COMPLIANCE</Mode><Years>1</Years>")
+        );
+
+        let disabled = json!({"BucketName":"cfn-object-lock", "ObjectLockEnabled":false});
+        let disable_error = provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &next,
+                &disabled,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap_err();
+        assert!(disable_error
+            .to_string()
+            .contains("Object Lock cannot be disabled"));
+        let (_, unchanged) = get().await.unwrap();
+        assert_eq!(unchanged, updated);
+
+        let removed = json!({"BucketName":"cfn-object-lock", "ObjectLockEnabled":true});
+        provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &next,
+                &removed,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        let (status, xml) = get().await.unwrap();
+        assert_eq!(status, 200);
+        let xml = String::from_utf8_lossy(&xml);
+        assert!(xml.contains("<ObjectLockEnabled>Enabled</ObjectLockEnabled>"));
+        assert!(!xml.contains("<Rule>"));
+        let (_, versioning) = provisioner
+            .call(
+                "s3",
+                Method::GET,
+                "/cfn-object-lock?versioning",
+                path_host(),
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&versioning).contains("<Status>Enabled</Status>"));
+
+        let unlocked = json!({"BucketName":"cfn-unlocked-bucket"});
+        let resource = provisioner
+            .s3_bucket("Bucket", "test", &unlocked)
+            .await
+            .unwrap();
+        let enable = json!({"BucketName":"cfn-unlocked-bucket", "ObjectLockEnabled":true});
+        let enable_error = provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &unlocked,
+                &enable,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(enable_error, CfnError::Unsupported(_)));
+        assert_eq!(
+            provisioner
+                .call(
+                    "s3",
+                    Method::GET,
+                    "/cfn-unlocked-bucket?object-lock",
+                    path_host(),
+                    Bytes::new()
+                )
+                .await
+                .unwrap()
+                .0,
+            404
+        );
     }
 
     #[tokio::test]

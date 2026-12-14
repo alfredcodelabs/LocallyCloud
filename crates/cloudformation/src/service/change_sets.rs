@@ -97,6 +97,102 @@ fn execution_status(
     }
 }
 
+#[tokio::test]
+async fn delete_stack_removes_all_change_sets_in_review() {
+    let registry = ServiceRegistry::with_known_services();
+    let handler = CfnHandler::new(Arc::downgrade(&registry));
+    let region = "us-east-1";
+    let account = "000000000000";
+    let mut query = Query {
+        params: BTreeMap::from([
+            ("StackName".into(), "pending-review".into()),
+            ("ChangeSetType".into(), "CREATE".into()),
+            (
+                "TemplateBody".into(),
+                r#"{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}"#.into(),
+            ),
+        ]),
+        ..Query::parse(b"")
+    };
+    for name in ["first", "second"] {
+        query.params.insert("ChangeSetName".into(), name.into());
+        handler
+            .create_change_set(&query, region, account)
+            .await
+            .unwrap();
+    }
+    let review = handler
+        .store
+        .review_change_set(account, region, "pending-review")
+        .unwrap();
+    assert_eq!(
+        handler
+            .store
+            .change_set_summaries(account, region, &review.stack_id)
+            .count(),
+        2
+    );
+    // Before review admission was serialized, a second stack ID could be saved for the name.
+    let mut sibling = review.clone();
+    sibling.name = String::from("old-sibling");
+    sibling.id = format!("{}-old-sibling", review.id);
+    sibling.stack_id = make_stack_id(region, account, &review.stack_name);
+    handler
+        .store
+        .insert_change(account, region, sibling.clone())
+        .await
+        .unwrap();
+    let delete = Query {
+        params: BTreeMap::from([("StackName".into(), review.stack_id.clone())]),
+        ..Query::parse(b"")
+    };
+    for _ in 0..2 {
+        handler
+            .clone()
+            .admit_public("DeleteStack", &delete, region, account)
+            .await
+            .unwrap();
+    }
+    assert!(handler
+        .store
+        .review_change_set(account, region, "pending-review")
+        .is_none());
+    assert_eq!(
+        handler
+            .store
+            .change_set_summaries(account, region, &review.stack_id)
+            .count(),
+        0
+    );
+    assert_eq!(
+        handler
+            .store
+            .change_set_summaries(account, region, &sibling.stack_id)
+            .count(),
+        0
+    );
+    assert_eq!(
+        handler
+            .store
+            .find(account, region, &review.stack_id)
+            .unwrap()
+            .status,
+        StackStatus::DeleteComplete
+    );
+    query
+        .params
+        .insert("ChangeSetName".into(), "new-review".into());
+    handler
+        .create_change_set(&query, region, account)
+        .await
+        .unwrap();
+    let new_review = handler
+        .store
+        .review_change_set(account, region, "pending-review")
+        .unwrap();
+    assert_ne!(new_review.stack_id, review.stack_id);
+}
+
 fn decode_cursor(
     token: &str,
     account: &str,
@@ -201,6 +297,7 @@ mod tests {
             creation_time: Some("2026-11-13T00:00:00Z".into()),
             request: Query {
                 documents: Default::default(),
+                resolved_ssm: Default::default(),
                 params: [("Description".into(), "<review> & retain".into())].into(),
             },
             changes: Vec::new(),
@@ -225,6 +322,7 @@ mod tests {
         }
         let query = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: [("StackName".into(), "stack-id".into())].into(),
         };
         let result = handler
@@ -242,6 +340,7 @@ mod tests {
         assert!(!result.contains("old-stack"));
         let empty = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: Default::default(),
         };
         assert!(handler
@@ -249,6 +348,7 @@ mod tests {
             .is_err());
         let unknown = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: [("StackName".into(), "missing".into())].into(),
         };
         assert!(handler

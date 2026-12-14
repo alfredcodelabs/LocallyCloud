@@ -39,6 +39,11 @@ use crate::select;
 use crate::store::AccountStore;
 use crate::{S3Config, S3CredentialSources};
 
+const OBJECT_LOCK_QUERY: &str = "object-lock";
+const GET_BUCKET_OBJECT_LOCK: &str = "s3:GetBucketObjectLockConfiguration";
+const PUT_BUCKET_OBJECT_LOCK: &str = "s3:PutBucketObjectLockConfiguration";
+const PUT_BUCKET_VERSIONING: &str = "s3:PutBucketVersioning";
+
 #[derive(Clone, Copy)]
 enum BucketRead {
     Location,
@@ -1216,6 +1221,9 @@ impl S3Handler {
         match (&req.method, shape) {
             (&Method::GET, Shape::Service) => q.only_keys(&[]),
             (&Method::OPTIONS, Shape::Bucket(_) | Shape::Object(_, _)) => true,
+            (&Method::GET | &Method::PUT, Shape::Bucket(_)) if q.has(OBJECT_LOCK_QUERY) => {
+                q.only_keys(&[OBJECT_LOCK_QUERY])
+            }
             (&Method::PUT, Shape::Bucket(_)) => {
                 q.only_keys(&[])
                     || (q.only_keys(&["notification"]) && q.has("notification"))
@@ -1668,7 +1676,7 @@ impl S3Handler {
                 ops::put_bucket_notification(&ctx, b, &req.body).await
             }
             (&Method::PUT, Shape::Bucket(b)) if q.has("versioning") => {
-                self.authorize_action(req, "s3:PutBucketVersioning", &format!("arn:aws:s3:::{b}"))
+                self.authorize_action(req, PUT_BUCKET_VERSIONING, &format!("arn:aws:s3:::{b}"))
                     .await?;
                 ops::put_bucket_versioning(&ctx, b, &req.body).await
             }
@@ -1689,7 +1697,9 @@ impl S3Handler {
             (&Method::PUT, Shape::Bucket(b)) if q.has("website") => {
                 ops::put_bucket_website(&ctx, b, &req.body).await
             }
-            (&Method::PUT, Shape::Bucket(b)) if q.has("object-lock") => {
+            (&Method::PUT, Shape::Bucket(b)) if q.has(OBJECT_LOCK_QUERY) => {
+                self.authorize_action(req, PUT_BUCKET_OBJECT_LOCK, &format!("arn:aws:s3:::{b}"))
+                    .await?;
                 ops::put_bucket_object_lock(&ctx, b, &req.body).await
             }
             (&Method::PUT, Shape::Bucket(b)) if q.has("publicAccessBlock") => {
@@ -1702,8 +1712,20 @@ impl S3Handler {
                 ops::put_bucket_public_access_block(&ctx, b, &req.body).await
             }
             (&Method::PUT, Shape::Bucket(b)) => {
-                self.authorize_action(req, "s3:CreateBucket", &format!("arn:aws:s3:::{b}"))
+                let resource = format!("arn:aws:s3:::{b}");
+                self.authorize_action(req, "s3:CreateBucket", &resource)
                     .await?;
+                if req
+                    .headers
+                    .get("x-amz-bucket-object-lock-enabled")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+                {
+                    self.authorize_action(req, PUT_BUCKET_OBJECT_LOCK, &resource)
+                        .await?;
+                    self.authorize_action(req, PUT_BUCKET_VERSIONING, &resource)
+                        .await?;
+                }
                 ops::create_bucket(&ctx, b, &req.headers, &req.body).await
             }
             (&Method::DELETE, Shape::Bucket(b)) if q.has("encryption") => {
@@ -1775,7 +1797,7 @@ impl S3Handler {
                     ("accelerate", BucketRead::Accelerate),
                     ("logging", BucketRead::Logging),
                     ("notification", BucketRead::Notification),
-                    ("object-lock", BucketRead::ObjectLock),
+                    (OBJECT_LOCK_QUERY, BucketRead::ObjectLock),
                     ("ownershipControls", BucketRead::OwnershipControls),
                     ("publicAccessBlock", BucketRead::PublicAccessBlock),
                 ];
@@ -1862,7 +1884,15 @@ impl S3Handler {
                         .await?;
                         ops::get_bucket_notification(&ctx, b).await
                     }
-                    Some(BucketRead::ObjectLock) => ops::get_bucket_object_lock(&ctx, b).await,
+                    Some(BucketRead::ObjectLock) => {
+                        self.authorize_action(
+                            req,
+                            GET_BUCKET_OBJECT_LOCK,
+                            &format!("arn:aws:s3:::{b}"),
+                        )
+                        .await?;
+                        ops::get_bucket_object_lock(&ctx, b).await
+                    }
                     Some(BucketRead::OwnershipControls) => {
                         ops::get_bucket_ownership_controls(&ctx, b).await
                     }
@@ -3826,6 +3856,71 @@ mod tests {
             response.headers()["x-amz-server-side-encryption-bucket-key-enabled"],
             "false"
         );
+    }
+
+    #[tokio::test]
+    async fn strict_bucket_object_lock_authorizes_create_and_configuration() {
+        let (handler, registry, _kms) = kms_handler();
+        let policy = Arc::new(WritePolicyStub {
+            allow: std::sync::atomic::AtomicBool::new(true),
+            requests: Mutex::new(Vec::new()),
+        });
+        registry.register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            Arc::new(KmsHttpStub),
+            policy.clone(),
+        );
+        let mut create_headers = VERIFIED_WRITE_HEADERS.to_vec();
+        create_headers.push(("x-amz-bucket-object-lock-enabled", "TRUE"));
+        assert_eq!(
+            handler
+                .handle(req(Method::PUT, "/locked", "", &create_headers))
+                .await
+                .status(),
+            200
+        );
+        {
+            let mut requests = policy.requests.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| request.action.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "s3:CreateBucket",
+                    PUT_BUCKET_OBJECT_LOCK,
+                    PUT_BUCKET_VERSIONING
+                ]
+            );
+            requests.clear();
+        }
+
+        policy
+            .allow
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        for method in [Method::GET, Method::PUT] {
+            let response = handler
+                .handle(req(
+                    method,
+                    "/locked?object-lock",
+                    "",
+                    VERIFIED_WRITE_HEADERS,
+                ))
+                .await;
+            assert_eq!(response.status(), 403);
+        }
+        let requests = policy.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.action.as_str())
+                .collect::<Vec<_>>(),
+            [GET_BUCKET_OBJECT_LOCK, PUT_BUCKET_OBJECT_LOCK]
+        );
+        assert!(requests
+            .iter()
+            .all(|request| request.resource == "arn:aws:s3:::locked"));
     }
 
     #[tokio::test]

@@ -140,6 +140,7 @@ impl Fixture {
         extra_headers: http::HeaderMap,
     ) -> (u16, Value) {
         let prefix = match service {
+            "events" => "AWSEvents",
             "ssm" => "AmazonSSM",
             "sqs" => "AmazonSQS",
             "states" => "AWSStepFunctions",
@@ -227,6 +228,112 @@ impl Fixture {
         let created = self.ok(ADMIN, "kms", "CreateKey", json!({"Policy":json!({"Statement":{"Effect":"Allow","Principal":{"AWS":principals},"Action":"kms:*","Resource":"*"}}).to_string()})).await;
         created["KeyMetadata"]["KeyId"].as_str().unwrap().into()
     }
+}
+
+// https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-targets.html
+// https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-rule-dlq.html
+// https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-key-management.html
+#[tokio::test]
+async fn eventbridge_delivers_to_encrypted_queue_or_its_independently_authorized_dlq() {
+    use locallycloud_iam_sts::model::IamRole;
+
+    let fixture = Fixture::new();
+    locallycloud_eventbridge::register(&fixture.registry);
+    let allowed_rule = format!("arn:aws:events:us-east-1:{ACCOUNT}:rule/allowed");
+    let denied_rule = format!("arn:aws:events:us-east-1:{ACCOUNT}:rule/denied");
+    let bad_role_rule = format!("arn:aws:events:us-east-1:{ACCOUNT}:rule/bad-role");
+    let mut queues = Vec::new();
+    for (queue, granted_rules) in [
+        ("rule-target", vec![allowed_rule.as_str()]),
+        (
+            "rule-dlq",
+            vec![denied_rule.as_str(), bad_role_rule.as_str()],
+        ),
+    ] {
+        let key = fixture.key(false).await;
+        let alias = format!("alias/{queue}");
+        fixture
+            .ok(
+                ADMIN,
+                "kms",
+                "CreateAlias",
+                json!({"AliasName":alias,"TargetKeyId":key}),
+            )
+            .await;
+        fixture.ok(ADMIN, "kms", "PutKeyPolicy", json!({"KeyId":key,"Policy":json!({"Statement":[
+            {"Effect":"Allow","Principal":{"AWS":format!("arn:aws:iam::{ACCOUNT}:user/admin")},"Action":"kms:*","Resource":"*"},
+            {"Effect":"Allow","Principal":{"Service":"events.amazonaws.com"},"Action":["kms:GenerateDataKey","kms:Decrypt"],"Resource":"*","Condition":{"ArnEquals":{"aws:SourceArn":granted_rules},"StringEquals":{"aws:SourceAccount":ACCOUNT}}}
+        ]}).to_string()})).await;
+        let arn = format!("arn:aws:sqs:us-east-1:{ACCOUNT}:{queue}");
+        let queue = fixture.ok(ADMIN, "sqs", "CreateQueue", json!({"QueueName":queue,"Attributes":{"KmsMasterKeyId":alias,"Policy":json!({"Statement":{"Effect":"Allow","Principal":{"Service":"events.amazonaws.com"},"Action":"sqs:SendMessage","Resource":arn,"Condition":{"ArnEquals":{"aws:SourceArn":[allowed_rule,denied_rule,bad_role_rule]}}}}).to_string()}})).await;
+        queues.push((arn, queue["QueueUrl"].as_str().unwrap().to_owned()));
+    }
+    let [(target, target_url), (dlq, dlq_url)] = queues.as_slice() else {
+        panic!("expected a target and a DLQ");
+    };
+    let role_arn = format!("arn:aws:iam::{ACCOUNT}:role/target-sender");
+    fixture.iam.create_role(
+        ACCOUNT,
+        IamRole {
+            role_name: "target-sender".into(),
+            role_id: "AROATARGETSENDER".into(),
+            arn: role_arn.clone(),
+            path: "/".into(),
+            create_date: "2026-01-01T00:00:00Z".into(),
+            assume_role_policy_document: json!({"Statement":{"Effect":"Allow","Principal":{"Service":"events.amazonaws.com"},"Action":"sts:AssumeRole"}}).to_string(),
+            description: None,
+            max_session_duration: 3600,
+            tags: BTreeMap::new(),
+            attached_policies: Vec::new(),
+            inline_policies: BTreeMap::from([(
+                "send-to-target".into(),
+                json!({"Statement":{"Effect":"Allow","Action":"sqs:SendMessage","Resource":target}}).to_string(),
+            )]),
+            permission_boundary: None,
+        },
+    );
+    for (name, url) in [
+        ("allowed", target_url),
+        ("denied", dlq_url),
+        ("bad-role", dlq_url),
+    ] {
+        fixture.ok(ADMIN, "events", "PutRule", json!({"Name":name,"EventPattern":json!({"source":[format!("example.{name}")]}).to_string()})).await;
+        let mut definition = json!({"Id":"target","Arn":target,"DeadLetterConfig":{"Arn":dlq},"RetryPolicy":{"MaximumRetryAttempts":0}});
+        if name == "bad-role" {
+            definition["RoleArn"] = json!(role_arn);
+        }
+        let configured = fixture
+            .ok(
+                ADMIN,
+                "events",
+                "PutTargets",
+                json!({"Rule":name,"Targets":[definition]}),
+            )
+            .await;
+        assert_eq!(configured["FailedEntryCount"], 0);
+        let published = fixture.ok(ADMIN, "events", "PutEvents", json!({"Entries":[{"Source":format!("example.{name}"),"DetailType":"test","Detail":json!({"case":name}).to_string()}]})).await;
+        assert_eq!(published["FailedEntryCount"], 0);
+        let message = fixture
+            .ok(
+                ADMIN,
+                "sqs",
+                "ReceiveMessage",
+                json!({"QueueUrl":url,"WaitTimeSeconds":2}),
+            )
+            .await;
+        let payload: Value =
+            serde_json::from_str(message["Messages"][0]["Body"].as_str().expect(name)).unwrap();
+        assert_eq!(payload["detail"]["case"], name);
+    }
+    let target = fixture
+        .ok(
+            ADMIN,
+            "sqs",
+            "GetQueueAttributes",
+            json!({"QueueUrl":target_url,"AttributeNames":["ApproximateNumberOfMessages"]}),
+        )
+        .await;
+    assert_eq!(target["Attributes"]["ApproximateNumberOfMessages"], "0");
 }
 
 #[tokio::test]

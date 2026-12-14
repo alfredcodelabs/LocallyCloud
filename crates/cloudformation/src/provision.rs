@@ -16,6 +16,8 @@ use http::{HeaderMap, HeaderValue, Method};
 use serde_json::{json, Value};
 
 use locallycloud_core::handler::ServiceRequest;
+use locallycloud_core::integration::dynamodb::TTL_ATTRIBUTE_NAME_MAX_BYTES;
+use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 
 use crate::error::CfnError;
@@ -162,6 +164,7 @@ pub struct Provisioner {
     region: String,
     account: String,
     caller_access_key: Option<String>,
+    delegated_caller: Option<CallerIdentity>,
     execution_role: Option<String>,
     source_stack_arn: Option<String>,
     stack_id: Option<String>,
@@ -177,6 +180,7 @@ impl Provisioner {
             region,
             account,
             caller_access_key: None,
+            delegated_caller: None,
             execution_role: None,
             source_stack_arn: None,
             stack_id: None,
@@ -220,6 +224,11 @@ impl Provisioner {
 
     pub(crate) fn with_caller_access_key(mut self, caller_access_key: Option<String>) -> Self {
         self.caller_access_key = caller_access_key;
+        self
+    }
+
+    pub(crate) fn with_delegated_caller(mut self, caller: Option<CallerIdentity>) -> Self {
+        self.delegated_caller = caller;
         self
     }
 
@@ -2128,6 +2137,8 @@ impl Provisioner {
         }
         self.configure_global_table_replicas(logical_id, &current.ref_value, Some(previous), props)
             .await?;
+        self.update_dynamodb_ttl(logical_id, &current.ref_value, previous, props)
+            .await?;
         self.describe_dynamodb_table(&current.ref_value, logical_id)
             .await
     }
@@ -2145,8 +2156,9 @@ impl Provisioner {
             "AWS::DynamoDB::GlobalTable",
             &old_table,
             &new_table,
-            &["StreamSpecification"],
+            &["StreamSpecification", "TimeToLiveSpecification"],
         )?;
+        validate_dynamodb_ttl_update(logical_id, "AWS::DynamoDB::GlobalTable", previous, next)?;
         let old_stream = old_table.get("StreamSpecification");
         let new_stream = new_table.get("StreamSpecification");
         if old_stream != new_stream {
@@ -2311,6 +2323,7 @@ impl Provisioner {
                 "MultiRegionConsistency",
                 "GlobalSecondaryIndexes",
                 "SSESpecification",
+                "TimeToLiveSpecification",
             ],
         )?;
         if let Some(specification) = props.get("SSESpecification") {
@@ -2400,6 +2413,42 @@ impl Provisioner {
         Ok(regions)
     }
 
+    async fn update_dynamodb_ttl(
+        &self,
+        logical_id: &str,
+        table_name: &str,
+        previous: &Value,
+        next: &Value,
+    ) -> Result<(), CfnError> {
+        let (previous, next) = (
+            previous.get("TimeToLiveSpecification"),
+            next.get("TimeToLiveSpecification"),
+        );
+        if previous == next {
+            return Ok(());
+        }
+        let specification = next.cloned().unwrap_or_else(|| {
+            json!({
+                "Enabled": false,
+                "AttributeName": previous
+                    .and_then(|value| value.get("AttributeName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            })
+        });
+        self.call_aws_json(
+            "dynamodb",
+            "DynamoDB_20120810.UpdateTimeToLive",
+            json!({
+                "TableName": table_name,
+                "TimeToLiveSpecification": specification,
+            }),
+            logical_id,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn update_dynamodb_table(
         &self,
         logical_id: &str,
@@ -2409,7 +2458,7 @@ impl Provisioner {
     ) -> Result<ResolvedResource, CfnError> {
         validate_dynamodb_table_properties(logical_id, previous)?;
         validate_dynamodb_table_properties(logical_id, props)?;
-        validate_dynamodb_ttl_update(logical_id, previous, props)?;
+        validate_dynamodb_ttl_update(logical_id, "AWS::DynamoDB::Table", previous, props)?;
         self.dynamodb_resource_policy(logical_id, props)?;
         ensure_only_supported_changes(
             logical_id,
@@ -2473,31 +2522,8 @@ impl Provisioner {
             .await?;
         }
 
-        if previous.get("TimeToLiveSpecification") != props.get("TimeToLiveSpecification") {
-            let specification = props
-                .get("TimeToLiveSpecification")
-                .cloned()
-                .unwrap_or_else(|| {
-                    json!({
-                        "Enabled": false,
-                        "AttributeName": previous
-                            .get("TimeToLiveSpecification")
-                            .and_then(|value| value.get("AttributeName"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                    })
-                });
-            self.call_aws_json(
-                "dynamodb",
-                "DynamoDB_20120810.UpdateTimeToLive",
-                json!({
-                    "TableName": table_name,
-                    "TimeToLiveSpecification": specification,
-                }),
-                logical_id,
-            )
+        self.update_dynamodb_ttl(logical_id, table_name, previous, props)
             .await?;
-        }
 
         if previous.get("PointInTimeRecoverySpecification")
             != props.get("PointInTimeRecoverySpecification")
@@ -3547,9 +3573,52 @@ impl Provisioner {
                 .replace_s3_bucket(logical_id, &current.ref_value, props, replacement)
                 .await;
         }
+        use s3_configuration::{object_lock_requested, OBJECT_LOCK_ENABLED, OBJECT_LOCK_QUERY};
+        let was_enabled = object_lock_requested(previous);
+        if was_enabled && props.get(OBJECT_LOCK_ENABLED).and_then(Value::as_bool) == Some(false) {
+            return Err(CfnError::Validation(format!(
+                "AWS::S3::Bucket {logical_id} Object Lock cannot be disabled"
+            )));
+        }
+        if object_lock_requested(props)
+            && !was_enabled
+            && self
+                .snapshot_s3_bucket_configuration(logical_id, &current.ref_value, OBJECT_LOCK_QUERY)
+                .await?
+                .is_none()
+        {
+            return Err(CfnError::Unsupported(format!(
+                "AWS::S3::Bucket {logical_id} can only enable Object Lock when creating a bucket"
+            )));
+        }
         self.update_s3_bucket_configuration(logical_id, &current.ref_value, previous, props)
             .await?;
         Ok(current.clone())
+    }
+
+    async fn snapshot_s3_bucket_configuration(
+        &self,
+        logical_id: &str,
+        bucket: &str,
+        query: &str,
+    ) -> Result<Option<Bytes>, CfnError> {
+        let (status, body) = self
+            .call(
+                "s3",
+                Method::GET,
+                &format!("/{bucket}?{query}"),
+                path_host(),
+                Bytes::new(),
+            )
+            .await?;
+        match status {
+            200..=299 => Ok(Some(body)),
+            404 => Ok(None),
+            _ => Err(CfnError::ResourceFailed(format!(
+                "S3 snapshot {query} for {logical_id} failed ({status}): {}",
+                String::from_utf8_lossy(&body)
+            ))),
+        }
     }
 
     async fn update_s3_bucket_configuration(
@@ -3559,6 +3628,7 @@ impl Provisioner {
         previous: &Value,
         props: &Value,
     ) -> Result<(), CfnError> {
+        use s3_configuration::{OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_QUERY};
         // Snapshot backend state, not template values: manual changes and defaults
         // must also survive a failed in-place multi-operation update.
         let mut changes = Vec::new();
@@ -3571,30 +3641,15 @@ impl Provisioner {
             ("NotificationConfiguration", "notification"),
             ("LifecycleConfiguration", "lifecycle"),
             ("OwnershipControls", "ownershipControls"),
+            (OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_QUERY),
             ("LoggingConfiguration", "logging"),
         ] {
             if previous.get(property) == props.get(property) {
                 continue;
             }
-            let (status, body) = self
-                .call(
-                    "s3",
-                    Method::GET,
-                    &format!("/{bucket}?{query}"),
-                    path_host(),
-                    Bytes::new(),
-                )
+            let snapshot = self
+                .snapshot_s3_bucket_configuration(logical_id, bucket, query)
                 .await?;
-            let snapshot = match status {
-                200..=299 => Some(body),
-                404 => None,
-                _ => {
-                    return Err(CfnError::ResourceFailed(format!(
-                        "S3 snapshot {query} for {logical_id} failed ({status}): {}",
-                        String::from_utf8_lossy(&body)
-                    )))
-                }
-            };
             changes.push((property, query, snapshot));
         }
         let mut completed: Vec<(&str, Option<Bytes>)> = Vec::new();
@@ -3740,6 +3795,10 @@ impl Provisioner {
         previous: Option<&Value>,
         props: &Value,
     ) -> Result<(), CfnError> {
+        use s3_configuration::{
+            object_lock_requested, NO_DEFAULT_RETENTION, OBJECT_LOCK_CONFIGURATION,
+            OBJECT_LOCK_QUERY, PUT_OBJECT_LOCK,
+        };
         for (property, query, operation, serialize) in [
             (
                 "DefaultStorageClass",
@@ -3759,6 +3818,12 @@ impl Provisioner {
                 "ownershipControls",
                 "PutBucketOwnershipControls",
                 s3_configuration::ownership,
+            ),
+            (
+                OBJECT_LOCK_CONFIGURATION,
+                OBJECT_LOCK_QUERY,
+                PUT_OBJECT_LOCK,
+                s3_configuration::object_lock,
             ),
             (
                 "LoggingConfiguration",
@@ -3790,6 +3855,16 @@ impl Provisioner {
                                 logical_id,
                                 &json!("STANDARD"),
                             )?,
+                        )
+                        .await?;
+                    }
+                    None if property == OBJECT_LOCK_CONFIGURATION => {
+                        self.put_s3_bucket_configuration(
+                            logical_id,
+                            bucket,
+                            query,
+                            operation,
+                            NO_DEFAULT_RETENTION.into(),
                         )
                         .await?;
                     }
@@ -3834,9 +3909,13 @@ impl Provisioner {
         }
 
         let versioning = props.get("VersioningConfiguration");
-        if previous.map_or(versioning.is_some(), |value| {
-            value.get("VersioningConfiguration") != versioning
-        }) {
+        let keeps_lock_versioning = versioning.is_none()
+            && (object_lock_requested(props) || previous.is_some_and(object_lock_requested));
+        if !keeps_lock_versioning
+            && previous.map_or(versioning.is_some(), |value| {
+                value.get("VersioningConfiguration") != versioning
+            })
+        {
             let xml = match versioning {
                 Some(value) => s3_bucket_versioning_xml(logical_id, value)?,
                 None => {
@@ -6660,7 +6739,7 @@ impl Provisioner {
         };
         let response = if let Some(dispatcher) = registry.internal_dispatcher() {
             let mut headers = request.headers;
-            let caller = if self.execution_role.is_some() {
+            let caller = if self.execution_role.is_some() || self.delegated_caller.is_some() {
                 "locallycloud-cloudformation"
             } else {
                 self.caller_access_key.as_deref().unwrap_or("locallycloud")
@@ -6675,9 +6754,6 @@ impl Provisioner {
             );
             if let Some(role) = &self.execution_role {
                 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
-                use locallycloud_core::integration::identity::{
-                    CallerIdentity, IdentityPropagator,
-                };
                 use locallycloud_core::integration::RequestIdentity;
                 let evaluator = registry
                     .authorization_evaluator(&ServiceName::new("iam"))
@@ -6724,6 +6800,8 @@ impl Provisioner {
                     "x-locallycloud-source-account",
                     HeaderValue::from_str(&self.account).map_err(|_| CfnError::Internal)?,
                 );
+            } else if let Some(caller) = &self.delegated_caller {
+                IdentityPropagator::attach(&mut headers, caller);
             } else if let Some(access_key) = &self.caller_access_key {
                 let identity = locallycloud_core::integration::RequestIdentity {
                     account_id: self.account.clone(),
@@ -6766,9 +6844,10 @@ impl Provisioner {
                 )
                 .await
         } else {
-            if self.execution_role.is_some() {
+            if self.execution_role.is_some() || self.delegated_caller.is_some() {
                 return Err(CfnError::ResourceFailed(
-                    "Internal dispatch is required to use a CloudFormation execution role".into(),
+                    "Internal dispatch is required to use a CloudFormation execution identity"
+                        .into(),
                 ));
             }
             handler.handle(request).await
@@ -7583,12 +7662,17 @@ fn validate_dynamodb_table_properties_inner(
                 ))
             })?;
         if enabled {
-            dynamodb_required_string(
+            let attribute = dynamodb_required_string(
                 logical_id,
                 specification,
                 "AttributeName",
                 "TimeToLiveSpecification",
             )?;
+            if attribute.len() > TTL_ATTRIBUTE_NAME_MAX_BYTES {
+                return Err(CfnError::Validation(format!(
+                    "{logical_id} TimeToLiveSpecification.AttributeName exceeds {TTL_ATTRIBUTE_NAME_MAX_BYTES} bytes"
+                )));
+            }
         } else if specification.get("AttributeName").is_some()
             && specification
                 .get("AttributeName")
@@ -7670,6 +7754,7 @@ fn validate_dynamodb_recovery(logical_id: &str, specification: &Value) -> Result
 
 fn validate_dynamodb_ttl_update(
     logical_id: &str,
+    resource_type: &str,
     previous: &Value,
     next: &Value,
 ) -> Result<(), CfnError> {
@@ -7691,7 +7776,7 @@ fn validate_dynamodb_ttl_update(
         .and_then(Value::as_str);
     if previous_enabled && next_enabled && previous_attribute != next_attribute {
         return Err(CfnError::ResourceFailed(format!(
-            "AWS::DynamoDB::Table resource {logical_id} cannot change the enabled TTL attribute without disabling TTL first"
+            "{resource_type} resource {logical_id} cannot change the enabled TTL attribute without disabling TTL first"
         )));
     }
     Ok(())
@@ -8263,14 +8348,15 @@ fn ensure_known_properties(
     props: &Value,
     supported: &[&str],
 ) -> Result<(), CfnError> {
-    if props
+    if let Some(name) = props
         .as_object()
         .into_iter()
-        .flatten()
-        .any(|(name, _)| !supported.contains(&name.as_str()))
+        .flat_map(serde_json::Map::keys)
+        .find(|name| !supported.contains(&name.as_str()))
     {
         return Err(CfnError::ResourceFailed(format!(
-            "{resource_type} resource {logical_id} contains unsupported properties"
+            "{resource_type} resource {logical_id} contains unsupported property {}",
+            name.escape_debug()
         )));
     }
     Ok(())
@@ -9146,6 +9232,7 @@ fn mapped_properties(props: &Value, fields: &[(&str, &str)]) -> Value {
 }
 
 fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), CfnError> {
+    use s3_configuration::{object_lock_requested, OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_ENABLED};
     if !props.is_object() {
         return Err(CfnError::Validation(format!(
             "AWS::S3::Bucket resource {logical_id} requires Properties to be an object"
@@ -9168,6 +9255,8 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
             "LifecycleConfiguration",
             "OwnershipControls",
             "LoggingConfiguration",
+            OBJECT_LOCK_CONFIGURATION,
+            OBJECT_LOCK_ENABLED,
         ],
     )?;
     if props.get("BucketName").is_some()
@@ -9214,6 +9303,33 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
     }
     if let Some(value) = props.get("VersioningConfiguration") {
         s3_bucket_versioning_xml(logical_id, value)?;
+    }
+    if props
+        .get(OBJECT_LOCK_ENABLED)
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(CfnError::Validation(format!(
+            "AWS::S3::Bucket {logical_id} ObjectLockEnabled must be a boolean"
+        )));
+    }
+    let object_lock_requested = object_lock_requested(props);
+    if object_lock_requested
+        && props
+            .pointer("/VersioningConfiguration/Status")
+            .and_then(Value::as_str)
+            == Some("Suspended")
+    {
+        return Err(CfnError::Validation(format!(
+            "AWS::S3::Bucket {logical_id} cannot suspend versioning while Object Lock is enabled"
+        )));
+    }
+    if let Some(value) = props.get(OBJECT_LOCK_CONFIGURATION) {
+        if !object_lock_requested {
+            return Err(CfnError::Validation(format!(
+                "AWS::S3::Bucket {logical_id} requires ObjectLockEnabled for ObjectLockConfiguration"
+            )));
+        }
+        s3_configuration::object_lock(logical_id, value)?;
     }
     if let Some(value) = props.get("NotificationConfiguration") {
         s3_bucket_notification_xml(logical_id, value)?;
@@ -9758,6 +9874,12 @@ fn required_response_string(
 
 fn s3_bucket_headers(props: &Value) -> HeaderMap {
     let mut headers = path_host();
+    if s3_configuration::object_lock_requested(props) {
+        headers.insert(
+            "x-amz-bucket-object-lock-enabled",
+            HeaderValue::from_static("true"),
+        );
+    }
     if props.get("BucketNamespace").and_then(Value::as_str) == Some("account-regional") {
         headers.insert(
             "x-amz-bucket-namespace",
@@ -11636,6 +11758,83 @@ mod tests {
                 Err(CfnError::Validation(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn global_table_ttl_create_and_updates_configure_every_native_replica() {
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-dynamodb-globaltable-timetolivespecification.html
+        let registry = ServiceRegistry::with_known_services();
+        locallycloud_dynamodb::register(&registry);
+        locallycloud_core::integration::InternalDispatcher::ensure_standalone(&registry);
+        let primary = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "123456789012".into(),
+        );
+        let secondary = Provisioner {
+            region: "us-west-2".into(),
+            ..primary.clone()
+        };
+        let enabled = json!({
+            "TableName": "orders",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "StreamSpecification": {"StreamViewType": "NEW_AND_OLD_IMAGES"},
+            "Replicas": [{"Region": "us-east-1"}, {"Region": "us-west-2"}],
+            "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "expires_at"},
+        });
+        let current = primary
+            .dynamodb_global_table("Orders", "stack", &enabled)
+            .await
+            .unwrap();
+        let mut renamed = enabled.clone();
+        renamed["TimeToLiveSpecification"]["AttributeName"] = json!("expires_next");
+        let replacement = Replacement::Update(ResourcePolicy::Delete);
+        assert!(primary
+            .update_dynamodb_global_table("Orders", &current, &enabled, &renamed, replacement)
+            .await
+            .is_err());
+        let mut disabled = enabled.clone();
+        disabled
+            .as_object_mut()
+            .unwrap()
+            .remove("TimeToLiveSpecification");
+        for (previous, next, expected) in [
+            (
+                &enabled,
+                &enabled,
+                json!({"TimeToLiveStatus":"ENABLED","AttributeName":"expires_at"}),
+            ),
+            (&enabled, &disabled, json!({"TimeToLiveStatus":"DISABLED"})),
+            (
+                &disabled,
+                &renamed,
+                json!({"TimeToLiveStatus":"ENABLED","AttributeName":"expires_next"}),
+            ),
+        ] {
+            let updated = primary
+                .update_dynamodb_global_table("Orders", &current, previous, next, replacement)
+                .await
+                .unwrap();
+            assert_eq!(updated.ref_value, current.ref_value);
+            for provisioner in [&primary, &secondary] {
+                let description = provisioner
+                    .call_aws_json(
+                        "dynamodb",
+                        "DynamoDB_20120810.DescribeTimeToLive",
+                        json!({"TableName": current.ref_value}),
+                        "Orders",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(description["TimeToLiveDescription"], expected);
+            }
+        }
+        let mut invalid = enabled;
+        invalid["TimeToLiveSpecification"]["AttributeName"] =
+            json!("x".repeat(TTL_ATTRIBUTE_NAME_MAX_BYTES + 1));
+        assert!(primary.global_table_properties("Orders", &invalid).is_err());
     }
 
     #[test]

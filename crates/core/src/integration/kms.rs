@@ -37,10 +37,44 @@ pub struct KmsCallContext {
     pub region: String,
     pub request_id: String,
     pub caller_arn: Option<String>,
+    /// Resource identity of an attested AWS service producer, when supplied by that producer.
+    pub source: Option<KmsServiceSource>,
     /// True only when the stored IAM identity policy explicitly permits this operation.
     pub iam_policy_allowed: bool,
     /// Explicit IAM deny or an unresolved/boundary-limited identity; cannot be overridden by key policy.
     pub iam_policy_denied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KmsServiceSource {
+    pub arn: String,
+    pub account_id: String,
+}
+
+impl KmsServiceSource {
+    fn from_request(request: &crate::handler::ServiceRequest, principal: &str) -> Option<Self> {
+        let arn = request
+            .headers
+            .get("x-locallycloud-source-arn")?
+            .to_str()
+            .ok()?;
+        let account_id = request
+            .headers
+            .get("x-locallycloud-source-account")?
+            .to_str()
+            .ok()?;
+        let source = super::arn::Arn::parse(arn).ok()?;
+        if account_id != request.account_id
+            || source.account_id != account_id
+            || principal.strip_suffix(".amazonaws.com") != Some(source.service.as_str())
+        {
+            return None;
+        }
+        Some(Self {
+            arn: arn.into(),
+            account_id: account_id.into(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +317,8 @@ impl super::InternalDispatcher {
             region: request.region.clone(),
             request_id: request.request_id.clone(),
             caller_arn,
+            source: service_principal
+                .and_then(|principal| KmsServiceSource::from_request(request, principal)),
             iam_policy_allowed: false,
             iam_policy_denied: false,
         };

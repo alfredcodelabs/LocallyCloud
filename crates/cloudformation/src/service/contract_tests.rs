@@ -339,6 +339,7 @@ async fn parameter_constraints_previous_template_and_resource_lookups_share_the_
     // Call the same target resolver without the default StackName injected by this fixture.
     let q = Query {
         documents: Default::default(),
+        resolved_ssm: Default::default(),
         params: [("PhysicalResourceId".into(), physical)].into(),
     };
     assert_eq!(
@@ -619,6 +620,7 @@ async fn url_documents_are_snapshotted_and_changesets_expose_the_processed_templ
     .await;
     let requested = Query {
         documents: Default::default(),
+        resolved_ssm: Default::default(),
         params: [
             ("StackName".into(), "contract".into()),
             ("ChangeSetName".into(), "Previous".into()),
@@ -631,6 +633,7 @@ async fn url_documents_are_snapshotted_and_changesets_expose_the_processed_templ
         .unwrap();
     let q = Query {
         documents: Default::default(),
+        resolved_ssm: Default::default(),
         params: [("ChangeSetName".into(), cs.id)].into(),
     };
     let fetched = f.handler.get_template(&q, REGION, ACCOUNT).unwrap();
@@ -1339,4 +1342,164 @@ async fn allowed_patterns_apply_to_defaults_and_updates_without_changing_failed_
     );
     assert_eq!(after.status, StackStatus::CreateComplete);
     f.finish().await;
+}
+
+#[tokio::test]
+async fn ssm_stack_parameters_snapshot_change_sets_and_refresh_previous_keys() {
+    // https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/cloudformation-supplied-parameter-types.html
+    let mut fixture = Fixture::new();
+    locallycloud_ssm::register(&fixture.registry);
+
+    async fn put(fixture: &Fixture, name: &str, kind: &str, value: &str) {
+        let headers = [
+            (
+                http::header::HeaderName::from_static("x-amz-target"),
+                http::HeaderValue::from_static("AmazonSSM.PutParameter"),
+            ),
+            (
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/x-amz-json-1.1"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let (status, body) = fixture
+            .handler
+            .provisioner(REGION, ACCOUNT)
+            .call(
+                "ssm",
+                Method::POST,
+                "/",
+                headers,
+                Bytes::from(
+                    serde_json::json!({
+                        "Name": name, "Type": kind, "Value": value, "Overwrite": true
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "PutParameter {kind} {name}: {body:?}");
+    }
+
+    let template = serde_json::json!({
+        "Parameters": {
+            "QueueName": {
+                "Type": "AWS::SSM::Parameter::Value<String>",
+                "Default": "/default-queue"
+            }
+        },
+        "Resources": {"Queue": {
+            "Type": "AWS::SQS::Queue",
+            "Properties": {"QueueName": {"Ref": "QueueName"}}
+        }},
+        "Outputs": {"Name": {"Value": {"Ref": "QueueName"}}}
+    })
+    .to_string();
+    let parameter = ("Parameters.member.1.ParameterKey", "QueueName".into());
+    let selected = (
+        "Parameters.member.1.ParameterValue",
+        "/selected-queue".into(),
+    );
+    let (status, error) = fixture
+        .call(
+            "CreateStack",
+            &[
+                ("TemplateBody", template.clone()),
+                parameter.clone(),
+                selected.clone(),
+            ],
+        )
+        .await;
+    assert_eq!(status, http::StatusCode::BAD_REQUEST);
+    assert!(
+        error.contains("SSM stack parameter was not found"),
+        "{error}"
+    );
+    assert!(fixture
+        .handler
+        .store
+        .get(ACCOUNT, REGION, "contract")
+        .is_none());
+
+    put(&fixture, "/wrong-kind", "StringList", "one,two").await;
+    let (status, error) = fixture
+        .call(
+            "CreateStack",
+            &[
+                ("TemplateBody", template.clone()),
+                parameter.clone(),
+                ("Parameters.member.1.ParameterValue", "/wrong-kind".into()),
+            ],
+        )
+        .await;
+    assert_eq!(status, http::StatusCode::BAD_REQUEST);
+    assert!(
+        error.contains("SSM stack parameter must be a String"),
+        "{error}"
+    );
+    assert!(fixture
+        .handler
+        .store
+        .get(ACCOUNT, REGION, "contract")
+        .is_none());
+
+    put(&fixture, "/selected-queue", "String", "ssm-first-queue").await;
+    let change_set = ("ChangeSetName", "from-ssm".into());
+    fixture
+        .ok(
+            "CreateChangeSet",
+            &[
+                ("ChangeSetType", "CREATE".into()),
+                ("TemplateBody", template),
+                change_set.clone(),
+                parameter.clone(),
+                selected,
+            ],
+        )
+        .await;
+    let details = fixture
+        .ok("DescribeChangeSet", std::slice::from_ref(&change_set))
+        .await;
+    assert!(details.contains("<ParameterValue>/selected-queue</ParameterValue>"));
+    assert!(details.contains("<ResolvedValue>ssm-first-queue</ResolvedValue>"));
+
+    put(&fixture, "/selected-queue", "String", "ssm-next-queue").await;
+    fixture.restart();
+    fixture.ok("ExecuteChangeSet", &[change_set]).await;
+    let created = fixture.terminal().await;
+    assert_eq!(created.status, StackStatus::CreateComplete);
+    assert_eq!(created.outputs[0].value, "ssm-first-queue");
+    assert!(created
+        .resource("Queue")
+        .unwrap()
+        .physical_id
+        .ends_with("/ssm-first-queue"));
+
+    fixture.restart();
+    let details = fixture.ok("DescribeStacks", &[]).await;
+    assert!(details.contains("<ParameterValue>/selected-queue</ParameterValue>"));
+    assert!(details.contains("<ResolvedValue>ssm-first-queue</ResolvedValue>"));
+    fixture
+        .ok(
+            "UpdateStack",
+            &[
+                ("UsePreviousTemplate", "true".into()),
+                parameter,
+                ("Parameters.member.1.UsePreviousValue", "true".into()),
+            ],
+        )
+        .await;
+    let updated = fixture.terminal().await;
+    assert_eq!(updated.status, StackStatus::UpdateComplete);
+    assert_eq!(updated.outputs[0].value, "ssm-next-queue");
+    assert!(updated
+        .resource("Queue")
+        .unwrap()
+        .physical_id
+        .ends_with("/ssm-next-queue"));
+    let details = fixture.ok("DescribeStacks", &[]).await;
+    assert!(details.contains("<ParameterValue>/selected-queue</ParameterValue>"));
+    assert!(details.contains("<ResolvedValue>ssm-next-queue</ResolvedValue>"));
 }

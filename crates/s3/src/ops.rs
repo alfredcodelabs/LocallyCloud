@@ -164,6 +164,7 @@ fn canonical_kms_key(ctx: &Ctx<'_>, key_id: &str) -> Result<String, S3Error> {
                 region: ctx.region.to_string(),
                 request_id: ctx.request_id.to_string(),
                 caller_arn: None,
+                source: None,
                 iam_policy_allowed: false,
                 iam_policy_denied: false,
             },
@@ -314,6 +315,7 @@ pub(crate) fn kms_call(
         region: ctx.region.into(),
         request_id: ctx.request_id.into(),
         caller_arn: caller_arn.clone(),
+        source: None,
         iam_policy_allowed: dispatcher.identity_policy_allows(request.clone()),
         iam_policy_denied: (caller_arn.is_some() || dispatcher.strict_sigv4_required())
             && dispatcher.identity_policy_denies(request),

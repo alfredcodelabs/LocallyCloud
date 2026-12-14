@@ -13,6 +13,7 @@ use http::{HeaderMap, HeaderValue, Method, Uri};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use locallycloud_core::integration::dynamodb::TTL_ATTRIBUTE_NAME_MAX_BYTES;
 use locallycloud_core::registry::ServiceRegistry;
 
 use crate::error::{CancellationReason, DdbError, DELETION_PROTECTED_MESSAGE};
@@ -673,27 +674,60 @@ pub async fn update_time_to_live(ctx: &Ctx<'_>, req: &Value) -> Result<Value, Dd
             DdbError::Validation("TimeToLiveSpecification.Enabled is required".into())
         })?;
     let attribute = spec.get("AttributeName").and_then(Value::as_str);
-    if enabled && attribute.is_none() {
-        return Err(DdbError::Validation(
-            "AttributeName is required when Enabled is true".into(),
-        ));
-    }
+    let next = if enabled {
+        let attribute = attribute.ok_or_else(|| {
+            DdbError::Validation("AttributeName is required when Enabled is true".into())
+        })?;
+        if attribute.is_empty() || attribute.len() > TTL_ATTRIBUTE_NAME_MAX_BYTES {
+            return Err(DdbError::Validation(format!(
+                "AttributeName must contain between 1 and {TTL_ATTRIBUTE_NAME_MAX_BYTES} bytes"
+            )));
+        }
+        Some(attribute)
+    } else {
+        None
+    };
     let table = get_table(ctx, name).await?;
-    let mut guard = table.write().await;
-    if !guard.def.replica_members.is_empty() {
-        return Err(DdbError::UnsupportedOperation(
-            "UpdateTimeToLive for multi-account global tables is not supported".into(),
-        ));
-    }
-    guard.ttl_attribute = match (enabled, &guard.ttl_attribute) {
-        (true, Some(existing)) if existing != attribute.unwrap() => {
+    let peers = {
+        let guard = table.read().await;
+        if !guard.def.replica_members.is_empty() {
+            return Err(DdbError::UnsupportedOperation(
+                "UpdateTimeToLive for multi-account global tables is not supported".into(),
+            ));
+        }
+        guard
+            .def
+            .replicas
+            .iter()
+            .filter(|region| region.as_str() != ctx.region)
+            .map(|region| {
+                ctx.store.get(ctx.account, region, name).ok_or_else(|| {
+                    DdbError::Internal("A configured global table replica is unavailable".into())
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    // The handler serializes topology, maintenance and persistence through the operation gate.
+    // Acquire every replica before updating so errors or cancellation cannot split the group.
+    let mut replicas = std::iter::once(&table)
+        .chain(peers.iter())
+        .map(|table| table.try_write())
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(attribute) = next {
+        if replicas.iter().any(|replica| {
+            replica
+                .ttl_attribute
+                .as_deref()
+                .is_some_and(|existing| existing != attribute)
+        }) {
             return Err(DdbError::Validation(
                 "TimeToLive is already enabled with a different attribute name".into(),
-            ))
+            ));
         }
-        (true, _) => Some(attribute.unwrap().to_string()),
-        (false, _) => None,
-    };
+    }
+    for replica in &mut replicas {
+        replica.ttl_attribute = next.map(str::to_owned);
+    }
     Ok(json!({
         "TimeToLiveSpecification": {
             "Enabled": enabled,

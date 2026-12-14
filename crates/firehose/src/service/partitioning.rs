@@ -1,0 +1,349 @@
+//! Extended S3 jq partitioning. Persist the object keys and group acknowledgements before retrying.
+use super::*;
+
+const ERROR_TYPE: &str = "processing-failed";
+const METADATA_ERROR: &str = "DynamicPartitioning.MetadataExtractionFailed";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(super) struct Settings {
+    #[serde(default)]
+    enabled: bool,
+    retry_options: Option<RetryOptions>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Config {
+    pub query: String,
+}
+
+enum Part<'a> {
+    Text(&'a str),
+    Key(&'a str),
+    Date(DatePattern),
+    ErrorType,
+}
+
+#[derive(Clone, Copy)]
+enum DatePattern {
+    Day,
+    HourPath,
+}
+
+impl DatePattern {
+    fn render(self, instant: time::OffsetDateTime) -> String {
+        let (year, month, day) = instant.to_calendar_date();
+        let month = month as u8;
+        match self {
+            Self::Day => format!("{year:04}-{month:02}-{day:02}"),
+            Self::HourPath => format!("{year:04}/{month:02}/{day:02}/{:02}/", instant.hour()),
+        }
+    }
+}
+
+impl Config {
+    pub(super) fn parse(
+        prefix: &str,
+        error_prefix: Option<&str>,
+        settings: Option<&Settings>,
+        processing: Option<&routing::ProcessingConfiguration>,
+    ) -> Result<Option<Self>, FirehoseError> {
+        if settings
+            .and_then(|settings| settings.retry_options.as_ref())
+            .is_some_and(|options| options.duration_in_seconds.is_some())
+        {
+            return Err(unsupported("DynamicPartitioningConfiguration.RetryOptions"));
+        }
+        if let Some(error_prefix) = error_prefix {
+            parse_prefix(error_prefix, true)?;
+        }
+        let query = routing::metadata_query(processing)?;
+        match (settings.is_some_and(|settings| settings.enabled), query) {
+            (false, None) if !prefix.contains("!{") => Ok(None),
+            (true, Some(query)) if error_prefix.is_some() => {
+                validate_data_prefix(prefix)?;
+                Ok(Some(Self { query }))
+            }
+            (true, _) => Err(FirehoseError::InvalidArgument(
+                "DynamicPartitioningConfiguration requires MetadataExtraction and ErrorOutputPrefix"
+                    .into(),
+            )),
+            (false, _) => Err(unsupported(
+                "MetadataExtraction and Prefix expressions require DynamicPartitioningConfiguration",
+            )),
+        }
+    }
+}
+
+pub(super) fn validate_data_prefix(prefix: &str) -> Result<(), FirehoseError> {
+    if !parse_prefix(prefix, false)?
+        .iter()
+        .any(|part| matches!(part, Part::Key(_)))
+    {
+        return Err(FirehoseError::InvalidArgument(
+            "DynamicPartitioningConfiguration requires a partitionKeyFromQuery expression in Prefix".into(),
+        ));
+    }
+    Ok(())
+}
+
+// https://docs.aws.amazon.com/firehose/latest/dev/s3-prefixes.html
+fn parse_prefix(mut template: &str, error_prefix: bool) -> Result<Vec<Part<'_>>, FirehoseError> {
+    if template.is_empty() || template.len() > MAX_EXTENDED_S3_PREFIX_BYTES || !safe_key(template) {
+        return Err(FirehoseError::InvalidArgument(format!(
+            "S3 prefix must contain 1-{MAX_EXTENDED_S3_PREFIX_BYTES} bytes and identify a safe object path"
+        )));
+    }
+    let mut parts = Vec::new();
+    let mut has_expression = false;
+    while let Some((literal, after_open)) = template.split_once("!{") {
+        has_expression = true;
+        parts.push(Part::Text(literal));
+        let (expression, rest) = after_open.split_once('}').ok_or_else(|| {
+            FirehoseError::InvalidArgument("S3 prefix contains an unterminated expression".into())
+        })?;
+        let part = match expression.split_once(':') {
+            Some(("partitionKeyFromQuery", name)) if !error_prefix && !name.is_empty() => {
+                Part::Key(name)
+            }
+            Some(("timestamp", "yyyy-MM-dd")) => Part::Date(DatePattern::Day),
+            Some(("timestamp", "yyyy/MM/dd/HH/")) => Part::Date(DatePattern::HourPath),
+            Some(("firehose", "error-output-type")) if error_prefix => Part::ErrorType,
+            _ => return Err(unsupported("S3 prefix expression")),
+        };
+        parts.push(part);
+        template = rest;
+    }
+    if error_prefix && has_expression && !parts.iter().any(|part| matches!(part, Part::ErrorType)) {
+        return Err(FirehoseError::InvalidArgument(
+            "ErrorOutputPrefix expressions require !{firehose:error-output-type}".into(),
+        ));
+    }
+    parts.push(Part::Text(template));
+    if !error_prefix && !parts.iter().any(|part| matches!(part, Part::Date(_))) {
+        parts.push(Part::Date(DatePattern::HourPath));
+    }
+    Ok(parts)
+}
+
+fn safe_key(key: &str) -> bool {
+    !key.starts_with('/')
+        && !key.contains(['\0', '\\'])
+        && !key.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+fn render_prefix(
+    parts: &[Part<'_>],
+    metadata: &Value,
+    arrival: time::OffsetDateTime,
+) -> Option<String> {
+    let mut prefix = String::new();
+    for part in parts {
+        match part {
+            Part::Text(text) => prefix.push_str(text),
+            Part::Date(pattern) => prefix.push_str(&pattern.render(arrival)),
+            Part::ErrorType => prefix.push_str(ERROR_TYPE),
+            Part::Key(name) => match metadata.get(*name)? {
+                Value::String(value) if !value.is_empty() => prefix.push_str(value),
+                Value::Number(value) => prefix.push_str(&value.to_string()),
+                _ => return None,
+            },
+        }
+        if prefix.len() > MAX_EXTENDED_S3_PREFIX_BYTES {
+            return None;
+        }
+    }
+    safe_key(&prefix).then_some(prefix)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Object {
+    key: String,
+    records: Vec<usize>,
+    failed: bool,
+    acknowledged: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Plan {
+    objects: Vec<Object>,
+    started_ms: u64,
+}
+
+impl Plan {
+    fn validate(&self, count: usize) -> bool {
+        let mut indices = Vec::with_capacity(count);
+        let mut keys = std::collections::BTreeSet::new();
+        for object in &self.objects {
+            if object.records.is_empty()
+                || object.records.len() > count.saturating_sub(indices.len())
+                || !safe_key(&object.key)
+                || object.key.len() > 1024
+                || !keys.insert(&object.key)
+            {
+                return false;
+            }
+            indices.extend_from_slice(&object.records);
+        }
+        indices.sort_unstable();
+        indices.into_iter().eq(0..count)
+    }
+}
+
+impl Inner {
+    async fn build_partition_plan(
+        &self,
+        batch: &Batch,
+        config: &Config,
+    ) -> Result<Plan, FailureCode> {
+        let started_ms = batch.started_ms.ok_or(FailureCode::InternalError)?;
+        let arrival =
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(started_ms) * 1_000_000)
+                .map_err(|_| FailureCode::InternalError)?;
+        let prefix = parse_prefix(&batch.destination.prefix, false)
+            .map_err(|_| FailureCode::InternalError)?;
+        let error_prefix = parse_prefix(
+            batch
+                .destination
+                .s3_error_output_prefix
+                .as_deref()
+                .ok_or(FailureCode::InternalError)?,
+            true,
+        )
+        .ok()
+        .and_then(|parts| render_prefix(&parts, &Value::Null, arrival))
+        .ok_or(FailureCode::InternalError)?;
+
+        // Exclude malformed JSON before passing the batch to jq so one bad record
+        // cannot prevent the other records from being partitioned.
+        let mut indices = Vec::new();
+        let mut input = Vec::new();
+        let mut failed = Vec::new();
+        for (index, record) in batch.records.iter().enumerate() {
+            if serde_json::from_slice::<Value>(record).is_ok() {
+                indices.push(index);
+                input.push(record.clone());
+            } else {
+                failed.push(index);
+            }
+        }
+        let metadata = if input.is_empty() {
+            Vec::new()
+        } else {
+            self.metadata_evaluator
+                .extract(&config.query, &input)
+                .await
+                .map_err(|_| FailureCode::MetadataExtractionFailed)?
+        };
+        if metadata.len() != indices.len() {
+            return Err(FailureCode::InternalError);
+        }
+        let mut grouped: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        // https://docs.aws.amazon.com/firehose/latest/dev/limits.html
+        const MAX_ACTIVE_PARTITIONS: usize = 500;
+        for (index, metadata) in indices.into_iter().zip(metadata) {
+            match render_prefix(&prefix, &metadata, arrival) {
+                Some(prefix)
+                    if grouped.len() < MAX_ACTIVE_PARTITIONS || grouped.contains_key(&prefix) =>
+                {
+                    grouped.entry(prefix).or_default().push(index);
+                }
+                _ => failed.push(index),
+            }
+        }
+        let mut objects = grouped
+            .into_iter()
+            .map(|(prefix, records)| Object {
+                key: object_key(
+                    &prefix,
+                    &batch.key.name,
+                    routing::prefix_token(batch.token, &prefix),
+                ),
+                records,
+                failed: false,
+                acknowledged: false,
+            })
+            .collect::<Vec<_>>();
+        if !failed.is_empty() {
+            failed.sort_unstable();
+            // The error group uses a different token from successful records even if the prefixes coincide.
+            objects.push(Object {
+                key: object_key(&error_prefix, &batch.key.name, batch.token),
+                records: failed,
+                failed: true,
+                acknowledged: false,
+            });
+        }
+        Ok(Plan {
+            objects,
+            started_ms,
+        })
+    }
+
+    pub(super) async fn deliver_partitioned_s3(
+        self: &Arc<Self>,
+        batch: &Batch,
+        config: &Config,
+    ) -> Result<(), FailureCode> {
+        let inner = self.clone();
+        let key = batch.key.clone();
+        let token = batch.token;
+        let saved = tokio::task::spawn_blocking(move || inner.load_routing_plan(&key, token))
+            .await
+            .map_err(|_| FailureCode::InternalError)??;
+        let mut journal = match saved {
+            Some(plan) => plan,
+            None => {
+                let plan = self.build_partition_plan(batch, config).await?;
+                let journal = routing::Plan {
+                    groups: Vec::new(),
+                    failed: Vec::new(),
+                    record_count: batch.records.len(),
+                    partitioned_s3: Some(plan),
+                };
+                self.remember_routing_plan(batch, journal.clone()).await?;
+                journal
+            }
+        };
+        let object_count = journal
+            .partitioned_s3
+            .as_ref()
+            .filter(|plan| plan.validate(batch.records.len()))
+            .ok_or(FailureCode::InternalError)?
+            .objects
+            .len();
+        for group in 0..object_count {
+            let plan = journal
+                .partitioned_s3
+                .as_mut()
+                .ok_or(FailureCode::InternalError)?;
+            let object = &mut plan.objects[group];
+            if object.acknowledged {
+                continue;
+            }
+            let mut body = Vec::new();
+            for index in &object.records {
+                let record = &batch.records[*index];
+                if object.failed {
+                    serde_json::to_writer(
+                        &mut body,
+                        &json!({
+                            "approximateArrivalTimestamp": plan.started_ms,
+                            "errorCode": METADATA_ERROR,
+                            "errorMessage": "The record could not be assigned to an S3 partition",
+                            "rawData": base64::engine::general_purpose::STANDARD.encode(record),
+                        }),
+                    )
+                    .map_err(|_| FailureCode::InternalError)?;
+                    body.push(b'\n');
+                } else {
+                    body.extend(record);
+                }
+            }
+            self.put_s3(batch, &object.key, Bytes::from(body)).await?;
+            object.acknowledged = true;
+            self.remember_routing_plan(batch, journal.clone()).await?;
+        }
+        Ok(())
+    }
+}

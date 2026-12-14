@@ -1,6 +1,7 @@
 use axum::body::to_bytes;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Uri};
+use locallycloud_core::integration::arn::Arn;
 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
 use locallycloud_core::integration::correlation::CorrelationContext;
 use locallycloud_core::integration::delivery::{
@@ -29,6 +30,7 @@ const MAX_BACKOFF_RETRY_SECONDS: u32 = 3600;
 pub(crate) const EVENT_BUS_FORWARDING_HEADER: &str = "x-locallycloud-eventbridge-forwarding";
 pub(crate) const FORWARDED_EVENT_FIELD: &str = "LocallyCloudForwardedEvent";
 const MAX_EVENT_BUS_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_SQS_QUEUE_NAME_BYTES: usize = 80;
 /// Fixed backoff for deliveries without a retry clock (internal re-dispatch).
 const UNCLOCKED_BACKOFF_INITIAL: std::time::Duration = std::time::Duration::from_millis(25);
 const UNCLOCKED_BACKOFF_MAXIMUM: std::time::Duration = std::time::Duration::from_millis(800);
@@ -53,6 +55,47 @@ impl DeliveryRequest {
     pub(crate) fn retry_clock_second(&self) -> std::time::Duration {
         self.retry_second.unwrap_or(UNSCALED_RETRY_SECOND)
     }
+
+    pub(crate) fn dead_letter_request(&self, region: &str) -> Option<Self> {
+        let arn = self.dead_letter_arn.as_deref()?;
+        let rule = self.source_service == "events";
+        if rule && !valid_rule_dead_letter_arn(arn, region) {
+            return None;
+        }
+        Some(Self {
+            source_service: self.source_service,
+            source_arn: self.source_arn.clone(),
+            arn: arn.into(),
+            payload: self.payload.clone(),
+            // A rule's DLQ grants SendMessage to events.amazonaws.com separately
+            // from the permissions used for the original invocation.
+            role_arn: if rule { None } else { self.role_arn.clone() },
+            sqs_parameters: None,
+            target_parameters: None,
+            retry: RetryPolicy {
+                maximum_attempts: 0,
+                maximum_age_seconds: None,
+            },
+            dead_letter_arn: None,
+            scheduled_at: None,
+            retry_second: None,
+        })
+    }
+}
+
+pub(crate) fn valid_rule_dead_letter_arn(value: &str, region: &str) -> bool {
+    Arn::parse(value).is_ok_and(|arn| {
+        arn.service == "sqs"
+            && arn.region == region
+            && arn.has_valid_account()
+            && !arn.resource.is_empty()
+            && arn.resource.len() <= MAX_SQS_QUEUE_NAME_BYTES
+            && arn
+                .resource
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            && arn.to_arn_string() == value
+    })
 }
 
 impl From<(&Target, String)> for DeliveryRequest {
@@ -286,23 +329,7 @@ pub(crate) async fn deliver_logs(
     if delivered {
         return Ok(());
     }
-    if let Some(dlq) = &request.dead_letter_arn {
-        let dlq_request = DeliveryRequest {
-            source_service: request.source_service,
-            source_arn: request.source_arn.clone(),
-            arn: dlq.clone(),
-            payload: request.payload.clone(),
-            role_arn: request.role_arn.clone(),
-            sqs_parameters: None,
-            target_parameters: None,
-            retry: RetryPolicy {
-                maximum_attempts: 0,
-                maximum_age_seconds: None,
-            },
-            dead_letter_arn: None,
-            scheduled_at: None,
-            retry_second: None,
-        };
+    if let Some(dlq_request) = request.dead_letter_request(region) {
         let _ = deliver(registry, &dlq_request, region, account).await;
     }
     Err(())
@@ -380,23 +407,7 @@ pub async fn deliver(
     }
 
     // DeliveryEngine only reports the failure; EventBridge owns one explicit DLQ attempt.
-    if let Some(dlq) = &request.dead_letter_arn {
-        let dlq_request = DeliveryRequest {
-            source_service: request.source_service,
-            source_arn: request.source_arn.clone(),
-            arn: dlq.clone(),
-            payload: request.payload.clone(),
-            role_arn: request.role_arn.clone(),
-            sqs_parameters: None,
-            target_parameters: None,
-            retry: RetryPolicy {
-                maximum_attempts: 0,
-                maximum_age_seconds: None,
-            },
-            dead_letter_arn: None,
-            scheduled_at: None,
-            retry_second: None,
-        };
+    if let Some(dlq_request) = request.dead_letter_request(region) {
         let call = target_call(&dlq_request, region, account, InvocationMode::AsyncTarget)
             .map_err(|_| DeliveryFailure)?;
         if engine
@@ -955,6 +966,28 @@ mod tests {
             scheduled_at: None,
             retry_second: None,
         }
+    }
+
+    #[test]
+    fn legacy_invalid_rule_dead_letter_arn_is_never_dispatched() {
+        let mut request = request(
+            "arn:aws:sqs:us-east-1:000000000000:ingestion",
+            json!({"ledgerId":"one"}),
+        );
+        for invalid in [
+            "arn:aws:sns:us-east-1:000000000000:failures",
+            "arn:aws:sqs:us-west-2:000000000000:failures",
+            "arn:aws:sqs:us-east-1:000000000000:failures.fifo",
+        ] {
+            request.dead_letter_arn = Some(invalid.into());
+            assert!(request.dead_letter_request("us-east-1").is_none());
+        }
+        let valid_cross_account = "arn:aws:sqs:us-east-1:111111111111:failures";
+        request.dead_letter_arn = Some(valid_cross_account.into());
+        assert_eq!(
+            request.dead_letter_request("us-east-1").unwrap().arn,
+            valid_cross_account
+        );
     }
 
     #[test]

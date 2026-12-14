@@ -46,49 +46,7 @@ impl RoutingConfiguration {
         append_only: bool,
         tables: Vec<DestinationTableConfiguration>,
     ) -> Result<Option<Self>, FirehoseError> {
-        let query = match processing.filter(|config| config.enabled) {
-            None => None,
-            Some(config) => {
-                if config.processors.len() != 1 {
-                    return Err(unsupported(
-                        "Iceberg supports one MetadataExtraction processor",
-                    ));
-                }
-                let processor = config.processors.first().ok_or(FirehoseError::Internal)?;
-                if processor.kind != "MetadataExtraction" {
-                    return Err(unsupported(
-                        "Iceberg processing currently supports MetadataExtraction",
-                    ));
-                }
-                let mut parameters = BTreeMap::new();
-                for parameter in &processor.parameters {
-                    if !matches!(
-                        parameter.parameter_name.as_str(),
-                        "MetadataExtractionQuery" | "JsonParsingEngine"
-                    ) || parameters
-                        .insert(
-                            parameter.parameter_name.as_str(),
-                            parameter.parameter_value.as_str(),
-                        )
-                        .is_some()
-                    {
-                        return Err(FirehoseError::InvalidArgument(
-                            "MetadataExtraction parameters must be unique and supported".into(),
-                        ));
-                    }
-                }
-                if parameters.get("JsonParsingEngine") != Some(&"JQ-1.6") {
-                    return Err(FirehoseError::InvalidArgument(
-                        "MetadataExtraction requires JsonParsingEngine=JQ-1.6".into(),
-                    ));
-                }
-                let query = parameters.get("MetadataExtractionQuery").ok_or_else(|| {
-                    FirehoseError::InvalidArgument("MetadataExtractionQuery is required".into())
-                })?;
-                validate_query(query)?;
-                Some((*query).to_owned())
-            }
-        };
+        let query = metadata_query(processing)?;
         if query.is_none() && tables.len() != 1 {
             return Err(FirehoseError::InvalidArgument(
                 "Multiple Iceberg tables require MetadataExtraction routing".into(),
@@ -110,22 +68,75 @@ impl RoutingConfiguration {
     }
 
     pub fn description(&self) -> Option<ProcessingConfiguration> {
-        self.query.as_ref().map(|query| ProcessingConfiguration {
-            enabled: true,
-            processors: vec![Processor {
-                kind: "MetadataExtraction".into(),
-                parameters: vec![
-                    ProcessorParameter {
-                        parameter_name: "MetadataExtractionQuery".into(),
-                        parameter_value: query.clone(),
-                    },
-                    ProcessorParameter {
-                        parameter_name: "JsonParsingEngine".into(),
-                        parameter_value: "JQ-1.6".into(),
-                    },
-                ],
-            }],
-        })
+        self.query.as_deref().map(processing_description)
+    }
+}
+
+pub(super) fn metadata_query(
+    processing: Option<&ProcessingConfiguration>,
+) -> Result<Option<String>, FirehoseError> {
+    let query = match processing.filter(|config| config.enabled) {
+        None => None,
+        Some(config) => {
+            if config.processors.len() != 1 {
+                return Err(unsupported(
+                    "ProcessingConfiguration supports one MetadataExtraction processor",
+                ));
+            }
+            let processor = config.processors.first().ok_or(FirehoseError::Internal)?;
+            if processor.kind != "MetadataExtraction" {
+                return Err(unsupported(
+                    "ProcessingConfiguration currently supports MetadataExtraction",
+                ));
+            }
+            let mut parameters = BTreeMap::new();
+            for parameter in &processor.parameters {
+                if !matches!(
+                    parameter.parameter_name.as_str(),
+                    "MetadataExtractionQuery" | "JsonParsingEngine"
+                ) || parameters
+                    .insert(
+                        parameter.parameter_name.as_str(),
+                        parameter.parameter_value.as_str(),
+                    )
+                    .is_some()
+                {
+                    return Err(FirehoseError::InvalidArgument(
+                        "MetadataExtraction parameters must be unique and supported".into(),
+                    ));
+                }
+            }
+            if parameters.get("JsonParsingEngine") != Some(&"JQ-1.6") {
+                return Err(FirehoseError::InvalidArgument(
+                    "MetadataExtraction requires JsonParsingEngine=JQ-1.6".into(),
+                ));
+            }
+            let query = parameters.get("MetadataExtractionQuery").ok_or_else(|| {
+                FirehoseError::InvalidArgument("MetadataExtractionQuery is required".into())
+            })?;
+            validate_query(query)?;
+            Some((*query).to_owned())
+        }
+    };
+    Ok(query)
+}
+
+pub(super) fn processing_description(query: &str) -> ProcessingConfiguration {
+    ProcessingConfiguration {
+        enabled: true,
+        processors: vec![Processor {
+            kind: "MetadataExtraction".into(),
+            parameters: vec![
+                ProcessorParameter {
+                    parameter_name: "MetadataExtractionQuery".into(),
+                    parameter_value: query.to_owned(),
+                },
+                ProcessorParameter {
+                    parameter_name: "JsonParsingEngine".into(),
+                    parameter_value: "JQ-1.6".into(),
+                },
+            ],
+        }],
     }
 }
 
@@ -397,7 +408,7 @@ impl Operation {
     }
 }
 
-pub(super) fn backup_token(token: Uuid, prefix: &str) -> Uuid {
+pub(super) fn prefix_token(token: Uuid, prefix: &str) -> Uuid {
     let mut hash = Sha256::new();
     hash.update(token.as_bytes());
     hash.update(b"backup\0");
@@ -422,6 +433,8 @@ pub(super) struct Plan {
     pub groups: Vec<Group>,
     pub failed: Vec<usize>,
     pub record_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioned_s3: Option<partitioning::Plan>,
 }
 
 impl Plan {
@@ -472,6 +485,7 @@ impl Plan {
                 .collect(),
             failed,
             record_count,
+            partitioned_s3: None,
         }
     }
 
@@ -490,7 +504,11 @@ impl Plan {
 
 impl Plan {
     fn validate(&self, config: &RoutingConfiguration, count: usize) -> bool {
-        if self.record_count != count || self.groups.len() > count || self.failed.len() > count {
+        if self.partitioned_s3.is_some()
+            || self.record_count != count
+            || self.groups.len() > count
+            || self.failed.len() > count
+        {
             return false;
         }
         let mut indices = self.failed.clone();
@@ -510,7 +528,7 @@ impl Plan {
 }
 
 impl Inner {
-    fn load_routing_plan(
+    pub(super) fn load_routing_plan(
         &self,
         stream: &StreamKey,
         token: Uuid,
@@ -575,7 +593,7 @@ impl Inner {
         }
     }
 
-    async fn remember_routing_plan(
+    pub(super) async fn remember_routing_plan(
         self: &Arc<Self>,
         batch: &Batch,
         plan: Plan,
@@ -974,6 +992,8 @@ mod tests {
                 size_in_m_bs: Some(64),
                 interval_in_seconds: Some(300),
             }),
+            s3_error_output_prefix: None,
+            s3_partitioning: None,
             iceberg_delivery: Some(IcebergDeliveryPolicy::default()),
             error_backup: Some(ErrorBackup {
                 prefix: "errors/present/".into(),
@@ -1016,6 +1036,8 @@ mod tests {
             destination: stream.destination.clone(),
             role_caller: None,
             records: vec![vec![0; 1024 * 1024], b"{}".to_vec(), b"{}".to_vec()],
+            legacy_kinesis_s3: false,
+            started_ms: None,
         };
         let mut plan = Plan::build(
             &config(),

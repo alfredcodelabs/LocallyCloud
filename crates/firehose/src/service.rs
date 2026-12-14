@@ -29,6 +29,7 @@ use crate::iceberg;
 use crate::TARGET_PREFIX;
 
 mod failure;
+mod partitioning;
 mod persistence;
 mod routing;
 mod timing;
@@ -48,7 +49,7 @@ const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_RECORDS: usize = 500;
 const MAX_BUFFERED_RECORDS: usize = 1_000;
 const MAX_BUFFERED_BYTES: usize = 10 * 1024 * 1024;
-const COALESCE_SIZE_BYTES: usize = 1024 * 1024;
+const LEGACY_EXTENDED_S3_HINTS: (u32, u32) = (1, 60);
 const MAX_DELIVERY_ATTEMPTS: u8 = 6;
 const DESTINATION_ID: &str = "destinationId-000000000001";
 const MAX_VERSION_ID_BYTES: usize = 50;
@@ -106,6 +107,10 @@ struct DestinationConfig {
     iceberg: Option<iceberg::Target>,
     #[serde(default)]
     routing: Option<routing::RoutingConfiguration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    s3_partitioning: Option<partitioning::Config>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    s3_error_output_prefix: Option<String>,
     #[serde(default)]
     s3_buffering_hints: Option<BufferingHints>,
     #[serde(default)]
@@ -195,6 +200,8 @@ struct Batch {
     destination: DestinationConfig,
     role_caller: Option<RequestIdentity>,
     records: Vec<Vec<u8>>,
+    legacy_kinesis_s3: bool,
+    started_ms: Option<u64>,
 }
 
 struct Inner {
@@ -378,6 +385,13 @@ impl FirehoseHandler {
                 }
                 if let Some(prefix) = update.prefix {
                     destination.prefix = validate_extended_s3_prefix(prefix)?;
+                    if destination.s3_partitioning.is_some() {
+                        partitioning::validate_data_prefix(&destination.prefix)?;
+                    } else if destination.prefix.contains("!{") {
+                        return Err(unsupported(
+                            "Prefix expressions require DynamicPartitioningConfiguration",
+                        ));
+                    }
                 }
             }
             (Some(_), None, None) | (None, Some(_), Some(_)) => {
@@ -547,10 +561,21 @@ impl FirehoseHandler {
             }
         };
 
+        if source.is_some() && destination.s3_partitioning.is_some() {
+            return Err(unsupported(
+                "DynamicPartitioningConfiguration currently requires DirectPut",
+            ));
+        }
         if let Some(query) = destination
             .routing
             .as_ref()
             .and_then(|routing| routing.query.as_deref())
+            .or_else(|| {
+                destination
+                    .s3_partitioning
+                    .as_ref()
+                    .map(|config| config.query.as_str())
+            })
         {
             self.inner.metadata_evaluator.validate(query).await.map_err(|error| match error {
                 routing::ExtractionError::Unavailable => FirehoseError::ServiceUnavailable(
@@ -756,6 +781,7 @@ impl FirehoseHandler {
         let stream = streams
             .get(&StreamKey::new(scope, &request.delivery_stream_name))
             .ok_or_else(|| stream_not_found(scope))?;
+        let (s3_size_mib, s3_interval_seconds) = stream.destination.extended_s3_hints();
         let mut description = json!({
             "DeliveryStreamDescription": {
                 "DeliveryStreamName": request.delivery_stream_name,
@@ -770,7 +796,7 @@ impl FirehoseHandler {
                         "RoleARN": stream.destination.role_arn,
                         "BucketARN": stream.destination.bucket_arn,
                         "Prefix": stream.destination.prefix,
-                        "BufferingHints": {"SizeInMBs": 1, "IntervalInSeconds": 60},
+                        "BufferingHints": {"SizeInMBs": s3_size_mib, "IntervalInSeconds": s3_interval_seconds},
                         "CompressionFormat": "UNCOMPRESSED",
                         "EncryptionConfiguration": {"NoEncryptionConfig": "NoEncryption"},
                         "CloudWatchLoggingOptions": {"Enabled": false},
@@ -780,6 +806,16 @@ impl FirehoseHandler {
                 "HasMoreDestinations": false
             }
         });
+        let extended_s3 = &mut description["DeliveryStreamDescription"]["Destinations"][0]
+            ["ExtendedS3DestinationDescription"];
+        if let Some(prefix) = &stream.destination.s3_error_output_prefix {
+            extended_s3["ErrorOutputPrefix"] = json!(prefix);
+        }
+        if let Some(partitioning) = &stream.destination.s3_partitioning {
+            extended_s3["DynamicPartitioningConfiguration"] = json!({"Enabled": true});
+            extended_s3["ProcessingConfiguration"] =
+                json!(routing::processing_description(&partitioning.query));
+        }
         if let Some(target) = &stream.destination.iceberg {
             description["DeliveryStreamDescription"]["Destinations"][0] = json!({
                 "DestinationId": DESTINATION_ID,
@@ -1339,7 +1375,7 @@ impl Inner {
                                 )
                             }),
                     };
-                    if authorization.is_err() && batch.destination.iceberg.is_none() {
+                    if authorization.is_err() && batch.legacy_kinesis_s3 {
                         if self.defer_unauthorized_batch(batch).await.is_err() {
                             return;
                         }
@@ -1832,6 +1868,10 @@ impl Inner {
                     && !stream.retained.is_empty()
                     && stream.retry_expired(now)
                 {
+                    if stream.is_direct_s3() {
+                        self.expire_direct_s3_batch(key, stream, now);
+                        return None;
+                    }
                     let mut updated = stream.take_for_update();
                     let backup_bytes = self.pending_backup_bytes(key, &updated);
                     updated.exhaust_primary_at(now, backup_bytes);
@@ -1864,6 +1904,7 @@ impl Inner {
                 };
                 let token = stream.retry_token.unwrap_or_else(Uuid::new_v4);
                 let previous_pending = stream.pending_since;
+                let previous_retry_started = stream.retry_started;
                 let mut destination = stream.destination.clone();
                 let pin_prefix =
                     stream.iceberg_policy().is_none() && stream.batch_s3_prefix.is_none();
@@ -1872,11 +1913,15 @@ impl Inner {
                 } else if let Some(prefix) = &stream.batch_s3_prefix {
                     destination.prefix.clone_from(prefix);
                 }
+                if destination.s3_partitioning.is_some() && stream.retry_started.is_none() {
+                    stream.retry_started = stream.pending_since.or_else(|| StartedAt::at(now).ok());
+                }
                 if queue == "pending" {
                     stream.pending_since = None;
                 }
                 if self.persist_take(key, queue, count, token, stream).is_err() {
                     stream.pending_since = previous_pending;
+                    stream.retry_started = previous_retry_started;
                     if pin_prefix {
                         stream.batch_s3_prefix = None;
                     }
@@ -1913,9 +1958,50 @@ impl Inner {
                     destination,
                     role_caller: stream.role_caller.clone(),
                     records,
+                    started_ms: stream.retry_started.map(|started| started.unix_ms),
+                    legacy_kinesis_s3: stream.source.is_some() && stream.iceberg_policy().is_none(),
                 })
             })
             .collect()
+    }
+
+    fn expire_direct_s3_batch(&self, key: &StreamKey, stream: &mut DeliveryStream, now: Instant) {
+        let Some(token) = stream.retry_token else {
+            return;
+        };
+        let mut updated = stream.take_for_update();
+        let count = updated.retained.len();
+        let discarded_bytes: usize = updated.retained.iter().map(Vec::len).sum();
+        updated.buffered_bytes = updated.buffered_bytes.saturating_sub(discarded_bytes);
+        updated.reset_batch();
+        if self.persist_expiry(key, &updated, token, count).is_err() {
+            stream.pending = updated.pending;
+            stream.retained = updated.retained;
+            stream.retry_at =
+                Some(now + Duration::from_millis(self.config.source_poll_interval_ms));
+            locallycloud_core::observability::log_service_error(
+                "firehose",
+                Some("ExpireBatch"),
+                &token.to_string(),
+                "delivery_checkpoint_failed",
+                500,
+            );
+            return;
+        }
+        updated.retained.clear();
+        *stream = updated;
+        if let Ok(mut plans) = self.routing_plans.lock() {
+            plans.remove(&(key.clone(), token));
+        }
+        tracing::warn!(
+            service = "firehose",
+            operation = "ExpireBatch",
+            request_id = %token,
+            cause_code = "delivery_retention_expired",
+            expired_records = count,
+            expired_bytes = discarded_bytes,
+            "Removed a Firehose batch after S3 delivery retention expired"
+        );
     }
 
     async fn defer_unauthorized_batch(self: &Arc<Self>, batch: Batch) -> Result<(), ()> {
@@ -1987,6 +2073,9 @@ impl Inner {
         let Some(dispatcher) = registry.internal_dispatcher() else {
             return Err(FailureCode::DispatcherUnavailable);
         };
+        if let Some(config) = &batch.destination.s3_partitioning {
+            return self.deliver_partitioned_s3(batch, config).await;
+        }
         if let Some(routing) = &batch.destination.routing {
             return self.deliver_routed_batch(batch, routing, &dispatcher).await;
         }
@@ -2136,7 +2225,6 @@ impl Inner {
         let mut updated = stream.take_for_update();
         updated.in_flight = None;
         if delivered {
-            updated.batch_s3_prefix = None;
             updated.buffered_bytes = updated.buffered_bytes.saturating_sub(delivered_bytes);
             if let Some(source) = updated
                 .source
@@ -2158,12 +2246,7 @@ impl Inner {
                         .unwrap_or(count) as u64,
                 );
             }
-            updated.phase = DeliveryPhase::Primary;
-            updated.primary_failure = FailureCode::InternalError;
-            updated.backup_attempts = 0;
-            updated.delivery_attempts = 0;
-            updated.retry_started = None;
-            updated.retry_at = None;
+            updated.reset_batch();
         } else {
             updated.retry_token = Some(batch.token);
             updated.retained.extend(std::mem::take(&mut batch.records));
@@ -2185,11 +2268,13 @@ impl Inner {
                 DeliveryPhase::Primary => {
                     updated.primary_failure = result.err().unwrap_or_default();
                     updated.delivery_attempts = updated.delivery_attempts.saturating_add(1);
-                    if updated.iceberg_policy().is_some() && updated.retry_started.is_none() {
+                    if (updated.is_direct_s3() || updated.iceberg_policy().is_some())
+                        && updated.retry_started.is_none()
+                    {
                         match StartedAt::at(now) {
                             Ok(started) => updated.retry_started = Some(started),
                             Err(_) => {
-                                updated.terminal_failure = true;
+                                updated.terminal_failure = !updated.is_direct_s3();
                                 locallycloud_core::observability::log_service_error(
                                     "firehose",
                                     Some("CompleteBatch"),
@@ -2201,8 +2286,8 @@ impl Inner {
                         }
                     }
                     if updated.terminal_failure
-                        || updated.retry_expired(now)
-                        || (updated.iceberg_policy().is_none()
+                        || (!updated.is_direct_s3() && updated.retry_expired(now))
+                        || (batch.legacy_kinesis_s3
                             && updated.delivery_attempts >= MAX_DELIVERY_ATTEMPTS)
                     {
                         let backup_bytes = self.pending_backup_bytes(&batch.key, &updated);
@@ -2458,6 +2543,9 @@ struct ExtendedS3DestinationConfiguration {
     prefix: Option<String>,
     buffering_hints: Option<BufferingHints>,
     compression_format: Option<String>,
+    dynamic_partitioning_configuration: Option<partitioning::Settings>,
+    processing_configuration: Option<routing::ProcessingConfiguration>,
+    error_output_prefix: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2526,6 +2614,14 @@ struct DeleteDeliveryStreamRequest {
 }
 
 impl DestinationConfig {
+    fn extended_s3_hints(&self) -> (u32, u32) {
+        self.s3_buffering_hints
+            .as_ref()
+            .map_or(LEGACY_EXTENDED_S3_HINTS, |hints| {
+                BufferingHints::policy(Some(hints)).unwrap_or(LEGACY_EXTENDED_S3_HINTS)
+            })
+    }
+
     fn iceberg_targets(&self) -> Vec<iceberg::Target> {
         match &self.routing {
             Some(routing) => routing
@@ -2545,19 +2641,7 @@ impl DestinationConfig {
         config: ExtendedS3DestinationConfiguration,
         scope: &Scope,
     ) -> Result<Self, FirehoseError> {
-        let hints = config.buffering_hints.as_ref();
-        let size = hints.and_then(|hints| hints.size_in_m_bs);
-        let interval = hints.and_then(|hints| hints.interval_in_seconds);
-        if size.is_some() != interval.is_some() {
-            return Err(FirehoseError::InvalidArgument(
-                "BufferingHints requires both SizeInMBs and IntervalInSeconds".into(),
-            ));
-        }
-        if size.unwrap_or(5) != 1 || interval.unwrap_or(300) != 60 {
-            return Err(unsupported(
-                "BufferingHints defaults to AWS SizeInMBs=5 and IntervalInSeconds=300; locally only explicit SizeInMBs=1 and IntervalInSeconds=60 is supported",
-            ));
-        }
+        let (size_mib, interval_seconds) = BufferingHints::policy(config.buffering_hints.as_ref())?;
         if config
             .compression_format
             .as_deref()
@@ -2567,6 +2651,12 @@ impl DestinationConfig {
             return Err(unsupported("CompressionFormat must be UNCOMPRESSED"));
         }
         let prefix = validate_extended_s3_prefix(config.prefix.unwrap_or_default())?;
+        let s3_partitioning = partitioning::Config::parse(
+            &prefix,
+            config.error_output_prefix.as_deref(),
+            config.dynamic_partitioning_configuration.as_ref(),
+            config.processing_configuration.as_ref(),
+        )?;
         let bucket = validate_bucket_arn(&config.bucket_arn)?;
         validate_role_arn(&config.role_arn, &scope.account_id)?;
         Ok(Self {
@@ -2577,7 +2667,12 @@ impl DestinationConfig {
             prefix,
             iceberg: None,
             routing: None,
-            s3_buffering_hints: None,
+            s3_partitioning,
+            s3_error_output_prefix: config.error_output_prefix,
+            s3_buffering_hints: Some(BufferingHints {
+                size_in_m_bs: Some(i64::from(size_mib)),
+                interval_in_seconds: Some(i64::from(interval_seconds)),
+            }),
             iceberg_delivery: None,
             error_backup: None,
             logging: None,
@@ -2703,6 +2798,8 @@ fn validate_iceberg_configuration(
         prefix: config.s3_configuration.prefix,
         iceberg_delivery: Some(policy),
         routing,
+        s3_partitioning: None,
+        s3_error_output_prefix: None,
         s3_buffering_hints: config.s3_configuration.buffering_hints,
         error_backup,
         logging,
@@ -2939,6 +3036,8 @@ mod tests {
                 prefix: "events/".into(),
                 iceberg: None,
                 routing: None,
+                s3_partitioning: None,
+                s3_error_output_prefix: None,
                 s3_buffering_hints: None,
                 iceberg_delivery: None,
                 error_backup: None,
@@ -3091,97 +3190,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_batch_retries_before_new_records_and_exhaustion_is_visible() {
-        let (handler, _) = FirehoseHandler::new(Weak::new());
-        let scope = Scope {
-            account_id: "000000000000".into(),
-            region: "us-east-1".into(),
-        };
-        let key = StreamKey::new(&scope, "events");
-        handler.inner.lock_streams().unwrap().insert(
-            key.clone(),
-            DeliveryStream {
-                source: None,
-                generation: Uuid::new_v4(),
-                version: initial_version(),
-                created_at: 0.0,
-                role_caller: None,
-                destination: DestinationConfig {
-                    role_arn: String::new(),
-                    s3_role_arn: String::new(),
-                    bucket_arn: String::new(),
-                    bucket: "events".into(),
-                    prefix: String::new(),
-                    iceberg: None,
-                    routing: None,
-                    s3_buffering_hints: None,
-                    iceberg_delivery: None,
-                    error_backup: None,
-                    logging: None,
-                },
-                pending: VecDeque::from([b"first".to_vec()]),
-                retained: VecDeque::new(),
-                buffered_bytes: b"first".len(),
-                retry_token: None,
-                batch_s3_prefix: None,
-                in_flight: None,
-                delivery_attempts: 0,
-                retry_at: None,
-                pending_since: None,
-                retry_started: None,
-                terminal_failure: false,
-                phase: DeliveryPhase::Primary,
-                backup_attempts: 0,
-                backed_up_records: 0,
-                primary_failure: FailureCode::InternalError,
-                encryption: None,
+    async fn expired_direct_s3_batch_does_not_block_later_records_after_restart() {
+        let root = std::env::temp_dir().join(format!("firehose-expiry-{}", Uuid::new_v4()));
+        let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+        let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        handler
+            .process(&request(
+                "CreateDeliveryStream",
+                json!({
+                    "DeliveryStreamName": "events",
+                    "ExtendedS3DestinationConfiguration": {
+                        "BucketARN": "arn:aws:s3:::events",
+                        "RoleARN": "arn:aws:iam::000000000000:role/firehose",
+                        "Prefix": "raw/",
+                        "BufferingHints": {"SizeInMBs": 1, "IntervalInSeconds": 60}
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        let key = StreamKey::new(
+            &Scope {
+                account_id: "000000000000".into(),
+                region: "us-east-1".into(),
             },
+            "events",
         );
-        let first = handler.inner.take_batches().pop().unwrap();
-        handler.inner.complete_batch(first, false);
         {
             let mut streams = handler.inner.lock_streams().unwrap();
             let stream = streams.get_mut(&key).unwrap();
-            stream.pending.push_back(b"second".to_vec());
-            stream.buffered_bytes += b"second".len();
+            handler
+                .inner
+                .append_pending(&key, stream, vec![b"first".to_vec()])
+                .unwrap();
         }
-        assert!(handler.inner.take_batches().is_empty());
-        for attempt in 1..MAX_DELIVERY_ATTEMPTS {
-            {
-                let mut streams = handler.inner.lock_streams().unwrap();
-                streams.get_mut(&key).unwrap().retry_at = Some(Instant::now());
-            }
-            let retry = handler.inner.take_batches().pop().unwrap();
-            assert_eq!(retry.records, [b"first".to_vec()]);
-            handler.inner.complete_batch(retry, false);
-            if attempt + 1 == MAX_DELIVERY_ATTEMPTS {
-                break;
-            }
+        let now = Instant::now() + Duration::from_secs(60);
+        let first = handler.inner.take_batches_at(now).pop().unwrap();
+        let token = first.token;
+        handler.inner.complete_batch_at(first, false, now);
+        {
+            let mut streams = handler.inner.lock_streams().unwrap();
+            let stream = streams.get_mut(&key).unwrap();
+            assert!(stream.retry_started.is_some());
+            // Simulate the durable format written by the older, attempt-limited worker.
+            stream.delivery_attempts = MAX_DELIVERY_ATTEMPTS;
+            stream.terminal_failure = true;
+            stream.retry_started = None;
+            stream.retry_at = None;
+            handler
+                .inner
+                .append_pending(&key, stream, vec![b"later".to_vec()])
+                .unwrap();
         }
-        assert!(handler.inner.take_batches().is_empty());
-        let description = handler
+        drop(handler);
+        drop(handle);
+
+        let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        let retry_at = Instant::now();
+        let retry = handler.inner.take_batches_at(retry_at).pop().unwrap();
+        assert_eq!(retry.token, token);
+        assert_eq!(retry.records, [b"first".to_vec()]);
+        handler.inner.complete_batch_at(retry, false, retry_at);
+        let almost_expired = retry_at + Duration::from_secs(23 * 60 * 60);
+        let retry = handler.inner.take_batches_at(almost_expired).pop().unwrap();
+        assert_eq!(retry.records, [b"first".to_vec()]);
+        handler
+            .inner
+            .complete_batch_at(retry, false, almost_expired);
+        // AWS bounds retries for DirectPut S3 delivery to 24 hours.
+        // https://docs.aws.amazon.com/firehose/latest/dev/retry.html
+        let expired = retry_at + Duration::from_secs(24 * 60 * 60 + 1);
+        assert!(handler.inner.take_batches_at(expired).is_empty());
+        drop(handler);
+        drop(handle);
+
+        let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        let next = handler.inner.take_batches_at(expired).pop().unwrap();
+        assert_ne!(next.token, token);
+        assert_eq!(next.records, [b"later".to_vec()]);
+        handler.inner.complete_batch_at(next, true, expired);
+        handler
             .process(&request(
-                "DescribeDeliveryStream",
-                json!({"DeliveryStreamName":"events"}),
+                "DeleteDeliveryStream",
+                json!({"DeliveryStreamName": "events"}),
             ))
             .await
-            .unwrap()
-            .into_value();
-        let failure = &description["DeliveryStreamDescription"]["LocallyCloudDeliveryFailure"];
-        assert_eq!(failure["State"], "RETRY_EXHAUSTED");
-        assert_eq!(failure["Attempts"], MAX_DELIVERY_ATTEMPTS);
-        assert_eq!(failure["RetainedRecordCount"], 1);
-        assert_eq!(failure["PendingRecordCount"], 1);
-        assert_eq!(failure["Durable"], false);
-        assert!(matches!(
-            handler
-                .process(&request(
-                    "PutRecord",
-                    json!({"DeliveryStreamName":"events","Record":{"Data":"eA=="}}),
-                ))
-                .await,
-            Err(FirehoseError::ServiceUnavailable(_))
-        ));
+            .unwrap();
+        drop(handler);
+        drop(handle);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -3208,6 +3306,8 @@ mod tests {
                     prefix: String::new(),
                     iceberg: None,
                     routing: None,
+                    s3_partitioning: None,
+                    s3_error_output_prefix: None,
                     s3_buffering_hints: None,
                     iceberg_delivery: None,
                     error_backup: None,
@@ -3277,6 +3377,8 @@ mod tests {
                     prefix: String::new(),
                     iceberg: None,
                     routing: None,
+                    s3_partitioning: None,
+                    s3_error_output_prefix: None,
                     s3_buffering_hints: None,
                     iceberg_delivery: None,
                     error_backup: None,
@@ -3326,14 +3428,12 @@ mod tests {
                 "RoleARN": "arn:aws:iam::000000000000:role/firehose",
                 "BucketARN": "arn:aws:s3:::events",
                 "Prefix": "delivery/",
-                "BufferingHints": {"SizeInMBs": 1, "IntervalInSeconds": 60},
+                "BufferingHints": {"SizeInMBs": 64, "IntervalInSeconds": 60},
                 "CompressionFormat": "UNCOMPRESSED"
             }
         });
         let mut create = create;
         create.as_object_mut().unwrap().remove("DeliveryStreamType");
-        // AWS optional omissions must not fail deserialization or silently acquire
-        // the local fast-buffer settings instead of AWS's 5 MiB / 300 s defaults.
         for hints in [
             None,
             Some(json!({})),
@@ -3344,7 +3444,6 @@ mod tests {
                 .as_object_mut()
                 .unwrap();
             destination.remove("CompressionFormat");
-            destination.remove("Prefix");
             match hints {
                 Some(hints) => {
                     destination.insert("BufferingHints".into(), hints);
@@ -3353,10 +3452,26 @@ mod tests {
                     destination.remove("BufferingHints");
                 }
             }
-            assert!(
-                matches!(handler.process(&request("CreateDeliveryStream", omitted)).await,
-                Err(FirehoseError::InvalidArgument(message)) if message.contains("defaults to AWS") && message.contains("unsupported"))
+            handler
+                .process(&request("CreateDeliveryStream", omitted))
+                .await
+                .unwrap();
+            let stream_name = json!({"DeliveryStreamName": "s3-events"});
+            let description = handler
+                .process(&request("DescribeDeliveryStream", stream_name.clone()))
+                .await
+                .unwrap()
+                .into_value();
+            let destination = &description["DeliveryStreamDescription"]["Destinations"][0]
+                ["ExtendedS3DestinationDescription"];
+            assert_eq!(
+                destination["BufferingHints"],
+                json!({"SizeInMBs": 5, "IntervalInSeconds": 300})
             );
+            handler
+                .process(&request("DeleteDeliveryStream", stream_name))
+                .await
+                .unwrap();
         }
         for field in ["SizeInMBs", "IntervalInSeconds"] {
             let mut partial = create.clone();
@@ -3416,6 +3531,11 @@ mod tests {
             description["DeliveryStreamDescription"]["Destinations"][0]
                 ["ExtendedS3DestinationDescription"]["BucketARN"],
             "arn:aws:s3:::events"
+        );
+        assert_eq!(
+            description["DeliveryStreamDescription"]["Destinations"][0]
+                ["ExtendedS3DestinationDescription"]["BufferingHints"],
+            json!({"SizeInMBs": 64, "IntervalInSeconds": 60})
         );
         assert!(description["DeliveryStreamDescription"]["Destinations"][0]
             .get("IcebergDestinationDescription")

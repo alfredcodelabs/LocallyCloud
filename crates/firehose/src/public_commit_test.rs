@@ -1912,3 +1912,85 @@ async fn http_iceberg_and_backup_propagate_separate_execution_roles() {
     wire.drain_delete("delegated").await;
     wire.stop().await;
 }
+
+#[tokio::test]
+async fn http_extended_s3_partitions_using_jq_and_isolates_invalid_records() {
+    let fixture = Fixture::new().await;
+    let wire = WireServer::start(fixture.registry.clone()).await;
+    let config = json!({
+        "DeliveryStreamName": "partitioned-events",
+        "ExtendedS3DestinationConfiguration": {
+            "BucketARN": "arn:aws:s3:::ack-loss-lake",
+            "RoleARN": "arn:aws:iam::000000000000:role/firehose",
+            "Prefix": "raw/date=!{partitionKeyFromQuery:storage_date}/",
+            "ErrorOutputPrefix": "raw-errors/!{firehose:error-output-type}/date=!{timestamp:yyyy-MM-dd}/",
+            "BufferingHints": {"SizeInMBs": 64, "IntervalInSeconds": 60},
+            "DynamicPartitioningConfiguration": {"Enabled": true},
+            "ProcessingConfiguration": {"Enabled": true, "Processors": [{
+                "Type": "MetadataExtraction",
+                "Parameters": [
+                    {"ParameterName": "MetadataExtractionQuery", "ParameterValue": "{storage_date: .date}"},
+                    {"ParameterName": "JsonParsingEngine", "ParameterValue": "JQ-1.6"}
+                ]
+            }]}
+        }
+    });
+    wire.call("Firehose_20150804.CreateDeliveryStream", config)
+        .await;
+    let records = [
+        "{\"date\":\"2026-12-14\",\"index\":1}\n",
+        "{\"date\":\"2026-12-15\",\"index\":2}\n",
+        "{broken",
+        "{\"date\":\"2026-12-14\",\"index\":3}\n",
+    ];
+    let put = wire.call("Firehose_20150804.PutRecordBatch", json!({
+        "DeliveryStreamName": "partitioned-events",
+        "Records": records.map(|value| json!({"Data": base64::engine::general_purpose::STANDARD.encode(value)})),
+    })).await;
+    assert_eq!(put["FailedPutCount"], 0);
+
+    let keys = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let xml = wire.get("s3://ack-loss-lake/?prefix=raw").await;
+            let xml = std::str::from_utf8(&xml).unwrap();
+            let keys: Vec<_> = xml
+                .split("<Key>")
+                .skip(1)
+                .map(|item| item.split_once("</Key>").unwrap().0.to_owned())
+                .collect();
+            if keys.len() >= 3 {
+                break keys;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(keys.len(), 3);
+    for (date, expected) in [
+        ("2026-12-14", format!("{}{}", records[0], records[3])),
+        ("2026-12-15", records[1].to_owned()),
+    ] {
+        let key = keys
+            .iter()
+            .find(|key| key.starts_with(&format!("raw/date={date}/")))
+            .unwrap();
+        let body = wire.get(&format!("s3://ack-loss-lake/{key}")).await;
+        assert_eq!(&body[..], expected.as_bytes());
+    }
+    let key = keys
+        .iter()
+        .find(|key| key.starts_with("raw-errors/processing-failed/date="))
+        .unwrap();
+    let body = wire.get(&format!("s3://ack-loss-lake/{key}")).await;
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        error["errorCode"],
+        "DynamicPartitioning.MetadataExtractionFailed"
+    );
+    assert_eq!(
+        error["rawData"],
+        base64::engine::general_purpose::STANDARD.encode(records[2])
+    );
+    wire.stop().await;
+}

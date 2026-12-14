@@ -224,6 +224,30 @@ impl CfnStore {
         })
         .await
     }
+    pub(crate) async fn delete_review_stack(
+        self: &Arc<Self>,
+        account: &str,
+        region: &str,
+        stack: Stack,
+    ) -> Result<(), CfnError> {
+        self.write(account, region, move |store, account, region| {
+            let _guard = store.mutation.lock().map_err(|_| CfnError::Internal)?;
+            if store.get(account, region, &stack.stack_name).is_some() {
+                return Err(CfnError::Validation(format!(
+                    "Stack [{}] is no longer in REVIEW_IN_PROGRESS",
+                    stack.stack_name
+                )));
+            }
+            if store
+                .review_change_set(account, region, &stack.stack_id)
+                .is_some()
+            {
+                store.archive_locked(account, region, stack, true)?;
+            }
+            Ok(())
+        })
+        .await
+    }
     pub(crate) async fn delete_change(
         self: &Arc<Self>,
         account: &str,
@@ -845,8 +869,18 @@ impl CfnStore {
             .retain(|_, (deleted_at, _)| *deleted_at > now() - RETENTION_SECONDS);
     }
 
-    pub fn archive(&self, account: &str, region: &str, mut stack: Stack) -> Result<(), CfnError> {
+    pub fn archive(&self, account: &str, region: &str, stack: Stack) -> Result<(), CfnError> {
         let _guard = self.mutation.lock().map_err(|_| CfnError::Internal)?;
+        self.archive_locked(account, region, stack, false)
+    }
+
+    fn archive_locked(
+        &self,
+        account: &str,
+        region: &str,
+        mut stack: Stack,
+        include_review_siblings: bool,
+    ) -> Result<(), CfnError> {
         stack.label_events();
         let active_key = Self::key(account, region, &stack.stack_name);
         let archive_key = Self::key(account, region, &stack.stack_id);
@@ -854,7 +888,14 @@ impl CfnStore {
         let changes = self
             .change_sets
             .iter()
-            .filter(|e| e.key().starts_with(&prefix) && e.stack_id == stack.stack_id)
+            .filter(|e| {
+                e.key().starts_with(&prefix)
+                    && (e.stack_id == stack.stack_id
+                        || (include_review_siblings
+                            && e.stack_name == stack.stack_name
+                            && e.change_type == "CREATE"
+                            && !e.executed))
+            })
             .map(|e| e.key().clone())
             .collect::<Vec<_>>();
         let deleted_at = now();
@@ -898,6 +939,15 @@ impl CfnStore {
         change: ChangeSet,
     ) -> Result<bool, CfnError> {
         let _guard = self.mutation.lock().map_err(|_| CfnError::Internal)?;
+        if self
+            .deleted
+            .contains_key(&Self::key(account, region, &change.stack_id))
+        {
+            return Err(CfnError::Validation(format!(
+                "Stack [{}] no longer exists",
+                change.stack_id
+            )));
+        }
         let key = Self::key(
             account,
             region,
@@ -1051,6 +1101,7 @@ mod tests {
             status: crate::model::StackStatus::CreateComplete,
             template_body: "{}".into(),
             parameters: Default::default(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: Vec::new(),
@@ -1167,6 +1218,7 @@ mod tests {
             status: crate::model::StackStatus::CreateInProgress,
             template_body: "private-template".into(),
             parameters: Default::default(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: Vec::new(),
@@ -1378,6 +1430,7 @@ mod tests {
             status: crate::model::StackStatus::CreateComplete,
             template_body: "private-template-NoEcho-token".into(),
             parameters: [("Password".into(), "secret-password".into())].into(),
+            ssm_keys: Default::default(),
             resources: vec![crate::model::StackResource {
                 rollback: None,
                 logical_id: "Queue".into(),
@@ -1436,6 +1489,7 @@ mod tests {
             creation_time: None,
             request: Query {
                 documents: Default::default(),
+                resolved_ssm: Default::default(),
                 params: [("TemplateBody".into(), "private-change-template".into())].into(),
             },
             changes: vec![ChangeSetChange {
@@ -1640,6 +1694,7 @@ mod tests {
             status: crate::model::StackStatus::DeleteComplete,
             template_body: "{\"Resources\":{}}".into(),
             parameters: Default::default(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: Vec::new(),
@@ -1687,6 +1742,7 @@ mod tests {
             creation_time: None,
             request: Query {
                 documents: Default::default(),
+                resolved_ssm: Default::default(),
                 params: Default::default(),
             },
             changes: Vec::new(),
@@ -1709,6 +1765,7 @@ mod tests {
             status: StackStatus::CreateInProgress,
             template_body: String::new(),
             parameters: Default::default(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: Vec::new(),
