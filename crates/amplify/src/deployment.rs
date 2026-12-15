@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     archive::{self, Archive},
+    file_uploads,
     store::Store,
     timestamp, Error, Handler, Operation, Target,
 };
@@ -64,8 +65,34 @@ fn valid_capability(value: &str) -> bool {
     value.len() == CAPABILITY_LEN && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadKind {
+    Zip,
+    File,
+}
+
+impl UploadKind {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Zip => "/zip",
+            Self::File => "/file",
+        }
+    }
+}
+
+pub(crate) fn mint_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+pub(crate) fn upload_url(port: NonZeroU16, kind: UploadKind, token: &str) -> String {
+    format!(
+        "https://{UPLOAD_ORIGIN}:{port}{}?token={token}",
+        kind.path()
+    )
 }
 
 fn site_id(t: &Target) -> String {
@@ -191,13 +218,13 @@ pub(crate) fn payload(operation: Operation, body: &[u8]) -> Result<Map<String, V
             .map_err(|_| Error::BadRequest("Invalid JSON request".into()))?
     };
     let supported = match operation {
-        Operation::CreateDeployment => fields.is_empty(),
+        Operation::CreateDeployment => fields.keys().all(|key| key == "fileMap"),
         Operation::StartDeployment => fields.keys().all(|key| key == "jobId"),
         _ => false,
     };
     if !supported {
         return Err(Error::Unsupported(
-            "Only manual ZIP uploads are supported".into(),
+            "Only manual uploads are supported".into(),
         ));
     }
     Ok(fields)
@@ -232,12 +259,14 @@ impl Handler {
                 let port = self.hosting.port.ok_or_else(|| {
                     Error::Unsupported("Manual deployments require automatic TLS".into())
                 })?;
+                let files = file_uploads::file_map(fields.get("fileMap"))?;
                 self.store.run(true, move |store, db| {
                     store.get(db, &t)?;
                     let now = timestamp();
                     db.execute("UPDATE amplify_jobs SET status=?6, reason=?7, finish=?5, archive=NULL
                         WHERE account=?1 AND region=?2 AND app=?3 AND branch=?4 AND expires<=?5 AND status=?8",
                         params![t.account,t.region,t.app,t.branch,now,Status::Failed.wire(),EXPIRED,Status::Pending.wire()])?;
+                    file_uploads::clear_expired(db, &t, now)?;
                     let (last,pending): (i64,i64) = db.query_row(
                         "SELECT coalesce(max(id),0), count(CASE WHEN status=?5 THEN 1 END) FROM amplify_jobs
                          WHERE account=?1 AND region=?2 AND app=?3 AND branch=?4",
@@ -246,12 +275,18 @@ impl Handler {
                         return Err(Error::BadRequest("The branch already has a pending deployment".into()));
                     }
                     let id = last.checked_add(1).ok_or(Error::Internal)?;
-                    let capability = uuid::Uuid::new_v4().simple().to_string();
+                    let capability = mint_token();
+                    let job_hash = digest(capability.as_bytes());
                     db.execute("INSERT INTO amplify_jobs(account,region,app,branch,id,token_hash,created,expires,status)
                          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                        params![t.account,t.region,t.app,t.branch,id,digest(capability.as_bytes()),now,now + UPLOAD_WINDOW_SECONDS,Status::Pending.wire()])?;
-                    Ok(json!({"jobId":id.to_string(),"fileUploadUrls":{},
-                        "zipUploadUrl":format!("https://{UPLOAD_ORIGIN}:{port}/zip?token={capability}")}))
+                        params![t.account,t.region,t.app,t.branch,id,job_hash,now,now + UPLOAD_WINDOW_SECONDS,Status::Pending.wire()])?;
+                    if files.is_empty() {
+                        Ok(json!({"jobId":id.to_string(),"fileUploadUrls":{},
+                            "zipUploadUrl":upload_url(port, UploadKind::Zip, &capability)}))
+                    } else {
+                        let urls = file_uploads::reserve(db, &job_hash, files, port)?;
+                        Ok(json!({"jobId":id.to_string(),"fileUploadUrls":urls}))
+                    }
                 }).await
             }
             Operation::StartDeployment => {
@@ -316,9 +351,11 @@ impl Handler {
     }
 
     async fn upload(&self, request: Request<Body>) -> Result<Response, StatusCode> {
-        if request.method() != Method::PUT || request.uri().path() != "/zip" {
-            return Err(StatusCode::NOT_FOUND);
-        }
+        let kind = match (request.method(), request.uri().path()) {
+            (&Method::PUT, "/zip") => UploadKind::Zip,
+            (&Method::PUT, "/file") => UploadKind::File,
+            _ => return Err(StatusCode::NOT_FOUND),
+        };
         let capability = request
             .uri()
             .query()
@@ -339,24 +376,21 @@ impl Handler {
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        if body.is_empty() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let updated = self.store.run(true, move |store, db| {
-            let _permit = permit;
-            let now = timestamp();
-            let Some(()) = db.query_row("SELECT 1 FROM amplify_jobs WHERE token_hash=?1 AND archive IS NULL AND expires>?2 AND status=?3",
-                params![hash,now,Status::Pending.wire()], |_| Ok(())).optional()? else {
-                return Ok(false);
-            };
-            let data = store.seal(&["upload", &hash], &body)?;
-            db.execute("UPDATE amplify_jobs SET archive=?2 WHERE token_hash=?1", params![hash,data])?;
-            Ok(true)
-        }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if !updated {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        Ok(StatusCode::OK.into_response())
+        let status = self
+            .store
+            .run(true, move |store, db| {
+                let _permit = permit;
+                let now = timestamp();
+                match kind {
+                    UploadKind::Zip => upload_zip(store, db, &hash, now, &body),
+                    UploadKind::File => {
+                        file_uploads::put(store, db, &hash, now, Status::Pending.wire(), &body)
+                    }
+                }
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(status.into_response())
     }
 
     async fn asset(&self, id: &str, request: Request<Body>) -> Result<Response, StatusCode> {
@@ -416,17 +450,61 @@ impl Handler {
     }
 }
 
-type Files = BTreeMap<String, Vec<u8>>;
+fn upload_zip(
+    store: &Store,
+    db: &Transaction<'_>,
+    hash: &str,
+    now: f64,
+    body: &[u8],
+) -> Result<StatusCode, Error> {
+    if body.is_empty() {
+        return Ok(StatusCode::BAD_REQUEST);
+    }
+    let vacant = db
+        .query_row(
+            "SELECT 1 FROM amplify_jobs j
+         WHERE j.token_hash=?1 AND j.archive IS NULL AND j.expires>?2 AND j.status=?3
+         AND NOT EXISTS (SELECT 1 FROM amplify_file_uploads f WHERE f.job_hash=j.token_hash)",
+            params![hash, now, Status::Pending.wire()],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if vacant.is_none() {
+        return Ok(StatusCode::FORBIDDEN);
+    }
+    let data = store.seal(&["upload", hash], body)?;
+    db.execute(
+        "UPDATE amplify_jobs SET archive=?2 WHERE token_hash=?1",
+        params![hash, data],
+    )?;
+    Ok(StatusCode::OK)
+}
+
+pub(crate) type Files = BTreeMap<String, Vec<u8>>;
 
 struct Prepared {
     token_hash: String,
     release: Option<Result<Files, &'static str>>,
+    uploaded_files: Option<usize>,
 }
 
 fn prepare(store: &Store, db: &Transaction<'_>, t: &Target, id: i64) -> Result<Prepared, Error> {
     let job = get_job(db, t, id)?;
+    let mut uploaded_files = None;
     let release = if job.status != Status::Pending || job.expires <= timestamp() {
         None
+    } else if let Some(files) = file_uploads::read(store, db, &job.token_hash)? {
+        if files.is_empty() {
+            return Err(Error::BadRequest(
+                "Deployment file has not been uploaded".into(),
+            ));
+        }
+        uploaded_files = Some(files.len());
+        Some(if files.contains_key("index.html") {
+            Ok(files)
+        } else {
+            Err("Manual deployment must contain index.html at its root")
+        })
     } else {
         let upload: Option<Vec<u8>> = db.query_row(
             "SELECT archive FROM amplify_jobs WHERE account=?1 AND region=?2 AND app=?3 AND branch=?4 AND id=?5",
@@ -440,6 +518,7 @@ fn prepare(store: &Store, db: &Transaction<'_>, t: &Target, id: i64) -> Result<P
     Ok(Prepared {
         token_hash: job.token_hash,
         release,
+        uploaded_files,
     })
 }
 
@@ -462,6 +541,14 @@ fn publish(
     let release = if job.expires <= now {
         Err(EXPIRED)
     } else {
+        // Uploads can complete between the read snapshot and this writer transaction.
+        if let Some(expected) = prepared.uploaded_files {
+            if file_uploads::uploaded_count(db, &job.token_hash)? != expected {
+                return Err(Error::BadRequest(
+                    "Uploads changed during deployment. Retry StartDeployment".into(),
+                ));
+            }
+        }
         prepared.release.ok_or(Error::Internal)?
     };
     match release {
@@ -494,6 +581,7 @@ fn publish(
             job.reason
         ],
     )?;
+    file_uploads::clear(db, &job.token_hash)?;
     Ok(job)
 }
 

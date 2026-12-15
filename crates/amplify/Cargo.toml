@@ -13,6 +13,7 @@ form_urlencoded.workspace = true
 http.workspace = true
 locallycloud-core.workspace = true
 locallycloud-state.workspace = true
+md-5.workspace = true
 percent-encoding.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true

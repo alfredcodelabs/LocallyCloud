@@ -2,6 +2,7 @@
 //! Wire contract: AWS Amplify API 2017-07-25 (REST-JSON).
 mod archive;
 mod deployment;
+mod file_uploads;
 mod store;
 
 pub use deployment::{public_origin, PublicOrigin};
@@ -44,6 +45,7 @@ enum Error {
     Unauthorized,
     Unsupported(String),
     Busy,
+    Limit(String),
     Internal,
 }
 
@@ -60,6 +62,7 @@ impl Error {
             Self::NotFound => AwsError::new("NotFoundException", "Resource not found", 404),
             Self::Unauthorized => AwsError::new("UnauthorizedException", "Access denied", 401),
             Self::Unsupported(message) => AwsError::new("UnsupportedOperation", message, 501),
+            Self::Limit(message) => AwsError::new("LimitExceededException", message, 429),
             Self::Busy => AwsError::new(
                 "LimitExceededException",
                 "Too many concurrent uploads or deployments",

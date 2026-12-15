@@ -250,7 +250,7 @@ fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-async fn upload_zip(handler: &Handler, url: &str, body: Vec<u8>) -> StatusCode {
+async fn put_asset_upload(handler: &Handler, url: &str, body: Vec<u8>) -> StatusCode {
     let uri: http::Uri = url.parse().unwrap();
     handler
         .serve_public(
@@ -313,11 +313,11 @@ async fn manual_zip_is_resumable_and_bad_replacement_preserves_the_site() {
     let html = b"<!doctype html><h1>locally hosted</h1>";
     let zip = zip_with(&[("index.html", html), ("site.css", b"h1 { color: navy }")]);
     assert_eq!(
-        upload_zip(&service, zip_url, zip.clone()).await,
+        put_asset_upload(&service, zip_url, zip.clone()).await,
         StatusCode::OK
     );
     assert_eq!(
-        upload_zip(&service, zip_url, zip).await,
+        put_asset_upload(&service, zip_url, zip).await,
         StatusCode::FORBIDDEN
     );
 
@@ -365,7 +365,7 @@ async fn manual_zip_is_resumable_and_bad_replacement_preserves_the_site() {
     let bad = call(&service, Method::POST, &deployments, None, StatusCode::OK).await;
     let corrupt = zip_with(&[("index.html", b"replacement"), ("../escape", b"invalid")]);
     assert_eq!(
-        upload_zip(&service, bad["zipUploadUrl"].as_str().unwrap(), corrupt).await,
+        put_asset_upload(&service, bad["zipUploadUrl"].as_str().unwrap(), corrupt).await,
         StatusCode::OK
     );
     let started = call(
@@ -405,7 +405,7 @@ async fn manual_zip_is_resumable_and_bad_replacement_preserves_the_site() {
     let fail_commit = call(&service, Method::POST, &deployments, None, StatusCode::OK).await;
     let replacement = zip_with(&[("index.html", b"new release"), ("site.css", b"new CSS")]);
     assert_eq!(
-        upload_zip(
+        put_asset_upload(
             &service,
             fail_commit["zipUploadUrl"].as_str().unwrap(),
             replacement
@@ -462,7 +462,7 @@ async fn manual_zip_is_resumable_and_bad_replacement_preserves_the_site() {
         )
         .unwrap();
     assert_eq!(
-        upload_zip(&service, expired["zipUploadUrl"].as_str().unwrap(), vec![1]).await,
+        put_asset_upload(&service, expired["zipUploadUrl"].as_str().unwrap(), vec![1]).await,
         StatusCode::FORBIDDEN
     );
     call(
@@ -489,4 +489,180 @@ async fn manual_zip_is_resumable_and_bad_replacement_preserves_the_site() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+// https://docs.aws.amazon.com/amplify/hosting/APIReference/API_CreateDeployment.html
+#[tokio::test]
+async fn file_map_uploads_are_bound_to_paths_and_checksums() {
+    use md5::{Digest, Md5};
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("private").join("state.db");
+    let registry = ServiceRegistry::with_known_services();
+    let db = Arc::new(StateDb::open(db_path.clone()).unwrap());
+    let service = handler(&db, &registry);
+    let app = create_app(&service, "file-map").await;
+    let branches = format!("/apps/{app}/branches");
+    let branch = format!("{branches}/main");
+    let deployments = format!("{branch}/deployments");
+    let start = format!("{deployments}/start");
+    call(
+        &service,
+        Method::POST,
+        &branches,
+        Some(json!({"branchName":"main"})),
+        StatusCode::OK,
+    )
+    .await;
+
+    let html = b"<h1>Published by file</h1>";
+    let css = b"h1 { color: navy }";
+    let html_md5 = format!("{:X}", Md5::digest(html));
+    let css_md5 = format!("{:x}", Md5::digest(css));
+    let empty_md5 = format!("{:x}", Md5::digest([]));
+    for bad in [
+        json!({"fileMap":{"index.html":"bad checksum"}}),
+        json!({"fileMap":{"../index.html":html_md5}}),
+        json!({"fileMap":{"nested%2findex.html":html_md5}}),
+        json!({"fileMap":["index.html"]}),
+    ] {
+        call(
+            &service,
+            Method::POST,
+            &deployments,
+            Some(bad),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let reserved = call(&service, Method::POST, &deployments,
+        Some(json!({"fileMap":{"index.html":html_md5,"assets/site.css":css_md5,"empty.txt":empty_md5,"optional.txt":empty_md5}})),
+        StatusCode::OK).await;
+    let id = reserved["jobId"].as_str().unwrap();
+    assert_eq!(id, "1", "invalid maps must not consume a job");
+    assert!(reserved.get("zipUploadUrl").is_none());
+    let urls = &reserved["fileUploadUrls"];
+    let html_url = urls["index.html"].as_str().unwrap();
+    let css_url = urls["assets/site.css"].as_str().unwrap();
+    assert_ne!(html_url, css_url);
+    assert_eq!(
+        put_asset_upload(&service, css_url, html.to_vec()).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put_asset_upload(&service, css_url, css.to_vec()).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_asset_upload(&service, css_url, css.to_vec()).await,
+        StatusCode::FORBIDDEN
+    );
+    let forged_zip_url = html_url.replace("/file?", "/zip?");
+    assert_eq!(
+        put_asset_upload(&service, &forged_zip_url, html.to_vec()).await,
+        StatusCode::FORBIDDEN
+    );
+    // Reopen after the first upload to prove reservations and staged bytes are durable.
+    drop(service);
+    drop(db);
+    let db = Arc::new(StateDb::open(db_path).unwrap());
+    let service = handler(&db, &registry);
+    assert_eq!(
+        put_asset_upload(&service, html_url, html.to_vec()).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_asset_upload(&service, urls["empty.txt"].as_str().unwrap(), Vec::new()).await,
+        StatusCode::OK
+    );
+    let job = call(
+        &service,
+        Method::POST,
+        &start,
+        Some(json!({"jobId":id})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(job["jobSummary"]["status"], "SUCCEED");
+    let details = call(
+        &service,
+        Method::GET,
+        &format!("{branch}/jobs/{id}"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let site = details["job"]["steps"][0]["context"].as_str().unwrap();
+    for (path, expected) in [
+        ("/", html.as_slice()),
+        ("/assets/site.css", css.as_slice()),
+        ("/empty.txt", b"".as_slice()),
+    ] {
+        let response = retrieve_site(&service, site, Method::GET, path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            &to_bytes(response.into_body(), 1024).await.unwrap()[..],
+            expected
+        );
+    }
+    assert_eq!(
+        retrieve_site(&service, site, Method::GET, "/optional.txt")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put_asset_upload(&service, urls["optional.txt"].as_str().unwrap(), Vec::new()).await,
+        StatusCode::FORBIDDEN
+    );
+
+    let replacement = call(
+        &service,
+        Method::POST,
+        &deployments,
+        Some(json!({"fileMap":{"index.html":html_md5,"assets/site.css":css_md5}})),
+        StatusCode::OK,
+    )
+    .await;
+    call(
+        &service,
+        Method::POST,
+        &start,
+        Some(json!({"jobId":replacement["jobId"]})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        put_asset_upload(
+            &service,
+            replacement["fileUploadUrls"]["assets/site.css"]
+                .as_str()
+                .unwrap(),
+            css.to_vec()
+        )
+        .await,
+        StatusCode::OK
+    );
+    let job = call(
+        &service,
+        Method::POST,
+        &start,
+        Some(json!({"jobId":replacement["jobId"]})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(job["jobSummary"]["status"], "FAILED");
+    let response = retrieve_site(&service, site, Method::GET, "/").await;
+    assert_eq!(
+        &to_bytes(response.into_body(), 1024).await.unwrap()[..],
+        html
+    );
+
+    let count: u32 = db
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM amplify_file_uploads", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0, "terminal jobs release staging");
 }

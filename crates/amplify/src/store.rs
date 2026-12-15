@@ -26,6 +26,7 @@ impl Store {
             ) WITHOUT ROWID;",
         )?;
         db.execute_batch(crate::deployment::SCHEMA)?;
+        db.execute_batch(crate::file_uploads::SCHEMA)?;
         let mut probe =
             db.prepare("SELECT account,region,app,branch,payload FROM amplify_resources LIMIT 1")?;
         let mut rows = probe.query([])?;

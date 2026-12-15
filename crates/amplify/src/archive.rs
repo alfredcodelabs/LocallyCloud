@@ -3,7 +3,7 @@ use std::io::{Cursor, Read};
 
 pub(crate) const MAX_UPLOAD: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_RELEASE: usize = 32 * 1024 * 1024;
-const MAX_FILES: usize = 1024;
+pub(crate) const MAX_FILES: usize = 1024;
 const MAX_PATH: usize = 1024;
 
 pub(crate) fn valid_path(path: &str) -> bool {
