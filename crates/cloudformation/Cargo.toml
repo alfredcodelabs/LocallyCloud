@@ -17,6 +17,7 @@ tokio.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 http.workspace = true
+percent-encoding.workspace = true
 bytes.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

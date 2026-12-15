@@ -1,0 +1,7 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-amplify-app.json",
+  "retrievedAt": "2026-12-15",
+  "schemaSha256": "7ef701d69ae44b98bad058fee483af7569d7eb357cc27c80051ad18749404d15",
+  "typeName": "AWS::Amplify::App",
+  "primaryIdentifier": ["/properties/Arn"]
+}

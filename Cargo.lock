@@ -2901,6 +2901,7 @@ dependencies = [
  "locallycloud-ssm",
  "locallycloud-state",
  "locallycloud-stepfunctions",
+ "percent-encoding",
  "quick-xml",
  "regex",
  "reqwest",

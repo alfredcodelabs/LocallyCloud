@@ -14,6 +14,11 @@ struct Rule {
 
 const RULES: &[Rule] = &[
     Rule {
+        resource_type: super::amplify::BRANCH,
+        name: None,
+        create_only: &[("/AppId", None), ("/BranchName", None)],
+    },
+    Rule {
         resource_type: "AWS::Lambda::Function",
         name: Some("/FunctionName"),
         create_only: &[("/FunctionName", None), ("/PackageType", Some("Zip"))],
@@ -292,5 +297,27 @@ impl Provisioner {
             self.provision(logical_id, &self.stack_name(), resource_type, props)
                 .await,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amplify_branch_replacement_matches_the_public_schema() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/aws-amplify-branch-identifiers.json"
+        ))
+        .unwrap();
+        let kind = schema["typeName"].as_str().unwrap();
+        let properties: Vec<_> = rule(kind)
+            .unwrap()
+            .create_only
+            .iter()
+            .map(|(pointer, _)| format!("/properties{pointer}"))
+            .collect();
+        assert_eq!(json!(properties), schema["createOnlyProperties"]);
+        assert!(defers_replacement(kind));
     }
 }

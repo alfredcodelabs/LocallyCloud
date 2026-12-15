@@ -23,6 +23,7 @@ use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 use crate::error::CfnError;
 use crate::template::{ResolvedResource, ResourcePolicy};
 
+pub(crate) mod amplify;
 mod authorizer;
 mod custom_domains;
 mod custom_resources;
@@ -78,6 +79,8 @@ enum GlobalTableChange {
 
 /// Built-in resource types supported by this provisioner; custom types are checked separately.
 pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
+    amplify::APP,
+    amplify::BRANCH,
     "AWS::EC2::SecurityGroupIngress",
     "AWS::EC2::SecurityGroupEgress",
     "AWS::ECS::Cluster",
@@ -419,6 +422,14 @@ impl Provisioner {
             }
             "AWS::ApiGatewayV2::Route" => self.apigateway_v2_route(logical_id, properties).await,
             "AWS::ApiGatewayV2::Stage" => self.apigateway_v2_stage(logical_id, properties).await,
+            amplify::APP => {
+                self.create_amplify(logical_id, amplify::Resource::App, properties)
+                    .await
+            }
+            amplify::BRANCH => {
+                self.create_amplify(logical_id, amplify::Resource::Branch, properties)
+                    .await
+            }
             other => Err(CfnError::ResourceFailed(format!(
                 "resource type {other} is not supported"
             ))),
@@ -454,6 +465,28 @@ impl Provisioner {
             return replaced;
         }
         match resource_type {
+            amplify::APP => {
+                self.update_amplify(
+                    logical_id,
+                    amplify::Resource::App,
+                    current,
+                    previous_properties,
+                    properties,
+                    replacement,
+                )
+                .await
+            }
+            amplify::BRANCH => {
+                self.update_amplify(
+                    logical_id,
+                    amplify::Resource::Branch,
+                    current,
+                    previous_properties,
+                    properties,
+                    replacement,
+                )
+                .await
+            }
             kind if is_custom_resource(kind) => {
                 self.custom_resource(
                     logical_id,
@@ -1173,6 +1206,14 @@ impl Provisioner {
             }
             "AWS::ApiGatewayV2::Stage" => {
                 self.delete_apigateway_v2_stage(physical_id, properties)
+                    .await
+            }
+            amplify::APP => {
+                self.delete_amplify(amplify::Resource::App, physical_id)
+                    .await
+            }
+            amplify::BRANCH => {
+                self.delete_amplify(amplify::Resource::Branch, physical_id)
                     .await
             }
             other => Err(CfnError::ResourceFailed(format!(

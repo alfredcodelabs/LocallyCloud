@@ -122,6 +122,7 @@ pub(super) fn render_template_summary(template: &Template, include_types: bool) 
 // Later native types use the public schema provenance fixtures below.
 fn resource_identifiers(kind: &str) -> &'static [&'static str] {
     match kind {
+        crate::provision::amplify::APP | crate::provision::amplify::BRANCH => &["Arn"],
         "AWS::CloudWatch::Alarm" => &["AlarmName"],
         "AWS::KMS::Alias" => &["AliasName"],
         "AWS::ApiGatewayV2::Api" => &["ApiId"],
@@ -234,7 +235,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 10, // Additional resource identifiers have public schema coverage below.
+            expected.len() + 12, // Additional resource identifiers have public schema coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -261,6 +262,8 @@ mod tests {
     #[test]
     fn additional_resource_identifiers_match_public_schemas() {
         for fixture in [
+            include_str!("../../tests/fixtures/aws-amplify-app-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplify-branch-identifiers.json"),
             include_str!("../../tests/fixtures/aws-sns-topicpolicy-identifiers.json"),
             include_str!("../../tests/fixtures/aws-logs-subscriptionfilter-identifiers.json"),
             include_str!("../../tests/fixtures/aws-events-endpoint-identifiers.json"),
