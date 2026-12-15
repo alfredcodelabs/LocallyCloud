@@ -278,6 +278,7 @@ impl ServiceRegistry {
             ),
             ("acm", Json11, Some("CertificateManager")),
             ("cloudfront", RestXml, None),
+            ("amplify", RestJson, None),
         ];
         for (name, protocol, prefix) in seed {
             registry.register_proxied(

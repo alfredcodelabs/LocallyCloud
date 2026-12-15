@@ -1047,6 +1047,14 @@ async fn main() {
     };
     gateway_waf.set_cognito_jwks(cognito);
     locallycloud_cloudfront::register(&registry);
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        initialize_persistent_service("amplify", move || {
+            locallycloud_amplify::register_with_state(&registry, state)
+        })
+        .await;
+    }
     let waf = {
         let state = state.clone();
         let resolver = Arc::new(gateway_waf.clone());

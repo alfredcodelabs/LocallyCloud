@@ -47,6 +47,7 @@ members = [
     "crates/cognito",
     "crates/acm",
     "crates/cloudfront",
+    "crates/amplify",
     "crates/architecture",
 ]
 
@@ -163,6 +164,7 @@ locallycloud-wafv2 = { path = "crates/wafv2" }
 locallycloud-cognito = { path = "crates/cognito" }
 locallycloud-acm = { path = "crates/acm" }
 locallycloud-cloudfront = { path = "crates/cloudfront" }
+locallycloud-amplify = { path = "crates/amplify" }
 locallycloud-architecture = { path = "crates/architecture" }
 
 [profile.release]

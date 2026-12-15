@@ -2683,6 +2683,7 @@ dependencies = [
  "http",
  "libc",
  "locallycloud-acm",
+ "locallycloud-amplify",
  "locallycloud-analytics",
  "locallycloud-apigateway",
  "locallycloud-arc",
@@ -2752,6 +2753,27 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "time",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "locallycloud-amplify"
+version = "0.1.8"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "form_urlencoded",
+ "http",
+ "locallycloud-core",
+ "locallycloud-state",
+ "percent-encoding",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
  "time",
  "tokio",
  "uuid",
