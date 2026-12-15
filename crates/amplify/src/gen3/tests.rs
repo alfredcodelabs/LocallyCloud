@@ -23,6 +23,9 @@ fn handler(db: Arc<StateDb>) -> Handler {
         registry: Weak::new(),
         hosting: Hosting::new(NonZeroU16::new(4566)),
         ssr: None,
+        gen3_backend: None,
+        backend_recovery: OnceCell::new(),
+        backend_provisioning: Arc::new(Semaphore::new(backend::MAX_PROVISION_JOBS)),
     }
 }
 
@@ -57,6 +60,166 @@ async fn call(
         serde_json::from_slice(&body).unwrap()
     };
     (status, value)
+}
+
+#[tokio::test]
+async fn backend_requests_require_a_real_runtime_and_do_not_publish_resources() {
+    let root = tempfile::tempdir().unwrap();
+    let service = handler(Arc::new(
+        StateDb::open(root.path().join("private/amplifygen3.sqlite")).unwrap(),
+    ));
+    let mut request = app("backend-test");
+    request["Backend"] = json!({});
+    let (status, _) = call(&service, Method::POST, "/apps", Some(request), REGION).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        call(&service, Method::GET, "/apps/backend-test", None, REGION)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &service,
+            Method::POST,
+            "/apps",
+            Some(app("backend-test")),
+            REGION
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &service,
+            Method::PATCH,
+            "/apps/backend-test",
+            Some(json!({"Backend": {}})),
+            REGION,
+        )
+        .await
+        .0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    let (status, app) = call(&service, Method::GET, "/apps/backend-test", None, REGION).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(app.get("Backend").is_none());
+}
+
+#[tokio::test]
+async fn removing_a_backend_invalidates_its_generation_and_queues_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let service = handler(Arc::new(
+        StateDb::open(root.path().join("private/amplifygen3.sqlite")).unwrap(),
+    ));
+    let production = uuid::Uuid::new_v4();
+    let preview = uuid::Uuid::new_v4();
+    let target = Target {
+        account: ACCOUNT.into(),
+        region: REGION.into(),
+        app: "with-backend".into(),
+        environment: String::new(),
+    };
+    let seeded = target.clone();
+    service
+        .store
+        .run(true, move |store, db| {
+            let mut request = app(&seeded.app).as_object().unwrap().clone();
+            let defaults =
+                model::defaults(request.remove("DefaultEnvironmentsConfiguration").unwrap())?;
+            create_app_rows(
+                store,
+                db,
+                &seeded,
+                &defaults,
+                Document::new(),
+                Some(json!({
+                    "MigrationsDirectory": "migrations", "Status": "READY"
+                })),
+            )?;
+            for (environment, id) in [("production", production), ("preview", preview)] {
+                let scope = seeded.environment(environment);
+                let mut environment = store.get(db, &scope)?;
+                environment["Backend"] = json!({});
+                store.update(db, &scope, &environment)?;
+                store.stage_backends(db, &[id])?;
+                store.publish_backend(db, &scope, id, crate::timestamp())?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let source = "/apps/with-backend/environments/preview/branches/source-upload";
+    let (status, branch) = call(&service, Method::GET, source, None, REGION).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(branch["Backend"]["Status"], "READY");
+    let encoded = form_urlencoded::Serializer::new(String::new())
+        .append_pair("branchArn", branch["BranchArn"].as_str().unwrap())
+        .finish();
+    let (status, key) = call(
+        &service,
+        Method::GET,
+        &format!("/branches/api-keys/{}?{encoded}", preview.simple()),
+        None,
+        REGION,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(key["ApiKey"], backend::publishable_key(preview));
+    assert_eq!(
+        call(
+            &service,
+            Method::GET,
+            &format!("/branches/api-keys/{}?{encoded}", production.simple()),
+            None,
+            REGION
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &service,
+            Method::GET,
+            &format!("/branches/api-keys/{}?{encoded}", preview.simple()),
+            None,
+            "us-west-2"
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &service,
+            Method::DELETE,
+            "/apps/with-backend/backend",
+            None,
+            REGION
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&service, Method::GET, source, None, REGION).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, retained) = call(&service, Method::GET, "/apps/with-backend", None, REGION).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(retained.get("Backend").is_none());
+    let result = service
+        .store
+        .run(false, move |store, db| {
+            assert!(!store.backend_exists(db, production)? && !store.backend_exists(db, preview)?);
+            store.pending_backend_cleanup(db, "", 10)
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.len(), 2);
+    assert!(result.contains(&production) && result.contains(&preview));
 }
 
 #[tokio::test]

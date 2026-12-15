@@ -1017,13 +1017,15 @@ async fn tls_domain_handler(
             if !verified {
                 return StatusCode::MISDIRECTED_REQUEST.into_response();
             }
-            use locallycloud_amplify::PublicOrigin::{Gen3Site, Gen3Upload, Site, Upload};
+            use locallycloud_amplify::PublicOrigin::{
+                Gen3Backend, Gen3Site, Gen3Upload, Site, Upload,
+            };
             return match origin {
                 Upload | Site(_) => match state.amplify {
                     Some(amplify) => amplify.serve_public(origin, req).await,
                     None => StatusCode::NOT_FOUND.into_response(),
                 },
-                Gen3Upload | Gen3Site(_) => match state.amplify_gen3 {
+                Gen3Upload | Gen3Site(_) | Gen3Backend(_) => match state.amplify_gen3 {
                     Some(amplify) => amplify.serve_public(origin, req).await,
                     None => StatusCode::NOT_FOUND.into_response(),
                 },

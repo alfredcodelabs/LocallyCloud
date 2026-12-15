@@ -313,6 +313,7 @@ impl Handler {
                 self.upload_artifact(request).await
             }
             PublicOrigin::Gen3Site(id) => self.serve_site(id, request).await,
+            PublicOrigin::Gen3Backend(id) => super::backend_proxy::serve(self, id, request).await,
             PublicOrigin::Upload | PublicOrigin::Site(_) | PublicOrigin::Gen3Upload => {
                 Err(StatusCode::NOT_FOUND)
             }

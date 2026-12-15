@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use locallycloud_state::{StateCipher, StateDb};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{Error, Target, SERVICE};
@@ -19,6 +20,33 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS amplifygen3_resources (
 CREATE INDEX IF NOT EXISTS amplifygen3_app_listing
     ON amplifygen3_resources(account, region, environment, app);";
 
+const BACKEND_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS amplifygen3_backend_cleanup (
+    id TEXT PRIMARY KEY NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS amplifygen3_backends (
+    account TEXT NOT NULL,
+    region TEXT NOT NULL,
+    app TEXT NOT NULL,
+    environment TEXT NOT NULL CHECK (environment <> ''),
+    id TEXT NOT NULL UNIQUE,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (account, region, app, environment),
+    FOREIGN KEY (account, region, app, environment)
+        REFERENCES amplifygen3_resources(account, region, app, environment) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS amplifygen3_backend_cleanup_on_delete
+    AFTER DELETE ON amplifygen3_backends
+BEGIN
+    INSERT INTO amplifygen3_backend_cleanup(id) VALUES (OLD.id) ON CONFLICT DO NOTHING;
+END;";
+
+#[derive(Clone, Copy)]
+pub(super) struct BackendRecord {
+    pub(super) id: Uuid,
+    pub(super) created_at: f64,
+}
+
 pub(super) struct Store {
     db: Arc<StateDb>,
     cipher: StateCipher,
@@ -29,6 +57,7 @@ impl Store {
         let store = Self { db, cipher };
         let connection = store.db.connection().map_err(|_| Error::Internal)?;
         connection.execute_batch(SCHEMA)?;
+        connection.execute_batch(BACKEND_SCHEMA)?;
         super::release::install_schema(&connection)?;
         let mut probe = connection.prepare(
             "SELECT account, region, app, environment, payload FROM amplifygen3_resources LIMIT 1",
@@ -176,6 +205,170 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn backend(
+        &self,
+        db: &Transaction<'_>,
+        target: &Target,
+    ) -> Result<Option<BackendRecord>, Error> {
+        let row: Option<(String, f64)> = db
+            .query_row(
+                "SELECT id, created_at FROM amplifygen3_backends
+                 WHERE account=?1 AND region=?2 AND app=?3 AND environment=?4",
+                params![
+                    target.account,
+                    target.region,
+                    target.app,
+                    target.environment
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(id, created_at)| {
+            Ok(BackendRecord {
+                id: Uuid::parse_str(&id).map_err(|_| Error::Internal)?,
+                created_at,
+            })
+        })
+        .transpose()
+    }
+
+    pub(super) fn backend_exists(&self, db: &Transaction<'_>, id: Uuid) -> Result<bool, Error> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM amplifygen3_backends WHERE id=?1)",
+            [id.simple().to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(super) fn backend_ids(
+        &self,
+        db: &Transaction<'_>,
+        target: &Target,
+    ) -> Result<Vec<Uuid>, Error> {
+        let mut statement = db.prepare(
+            "SELECT id FROM amplifygen3_backends
+             WHERE account=?1 AND region=?2 AND app=?3 AND (?4='' OR environment=?4)",
+        )?;
+        let rows = statement.query_map(
+            params![
+                target.account,
+                target.region,
+                target.app,
+                target.environment
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.map(|id| Uuid::parse_str(&id?).map_err(|_| Error::Internal))
+            .collect()
+    }
+
+    pub(super) fn stage_backends(&self, db: &Transaction<'_>, ids: &[Uuid]) -> Result<(), Error> {
+        let mut insert = db.prepare("INSERT INTO amplifygen3_backend_cleanup(id) VALUES (?1)")?;
+        for id in ids {
+            insert.execute([id.simple().to_string()])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_backend(
+        &self,
+        db: &Transaction<'_>,
+        target: &Target,
+        id: Uuid,
+        created_at: f64,
+    ) -> Result<(), Error> {
+        db.execute(
+            "INSERT INTO amplifygen3_backends(account, region, app, environment, id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                target.account,
+                target.region,
+                target.app,
+                target.environment,
+                id.simple().to_string(),
+                created_at
+            ],
+        )?;
+        self.finish_backend_cleanup(db, id)?;
+        Ok(())
+    }
+
+    pub(super) fn delete_backend_members(
+        &self,
+        db: &Transaction<'_>,
+        target: &Target,
+    ) -> Result<(), Error> {
+        db.execute(
+            "DELETE FROM amplifygen3_backends
+             WHERE account=?1 AND region=?2 AND app=?3 AND (?4='' OR environment=?4)",
+            params![
+                target.account,
+                target.region,
+                target.app,
+                target.environment
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn pending_backend_cleanup(
+        &self,
+        db: &Transaction<'_>,
+        after: &str,
+        max: usize,
+    ) -> Result<Vec<Uuid>, Error> {
+        let mut statement = db.prepare(
+            "SELECT id FROM amplifygen3_backend_cleanup WHERE id>?1 ORDER BY id LIMIT ?2",
+        )?;
+        let limit = i64::try_from(max).map_err(|_| Error::Internal)?;
+        let rows = statement.query_map(params![after, limit], |row| row.get::<_, String>(0))?;
+        rows.map(|id| Uuid::parse_str(&id?).map_err(|_| Error::Internal))
+            .collect()
+    }
+
+    pub(super) fn finish_backend_cleanup(
+        &self,
+        db: &Transaction<'_>,
+        id: Uuid,
+    ) -> Result<(), Error> {
+        db.execute(
+            "DELETE FROM amplifygen3_backend_cleanup WHERE id=?1",
+            [id.simple().to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn environments(
+        &self,
+        db: &Transaction<'_>,
+        target: &Target,
+        max: usize,
+    ) -> Result<Vec<(Target, Value)>, Error> {
+        let mut statement = db.prepare(
+            "SELECT environment, payload FROM amplifygen3_resources
+             WHERE account=?1 AND region=?2 AND app=?3 AND environment<>''
+             ORDER BY environment LIMIT ?4",
+        )?;
+        let limit = i64::try_from(max)
+            .map_err(|_| Error::Internal)?
+            .checked_add(1)
+            .ok_or(Error::Internal)?;
+        let mut rows =
+            statement.query(params![target.account, target.region, target.app, limit])?;
+        let mut environments = Vec::new();
+        while let Some(row) = rows.next()? {
+            if environments.len() == max {
+                return Err(Error::Unsupported(
+                    "Local backend environment limit exceeded".into(),
+                ));
+            }
+            let name: String = row.get(0)?;
+            let value = self.decode(target, &target.app, &name, &row.get::<_, Vec<u8>>(1)?)?;
+            environments.push((target.environment(&name), value));
+        }
+        Ok(environments)
+    }
+
     pub(super) fn list(
         &self,
         db: &Transaction<'_>,
@@ -212,7 +405,7 @@ impl Store {
                 "SELECT app, environment, payload FROM amplifygen3_resources
                  WHERE account=?1 AND region=?2 AND app=?3 AND environment>?4 ORDER BY environment LIMIT ?5",
                 "Environments",
-                &["AppName", "EnvironmentName", "EnvironmentArn", "Type", "CreatedAt", "UpdatedAt"],
+                &["AppName", "EnvironmentName", "EnvironmentArn", "Type", "Backend", "CreatedAt", "UpdatedAt"],
             )
         };
         let mut statement = db.prepare(sql)?;

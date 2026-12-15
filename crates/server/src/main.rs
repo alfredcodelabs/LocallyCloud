@@ -1064,15 +1064,32 @@ async fn main() {
     let mut amplify_work = state.path().as_os_str().to_owned();
     amplify_work.push(".amplify-gen3-ssr");
     let amplify_ssr = Arc::new(locallycloud_amplify::gen3::SsrRuntime::new(
-        amplify_packs,
+        amplify_packs.clone(),
         amplify_work.into(),
     ));
-    let amplify_gen3 = {
+    let (amplify_gen3, amplify_backend) = {
         let registry = registry.clone();
         let state = state.clone();
         let ssr = amplify_ssr.clone();
         initialize_persistent_service("amplifygen3", move || {
-            locallycloud_amplify::gen3::register_with_state(&registry, state, amplify_port, ssr)
+            let mut work = state.path().as_os_str().to_owned();
+            work.push(".amplify-gen3-backend");
+            let cipher = locallycloud_state::StateCipher::from_env()
+                .map_err(|_| "Amplify Gen 3 backend state key is unavailable")?;
+            let packs = locallycloud_compute::runtime_pack::RuntimePacks::new(amplify_packs);
+            let backend = Arc::new(locallycloud_amplify::gen3::BackendRuntime::new(
+                Arc::new(packs),
+                work.into(),
+                Arc::new(cipher),
+            ));
+            let handler = locallycloud_amplify::gen3::register_with_state(
+                &registry,
+                state,
+                amplify_port,
+                ssr,
+                backend.clone(),
+            )?;
+            Ok::<_, &'static str>((handler, backend))
         })
         .await
     };
@@ -1209,6 +1226,7 @@ async fn main() {
         .await;
     ecs_runtime.shutdown().await;
     amplify_ssr.shutdown().await;
+    amplify_backend.shutdown().await;
     ec2.shutdown().await;
     if let Some(handler) = lambda_handler {
         handler.shutdown().await;

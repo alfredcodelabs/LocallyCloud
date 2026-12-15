@@ -1,5 +1,9 @@
 //! The Amplify Gen 3 REST-JSON control plane (API version 2025-09-18).
 
+mod backend;
+mod backend_proxy;
+mod backend_runtime;
+mod guest_http;
 mod model;
 mod release;
 mod storage;
@@ -30,12 +34,16 @@ use locallycloud_core::{
 use locallycloud_state::{StateCipher, StateDb};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
+use tokio::sync::{OnceCell, Semaphore};
 
-use model::{DefaultEnvironment, Document, EnvironmentType, PermissionMode, Permissions};
+use model::{
+    AppBackend, DefaultEnvironment, Document, EnvironmentType, PermissionMode, Permissions,
+};
 use storage::Store;
 
 use crate::deployment::Hosting;
 
+pub use backend_runtime::BackendRuntime;
 pub use release::SsrRuntime;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -49,6 +57,7 @@ enum Error {
     NotFound,
     Conflict(&'static str),
     Busy,
+    BackendBusy,
     Unsupported(String),
     Internal,
 }
@@ -73,6 +82,11 @@ impl Error {
             Self::Busy => AwsError::new(
                 "ThrottlingException",
                 "Local source upload or deployment capacity reached",
+                429,
+            ),
+            Self::BackendBusy => AwsError::new(
+                "ThrottlingException",
+                "Local backend operation capacity reached",
                 429,
             ),
             Self::Unsupported(message) => AwsError::new("UnsupportedOperation", message, 501),
@@ -141,12 +155,20 @@ enum Command {
     CreateApp {
         defaults: Box<[DefaultEnvironment; 2]>,
         build: Document,
+        backend: Option<AppBackend>,
     },
-    UpdateApp(Document),
+    UpdateApp {
+        patch: Document,
+        backend: Option<AppBackend>,
+    },
     GetApp,
     ListApps(Page),
     DeleteApp,
-    CreateEnvironment(Permissions),
+    DeleteBackend,
+    CreateEnvironment {
+        permissions: Permissions,
+        backend: bool,
+    },
     UpdateEnvironment {
         role: Option<String>,
         mode: Option<PermissionMode>,
@@ -154,6 +176,7 @@ enum Command {
     GetEnvironment,
     ListEnvironments(Page),
     DeleteEnvironment,
+    BackendRead(backend::Read),
     Release(release::Command),
 }
 
@@ -161,15 +184,17 @@ impl Command {
     fn action(&self) -> &'static str {
         match self {
             Self::CreateApp { .. } => "amplifygen3:CreateApp",
-            Self::UpdateApp(_) => "amplifygen3:UpdateApp",
+            Self::UpdateApp { .. } => "amplifygen3:UpdateApp",
             Self::GetApp => "amplifygen3:GetApp",
             Self::ListApps(_) => "amplifygen3:ListApps",
             Self::DeleteApp => "amplifygen3:DeleteApp",
-            Self::CreateEnvironment(_) => "amplifygen3:CreateEnvironment",
+            Self::DeleteBackend => "amplifygen3:DeleteBackendFromApp",
+            Self::CreateEnvironment { .. } => "amplifygen3:CreateEnvironment",
             Self::UpdateEnvironment { .. } => "amplifygen3:UpdateEnvironment",
             Self::GetEnvironment => "amplifygen3:GetEnvironment",
             Self::ListEnvironments(_) => "amplifygen3:ListEnvironments",
             Self::DeleteEnvironment => "amplifygen3:DeleteEnvironment",
+            Self::BackendRead(command) => command.action(),
             Self::Release(command) => command.action(),
         }
     }
@@ -177,7 +202,11 @@ impl Command {
     fn writes(&self) -> bool {
         !matches!(
             self,
-            Self::GetApp | Self::GetEnvironment | Self::ListApps(_) | Self::ListEnvironments(_)
+            Self::GetApp
+                | Self::GetEnvironment
+                | Self::ListApps(_)
+                | Self::ListEnvironments(_)
+                | Self::BackendRead(_)
         )
     }
 }
@@ -189,9 +218,15 @@ struct Page {
 
 impl Page {
     fn parse(query: Option<&str>) -> Result<Self, Error> {
+        Self::from_parameters(form_urlencoded::parse(query.unwrap_or_default().as_bytes()))
+    }
+
+    fn from_parameters<'a>(
+        parameters: impl IntoIterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>,
+    ) -> Result<Self, Error> {
         let mut size = None;
         let mut next = None;
-        for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        for (key, value) in parameters {
             match key.as_ref() {
                 "maxResults" if size.is_none() => {
                     size = Some(
@@ -257,8 +292,18 @@ fn route(request: &ServiceRequest) -> Result<(Command, Target), Error> {
                 .ok_or_else(|| Error::validation("DefaultEnvironmentsConfiguration is required"))?;
             let defaults = Box::new(model::defaults(defaults)?);
             let build = model::build_config(&mut body, false)?;
+            let backend = model::app_backend(&mut body)?;
+            if backend.is_none() && defaults.iter().any(DefaultEnvironment::requests_backend) {
+                return Err(Error::validation(
+                    "Environment backend settings require an app backend",
+                ));
+            }
             model::unsupported(&body, &["Tags", "SourceConfig"])?;
-            CreateApp { defaults, build }
+            CreateApp {
+                defaults,
+                build,
+                backend,
+            }
         }
         (&Method::GET, ["", "apps"]) => ListApps(Page::parse(query)?),
         (method, ["", "apps", app]) => {
@@ -268,12 +313,17 @@ fn route(request: &ServiceRequest) -> Result<(Command, Target), Error> {
                 Method::DELETE => DeleteApp,
                 Method::PATCH => {
                     let mut body = document(request)?;
-                    let build = model::build_config(&mut body, true)?;
+                    let patch = model::build_config(&mut body, true)?;
+                    let backend = model::app_backend(&mut body)?;
                     model::unsupported(&body, &["SourceConfig"])?;
-                    UpdateApp(build)
+                    UpdateApp { patch, backend }
                 }
                 _ => return Err(unknown_operation()),
             }
+        }
+        (&Method::DELETE, ["", "apps", app, "backend"]) => {
+            target.app = label(app, "AppName")?;
+            DeleteBackend
         }
         (method, ["", "apps", app, "environments"]) => {
             target.app = label(app, "AppName")?;
@@ -286,6 +336,7 @@ fn route(request: &ServiceRequest) -> Result<(Command, Target), Error> {
                     let role = model::required_string(&mut body, "EnvironmentRoleArn")?;
                     model::validate_role(&role)?;
                     let mode = model::mode(&mut body)?.unwrap_or_default();
+                    let backend = model::environment_backend(&mut body)?;
                     model::unsupported(
                         &body,
                         &[
@@ -296,13 +347,24 @@ fn route(request: &ServiceRequest) -> Result<(Command, Target), Error> {
                             "GradualRolloutConfig",
                         ],
                     )?;
-                    CreateEnvironment(Permissions {
-                        execution_role_arn: role,
-                        permission_mode: mode,
-                    })
+                    CreateEnvironment {
+                        permissions: Permissions {
+                            execution_role_arn: role,
+                            permission_mode: mode,
+                        },
+                        backend,
+                    }
                 }
                 _ => return Err(unknown_operation()),
             }
+        }
+        (method, ["", "apps", app, "environments", environment, "branches", rest @ ..]) => {
+            target.app = label(app, "AppName")?;
+            target.environment = label(environment, "EnvironmentName")?;
+            BackendRead(backend::branch_route(method, rest, query)?)
+        }
+        (method, ["", "branches", "api-keys", rest @ ..]) => {
+            BackendRead(backend::key_route(method, rest, query, &mut target)?)
         }
         (method, ["", "apps", app, "environments", environment]) => {
             target.app = label(app, "AppName")?;
@@ -338,7 +400,12 @@ fn route(request: &ServiceRequest) -> Result<(Command, Target), Error> {
     };
     if !matches!(
         command,
-        ListApps(_) | ListEnvironments(_) | Release(release::Command::List(_))
+        ListApps(_)
+            | ListEnvironments(_)
+            | Release(release::Command::List(_))
+            | BackendRead(
+                backend::Read::Branches(_) | backend::Read::Key { .. } | backend::Read::Keys { .. }
+            )
     ) && query.is_some_and(|query| !query.is_empty())
     {
         return Err(Error::validation("Unexpected query parameters"));
@@ -394,6 +461,9 @@ pub struct Handler {
     hosting: Hosting,
     registry: Weak<ServiceRegistry>,
     ssr: Option<Arc<SsrRuntime>>,
+    gen3_backend: Option<Arc<BackendRuntime>>,
+    backend_recovery: OnceCell<()>,
+    backend_provisioning: Arc<Semaphore>,
 }
 
 impl Handler {
@@ -425,6 +495,7 @@ impl Handler {
                 action: command.action().into(),
                 resource: match command {
                     Command::Release(command) => command.resource(target),
+                    Command::BackendRead(command) => command.resource(target),
                     _ => target.arn(),
                 },
                 context: context.clone(),
@@ -461,71 +532,67 @@ impl Handler {
                     )?;
                 }
             }
-            CreateEnvironment(permissions) => {
+            CreateEnvironment { permissions, .. } => {
                 assign(caller.as_ref(), &target, &permissions.execution_role_arn)?
             }
             UpdateEnvironment {
                 role: Some(role), ..
             } => assign(caller.as_ref(), &target, role)?,
             UpdateEnvironment { role: None, .. }
-            | UpdateApp(_)
+            | UpdateApp { .. }
             | GetApp
             | ListApps(_)
             | DeleteApp
+            | DeleteBackend
             | GetEnvironment
             | ListEnvironments(_)
             | DeleteEnvironment
-            | Release(_) => {}
+            | Release(_)
+            | BackendRead(_) => {}
+        };
+        let command = match command {
+            CreateApp {
+                defaults,
+                build,
+                backend: Some(config),
+            } => {
+                return self
+                    .create_backend_app(target, *defaults, build, config)
+                    .await;
+            }
+            UpdateApp {
+                patch,
+                backend: Some(config),
+            } => return self.configure_backend(target, patch, config).await,
+            CreateEnvironment {
+                permissions,
+                backend,
+            } => return self.create_environment(target, permissions, backend).await,
+            DeleteApp | DeleteEnvironment => return self.delete_with_backend(target, false).await,
+            DeleteBackend => return self.delete_with_backend(target, true).await,
+            BackendRead(command) => return self.read_backend(command, target).await,
+            remaining => remaining,
         };
         self.store
             .run(command.writes(), move |store, db| match command {
-                CreateApp { defaults, build } => {
-                    let arn = target.arn();
-                    store.create(
-                        db,
-                        &target,
-                        &json!({
-                            "AppName": target.app, "AppArn": arn, "CreatedAt": crate::timestamp(),
-                            "Web": model::initial_web(build),
-                        }),
-                    )?;
-                    for environment in *defaults {
-                        let name = environment
-                            .environment_type
-                            .default_name()
-                            .ok_or(Error::Internal)?;
-                        let scope = target.environment(name);
-                        let value = scope.new_environment(
-                            environment.environment_type,
-                            environment.environment_permissions_config,
-                        );
-                        store.create(db, &scope, &value)?;
-                    }
-                    Ok(json!({"AppArn": arn}))
-                }
-                CreateEnvironment(permissions) => {
-                    store.get(db, &target.app())?;
-                    let value = target.new_environment(EnvironmentType::Custom, permissions);
-                    store.create(db, &target, &value)?;
-                    Ok(json!({"EnvironmentArn": target.arn()}))
-                }
+                CreateApp {
+                    defaults,
+                    build,
+                    backend: None,
+                } => create_app_rows(store, db, &target, &defaults, build, None),
                 GetApp | GetEnvironment => store.get(db, &target),
                 ListApps(page) => store.list(db, &target, page.size, page.next.as_deref()),
                 ListEnvironments(page) => {
                     store.get(db, &target)?;
                     store.list(db, &target, page.size, page.next.as_deref())
                 }
-                UpdateApp(patch) => {
+                UpdateApp {
+                    patch,
+                    backend: None,
+                } => {
                     let mut app = store.get(db, &target)?;
                     if !patch.is_empty() {
-                        let config = app
-                            .pointer_mut("/Web/BuildConfig")
-                            .and_then(Value::as_object_mut)
-                            .ok_or(Error::Internal)?;
-                        config.extend(patch);
-                        if config.get("RootDirectory").and_then(Value::as_str) == Some("") {
-                            config.remove("RootDirectory");
-                        }
+                        update_app_web(&mut app, patch)?;
                         app["UpdatedAt"] = json!(crate::timestamp());
                         store.update(db, &target, &app)?;
                     }
@@ -550,22 +617,67 @@ impl Handler {
                     }
                     Ok(json!({}))
                 }
-                DeleteEnvironment => {
-                    let value = store.get(db, &target)?;
-                    if value["Type"] != EnvironmentType::Custom.wire() {
-                        return Err(Error::Conflict("Default environments cannot be deleted"));
-                    }
-                    store.delete(db, &target)?;
-                    Ok(json!({}))
+                CreateApp {
+                    backend: Some(_), ..
                 }
-                DeleteApp => {
-                    store.delete(db, &target)?;
-                    Ok(json!({}))
+                | UpdateApp {
+                    backend: Some(_), ..
                 }
-                Release(_) => Err(Error::Internal),
+                | CreateEnvironment { .. }
+                | DeleteApp
+                | DeleteBackend
+                | DeleteEnvironment
+                | BackendRead(_)
+                | Release(_) => Err(Error::Internal),
             })
             .await
     }
+}
+
+fn create_app_rows(
+    store: &Store,
+    db: &rusqlite::Transaction<'_>,
+    target: &Target,
+    defaults: &[DefaultEnvironment; 2],
+    build: Document,
+    backend: Option<Value>,
+) -> Result<Value, Error> {
+    let arn = target.arn();
+    let mut app = json!({
+        "AppName": target.app, "AppArn": arn, "CreatedAt": crate::timestamp(),
+        "Web": model::initial_web(build),
+    });
+    if let Some(backend) = backend {
+        app["Backend"] = backend;
+    }
+    store.create(db, target, &app)?;
+    for environment in defaults {
+        let name = environment
+            .environment_type
+            .default_name()
+            .ok_or(Error::Internal)?;
+        let scope = target.environment(name);
+        let value = scope.new_environment(
+            environment.environment_type,
+            environment.environment_permissions_config.clone(),
+        );
+        store.create(db, &scope, &value)?;
+    }
+    Ok(json!({"AppArn": arn}))
+}
+
+fn update_app_web(app: &mut Value, patch: Document) -> Result<(), Error> {
+    if !patch.is_empty() {
+        let config = app
+            .pointer_mut("/Web/BuildConfig")
+            .and_then(Value::as_object_mut)
+            .ok_or(Error::Internal)?;
+        config.extend(patch);
+        if config.get("RootDirectory").and_then(Value::as_str) == Some("") {
+            config.remove("RootDirectory");
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -593,6 +705,7 @@ pub fn register_with_state(
     db: Arc<StateDb>,
     port: Option<NonZeroU16>,
     ssr: Arc<SsrRuntime>,
+    backend: Arc<BackendRuntime>,
 ) -> Result<Arc<Handler>, &'static str> {
     let cipher = StateCipher::from_env().map_err(|_| "Amplify Gen 3 state key is unavailable")?;
     let store = Store::open(db, cipher).map_err(|_| {
@@ -603,6 +716,9 @@ pub fn register_with_state(
         hosting: Hosting::new(port),
         registry: Arc::downgrade(registry),
         ssr: Some(ssr),
+        gen3_backend: Some(backend),
+        backend_recovery: OnceCell::new(),
+        backend_provisioning: Arc::new(Semaphore::new(backend::MAX_PROVISION_JOBS)),
     });
     registry.register_native(
         ServiceName::new(SERVICE),

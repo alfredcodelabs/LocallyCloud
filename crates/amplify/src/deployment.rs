@@ -21,6 +21,7 @@ use crate::{
 const UPLOAD_ORIGIN: &str = "amplify-upload.aws.localhost";
 const GEN3_UPLOAD_ORIGIN: &str = "amplifygen3-upload.aws.localhost";
 const GEN3_SITE_PREFIX: &str = "amplifygen3-site-";
+const GEN3_BACKEND_PREFIX: &str = "amplifygen3-backend-";
 const SITE_PREFIX: &str = "amplify-site-";
 const SITE_SUFFIX: &str = ".aws.localhost";
 pub(crate) const UPLOAD_WINDOW_SECONDS: f64 = 8.0 * 60.0 * 60.0;
@@ -55,6 +56,7 @@ pub enum PublicOrigin<'a> {
     Site(&'a str),
     Gen3Upload,
     Gen3Site(&'a str),
+    Gen3Backend(uuid::Uuid),
 }
 
 pub fn public_origin(host: &str) -> Option<PublicOrigin<'_>> {
@@ -63,6 +65,17 @@ pub fn public_origin(host: &str) -> Option<PublicOrigin<'_>> {
     }
     if host.eq_ignore_ascii_case(GEN3_UPLOAD_ORIGIN) {
         return Some(PublicOrigin::Gen3Upload);
+    }
+    if let Some(id) = host
+        .strip_prefix(GEN3_BACKEND_PREFIX)
+        .and_then(|id| id.strip_suffix(SITE_SUFFIX))
+    {
+        if valid_capability(id) {
+            return uuid::Uuid::parse_str(id)
+                .ok()
+                .map(PublicOrigin::Gen3Backend);
+        }
+        return None;
     }
     if let Some(id) = host
         .strip_prefix(GEN3_SITE_PREFIX)
@@ -110,6 +123,10 @@ pub(crate) fn upload_url(port: NonZeroU16, kind: UploadKind, token: &str) -> Str
 
 pub(crate) fn gen3_domain(port: NonZeroU16, id: &str) -> String {
     format!("{GEN3_SITE_PREFIX}{id}{SITE_SUFFIX}:{port}")
+}
+
+pub(crate) fn gen3_backend_domain(port: NonZeroU16, id: uuid::Uuid) -> String {
+    format!("{GEN3_BACKEND_PREFIX}{}{SITE_SUFFIX}:{port}", id.simple())
 }
 
 pub(crate) fn gen3_upload_url(port: NonZeroU16, token: &str) -> String {
@@ -390,7 +407,9 @@ impl Handler {
         let result = match origin {
             PublicOrigin::Upload => self.upload(request).await,
             PublicOrigin::Site(id) => self.asset(id, request).await,
-            PublicOrigin::Gen3Upload | PublicOrigin::Gen3Site(_) => Err(StatusCode::NOT_FOUND),
+            PublicOrigin::Gen3Upload | PublicOrigin::Gen3Site(_) | PublicOrigin::Gen3Backend(_) => {
+                Err(StatusCode::NOT_FOUND)
+            }
         };
         result.unwrap_or_else(|status| status.into_response())
     }

@@ -14,6 +14,7 @@ use super::Error;
 const MAX_ROLE_ARN: usize = 2048;
 const MAX_BUILD_COMMAND: usize = 1024;
 const MAX_BUILD_DIRECTORY: usize = 256;
+const MAX_MIGRATIONS_DIRECTORY: usize = 256;
 
 pub(super) type Document = Map<String, Value>;
 
@@ -60,7 +61,7 @@ impl PermissionMode {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub(super) struct Permissions {
     pub(super) execution_role_arn: String,
@@ -79,8 +80,14 @@ pub(super) struct DefaultEnvironment {
 
 impl DefaultEnvironment {
     pub(super) fn validate(&self) -> Result<(), Error> {
-        unsupported(&self.remaining, &["EnvironmentNetworkConfig", "Backend"])?;
+        let mut remaining = self.remaining.clone();
+        environment_backend(&mut remaining)?;
+        unsupported(&remaining, &["EnvironmentNetworkConfig"])?;
         validate_role(&self.environment_permissions_config.execution_role_arn)
+    }
+
+    pub(super) fn requests_backend(&self) -> bool {
+        self.remaining.contains_key("Backend")
     }
 }
 
@@ -170,6 +177,48 @@ pub(super) fn unsupported(body: &Document, empty_defaults: &[&str]) -> Result<()
         )));
     }
     Ok(())
+}
+
+#[derive(Clone)]
+pub(super) struct AppBackend {
+    pub(super) migrations_directory: Option<String>,
+}
+
+pub(super) fn app_backend(body: &mut Document) -> Result<Option<AppBackend>, Error> {
+    let Some(mut backend) = backend_document(body)? else {
+        return Ok(None);
+    };
+    let migrations_directory = optional_string(&mut backend, "MigrationsDirectory")?;
+    if migrations_directory.as_ref().is_some_and(|value| {
+        value.chars().count() > MAX_MIGRATIONS_DIRECTORY
+            || value.contains(['\0', '\\'])
+            || value.starts_with('/')
+            || value.split('/').any(|part| part == "..")
+    }) {
+        return Err(Error::validation(format!(
+            "MigrationsDirectory must be a source-relative path of at most {MAX_MIGRATIONS_DIRECTORY} characters"
+        )));
+    }
+    unsupported(&backend, &[])?;
+    Ok(Some(AppBackend {
+        migrations_directory,
+    }))
+}
+
+pub(super) fn environment_backend(body: &mut Document) -> Result<bool, Error> {
+    let Some(backend) = backend_document(body)? else {
+        return Ok(false);
+    };
+    unsupported(&backend, &["Database"])?;
+    Ok(true)
+}
+
+fn backend_document(body: &mut Document) -> Result<Option<Document>, Error> {
+    match body.remove("Backend") {
+        None => Ok(None),
+        Some(Value::Object(backend)) => Ok(Some(backend)),
+        Some(_) => Err(Error::validation("Backend must be an object")),
+    }
 }
 
 pub(super) fn build_config(body: &mut Document, update: bool) -> Result<Document, Error> {
