@@ -1,6 +1,10 @@
 //! Amplify Hosting control plane for repository-free static apps.
 //! Wire contract: AWS Amplify API 2017-07-25 (REST-JSON).
+mod archive;
+mod deployment;
 mod store;
+
+pub use deployment::{public_origin, PublicOrigin};
 
 use async_trait::async_trait;
 use axum::response::{IntoResponse, Response};
@@ -39,6 +43,7 @@ enum Error {
     NotFound,
     Unauthorized,
     Unsupported(String),
+    Busy,
     Internal,
 }
 
@@ -55,6 +60,11 @@ impl Error {
             Self::NotFound => AwsError::new("NotFoundException", "Resource not found", 404),
             Self::Unauthorized => AwsError::new("UnauthorizedException", "Access denied", 401),
             Self::Unsupported(message) => AwsError::new("UnsupportedOperation", message, 501),
+            Self::Busy => AwsError::new(
+                "LimitExceededException",
+                "Too many concurrent uploads or deployments",
+                429,
+            ),
             Self::Internal => {
                 AwsError::new("InternalFailureException", "Internal service failure", 500)
             }
@@ -78,6 +88,10 @@ enum Operation {
     ListBranches,
     UpdateBranch,
     DeleteBranch,
+    CreateDeployment,
+    StartDeployment,
+    GetJob,
+    ListJobs,
 }
 
 impl Operation {
@@ -93,6 +107,10 @@ impl Operation {
             Self::ListBranches => "amplify:ListBranches",
             Self::UpdateBranch => "amplify:UpdateBranch",
             Self::DeleteBranch => "amplify:DeleteBranch",
+            Self::CreateDeployment => "amplify:CreateDeployment",
+            Self::StartDeployment => "amplify:StartDeployment",
+            Self::GetJob => "amplify:GetJob",
+            Self::ListJobs => "amplify:ListJobs",
         }
     }
 
@@ -118,10 +136,26 @@ impl Operation {
             | Self::ListBranches
             | Self::UpdateBranch
             | Self::DeleteBranch => "branch",
+            Self::CreateDeployment | Self::StartDeployment | Self::GetJob | Self::ListJobs => "job",
         }
     }
 
+    fn is_deployment(self) -> bool {
+        matches!(
+            self,
+            Self::CreateDeployment | Self::StartDeployment | Self::GetJob | Self::ListJobs
+        )
+    }
+
     fn patch(self, request: &ServiceRequest) -> Result<Map<String, Value>, Error> {
+        if request.body.len() > MAX_REQUEST_BYTES {
+            return Err(Error::BadRequest(
+                "Request body exceeds the local limit".into(),
+            ));
+        }
+        if matches!(self, Self::CreateDeployment | Self::StartDeployment) {
+            return deployment::payload(self, &request.body);
+        }
         if !matches!(
             self,
             Self::CreateApp | Self::UpdateApp | Self::CreateBranch | Self::UpdateBranch
@@ -130,11 +164,6 @@ impl Operation {
                 return Ok(Map::new());
             }
             return Err(Error::BadRequest("Unexpected request body".into()));
-        }
-        if request.body.len() > MAX_REQUEST_BYTES {
-            return Err(Error::BadRequest(
-                "Request body exceeds the local limit".into(),
-            ));
         }
         let fields: Map<String, Value> = serde_json::from_slice(&request.body)
             .map_err(|_| Error::BadRequest("Invalid JSON request".into()))?;
@@ -264,20 +293,36 @@ fn branch_label(label: &str) -> Result<String, Error> {
     Ok(name.into_owned())
 }
 
-fn route(request: &ServiceRequest) -> Result<(Operation, Target), Error> {
+fn route(request: &ServiceRequest) -> Result<(Operation, Target, Option<i64>), Error> {
     use Operation::*;
-    let path: Vec<_> = request.uri.path().splitn(7, '/').collect();
-    let (operation, app, branch) = match (&request.method, path.as_slice()) {
-        (&Method::POST, ["", "apps"]) => (CreateApp, "", None),
-        (&Method::GET, ["", "apps"]) => (ListApps, "", None),
-        (&Method::GET, ["", "apps", app]) => (GetApp, *app, None),
-        (&Method::POST, ["", "apps", app]) => (UpdateApp, *app, None),
-        (&Method::DELETE, ["", "apps", app]) => (DeleteApp, *app, None),
-        (&Method::POST, ["", "apps", app, "branches"]) => (CreateBranch, *app, None),
-        (&Method::GET, ["", "apps", app, "branches"]) => (ListBranches, *app, None),
-        (&Method::GET, ["", "apps", app, "branches", name]) => (GetBranch, *app, Some(*name)),
-        (&Method::POST, ["", "apps", app, "branches", name]) => (UpdateBranch, *app, Some(*name)),
-        (&Method::DELETE, ["", "apps", app, "branches", name]) => (DeleteBranch, *app, Some(*name)),
+    let path: Vec<_> = request.uri.path().splitn(9, '/').collect();
+    let (operation, app, branch, job) = match (&request.method, path.as_slice()) {
+        (&Method::POST, ["", "apps"]) => (CreateApp, "", None, None),
+        (&Method::GET, ["", "apps"]) => (ListApps, "", None, None),
+        (&Method::GET, ["", "apps", app]) => (GetApp, *app, None, None),
+        (&Method::POST, ["", "apps", app]) => (UpdateApp, *app, None, None),
+        (&Method::DELETE, ["", "apps", app]) => (DeleteApp, *app, None, None),
+        (&Method::POST, ["", "apps", app, "branches"]) => (CreateBranch, *app, None, None),
+        (&Method::GET, ["", "apps", app, "branches"]) => (ListBranches, *app, None, None),
+        (&Method::GET, ["", "apps", app, "branches", name]) => (GetBranch, *app, Some(*name), None),
+        (&Method::POST, ["", "apps", app, "branches", name]) => {
+            (UpdateBranch, *app, Some(*name), None)
+        }
+        (&Method::DELETE, ["", "apps", app, "branches", name]) => {
+            (DeleteBranch, *app, Some(*name), None)
+        }
+        (&Method::POST, ["", "apps", app, "branches", name, "deployments"]) => {
+            (CreateDeployment, *app, Some(*name), None)
+        }
+        (&Method::POST, ["", "apps", app, "branches", name, "deployments", "start"]) => {
+            (StartDeployment, *app, Some(*name), None)
+        }
+        (&Method::GET, ["", "apps", app, "branches", name, "jobs"]) => {
+            (ListJobs, *app, Some(*name), None)
+        }
+        (&Method::GET, ["", "apps", app, "branches", name, "jobs", job]) => {
+            (GetJob, *app, Some(*name), Some(*job))
+        }
         _ => {
             return Err(Error::Unsupported(
                 "Amplify operation is unsupported".into(),
@@ -296,13 +341,14 @@ fn route(request: &ServiceRequest) -> Result<(Operation, Target), Error> {
             app: app.into(),
             branch,
         },
+        job.map(deployment::parse_id).transpose()?,
     ))
 }
 
 fn pagination(operation: Operation, query: Option<&str>) -> Result<(u32, Option<String>), Error> {
     let max = match operation {
         Operation::ListApps => MAX_APPS_PAGE,
-        Operation::ListBranches => MAX_BRANCHES_PAGE,
+        Operation::ListBranches | Operation::ListJobs => MAX_BRANCHES_PAGE,
         _ if query.is_none_or(str::is_empty) => return Ok((0, None)),
         _ => return Err(Error::BadRequest("Unexpected query parameters".into())),
     };
@@ -349,8 +395,9 @@ fn defaults(target: &Target, now: f64) -> Value {
     }
 }
 
-struct Handler {
+pub struct Handler {
     store: Arc<Store>,
+    hosting: deployment::Hosting,
     registry: Weak<ServiceRegistry>,
 }
 
@@ -360,6 +407,7 @@ impl Handler {
         request: &ServiceRequest,
         operation: Operation,
         target: &Target,
+        job: Option<i64>,
     ) -> Result<(), Error> {
         let evaluator = self
             .registry
@@ -381,7 +429,8 @@ impl Handler {
                 delegated_identity,
                 source_service: SERVICE.into(),
                 action: operation.action().into(),
-                resource: target.arn(),
+                resource: job
+                    .map_or_else(|| target.arn(), |id| format!("{}/jobs/{id}", target.arn())),
                 context,
             })
             .map_err(|_| Error::Unauthorized)
@@ -389,7 +438,7 @@ impl Handler {
 
     async fn dispatch(&self, request: &ServiceRequest) -> Result<Value, Error> {
         use Operation::*;
-        let (operation, mut target) = route(request)?;
+        let (operation, mut target, job) = route(request)?;
         let patch = operation.patch(request)?;
         match operation {
             CreateApp if !patch.contains_key("name") => {
@@ -405,7 +454,12 @@ impl Handler {
             _ => {}
         }
         let (size, token) = pagination(operation, request.uri.query())?;
-        self.authorize(request, operation, &target)?;
+        self.authorize(request, operation, &target, job)?;
+        if operation.is_deployment() {
+            return self
+                .deployments(operation, target, job, patch, size, token)
+                .await;
+        }
         if matches!(operation, CreateApp) {
             target.app = format!("d{:.19}", uuid::Uuid::new_v4().simple().to_string());
         }
@@ -441,6 +495,9 @@ impl Handler {
                         value
                     }
                     GetApp | GetBranch => store.get(db, &target)?,
+                    CreateDeployment | StartDeployment | GetJob | ListJobs => {
+                        return Err(Error::Internal)
+                    }
                 };
                 Ok(json!({(operation.response_member()): value}))
             })
@@ -471,20 +528,22 @@ impl NativeHandler for Handler {
 pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     db: Arc<StateDb>,
-) -> Result<(), &'static str> {
+    port: Option<std::num::NonZeroU16>,
+) -> Result<Arc<Handler>, &'static str> {
     let cipher = StateCipher::from_env().map_err(|_| "Amplify state key is unavailable")?;
     let store = Store::open(db, cipher)
         .map_err(|_| "Amplify state initialization failed; check the database and master key")?;
-    let handler = Handler {
+    let handler = Arc::new(Handler {
         store: Arc::new(store),
+        hosting: deployment::Hosting::new(port),
         registry: Arc::downgrade(registry),
-    };
+    });
     registry.register_native(
         ServiceName::new(SERVICE),
         ServiceMetadata::new(AwsProtocol::RestJson, None),
-        Arc::new(handler),
+        handler.clone(),
     );
-    Ok(())
+    Ok(handler)
 }
 
 #[cfg(test)]

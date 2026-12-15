@@ -11,6 +11,7 @@ const STATE_KEY: [u8; 32] = [42; 32];
 
 fn handler(state: &Arc<StateDb>, registry: &Arc<ServiceRegistry>) -> Handler {
     Handler {
+        hosting: deployment::Hosting::new(std::num::NonZeroU16::new(4566)),
         store: Arc::new(Store::open(state.clone(), StateCipher::with_key(&STATE_KEY)).unwrap()),
         registry: Arc::downgrade(registry),
     }
@@ -236,4 +237,256 @@ async fn strict_iam_prevents_unverified_mutations() {
         })
         .unwrap();
     assert_eq!(count, 0);
+}
+
+fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, content) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+async fn upload_zip(handler: &Handler, url: &str, body: Vec<u8>) -> StatusCode {
+    let uri: http::Uri = url.parse().unwrap();
+    handler
+        .serve_public(
+            public_origin(uri.host().unwrap()).unwrap(),
+            http::Request::put(uri.path_and_query().unwrap().as_str())
+                .body(axum::body::Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .status()
+}
+
+async fn retrieve_site(handler: &Handler, url: &str, method: Method, path: &str) -> Response {
+    let uri: http::Uri = url.parse().unwrap();
+    handler
+        .serve_public(
+            public_origin(uri.host().unwrap()).unwrap(),
+            http::Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn manual_zip_is_resumable_and_bad_replacement_preserves_the_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("private").join("state.db");
+    let db = Arc::new(StateDb::open(db_path.clone()).unwrap());
+    let registry = ServiceRegistry::with_known_services();
+    let service = handler(&db, &registry);
+    let id = create_app(&service, "static-sites").await;
+    let branch = format!("/apps/{id}/branches/main");
+    let deployments = format!("{branch}/deployments");
+    let start = format!("{deployments}/start");
+    let jobs = format!("{branch}/jobs");
+    call(
+        &service,
+        Method::POST,
+        &format!("/apps/{id}/branches"),
+        Some(json!({"branchName":"main"})),
+        StatusCode::OK,
+    )
+    .await;
+
+    let launch = call(&service, Method::POST, &deployments, None, StatusCode::OK).await;
+    let job = launch["jobId"].as_str().unwrap();
+    let zip_url = launch["zipUploadUrl"].as_str().unwrap();
+    let start_body = json!({"jobId":job});
+    call(
+        &service,
+        Method::POST,
+        &start,
+        Some(start_body.clone()),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let html = b"<!doctype html><h1>locally hosted</h1>";
+    let zip = zip_with(&[("index.html", html), ("site.css", b"h1 { color: navy }")]);
+    assert_eq!(
+        upload_zip(&service, zip_url, zip.clone()).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        upload_zip(&service, zip_url, zip).await,
+        StatusCode::FORBIDDEN
+    );
+
+    drop(service);
+    drop(db);
+    let db = Arc::new(StateDb::open(db_path).unwrap());
+    let service = handler(&db, &registry);
+    let started = call(
+        &service,
+        Method::POST,
+        &start,
+        Some(start_body.clone()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(started["jobSummary"]["status"], "SUCCEED");
+    let details = call(
+        &service,
+        Method::GET,
+        &format!("{jobs}/{job}"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let site = details["job"]["steps"][0]["context"].as_str().unwrap();
+    let response = retrieve_site(&service, site, Method::GET, "/").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        &to_bytes(response.into_body(), 1024).await.unwrap()[..],
+        html
+    );
+    assert_eq!(
+        retrieve_site(&service, site, Method::HEAD, "/site.css")
+            .await
+            .headers()["content-type"],
+        "text/css; charset=utf-8"
+    );
+    assert_eq!(
+        retrieve_site(&service, site, Method::GET, "/missing.css")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let bad = call(&service, Method::POST, &deployments, None, StatusCode::OK).await;
+    let corrupt = zip_with(&[("index.html", b"replacement"), ("../escape", b"invalid")]);
+    assert_eq!(
+        upload_zip(&service, bad["zipUploadUrl"].as_str().unwrap(), corrupt).await,
+        StatusCode::OK
+    );
+    let started = call(
+        &service,
+        Method::POST,
+        &start,
+        Some(json!({"jobId":bad["jobId"]})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(started["jobSummary"]["status"], "FAILED");
+    let response = retrieve_site(&service, site, Method::GET, "/").await;
+    assert_eq!(
+        &to_bytes(response.into_body(), 1024).await.unwrap()[..],
+        html
+    );
+    let page = call(
+        &service,
+        Method::GET,
+        &format!("{jobs}?maxResults=1"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page["jobSummaries"][0]["jobId"], bad["jobId"]);
+    let token = page["nextToken"].as_str().unwrap();
+    let page = call(
+        &service,
+        Method::GET,
+        &format!("{jobs}?nextToken={token}"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page["jobSummaries"][0]["jobId"], job);
+
+    let fail_commit = call(&service, Method::POST, &deployments, None, StatusCode::OK).await;
+    let replacement = zip_with(&[("index.html", b"new release"), ("site.css", b"new CSS")]);
+    assert_eq!(
+        upload_zip(
+            &service,
+            fail_commit["zipUploadUrl"].as_str().unwrap(),
+            replacement
+        )
+        .await,
+        StatusCode::OK
+    );
+    db.connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER interrupt_amplify_test
+         BEFORE INSERT ON amplify_assets WHEN NEW.path='site.css'
+         BEGIN SELECT RAISE(ABORT,'simulated write failure'); END;",
+        )
+        .unwrap();
+    let replacement = json!({"jobId": fail_commit["jobId"]});
+    call(
+        &service,
+        Method::POST,
+        &start,
+        Some(replacement.clone()),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    let response = retrieve_site(&service, site, Method::GET, "/").await;
+    assert_eq!(
+        &to_bytes(response.into_body(), 1024).await.unwrap()[..],
+        html
+    );
+    db.connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER interrupt_amplify_test;")
+        .unwrap();
+    call(
+        &service,
+        Method::POST,
+        &start,
+        Some(replacement),
+        StatusCode::OK,
+    )
+    .await;
+    let response = retrieve_site(&service, site, Method::GET, "/").await;
+    assert_eq!(
+        &to_bytes(response.into_body(), 1024).await.unwrap()[..],
+        b"new release"
+    );
+
+    let expired = call(&service, Method::POST, &deployments, None, StatusCode::OK).await;
+    db.connection()
+        .unwrap()
+        .execute(
+            "UPDATE amplify_jobs SET expires=0 WHERE status='PENDING'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        upload_zip(&service, expired["zipUploadUrl"].as_str().unwrap(), vec![1]).await,
+        StatusCode::FORBIDDEN
+    );
+    call(
+        &service,
+        Method::POST,
+        &start,
+        Some(json!({"jobId":expired["jobId"]})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let details = call(
+        &service,
+        Method::GET,
+        &format!("{jobs}/{}", expired["jobId"].as_str().unwrap()),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(details["job"]["summary"]["status"], "FAILED");
+    call(&service, Method::DELETE, &branch, None, StatusCode::OK).await;
+    assert_eq!(
+        retrieve_site(&service, site, Method::GET, "/")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }

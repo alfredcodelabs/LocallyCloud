@@ -25,6 +25,7 @@ impl Store {
                 PRIMARY KEY (account, region, app, branch)
             ) WITHOUT ROWID;",
         )?;
+        db.execute_batch(crate::deployment::SCHEMA)?;
         let mut probe =
             db.prepare("SELECT account,region,app,branch,payload FROM amplify_resources LIMIT 1")?;
         let mut rows = probe.query([])?;
@@ -39,6 +40,25 @@ impl Store {
             store.decode(&target, &target.app, &target.branch, &payload)?;
         }
         Ok(store)
+    }
+
+    pub(crate) fn seal(&self, context: &[&str], data: &[u8]) -> Result<Vec<u8>, Error> {
+        let context: Vec<_> = std::iter::once(SERVICE)
+            .chain(context.iter().copied())
+            .collect();
+        self.cipher
+            .seal(&context, data)
+            .map_err(|_| Error::Internal)
+    }
+
+    pub(crate) fn open_payload(&self, context: &[&str], data: &[u8]) -> Result<Vec<u8>, Error> {
+        let context: Vec<_> = std::iter::once(SERVICE)
+            .chain(context.iter().copied())
+            .collect();
+        self.cipher
+            .open(&context, data)
+            .map(|bytes| bytes.to_vec())
+            .map_err(|_| Error::Internal)
     }
 
     pub(crate) async fn run<T: Send + 'static>(

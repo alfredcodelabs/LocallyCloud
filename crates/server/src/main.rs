@@ -1047,14 +1047,19 @@ async fn main() {
     };
     gateway_waf.set_cognito_jwks(cognito);
     locallycloud_cloudfront::register(&registry);
-    {
+    let amplify = {
         let registry = registry.clone();
         let state = state.clone();
+        let port = if config.tls.is_none() {
+            std::num::NonZeroU16::new(config.listen_addr.port())
+        } else {
+            None
+        };
         initialize_persistent_service("amplify", move || {
-            locallycloud_amplify::register_with_state(&registry, state)
+            locallycloud_amplify::register_with_state(&registry, state, port)
         })
-        .await;
-    }
+        .await
+    };
     let waf = {
         let state = state.clone();
         let resolver = Arc::new(gateway_waf.clone());
@@ -1163,6 +1168,7 @@ async fn main() {
     };
     let server = LocallyCloudServer::new(config, registry)
         .with_tls_state(state.clone())
+        .with_amplify(amplify)
         .with_tls_resolver(Arc::new(domain_tls))
         .with_architecture_source(Arc::new(
             locallycloud_architecture::CloudFormationTopology::default(),

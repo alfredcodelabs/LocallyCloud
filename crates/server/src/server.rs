@@ -53,6 +53,8 @@ struct AppState {
     dashboard: Arc<DashboardContext>,
     control_plane_tls_hostname: Option<String>,
     ui_enabled: bool,
+    #[cfg(feature = "services")]
+    amplify: Option<Arc<locallycloud_amplify::Handler>>,
     architecture: Option<Arc<dyn crate::views::architecture::ArchitectureSource>>,
 }
 
@@ -63,6 +65,8 @@ pub struct LocallyCloudServer {
     tls_resolver: Option<Arc<dyn crate::tls::TlsIdentityResolver>>,
     #[cfg(feature = "services")]
     tls_state: Option<Arc<locallycloud_state::StateDb>>,
+    #[cfg(feature = "services")]
+    amplify: Option<Arc<locallycloud_amplify::Handler>>,
     architecture: Option<Arc<dyn crate::views::architecture::ArchitectureSource>>,
 }
 
@@ -75,6 +79,8 @@ impl LocallyCloudServer {
             tls_resolver: None,
             #[cfg(feature = "services")]
             tls_state: None,
+            #[cfg(feature = "services")]
+            amplify: None,
             architecture: None,
         }
     }
@@ -83,6 +89,12 @@ impl LocallyCloudServer {
     #[cfg(feature = "services")]
     pub fn with_tls_state(mut self, state: Arc<locallycloud_state::StateDb>) -> Self {
         self.tls_state = Some(state);
+        self
+    }
+
+    #[cfg(feature = "services")]
+    pub fn with_amplify(mut self, handler: Arc<locallycloud_amplify::Handler>) -> Self {
+        self.amplify = Some(handler);
         self
     }
 
@@ -235,6 +247,8 @@ impl LocallyCloudServer {
             max_request_body_bytes: self.config.max_request_body_bytes,
             control_plane_tls_hostname,
             ui_enabled: self.config.ui_enabled,
+            #[cfg(feature = "services")]
+            amplify: self.amplify,
             architecture: self.architecture,
             dashboard: Arc::new(if self.config.ui_enabled {
                 DashboardContext::load(
@@ -958,6 +972,32 @@ async fn tls_domain_handler(
         Err(_) if host.is_empty() => None,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    #[cfg(feature = "services")]
+    if let Some(host) = authority
+        .as_ref()
+        .map(|authority| authority.host().to_ascii_lowercase())
+    {
+        if let Some(origin) = locallycloud_amplify::public_origin(&host) {
+            let verified = req
+                .extensions()
+                .get::<ConnectInfo<crate::tls::ConnectionInfo>>()
+                .is_some_and(|info| {
+                    info.0.secure_transport
+                        && info
+                            .0
+                            .server_name
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&host))
+                });
+            if !verified {
+                return StatusCode::MISDIRECTED_REQUEST.into_response();
+            }
+            return match state.amplify {
+                Some(amplify) => amplify.serve_public(origin, req).await,
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
+        }
+    }
     if dashboard_path
         && authority.as_ref().is_some_and(|authority| {
             locallycloud_core::endpoint::is_local_api_hostname(
