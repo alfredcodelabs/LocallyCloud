@@ -11,6 +11,7 @@ use iceberg::spec::{
 const MAX_WRITE_MANIFESTS: usize = 256;
 const MAX_ICEBERG_OBJECT_KEY_BYTES: usize = 1024;
 const GLUE_ERROR_LIMIT: usize = 8 * 1024;
+mod position;
 mod statement;
 
 pub(super) struct PreparedMutation {
@@ -20,13 +21,62 @@ pub(super) struct PreparedMutation {
 }
 
 struct Publication {
-    objects: [S3Object; 4],
+    objects: Vec<S3Object>,
     update: Value,
 }
 
 struct S3Object {
     location: S3Location,
     body: Bytes,
+}
+
+pub(super) struct MutationRows {
+    pub result: QueryResult,
+    pub updated: u64,
+    pub removed: Vec<PositionDelete>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PositionDelete {
+    pub file: String,
+    pub row: u64,
+}
+
+pub(super) fn take_position(
+    row: &mut Vec<Option<String>>,
+    scanned: u64,
+) -> Result<Option<PositionDelete>, WorkerFailure> {
+    let invalid =
+        || WorkerFailure::failed("Iceberg query returned an invalid row position", scanned);
+    let index = row.pop().ok_or_else(invalid)?;
+    let file = row.pop().ok_or_else(invalid)?;
+    match (file, index) {
+        (None, None) => Ok(None),
+        (Some(file), Some(index)) => {
+            let path = parse_s3_location(&file).map_err(|_| invalid())?;
+            if path.key.is_empty() || path.key.len() > MAX_ICEBERG_OBJECT_KEY_BYTES {
+                return Err(invalid());
+            }
+            let row = index
+                .parse::<i64>()
+                .ok()
+                .and_then(|value| u64::try_from(value).ok())
+                .ok_or_else(invalid)?;
+            Ok(Some(PositionDelete { file, row }))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+struct EncodedRows {
+    data: Bytes,
+    count: u64,
+}
+
+#[derive(Default)]
+struct SnapshotRows {
+    data: Option<EncodedRows>,
+    deletes: Option<EncodedRows>,
 }
 
 pub(super) async fn prepare(
@@ -116,32 +166,62 @@ pub(super) async fn prepare(
         caller: access.caller,
         record: access.record,
     };
-    let (result, source_scanned) = statement
-        .read(select_access, metadata.current_schema(), database, engine)
+    let (
+        MutationRows {
+            result,
+            updated,
+            removed,
+        },
+        scanned,
+    ) = statement
+        .read(
+            select_access,
+            metadata.current_schema(),
+            database,
+            metadata_uri,
+            scanned,
+            engine,
+        )
         .await?;
-    let scanned = scanned
-        .checked_add(source_scanned)
-        .filter(|total| *total <= SCAN_LIMIT)
-        .ok_or_else(|| WorkerFailure::failed("Query exceeded the local scan limit", scanned))?;
-    let (result, updated) = statement.project(result, scanned)?;
-    let row_count = result.rows.len().saturating_sub(1) as u64;
+    let row_count = result.rows.len().saturating_sub(1);
     let operation = statement.operation();
-    let append = operation == Operation::Append;
     let schema = metadata.current_schema().clone();
-    let (data, previous) = tokio::task::spawn_blocking(move || {
+    let partition_spec_id = metadata.default_partition_spec_id();
+    let (rows, previous) = tokio::task::spawn_blocking(move || {
         let fields = insert_columns(&schema, &result, scanned)?;
         if updated == 0 {
-            return Ok((Bytes::new(), Vec::new()));
+            return Ok((SnapshotRows::default(), Vec::new()));
         }
-        let previous = if append {
-            read_manifest_list(&manifest_list, scanned)?
+        let data = if row_count > 0 {
+            let data = unload::encode_iceberg(&result, &fields)
+                .map_err(|reason| WorkerFailure::failed(reason, scanned))?;
+            Some(EncodedRows {
+                data: Bytes::from(data),
+                count: row_count as u64,
+            })
         } else {
-            Vec::new()
+            None
         };
-        let data = unload::encode_iceberg(&result, &fields)
-            .map(Bytes::from)
-            .map_err(|reason| WorkerFailure::failed(reason, scanned))?;
-        Ok((data, previous))
+        let deletes = if removed.is_empty() {
+            None
+        } else {
+            let count = removed.len() as u64;
+            let data = position::encode(removed, scanned)?;
+            Some(EncodedRows { data, count })
+        };
+        let additional = usize::from(data.is_some()) + usize::from(deletes.is_some());
+        let previous = read_manifest_list(&manifest_list, additional, scanned)?;
+        if deletes.is_some()
+            && previous
+                .iter()
+                .any(|file| file.partition_spec_id != partition_spec_id)
+        {
+            return Err(WorkerFailure::failed(
+                "Existing Iceberg data uses a different partition specification",
+                scanned,
+            ));
+        }
+        Ok((SnapshotRows { data, deletes }, previous))
     })
     .await
     .map_err(|_| WorkerFailure::failed("Iceberg Parquet writer failed", scanned))??;
@@ -159,9 +239,8 @@ pub(super) async fn prepare(
         previous,
         locations,
         token,
-        row_count,
         operation,
-        data,
+        rows,
         scanned,
     )
     .await?;
@@ -260,6 +339,8 @@ fn validate_metadata_location(
 struct ObjectLocations {
     data: S3Location,
     manifest: S3Location,
+    deletes: S3Location,
+    delete_manifest: S3Location,
     list: S3Location,
     metadata: S3Location,
 }
@@ -287,25 +368,32 @@ impl ObjectLocations {
         Ok(Self {
             data: location(format!("data/{token}.parquet"))?,
             manifest: location(format!("metadata/{token}-m0.avro"))?,
+            deletes: location(format!("data/{token}-pos-delete.parquet"))?,
+            delete_manifest: location(format!("metadata/{token}-m1.avro"))?,
             list: location(format!("metadata/snap-{token}.avro"))?,
             metadata: location(format!("metadata/{token}.metadata.json"))?,
         })
     }
 }
 
-fn read_manifest_list(bytes: &[u8], scanned: u64) -> Result<Vec<ManifestFile>, WorkerFailure> {
+fn read_manifest_list(
+    bytes: &[u8],
+    additional_manifests: usize,
+    scanned: u64,
+) -> Result<Vec<ManifestFile>, WorkerFailure> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
     let invalid = || WorkerFailure::failed("Iceberg manifest list is invalid", scanned);
     // The Iceberg parser collects the whole manifest list. Bound its input's
-    // record count first, while reserving room for the new append manifest.
+    // record count first, while reserving room for the new manifests.
     let reader = AvroReader::new(bytes).map_err(|_| invalid())?;
-    for (index, record) in reader.take(MAX_WRITE_MANIFESTS).enumerate() {
+    let limit = MAX_WRITE_MANIFESTS.saturating_sub(additional_manifests);
+    for (index, record) in reader.take(limit + 1).enumerate() {
         record.map_err(|_| invalid())?;
-        if index + 1 == MAX_WRITE_MANIFESTS {
+        if index == limit {
             return Err(WorkerFailure::failed(
-                "Iceberg snapshot exceeds the local manifest limit for inserts",
+                "Iceberg snapshot exceeds the local manifest limit for mutations",
                 scanned,
             ));
         }
@@ -324,11 +412,10 @@ async fn write_objects(
     mut manifests: Vec<ManifestFile>,
     paths: ObjectLocations,
     token: Uuid,
-    row_count: u64,
     operation: Operation,
-    data: Bytes,
+    rows: SnapshotRows,
     scanned: u64,
-) -> Result<[S3Object; 4], WorkerFailure> {
+) -> Result<Vec<S3Object>, WorkerFailure> {
     let failure = || WorkerFailure::failed("Could not build Iceberg mutation snapshot", scanned);
     let snapshot_id = i64::try_from(token.as_u128() & i64::MAX as u128).map_err(|_| failure())?;
     if metadata.snapshot_by_id(snapshot_id).is_some() {
@@ -338,35 +425,75 @@ async fn write_objects(
         .last_sequence_number()
         .checked_add(1)
         .ok_or_else(failure)?;
-    let file = DataFileBuilder::default()
-        .content(DataContentType::Data)
-        .file_path(paths.data.uri())
-        .file_format(DataFileFormat::Parquet)
-        .partition(Struct::empty())
-        .partition_spec_id(metadata.default_partition_spec_id())
-        .record_count(row_count)
-        .file_size_in_bytes(data.len() as u64)
-        .build()
-        .map_err(|_| failure())?;
     let io = FileIO::new_with_memory();
-    let manifest_uri = format!("memory:///{token}-manifest.avro");
     let list_uri = format!("memory:///{token}-list.avro");
-    let mut manifest_writer = ManifestWriterBuilder::new(
-        io.new_output(&manifest_uri).map_err(|_| failure())?,
-        Some(snapshot_id),
-        metadata.current_schema().clone(),
-        metadata.default_partition_spec().as_ref().clone(),
-    )
-    .build_v2_data();
-    manifest_writer
-        .add_file(file, sequence)
-        .map_err(|_| failure())?;
-    let mut manifest = manifest_writer
-        .write_manifest_file()
-        .await
-        .map_err(|_| failure())?;
-    manifest.manifest_path = paths.manifest.uri();
-    manifests.push(manifest);
+    let data_count = rows.data.as_ref().map_or(0, |rows| rows.count);
+    let delete_count = rows.deletes.as_ref().map_or(0, |rows| rows.count);
+    let mut added_bytes = 0;
+    let mut objects = Vec::with_capacity(6);
+    for (content, rows, data_path, manifest_path, number) in [
+        (
+            DataContentType::Data,
+            rows.data,
+            paths.data,
+            paths.manifest,
+            0,
+        ),
+        (
+            DataContentType::PositionDeletes,
+            rows.deletes,
+            paths.deletes,
+            paths.delete_manifest,
+            1,
+        ),
+    ] {
+        let Some(rows) = rows else {
+            continue;
+        };
+        added_bytes += rows.data.len();
+        let file = DataFileBuilder::default()
+            .content(content)
+            .file_path(data_path.uri())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::empty())
+            .partition_spec_id(metadata.default_partition_spec_id())
+            .record_count(rows.count)
+            .file_size_in_bytes(rows.data.len() as u64)
+            .build()
+            .map_err(|_| failure())?;
+        let manifest_uri = format!("memory:///{token}-manifest-{number}.avro");
+        let writer = ManifestWriterBuilder::new(
+            io.new_output(&manifest_uri).map_err(|_| failure())?,
+            Some(snapshot_id),
+            metadata.current_schema().clone(),
+            metadata.default_partition_spec().as_ref().clone(),
+        );
+        let mut writer = if content == DataContentType::Data {
+            writer.build_v2_data()
+        } else {
+            writer.build_v2_deletes()
+        };
+        writer.add_file(file, sequence).map_err(|_| failure())?;
+        let mut manifest = writer.write_manifest_file().await.map_err(|_| failure())?;
+        manifest.manifest_path = manifest_path.uri();
+        manifests.push(manifest);
+        let manifest = io
+            .new_input(&manifest_uri)
+            .map_err(|_| failure())?
+            .read()
+            .await
+            .map_err(|_| failure())?;
+        objects.extend([
+            S3Object {
+                location: data_path,
+                body: rows.data,
+            },
+            S3Object {
+                location: manifest_path,
+                body: manifest,
+            },
+        ]);
+    }
     let mut list_writer = ManifestListWriter::v2(
         io.new_output(&list_uri)
             .map_err(|_| failure())?
@@ -394,9 +521,21 @@ async fn write_objects(
         .with_summary(Summary {
             operation,
             additional_properties: std::collections::HashMap::from([
-                ("added-data-files".into(), "1".into()),
-                ("added-records".into(), row_count.to_string()),
-                ("added-files-size".into(), data.len().to_string()),
+                (
+                    "added-data-files".into(),
+                    usize::from(data_count > 0).to_string(),
+                ),
+                (
+                    "added-delete-files".into(),
+                    usize::from(delete_count > 0).to_string(),
+                ),
+                (
+                    "added-position-delete-files".into(),
+                    usize::from(delete_count > 0).to_string(),
+                ),
+                ("added-records".into(), data_count.to_string()),
+                ("added-position-deletes".into(), delete_count.to_string()),
+                ("added-files-size".into(), added_bytes.to_string()),
             ]),
         })
         .build();
@@ -407,12 +546,6 @@ async fn write_objects(
         .build()
         .map_err(|_| failure())?
         .metadata;
-    let manifest = io
-        .new_input(&manifest_uri)
-        .map_err(|_| failure())?
-        .read()
-        .await
-        .map_err(|_| failure())?;
     let list = io
         .new_input(&list_uri)
         .map_err(|_| failure())?
@@ -420,15 +553,7 @@ async fn write_objects(
         .await
         .map_err(|_| failure())?;
     let metadata = Bytes::from(serde_json::to_vec(&metadata).map_err(|_| failure())?);
-    let objects = [
-        S3Object {
-            location: paths.data,
-            body: data,
-        },
-        S3Object {
-            location: paths.manifest,
-            body: manifest,
-        },
+    objects.extend([
         S3Object {
             location: paths.list,
             body: list,
@@ -437,7 +562,7 @@ async fn write_objects(
             location: paths.metadata,
             body: metadata,
         },
-    ];
+    ]);
     if objects
         .iter()
         .any(|object| object.body.len() > MAX_RESULT_BYTES)
@@ -467,6 +592,14 @@ impl PreparedMutation {
     ) -> Result<(), WorkerFailure> {
         let Some(publication) = self.publication else {
             return Ok(());
+        };
+        let query_id = {
+            let query = access.record.lock().map_err(|_| {
+                WorkerFailure::failed("Athena query state is unavailable", self.scanned)
+            })?;
+            HeaderValue::from_str(&query.id).map_err(|_| {
+                WorkerFailure::failed("Athena query identifier is invalid", self.scanned)
+            })?
         };
         for object in &publication.objects {
             let S3Location { bucket, key } = &object.location;
@@ -502,6 +635,7 @@ impl PreparedMutation {
             crate::glue::ICEBERG_COMMIT_HEADER,
             HeaderValue::from_static("1"),
         );
+        glue_headers.insert(crate::glue::ICEBERG_QUERY_HEADER, query_id);
         let response = match glue_json_response(
             access.registry,
             access.scope,
@@ -588,7 +722,7 @@ mod tests {
         }
         let bytes = writer.into_inner().unwrap();
         assert!(matches!(
-            read_manifest_list(&bytes, 0),
+            read_manifest_list(&bytes, 1, 0),
             Err(WorkerFailure::Failed { reason, .. }) if reason.contains("manifest limit")
         ));
     }
@@ -619,41 +753,71 @@ mod tests {
         .metadata;
         let root = parse_s3_location(root).unwrap();
         let mut first_snapshot = None;
-        for (value, operation) in [(7, Operation::Append), (8, Operation::Overwrite)] {
-            let result = QueryResult::count("source_id".into(), value);
-            let columns = insert_columns(metadata.current_schema(), &result, 0).unwrap();
-            let data = Bytes::from(unload::encode_iceberg(&result, &columns).unwrap());
-            let reader = SerializedFileReader::new(data.clone()).unwrap();
-            let field = &reader.metadata().file_metadata().schema().get_fields()[0];
-            assert_eq!(field.name(), "identity");
-            // The Iceberg creation builder may renumber schema fields.
-            assert_eq!(
-                field.get_basic_info().id(),
-                metadata.current_schema().as_struct().fields()[0].id
-            );
+        let mut prior_list = Bytes::new();
+        let mut old_file: Option<String> = None;
+        for (value, operation) in [
+            (Some(7), Operation::Append),
+            (Some(8), Operation::Overwrite),
+            (None, Operation::Delete),
+            (Some(9), Operation::Append),
+        ] {
+            let data = if let Some(value) = value {
+                let result = QueryResult::count("source_id".into(), value);
+                let columns = insert_columns(metadata.current_schema(), &result, 0).unwrap();
+                let data = Bytes::from(unload::encode_iceberg(&result, &columns).unwrap());
+                let reader = SerializedFileReader::new(data.clone()).unwrap();
+                let field = &reader.metadata().file_metadata().schema().get_fields()[0];
+                assert_eq!(field.name(), "identity");
+                // The Iceberg creation builder may renumber schema fields.
+                assert_eq!(
+                    field.get_basic_info().id(),
+                    metadata.current_schema().as_struct().fields()[0].id
+                );
+                Some(EncodedRows { data, count: 1 })
+            } else {
+                None
+            };
             let token = Uuid::new_v4();
             let paths = ObjectLocations::new(&root, token, 0).unwrap();
+            let deletes = if operation == Operation::Append {
+                None
+            } else {
+                let file = old_file.take().unwrap();
+                let data = position::encode(vec![PositionDelete { file, row: 0 }], 0).unwrap();
+                Some(EncodedRows { data, count: 1 })
+            };
+            old_file = data.as_ref().map(|_| paths.data.uri());
+            let additional = usize::from(data.is_some()) + usize::from(deletes.is_some());
+            let previous = read_manifest_list(&prior_list, additional, 0).unwrap();
+            let manifest_count = previous.len() + additional;
             let objects = write_objects(
                 metadata,
                 &uri,
-                Vec::new(),
+                previous,
                 paths,
                 token,
-                1,
                 operation.clone(),
-                data,
+                SnapshotRows { data, deletes },
                 0,
             )
             .await
             .unwrap();
-            metadata = serde_json::from_slice(&objects[3].body).unwrap();
-            uri = objects[3].location.uri();
+            assert_eq!(objects.len(), additional * 2 + 2);
+            let metadata_object = objects.last().unwrap();
+            metadata = serde_json::from_slice(&metadata_object.body).unwrap();
+            uri = metadata_object.location.uri();
             let current = metadata.current_snapshot().unwrap();
             assert_eq!(current.summary().operation, operation);
-            assert_eq!(count_manifest_list(&objects[2].body, 0).unwrap(), 1);
+            let manifest_list = &objects[objects.len() - 2].body;
+            assert!(!manifest_list.is_empty());
+            assert_eq!(
+                read_manifest_list(manifest_list, 0, 0).unwrap().len(),
+                manifest_count
+            );
             assert_eq!(current.parent_snapshot_id(), first_snapshot);
             first_snapshot = Some(current.snapshot_id());
+            prior_list = manifest_list.clone();
         }
-        assert_eq!(metadata.snapshots().len(), 2);
+        assert_eq!(metadata.snapshots().len(), 4);
     }
 }

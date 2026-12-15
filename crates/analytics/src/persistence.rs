@@ -4,7 +4,7 @@ mod athena;
 use std::sync::Arc;
 
 use locallycloud_state::{StateCipher, StateDb};
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::state::{AnalyticsState, DatabaseRecord, Scope, TableRecord};
 
@@ -38,7 +38,14 @@ impl Persistence {
                 PRIMARY KEY(account,region,id)
             );
             CREATE INDEX IF NOT EXISTS athena_queries_workgroup
-                ON athena_queries(account,region,workgroup);",
+                ON athena_queries(account,region,workgroup);
+            CREATE TABLE IF NOT EXISTS athena_iceberg_commits (
+                account TEXT NOT NULL, region TEXT NOT NULL, query_id TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                PRIMARY KEY(account,region,query_id),
+                FOREIGN KEY(account,region,query_id)
+                    REFERENCES athena_queries(account,region,id) ON DELETE CASCADE
+            );",
         )?;
         Ok(Self { database, cipher })
     }
@@ -179,6 +186,66 @@ impl Persistence {
         database: &str,
         record: &TableRecord,
     ) -> Result<(), PersistError> {
+        self.write_table(&self.database.connection()?, scope, database, record)
+    }
+
+    pub(crate) fn commit_iceberg_table(
+        &self,
+        scope: &Scope,
+        database: &str,
+        record: &TableRecord,
+        query_id: &str,
+        metadata: &str,
+    ) -> Result<(), PersistError> {
+        let payload = self.cipher.seal(
+            &iceberg_commit_context(scope, query_id, database, &record.input.name),
+            metadata.as_bytes(),
+        )?;
+        let mut connection = self.database.connection()?;
+        let transaction = connection.transaction()?;
+        self.write_table(&transaction, scope, database, record)?;
+        transaction.execute(
+            "INSERT INTO athena_iceberg_commits(account,region,query_id,payload) VALUES (?1,?2,?3,?4)",
+            params![scope.account_id(), scope.region(), query_id, payload],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn has_iceberg_commit(
+        &self,
+        scope: &Scope,
+        query_id: &str,
+        database: &str,
+        table: &str,
+        metadata: &str,
+    ) -> Result<bool, PersistError> {
+        let payload: Option<Vec<u8>> = self
+            .database
+            .connection()?
+            .query_row(
+                "SELECT payload FROM athena_iceberg_commits WHERE account=?1 AND region=?2 AND query_id=?3",
+                params![scope.account_id(), scope.region(), query_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(false);
+        };
+        let committed = self.cipher.open(
+            &iceberg_commit_context(scope, query_id, database, table),
+            &payload,
+        )?;
+        Ok(committed.as_slice() == metadata.as_bytes())
+    }
+
+    fn write_table(
+        &self,
+        connection: &Connection,
+        scope: &Scope,
+        database: &str,
+        record: &TableRecord,
+    ) -> Result<(), PersistError> {
         let name = &record.input.name;
         let payload = self.cipher.seal(
             &[
@@ -191,7 +258,7 @@ impl Persistence {
             ],
             &serde_json::to_vec(record)?,
         )?;
-        self.database.connection()?.execute(
+        connection.execute(
             "INSERT INTO glue_tables(account,region,database_name,name,version,payload)
              VALUES (?1,?2,?3,?4,1,?5)
              ON CONFLICT(account,region,database_name,name) DO UPDATE SET payload=excluded.payload",
@@ -220,6 +287,23 @@ impl Persistence {
         )?;
         check_deleted(changed)
     }
+}
+
+fn iceberg_commit_context<'a>(
+    scope: &'a Scope,
+    query_id: &'a str,
+    database: &'a str,
+    table: &'a str,
+) -> [&'a str; 7] {
+    [
+        "athena",
+        scope.account_id(),
+        scope.region(),
+        "iceberg-commit",
+        query_id,
+        database,
+        table,
+    ]
 }
 
 fn check_deleted(changed: usize) -> Result<(), PersistError> {

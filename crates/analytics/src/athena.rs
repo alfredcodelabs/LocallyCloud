@@ -179,6 +179,8 @@ struct IcebergPublication {
     metadata_location: String,
     updated: u64,
     scanned: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    receipt_required: bool,
 }
 
 impl QueryMutation {
@@ -1596,7 +1598,7 @@ async fn execute_query(
         Some(query) => unload::execute(query, access(), spec, engine).await?,
         None if matches!(
             sql::statement_keyword(&spec.query_string).as_str(),
-            "INSERT" | "UPDATE" | "MERGE"
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE"
         ) =>
         {
             let engine = engine.ok_or_else(|| {
@@ -1665,6 +1667,7 @@ async fn execute_query(
                 metadata_location: metadata_location.to_owned(),
                 updated: modified_rows,
                 scanned,
+                receipt_required: true,
             });
         let publishing = commit_query_async(
             record,

@@ -24,6 +24,7 @@ use crate::state::{
 
 pub(crate) const TARGET_PREFIX: &str = "AWSGlue";
 pub(crate) const ICEBERG_COMMIT_HEADER: &str = "x-locallycloud-iceberg-commit";
+pub(crate) const ICEBERG_QUERY_HEADER: &str = "x-locallycloud-iceberg-query";
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const MAX_PAGE_SIZE: i64 = 100;
 const MAX_PAGE_TOKEN_BYTES: usize = 4096;
@@ -482,6 +483,16 @@ impl GlueHandler {
         }
         let expected_metadata =
             iceberg_commit_predecessor(request, &input.table_input, input.version_id.as_deref())?;
+        let query_commit = expected_metadata
+            .and_then(|_| request.headers.get(ICEBERG_QUERY_HEADER))
+            .map(|value| {
+                let id = value.to_str().map_err(|_| AnalyticsError::InvalidInput)?;
+                if uuid::Uuid::parse_str(id).is_err() {
+                    return Err(AnalyticsError::InvalidInput);
+                }
+                Ok(id)
+            })
+            .transpose()?;
         validate_catalog_id(input.catalog_id.as_deref(), &request.account_id)?;
         self.authorize_path(
             request,
@@ -525,9 +536,23 @@ impl GlueHandler {
             partitions: table.partitions.clone(),
         };
         if let Some(persistence) = &self.state.persistence {
-            persistence
-                .save_table(&scope, &input.database_name, &candidate)
-                .map_err(|_| AnalyticsError::Internal)?;
+            match query_commit {
+                Some(id) => {
+                    let metadata = iceberg_metadata(&candidate.input)
+                        .and_then(|parameters| parameters["metadata_location"].as_str())
+                        .filter(|uri| is_s3_object_uri(uri))
+                        .ok_or(AnalyticsError::InvalidInput)?;
+                    persistence.commit_iceberg_table(
+                        &scope,
+                        &input.database_name,
+                        &candidate,
+                        id,
+                        metadata,
+                    )
+                }
+                None => persistence.save_table(&scope, &input.database_name, &candidate),
+            }
+            .map_err(|_| AnalyticsError::Internal)?;
         }
         *table = candidate;
         Ok(json!({}))

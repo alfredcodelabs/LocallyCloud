@@ -354,7 +354,7 @@ async fn restart_marks_unfinished_jobs_failed_and_keeps_cancellation() {
 }
 
 #[tokio::test]
-async fn restart_recovers_iceberg_result_only_when_catalog_published_its_pointer() {
+async fn restart_recovers_iceberg_receipt_after_catalog_advances_and_preserves_legacy_history() {
     use crate::state::{DatabaseInput, DatabaseRecord, TableInput, TableRecord};
 
     let (root, db) = fixture().await;
@@ -363,10 +363,14 @@ async fn restart_recovers_iceberg_result_only_when_catalog_published_its_pointer
     let scope = Scope::new(OWNER, REGION);
     let confirmed = seed_active(handler.clone(), scope.clone(), QueryState::Running).await;
     let interrupted = seed_active(handler.clone(), scope.clone(), QueryState::Running).await;
+    let legacy = seed_active(handler.clone(), scope.clone(), QueryState::Running).await;
     let actual = "s3://catalog/entries/metadata/published.json";
-    for (id, pointer) in [
-        (&confirmed, actual),
-        (&interrupted, "s3://catalog/entries/metadata/staged.json"),
+    let advanced = "s3://catalog/entries/metadata/advanced.json";
+    let rolled_back = "s3://catalog/entries/metadata/rolled-back.json";
+    for (id, pointer, receipt_required) in [
+        (&confirmed, actual, true),
+        (&interrupted, advanced, true),
+        (&legacy, advanced, false),
     ] {
         let record = handler.query(OWNER, REGION, id).unwrap();
         assert!(commit_query_async(
@@ -380,6 +384,7 @@ async fn restart_recovers_iceberg_result_only_when_catalog_published_its_pointer
                     metadata_location: pointer.into(),
                     updated: 4,
                     scanned: 256,
+                    receipt_required,
                 }));
             }
         )
@@ -405,6 +410,7 @@ async fn restart_recovers_iceberg_result_only_when_catalog_published_its_pointer
         QueryState::Running
     );
     let persistence = handler.state.persistence.as_ref().unwrap().clone();
+    let committed_query = confirmed.clone();
     tokio::task::spawn_blocking(move || {
         let now = now_epoch().unwrap();
         persistence
@@ -421,30 +427,58 @@ async fn restart_recovers_iceberg_result_only_when_catalog_published_its_pointer
                 },
             )
             .unwrap();
+        let table = |location, previous, version_id| TableRecord {
+            input: TableInput {
+                name: "entries".into(),
+                fields: [(
+                    "Parameters".into(),
+                    json!({
+                        "metadata_location": location, "previous_metadata_location": previous
+                    }),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            create_time: now,
+            update_time: now,
+            version_id,
+            partitions: Vec::new(),
+        };
         persistence
-            .save_table(
+            .commit_iceberg_table(
                 &scope,
                 "lake",
-                &TableRecord {
-                    input: TableInput {
-                        name: "entries".into(),
-                        fields: [("Parameters".into(), json!({"metadata_location": actual}))]
-                            .into_iter()
-                            .collect(),
-                    },
-                    create_time: now,
-                    update_time: now,
-                    version_id: 2,
-                    partitions: Vec::new(),
-                },
+                &table(actual, None, 2),
+                &committed_query,
+                actual,
             )
             .unwrap();
+        let middle = "s3://catalog/entries/metadata/middle.json";
+        persistence
+            .save_table(&scope, "lake", &table(middle, Some(actual), 3))
+            .unwrap();
+        persistence
+            .save_table(&scope, "lake", &table(advanced, Some(middle), 4))
+            .unwrap();
+        assert!(persistence
+            .commit_iceberg_table(
+                &scope,
+                "lake",
+                &table(rolled_back, Some(advanced), 5),
+                &Uuid::new_v4().to_string(),
+                rolled_back,
+            )
+            .is_err());
     })
     .await
     .unwrap();
     drop(handler);
     drop(registry);
     let (registry, handler) = restore(db.clone()).await;
+    assert!(!handler
+        .state
+        .iceberg_publication_visible(&Scope::new(OWNER, REGION), "lake", "entries", rolled_back,)
+        .unwrap());
     let results = call(
         &handler,
         OWNER,
@@ -455,12 +489,38 @@ async fn restart_recovers_iceberg_result_only_when_catalog_published_its_pointer
     .await
     .unwrap();
     assert_eq!(results["UpdateCount"], 4);
+    assert_eq!(
+        completed(&handler, &legacy).await["QueryExecution"]["Status"]["State"],
+        "SUCCEEDED"
+    );
     let status = completed(&handler, &interrupted).await;
     assert_eq!(status["QueryExecution"]["Status"]["State"], "FAILED");
     assert!(status["QueryExecution"]["Status"]["StateChangeReason"]
         .as_str()
         .unwrap()
         .contains("could be confirmed"));
+    call(
+        &handler,
+        OWNER,
+        REGION,
+        "DeleteWorkGroup",
+        json!({"WorkGroup":GROUP,"RecursiveDeleteOption":true}),
+    )
+    .await
+    .unwrap();
+    let state_for_check = db.clone();
+    let receipts = tokio::task::spawn_blocking(move || {
+        state_for_check
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM athena_iceberg_commits", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipts, 0);
     drop(handler);
     drop(registry);
     drop(db);

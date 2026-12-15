@@ -266,14 +266,12 @@ async fn duckdb_reads_position_deletes_from_authorized_iceberg_mirror() {
     .is_success());
     super::super::tests::seed_glue_catalog(&registry, &scope).await;
     seed_snapshot(&weak, &scope).await;
-    let handler = AthenaHandler::with_query_engine(
-        weak,
-        Some(Arc::new(DuckDbEngine::new(
-            executable.into(),
-            extensions.into(),
-            work.clone(),
-        ))),
-    );
+    let engine = Arc::new(DuckDbEngine::new(
+        executable.into(),
+        extensions.into(),
+        work.clone(),
+    ));
+    let handler = AthenaHandler::with_query_engine(weak.clone(), Some(engine.clone()));
     let request = ServiceRequest {
         method: Method::POST,
         uri: "/".parse().unwrap(),
@@ -283,6 +281,7 @@ async fn duckdb_reads_position_deletes_from_authorized_iceberg_mirror() {
         account_id: scope.account_id().into(),
         request_id: "position-delete-query".into(),
     };
+    let mut last_record = None;
     for (query, column, expected) in [
         (
             "SELECT count(*) AS live FROM analytics_db.position_events",
@@ -350,6 +349,57 @@ async fn duckdb_reads_position_deletes_from_authorized_iceberg_mirror() {
             values,
             std::iter::once(column).chain(expected).collect::<Vec<_>>()
         );
+        last_record = Some(record);
     }
+    let record = last_record.unwrap();
+    record.lock().unwrap().state = QueryState::Running;
+    let access = || QueryAccess {
+        registry: &weak,
+        scope: &scope,
+        caller: None,
+        record: &record,
+    };
+    let metadata = format!("s3://analytics-data/{METADATA}");
+    let target = MutationTarget {
+        database: "analytics_db",
+        table: "position_events",
+        relation: "lc_target",
+        file_column: "lc_file",
+        row_column: "lc_pos",
+        expected_metadata: &metadata,
+        allow_values: true,
+    };
+    // The regular source view for a self-merge keeps its original schema.
+    let query = concat!(
+        "SELECT src.*, t.lc_file, t.lc_pos FROM lc_target AS t ",
+        "JOIN analytics_db.position_events AS src ON t.id = src.id WHERE t.id = 30",
+    );
+    let (result, _) = engine
+        .query_mutation(access(), query, None, target)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            vec![
+                Some("id".into()),
+                Some("lc_file".into()),
+                Some("lc_pos".into())
+            ],
+            vec![
+                Some("30".into()),
+                Some(format!("s3://analytics-data/{FIRST_FILE}")),
+                Some("2".into())
+            ],
+        ],
+    );
+    let stale_target = MutationTarget {
+        expected_metadata: "s3://analytics-data/events/metadata/stale.metadata.json",
+        ..target
+    };
+    assert!(matches!(
+        engine.query_mutation(access(), query, None, stale_target).await,
+        Err(WorkerFailure::Failed { reason, .. }) if reason.contains("target changed")
+    ));
     tokio::fs::remove_dir_all(work).await.unwrap();
 }

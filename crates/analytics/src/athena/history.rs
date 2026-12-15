@@ -46,15 +46,21 @@ impl QueryHistory {
             if record.state.is_active() {
                 record.completion_time = Some(now_epoch().map_err(|_| invalid_state())?);
                 let publication = record.mutation.intent().cloned();
-                let confirmed = if let Some(intent) = &publication {
-                    state.iceberg_publication_visible(
+                let confirmed = match &publication {
+                    Some(intent) if intent.receipt_required => persistence.has_iceberg_commit(
+                        &scope,
+                        &id,
+                        &intent.database,
+                        &intent.table,
+                        &intent.metadata_location,
+                    )?,
+                    Some(intent) => state.iceberg_publication_visible(
                         &scope,
                         &intent.database,
                         &intent.table,
                         &intent.metadata_location,
-                    )?
-                } else {
-                    false
+                    )?,
+                    None => false,
                 };
                 if let Some(intent) = publication.filter(|_| confirmed) {
                     record.state = QueryState::Succeeded;
