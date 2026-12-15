@@ -19,6 +19,20 @@ const RULES: &[Rule] = &[
         create_only: &[("/AppId", None), ("/BranchName", None)],
     },
     Rule {
+        resource_type: super::amplifygen3::APP,
+        name: Some("/AppName"),
+        create_only: &[
+            ("/AppName", None),
+            ("/SourceConfig/GitHubSource/ProductionBranch", None),
+            ("/SourceConfig/GitLabSource/ProductionBranch", None),
+        ],
+    },
+    Rule {
+        resource_type: super::amplifygen3::ENVIRONMENT,
+        name: None,
+        create_only: &[("/AppName", None), ("/EnvironmentName", None)],
+    },
+    Rule {
         resource_type: "AWS::Lambda::Function",
         name: Some("/FunctionName"),
         create_only: &[("/FunctionName", None), ("/PackageType", Some("Zip"))],
@@ -305,19 +319,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn amplify_branch_replacement_matches_the_public_schema() {
-        let schema: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/aws-amplify-branch-identifiers.json"
-        ))
-        .unwrap();
-        let kind = schema["typeName"].as_str().unwrap();
-        let properties: Vec<_> = rule(kind)
-            .unwrap()
-            .create_only
-            .iter()
-            .map(|(pointer, _)| format!("/properties{pointer}"))
-            .collect();
-        assert_eq!(json!(properties), schema["createOnlyProperties"]);
-        assert!(defers_replacement(kind));
+    fn amplify_replacements_match_the_public_schemas() {
+        for fixture in [
+            include_str!("../../tests/fixtures/aws-amplify-branch-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplifygen3-app-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplifygen3-environment-identifiers.json"),
+        ] {
+            let schema: Value = serde_json::from_str(fixture).unwrap();
+            let kind = schema["typeName"].as_str().unwrap();
+            let properties: Vec<_> = rule(kind)
+                .unwrap()
+                .create_only
+                .iter()
+                .map(|(pointer, _)| format!("/properties{pointer}"))
+                .collect();
+            assert_eq!(json!(properties), schema["createOnlyProperties"]);
+            assert!(defers_replacement(kind));
+        }
     }
 }

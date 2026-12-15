@@ -123,6 +123,10 @@ pub(super) fn render_template_summary(template: &Template, include_types: bool) 
 fn resource_identifiers(kind: &str) -> &'static [&'static str] {
     match kind {
         crate::provision::amplify::APP | crate::provision::amplify::BRANCH => &["Arn"],
+        crate::provision::amplifygen3::APP => &["AppArn", "AppName"],
+        crate::provision::amplifygen3::ENVIRONMENT => {
+            &["EnvironmentArn", "AppName,EnvironmentName"]
+        }
         "AWS::CloudWatch::Alarm" => &["AlarmName"],
         "AWS::KMS::Alias" => &["AliasName"],
         "AWS::ApiGatewayV2::Api" => &["ApiId"],
@@ -235,7 +239,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 12, // Additional resource identifiers have public schema coverage below.
+            expected.len() + 14, // Additional resource identifiers have public schema coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -264,6 +268,8 @@ mod tests {
         for fixture in [
             include_str!("../../tests/fixtures/aws-amplify-app-identifiers.json"),
             include_str!("../../tests/fixtures/aws-amplify-branch-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplifygen3-app-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplifygen3-environment-identifiers.json"),
             include_str!("../../tests/fixtures/aws-sns-topicpolicy-identifiers.json"),
             include_str!("../../tests/fixtures/aws-logs-subscriptionfilter-identifiers.json"),
             include_str!("../../tests/fixtures/aws-events-endpoint-identifiers.json"),
@@ -274,27 +280,41 @@ mod tests {
         ] {
             let schema: Value = serde_json::from_str(fixture).unwrap();
             let kind = schema["typeName"].as_str().unwrap();
-            let mut fields = schema["primaryIdentifier"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|field| {
-                    field
-                        .as_str()
+            let identifiers: Vec<_> = std::iter::once(&schema["primaryIdentifier"])
+                .chain(
+                    schema["additionalIdentifiers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(|group| {
+                    let mut fields: Vec<_> = group
+                        .as_array()
                         .unwrap()
-                        .strip_prefix("/properties/")
-                        .unwrap()
+                        .iter()
+                        .map(|field| {
+                            field
+                                .as_str()
+                                .unwrap()
+                                .strip_prefix("/properties/")
+                                .unwrap()
+                        })
+                        .collect();
+                    fields.sort_unstable();
+                    fields.join(",")
                 })
-                .collect::<Vec<_>>();
-            fields.sort_unstable();
-            let identifiers = fields.join(",");
-            assert_eq!(resource_identifiers(kind), &[identifiers.as_str()]);
+                .collect();
+            assert_eq!(resource_identifiers(kind), identifiers);
             let template = Template::parse(
                 &serde_json::json!({"Resources":{"Resource":{"Type":kind}}}).to_string(),
             )
             .unwrap();
+            let members: String = identifiers
+                .iter()
+                .map(|identifier| text_el("member", identifier))
+                .collect();
             assert!(render_template_summary(&template, true).contains(&format!(
-                "<ResourceIdentifiers><member>{identifiers}</member></ResourceIdentifiers>"
+                "<ResourceIdentifiers>{members}</ResourceIdentifiers>"
             )));
         }
     }

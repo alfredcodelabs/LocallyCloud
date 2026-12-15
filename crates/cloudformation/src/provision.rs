@@ -24,6 +24,7 @@ use crate::error::CfnError;
 use crate::template::{ResolvedResource, ResourcePolicy};
 
 pub(crate) mod amplify;
+pub(crate) mod amplifygen3;
 mod authorizer;
 mod custom_domains;
 mod custom_resources;
@@ -81,6 +82,8 @@ enum GlobalTableChange {
 pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     amplify::APP,
     amplify::BRANCH,
+    amplifygen3::APP,
+    amplifygen3::ENVIRONMENT,
     "AWS::EC2::SecurityGroupIngress",
     "AWS::EC2::SecurityGroupEgress",
     "AWS::ECS::Cluster",
@@ -430,6 +433,14 @@ impl Provisioner {
                 self.create_amplify(logical_id, amplify::Resource::Branch, properties)
                     .await
             }
+            amplifygen3::APP => {
+                self.create_amplifygen3(logical_id, amplifygen3::Resource::App, properties)
+                    .await
+            }
+            amplifygen3::ENVIRONMENT => {
+                self.create_amplifygen3(logical_id, amplifygen3::Resource::Environment, properties)
+                    .await
+            }
             other => Err(CfnError::ResourceFailed(format!(
                 "resource type {other} is not supported"
             ))),
@@ -484,6 +495,26 @@ impl Provisioner {
                     previous_properties,
                     properties,
                     replacement,
+                )
+                .await
+            }
+            amplifygen3::APP => {
+                self.update_amplifygen3(
+                    logical_id,
+                    amplifygen3::Resource::App,
+                    current,
+                    previous_properties,
+                    properties,
+                )
+                .await
+            }
+            amplifygen3::ENVIRONMENT => {
+                self.update_amplifygen3(
+                    logical_id,
+                    amplifygen3::Resource::Environment,
+                    current,
+                    previous_properties,
+                    properties,
                 )
                 .await
             }
@@ -1214,6 +1245,14 @@ impl Provisioner {
             }
             amplify::BRANCH => {
                 self.delete_amplify(amplify::Resource::Branch, physical_id)
+                    .await
+            }
+            amplifygen3::APP => {
+                self.delete_amplifygen3(amplifygen3::Resource::App, physical_id)
+                    .await
+            }
+            amplifygen3::ENVIRONMENT => {
+                self.delete_amplifygen3(amplifygen3::Resource::Environment, physical_id)
                     .await
             }
             other => Err(CfnError::ResourceFailed(format!(

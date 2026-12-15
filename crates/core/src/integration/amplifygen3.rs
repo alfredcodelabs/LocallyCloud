@@ -5,6 +5,13 @@ pub const SERVICE_PRINCIPAL: &str = "amplifygen3.amazonaws.com";
 pub const MAX_NAME: usize = 40;
 pub const APP_PREFIX: &str = "app/";
 pub const ENVIRONMENT_SEPARATOR: &str = "/environment/";
+pub const PRODUCTION_ENVIRONMENT: &str = "production";
+pub const PREVIEW_ENVIRONMENT: &str = "preview";
+pub const DEFAULT_PERMISSION_MODE: &str = "SCOPED";
+pub const FULL_PERMISSION_MODE: &str = "FULL";
+pub const DEFAULT_INSTALL_COMMAND: &str = "npm ci";
+pub const DEFAULT_BUILD_COMMAND: &str = "npm run build";
+pub const DEFAULT_OUTPUT_DIRECTORY: &str = ".amplify-hosting";
 
 pub fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();

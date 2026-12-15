@@ -201,7 +201,10 @@ fn denied(id: &str, action: UpdateKind) -> CfnError {
 pub(super) fn update_kind(kind: &str, previous: &Value, next: &Value) -> UpdateKind {
     if matches!(
         kind,
-        "AWS::Logs::SubscriptionFilter" | crate::provision::amplify::BRANCH
+        "AWS::Logs::SubscriptionFilter"
+            | crate::provision::amplify::BRANCH
+            | crate::provision::amplifygen3::APP
+            | crate::provision::amplifygen3::ENVIRONMENT
     ) && crate::provision::changes_create_only_properties(kind, previous, next)
     {
         return UpdateKind::Replace;

@@ -1,5 +1,9 @@
 use locallycloud_core::integration::{
-    amplifygen3::{valid_name, MAX_NAME},
+    amplifygen3::{
+        valid_name, DEFAULT_BUILD_COMMAND, DEFAULT_INSTALL_COMMAND, DEFAULT_OUTPUT_DIRECTORY,
+        DEFAULT_PERMISSION_MODE, FULL_PERMISSION_MODE, MAX_NAME, PREVIEW_ENVIRONMENT,
+        PRODUCTION_ENVIRONMENT,
+    },
     arn::Arn,
 };
 use serde::Deserialize;
@@ -10,9 +14,6 @@ use super::Error;
 const MAX_ROLE_ARN: usize = 2048;
 const MAX_BUILD_COMMAND: usize = 1024;
 const MAX_BUILD_DIRECTORY: usize = 256;
-const DEFAULT_INSTALL_COMMAND: &str = "npm ci";
-const DEFAULT_BUILD_COMMAND: &str = "npm run build";
-const DEFAULT_OUTPUT_DIRECTORY: &str = ".amplify-hosting";
 
 pub(super) type Document = Map<String, Value>;
 
@@ -35,8 +36,8 @@ impl EnvironmentType {
 
     pub(super) fn default_name(self) -> Option<&'static str> {
         match self {
-            Self::Production => Some("production"),
-            Self::Preview => Some("preview"),
+            Self::Production => Some(PRODUCTION_ENVIRONMENT),
+            Self::Preview => Some(PREVIEW_ENVIRONMENT),
             Self::Custom => None,
         }
     }
@@ -53,8 +54,8 @@ pub(super) enum PermissionMode {
 impl PermissionMode {
     pub(super) fn wire(self) -> &'static str {
         match self {
-            Self::Scoped => "SCOPED",
-            Self::Full => "FULL",
+            Self::Scoped => DEFAULT_PERMISSION_MODE,
+            Self::Full => FULL_PERMISSION_MODE,
         }
     }
 }
