@@ -7,10 +7,12 @@ use iceberg::spec::{
     ManifestListWriter, ManifestWriterBuilder, Operation, PrimitiveType, Snapshot, Struct, Summary,
     TableMetadata,
 };
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_WRITE_MANIFESTS: usize = 256;
 const MAX_ICEBERG_OBJECT_KEY_BYTES: usize = 1024;
 const GLUE_ERROR_LIMIT: usize = 8 * 1024;
+mod partition;
 mod position;
 mod statement;
 
@@ -35,6 +37,8 @@ pub(super) struct MutationRows {
     pub updated: u64,
     pub removed: Vec<PositionDelete>,
 }
+
+type FilePartitions = HashMap<String, Option<String>>;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PositionDelete {
@@ -71,12 +75,56 @@ pub(super) fn take_position(
 struct EncodedRows {
     data: Bytes,
     count: u64,
+    partition: Struct,
 }
 
 #[derive(Default)]
 struct SnapshotRows {
-    data: Option<EncodedRows>,
-    deletes: Option<EncodedRows>,
+    data: Vec<EncodedRows>,
+    deletes: Vec<EncodedRows>,
+}
+
+fn group_deletes(
+    metadata: &TableMetadata,
+    removed: Vec<PositionDelete>,
+    file_partitions: &FilePartitions,
+    scanned: u64,
+) -> Result<Vec<(Struct, Vec<PositionDelete>)>, WorkerFailure> {
+    let mut files: BTreeMap<String, Vec<PositionDelete>> = BTreeMap::new();
+    for position in removed {
+        files
+            .entry(position.file.clone())
+            .or_default()
+            .push(position);
+    }
+    let mut partitions: Vec<(Struct, Vec<PositionDelete>)> = Vec::new();
+    let mut index: HashMap<Struct, usize> = HashMap::new();
+    for (file, positions) in files {
+        let value = file_partitions.get(&file).ok_or_else(|| {
+            WorkerFailure::failed(
+                "Iceberg target file is missing its original partition",
+                scanned,
+            )
+        })?;
+        let partition = partition::partition_for_value(metadata, value.as_deref(), scanned)?;
+        let partition_index = match index.get(&partition) {
+            Some(index) => *index,
+            None => {
+                if partitions.len() == partition::MAX_DML_PARTITIONS {
+                    return Err(WorkerFailure::failed(
+                        "Iceberg mutation exceeds the local partition limit",
+                        scanned,
+                    ));
+                }
+                let partition_index = partitions.len();
+                index.insert(partition.clone(), partition_index);
+                partitions.push((partition, Vec::new()));
+                partition_index
+            }
+        };
+        partitions[partition_index].1.extend(positions);
+    }
+    Ok(partitions)
 }
 
 pub(super) async fn prepare(
@@ -127,14 +175,13 @@ pub(super) async fn prepare(
     .await?;
     let metadata: TableMetadata = serde_json::from_value(metadata_json)
         .map_err(|_| WorkerFailure::failed("Iceberg metadata is invalid", scanned))?;
-    if !metadata.default_partition_spec().fields().is_empty()
-        || metadata.default_sort_order_id() != 0
-    {
+    if metadata.default_sort_order_id() != 0 {
         return Err(WorkerFailure::failed(
-            "Local Athena Iceberg DML requires an unpartitioned table without a sort order",
+            "Local Athena Iceberg DML requires a table without a sort order",
             scanned,
         ));
     }
+    partition::validate(&metadata, scanned)?;
     let root = parse_s3_location(metadata.location())
         .map_err(|_| WorkerFailure::failed("Iceberg table location is invalid", scanned))?;
     validate_metadata_location(&root, metadata_uri, scanned)?;
@@ -173,6 +220,7 @@ pub(super) async fn prepare(
             removed,
         },
         scanned,
+        file_partitions,
     ) = statement
         .read(
             select_access,
@@ -183,35 +231,59 @@ pub(super) async fn prepare(
             engine,
         )
         .await?;
-    let row_count = result.rows.len().saturating_sub(1);
     let operation = statement.operation();
-    let schema = metadata.current_schema().clone();
     let partition_spec_id = metadata.default_partition_spec_id();
-    let (rows, previous) = tokio::task::spawn_blocking(move || {
-        let fields = insert_columns(&schema, &result, scanned)?;
+    let (rows, previous, metadata) = tokio::task::spawn_blocking(move || {
+        let fields = insert_columns(metadata.current_schema(), &result, scanned)?;
         if updated == 0 {
-            return Ok((SnapshotRows::default(), Vec::new()));
+            return Ok((SnapshotRows::default(), Vec::new(), metadata));
         }
-        let data = if row_count > 0 {
-            let data = unload::encode_iceberg(&result, &fields)
-                .map_err(|reason| WorkerFailure::failed(reason, scanned))?;
-            Some(EncodedRows {
-                data: Bytes::from(data),
-                count: row_count as u64,
+        let added_partitions = partition::group(&metadata, result, scanned)?;
+        let deleted_partitions = group_deletes(&metadata, removed, &file_partitions, scanned)?;
+        let partitions = added_partitions
+            .iter()
+            .map(|group| &group.partition)
+            .chain(deleted_partitions.iter().map(|(partition, _)| partition))
+            .collect::<HashSet<_>>()
+            .len();
+        if partitions > partition::MAX_DML_PARTITIONS {
+            return Err(WorkerFailure::failed(
+                "Iceberg mutation exceeds the local partition limit",
+                scanned,
+            ));
+        }
+        let mut output_size = 0;
+        let data = added_partitions
+            .into_iter()
+            .map(|group| {
+                let count = group.result.rows.len().saturating_sub(1) as u64;
+                let data = unload::encode_iceberg(&group.result, &fields)
+                    .map(Bytes::from)
+                    .map_err(|reason| WorkerFailure::failed(reason, scanned))?;
+                add_output_size(&mut output_size, data.len(), scanned)?;
+                Ok(EncodedRows {
+                    data,
+                    count,
+                    partition: group.partition,
+                })
             })
-        } else {
-            None
-        };
-        let deletes = if removed.is_empty() {
-            None
-        } else {
-            let count = removed.len() as u64;
-            let data = position::encode(removed, scanned)?;
-            Some(EncodedRows { data, count })
-        };
-        let additional = usize::from(data.is_some()) + usize::from(deletes.is_some());
+            .collect::<Result<Vec<_>, WorkerFailure>>()?;
+        let deletes = deleted_partitions
+            .into_iter()
+            .map(|(partition, positions)| {
+                let count = positions.len() as u64;
+                let data = position::encode(positions, scanned)?;
+                add_output_size(&mut output_size, data.len(), scanned)?;
+                Ok(EncodedRows {
+                    data,
+                    count,
+                    partition,
+                })
+            })
+            .collect::<Result<Vec<_>, WorkerFailure>>()?;
+        let additional = usize::from(!data.is_empty()) + usize::from(!deletes.is_empty());
         let previous = read_manifest_list(&manifest_list, additional, scanned)?;
-        if deletes.is_some()
+        if !deletes.is_empty()
             && previous
                 .iter()
                 .any(|file| file.partition_spec_id != partition_spec_id)
@@ -221,7 +293,7 @@ pub(super) async fn prepare(
                 scanned,
             ));
         }
-        Ok((SnapshotRows { data, deletes }, previous))
+        Ok((SnapshotRows { data, deletes }, previous, metadata))
     })
     .await
     .map_err(|_| WorkerFailure::failed("Iceberg Parquet writer failed", scanned))??;
@@ -337,9 +409,8 @@ fn validate_metadata_location(
 }
 
 struct ObjectLocations {
-    data: S3Location,
+    root: S3Location,
     manifest: S3Location,
-    deletes: S3Location,
     delete_manifest: S3Location,
     list: S3Location,
     metadata: S3Location,
@@ -347,33 +418,68 @@ struct ObjectLocations {
 
 impl ObjectLocations {
     fn new(root: &S3Location, token: Uuid, scanned: u64) -> Result<Self, WorkerFailure> {
-        let location = |name: String| {
-            let prefix = root.key.trim_end_matches('/');
-            let key = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if key.len() > MAX_ICEBERG_OBJECT_KEY_BYTES {
-                return Err(WorkerFailure::failed(
-                    "Iceberg table location is too long",
-                    scanned,
-                ));
-            }
-            Ok(S3Location {
-                bucket: root.bucket.clone(),
-                key,
-            })
-        };
+        let location = |name| object_location(root, name, scanned);
         Ok(Self {
-            data: location(format!("data/{token}.parquet"))?,
+            root: root.clone(),
             manifest: location(format!("metadata/{token}-m0.avro"))?,
-            deletes: location(format!("data/{token}-pos-delete.parquet"))?,
             delete_manifest: location(format!("metadata/{token}-m1.avro"))?,
             list: location(format!("metadata/snap-{token}.avro"))?,
             metadata: location(format!("metadata/{token}.metadata.json"))?,
         })
     }
+
+    fn parquet(
+        &self,
+        token: Uuid,
+        index: usize,
+        content: DataContentType,
+        scanned: u64,
+    ) -> Result<S3Location, WorkerFailure> {
+        let suffix = if content == DataContentType::PositionDeletes {
+            "-pos-delete"
+        } else {
+            ""
+        };
+        let name = if index == 0 {
+            format!("data/{token}{suffix}.parquet")
+        } else {
+            format!("data/{token}-p{index}{suffix}.parquet")
+        };
+        object_location(&self.root, name, scanned)
+    }
+}
+
+fn object_location(
+    root: &S3Location,
+    name: String,
+    scanned: u64,
+) -> Result<S3Location, WorkerFailure> {
+    let prefix = root.key.trim_end_matches('/');
+    let key = if prefix.is_empty() {
+        name
+    } else {
+        format!("{prefix}/{name}")
+    };
+    if key.len() > MAX_ICEBERG_OBJECT_KEY_BYTES {
+        return Err(WorkerFailure::failed(
+            "Iceberg table location is too long",
+            scanned,
+        ));
+    }
+    Ok(S3Location {
+        bucket: root.bucket.clone(),
+        key,
+    })
+}
+
+fn add_output_size(size: &mut usize, bytes: usize, scanned: u64) -> Result<(), WorkerFailure> {
+    *size = size
+        .checked_add(bytes)
+        .filter(|total| *total <= MAX_RESULT_BYTES)
+        .ok_or_else(|| {
+            WorkerFailure::failed("Iceberg DML exceeded the local output limit", scanned)
+        })?;
+    Ok(())
 }
 
 fn read_manifest_list(
@@ -427,40 +533,24 @@ async fn write_objects(
         .ok_or_else(failure)?;
     let io = FileIO::new_with_memory();
     let list_uri = format!("memory:///{token}-list.avro");
-    let data_count = rows.data.as_ref().map_or(0, |rows| rows.count);
-    let delete_count = rows.deletes.as_ref().map_or(0, |rows| rows.count);
+    let data_count = rows.data.iter().map(|file| file.count).sum::<u64>();
+    let delete_count = rows.deletes.iter().map(|file| file.count).sum::<u64>();
+    let data_files = rows.data.len();
+    let delete_files = rows.deletes.len();
     let mut added_bytes = 0;
-    let mut objects = Vec::with_capacity(6);
-    for (content, rows, data_path, manifest_path, number) in [
-        (
-            DataContentType::Data,
-            rows.data,
-            paths.data,
-            paths.manifest,
-            0,
-        ),
+    let mut objects = Vec::with_capacity(data_files + delete_files + 4);
+    for (content, partitions, manifest_path, number) in [
+        (DataContentType::Data, rows.data, &paths.manifest, 0),
         (
             DataContentType::PositionDeletes,
             rows.deletes,
-            paths.deletes,
-            paths.delete_manifest,
+            &paths.delete_manifest,
             1,
         ),
     ] {
-        let Some(rows) = rows else {
+        if partitions.is_empty() {
             continue;
-        };
-        added_bytes += rows.data.len();
-        let file = DataFileBuilder::default()
-            .content(content)
-            .file_path(data_path.uri())
-            .file_format(DataFileFormat::Parquet)
-            .partition(Struct::empty())
-            .partition_spec_id(metadata.default_partition_spec_id())
-            .record_count(rows.count)
-            .file_size_in_bytes(rows.data.len() as u64)
-            .build()
-            .map_err(|_| failure())?;
+        }
         let manifest_uri = format!("memory:///{token}-manifest-{number}.avro");
         let writer = ManifestWriterBuilder::new(
             io.new_output(&manifest_uri).map_err(|_| failure())?,
@@ -473,7 +563,28 @@ async fn write_objects(
         } else {
             writer.build_v2_deletes()
         };
-        writer.add_file(file, sequence).map_err(|_| failure())?;
+        // Iceberg allows many partitions in one manifest, but one data or
+        // delete file is associated with exactly one partition tuple and spec.
+        // https://iceberg.apache.org/spec/#manifests
+        for (index, rows) in partitions.into_iter().enumerate() {
+            let data_path = paths.parquet(token, index, content, scanned)?;
+            add_output_size(&mut added_bytes, rows.data.len(), scanned)?;
+            let file = DataFileBuilder::default()
+                .content(content)
+                .file_path(data_path.uri())
+                .file_format(DataFileFormat::Parquet)
+                .partition(rows.partition)
+                .partition_spec_id(metadata.default_partition_spec_id())
+                .record_count(rows.count)
+                .file_size_in_bytes(rows.data.len() as u64)
+                .build()
+                .map_err(|_| failure())?;
+            writer.add_file(file, sequence).map_err(|_| failure())?;
+            objects.push(S3Object {
+                location: data_path,
+                body: rows.data,
+            });
+        }
         let mut manifest = writer.write_manifest_file().await.map_err(|_| failure())?;
         manifest.manifest_path = manifest_path.uri();
         manifests.push(manifest);
@@ -483,16 +594,10 @@ async fn write_objects(
             .read()
             .await
             .map_err(|_| failure())?;
-        objects.extend([
-            S3Object {
-                location: data_path,
-                body: rows.data,
-            },
-            S3Object {
-                location: manifest_path,
-                body: manifest,
-            },
-        ]);
+        objects.push(S3Object {
+            location: manifest_path.clone(),
+            body: manifest,
+        });
     }
     let mut list_writer = ManifestListWriter::v2(
         io.new_output(&list_uri)
@@ -521,17 +626,11 @@ async fn write_objects(
         .with_summary(Summary {
             operation,
             additional_properties: std::collections::HashMap::from([
-                (
-                    "added-data-files".into(),
-                    usize::from(data_count > 0).to_string(),
-                ),
-                (
-                    "added-delete-files".into(),
-                    usize::from(delete_count > 0).to_string(),
-                ),
+                ("added-data-files".into(), data_files.to_string()),
+                ("added-delete-files".into(), delete_files.to_string()),
                 (
                     "added-position-delete-files".into(),
-                    usize::from(delete_count > 0).to_string(),
+                    delete_files.to_string(),
                 ),
                 ("added-records".into(), data_count.to_string()),
                 ("added-position-deletes".into(), delete_count.to_string()),
@@ -563,14 +662,9 @@ async fn write_objects(
             body: metadata,
         },
     ]);
-    if objects
-        .iter()
-        .any(|object| object.body.len() > MAX_RESULT_BYTES)
-    {
-        return Err(WorkerFailure::failed(
-            "Iceberg DML exceeded the local output limit",
-            scanned,
-        ));
+    let mut total_output_size = 0;
+    for object in &objects {
+        add_output_size(&mut total_output_size, object.body.len(), scanned)?;
     }
     Ok(objects)
 }
@@ -710,7 +804,9 @@ async fn cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iceberg::spec::{NestedField, Schema, TableMetadataBuilder, Type};
+    use iceberg::spec::{
+        Manifest, NestedField, Schema, TableMetadataBuilder, Transform, Type, UnboundPartitionSpec,
+    };
     use iceberg::TableCreation;
     use parquet::file::reader::{FileReader, SerializedFileReader};
 
@@ -725,6 +821,102 @@ mod tests {
             read_manifest_list(&bytes, 1, 0),
             Err(WorkerFailure::Failed { reason, .. }) if reason.contains("manifest limit")
         ));
+    }
+
+    #[tokio::test]
+    async fn writes_one_delete_file_per_verified_original_partition() {
+        let schema = Schema::builder()
+            .with_fields([NestedField::optional(
+                1,
+                "region",
+                Type::Primitive(PrimitiveType::String),
+            )
+            .into()])
+            .build()
+            .unwrap();
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_field(1, "region", Transform::Identity)
+            .unwrap()
+            .build();
+        let root = "s3://analytics-data/partitioned";
+        let metadata = TableMetadataBuilder::from_table_creation(
+            TableCreation::builder()
+                .name("partitioned".into())
+                .location(root.into())
+                .schema(schema)
+                .partition_spec(spec)
+                .build(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let locations = [
+            format!("{root}/data/a.parquet"),
+            format!("{root}/data/b.parquet"),
+            format!("{root}/data/c.parquet"),
+        ];
+        let positions = || {
+            locations
+                .iter()
+                .cloned()
+                .map(|file| PositionDelete { file, row: 0 })
+                .collect()
+        };
+        let files = FilePartitions::from([
+            (locations[0].clone(), Some("west".into())),
+            (locations[1].clone(), Some("west".into())),
+            (locations[2].clone(), None),
+        ]);
+        assert!(group_deletes(&metadata, positions(), &FilePartitions::new(), 0).is_err());
+        let groups = group_deletes(&metadata, positions(), &files, 0).unwrap();
+        let west = partition::partition_for_value(&metadata, Some("west"), 0).unwrap();
+        let null = partition::partition_for_value(&metadata, None, 0).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, west);
+        assert_eq!(groups[0].1.len(), 2);
+        assert_eq!(groups[1].0, null);
+        let deletes = groups
+            .into_iter()
+            .map(|(partition, positions)| EncodedRows {
+                count: positions.len() as u64,
+                data: position::encode(positions, 0).unwrap(),
+                partition,
+            })
+            .collect();
+        let token = Uuid::new_v4();
+        let paths = ObjectLocations::new(&parse_s3_location(root).unwrap(), token, 0).unwrap();
+        let objects = write_objects(
+            metadata,
+            &format!("{root}/metadata/old.json"),
+            Vec::new(),
+            paths,
+            token,
+            Operation::Delete,
+            SnapshotRows {
+                data: Vec::new(),
+                deletes,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let manifest = objects
+            .iter()
+            .find(|object| object.location.key.ends_with("-m1.avro"))
+            .unwrap();
+        let entries = Manifest::parse_avro(&manifest.body).unwrap();
+        let entries = entries.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].data_file.partition(), &west);
+        assert_eq!(entries[1].data_file.partition(), &null);
+        assert_eq!(
+            objects
+                .iter()
+                .filter(|object| object.location.key.ends_with("-pos-delete.parquet"))
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -773,7 +965,11 @@ mod tests {
                     field.get_basic_info().id(),
                     metadata.current_schema().as_struct().fields()[0].id
                 );
-                Some(EncodedRows { data, count: 1 })
+                Some(EncodedRows {
+                    data,
+                    count: 1,
+                    partition: Struct::empty(),
+                })
             } else {
                 None
             };
@@ -784,9 +980,18 @@ mod tests {
             } else {
                 let file = old_file.take().unwrap();
                 let data = position::encode(vec![PositionDelete { file, row: 0 }], 0).unwrap();
-                Some(EncodedRows { data, count: 1 })
+                Some(EncodedRows {
+                    data,
+                    count: 1,
+                    partition: Struct::empty(),
+                })
             };
-            old_file = data.as_ref().map(|_| paths.data.uri());
+            old_file = data.as_ref().map(|_| {
+                paths
+                    .parquet(token, 0, DataContentType::Data, 0)
+                    .unwrap()
+                    .uri()
+            });
             let additional = usize::from(data.is_some()) + usize::from(deletes.is_some());
             let previous = read_manifest_list(&prior_list, additional, 0).unwrap();
             let manifest_count = previous.len() + additional;
@@ -797,7 +1002,10 @@ mod tests {
                 paths,
                 token,
                 operation.clone(),
-                SnapshotRows { data, deletes },
+                SnapshotRows {
+                    data: data.into_iter().collect(),
+                    deletes: deletes.into_iter().collect(),
+                },
                 0,
             )
             .await

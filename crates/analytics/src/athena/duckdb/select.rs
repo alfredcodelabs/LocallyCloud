@@ -39,7 +39,7 @@ impl DuckDbEngine {
         sql: &str,
         database: Option<&str>,
         mode: Mode<'_>,
-    ) -> Result<(QueryResult, u64), WorkerFailure> {
+    ) -> Result<MutationQueryResult, WorkerFailure> {
         // Parse a quoted string, never execute client SQL to discover its dependencies.
         let discovery = format!(
             "{AST_SANDBOX} SELECT json_serialize_sql({sql}) AS ast, json_deserialize_sql(json_serialize_sql({sql})) AS statement;",
@@ -264,12 +264,18 @@ impl DuckDbEngine {
                     .collect::<Result<Vec<_>, _>>()?,
             );
         }
-        if let Some(target) = mode.mutation() {
+        let partitions = if let Some(target) = mode.mutation() {
             let files = position_files
                 .ok_or_else(|| failure("Iceberg mutation target is missing", scanned))?;
-            restore_remote_positions(target, &files, &columns, &mut rows, scanned)?;
-        }
-        Ok((QueryResult { columns, rows }, scanned))
+            restore_remote_positions(target, &files, &columns, &mut rows, scanned)?
+        } else {
+            HashMap::new()
+        };
+        Ok(MutationQueryResult {
+            result: QueryResult { columns, rows },
+            scanned,
+            partitions,
+        })
     }
 }
 
@@ -280,7 +286,12 @@ fn setup_mutation_relation(
     metadata: &Value,
     scanned: u64,
 ) -> Result<i64, WorkerFailure> {
+    const DUCKDB_FILENAME: &str = "filename";
     const DUCKDB_ROW_POSITION: &str = "file_row_number";
+    let default_spec = metadata["default-spec-id"]
+        .as_i64()
+        .ok_or_else(|| failure("Iceberg mutation target has no partition spec id", scanned))?;
+    let partitioned = iceberg_partition(metadata, default_spec, scanned)?.is_some();
     let schema_id = metadata["current-schema-id"]
         .as_i64()
         .ok_or_else(|| failure("Iceberg mutation target has no schema id", scanned))?;
@@ -300,7 +311,10 @@ fn setup_mutation_relation(
         .filter_map(|schema| schema["fields"].as_array())
         .flatten()
         .filter_map(|field| field["name"].as_str())
-        .any(|name| name.eq_ignore_ascii_case(DUCKDB_ROW_POSITION))
+        .any(|name| {
+            name.eq_ignore_ascii_case(DUCKDB_ROW_POSITION)
+                || partitioned && name.eq_ignore_ascii_case(DUCKDB_FILENAME)
+        })
     {
         return Err(failure(
             "Current or historical Iceberg column conflicts with the DuckDB positional scan",
@@ -325,17 +339,20 @@ fn setup_mutation_relation(
             Ok(identifier(name))
         })
         .collect::<Result<Vec<_>, WorkerFailure>>()?;
-    let default_spec = metadata["default-spec-id"]
-        .as_i64()
-        .ok_or_else(|| failure("Iceberg mutation target has no partition spec id", scanned))?;
-    if iceberg_partition(metadata, default_spec, scanned)?.is_some() {
-        return Err(failure(
-            "Iceberg positional writes require an unpartitioned table",
-            scanned,
-        ));
-    }
-    let scan = snapshot_scan_with_positions(metadata_path, Some(target.file_column))?;
+    // The filename option hits a DuckDB 1.5.4 assertion on partitioned scans.
+    // Project its implicit filename column there instead.
+    let file_column = if partitioned {
+        PositionFileColumn::Virtual
+    } else {
+        PositionFileColumn::Named(target.file_column)
+    };
+    let scan = snapshot_scan_with_positions(metadata_path, Some(file_column))?;
     let file = identifier(target.file_column);
+    let file = if partitioned {
+        format!("{DUCKDB_FILENAME} AS {file}")
+    } else {
+        file
+    };
     let row = identifier(target.row_column);
     setup.push_str(&format!(
         "CREATE TEMP VIEW {} AS SELECT {}, {file}, {DUCKDB_ROW_POSITION} AS {row} FROM {scan};\n",
@@ -351,7 +368,7 @@ fn restore_remote_positions(
     columns: &[ResultColumn],
     rows: &mut [Vec<Option<String>>],
     scanned: u64,
-) -> Result<(), WorkerFailure> {
+) -> Result<HashMap<String, Option<String>>, WorkerFailure> {
     let index = |name, kind| {
         let mut matches = columns
             .iter()
@@ -376,6 +393,7 @@ fn restore_remote_positions(
             scanned,
         )
     };
+    let mut partitions = HashMap::new();
     for row in rows.iter_mut().skip(1) {
         let path = row.get(file_index).ok_or_else(invalid)?.as_deref();
         let position = row.get(row_index).ok_or_else(invalid)?.as_deref();
@@ -387,12 +405,18 @@ fn restore_remote_positions(
                 if position >= file.rows {
                     return Err(invalid());
                 }
+                partitions
+                    .entry(file.uri.as_str())
+                    .or_insert(&file.partition);
                 row[file_index] = Some(file.uri.clone());
             }
             _ => return Err(invalid()),
         }
     }
-    Ok(())
+    Ok(partitions
+        .into_iter()
+        .map(|(uri, partition)| (uri.to_owned(), partition.clone()))
+        .collect())
 }
 
 fn result_kind(kind: &str) -> Option<&'static str> {
@@ -730,6 +754,31 @@ mod tests {
             setup_mutation_relation(
                 &mut String::new(), mutation_target(), Path::new("metadata/v1.metadata.json"), &metadata, 0,
             ),
+            Err(WorkerFailure::Failed { reason, .. }) if reason.contains("historical Iceberg column")
+        ));
+    }
+
+    #[test]
+    fn filename_collision_is_only_reserved_for_partitioned_targets() {
+        let mut metadata = json!({
+            "current-schema-id": 2,
+            "schemas": [
+                {"schema-id":1,"fields":[{"id":1,"name":"FILENAME","type":"string"}]},
+                {"schema-id":2,"fields":[{"id":2,"name":"zone","type":"string","required":false}]}
+            ],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id":0,"fields":[]}]
+        });
+        let path = Path::new("metadata/v1.metadata.json");
+        let target = mutation_target();
+        let mut setup = String::new();
+        setup_mutation_relation(&mut setup, target, path, &metadata, 0).unwrap();
+        assert!(setup.contains("filename='lc_file'"));
+        metadata["partition-specs"][0]["fields"] = json!([
+            {"source-id":2,"field-id":1000,"name":"zone","transform":"identity"}
+        ]);
+        assert!(matches!(
+            setup_mutation_relation(&mut String::new(), target, path, &metadata, 0),
             Err(WorkerFailure::Failed { reason, .. }) if reason.contains("historical Iceberg column")
         ));
     }

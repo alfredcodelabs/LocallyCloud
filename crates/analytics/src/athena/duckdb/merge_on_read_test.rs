@@ -1,9 +1,10 @@
 use super::*;
 use iceberg::io::FileIO;
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileBuilder, DataFileFormat, ManifestContentType, ManifestFile,
-    ManifestListWriter, ManifestWriterBuilder, NestedField, Operation, PrimitiveType, Schema,
-    Snapshot, Struct, Summary, TableMetadata, TableMetadataBuilder, Type,
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestContentType,
+    ManifestFile, ManifestListWriter, ManifestWriterBuilder, NestedField, Operation, PrimitiveType,
+    Schema, Snapshot, Struct, Summary, TableMetadata, TableMetadataBuilder, Transform, Type,
+    UnboundPartitionSpec,
 };
 use iceberg::TableCreation;
 use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
@@ -43,14 +44,20 @@ fn validates_delete_manifest_file_content_and_format() {
     ));
 }
 
-fn parquet_file(ids: &[i64], deleted_file: Option<&str>) -> Bytes {
+#[derive(Clone, Copy)]
+enum TestFile<'a> {
+    Data(Option<&'a str>),
+    Delete(&'a str),
+}
+
+fn parquet_file(ids: &[i64], kind: TestFile<'_>) -> Bytes {
     // Iceberg v2 reserves these two Parquet field IDs for positional deletes.
     // https://iceberg.apache.org/spec/#position-delete-files
-    let schema = match deleted_file {
-        Some(_) => {
+    let schema = match kind {
+        TestFile::Delete(_) => {
             "message deletes { REQUIRED BINARY file_path (UTF8) = 2147483546; REQUIRED INT64 pos = 2147483545; }"
         }
-        None => "message data { REQUIRED INT64 id = 1; }",
+        TestFile::Data(_) => "message data { REQUIRED INT64 id = 1; OPTIONAL BINARY zone (UTF8) = 2; }",
     };
     let mut bytes = Vec::new();
     let mut file = SerializedFileWriter::new(
@@ -60,7 +67,7 @@ fn parquet_file(ids: &[i64], deleted_file: Option<&str>) -> Bytes {
     )
     .unwrap();
     let mut group = file.next_row_group().unwrap();
-    if let Some(path) = deleted_file {
+    if let TestFile::Delete(path) = kind {
         let mut paths = group.next_column().unwrap().unwrap();
         paths
             .typed::<ByteArrayType>()
@@ -74,19 +81,37 @@ fn parquet_file(ids: &[i64], deleted_file: Option<&str>) -> Bytes {
         .write_batch(ids, None, None)
         .unwrap();
     numbers.close().unwrap();
+    if let TestFile::Data(zone) = kind {
+        let mut zones = group.next_column().unwrap().unwrap();
+        let values = zone
+            .map(|value| vec![ByteArray::from(value); ids.len()])
+            .unwrap_or_default();
+        let levels = vec![i16::from(zone.is_some()); ids.len()];
+        zones
+            .typed::<ByteArrayType>()
+            .write_batch(&values, Some(&levels), None)
+            .unwrap();
+        zones.close().unwrap();
+    }
     group.close().unwrap();
     file.close().unwrap();
     Bytes::from(bytes)
 }
 
-fn descriptor(key: &str, size: usize, count: u64, kind: DataContentType) -> DataFile {
+fn descriptor(
+    key: &str,
+    size: usize,
+    count: u64,
+    kind: DataContentType,
+    zone: Option<&str>,
+) -> DataFile {
     DataFileBuilder::default()
         .content(kind)
         .file_path(format!("s3://analytics-data/{key}"))
         .file_format(DataFileFormat::Parquet)
         .record_count(count)
         .file_size_in_bytes(size as u64)
-        .partition(Struct::empty())
+        .partition(Struct::from_iter([zone.map(Literal::string)]))
         .build()
         .unwrap()
 }
@@ -120,23 +145,34 @@ async fn manifest(
 
 async fn seed_snapshot(registry: &Weak<ServiceRegistry>, scope: &Scope) {
     let schema = Schema::builder()
-        .with_fields([NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into()])
+        .with_fields([
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "zone", Type::Primitive(PrimitiveType::String)).into(),
+        ])
         .build()
         .unwrap();
+    let spec = UnboundPartitionSpec::builder()
+        .add_partition_field(2, "zone", Transform::Identity)
+        .unwrap()
+        .build();
     let metadata = TableMetadataBuilder::from_table_creation(
         TableCreation::builder()
             .name("events".into())
             .location(ROOT.into())
             .schema(schema)
+            .partition_spec(spec)
             .build(),
     )
     .unwrap()
     .build()
     .unwrap()
     .metadata;
-    let data_a = parquet_file(&[10, 20, 30], None);
-    let data_b = parquet_file(&[20, 40], None);
-    let deletes = parquet_file(&[1], Some(&format!("s3://analytics-data/{FIRST_FILE}")));
+    let data_a = parquet_file(&[10, 20, 30], TestFile::Data(Some("north")));
+    let data_b = parquet_file(&[20, 40], TestFile::Data(None));
+    let deletes = parquet_file(
+        &[1],
+        TestFile::Delete(&format!("s3://analytics-data/{FIRST_FILE}")),
+    );
     let io = FileIO::new_with_memory();
     let data_key = "events/metadata/data.avro";
     let (data_manifest, data_body) = manifest(
@@ -145,8 +181,14 @@ async fn seed_snapshot(registry: &Weak<ServiceRegistry>, scope: &Scope) {
         data_key,
         ManifestContentType::Data,
         vec![
-            descriptor(FIRST_FILE, data_a.len(), 3, DataContentType::Data),
-            descriptor(SECOND_FILE, data_b.len(), 2, DataContentType::Data),
+            descriptor(
+                FIRST_FILE,
+                data_a.len(),
+                3,
+                DataContentType::Data,
+                Some("north"),
+            ),
+            descriptor(SECOND_FILE, data_b.len(), 2, DataContentType::Data, None),
         ],
     )
     .await;
@@ -161,6 +203,7 @@ async fn seed_snapshot(registry: &Weak<ServiceRegistry>, scope: &Scope) {
             deletes.len(),
             1,
             DataContentType::PositionDeletes,
+            Some("north"),
         )],
     )
     .await;
@@ -372,26 +415,41 @@ async fn duckdb_reads_position_deletes_from_authorized_iceberg_mirror() {
     // The regular source view for a self-merge keeps its original schema.
     let query = concat!(
         "SELECT src.*, t.lc_file, t.lc_pos FROM lc_target AS t ",
-        "JOIN analytics_db.position_events AS src ON t.id = src.id WHERE t.id = 30",
+        "JOIN analytics_db.position_events AS src ON t.id = src.id ",
+        "WHERE t.id IN (20,30) ORDER BY src.id",
     );
-    let (result, _) = engine
+    let mutation = engine
         .query_mutation(access(), query, None, target)
         .await
         .unwrap();
+    let first = format!("s3://analytics-data/{FIRST_FILE}");
+    let second = format!("s3://analytics-data/{SECOND_FILE}");
     assert_eq!(
-        result.rows,
+        mutation.result.rows,
         vec![
             vec![
                 Some("id".into()),
+                Some("zone".into()),
                 Some("lc_file".into()),
                 Some("lc_pos".into())
             ],
             vec![
+                Some("20".into()),
+                None,
+                Some(second.clone()),
+                Some("0".into())
+            ],
+            vec![
                 Some("30".into()),
-                Some(format!("s3://analytics-data/{FIRST_FILE}")),
+                Some("north".into()),
+                Some(first.clone()),
                 Some("2".into())
             ],
         ],
+    );
+    assert_eq!(
+        mutation.partitions,
+        HashMap::from([(first, Some("north".into())), (second, None)])
     );
     let stale_target = MutationTarget {
         expected_metadata: "s3://analytics-data/events/metadata/stale.metadata.json",
@@ -400,6 +458,30 @@ async fn duckdb_reads_position_deletes_from_authorized_iceberg_mirror() {
     assert!(matches!(
         engine.query_mutation(access(), query, None, stale_target).await,
         Err(WorkerFailure::Failed { reason, .. }) if reason.contains("target changed")
+    ));
+    let current = get_object(&weak, &scope, None, "analytics-data", METADATA, 0)
+        .await
+        .unwrap();
+    let mut evolved = serde_json::from_slice::<Value>(&current).unwrap();
+    evolved["partition-specs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"spec-id":1,"fields":[]}));
+    evolved["default-spec-id"] = json!(1);
+    put_object(
+        &weak,
+        &scope,
+        None,
+        "analytics-data",
+        METADATA,
+        serde_json::to_vec(&evolved).unwrap().into(),
+        0,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        engine.query_mutation(access(), query, None, target).await,
+        Err(WorkerFailure::Failed { reason, .. }) if reason.contains("current partition spec")
     ));
     tokio::fs::remove_dir_all(work).await.unwrap();
 }

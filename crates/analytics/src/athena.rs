@@ -35,6 +35,8 @@ pub(crate) mod history;
 #[cfg(test)]
 mod history_tests;
 mod parameters;
+#[cfg(test)]
+mod partitioned_dml_test;
 mod sql;
 mod unload;
 #[cfg(test)]

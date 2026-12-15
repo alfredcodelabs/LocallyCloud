@@ -147,7 +147,7 @@ impl<'a> Statement<'a> {
         expected_metadata: &str,
         initial_scanned: u64,
         engine: &dyn IcebergQueryEngine,
-    ) -> Result<(MutationRows, u64), WorkerFailure> {
+    ) -> Result<(MutationRows, u64, FilePartitions), WorkerFailure> {
         let relation = format!("lc_{}", Uuid::new_v4().simple());
         let file_column = format!("lc_{}", Uuid::new_v4().simple());
         let row_column = format!("lc_{}", Uuid::new_v4().simple());
@@ -161,12 +161,16 @@ impl<'a> Statement<'a> {
             allow_values: matches!(self.mutation, Mutation::Merge(_)),
         };
         let select = self.select(schema, &target)?;
-        let (result, scanned) = match self.mutation {
-            Mutation::Insert(_) => engine.query_sql(access, &select, database).await?,
+        let (result, scanned, partitions) = match self.mutation {
+            Mutation::Insert(_) => {
+                let (result, scanned) = engine.query_sql(access, &select, database).await?;
+                (result, scanned, FilePartitions::new())
+            }
             Mutation::Merge(_) | Mutation::Update(_) | Mutation::Delete(_) => {
-                engine
+                let query = engine
                     .query_mutation(access, &select, database, target)
-                    .await?
+                    .await?;
+                (query.result, query.scanned, query.partitions)
             }
         };
         let scanned = initial_scanned
@@ -175,7 +179,7 @@ impl<'a> Statement<'a> {
             .ok_or_else(|| {
                 WorkerFailure::failed("Query exceeded the local scan limit", initial_scanned)
             })?;
-        Ok((self.project(result, scanned, &target)?, scanned))
+        Ok((self.project(result, scanned, &target)?, scanned, partitions))
     }
 
     pub fn operation(&self) -> Operation {
