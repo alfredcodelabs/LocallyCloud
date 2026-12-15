@@ -17,6 +17,14 @@ pub(crate) struct Archive;
 
 impl Archive {
     pub(crate) fn read(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, &'static str> {
+        let files = Self::extract(bytes)?;
+        if !files.contains_key("index.html") {
+            return Err("ZIP must contain index.html at its root");
+        }
+        Ok(files)
+    }
+
+    pub(crate) fn extract(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, &'static str> {
         let mut zip =
             zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "Invalid ZIP archive")?;
         if zip.is_empty() || zip.len() > MAX_FILES {
@@ -53,9 +61,6 @@ impl Archive {
             if files.insert(name, data).is_some() {
                 return Err("ZIP contains duplicate paths");
             }
-        }
-        if !files.contains_key("index.html") {
-            return Err("ZIP must contain index.html at its root");
         }
         Ok(files)
     }

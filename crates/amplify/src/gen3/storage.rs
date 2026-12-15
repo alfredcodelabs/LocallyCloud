@@ -29,6 +29,7 @@ impl Store {
         let store = Self { db, cipher };
         let connection = store.db.connection().map_err(|_| Error::Internal)?;
         connection.execute_batch(SCHEMA)?;
+        super::release::install_schema(&connection)?;
         let mut probe = connection.prepare(
             "SELECT account, region, app, environment, payload FROM amplifygen3_resources LIMIT 1",
         )?;
@@ -63,6 +64,22 @@ impl Store {
             move |txn| operation(&store, txn),
         )
         .await
+    }
+
+    pub(super) fn seal(&self, context: &[&str], bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        self.cipher
+            .seal(context, bytes)
+            .map_err(|_| Error::Internal)
+    }
+
+    pub(super) fn open_payload(
+        &self,
+        context: &[&str],
+        bytes: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        self.cipher
+            .open(context, bytes)
+            .map_err(|_| Error::Internal)
     }
 
     pub(super) fn get(&self, db: &Transaction<'_>, target: &Target) -> Result<Value, Error> {

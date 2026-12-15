@@ -21,6 +21,7 @@ fn handler(db: Arc<StateDb>) -> Handler {
     Handler {
         store: Arc::new(Store::open(db, StateCipher::with_key(&STATE_KEY)).unwrap()),
         registry: Weak::new(),
+        hosting: Hosting::new(NonZeroU16::new(4566)),
     }
 }
 
@@ -49,7 +50,12 @@ async fn call(
     let body = to_bytes(response.into_body(), MAX_BODY_BYTES)
         .await
         .unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
+    let value = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (status, value)
 }
 
 #[tokio::test]
@@ -191,5 +197,217 @@ async fn local_frontend_metadata_updates_and_rejects_unsupported_settings() {
             .await
             .0,
         StatusCode::OK
+    );
+}
+
+fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (path, bytes) in files {
+        archive
+            .start_file(*path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(bytes).unwrap();
+    }
+    archive.finish().unwrap().into_inner()
+}
+
+async fn reserve(service: &Handler, bytes: &[u8]) -> (String, String) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+    let body = json!({"ZipUpload":{"Digest":STANDARD.encode(Sha256::digest(bytes))}});
+    let (status, source) = call(service, Method::POST, "/source-uploads", Some(body), REGION).await;
+    assert_eq!(status, StatusCode::OK, "{source}");
+    (
+        source["SourceUploadId"].as_str().unwrap().into(),
+        source["ZipUpload"]["UploadUrl"].as_str().unwrap().into(),
+    )
+}
+
+async fn put(service: &Handler, url: &str, bytes: Vec<u8>) -> StatusCode {
+    service
+        .serve_public(
+            crate::PublicOrigin::Gen3Upload,
+            http::Request::put(url)
+                .body(axum::body::Body::from(bytes))
+                .unwrap(),
+        )
+        .await
+        .status()
+}
+
+async fn deploy(service: &Handler, environment: &str, upload: &str) -> (StatusCode, Value) {
+    call(
+        service, Method::POST, &format!("/apps/site/environments/{environment}/deployments"),
+        Some(json!({"SourceConfig":{"ManualUploadSource":{"SourceType":"PREBUILT_ARTIFACT","SourceUploadId":upload}}})),
+        REGION,
+    ).await
+}
+
+async fn asset(service: &Handler, domain: &str, path: &str) -> (StatusCode, Vec<u8>) {
+    let authority: http::uri::Authority = domain.parse().unwrap();
+    let origin = crate::public_origin(authority.host()).unwrap();
+    let request = http::Request::get(path)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = service.serve_public(origin, request).await;
+    (
+        response.status(),
+        to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+}
+
+// Wire fields follow the AWS CLI 2.44.0 amplifygen3-api model (2025-09-18).
+#[tokio::test]
+async fn gen3_prebuilt_deployments_bind_uploads_and_keep_successful_sites_after_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("private").join("state.sqlite");
+    let service = handler(Arc::new(StateDb::open(state.clone()).unwrap()));
+    assert_eq!(
+        call(&service, Method::POST, "/apps", Some(app("site")), REGION)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let preview = zip(&[
+        ("index.html", b"preview"),
+        ("amplify.jsonc", b"configuration"),
+    ]);
+    let (preview_upload, url) = reserve(&service, &preview).await;
+    assert_eq!(
+        deploy(&service, "preview", &preview_upload).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put(&service, &url, b"bad checksum".to_vec()).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(put(&service, &url, preview.clone()).await, StatusCode::OK);
+    assert_eq!(
+        put(&service, &url, preview.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+    let source = format!("/source-uploads/{preview_upload}");
+    assert_eq!(
+        call(&service, Method::GET, &source, None, REGION).await.1["SizeInBytes"],
+        preview.len()
+    );
+    assert_eq!(
+        call(&service, Method::GET, &source, None, "us-west-2")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    drop(service);
+
+    let service = handler(Arc::new(StateDb::open(state.clone()).unwrap()));
+    let (_, created) = deploy(&service, "preview", &preview_upload).await;
+    assert_eq!(created["Status"], "SUCCEEDED", "{created}");
+    let id = created["DeploymentId"].as_str().unwrap();
+    let preview_path = format!("/apps/site/environments/preview/deployments/{id}");
+    let (_, details) = call(&service, Method::GET, &preview_path, None, REGION).await;
+    let preview_domain = details["DomainName"].as_str().unwrap();
+    assert_eq!(
+        asset(&service, preview_domain, "/").await,
+        (StatusCode::OK, b"preview".to_vec())
+    );
+    assert_eq!(
+        asset(&service, preview_domain, "/amplify.jsonc").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let production = zip(&[
+        (
+            "deploy-manifest.json",
+            br#"{"version":1,"routes":[{"path":"/*","target":{"kind":"Static"}}]}"#,
+        ),
+        ("static/index.html", b"production"),
+    ]);
+    let (upload, url) = reserve(&service, &production).await;
+    assert_eq!(put(&service, &url, production).await, StatusCode::OK);
+    let (_, created) = deploy(&service, "production", &upload).await;
+    assert_eq!(created["Status"], "SUCCEEDED", "{created}");
+    let path = format!(
+        "/apps/site/environments/production/deployments/{}",
+        created["DeploymentId"].as_str().unwrap()
+    );
+    let (_, details) = call(&service, Method::GET, &path, None, REGION).await;
+    let production_domain = details["DomainName"].as_str().unwrap();
+    assert_ne!(production_domain, preview_domain);
+    assert_eq!(
+        asset(&service, production_domain, "/").await.1,
+        b"production"
+    );
+
+    let (bad_upload, url) = reserve(&service, b"broken zip").await;
+    assert_eq!(
+        put(&service, &url, b"broken zip".to_vec()).await,
+        StatusCode::OK
+    );
+    let (_, failed) = deploy(&service, "preview", &bad_upload).await;
+    assert_eq!(failed["Status"], "FAILED");
+    let source = format!("/source-uploads/{bad_upload}");
+    assert_eq!(
+        call(&service, Method::DELETE, &source, None, REGION)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&service, Method::GET, &source, None, REGION).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, page) = call(
+        &service,
+        Method::GET,
+        "/apps/site/environments/preview/deployments?maxResults=1",
+        None,
+        REGION,
+    )
+    .await;
+    assert_eq!(page["Deployments"][0]["Status"], "FAILED");
+    assert!(page["Deployments"][0].get("DomainName").is_none());
+    let token = page["NextToken"].as_str().unwrap();
+    let path = format!("/apps/site/environments/preview/deployments?nextToken={token}");
+    assert_eq!(
+        call(&service, Method::GET, &path, None, REGION).await.1["Deployments"][0]["DomainName"],
+        preview_domain
+    );
+    let path = format!("/apps/site/environments/production/deployments?nextToken={token}");
+    assert_eq!(
+        call(&service, Method::GET, &path, None, REGION).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    drop(service);
+
+    let service = handler(Arc::new(StateDb::open(state).unwrap()));
+    assert_eq!(asset(&service, preview_domain, "/").await.1, b"preview");
+    assert_eq!(
+        asset(&service, production_domain, "/").await.1,
+        b"production"
+    );
+    assert_eq!(
+        call(&service, Method::DELETE, &preview_path, None, REGION)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        asset(&service, preview_domain, "/").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&service, Method::DELETE, "/apps/site", None, REGION)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        asset(&service, production_domain, "/").await.0,
+        StatusCode::NOT_FOUND
     );
 }

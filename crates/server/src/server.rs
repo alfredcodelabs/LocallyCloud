@@ -55,6 +55,8 @@ struct AppState {
     ui_enabled: bool,
     #[cfg(feature = "services")]
     amplify: Option<Arc<locallycloud_amplify::Handler>>,
+    #[cfg(feature = "services")]
+    amplify_gen3: Option<Arc<locallycloud_amplify::gen3::Handler>>,
     architecture: Option<Arc<dyn crate::views::architecture::ArchitectureSource>>,
 }
 
@@ -67,6 +69,8 @@ pub struct LocallyCloudServer {
     tls_state: Option<Arc<locallycloud_state::StateDb>>,
     #[cfg(feature = "services")]
     amplify: Option<Arc<locallycloud_amplify::Handler>>,
+    #[cfg(feature = "services")]
+    amplify_gen3: Option<Arc<locallycloud_amplify::gen3::Handler>>,
     architecture: Option<Arc<dyn crate::views::architecture::ArchitectureSource>>,
 }
 
@@ -81,6 +85,8 @@ impl LocallyCloudServer {
             tls_state: None,
             #[cfg(feature = "services")]
             amplify: None,
+            #[cfg(feature = "services")]
+            amplify_gen3: None,
             architecture: None,
         }
     }
@@ -95,6 +101,12 @@ impl LocallyCloudServer {
     #[cfg(feature = "services")]
     pub fn with_amplify(mut self, handler: Arc<locallycloud_amplify::Handler>) -> Self {
         self.amplify = Some(handler);
+        self
+    }
+
+    #[cfg(feature = "services")]
+    pub fn with_amplify_gen3(mut self, handler: Arc<locallycloud_amplify::gen3::Handler>) -> Self {
+        self.amplify_gen3 = Some(handler);
         self
     }
 
@@ -249,6 +261,8 @@ impl LocallyCloudServer {
             ui_enabled: self.config.ui_enabled,
             #[cfg(feature = "services")]
             amplify: self.amplify,
+            #[cfg(feature = "services")]
+            amplify_gen3: self.amplify_gen3,
             architecture: self.architecture,
             dashboard: Arc::new(if self.config.ui_enabled {
                 DashboardContext::load(
@@ -992,9 +1006,16 @@ async fn tls_domain_handler(
             if !verified {
                 return StatusCode::MISDIRECTED_REQUEST.into_response();
             }
-            return match state.amplify {
-                Some(amplify) => amplify.serve_public(origin, req).await,
-                None => StatusCode::NOT_FOUND.into_response(),
+            use locallycloud_amplify::PublicOrigin::{Gen3Site, Gen3Upload, Site, Upload};
+            return match origin {
+                Upload | Site(_) => match state.amplify {
+                    Some(amplify) => amplify.serve_public(origin, req).await,
+                    None => StatusCode::NOT_FOUND.into_response(),
+                },
+                Gen3Upload | Gen3Site(_) => match state.amplify_gen3 {
+                    Some(amplify) => amplify.serve_public(origin, req).await,
+                    None => StatusCode::NOT_FOUND.into_response(),
+                },
             };
         }
     }

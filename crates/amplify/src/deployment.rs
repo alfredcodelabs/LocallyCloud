@@ -19,9 +19,11 @@ use crate::{
 };
 
 const UPLOAD_ORIGIN: &str = "amplify-upload.aws.localhost";
+const GEN3_UPLOAD_ORIGIN: &str = "amplifygen3-upload.aws.localhost";
+const GEN3_SITE_PREFIX: &str = "amplifygen3-site-";
 const SITE_PREFIX: &str = "amplify-site-";
 const SITE_SUFFIX: &str = ".aws.localhost";
-const UPLOAD_WINDOW_SECONDS: f64 = 8.0 * 60.0 * 60.0;
+pub(crate) const UPLOAD_WINDOW_SECONDS: f64 = 8.0 * 60.0 * 60.0;
 const EXPIRED: &str = "The deployment upload has expired";
 const CAPABILITY_LEN: usize = 32;
 const MAX_PARALLEL_UPLOADS: usize = 2;
@@ -51,11 +53,22 @@ pub(crate) const SCHEMA: &str = "
 pub enum PublicOrigin<'a> {
     Upload,
     Site(&'a str),
+    Gen3Upload,
+    Gen3Site(&'a str),
 }
 
 pub fn public_origin(host: &str) -> Option<PublicOrigin<'_>> {
     if host.eq_ignore_ascii_case(UPLOAD_ORIGIN) {
         return Some(PublicOrigin::Upload);
+    }
+    if host.eq_ignore_ascii_case(GEN3_UPLOAD_ORIGIN) {
+        return Some(PublicOrigin::Gen3Upload);
+    }
+    if let Some(id) = host
+        .strip_prefix(GEN3_SITE_PREFIX)
+        .and_then(|id| id.strip_suffix(SITE_SUFFIX))
+    {
+        return valid_capability(id).then_some(PublicOrigin::Gen3Site(id));
     }
     let id = host.strip_prefix(SITE_PREFIX)?.strip_suffix(SITE_SUFFIX)?;
     valid_capability(id).then_some(PublicOrigin::Site(id))
@@ -93,6 +106,14 @@ pub(crate) fn upload_url(port: NonZeroU16, kind: UploadKind, token: &str) -> Str
         "https://{UPLOAD_ORIGIN}:{port}{}?token={token}",
         kind.path()
     )
+}
+
+pub(crate) fn gen3_domain(port: NonZeroU16, id: &str) -> String {
+    format!("{GEN3_SITE_PREFIX}{id}{SITE_SUFFIX}:{port}")
+}
+
+pub(crate) fn gen3_upload_url(port: NonZeroU16, token: &str) -> String {
+    format!("https://{GEN3_UPLOAD_ORIGIN}:{port}/zip?token={token}")
 }
 
 fn site_id(t: &Target) -> String {
@@ -242,6 +263,29 @@ impl Hosting {
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_UPLOADS)),
         }
     }
+
+    pub(crate) fn permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+
+pub(crate) fn upload_token_hash(uri: &http::Uri) -> Result<String, StatusCode> {
+    let capability = uri
+        .query()
+        .and_then(|query| query.strip_prefix("token="))
+        .filter(|value| valid_capability(value))
+        .ok_or(StatusCode::FORBIDDEN)?;
+    Ok(digest(capability.as_bytes()))
+}
+
+pub(crate) async fn upload_body(body: Body) -> Result<axum::body::Bytes, StatusCode> {
+    tokio::time::timeout(UPLOAD_READ_TIMEOUT, to_bytes(body, archive::MAX_UPLOAD))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
 }
 
 impl Handler {
@@ -346,6 +390,7 @@ impl Handler {
         let result = match origin {
             PublicOrigin::Upload => self.upload(request).await,
             PublicOrigin::Site(id) => self.asset(id, request).await,
+            PublicOrigin::Gen3Upload | PublicOrigin::Gen3Site(_) => Err(StatusCode::NOT_FOUND),
         };
         result.unwrap_or_else(|status| status.into_response())
     }
@@ -356,26 +401,9 @@ impl Handler {
             (&Method::PUT, "/file") => UploadKind::File,
             _ => return Err(StatusCode::NOT_FOUND),
         };
-        let capability = request
-            .uri()
-            .query()
-            .and_then(|query| query.strip_prefix("token="))
-            .filter(|value| valid_capability(value))
-            .ok_or(StatusCode::FORBIDDEN)?;
-        let hash = digest(capability.as_bytes());
-        let permit = self
-            .hosting
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let body = tokio::time::timeout(
-            UPLOAD_READ_TIMEOUT,
-            to_bytes(request.into_body(), archive::MAX_UPLOAD),
-        )
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        let hash = upload_token_hash(request.uri())?;
+        let permit = self.hosting.permit()?;
+        let body = upload_body(request.into_body()).await?;
         let status = self
             .store
             .run(true, move |store, db| {
@@ -394,6 +422,38 @@ impl Handler {
     }
 
     async fn asset(&self, id: &str, request: Request<Body>) -> Result<Response, StatusCode> {
+        let asset = AssetRequest::new(&request)?;
+        let id = id.to_owned();
+        let path = asset.path.clone();
+        let data = self
+            .store
+            .run(false, move |store, db| {
+                let data: Vec<u8> = db
+                    .query_row(
+                        "SELECT payload FROM amplify_assets WHERE origin=?1 AND path=?2",
+                        params![id, path],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or(Error::NotFound)?;
+                store.open_payload(&["asset", &id, &path], &data)
+            })
+            .await
+            .map_err(|error| match error {
+                Error::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            })?;
+        asset.respond(data)
+    }
+}
+
+pub(crate) struct AssetRequest {
+    pub(crate) path: String,
+    head: bool,
+}
+
+impl AssetRequest {
+    pub(crate) fn new(request: &Request<Body>) -> Result<Self, StatusCode> {
         let head = request.method() == Method::HEAD;
         if !head && request.method() != Method::GET {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
@@ -414,34 +474,21 @@ impl Handler {
         if !archive::valid_path(path) {
             return Err(StatusCode::NOT_FOUND);
         }
-        let id = id.to_owned();
-        let path = path.to_owned();
-        let mime = content_type(&path);
-        let data = self
-            .store
-            .run(false, move |store, db| {
-                let data: Vec<u8> = db
-                    .query_row(
-                        "SELECT payload FROM amplify_assets WHERE origin=?1 AND path=?2",
-                        params![id, path],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or(Error::NotFound)?;
-                store.open_payload(&["asset", &id, &path], &data)
-            })
-            .await
-            .map_err(|error| match error {
-                Error::NotFound => StatusCode::NOT_FOUND,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            })?;
+        Ok(Self {
+            path: path.into(),
+            head,
+        })
+    }
+
+    pub(crate) fn respond(self, data: Vec<u8>) -> Result<Response, StatusCode> {
+        let mime = content_type(&self.path);
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
             .header(header::CONTENT_LENGTH, data.len())
             .header("x-content-type-options", "nosniff")
             .header(header::CACHE_CONTROL, "no-cache")
-            .body(if head {
+            .body(if self.head {
                 Body::empty()
             } else {
                 Body::from(data)

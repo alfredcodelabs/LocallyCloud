@@ -1,14 +1,16 @@
 //! The Amplify Gen 3 REST-JSON control plane (API version 2025-09-18).
 
 mod model;
+mod release;
 mod storage;
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use axum::response::{IntoResponse, Response};
-use http::Method;
+use http::{Method, StatusCode};
 use locallycloud_core::{
     error_mapping::AwsError,
     handler::{NativeHandler, ServiceRequest},
@@ -32,6 +34,8 @@ use serde_json::{json, Value};
 use model::{DefaultEnvironment, Document, EnvironmentType, PermissionMode, Permissions};
 use storage::Store;
 
+use crate::deployment::Hosting;
+
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_RESULTS: u32 = 50;
 const MAX_NEXT_TOKEN: usize = 2000;
@@ -42,6 +46,7 @@ enum Error {
     Denied,
     NotFound,
     Conflict(&'static str),
+    Busy,
     Unsupported(String),
     Internal,
 }
@@ -63,6 +68,11 @@ impl Error {
             Self::Denied => AwsError::new("AccessDeniedException", "Access denied", 403),
             Self::NotFound => AwsError::new("ResourceNotFoundException", "Resource not found", 404),
             Self::Conflict(message) => AwsError::new("ConflictException", message, 409),
+            Self::Busy => AwsError::new(
+                "ThrottlingException",
+                "Local source upload or deployment capacity reached",
+                429,
+            ),
             Self::Unsupported(message) => AwsError::new("UnsupportedOperation", message, 501),
             Self::Internal => {
                 AwsError::new("InternalServerException", "Internal service failure", 500)
@@ -142,6 +152,7 @@ enum Command {
     GetEnvironment,
     ListEnvironments(Page),
     DeleteEnvironment,
+    Release(release::Command),
 }
 
 impl Command {
@@ -157,6 +168,7 @@ impl Command {
             Self::GetEnvironment => "amplifygen3:GetEnvironment",
             Self::ListEnvironments(_) => "amplifygen3:ListEnvironments",
             Self::DeleteEnvironment => "amplifygen3:DeleteEnvironment",
+            Self::Release(command) => command.action(),
         }
     }
 
@@ -318,10 +330,14 @@ fn route(request: &ServiceRequest) -> Result<(Command, Target), Error> {
                 _ => return Err(unknown_operation()),
             }
         }
-        _ => return Err(unknown_operation()),
+        _ => release::route(request, &segments, &mut target)?
+            .map(Release)
+            .ok_or_else(unknown_operation)?,
     };
-    if !matches!(command, ListApps(_) | ListEnvironments(_))
-        && query.is_some_and(|query| !query.is_empty())
+    if !matches!(
+        command,
+        ListApps(_) | ListEnvironments(_) | Release(release::Command::List(_))
+    ) && query.is_some_and(|query| !query.is_empty())
     {
         return Err(Error::validation("Unexpected query parameters"));
     }
@@ -371,8 +387,9 @@ fn assign(caller: Option<&Caller>, target: &Target, role: &str) -> Result<(), Er
     Ok(())
 }
 
-struct Handler {
+pub struct Handler {
     store: Arc<Store>,
+    hosting: Hosting,
     registry: Weak<ServiceRegistry>,
 }
 
@@ -403,7 +420,10 @@ impl Handler {
                 delegated_identity: delegated.clone(),
                 source_service: SERVICE.into(),
                 action: command.action().into(),
-                resource: target.arn(),
+                resource: match command {
+                    Command::Release(command) => command.resource(target),
+                    _ => target.arn(),
+                },
                 context: context.clone(),
             })
             .map_err(|_| Error::Denied)?;
@@ -419,6 +439,9 @@ impl Handler {
         use Command::*;
         let (command, target) = route(request)?;
         let caller = self.authorize(request, &command, &target)?;
+        if let Release(command) = command {
+            return self.release(command, target).await;
+        }
         match &command {
             CreateApp { defaults, .. } => {
                 for environment in defaults.iter() {
@@ -448,7 +471,8 @@ impl Handler {
             | DeleteApp
             | GetEnvironment
             | ListEnvironments(_)
-            | DeleteEnvironment => {}
+            | DeleteEnvironment
+            | Release(_) => {}
         };
         self.store
             .run(command.writes(), move |store, db| match command {
@@ -535,6 +559,7 @@ impl Handler {
                     store.delete(db, &target)?;
                     Ok(json!({}))
                 }
+                Release(_) => Err(Error::Internal),
             })
             .await
     }
@@ -545,7 +570,11 @@ impl NativeHandler for Handler {
     async fn handle(&self, request: ServiceRequest) -> Response {
         match self.dispatch(&request).await {
             Ok(value) => {
-                let mut response = axum::Json(value).into_response();
+                let mut response = if value.is_null() {
+                    StatusCode::NO_CONTENT.into_response()
+                } else {
+                    axum::Json(value).into_response()
+                };
                 if let Ok(id) = http::HeaderValue::from_str(&request.request_id) {
                     response.headers_mut().insert("x-amzn-requestid", id);
                 }
@@ -559,20 +588,23 @@ impl NativeHandler for Handler {
 pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     db: Arc<StateDb>,
-) -> Result<(), &'static str> {
+    port: Option<NonZeroU16>,
+) -> Result<Arc<Handler>, &'static str> {
     let cipher = StateCipher::from_env().map_err(|_| "Amplify Gen 3 state key is unavailable")?;
     let store = Store::open(db, cipher).map_err(|_| {
         "Amplify Gen 3 state initialization failed; check the database and master key"
     })?;
+    let handler = Arc::new(Handler {
+        store: Arc::new(store),
+        hosting: Hosting::new(port),
+        registry: Arc::downgrade(registry),
+    });
     registry.register_native(
         ServiceName::new(SERVICE),
         ServiceMetadata::new(AwsProtocol::RestJson, None),
-        Arc::new(Handler {
-            store: Arc::new(store),
-            registry: Arc::downgrade(registry),
-        }),
+        handler.clone(),
     );
-    Ok(())
+    Ok(handler)
 }
 
 #[cfg(test)]
