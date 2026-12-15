@@ -357,51 +357,66 @@ fn visit(
                         .get("function_name")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    if !matches!(
-                        name,
-                        "count"
-                            | "count_star"
-                            | "sum"
-                            | "avg"
-                            | "min"
-                            | "max"
-                            | "concat"
-                            | "concat_ws"
-                            | "coalesce"
-                            | "nullif"
-                            | "if"
-                            | "lower"
-                            | "upper"
-                            | "length"
-                            | "substring"
-                            | "substr"
-                            | "trim"
-                            | "ltrim"
-                            | "rtrim"
-                            | "replace"
-                            | "abs"
-                            | "round"
-                            | "floor"
-                            | "ceil"
-                            | "date_trunc"
-                            | "date_part"
-                            | "year"
-                            | "month"
-                            | "day"
-                            | "+"
-                            | "-"
-                            | "*"
-                            | "/"
-                            | "%"
-                            | "~~"
-                            | "!~~"
-                    ) || ["schema", "catalog"].iter().any(|key| {
-                        object
-                            .get(*key)
+                    // DuckDB serializes the SQL ROW constructor as main.row.
+                    let qualified = object
+                        .get("catalog")
+                        .and_then(Value::as_str)
+                        .is_some_and(|catalog| !catalog.is_empty())
+                        || object
+                            .get("schema")
                             .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
-                    }) {
-                        return Err(failure("Unsupported function in DuckDB SELECT", 0));
+                            .is_some_and(|schema| {
+                                !schema.is_empty() && (name != "row" || schema != "main")
+                            });
+                    if qualified
+                        || !matches!(
+                            name,
+                            "count"
+                                | "count_star"
+                                | "sum"
+                                | "avg"
+                                | "min"
+                                | "max"
+                                | "concat"
+                                | "concat_ws"
+                                | "row"
+                                | "coalesce"
+                                | "nullif"
+                                | "if"
+                                | "lower"
+                                | "upper"
+                                | "length"
+                                | "substring"
+                                | "substr"
+                                | "trim"
+                                | "ltrim"
+                                | "rtrim"
+                                | "replace"
+                                | "abs"
+                                | "round"
+                                | "floor"
+                                | "ceil"
+                                | "date_trunc"
+                                | "date_part"
+                                | "year"
+                                | "month"
+                                | "day"
+                                | "+"
+                                | "-"
+                                | "*"
+                                | "/"
+                                | "%"
+                                | "~~"
+                                | "!~~"
+                        )
+                    {
+                        return Err(failure(
+                            format!(
+                                "Unsupported function in DuckDB SELECT: {}",
+                                name.chars().take(128).collect::<String>()
+                            ),
+                            0,
+                        ));
                     }
                 }
                 _ => {}
@@ -481,8 +496,8 @@ mod tests {
             assert!(super::dependencies(&wrap(reference), Some("lake")).is_err());
         }
         let mut ast = ast;
-        ast["statements"][0]["node"]["select_list"] =
-            json!([{"class":"FUNCTION","type":"FUNCTION","function_name":"count_star"}]);
+        ast["statements"][0]["node"]["select_list"] = json!([{"class":"FUNCTION","type":"FUNCTION","function_name":"count_star"},
+                   {"class":"FUNCTION","type":"FUNCTION","function_name":"row","schema":"main","catalog":""}]);
         assert!(super::dependencies(&ast, Some("lake")).is_ok());
         ast["statements"][0]["node"]["cte_map"] = json!({"map":[{"key":"hidden"}]});
         assert!(super::dependencies(&ast, Some("lake")).is_err());

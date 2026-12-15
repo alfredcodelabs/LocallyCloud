@@ -1603,6 +1603,15 @@ async fn read_query(
     spec: &QuerySpec,
     engine: Option<&dyn IcebergQueryEngine>,
 ) -> Result<(QueryResult, u64), WorkerFailure> {
+    if matches!(
+        sql::statement_keyword(&spec.query_string).as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "ALTER" | "DROP" | "TRUNCATE"
+    ) {
+        return Err(WorkerFailure::failed(
+            "DML and DDL are not supported by local Athena",
+            0,
+        ));
+    }
     if spec.engine == workgroups::Engine::DuckDB {
         return match engine { Some(engine) => engine.query_sql(duckdb::QueryAccess { registry, scope, caller, record }, &spec.query_string, spec.context.as_ref().and_then(|context| context.database.as_deref())).await, None => Err(WorkerFailure::failed("DuckDB engine is not configured; install the official DuckDB CLI and extensions and configure LOCALLYCLOUD_DUCKDB_BIN", 0)) };
     }
@@ -1611,14 +1620,14 @@ async fn read_query(
     }
     let parsed = match SqlParser::new(&spec.query_string).parse() {
         Ok(parsed) => parsed,
-        Err(reason) => {
+        Err(_) => {
             return match engine {
                 Some(engine) => engine.query_sql(
                     duckdb::QueryAccess { registry, scope, caller, record },
                     &spec.query_string,
                     spec.context.as_ref().and_then(|c| c.database.as_deref()),
                 ).await,
-                None => Err(WorkerFailure::failed(format!("Unsupported SQL: {reason}; built-in Athena supports single-table SELECT with simple predicates"), 0)),
+                None => Err(WorkerFailure::failed("The built-in Athena engine could not parse this query. For broader SELECT queries, configure LOCALLYCLOUD_DUCKDB_BIN", 0)),
             };
         }
     };
@@ -3138,6 +3147,27 @@ async fn glue_json_request<T: DeserializeOwned>(
         .await
         .map_err(|_| WorkerFailure::failed("Glue response exceeded the supported limit", 0))?;
     if !status.is_success() {
+        if operation == "GetTable"
+            && serde_json::from_slice::<Value>(&response_body)
+                .ok()
+                .and_then(|error| {
+                    error["__type"]
+                        .as_str()
+                        .map(|name| name.rsplit('#').next() == Some("EntityNotFoundException"))
+                })
+                == Some(true)
+        {
+            if let (Some(database), Some(table)) =
+                (body["DatabaseName"].as_str(), body["Name"].as_str())
+            {
+                return Err(WorkerFailure::failed(
+                    format!(
+                        "TABLE_NOT_FOUND: Table 'awsdatacatalog.{database}.{table}' does not exist"
+                    ),
+                    0,
+                ));
+            }
+        }
         return Err(WorkerFailure::failed(
             format!("Glue {operation} failed with status {status}"),
             0,

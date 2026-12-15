@@ -218,6 +218,23 @@ pub(super) struct SqlParser<'a> {
     position: usize,
 }
 
+pub(super) fn statement_keyword(mut input: &str) -> String {
+    loop {
+        input = input.trim_start();
+        if let Some(comment) = input.strip_prefix("--") {
+            input = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = input.strip_prefix("/*") {
+            input = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else {
+            return input
+                .split(|character: char| !character.is_ascii_alphabetic())
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+        }
+    }
+}
+
 impl<'a> SqlParser<'a> {
     pub(super) fn new(input: &'a str) -> Self {
         Self {

@@ -516,11 +516,9 @@ async fn main() {
             .tls
             .as_ref()
             .map_or("aws.localhost", |tls| tls.hostname.as_str());
-        let scheme = if config.allow_http { "http" } else { "https" };
-        config.external_endpoint = Some(format!(
-            "{scheme}://{hostname}:{}",
-            config.listen_addr.port()
-        ));
+        // The services binary always configures explicit or automatic TLS.
+        config.external_endpoint =
+            Some(format!("https://{hostname}:{}", config.listen_addr.port()));
     }
     let endpoint =
         EndpointResolver::resolve(config.external_endpoint.as_deref(), config.listen_addr);
@@ -1153,10 +1151,27 @@ async fn main() {
     }
     let rds_registry = registry.clone();
     let rds_config = startup.rds;
-    let rds = initialize_persistent_service("rds", move || {
+    let rds_data_dir = rds_config.data_dir.clone();
+    let rds = match tokio::task::spawn_blocking(move || {
         locallycloud_rds::register(&rds_registry, rds_config, rds_packs)
     })
-    .await;
+    .await
+    {
+        Ok(Ok(handler)) => Ok(handler),
+        Ok(Err(error)) => Err(("state_initialization_failed", error.to_string())),
+        Err(error) => Err(("initializer_task_failed", error.to_string())),
+    }
+    .unwrap_or_else(|(cause_code, error)| {
+        tracing::error!(
+            service = "rds",
+            operation = "startup",
+            cause_code,
+            directory = %rds_data_dir.display(),
+            %error,
+            "RDS startup failed. Check LOCALLYCLOUD_RDS_DATA_DIR"
+        );
+        std::process::exit(4);
+    });
     if let Err(error) = rds.recover_runtime().await {
         tracing::error!(%error,"RDS runtime recovery failed; data retained");
         std::process::exit(4);

@@ -26,6 +26,9 @@ const MAX_PAGE_ITEMS: u32 = 10_000;
 const DEFAULT_DESCRIBE_ITEMS: u16 = 50;
 const MAX_DESCRIBE_ITEMS: u16 = 100;
 const MAX_SOURCE_GROUPS: usize = 50;
+const MAX_DISCOVERED_FIELDS: usize = 200;
+const MAX_FIELD_BYTES: usize = 256;
+const MAX_DISCOVERY_DEPTH: usize = 32;
 const RESULT_TOKEN_TTL_MS: i64 = 60 * 60 * 1_000;
 const DESCRIBE_TOKEN_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 const MAX_TOKEN_BYTES: usize = 64 * 1_024;
@@ -142,6 +145,47 @@ enum Expr {
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Compare(String, CompareOp, Scalar),
+    Not(Box<Expr>),
+    Present(String),
+    Match(String, MatchPattern, bool),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum MatchPattern {
+    Text(String),
+    Regex(#[serde(with = "filter_regex")] regex::Regex),
+}
+
+mod filter_regex {
+    use regex::{Regex, RegexBuilder};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const MAX_REGEX_BYTES: usize = 1024;
+    const REGEX_SIZE_LIMIT: usize = 256 * 1024;
+
+    pub(super) fn compile(pattern: &str) -> Result<Regex, super::LogsError> {
+        if pattern.len() > MAX_REGEX_BYTES {
+            return Err(super::malformed("filter regular expression is too long"));
+        }
+        RegexBuilder::new(pattern)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .build()
+            .map_err(|_| super::malformed("filter regular expression is invalid"))
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        regex: &Regex,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(regex.as_str())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Regex, D::Error> {
+        let pattern = String::deserialize(deserializer)?;
+        compile(&pattern).map_err(|_| serde::de::Error::custom("invalid filter regular expression"))
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -501,11 +545,8 @@ fn compile_query(query: &str) -> Result<QueryPlan, LogsError> {
     if query.is_empty() || query.chars().count() > MAX_QUERY_CHARS {
         return Err(malformed("queryString is outside supported limits"));
     }
-    if query.to_ascii_lowercase().contains("source ") {
-        return Err(malformed("SOURCE is not supported"));
-    }
     let mut commands = Vec::new();
-    for segment in query.split('|') {
+    for segment in query_pipeline(query)? {
         let segment = segment.trim();
         if segment.is_empty() {
             return Err(malformed("query pipeline contains an empty command"));
@@ -521,6 +562,7 @@ fn compile_query(query: &str) -> Result<QueryPlan, LogsError> {
             "sort" => parse_sort(rest)?,
             "limit" => Command::Limit(parse_limit(rest)?),
             "stats" => parse_stats(rest)?,
+            "source" => return Err(malformed("SOURCE is not supported")),
             _ => return Err(malformed("query command is not supported")),
         };
         commands.push(command);
@@ -529,6 +571,34 @@ fn compile_query(query: &str) -> Result<QueryPlan, LogsError> {
         return Err(malformed("queryString must contain a command"));
     }
     Ok(QueryPlan { commands })
+}
+
+fn query_pipeline(query: &str) -> Result<Vec<&str>, LogsError> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut delimiter = None;
+    let mut escaped = false;
+    for (index, character) in query.char_indices() {
+        if let Some(active) = delimiter {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active {
+                delimiter = None;
+            }
+        } else if matches!(character, '\'' | '"' | '/') {
+            delimiter = Some(character);
+        } else if character == '|' {
+            segments.push(&query[start..index]);
+            start = index + 1;
+        }
+    }
+    if delimiter.is_some() {
+        return Err(malformed("query contains an unterminated literal"));
+    }
+    segments.push(&query[start..]);
+    Ok(segments)
 }
 
 fn parse_field_list(source: &str) -> Result<Vec<String>, LogsError> {
@@ -601,7 +671,7 @@ fn parse_stats(source: &str) -> Result<Command, LogsError> {
 
 fn valid_field(field: &str) -> bool {
     !field.is_empty()
-        && field.len() <= 256
+        && field.len() <= MAX_FIELD_BYTES
         && field
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'_' | b'.' | b'-'))
@@ -620,18 +690,48 @@ fn event_row(event: &QuerySnapshotEvent) -> WorkingRow {
     );
     fields.insert("@log".into(), Scalar::String(event.group_name.clone()));
     if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&event.message) {
-        for (name, value) in object {
-            if !name.starts_with('@') {
-                if let Some(value) = json_scalar(value) {
-                    fields.insert(name, value);
-                }
-            }
-        }
+        let field_limit = fields.len() + MAX_DISCOVERED_FIELDS;
+        discover_fields(object, "", 1, field_limit, &mut fields);
     }
     WorkingRow {
         fields,
         projection: None,
         order_key: (event.timestamp_ms, event.put_ordinal, event.event_ordinal),
+    }
+}
+
+fn discover_fields(
+    object: serde_json::Map<String, Value>,
+    prefix: &str,
+    depth: usize,
+    field_limit: usize,
+    fields: &mut BTreeMap<String, Scalar>,
+) {
+    for (key, value) in object {
+        if fields.len() >= field_limit {
+            break;
+        }
+        if (prefix.is_empty() && key.starts_with('@')) || key.is_empty() {
+            continue;
+        }
+        if prefix.len() + usize::from(!prefix.is_empty()) + key.len() > MAX_FIELD_BYTES {
+            continue;
+        }
+        let name = if prefix.is_empty() {
+            key
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match value {
+            Value::Object(child) if depth < MAX_DISCOVERY_DEPTH => {
+                discover_fields(child, &name, depth + 1, field_limit, fields);
+            }
+            value => {
+                if let Some(value) = json_scalar(value) {
+                    fields.insert(name, value);
+                }
+            }
+        }
     }
 }
 
@@ -723,6 +823,16 @@ impl Expr {
         match self {
             Self::And(left, right) => left.matches(fields) && right.matches(fields),
             Self::Or(left, right) => left.matches(fields) || right.matches(fields),
+            Self::Not(expression) => !expression.matches(fields),
+            Self::Present(field) => fields.contains_key(field),
+            Self::Match(field, pattern, negate) => fields.get(field).is_some_and(|actual| {
+                let text = actual.text();
+                let matched = match pattern {
+                    MatchPattern::Text(expected) => text.contains(expected),
+                    MatchPattern::Regex(regex) => regex.is_match(&text),
+                };
+                matched != *negate
+            }),
             Self::Compare(field, operator, expected) => fields
                 .get(field)
                 .and_then(|actual| actual.compare(expected))
@@ -754,6 +864,11 @@ enum FilterToken {
     Field(String),
     Literal(Scalar),
     Operator(CompareOp),
+    Regex(String),
+    Like,
+    RegexMatch(bool),
+    Not,
+    Present,
     And,
     Or,
     LeftParen,
@@ -800,6 +915,19 @@ impl FilterParser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, LogsError> {
+        if matches!(self.tokens.get(self.position), Some(FilterToken::Not)) {
+            self.position += 1;
+            return Ok(Expr::Not(Box::new(self.parse_primary()?)));
+        }
+        if matches!(self.tokens.get(self.position), Some(FilterToken::Present)) {
+            let Some([FilterToken::LeftParen, FilterToken::Field(field), FilterToken::RightParen]) =
+                self.tokens.get(self.position + 1..self.position + 4)
+            else {
+                return Err(malformed("ispresent requires one field"));
+            };
+            self.position += 4;
+            return Ok(Expr::Present(field.clone()));
+        }
         if matches!(self.tokens.get(self.position), Some(FilterToken::LeftParen)) {
             self.position += 1;
             let expression = self.parse_or()?;
@@ -816,6 +944,26 @@ impl FilterParser {
             return Err(malformed("filter field is missing"));
         };
         self.position += 1;
+        let matching = match self.tokens.get(self.position..) {
+            Some([FilterToken::Like, ..]) => Some((false, false, 1)),
+            Some([FilterToken::Not, FilterToken::Like, ..]) => Some((true, false, 2)),
+            Some([FilterToken::RegexMatch(negate), ..]) => Some((*negate, true, 1)),
+            _ => None,
+        };
+        if let Some((negate, regex_only, consumed)) = matching {
+            self.position += consumed;
+            let pattern = match self.tokens.get(self.position) {
+                Some(FilterToken::Literal(Scalar::String(value))) if !regex_only => {
+                    MatchPattern::Text(value.clone())
+                }
+                Some(FilterToken::Regex(pattern)) => {
+                    MatchPattern::Regex(filter_regex::compile(pattern)?)
+                }
+                _ => return Err(malformed("filter match pattern is missing or invalid")),
+            };
+            self.position += 1;
+            return Ok(Expr::Match(field, pattern, negate));
+        }
         let Some(FilterToken::Operator(operator)) = self.tokens.get(self.position).cloned() else {
             return Err(malformed("filter operator is missing"));
         };
@@ -848,6 +996,14 @@ fn lex_filter(source: &str) -> Result<Vec<FilterToken>, LogsError> {
             b')' => {
                 tokens.push(FilterToken::RightParen);
                 index += 1;
+            }
+            b'=' if bytes.get(index + 1) == Some(&b'~') => {
+                tokens.push(FilterToken::RegexMatch(false));
+                index += 2;
+            }
+            b'!' if bytes.get(index + 1..index + 3) == Some(b"=~") => {
+                tokens.push(FilterToken::RegexMatch(true));
+                index += 3;
             }
             b'=' => {
                 tokens.push(FilterToken::Operator(CompareOp::Eq));
@@ -898,11 +1054,28 @@ fn lex_filter(source: &str) -> Result<Vec<FilterToken>, LogsError> {
                 tokens.push(FilterToken::Literal(Scalar::String(value)));
                 index += 1;
             }
+            b'/' => {
+                let start = index + 1;
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'/' {
+                    index += if bytes[index] == b'\\' { 2 } else { 1 };
+                }
+                if index >= bytes.len() {
+                    return Err(malformed("filter regular expression is unterminated"));
+                }
+                let mut pattern = source[start..index].to_owned();
+                index += 1;
+                if bytes.get(index) == Some(&b'i') {
+                    pattern.insert_str(0, "(?i)");
+                    index += 1;
+                }
+                tokens.push(FilterToken::Regex(pattern));
+            }
             _ => {
                 let start = index;
                 while index < bytes.len()
                     && !bytes[index].is_ascii_whitespace()
-                    && !matches!(bytes[index], b'(' | b')' | b'=' | b'!' | b'<' | b'>')
+                    && !matches!(bytes[index], b'(' | b')' | b'=' | b'!' | b'<' | b'>' | b'/')
                 {
                     index += 1;
                 }
@@ -914,6 +1087,16 @@ fn lex_filter(source: &str) -> Result<Vec<FilterToken>, LogsError> {
                 let token = match lower.as_str() {
                     "and" => FilterToken::And,
                     "or" => FilterToken::Or,
+                    "like" => FilterToken::Like,
+                    "not" => FilterToken::Not,
+                    "ispresent"
+                        if bytes[index..]
+                            .iter()
+                            .find(|byte| !byte.is_ascii_whitespace())
+                            == Some(&b'(') =>
+                    {
+                        FilterToken::Present
+                    }
                     "true" => FilterToken::Literal(Scalar::Bool(true)),
                     "false" => FilterToken::Literal(Scalar::Bool(false)),
                     "null" => FilterToken::Literal(Scalar::Null),
@@ -968,6 +1151,54 @@ fn validate_query_id(query_id: &str) -> Result<(), LogsError> {
 
 fn malformed(message: &str) -> LogsError {
     LogsError::MalformedQuery(message.into())
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn matching_presence_and_alternation_survive_plan_persistence() {
+        let fields = BTreeMap::from([("event".to_owned(), Scalar::String("SAP|posted".into()))]);
+        let cases = [
+            (r#"event like "|posted""#, true),
+            (r#"event not like "posted""#, false),
+            ("event like /(?i)sap|ledger/", true),
+            ("event =~ /sap/i and ispresent(event)", true),
+            ("not (ispresent(missing) or event !=~ /SAP/)", true),
+        ];
+        for (filter, expected) in cases {
+            let query = format!("filter {filter} | limit 10");
+            let plan = compile_query(&query).unwrap();
+            let plan: QueryPlan =
+                serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+            let Command::Filter(expression) = &plan.commands[0] else {
+                panic!("first command must be a filter");
+            };
+            assert_eq!(expression.matches(&fields), expected, "{filter}");
+        }
+        assert!(compile_query("filter event like /(/ | limit 10").is_err());
+    }
+
+    #[test]
+    fn discovers_nested_json_fields_without_replacing_system_fields() {
+        let event = QuerySnapshotEvent {
+            group_name: "group".into(),
+            stream_name: "stream".into(),
+            timestamp_ms: 0,
+            put_ordinal: 0,
+            event_ordinal: 0,
+            message: r#"{"phase":{"recorded":"ok"},"@log":"other"}"#.into(),
+        };
+        let row = event_row(&event);
+        let expression =
+            FilterParser::new(r#"ispresent(phase.recorded) and phase.recorded like "ok""#)
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert!(expression.matches(&row.fields));
+        assert_eq!(row.fields["@log"].text(), "group");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

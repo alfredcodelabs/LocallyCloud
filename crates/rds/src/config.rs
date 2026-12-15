@@ -115,6 +115,17 @@ impl RdsConfig {
             .or(self.data_dir)
             .map(Ok)
             .unwrap_or_else(|| {
+                if get("LOCALLYCLOUD_STATE_DB").is_some_and(|path| !path.is_empty()) {
+                    return locallycloud_state::StateDb::default_path_from_lookup(get)
+                        .map(|mut path| {
+                            path.as_mut_os_string().push(".rds");
+                            path
+                        })
+                        .map_err(|_| {
+                            "Could not resolve RDS data directory from the state database"
+                                .to_owned()
+                        });
+                }
                 locallycloud_state::StateDb::data_dir_from_lookup(get)
                     .map(|path| path.join("rds"))
                     .map_err(|_| "Could not resolve RDS data directory".to_owned())
@@ -201,6 +212,26 @@ mod tests {
             PathBuf::from("/home/test/.local/share/locallycloud/rds")
         );
         assert!(default.pg_bin_dir.is_none());
+    }
+
+    #[test]
+    fn state_db_selects_rds_directory_unless_explicitly_overridden() {
+        let lookup = |key: &str| match key {
+            "LOCALLYCLOUD_STATE_DB" => Some("/state/custom.sqlite3".into()),
+            "XDG_DATA_HOME" => Some("/data".into()),
+            _ => None,
+        };
+        let config = RdsConfig::default()
+            .resolve_with(&lookup, Path::new("/start"))
+            .unwrap();
+        assert_eq!(config.data_dir, Path::new("/state/custom.sqlite3.rds"));
+        let explicit = RdsConfig {
+            data_dir: Some("/existing/rds".into()),
+            ..Default::default()
+        }
+        .resolve_with(&lookup, Path::new("/start"))
+        .unwrap();
+        assert_eq!(explicit.data_dir, Path::new("/existing/rds"));
     }
 
     #[test]

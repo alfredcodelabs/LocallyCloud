@@ -329,9 +329,20 @@ impl StartupConfig {
             .route53
             .resolve_with(get)
             .map_err(StartupError::Invalid)?;
+        // The RDS directory follows either form of an explicit SQLite override.
+        let rds_lookup = |name: &str| {
+            get(name).or_else(|| match name {
+                "LOCALLYCLOUD_STATE_DB" => document
+                    .state
+                    .path
+                    .as_ref()
+                    .map(|path| path.as_os_str().to_owned()),
+                _ => None,
+            })
+        };
         let rds = document
             .rds
-            .resolve_with(get, &current_dir)
+            .resolve_with(&rds_lookup, &current_dir)
             .map_err(StartupError::Invalid)?;
         let lambda = document
             .lambda
