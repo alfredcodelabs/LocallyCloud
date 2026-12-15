@@ -3,6 +3,7 @@
 mod archive;
 mod deployment;
 mod file_uploads;
+pub mod gen3;
 mod store;
 
 pub use deployment::{public_origin, PublicOrigin};

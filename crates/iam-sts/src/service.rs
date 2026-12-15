@@ -19,6 +19,7 @@ use axum::body::Body;
 use axum::response::Response;
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+use locallycloud_core::integration::amplifygen3;
 use locallycloud_core::integration::authorization::{
     AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, Denial, DenialReason,
     Refusal, ResourcePolicyDecision, ResourcePolicyError, ResourcePolicyEvaluationRequest,
@@ -181,6 +182,7 @@ impl IamStsState {
                 "cloudformation.amazonaws.com" => ("cloudformation", "stack/"),
                 "logs.amazonaws.com" => ("logs", "log-group:"),
                 "s3.amazonaws.com" => ("s3", ""),
+                amplifygen3::SERVICE_PRINCIPAL => (amplifygen3::SERVICE, amplifygen3::APP_PREFIX),
                 _ => return Err(AuthorizationError::InvalidRequest),
             };
             if parts.len() != 6
@@ -200,6 +202,8 @@ impl IamStsState {
                         })))
                 || !parts[5].starts_with(resource_prefix)
                 || parts[5].len() == resource_prefix.len()
+                || (expected_service == amplifygen3::SERVICE
+                    && !amplifygen3::is_environment_resource(parts[5]))
                 || (expected_service == "execute-api"
                     && (parts[5].split('/').count() < 3 || parts[5].starts_with('/')))
             {
@@ -3309,6 +3313,10 @@ mod tests {
             (
                 "pipes",
                 format!("arn:aws:pipes:us-east-1:{account}:pipe/Orders"),
+            ),
+            (
+                "amplifygen3",
+                format!("arn:aws:amplifygen3:us-east-1:{account}:app/site/environment/preview"),
             ),
         ] {
             set_trust(

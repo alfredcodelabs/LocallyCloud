@@ -2773,6 +2773,7 @@ dependencies = [
  "md-5 0.10.6",
  "percent-encoding",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

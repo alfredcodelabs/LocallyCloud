@@ -31,6 +31,7 @@ use crate::router::{
 const STANDALONE_BACKEND_URL: &str = "http://127.0.0.1:1";
 const STANDALONE_UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+pub mod amplifygen3;
 pub mod arn;
 pub mod authorization;
 pub mod correlation;

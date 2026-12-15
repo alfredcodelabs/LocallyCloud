@@ -68,20 +68,13 @@ impl Store {
         operation: impl FnOnce(&Self, &Transaction<'_>) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut db = store.db.connection().map_err(|_| Error::Internal)?;
-            let mode = if write {
-                TransactionBehavior::Immediate
-            } else {
-                TransactionBehavior::Deferred
-            };
-            let transaction = db.transaction_with_behavior(mode)?;
-            let result = operation(&store, &transaction)?;
-            transaction.commit()?;
-            Ok(result)
-        })
+        transaction(
+            self.db.clone(),
+            write,
+            || Error::Internal,
+            move |txn| operation(&store, txn),
+        )
         .await
-        .map_err(|_| Error::Internal)?
     }
 
     fn context<'a>(target: &'a Target, app: &'a str, branch: &'a str) -> [&'a str; 6] {
@@ -218,4 +211,30 @@ impl Store {
         }
         Ok(page)
     }
+}
+
+pub(crate) async fn transaction<T, E>(
+    db: Arc<StateDb>,
+    write: bool,
+    internal: fn() -> E,
+    operation: impl FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<rusqlite::Error> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut db = db.connection().map_err(|_| internal())?;
+        let mode = if write {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        };
+        let transaction = db.transaction_with_behavior(mode)?;
+        let result = operation(&transaction)?;
+        transaction.commit()?;
+        Ok(result)
+    })
+    .await
+    .map_err(|_| internal())?
 }

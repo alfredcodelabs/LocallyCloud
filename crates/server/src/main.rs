@@ -1060,6 +1060,14 @@ async fn main() {
         })
         .await
     };
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        initialize_persistent_service("amplifygen3", move || {
+            locallycloud_amplify::gen3::register_with_state(&registry, state)
+        })
+        .await;
+    }
     let waf = {
         let state = state.clone();
         let resolver = Arc::new(gateway_waf.clone());
