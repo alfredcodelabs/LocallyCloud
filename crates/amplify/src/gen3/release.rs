@@ -32,6 +32,8 @@ use crate::{
 const DEPLOYMENT_ID_LENGTH: usize = 10;
 const MAX_SOURCE_ID: usize = 128;
 const MAX_DESCRIPTION: usize = 256;
+const MAX_TRUSTED_RELEASE_ORIGINS: i64 = 100;
+const RECENT_DEPLOYMENT_LOOKUP_LIMIT: i64 = 256;
 const SOURCE_TYPE: &str = "PREBUILT_ARTIFACT";
 const SUCCEEDED: &str = "SUCCEEDED";
 const FAILED: &str = "FAILED";
@@ -381,6 +383,19 @@ impl Handler {
         .map_err(|_| Error::Internal)?
     }
 
+    pub(super) async fn trusted_release_origin(
+        &self,
+        backend_id: uuid::Uuid,
+        site_id: &str,
+    ) -> Result<bool, Error> {
+        let site_id = site_id.to_owned();
+        self.store
+            .run(false, move |store, db| {
+                is_trusted_release(store, db, backend_id, &site_id)
+            })
+            .await
+    }
+
     pub async fn serve_public(&self, origin: PublicOrigin<'_>, request: Request<Body>) -> Response {
         let result = match origin {
             PublicOrigin::Gen3Upload
@@ -611,6 +626,71 @@ fn details(
         value["DomainName"] = json!(gen3_domain(port, origin));
     }
     Ok(value)
+}
+
+fn is_trusted_release(
+    store: &Store,
+    db: &Transaction<'_>,
+    backend_id: uuid::Uuid,
+    site_id: &str,
+) -> Result<bool, Error> {
+    let backend_key = backend_id.simple().to_string();
+    let candidate = db
+        .query_row(
+            "SELECT d.account,d.region,d.app,d.environment,d.id,d.payload
+             FROM amplifygen3_deployments AS d
+             JOIN amplifygen3_backends AS b USING (account,region,app,environment)
+             WHERE d.origin=?1 AND b.id=?2",
+            params![site_id, backend_key],
+            |row| {
+                let target = Target {
+                    account: row.get(0)?,
+                    region: row.get(1)?,
+                    app: row.get(2)?,
+                    environment: row.get(3)?,
+                };
+                Ok((target, row.get::<_, String>(4)?, row.get::<_, Vec<u8>>(5)?))
+            },
+        )
+        .optional()?;
+    let Some((target, id, payload)) = candidate else {
+        return Ok(false);
+    };
+    let record = details(store, &target, &id, site_id, &payload, None)?;
+    if record["Status"] != SUCCEEDED
+        || record
+            .pointer("/Branch/Backend/PublishableKeyId")
+            .and_then(Value::as_str)
+            != Some(backend_key.as_str())
+    {
+        return Ok(false);
+    }
+
+    // Publishing an artifact writes its assets or compute row in the same transaction.
+    // Limit release rows before filtering successes so failed deployments cannot grow
+    // the work an unauthenticated browser preflight makes SQLite perform.
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM (
+            SELECT recent.origin FROM (
+                SELECT origin,created,id FROM amplifygen3_deployments
+                WHERE account=?1 AND region=?2 AND app=?3 AND environment=?4
+                ORDER BY created DESC,id DESC LIMIT ?5
+            ) AS recent
+            WHERE EXISTS (SELECT 1 FROM amplifygen3_assets WHERE origin=recent.origin)
+                OR EXISTS (SELECT 1 FROM amplifygen3_compute WHERE origin=recent.origin)
+            ORDER BY recent.created DESC,recent.id DESC LIMIT ?6
+        ) WHERE origin=?7)",
+        params![
+            target.account,
+            target.region,
+            target.app,
+            target.environment,
+            RECENT_DEPLOYMENT_LOOKUP_LIMIT,
+            MAX_TRUSTED_RELEASE_ORIGINS,
+            site_id
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 fn get(

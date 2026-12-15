@@ -1,17 +1,24 @@
 //! Public SDK routes for the private Gen 3 backend gateway.
-use axum::{body::Body, response::Response};
-use http::{header, HeaderMap, Method, Request, StatusCode};
-use tokio::sync::oneshot;
+mod cors;
+
+use axum::{
+    body::Body,
+    response::{IntoResponse, Response},
+};
+use http::{header, HeaderMap, HeaderName, Method, Request, StatusCode};
+use tokio::sync::{oneshot, OwnedSemaphorePermit};
 use uuid::Uuid;
 
 use super::{
-    backend::{publishable_key, LOCAL_PUBLISHABLE_KEY},
+    backend::{backend_origin, publishable_key, LOCAL_PUBLISHABLE_KEY},
     guest_http, Handler,
 };
 
 const API_KEY: &str = "apikey";
 const AUTH_SESSION: &str = "x-amplifygen3-session";
 const GATEWAY_HOST: &str = "localhost";
+const PROFILE_HEADERS: [&str; 2] = ["accept-profile", "content-profile"];
+const PUBLIC_SCHEMA: &[u8] = b"public";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
@@ -45,15 +52,18 @@ fn route(method: &Method, path: &str) -> Option<Route> {
     }
 }
 
-fn constrain(request: &mut Request<Body>, id: Uuid) -> Result<(), StatusCode> {
+struct Admission {
+    route: Route,
+    browser: Option<cors::BrowserRequest>,
+}
+
+fn classify(request: &Request<Body>) -> Result<Admission, StatusCode> {
     if request.headers().contains_key(header::UPGRADE) {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
     let preflight = request.method() == Method::OPTIONS;
     let method = if preflight {
-        request
-            .headers()
-            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+        cors::single(request.headers(), header::ACCESS_CONTROL_REQUEST_METHOD)?
             .and_then(|value| Method::from_bytes(value.as_bytes()).ok())
             .ok_or(StatusCode::BAD_REQUEST)?
     } else {
@@ -69,9 +79,18 @@ fn constrain(request: &mut Request<Body>, id: Uuid) -> Result<(), StatusCode> {
     }) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    let browser = if route == Route::Health {
+        None
+    } else {
+        cors::BrowserRequest::parse(request.headers(), preflight.then_some(method), route)?
+    };
+    Ok(Admission { route, browser })
+}
+
+fn constrain(request: &mut Request<Body>, id: Uuid, route: Route) -> Result<(), StatusCode> {
+    let requires_key = request.method() != Method::OPTIONS && route != Route::Health;
     let headers = request.headers_mut();
     let mut api_keys = headers.get_all(API_KEY).iter();
-    let requires_key = !preflight && route != Route::Health;
     if requires_key
         && (api_keys
             .next()
@@ -99,17 +118,19 @@ fn constrain(request: &mut Request<Body>, id: Uuid) -> Result<(), StatusCode> {
             return Err(StatusCode::UNAUTHORIZED);
         }
     }
+    if route == Route::Data && headers.contains_key(header::ORIGIN) {
+        for name in PROFILE_HEADERS {
+            if cors::single(headers, HeaderName::from_static(name))?
+                .is_some_and(|value| value.as_bytes() != PUBLIC_SCHEMA)
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    }
     let mut allowed = HeaderMap::new();
     if route != Route::Health {
         for (name, value) in headers.iter() {
-            let known = match name.as_str() {
-                "accept" | "content-type" | "origin" | "connection" => true,
-                "access-control-request-method" | "access-control-request-headers" => preflight,
-                "authorization" | "prefer" | "range" | "range-unit" => route == Route::Data,
-                AUTH_SESSION => route == Route::Auth,
-                _ => false,
-            };
-            if known {
+            if name == header::CONNECTION || forwarded_header(name.as_str(), route) {
                 allowed.append(name, value.clone());
             }
         }
@@ -127,13 +148,52 @@ fn constrain(request: &mut Request<Body>, id: Uuid) -> Result<(), StatusCode> {
     Ok(())
 }
 
+fn forwarded_header(name: &str, route: Route) -> bool {
+    match name {
+        "accept" | "content-type" => true,
+        "authorization" | "prefer" | "range" | "range-unit" => route == Route::Data,
+        AUTH_SESSION => route == Route::Auth,
+        _ => false,
+    }
+}
+
 pub(super) async fn serve(
     handler: &Handler,
     id: Uuid,
     mut request: Request<Body>,
 ) -> Result<Response, StatusCode> {
-    constrain(&mut request, id)?;
+    let Admission { route, browser } = classify(&request)?;
     let permit = handler.backend_request_permit()?;
+    if let Some(browser) = &browser {
+        browser.authorize(handler, id).await?;
+    }
+    let mut response = match constrain(&mut request, id, route) {
+        Ok(()) => {
+            if let Some(response) = browser.as_ref().and_then(cors::BrowserRequest::preflight) {
+                return Ok(response);
+            }
+            if route == Route::Auth {
+                // The private auth service checks Origin for requests carrying a session.
+                // Only the front door sees and authorizes the original browser origin.
+                let port = handler.hosting.port.ok_or(StatusCode::NOT_FOUND)?;
+                let origin = header::HeaderValue::from_str(&backend_origin(port, id))
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                request.headers_mut().insert(header::ORIGIN, origin);
+            }
+            proxy(handler, id, request, permit).await.into_response()
+        }
+        Err(status) => status.into_response(),
+    };
+    cors::apply(response.headers_mut(), browser.as_ref());
+    Ok(response)
+}
+
+async fn proxy(
+    handler: &Handler,
+    id: Uuid,
+    request: Request<Body>,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response, StatusCode> {
     let request = guest_http::request_to_guest(request).await?;
     let socket = handler.backend_connection(id, permit).await?;
     let (headers, response) = oneshot::channel();
@@ -150,6 +210,10 @@ mod tests {
     use super::*;
 
     const BACKEND: Uuid = Uuid::from_u128(1);
+
+    fn constrain(request: &mut Request<Body>, id: Uuid) -> Result<(), StatusCode> {
+        super::constrain(request, id, classify(request)?.route)
+    }
 
     fn request(uri: &str) -> Request<Body> {
         Request::get(uri)
@@ -229,6 +293,25 @@ mod tests {
         constrain(&mut right, BACKEND).unwrap();
         assert_eq!(right.headers()[API_KEY], LOCAL_PUBLISHABLE_KEY);
         assert_eq!(right.headers()[header::HOST], GATEWAY_HOST);
+    }
+
+    #[test]
+    fn browser_sdk_profile_must_be_public_and_stays_at_ingress() {
+        let mut req = request("/rest/probe_notes");
+        req.headers_mut().insert(
+            header::ORIGIN,
+            "https://site.aws.localhost:4566".parse().unwrap(),
+        );
+        for value in ["auth", "public"] {
+            req.headers_mut()
+                .insert("accept-profile", value.parse().unwrap());
+            if value == "auth" {
+                assert_eq!(constrain(&mut req, BACKEND), Err(StatusCode::FORBIDDEN));
+            } else {
+                constrain(&mut req, BACKEND).unwrap();
+                assert!(!req.headers().contains_key("accept-profile"));
+            }
+        }
     }
 
     #[test]

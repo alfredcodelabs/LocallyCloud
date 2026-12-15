@@ -227,7 +227,7 @@ fn check_single_page(page: &Page) -> Result<(), Error> {
     Ok(())
 }
 
-fn backend_origin(port: NonZeroU16, id: Uuid) -> String {
+pub(super) fn backend_origin(port: NonZeroU16, id: Uuid) -> String {
     format!("https://{}", gen3_backend_domain(port, id))
 }
 
@@ -736,7 +736,7 @@ impl Handler {
         Ok(stream)
     }
 
-    async fn check_backend_membership(&self, id: Uuid) -> Result<(), StatusCode> {
+    pub(super) async fn check_backend_membership(&self, id: Uuid) -> Result<(), StatusCode> {
         let member = self
             .store
             .run(false, move |store, db| store.backend_exists(db, id))
