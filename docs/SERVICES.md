@@ -713,6 +713,20 @@ are supported. A regression test covers request and response mapping to a Step
 Functions EXPRESS workflow with application templates; validate the rest of your
 application separately.
 
+### Gen 3 backend runtime pack
+
+Prepare the official Gen 3 local backend for this machine with
+`locallycloud runtime install amplifygen3-backend`. The command downloads
+AWS release 1.2.1 directly from Amazon ECR Public and verifies the reviewed
+image index, platform manifest and layers. The pack is available for x86_64 and
+arm64. `locallycloud runtime update amplifygen3-backend` selects the release
+reviewed by the installed LocallyCloud version. Checking for updates compares
+with that catalog without contacting the registry.
+
+The pack provides the gateway, PostgreSQL, authentication and Data API.
+Provisioning a backend through the Gen 3 app and environment APIs remains
+pending. [AWS local backend](https://docs.aws.amazon.com/amplify/latest/userguide/backend-local.html)
+
 ## Compute and networking limits
 
 RAM subnet sharing uses the VPC owner's topology and a common IP allocation map,

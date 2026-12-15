@@ -11,6 +11,18 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+pub const AMPLIFY_BACKEND_RUNTIME: &str = "amplifygen3-backend";
+const AMPLIFY_BACKEND_REPOSITORY: &str = "k2e6k2x7/local";
+// The Notary-signed AWS Amplify local backend release 1.2.1 and its Linux images.
+const AMPLIFY_BACKEND_INDEX: &str =
+    "sha256:760a68b281f797d8b518916d68cfd2ca5e664f8bb1f0aa50ecfbd3a037a15f72";
+const AMPLIFY_BACKEND_AMD64: &str =
+    "sha256:32f1aeb906279956e610cf5bc34589976c41919a0557da20cc4a2b49badaba66";
+const AMPLIFY_BACKEND_ARM64: &str =
+    "sha256:94321a73d321a3f0a711411e2ab1a6e8d7f5391ed627fd0913493a0e26221fbd";
+const AMPLIFY_BACKEND_ENTRYPOINT: &str = "/usr/local/bin/entrypoint-local.sh";
+const AMPLIFY_GATEWAY: &str = "/usr/local/bin/amplify-gateway";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
@@ -33,6 +45,7 @@ struct Source {
     repository: String,
     image_digest: String,
     config_digest: String,
+    index_digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +179,9 @@ fn file_digest(path: &Path, expected: &str) -> io::Result<bool> {
 
 /// Map a supported runtime identifier to its upstream image repository and tag.
 pub fn official_image(runtime: &str) -> io::Result<(&'static str, String)> {
+    if runtime == AMPLIFY_BACKEND_RUNTIME {
+        return Ok((AMPLIFY_BACKEND_REPOSITORY, AMPLIFY_BACKEND_INDEX.into()));
+    }
     if let Some(major) = postgres_major(runtime) {
         return Ok(("docker/library/postgres", format!("{major}-bookworm")));
     }
@@ -223,6 +239,27 @@ fn repository(runtime: &str) -> io::Result<&'static str> {
     official_image(runtime).map(|(repository, _)| repository)
 }
 
+/// The platform image of a runtime whose updates are reviewed with LocallyCloud.
+pub fn reviewed_image_digest(runtime: &str, architecture: &str) -> Option<&'static str> {
+    match (runtime, architecture) {
+        (AMPLIFY_BACKEND_RUNTIME, "x86_64") => Some(AMPLIFY_BACKEND_AMD64),
+        (AMPLIFY_BACKEND_RUNTIME, "arm64") => Some(AMPLIFY_BACKEND_ARM64),
+        _ => None,
+    }
+}
+
+fn verify_amplify_source(source: &Source, architecture: &str) -> io::Result<()> {
+    let image = reviewed_image_digest(AMPLIFY_BACKEND_RUNTIME, architecture)
+        .ok_or_else(|| invalid("unsupported Amplify backend pack architecture"))?;
+    if source.index_digest.as_deref() != Some(AMPLIFY_BACKEND_INDEX) || source.image_digest != image
+    {
+        return Err(invalid(
+            "Amplify backend pack is not from the reviewed AWS release",
+        ));
+    }
+    Ok(())
+}
+
 impl RuntimePack {
     fn load(directory: &Path, runtime: &str, architecture: &str) -> io::Result<Self> {
         let lease = shared_lock(directory, ".lease")?;
@@ -238,9 +275,29 @@ impl RuntimePack {
         let manifest: Manifest =
             serde_json::from_slice(&bounded(&directory.join("manifest.json"), 65536)?)?;
         let postgres = postgres_major(runtime);
-        let (working_directory, entrypoint) = match postgres {
-            Some(_) => ("/", "docker-entrypoint.sh"),
-            None => ("/var/task", "/lambda-entrypoint.sh"),
+        let amplify = runtime == AMPLIFY_BACKEND_RUNTIME;
+        let (working_directory, entrypoint, required): (_, _, &[&str]) = match (amplify, postgres) {
+            (true, _) => (
+                "/",
+                AMPLIFY_BACKEND_ENTRYPOINT,
+                &[
+                    "etc",
+                    "opt",
+                    "tmp",
+                    "var/lib/postgresql/data",
+                    "var/log/amplify",
+                ],
+            ),
+            (false, Some(_)) => (
+                "/",
+                "docker-entrypoint.sh",
+                &["tmp", "etc", "usr", "usr/lib", "usr/lib/postgresql"],
+            ),
+            (false, None) => (
+                "/var/task",
+                "/lambda-entrypoint.sh",
+                &["var", "var/task", "var/runtime", "opt", "tmp", "etc"],
+            ),
         };
         if manifest.schema_version != 1
             || manifest.runtime != runtime
@@ -268,6 +325,9 @@ impl RuntimePack {
             return Err(invalid(
                 "runtime pack identity or launch configuration is invalid",
             ));
+        }
+        if amplify {
+            verify_amplify_source(&manifest.source, architecture)?;
         }
         let inventory = bounded(&directory.join("inventory.json"), 32 * 1024 * 1024)?;
         if !digest(&inventory, &manifest.inventory_sha256) {
@@ -319,16 +379,20 @@ impl RuntimePack {
                 _ => return Err(invalid("runtime pack entry type mismatch")),
             }
         }
-        let required = match postgres {
-            Some(_) => vec!["tmp", "etc", "usr", "usr/lib", "usr/lib/postgresql"],
-            None => vec!["var", "var/task", "var/runtime", "opt", "tmp", "etc"],
-        };
         for path in required {
             if !directories.contains(Path::new(path)) {
-                return Err(invalid(
-                    "runtime pack writable overlay paths must be real directories",
-                ));
+                return Err(invalid(format!(
+                    "runtime pack requires a real {path} directory"
+                )));
             }
+        }
+        if amplify
+            && !entries.iter().any(|entry| {
+                matches!(entry, Entry::File { path, mode, .. }
+                    if path == Path::new(AMPLIFY_GATEWAY.trim_start_matches('/')) && mode & 0o111 != 0)
+            })
+        {
+            return Err(invalid("Amplify backend pack is missing its executable gateway"));
         }
         if let Some(major) = postgres {
             if manifest.environment.get("PG_MAJOR").map(String::as_str) != Some(major) {
@@ -404,6 +468,9 @@ impl RuntimePack {
     }
 
     pub fn command(&self, runtime: &str, handler: Option<&str>) -> Vec<String> {
+        if self.runtime == AMPLIFY_BACKEND_RUNTIME {
+            return vec![AMPLIFY_GATEWAY.into()];
+        }
         if runtime.starts_with("provided.") {
             return vec!["/var/task/bootstrap".into()];
         }
@@ -708,6 +775,11 @@ mod tests {
     #[test]
     fn official_images_map_managed_families_and_reject_invalid_names() {
         for (name, repository, tag) in [
+            (
+                AMPLIFY_BACKEND_RUNTIME,
+                AMPLIFY_BACKEND_REPOSITORY,
+                AMPLIFY_BACKEND_INDEX,
+            ),
             ("postgres16", "docker/library/postgres", "16-bookworm"),
             ("postgres17", "docker/library/postgres", "17-bookworm"),
             ("postgres18", "docker/library/postgres", "18-bookworm"),
@@ -736,6 +808,23 @@ mod tests {
         ] {
             assert!(official_image(name).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn amplify_pack_binds_the_reviewed_index_and_platform() {
+        let mut source = Source {
+            registry: "public.ecr.aws".into(),
+            repository: AMPLIFY_BACKEND_REPOSITORY.into(),
+            index_digest: Some(AMPLIFY_BACKEND_INDEX.into()),
+            image_digest: AMPLIFY_BACKEND_AMD64.into(),
+            config_digest: format!("sha256:{}", "0".repeat(64)),
+        };
+        assert!(verify_amplify_source(&source, "x86_64").is_ok());
+        assert!(verify_amplify_source(&source, "arm64").is_err());
+        source.image_digest = AMPLIFY_BACKEND_ARM64.into();
+        assert!(verify_amplify_source(&source, "arm64").is_ok());
+        source.index_digest = None;
+        assert!(verify_amplify_source(&source, "arm64").is_err());
     }
 
     struct Fixture(PathBuf);

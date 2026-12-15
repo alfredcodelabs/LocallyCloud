@@ -140,6 +140,25 @@ class ArtifactTest(unittest.TestCase):
         self.assertEqual((self.work / "manifest.json").read_bytes(), before)
         self.assertFalse((self.work / "inspection.json").exists())
 
+    def test_amplify_image_leaves_standard_devices_to_the_oci_runtime(self):
+        path = self.work / "devices.tar.gz"
+        with tarfile.open(path, "w:gz") as archive:
+            device = tarfile.TarInfo("dev/null")
+            device.type = tarfile.CHRTYPE
+            device.devmajor, device.devminor = 1, 3
+            archive.addfile(device)
+        with self.assertRaisesRegex(ValueError, "Special archive node"):
+            artifact.ImageRoot(self.root).apply(path, 1024 * 1024, 10)
+        image = artifact.ImageRoot(self.root, runtime_devices=True)
+        image.apply(path, 1024 * 1024, 10)
+        self.assertFalse((self.root / "dev/null").exists())
+
+        with tarfile.open(path, "w:gz") as archive:
+            device.devminor = 4
+            archive.addfile(device)
+        with self.assertRaisesRegex(ValueError, "Special archive node"):
+            image.apply(path, 1024 * 1024, 10)
+
     def setUp(self):
         test_work = artifact.ROOT / "compatibility-tests/.work/runtime-import-tests"
         test_work.mkdir(parents=True, exist_ok=True, mode=0o700)
