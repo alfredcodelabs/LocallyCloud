@@ -7,6 +7,7 @@
 resolver = "2"
 members = [
     "crates/server",
+    "crates/finops",
     "crates/core",
     "crates/sdk",
     "crates/state",
@@ -125,6 +126,7 @@ jsonwebtoken = "=11.1.0"
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json"] }
 
 # Internal crates
+locallycloud-finops = { path = "crates/finops" }
 locallycloud-core = { path = "crates/core" }
 locallycloud-state = { path = "crates/state" }
 locallycloud-compute = { path = "crates/compute" }

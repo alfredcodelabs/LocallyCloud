@@ -232,3 +232,31 @@ td { vertical-align: top; }
     .item-dialog[open]::backdrop { opacity: 0; }
   }
 }
+#cost-report button { font: inherit; background: var(--text); color: var(--bg); border: 1px solid var(--text); border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+#cost-report button:disabled { opacity: .6; }
+#cost-report .stats { align-items: center; }
+#cost-report li, #cost-report p { overflow-wrap: anywhere; }
+#billing details { margin-block: 18px; }
+#billing summary { cursor: pointer; font-weight: 600; margin-bottom: 10px; }
+#cost-report details .table td:not(.num) { overflow-wrap: anywhere; white-space: normal; }
+@media (max-width: 560px) {
+  #cost-report th, #cost-report td { padding: 8px 6px; font-size: 12px; }
+  #cost-report .stats { gap: 12px 20px; }
+  #cost-report .stats b { font-size: 18px; }
+}
+.cost-forecast { background:var(--surface); border:1px solid var(--line); padding:16px; border-radius:10px; }
+.cost-forecast h3:first-child { margin-top:0; }
+.cost-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:12px; align-items:end; }
+.cost-fields label { display:grid; gap:5px; font-size:13px; min-width:0; }
+.cost-fields input { width:100%; min-width:0; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px; }
+.cost-forecast td:nth-child(2), .cost-forecast th { white-space:normal; overflow-wrap:anywhere; }
+.cost-forecast li { margin:8px 0; }
+@media (max-width: 600px) {
+  .cost-forecast tr { display:grid; grid-template-columns:minmax(0,1fr) 29% 32%; }
+  .cost-forecast thead th:nth-child(2) { display:none; }
+  #cost-report .cost-forecast th { font-size:11px; padding-inline:3px; }
+  #cost-report .cost-forecast td { padding-inline:3px; }
+  .cost-forecast td:first-child { white-space:normal; overflow-wrap:anywhere; font-weight:600; }
+  .cost-forecast td:not(:nth-child(2)) { border-bottom:none; padding-bottom:0; }
+  .cost-forecast td:nth-child(2) { grid-area:2 / 1 / 3 / -1; color:var(--muted); padding-top:3px; }
+}

@@ -132,6 +132,7 @@ pub struct ResourceInventory {
 
 /// Concurrent registry. Thread-safe for reads during request processing.
 pub struct ServiceRegistry {
+    pub usage: std::sync::OnceLock<Arc<dyn crate::metering::UsageObserver>>,
     pub activity: crate::activity::ActivityLog,
     services: DashMap<ServiceName, ServiceEntry>,
     internal_dispatcher: RwLock<Option<Arc<InternalDispatcher>>>,
@@ -149,6 +150,7 @@ impl ServiceRegistry {
     /// An empty registry.
     pub fn new() -> Self {
         ServiceRegistry {
+            usage: std::sync::OnceLock::new(),
             activity: crate::activity::ActivityLog::default(),
             services: DashMap::new(),
             internal_dispatcher: RwLock::new(None),
@@ -234,6 +236,12 @@ impl ServiceRegistry {
         let registry = Self::new();
         use AwsProtocol::*;
         let seed: &[(&str, AwsProtocol, Option<&str>)] = &[
+            ("ce", Json11, Some("AWSInsightsIndexService")),
+            (
+                "bcm-pricing-calculator",
+                Json10,
+                Some("AWSBCMPricingCalculator"),
+            ),
             ("s3", RestXml, None),
             ("dynamodb", Json10, Some("DynamoDB_20120810")),
             ("streams.dynamodb", Json10, Some("DynamoDBStreams_20120810")),

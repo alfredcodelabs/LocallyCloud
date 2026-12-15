@@ -269,7 +269,16 @@ impl NativeHandler for SnsHandler {
                         );
                     }
                 }
-                serialize(protocol, &op, &reply, &request.request_id)
+                let mut response = serialize(protocol, &op, &reply, &request.request_id);
+                if let Some(topic) = input
+                    .get("TopicArn")
+                    .filter(|v| TopicArn::parse(v).is_some())
+                {
+                    response
+                        .extensions_mut()
+                        .insert(locallycloud_core::metering::UsageResource(topic));
+                }
+                response
             }
             Err(err) => err.into_response_for_operation(
                 protocol.aws(),

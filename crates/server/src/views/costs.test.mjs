@@ -1,0 +1,67 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { measuredRun, forecast } from "./costs.js";
+
+function snapshot(count) {
+  return {
+    accountId: "sample", region: "us-east-1", stack: "orders", start: "2026-12-15",
+    catalogId: "v1", omitted: 0, unassigned: 2, spike: true,
+    rows: [{ service: "sqs", operation: "SendMessage", resource: "orders",
+      usage: { requests: count, bytesIn: count * 8, errors: 0 }, usd: count * 0.0000004, advice: "batch" }]
+  };
+}
+
+test("a single reproduction excludes earlier traffic and period advice", () => {
+  const end = snapshot(11);
+  end.rows.push({ service: "s3", operation: "CreateBucket", usage: { requests: 1 }, usd: null });
+  const run = measuredRun(snapshot(10), end);
+  assert.equal(run.requests, 2);
+  assert.equal(run.pricedRequests, 1);
+  assert.ok(Math.abs(run.usd - 0.0000004) < 1e-15);
+  assert.equal(run.rows[0].usage.bytesIn, 8);
+  assert.equal(run.rows[0].advice, null);
+  assert.equal(run.spike, false);
+  assert.equal(run.rows[1].usd, null);
+});
+
+test("idle time generates no requests or estimates", () => {
+  const run = measuredRun(snapshot(10), snapshot(10));
+  assert.deepEqual(run.rows, []);
+  assert.equal(run.usd, null);
+  assert.equal(run.requests, 0);
+});
+
+test("incomparable snapshots cannot produce a test estimate", () => {
+  for (const change of [{ start: "2026-12-16" }, { stack: "other" }, { catalogId: "v2" },
+    { omitted: 1 }, { rows: [] }, { region: "us-east-2" }, { accountId: "other" }]) {
+    assert.equal(measuredRun(snapshot(10), { ...snapshot(11), ...change }), null);
+  }
+  assert.equal(measuredRun(snapshot(10), snapshot(9)), null);
+});
+
+test("business volume scales all calls, independent of test duration", () => {
+  const rows = snapshot(50).rows;
+  rows.push({ service: "cloudformation", usd: null });
+  const daily = forecast(rows, 10, 100000, 1);
+  assert.ok(Math.abs(daily.total - 6) < 1e-10);
+  assert.equal(daily.events, 3000000);
+  assert.equal(daily.ranked.length, 1);
+  assert.ok(Math.abs(forecast(rows, 10, 1000000, 7).total - 60 / 7) < 1e-10);
+  assert.ok(Math.abs(forecast(rows, 10, 1000000, 30).total - 2) < 1e-10);
+});
+
+test("indirect costs use explicit per-event assumptions and rank by impact", () => {
+  const model = forecast(snapshot(1).rows, 1, 100000, 1, { logKiB: 16, trailCopies: 3 });
+  assert.deepEqual(model.ranked.map(r => r.service), ["CloudWatch Logs", "CloudTrail", "sqs"]);
+  assert.ok(Math.abs(model.total - 33.08818359375) < 1e-10);
+  const express = forecast([], 1, 1000000, 30, { expressRuns: 1, expressTime: 0.1 });
+  assert.equal(express.ranked.length, 1);
+  assert.ok(Math.abs(express.total - 2.667) < 1e-10);
+});
+
+test("missing samples, empty coverage and invalid inputs never become a zero quote", () => {
+  assert.equal(forecast([], 1, 100000, 1).total, null);
+  for (const sample of [0, -1, NaN, 0.5, 1e10]) assert.equal(forecast([], sample, 100000, 1), null);
+  assert.equal(forecast([], 1, 100000, 0), null);
+  assert.equal(forecast([], 1, 100000, 1, { keyCalls: -1 }), null);
+});

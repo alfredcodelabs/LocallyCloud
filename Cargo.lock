@@ -2702,6 +2702,7 @@ dependencies = [
  "locallycloud-ecs",
  "locallycloud-elbv2",
  "locallycloud-eventbridge",
+ "locallycloud-finops",
  "locallycloud-firehose",
  "locallycloud-iam-sts",
  "locallycloud-kinesis",
@@ -3214,6 +3215,25 @@ dependencies = [
  "uuid",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "locallycloud-finops"
+version = "0.1.8"
+dependencies = [
+ "async-trait",
+ "axum",
+ "http",
+ "locallycloud-core",
+ "locallycloud-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

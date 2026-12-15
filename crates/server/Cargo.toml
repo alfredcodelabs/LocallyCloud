@@ -16,6 +16,7 @@ required-features = ["services"]
 default = ["services"]
 services = [
     "dep:locallycloud-state",
+    "dep:locallycloud-finops",
     "dep:locallycloud-compute",
     "dep:locallycloud-lambda",
     "dep:locallycloud-iam-sts",
@@ -99,6 +100,7 @@ locallycloud-acm = { workspace = true, optional = true }
 locallycloud-cloudfront = { workspace = true, optional = true }
 locallycloud-amplify = { workspace = true, optional = true }
 locallycloud-architecture = { workspace = true, optional = true }
+locallycloud-finops = { workspace = true, optional = true }
 tokio.workspace = true
 async-trait.workspace = true
 tracing.workspace = true

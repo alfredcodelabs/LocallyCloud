@@ -937,6 +937,20 @@
       });
     }
 
+    async function showBilling(stack) {
+      document.title = t("billing") + " · LocallyCloud";
+      const root = $("cost-report"), { signal } = state.readController;
+      root.replaceChildren(msg("loading"));
+      renderBilling();
+      try {
+        const view = await import("/_locallycloud/views/costs.js");
+        if (!signal.aborted) view.mount(root, { stack, signal, readContext, api, call, t, h, table, msg, errBox,
+          fmtInt, fmtBytes, serviceName, link, contextual, servicePath, homePath, lang: state.lang });
+      } catch (e) {
+        if (!signal.aborted) root.replaceChildren(errBox(e));
+      }
+    }
+
     function renderBilling() {
       const services = (state.doc?.services || []).filter((service) => service.requests > 0);
       const noEstimate = services.length > 0 && !services.some((service) => service.priced);
@@ -973,7 +987,7 @@
     }
     // Reserved pages are matched in order before service slugs: `/<region>/<name>/[<rest>]`.
     const RESERVED_PAGES = [
-      { name: "billing", nav: "nav-billing", main: "billing", show: () => { document.title = t("billing") + " · LocallyCloud"; renderBilling(); } },
+      { name: "billing", nav: "nav-billing", main: "billing", show: showBilling },
       { name: "architecture", nav: "nav-architecture", main: "architecture", show: showArchitecture },
     ];
     // Unsaved review work is only discarded after the user confirms.
@@ -1105,7 +1119,7 @@
       const doc = state.doc;
       if (!doc) return;
       $("version").textContent = doc.version ? "v" + doc.version : "";
-      if (!$("billing").hidden) renderBilling();
+      if (!$("billing").hidden && $("session-cost").open) renderBilling();
       renderSvcMeta();
     }
 
@@ -1216,6 +1230,7 @@
     function start() { if (!timer) { poll(); timer = setInterval(poll, POLL_MS); } }
     function stop() { clearInterval(timer); timer = null; }
 
+    $("session-cost").ontoggle = () => { if ($("session-cost").open) renderBilling(); };
     $("lang").onchange = (e) => { state.lang = e.target.value; store.set("lang", state.lang); applyLanguage(); route(); };
     $("sort").value = state.sort;
     $("sort").onchange = (e) => { state.sort = e.target.value; store.set("serviceSort", state.sort); renderRows(); };

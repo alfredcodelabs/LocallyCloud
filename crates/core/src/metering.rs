@@ -9,6 +9,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
 
+/// Resource resolved by the service itself. Response extensions stay off the wire.
+#[derive(Clone)]
+pub struct UsageResource(pub String);
+
+/// A more specific operation when a method alone cannot distinguish the resource shape.
+#[derive(Clone)]
+pub struct UsageOperation(pub &'static str);
+
+pub struct LambdaUsage<'a> {
+    pub account: &'a str,
+    pub region: &'a str,
+    pub function: &'a str,
+    pub arm: bool,
+    pub memory_mb: u32,
+    pub billed_ms: u64,
+    pub failed: bool,
+}
+
+/// Receives completed workload requests, including internal dispatch. Never block on I/O.
+pub trait UsageObserver: Send + Sync {
+    fn lambda(&self, invocation: LambdaUsage<'_>);
+    fn record(
+        &self,
+        outcome: &crate::audit::DispatchOutcome,
+        operation: &str,
+        resource: Option<&str>,
+        bytes_in: u64,
+    );
+}
+
 /// Thread-safe per-service counters.
 #[derive(Default)]
 pub struct Meter {

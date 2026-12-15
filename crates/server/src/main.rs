@@ -15,6 +15,7 @@ mod ec2_runtime;
 mod ecs_guest;
 mod ecs_network;
 mod ecs_runtime;
+mod finops_cli;
 mod migration;
 mod runtime_manager;
 mod startup_config;
@@ -423,7 +424,8 @@ async fn main() {
             }
             return;
         }
-        cli::Command::AccountBootstrap
+        cli::Command::FinOps(_)
+        | cli::Command::AccountBootstrap
         | cli::Command::Serve
         | cli::Command::MigrateS3Encryption
         | cli::Command::ApplyDynamoDbMigration(_)
@@ -450,6 +452,13 @@ async fn main() {
         std::process::exit(2);
     }
     match command {
+        cli::Command::FinOps(options) => {
+            if let Err(error) = finops_cli::execute(options, &startup).await {
+                eprintln!("locallycloud: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         cli::Command::AccountBootstrap => {
             if let Err(error) = accounts::bootstrap(startup).await {
                 tracing::error!(%error, "Account bootstrap failed");
@@ -549,6 +558,14 @@ async fn main() {
         }
     };
     let registry = ServiceRegistry::with_known_services();
+    let ledger = {
+        let registry = registry.clone();
+        let db = state.clone();
+        initialize_persistent_service("finops", move || {
+            locallycloud_finops::register(&registry, db)
+        })
+        .await
+    };
     let iam_initialization = {
         let registry = registry.clone();
         let account = config.account_id.clone();
@@ -1215,6 +1232,7 @@ async fn main() {
         certificates: acm,
     };
     let server = LocallyCloudServer::new(config, registry)
+        .with_finops(ledger.clone())
         .with_tls_state(state.clone())
         .with_amplify(amplify)
         .with_amplify_gen3(amplify_gen3)
@@ -1254,6 +1272,13 @@ async fn main() {
     rds.shutdown().await;
     if let Some(dns) = dns {
         dns.shutdown().await;
+    }
+    if ledger.flush().await.is_err() {
+        tracing::error!(
+            service = "finops",
+            cause_code = "shutdown_flush_failed",
+            "Failed to flush usage"
+        );
     }
     if let Err(err) = server_result {
         tracing::error!(error = %err, "server terminated with error");

@@ -15,6 +15,7 @@ pub(crate) enum Endpoint {
     Asset(&'static Asset),
     Context,
     Activity,
+    Costs,
     ExploreRegions,
     ExploreRead,
     ExploreS3,
@@ -36,6 +37,7 @@ const ENDPOINTS: &[Route] = &[
     route(PAGE.path, Endpoint::Page),
     route("/_locallycloud/ui/", Endpoint::Page),
     route("/_locallycloud/context", Endpoint::Context),
+    route("/_locallycloud/costs", Endpoint::Costs),
     route("/_locallycloud/activity", Endpoint::Activity),
     route("/_locallycloud/explore/regions", Endpoint::ExploreRegions),
     route("/_locallycloud/explore/read", Endpoint::ExploreRead),
@@ -72,6 +74,7 @@ mod tests {
     #[test]
     fn every_internal_path_used_by_the_client_is_served() {
         let sources = [
+            include_str!("costs.js"),
             crate::status::DASHBOARD_HTML,
             crate::status::DASHBOARD_JS,
             crate::status::DASHBOARD_I18N,

@@ -61,6 +61,8 @@ struct AppState {
     amplify: Option<Arc<locallycloud_amplify::Handler>>,
     #[cfg(feature = "services")]
     amplify_gen3: Option<Arc<locallycloud_amplify::gen3::Handler>>,
+    #[cfg(feature = "services")]
+    ledger: Option<Arc<locallycloud_finops::Ledger>>,
     architecture: Option<Arc<dyn crate::views::architecture::ArchitectureSource>>,
 }
 
@@ -75,6 +77,8 @@ pub struct LocallyCloudServer {
     amplify: Option<Arc<locallycloud_amplify::Handler>>,
     #[cfg(feature = "services")]
     amplify_gen3: Option<Arc<locallycloud_amplify::gen3::Handler>>,
+    #[cfg(feature = "services")]
+    ledger: Option<Arc<locallycloud_finops::Ledger>>,
     architecture: Option<Arc<dyn crate::views::architecture::ArchitectureSource>>,
 }
 
@@ -91,8 +95,16 @@ impl LocallyCloudServer {
             amplify: None,
             #[cfg(feature = "services")]
             amplify_gen3: None,
+            #[cfg(feature = "services")]
+            ledger: None,
             architecture: None,
         }
+    }
+
+    #[cfg(feature = "services")]
+    pub fn with_finops(mut self, ledger: Arc<locallycloud_finops::Ledger>) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     /// Inject the owned database for automatic TLS without opening implicit user state.
@@ -267,6 +279,8 @@ impl LocallyCloudServer {
             amplify: self.amplify,
             #[cfg(feature = "services")]
             amplify_gen3: self.amplify_gen3,
+            #[cfg(feature = "services")]
+            ledger: self.ledger,
             architecture: self.architecture,
             dashboard: Arc::new(if self.config.ui_enabled {
                 DashboardContext::load(
@@ -355,6 +369,10 @@ fn dashboard_routes(app: Router<AppState>) -> Router<AppState> {
                 crate::views::assets::serve(asset, &headers)
             }),
             Endpoint::Context => get(context_handler),
+            #[cfg(feature = "services")]
+            Endpoint::Costs => post(cost_handler),
+            #[cfg(not(feature = "services"))]
+            Endpoint::Costs => post(|| async { StatusCode::NOT_FOUND }),
             Endpoint::Activity => post(activity_handler),
             Endpoint::ExploreRegions => post(explorer_regions_handler),
             Endpoint::ExploreRead => post(explorer_read_handler),
@@ -857,48 +875,145 @@ async fn architecture_topology_handler(
     incoming: http::HeaderMap,
     Json(query): Json<TopologyQuery>,
 ) -> Response {
-    use crate::views::architecture::{Scope, TopologyError};
     if !local_dashboard_headers(&incoming) {
         return dashboard_error("dashboard reads require the local origin", 403);
     }
-    let Some(source) = state.architecture.clone() else {
+    if state.architecture.is_none() {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    if query.stack.is_empty()
-        || query.stack.len() > 1024
-        || query.stack.chars().any(char::is_control)
-    {
-        return dashboard_error("invalid stack name", 400);
     }
     let verified = match dashboard_account(&state, &query.context).await {
-        Ok(verified) => verified,
-        Err(error) => return *error,
+        Ok(v) => v,
+        Err(e) => return *e,
     };
+    match stack_model(&state, &verified, &query.context, &query.stack).await {
+        Ok(model) => Json(model).into_response(),
+        Err(e) => *e,
+    }
+}
+
+async fn stack_model(
+    state: &AppState,
+    verified: &DashboardAccount,
+    context: &BrowseContext,
+    stack: &str,
+) -> Result<serde_json::Value, Box<Response>> {
+    use crate::views::architecture::{Scope, TopologyError};
+    let Some(source) = state.architecture.clone() else {
+        return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
+    };
+    if stack.is_empty() || stack.len() > 1024 || stack.chars().any(char::is_control) {
+        return Err(Box::new(dashboard_error("invalid stack name", 400)));
+    }
     let reader = DashboardReader {
         state: state.clone(),
         dashboard: state.dashboard.refreshed().await,
-        profile: query
-            .context
-            .profile
-            .clone()
-            .unwrap_or_else(|| "instance".into()),
+        profile: context.profile.clone().unwrap_or_else(|| "instance".into()),
         region: verified.region.clone(),
     };
     let scope = Scope {
-        account: verified.account,
-        region: verified.region,
+        account: verified.account.clone(),
+        region: verified.region.clone(),
     };
-    let (code, status, message) = match source.topology(&reader, &scope, &query.stack).await {
-        Ok(model) => return Json(model).into_response(),
+    let (code, status, message) = match source.topology(&reader, &scope, stack).await {
+        Ok(model) => return Ok(model),
         Err(TopologyError::NotFound(m)) => ("ResourceNotFoundException", 404, m),
         Err(TopologyError::AccessDenied(m)) => ("AccessDeniedException", 403, m),
         Err(TopologyError::Unprocessable(m)) => ("InvalidRequest", 422, m),
     };
-    render(AwsError::new(code, message, status).render(AwsProtocol::RestJson))
+    Err(Box::new(render(
+        AwsError::new(code, message, status).render(AwsProtocol::RestJson),
+    )))
 }
 
 fn dashboard_error(message: &str, status: u16) -> Response {
     render(AwsError::new("InvalidRequest", message, status).render(AwsProtocol::RestJson))
+}
+
+fn authorize_usage(
+    state: &AppState,
+    verified: &DashboardAccount,
+    action: &str,
+) -> Result<(), Box<Response>> {
+    if state
+        .dispatcher
+        .authorize(crate::integration::authorization::AuthorizationRequest {
+            request_identity: crate::integration::RequestIdentity {
+                account_id: verified.account.clone(),
+                access_key_id: verified.access_key.clone(),
+                arn: None,
+            },
+            delegated_identity: None,
+            source_service: "dashboard".into(),
+            action: action.into(),
+            resource: "*".into(),
+            context: std::collections::BTreeMap::from([(
+                "aws:requestedregion".into(),
+                vec![verified.region.clone()],
+            )]),
+        })
+        .is_err()
+    {
+        return Err(Box::new(render(
+            AwsError::new(
+                "AccessDeniedException",
+                "not authorized to inspect activity",
+                403,
+            )
+            .render(AwsProtocol::RestJson),
+        )));
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "services")]
+#[derive(serde::Deserialize)]
+struct CostQuery {
+    #[serde(flatten)]
+    context: BrowseContext,
+    days: u16,
+    stack: Option<String>,
+}
+
+#[cfg(feature = "services")]
+async fn cost_handler(
+    State(state): State<AppState>,
+    incoming: http::HeaderMap,
+    Json(query): Json<CostQuery>,
+) -> Response {
+    if !local_dashboard_headers(&incoming) {
+        return dashboard_error("dashboard reads require the local origin", 403);
+    }
+    let Some(ledger) = &state.ledger else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let verified = match dashboard_account(&state, &query.context).await {
+        Ok(v) => v,
+        Err(e) => return *e,
+    };
+    for action in ["ce:GetCostAndUsage", "cloudtrail:LookupEvents"] {
+        if let Err(e) = authorize_usage(&state, &verified, action) {
+            return *e;
+        }
+    }
+    let model = if let Some(stack) = query.stack {
+        match stack_model(&state, &verified, &query.context, &stack).await {
+            Ok(v) => Some(v),
+            Err(e) => return *e,
+        }
+    } else {
+        None
+    };
+    match ledger
+        .report(verified.account, verified.region, query.days, model)
+        .await
+    {
+        Ok(data) => Json(data).into_response(),
+        Err(_) => dashboard_error(
+            "Cost report unavailable. Check the period or try fewer days.",
+            422,
+        ),
+    }
 }
 
 async fn activity_handler(
@@ -913,33 +1028,8 @@ async fn activity_handler(
         Ok(verified) => verified,
         Err(error) => return *error,
     };
-    if state
-        .dispatcher
-        .authorize(crate::integration::authorization::AuthorizationRequest {
-            request_identity: crate::integration::RequestIdentity {
-                account_id: verified.account.clone(),
-                access_key_id: verified.access_key,
-                arn: None,
-            },
-            delegated_identity: None,
-            source_service: "dashboard".into(),
-            action: "cloudtrail:LookupEvents".into(),
-            resource: "*".into(),
-            context: std::collections::BTreeMap::from([(
-                "aws:requestedregion".into(),
-                vec![verified.region.clone()],
-            )]),
-        })
-        .is_err()
-    {
-        return render(
-            AwsError::new(
-                "AccessDeniedException",
-                "not authorized to inspect activity",
-                403,
-            )
-            .render(AwsProtocol::RestJson),
-        );
+    if let Err(error) = authorize_usage(&state, &verified, "cloudtrail:LookupEvents") {
+        return *error;
     }
     Json(
         state

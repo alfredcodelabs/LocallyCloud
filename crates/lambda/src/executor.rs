@@ -1555,6 +1555,19 @@ impl Executor {
         let Some(registry) = self.registry.upgrade() else {
             return Ok(());
         };
+        if let Some(observer) = registry.usage.get() {
+            if result.request_id.is_some() && result.billed_duration_ms > 0 {
+                observer.lambda(locallycloud_core::metering::LambdaUsage {
+                    account,
+                    region,
+                    function: &func.function_name,
+                    arm: func.architectures.first().is_some_and(|v| v == "arm64"),
+                    memory_mb: func.memory_size,
+                    billed_ms: result.billed_duration_ms,
+                    failed: matches!(result.outcome, Outcome::Error { .. }),
+                });
+            }
+        }
         let sink = registry
             .log_sink(&ServiceName::new("logs"))
             .ok_or_else(|| LambdaError::InternalError("CloudWatch Logs is unavailable".into()))?;

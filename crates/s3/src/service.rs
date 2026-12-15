@@ -2521,7 +2521,51 @@ impl NativeHandler for S3Handler {
                 Shape::Bucket(bucket) | Shape::Object(bucket, _) => Some(bucket.as_str()),
                 Shape::Service => None,
             };
+            let usage_operation = match (&request.method, &shape) {
+                (&Method::GET, Shape::Service) => "ListBuckets",
+                (&Method::PUT, Shape::Bucket(_)) if q.only_keys(&[]) => "CreateBucket",
+                (&Method::DELETE, Shape::Bucket(_)) if q.only_keys(&[]) => "DeleteBucket",
+                (&Method::HEAD, Shape::Bucket(_)) => "HeadBucket",
+                (&Method::GET, Shape::Bucket(_))
+                    if q.only_keys(&[
+                        "list-type",
+                        "prefix",
+                        "delimiter",
+                        "marker",
+                        "max-keys",
+                        "start-after",
+                        "encoding-type",
+                        "continuation-token",
+                        "fetch-owner",
+                    ]) =>
+                {
+                    if q.get("list-type") == Some("2") {
+                        "ListObjectsV2"
+                    } else {
+                        "ListObjects"
+                    }
+                }
+                (&Method::GET, Shape::Object(_, _))
+                    if q.only_keys(&["versionId", "partNumber"]) =>
+                {
+                    "GetObject"
+                }
+                (&Method::PUT, Shape::Object(_, _)) if q.only_keys(&[]) => "PutObject",
+                (&Method::HEAD, Shape::Object(_, _)) => "HeadObject",
+                (&Method::DELETE, Shape::Object(_, _)) if q.only_keys(&["versionId"]) => {
+                    "DeleteObject"
+                }
+                _ => "Unknown",
+            };
+            response
+                .extensions_mut()
+                .insert(locallycloud_core::metering::UsageOperation(usage_operation));
             if let Some(bucket) = bucket {
+                response
+                    .extensions_mut()
+                    .insert(locallycloud_core::metering::UsageResource(
+                        bucket.to_owned(),
+                    ));
                 let ctx = Ctx {
                     store: &self.store,
                     account: &request.account_id,
@@ -5440,11 +5484,15 @@ mod tests {
     #[tokio::test]
     async fn bucket_and_object_lifecycle() {
         let h = S3Handler::new();
+        let created = h.handle(req(Method::PUT, "/my-bucket", "", &[])).await;
+        assert_eq!(created.status(), 200);
         assert_eq!(
-            h.handle(req(Method::PUT, "/my-bucket", "", &[]))
-                .await
-                .status(),
-            200
+            created
+                .extensions()
+                .get::<locallycloud_core::metering::UsageOperation>()
+                .unwrap()
+                .0,
+            "CreateBucket"
         );
 
         let put = h

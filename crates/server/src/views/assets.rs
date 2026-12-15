@@ -29,6 +29,11 @@ pub(crate) const PAGE: Asset = Asset {
 
 pub(crate) const ASSETS: &[Asset] = &[
     Asset {
+        path: "/_locallycloud/views/costs.js",
+        content_type: JS,
+        gzip: gzip!("crates/server/src/views/costs.js"),
+    },
+    Asset {
         path: "/_locallycloud/dashboard.js",
         content_type: JS,
         gzip: gzip!("crates/server/src/dashboard.js"),

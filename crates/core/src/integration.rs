@@ -899,11 +899,11 @@ impl InternalDispatcher {
             .filter(|_| public_invoke)
             .unwrap_or(scope_region);
         log_routing_decision(&decision, request_id);
+        let bytes_in = match stream.as_ref() {
+            Some(_) => declared_content_length(headers),
+            None => body.len() as u64,
+        };
         if let Some(meter) = &self.meter {
-            let bytes_in = match stream.as_ref() {
-                Some(_) => declared_content_length(headers),
-                None => body.len() as u64,
-            };
             meter.record(decision.service_name.as_str(), bytes_in);
         }
         let protocol = registry
@@ -1182,6 +1182,20 @@ impl InternalDispatcher {
                 http_status: response.status().as_u16(),
                 error_code,
             };
+            if dashboard_service.is_none() {
+                if let Some(observer) = registry.usage.get() {
+                    let resolved = response
+                        .extensions()
+                        .get::<crate::metering::UsageResource>()
+                        .map(|id| id.0.as_str())
+                        .or(resource.as_deref());
+                    let usage_operation = response
+                        .extensions()
+                        .get::<crate::metering::UsageOperation>()
+                        .map_or(outcome.operation.as_str(), |op| op.0);
+                    observer.record(&outcome, usage_operation, resolved, bytes_in);
+                }
+            }
             if !dashboard_read {
                 registry.activity.record(&outcome, resource);
             }

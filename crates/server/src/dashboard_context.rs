@@ -248,6 +248,7 @@ pub(crate) fn query_read(
         ("sns", "GetTopicAttributes") => ("2010-03-31", &["TopicArn"]),
         ("sns", "ListSubscriptionsByTopic") => ("2010-03-31", &["TopicArn", "NextToken"]),
         ("sns", "GetSubscriptionAttributes") => ("2010-03-31", &["SubscriptionArn"]),
+        ("cloudformation", "ListStacks") => ("2010-05-15", &["NextToken"]),
         ("cloudformation", "DescribeStacks" | "DescribeStackEvents") => {
             ("2010-05-15", &["StackName", "NextToken"])
         }
@@ -365,6 +366,14 @@ mod tests {
         .unwrap()
         .contains("a%26Action%3DPublish"));
         assert!(query_read("sns", "Publish", &serde_json::json!({})).is_err());
+        assert_eq!(
+            query_read(
+                "cloudformation",
+                "ListStacks",
+                &serde_json::json!({"NextToken":"page2"})
+            ),
+            Ok("Action=ListStacks&Version=2010-05-15&NextToken=page2".into())
+        );
         assert!(query_read(
             "sns",
             "ListTopics",
