@@ -80,19 +80,18 @@ pub fn status_json(
                 .find(|m| m.service == s.name)
                 .map(|m| m.requests)
                 .unwrap_or(0);
-            let estimated_usd = cost
+            let service_cost = cost
                 .services
                 .iter()
-                .find(|c| c.service == s.name)
-                .map(|c| c.estimated_usd)
-                .unwrap_or(0.0);
+                .find(|c| c.service == s.name);
             json!({
                 "name": s.name,
                 "icon": service_icon(s.name.as_str()).map(|symbol| format!("/_locallycloud/icons.svg#{symbol}")),
                 "protocol": s.protocol.as_str(),
                 "disposition": s.disposition.as_str(),
                 "requests": requests,
-                "estimatedUsd": estimated_usd,
+                "estimatedUsd": service_cost.map_or(0.0, |c| c.estimated_usd),
+                "priced": service_cost.is_some_and(|c| c.priced),
             })
         })
         .collect();
@@ -139,17 +138,29 @@ mod tests {
             ServiceMetadata::new(AwsProtocol::RestXml, None),
             Arc::new(TestHandler),
         );
-        let metrics = vec![ServiceMetrics {
-            service: "sqs".into(),
-            requests: 1_000_000,
-            bytes_in: 0,
-        }];
+        let metrics = vec![
+            ServiceMetrics {
+                service: "sts".into(),
+                requests: 1,
+                bytes_in: 0,
+            },
+            ServiceMetrics {
+                service: "sqs".into(),
+                requests: 1_000_000,
+                bytes_in: 0,
+            },
+        ];
         let cost = estimate(&metrics);
         let doc: serde_json::Value =
             serde_json::from_str(&status_json(&reg, &metrics, &cost, true, "0.1.0")).unwrap();
         assert_eq!(doc["product"], "locallycloud");
         assert_eq!(doc["ready"], true);
-        assert_eq!(doc["totalRequests"], 1_000_000);
+        assert_eq!(doc["totalRequests"], 1_000_001);
+        assert!(doc["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "sts" && s["priced"] == false));
         assert!((doc["estimatedCostUsd"].as_f64().unwrap() - 0.40).abs() < 1e-9);
         let s3 = doc["services"]
             .as_array()
@@ -169,5 +180,6 @@ mod tests {
             .find(|s| s["name"] == "sqs")
             .unwrap();
         assert_eq!(sqs["requests"], 1_000_000);
+        assert_eq!(sqs["priced"], true);
     }
 }

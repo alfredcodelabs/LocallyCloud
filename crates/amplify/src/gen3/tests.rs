@@ -257,6 +257,12 @@ async fn app_and_default_environments_are_atomic_and_survive_restart() {
     drop(service);
 
     let service = handler(Arc::new(StateDb::open(state).unwrap()));
+    assert_eq!(service.resource_regions(ACCOUNT).await.unwrap(), [REGION]);
+    assert!(service
+        .resource_regions("222222222222")
+        .await
+        .unwrap()
+        .is_empty());
     let (_, page) = call(
         &service,
         Method::GET,
@@ -298,6 +304,7 @@ async fn app_and_default_environments_are_atomic_and_survive_restart() {
         call(&service, Method::GET, route, None, REGION).await.0,
         StatusCode::NOT_FOUND
     );
+    assert!(service.resource_regions(ACCOUNT).await.unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -1019,6 +1019,27 @@ fn result_page(
 
 #[async_trait]
 impl NativeHandler for AthenaHandler {
+    async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
+        let state = self.state.clone();
+        let account = account.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let groups = state
+                .workgroups
+                .lock()
+                .map_err(|_| "Athena inventory unavailable")?;
+            Ok(groups
+                .iter()
+                .filter(|(scope, groups)| {
+                    scope.account_id() == account
+                        && groups.keys().any(|name| name != workgroups::PRIMARY)
+                })
+                .map(|(scope, _)| scope.region().to_owned())
+                .collect())
+        })
+        .await
+        .map_err(|_| "Athena inventory worker failed")?
+    }
+
     async fn handle(&self, request: ServiceRequest) -> Response {
         match self.process(&request).await {
             Ok(value) => Response::builder()
@@ -5292,6 +5313,15 @@ mod preview_tests {
             HeaderValue::from_static("AmazonAthena.CreateWorkGroup"),
         );
         handler.process(&request).await.unwrap();
+        assert_eq!(
+            handler.resource_regions(tests::ACCOUNT_ID).await.unwrap(),
+            [tests::REGION]
+        );
+        assert!(handler
+            .resource_regions("999999999999")
+            .await
+            .unwrap()
+            .is_empty());
         let query = json!({"QueryString":"SELECT 42 AS proof","WorkGroup":"cleanup","ClientRequestToken":"t".repeat(MIN_CLIENT_REQUEST_TOKEN)});
         request.headers.insert(
             "x-amz-target",
@@ -5324,6 +5354,17 @@ mod preview_tests {
         assert!(handler.query(tests::ACCOUNT_ID, tests::REGION, id).is_err());
         assert!(handler.tokens.is_empty());
         assert!(workgroups::resolve(&handler.state, &scope, "cleanup").is_err());
+        request.headers.insert(
+            "x-amz-target",
+            HeaderValue::from_static("AmazonAthena.ListWorkGroups"),
+        );
+        request.body = Bytes::from_static(b"{}");
+        handler.process(&request).await.unwrap();
+        assert!(handler
+            .resource_regions(tests::ACCOUNT_ID)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

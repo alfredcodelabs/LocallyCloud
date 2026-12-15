@@ -535,7 +535,8 @@ impl InternalDispatcher {
             legacy_health: self.legacy_health.clone(),
             default_region: region.to_owned(),
             account_id: self.account_id.clone(),
-            meter: self.meter.clone(),
+            // Dashboard reads still go through IAM and audit, but are not workload usage.
+            meter: None,
             kms_blocking_slots: self.kms_blocking_slots.clone(),
         };
         regional
@@ -2174,7 +2175,8 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_region_keeps_strict_external_verification() {
-        let dispatcher = strict_dispatcher(false);
+        let meter = Arc::new(crate::metering::Meter::new());
+        let dispatcher = strict_dispatcher(false).with_meter(meter.clone());
         let mut headers = HeaderMap::new();
         headers.insert("x-amz-target", "AmazonSQS.ListQueues".parse().unwrap());
         headers.insert("x-locallycloud-dashboard", "1".parse().unwrap());
@@ -2189,6 +2191,17 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), 403);
+        assert!(meter.snapshot().is_empty());
+        dispatcher
+            .dispatch(
+                &Method::POST,
+                &"/".parse().unwrap(),
+                &headers,
+                Bytes::from_static(b"{}"),
+                "external",
+            )
+            .await;
+        assert_eq!(meter.snapshot()[0].requests, 1);
         headers.remove("x-amz-target");
         let response = dispatcher
             .dispatch_dashboard(

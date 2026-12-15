@@ -213,6 +213,16 @@ impl Store {
     }
 }
 
+pub(crate) fn resource_regions(
+    txn: &Transaction<'_>,
+    query: &str,
+    account: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut statement = txn.prepare(query)?;
+    let regions = statement.query_map([account], |row| row.get(0))?;
+    regions.collect()
+}
+
 pub(crate) async fn transaction<T, E>(
     db: Arc<StateDb>,
     write: bool,

@@ -116,6 +116,12 @@ async fn app_and_branch_crud_is_durable_and_cascades() {
     drop(service);
     let state = Arc::new(StateDb::open(path).unwrap());
     let service = handler(&state, &registry);
+    assert_eq!(service.resource_regions(ACCOUNT).await.unwrap(), [REGION]);
+    assert!(service
+        .resource_regions("222222222222")
+        .await
+        .unwrap()
+        .is_empty());
     let info = call(&service, Method::GET, &app, None, StatusCode::OK).await;
     assert_eq!(info["app"]["name"], "renamed");
     assert_eq!(info["app"]["environmentVariables"]["KEY"], "secret-fixture");
@@ -135,6 +141,7 @@ async fn app_and_branch_crud_is_durable_and_cascades() {
     )
     .await;
     call(&service, Method::DELETE, &app, None, StatusCode::OK).await;
+    assert!(service.resource_regions(ACCOUNT).await.unwrap().is_empty());
     let connection = state.connection().unwrap();
     let count: u32 = connection
         .query_row("SELECT count(*) FROM amplify_resources", [], |row| {

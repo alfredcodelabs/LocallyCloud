@@ -682,6 +682,20 @@ fn update_app_web(app: &mut Value, patch: Document) -> Result<(), Error> {
 
 #[async_trait]
 impl NativeHandler for Handler {
+    async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
+        let account = account.to_owned();
+        self.store
+            .run(false, move |_, txn| {
+                crate::store::resource_regions(
+                    txn,
+                    "SELECT DISTINCT region FROM amplifygen3_resources WHERE account = ?1 ORDER BY region",
+                    &account,
+                ).map_err(Error::from)
+            })
+            .await
+            .map_err(|_| "Amplify inventory unavailable")
+    }
+
     async fn handle(&self, request: ServiceRequest) -> Response {
         match self.dispatch(&request).await {
             Ok(value) => {

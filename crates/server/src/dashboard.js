@@ -10,7 +10,7 @@
     const state = {
       lang: [store.get("lang"), browserLang].find((l) => I18N[l]) || "en",
       sort: store.get("serviceSort", "name"),
-      hideIdle: store.get("activeServicesOnly", "1") === "1",
+      hideIdle: store.get("activeServicesOnly", "0") === "1",
       query: "",
       doc: null,
       activity: null, activityError: "",
@@ -938,11 +938,13 @@
     }
 
     function renderBilling() {
-      const services = state.doc?.services || [];
+      const services = (state.doc?.services || []).filter((service) => service.requests > 0);
+      const noEstimate = services.length > 0 && !services.some((service) => service.priced);
+      $("cost").textContent = noEstimate ? t("unpriced") : fmtUsd(state.doc?.estimatedCostUsd);
       $("billing-services").replaceChildren(msg("billingScope"),
-        services.length ? table(["service", "requests|num", "cost|num"], services.filter((service) => service.requests > 0)
+        services.length ? table(["service", "requests|num", "cost|num"], services
           .sort((a, b) => b.estimatedUsd - a.estimatedUsd)
-          .map((service) => [link(contextual(servicePath(service.name)), service.name), fmtInt(service.requests), fmtUsd(service.estimatedUsd)]))
+          .map((service) => [link(contextual(servicePath(service.name)), serviceName(service.name)), fmtInt(service.requests), service.priced ? fmtUsd(service.estimatedUsd) : t("unpriced")]))
           : h("p", { cls: "dim", text: t(state.doc ? "empty" : "loading") }),
       );
     }
@@ -1103,7 +1105,6 @@
       const doc = state.doc;
       if (!doc) return;
       $("version").textContent = doc.version ? "v" + doc.version : "";
-      $("cost").textContent = fmtUsd(doc.estimatedCostUsd);
       if (!$("billing").hidden) renderBilling();
       renderSvcMeta();
     }
