@@ -23,6 +23,7 @@ use crate::state::{
 };
 
 pub(crate) const TARGET_PREFIX: &str = "AWSGlue";
+pub(crate) const ICEBERG_COMMIT_HEADER: &str = "x-locallycloud-iceberg-commit";
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const MAX_PAGE_SIZE: i64 = 100;
 const MAX_PAGE_TOKEN_BYTES: usize = 4096;
@@ -479,6 +480,8 @@ impl GlueHandler {
         if input.update_open_table_format_input.is_some() {
             return Err(AnalyticsError::InvalidInput);
         }
+        let expected_metadata =
+            iceberg_commit_predecessor(request, &input.table_input, input.version_id.as_deref())?;
         validate_catalog_id(input.catalog_id.as_deref(), &request.account_id)?;
         self.authorize_path(
             request,
@@ -501,6 +504,11 @@ impl GlueHandler {
             .version_id
             .as_deref()
             .is_some_and(|version_id| version_id != table.version_id.to_string())
+            || expected_metadata.is_some_and(|expected| {
+                iceberg_metadata(&table.input)
+                    .and_then(|parameters| parameters["metadata_location"].as_str())
+                    != Some(expected)
+            })
         {
             return Err(AnalyticsError::ConcurrentModification);
         }
@@ -764,6 +772,40 @@ fn is_s3_object_uri(uri: &str) -> bool {
     uri.strip_prefix("s3://")
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(bucket, key)| !bucket.is_empty() && !key.is_empty())
+}
+
+fn iceberg_metadata(input: &TableInput) -> Option<&Value> {
+    let parameters = input.fields.get("Parameters")?;
+    parameters["table_type"]
+        .as_str()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("ICEBERG"))
+        .then_some(parameters)
+}
+
+fn iceberg_commit_predecessor<'a>(
+    request: &ServiceRequest,
+    table: &'a TableInput,
+    version: Option<&str>,
+) -> Result<Option<&'a str>, AnalyticsError> {
+    // Core supplies the attestation after stripping client-supplied scope headers.
+    if request
+        .headers
+        .get("x-locallycloud-verified-internal-scope")
+        .is_none_or(|value| value != "1")
+        || request
+            .headers
+            .get(ICEBERG_COMMIT_HEADER)
+            .is_none_or(|value| value != "1")
+    {
+        return Ok(None);
+    }
+    version
+        .filter(|version| !version.is_empty())
+        .and_then(|_| iceberg_metadata(table))
+        .and_then(|parameters| parameters["previous_metadata_location"].as_str())
+        .filter(|uri| is_s3_object_uri(uri))
+        .map(Some)
+        .ok_or(AnalyticsError::InvalidInput)
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, AnalyticsError> {
@@ -1417,6 +1459,85 @@ mod tests {
             Err(AnalyticsError::InvalidInput)
         ));
         assert_eq!(handler.process(&request("GetTable", get)).unwrap(), latest);
+    }
+
+    #[test]
+    fn iceberg_commit_rejects_recreated_table_with_the_same_version() {
+        let handler = GlueHandler::new(Arc::new(AnalyticsState::new()));
+        handler
+            .process(&request(
+                "CreateDatabase",
+                json!({"DatabaseInput":{"Name":"lake"}}),
+            ))
+            .unwrap();
+        let original = "s3://warehouse/events/metadata/original.json";
+        let replacement = "s3://warehouse/events/metadata/replacement.json";
+        let create = |metadata| {
+            request(
+                "CreateTable",
+                json!({"DatabaseName":"lake","TableInput":{
+                    "Name":"events","Parameters":{
+                        "table_type":"ICEBERG","metadata_location":metadata
+                    }
+                }}),
+            )
+        };
+        handler.process(&create(original)).unwrap();
+        let get = request("GetTable", json!({"DatabaseName":"lake","Name":"events"}));
+        assert_eq!(handler.process(&get).unwrap()["Table"]["VersionId"], "1");
+        handler
+            .process(&request(
+                "DeleteTable",
+                json!({"DatabaseName":"lake","Name":"events"}),
+            ))
+            .unwrap();
+        handler.process(&create(replacement)).unwrap();
+        let before = handler.process(&get).unwrap();
+        assert_eq!(before["Table"]["VersionId"], "1");
+        let update = |version, previous| {
+            request(
+                "UpdateTable",
+                json!({"DatabaseName":"lake","VersionId":version,"TableInput":{
+                    "Name":"events","Parameters":{
+                        "table_type":"ICEBERG",
+                        "metadata_location":"s3://warehouse/events/metadata/commit.json",
+                        "previous_metadata_location":previous
+                    }
+                }}),
+            )
+        };
+        let commit = |previous| {
+            let mut update = update("1", previous);
+            update.headers.insert(
+                "x-locallycloud-verified-internal-scope",
+                HeaderValue::from_static("1"),
+            );
+            update
+                .headers
+                .insert(ICEBERG_COMMIT_HEADER, HeaderValue::from_static("1"));
+            update
+        };
+        assert!(matches!(
+            handler.process(&commit(original)),
+            Err(AnalyticsError::ConcurrentModification)
+        ));
+        assert_eq!(handler.process(&get).unwrap(), before);
+        handler.process(&commit(replacement)).unwrap();
+        let after = handler.process(&get).unwrap();
+        assert_eq!(after["Table"]["VersionId"], "2");
+        assert_eq!(
+            after["Table"]["Parameters"]["metadata_location"],
+            "s3://warehouse/events/metadata/commit.json"
+        );
+
+        // The header is an internal opt-in. Public Glue clients retain their
+        // usual VersionId condition regardless of the metadata parameters.
+        let mut public = update("2", original);
+        public
+            .headers
+            .insert(ICEBERG_COMMIT_HEADER, HeaderValue::from_static("1"));
+        handler.process(&public).unwrap();
+        assert_eq!(handler.process(&get).unwrap()["Table"]["VersionId"], "3");
     }
 
     #[test]

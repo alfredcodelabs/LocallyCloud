@@ -2,9 +2,21 @@
 use super::*;
 use std::collections::{BTreeMap, HashSet};
 
+#[path = "dialect.rs"]
+mod dialect;
+
 const MAX_SELECT_AST_DEPTH: usize = 48;
 const MAX_GLUE_TABLE_REFERENCES: usize = 16;
 const MAX_CTE_ALIASES: usize = 64;
+const MAX_MERGE_VALUES_ROWS: usize = 4096;
+const MAX_MERGE_VALUES_COLUMNS: usize = 1024;
+const AST_SANDBOX: &str = "SET threads=2; SET memory_limit='128MiB'; SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET enable_external_access=false; SET lock_configuration=true;";
+
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Read,
+    Merge,
+}
 
 impl DuckDbEngine {
     pub(super) async fn select_in(
@@ -13,19 +25,37 @@ impl DuckDbEngine {
         access: QueryAccess<'_>,
         sql: &str,
         database: Option<&str>,
+        mode: Mode,
     ) -> Result<(QueryResult, u64), WorkerFailure> {
         // Parse a quoted string, never execute client SQL to discover its dependencies.
         let discovery = format!(
-            "SET threads=2; SET memory_limit='128MiB'; SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET enable_external_access=false; SET lock_configuration=true; SELECT json_serialize_sql({sql}) AS ast, json_deserialize_sql(json_serialize_sql({sql})) AS statement;",
+            "{AST_SANDBOX} SELECT json_serialize_sql({sql}) AS ast, json_deserialize_sql(json_serialize_sql({sql})) AS statement;",
             sql = sql_literal(sql)
         );
-        let discovery = self.execute(work, &discovery, access.record, 0).await?;
-        let ast = &discovery[0]["ast"];
-        let tables = dependencies(ast, database)?;
-        let statement = discovery[0]["statement"]
+        let mut discovery = self.execute(work, &discovery, access.record, 0).await?;
+        let ast = discovery
+            .get_mut(0)
+            .and_then(|row| row.get_mut("ast"))
+            .ok_or_else(|| failure("DuckDB did not return a SELECT AST", 0))?;
+        let tables = dependencies(ast, database, mode)?;
+        let compatibility = dialect::normalize(ast);
+        let parsed = if compatibility.rewrote_cast {
+            let deserialize = format!(
+                "{AST_SANDBOX} SELECT json_deserialize_sql({}) AS statement;",
+                sql_literal(&ast.to_string())
+            );
+            self.execute(work, &deserialize, access.record, 0).await?
+        } else {
+            discovery
+        };
+        let statement = parsed[0]["statement"]
             .as_str()
             .ok_or_else(|| failure("DuckDB did not return a SELECT statement", 0))?;
-        let mut setup = String::new();
+        let mut setup = if compatibility.uses_iso8601_timestamp {
+            dialect::iso8601_timestamp_macro()
+        } else {
+            String::new()
+        };
         let mut allowed = Vec::new();
         let mut scanned: u64 = 0;
         let mut manifests = 0;
@@ -224,6 +254,7 @@ fn result_kind(kind: &str) -> Option<&'static str> {
 fn dependencies(
     ast: &Value,
     database: Option<&str>,
+    mode: Mode,
 ) -> Result<BTreeMap<(String, String), bool>, WorkerFailure> {
     if ast["statements"][0]["node"]["type"] != "SELECT_NODE"
         || ast["error"] != false
@@ -232,7 +263,7 @@ fn dependencies(
         return Err(failure("DuckDB requires exactly one SELECT statement", 0));
     }
     let mut tables = BTreeMap::new();
-    visit(ast, database, &mut tables, 0, &HashSet::new())?;
+    visit(ast, database, &mut tables, 0, &HashSet::new(), mode)?;
     Ok(tables)
 }
 
@@ -242,6 +273,7 @@ fn visit(
     tables: &mut BTreeMap<(String, String), bool>,
     depth: usize,
     visible_ctes: &HashSet<String>,
+    mode: Mode,
 ) -> Result<(), WorkerFailure> {
     if depth > MAX_SELECT_AST_DEPTH {
         return Err(failure("DuckDB SELECT exceeds the AST depth limit", 0));
@@ -267,23 +299,25 @@ fn visit(
                         .get("value")
                         .and_then(|value| value.get("query"))
                         .ok_or_else(|| failure("Missing CTE query in DuckDB SELECT", 0))?;
-                    visit(query, database, tables, depth + 1, &scoped_ctes)?;
+                    visit(query, database, tables, depth + 1, &scoped_ctes, mode)?;
                     scoped_ctes.insert(name.to_ascii_lowercase());
                     if scoped_ctes.len() > MAX_CTE_ALIASES {
                         return Err(failure("SELECT exceeds the local CTE alias limit", 0));
                     }
                 }
             }
+            let kind = object.get("type").and_then(Value::as_str);
             if object.contains_key("sample")
                 && object.contains_key("query_location")
                 && !matches!(
-                    object.get("type").and_then(Value::as_str),
-                    Some("BASE_TABLE" | "JOIN" | "SUBQUERY" | "EMPTY")
+                    (kind, mode),
+                    (Some("BASE_TABLE" | "JOIN" | "SUBQUERY" | "EMPTY"), _)
+                        | (Some("EXPRESSION_LIST"), Mode::Merge)
                 )
             {
                 return Err(failure("Unsupported table reference in DuckDB SELECT", 0));
             }
-            match object.get("type").and_then(Value::as_str) {
+            match kind {
                 Some("RECURSIVE_CTE_NODE" | "SET_OPERATION_NODE") => {
                     return Err(failure(
                         "Recursive CTEs and set operations are unsupported",
@@ -304,14 +338,28 @@ fn visit(
                 {
                     return Err(failure("Unsupported window function in DuckDB SELECT", 0));
                 }
-                Some(
-                    "TABLE_FUNCTION" | "PIVOT" | "EXPRESSION_LIST" | "SHOW_REF" | "COLUMN_DATA"
-                    | "DELIM_GET",
-                ) => {
+                Some("TABLE_FUNCTION" | "PIVOT" | "SHOW_REF" | "COLUMN_DATA" | "DELIM_GET") => {
                     return Err(failure(
                         "Only Glue table references, joins and SELECT subqueries are supported",
                         0,
                     ))
+                }
+                Some("EXPRESSION_LIST") => {
+                    let rows = match mode {
+                        Mode::Merge => object.get("values").and_then(Value::as_array),
+                        Mode::Read => None,
+                    };
+                    if rows.is_none_or(|rows| {
+                        rows.is_empty()
+                            || rows.len() > MAX_MERGE_VALUES_ROWS
+                            || rows.iter().any(|row| {
+                                row.as_array().is_none_or(|cells| {
+                                    cells.is_empty() || cells.len() > MAX_MERGE_VALUES_COLUMNS
+                                })
+                            })
+                    }) {
+                        return Err(failure("Invalid or unsupported DuckDB VALUES table", 0));
+                    }
                 }
                 Some("BASE_TABLE") => {
                     let name = object
@@ -397,6 +445,7 @@ fn visit(
                                 | "floor"
                                 | "ceil"
                                 | "date_trunc"
+                                | dialect::ISO8601_TIMESTAMP_FUNCTION
                                 | "date_part"
                                 | "year"
                                 | "month"
@@ -423,13 +472,13 @@ fn visit(
             }
             for (key, value) in object {
                 if key != "cte_map" {
-                    visit(value, database, tables, depth + 1, &scoped_ctes)?;
+                    visit(value, database, tables, depth + 1, &scoped_ctes, mode)?;
                 }
             }
         }
         Value::Array(values) => {
             for value in values {
-                visit(value, database, tables, depth + 1, visible_ctes)?;
+                visit(value, database, tables, depth + 1, visible_ctes, mode)?;
             }
         }
         _ => {}
@@ -450,6 +499,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn merge_values_still_validate_every_expression() {
+        let mut ast = json!({
+            "error": false,
+            "statements": [{
+                "node": {
+                    "type": "SELECT_NODE",
+                    "from_table": {
+                        "type": "EXPRESSION_LIST",
+                        "sample": null,
+                        "query_location": 0,
+                        "values": [[{"type": "VALUE_CONSTANT"}]]
+                    }
+                }
+            }]
+        });
+        assert!(dependencies(&ast, None, Mode::Read).is_err());
+        assert!(dependencies(&ast, None, Mode::Merge).is_ok());
+        ast["statements"][0]["node"]["from_table"]["values"][0][0] =
+            json!({"class":"FUNCTION","type":"FUNCTION","function_name":"read_text"});
+        assert!(dependencies(&ast, None, Mode::Merge).is_err());
+    }
+
+    #[test]
+    fn dialect_adapts_unqualified_iso8601_and_microsecond_zoned_casts() {
+        let cast = |precision, schema| {
+            json!({
+                "class": "CAST",
+                "type": "OPERATOR_CAST",
+                "cast_type": {
+                    "id": "UNBOUND",
+                    "type_info": {
+                        "type": "UNBOUND_TYPE_INFO",
+                        "name": "TIMESTAMP WITH TIME ZONE",
+                        "catalog": "",
+                        "schema": schema,
+                        "user_type_modifiers": [{ "value": precision }]
+                    }
+                }
+            })
+        };
+        let mut ast = json!({
+            "error": false,
+            "statements": [{
+                "node": {
+                    "type": "SELECT_NODE",
+                    "select_list": [
+                        cast(6, ""),
+                        cast(9, ""),
+                        cast(6, "other"),
+                        { "class": "FUNCTION", "type": "FUNCTION",
+                          "function_name": "from_iso8601_timestamp", "schema": "", "catalog": "" }
+                    ]
+                }
+            }]
+        });
+        assert!(dependencies(&ast, None, Mode::Read).is_ok());
+        let compatibility = dialect::normalize(&mut ast);
+        assert!(compatibility.rewrote_cast);
+        assert!(compatibility.uses_iso8601_timestamp);
+        let expressions = &mut ast["statements"][0]["node"]["select_list"];
+        assert_eq!(
+            expressions[0]["cast_type"],
+            json!({ "id": "TIMESTAMP WITH TIME ZONE", "type_info": null })
+        );
+        assert_eq!(expressions[1], cast(9, ""));
+        assert_eq!(expressions[2], cast(6, "other"));
+        expressions[3]["schema"] = json!("main");
+        assert!(dependencies(&ast, None, Mode::Read).is_err());
+    }
+
+    #[test]
     fn cte_names_remain_scoped_and_physical_tables_remain_authorized() {
         let base = |schema: &str, name: &str| json!({"type":"BASE_TABLE","schema_name":schema,"table_name":name,"catalog_name":""});
         let definition = |name: &str, from: Value| json!({"key":name,"value":{"query":{"node":{"type":"SELECT_NODE","from_table":from}}}});
@@ -458,7 +578,7 @@ mod tests {
             definition("dedup",base("","base"))
         ]},"from_table":base("","dedup"),"select_list":[{"class":"WINDOW","type":"WINDOW_ROW_NUMBER","function_name":"row_number","schema":"","catalog":""}]});
         let ast = json!({"error":false,"statements":[{"node":node}]});
-        let actual = dependencies(&ast, None).unwrap();
+        let actual = dependencies(&ast, None, Mode::Read).unwrap();
         assert_eq!(
             actual,
             BTreeMap::from([(("lake".into(), "items".into()), false)])
@@ -467,10 +587,10 @@ mod tests {
         escaped["statements"][0]["node"]["cte_map"]["map"][0]["value"]["query"]["node"]
             ["from_table"] =
             json!({"type":"TABLE_FUNCTION","function":{"function_name":"unapproved_reader"}});
-        assert!(dependencies(&escaped, None).is_err());
+        assert!(dependencies(&escaped, None, Mode::Read).is_err());
         let mut qualified = ast;
         qualified["statements"][0]["node"]["from_table"] = base("lake", "dedup");
-        let actual = dependencies(&qualified, None).unwrap();
+        let actual = dependencies(&qualified, None, Mode::Read).unwrap();
         assert!(actual.contains_key(&("lake".into(), "dedup".into())));
     }
 
@@ -481,7 +601,7 @@ mod tests {
         let ast = wrap(
             json!({"type":"JOIN", "left":base("lake","ledger"),"right":{"type":"SUBQUERY","subquery":{"node":{"type":"SELECT_NODE","from_table":base("","ledger")}}}}),
         );
-        let dependencies = dependencies(&ast, Some("lake")).unwrap();
+        let dependencies = dependencies(&ast, Some("lake"), Mode::Read).unwrap();
         assert_eq!(dependencies.len(), 1);
         assert_eq!(
             dependencies.get(&("lake".into(), "ledger".into())),
@@ -493,16 +613,16 @@ mod tests {
             json!({"type":"TABLE_FUNCTION","function":{"function_name":"read_csv"}}),
             json!({"type":"FUTURE_REF","sample":null,"query_location":1}),
         ] {
-            assert!(super::dependencies(&wrap(reference), Some("lake")).is_err());
+            assert!(super::dependencies(&wrap(reference), Some("lake"), Mode::Read).is_err());
         }
         let mut ast = ast;
         ast["statements"][0]["node"]["select_list"] = json!([{"class":"FUNCTION","type":"FUNCTION","function_name":"count_star"},
                    {"class":"FUNCTION","type":"FUNCTION","function_name":"row","schema":"main","catalog":""}]);
-        assert!(super::dependencies(&ast, Some("lake")).is_ok());
+        assert!(super::dependencies(&ast, Some("lake"), Mode::Read).is_ok());
         ast["statements"][0]["node"]["cte_map"] = json!({"map":[{"key":"hidden"}]});
-        assert!(super::dependencies(&ast, Some("lake")).is_err());
+        assert!(super::dependencies(&ast, Some("lake"), Mode::Read).is_err());
         ast["statements"].as_array_mut().unwrap().push(json!({}));
-        assert!(super::dependencies(&ast, Some("lake")).is_err());
+        assert!(super::dependencies(&ast, Some("lake"), Mode::Read).is_err());
         for name in [
             "read_text",
             "getenv",
@@ -510,7 +630,7 @@ mod tests {
             "query",
         ] {
             let ast = wrap(json!({"class":"FUNCTION","type":"FUNCTION","function_name":name}));
-            assert!(super::dependencies(&ast, Some("lake")).is_err());
+            assert!(super::dependencies(&ast, Some("lake"), Mode::Read).is_err());
         }
     }
 }

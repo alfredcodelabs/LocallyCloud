@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::state::Scope;
 
+mod dml;
 mod duckdb;
 mod flat;
 pub(crate) mod history;
@@ -147,6 +148,8 @@ fn attach_dispatch_identity(
 #[derive(Clone)]
 struct QueryRecord {
     lazy_result: bool,
+    mutation: QueryMutation,
+    lifecycle: Arc<Mutex<()>>,
     persistence: Option<history::QueryPersistence>,
     id: String,
     spec: QuerySpec,
@@ -159,6 +162,43 @@ struct QueryRecord {
     result: Option<QueryResult>,
     result_token: String,
     caller: Option<AthenaCaller>,
+}
+
+#[derive(Clone)]
+enum QueryMutation {
+    None,
+    Publishing(Option<IcebergPublication>),
+    Committed(u64),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IcebergPublication {
+    database: String,
+    table: String,
+    metadata_location: String,
+    updated: u64,
+    scanned: u64,
+}
+
+impl QueryMutation {
+    fn update_count(&self) -> Option<u64> {
+        match self {
+            Self::None | Self::Publishing(_) => None,
+            Self::Committed(count) => Some(*count),
+        }
+    }
+
+    fn is_publishing(&self) -> bool {
+        matches!(self, Self::Publishing(_))
+    }
+
+    fn intent(&self) -> Option<&IcebergPublication> {
+        match self {
+            Self::Publishing(intent) => intent.as_ref(),
+            Self::None | Self::Committed(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -518,12 +558,18 @@ impl AthenaHandler {
             .filter(|entry| entry.key().scope == *scope)
         {
             let query = entry.value().lock().map_err(|_| AthenaError::Internal)?;
-            has_queries |= query
+            let belongs_to_group = query
                 .spec
                 .work_group
                 .as_deref()
                 .unwrap_or(workgroups::PRIMARY)
                 == name;
+            if belongs_to_group && query.mutation.is_publishing() {
+                return Err(AthenaError::InvalidRequest(
+                    "A query is publishing Iceberg changes in this workgroup".into(),
+                ));
+            }
+            has_queries |= belongs_to_group;
         }
         if has_queries && !recursive {
             return Err(AthenaError::InvalidRequest(
@@ -595,6 +641,8 @@ impl AthenaHandler {
         };
         let record = Arc::new(Mutex::new(QueryRecord {
             lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: self.lifecycle.clone(),
             persistence: self.state.persistence.as_ref().map(|store| {
                 history::QueryPersistence::new(
                     Arc::clone(store),
@@ -699,11 +747,15 @@ impl AthenaHandler {
             &input.query_execution_id,
         )?;
         let completed = now_epoch()?;
-        commit_query(&record, QueryState::is_active, move |query| {
-            query.state = QueryState::Cancelled;
-            query.completion_time = Some(completed);
-            query.reason = Some("Query was cancelled by StopQueryExecution".into());
-        })
+        commit_query(
+            &record,
+            |query| query.state.is_active() && !query.mutation.is_publishing(),
+            move |query| {
+                query.state = QueryState::Cancelled;
+                query.completion_time = Some(completed);
+                query.reason = Some("Query was cancelled by StopQueryExecution".into());
+            },
+        )
         .map_err(|_| AthenaError::Internal)?;
         Ok(json!({}))
     }
@@ -769,6 +821,7 @@ impl AthenaHandler {
         };
         if let Some(query) = lazy {
             let result_token = query.result_token.clone();
+            let update_count = query.mutation.update_count().unwrap_or_default();
             let result = tokio::task::spawn_blocking(move || {
                 query
                     .persistence
@@ -794,9 +847,10 @@ impl AthenaHandler {
                 columns,
                 &result_token,
                 max_results as usize,
+                update_count,
             );
         }
-        let (columns, bucket, key, result_token) = {
+        let (columns, bucket, key, result_token, update_count) = {
             let record = record.lock().map_err(|_| AthenaError::Internal)?;
             if record.state != QueryState::Succeeded {
                 return Err(AthenaError::InvalidRequest(
@@ -809,6 +863,7 @@ impl AthenaHandler {
                 .iter()
                 .map(ResultColumn::metadata)
                 .collect::<Vec<_>>();
+            let update_count = record.mutation.update_count().unwrap_or_default();
             if record.spec.managed_results {
                 return result_page(
                     &input,
@@ -820,6 +875,7 @@ impl AthenaHandler {
                     columns,
                     &record.result_token,
                     max_results as usize,
+                    update_count,
                 );
             }
             (
@@ -827,6 +883,7 @@ impl AthenaHandler {
                 record.effective_output_location.bucket.clone(),
                 record.effective_output_location.key.clone(),
                 record.result_token.clone(),
+                update_count,
             )
         };
         let uri = format!(
@@ -877,7 +934,14 @@ impl AthenaHandler {
         // The existing S3 read retains reader identity and IAM/KMS checks.
         let rows =
             sql::result_csv_rows(&body, columns.len()).map_err(AthenaError::InvalidRequest)?;
-        result_page(&input, &rows, columns, &result_token, max_results as usize)
+        result_page(
+            &input,
+            &rows,
+            columns,
+            &result_token,
+            max_results as usize,
+            update_count,
+        )
     }
 
     fn query(
@@ -905,6 +969,7 @@ fn result_page(
     columns: Vec<Value>,
     result_token: &str,
     max_results: usize,
+    update_count: u64,
 ) -> Result<Value, AthenaError> {
     let invalid_token = || AthenaError::ModeledInvalidRequest {
         message: format!(
@@ -939,7 +1004,7 @@ fn result_page(
         .collect::<Vec<_>>();
     let mut output = json!({
         "ResultSet": {"ResultSetMetadata": {"ColumnInfo": columns}, "Rows": page},
-        "UpdateCount": 0
+        "UpdateCount": update_count
     });
     // AWS may emit a cursor after a full final page; a shorter page terminates.
     if end - start == max_results {
@@ -1351,12 +1416,20 @@ enum QueryCommitError {
 
 fn commit_query<F>(
     record: &Arc<Mutex<QueryRecord>>,
-    eligible: fn(QueryState) -> bool,
+    eligible: fn(&QueryRecord) -> bool,
     update: F,
 ) -> Result<bool, QueryCommitError>
 where
     F: FnOnce(&mut QueryRecord),
 {
+    let lifecycle = record
+        .lock()
+        .map_err(|_| QueryCommitError::Unavailable)?
+        .lifecycle
+        .clone();
+    let _gate = lifecycle
+        .lock()
+        .map_err(|_| QueryCommitError::Unavailable)?;
     let persistence = record
         .lock()
         .map_err(|_| QueryCommitError::Unavailable)?
@@ -1364,19 +1437,15 @@ where
         .clone();
     let Some(persistence) = persistence else {
         let mut query = record.lock().map_err(|_| QueryCommitError::Unavailable)?;
-        if !eligible(query.state) {
+        if !eligible(&query) {
             return Ok(false);
         }
         update(&mut query);
         return Ok(true);
     };
-    let _gate = persistence
-        .lifecycle
-        .lock()
-        .map_err(|_| QueryCommitError::Unavailable)?;
     let mut candidate = {
         let query = record.lock().map_err(|_| QueryCommitError::Unavailable)?;
-        if !eligible(query.state) {
+        if !eligible(&query) {
             return Ok(false);
         }
         query.clone()
@@ -1400,7 +1469,7 @@ where
 
 async fn commit_query_async<F>(
     record: &Arc<Mutex<QueryRecord>>,
-    eligible: fn(QueryState) -> bool,
+    eligible: fn(&QueryRecord) -> bool,
     update: F,
 ) -> Result<bool, QueryCommitError>
 where
@@ -1414,31 +1483,34 @@ where
 
 async fn fail_query(record: &Arc<Mutex<QueryRecord>>, reason: String, scanned: u64) {
     let completed = now_epoch().ok();
-    let result = commit_query_async(record, QueryState::is_active, move |query| {
-        query.state = QueryState::Failed;
-        query.completion_time = completed;
-        query.reason = Some(reason);
-        query.scanned_bytes = scanned;
-        query.result = None;
-        query.lazy_result = false;
-    })
+    let result = commit_query_async(
+        record,
+        |query| query.state.is_active(),
+        move |query| {
+            query.state = QueryState::Failed;
+            query.mutation = QueryMutation::None;
+            query.completion_time = completed;
+            query.reason = Some(reason);
+            query.scanned_bytes = scanned;
+            query.result = None;
+            query.lazy_result = false;
+        },
+    )
     .await;
     if result.is_err() {
         let record = Arc::clone(record);
         let _ = tokio::task::spawn_blocking(move || {
-            let persistence = match record.lock() {
-                Ok(query) => query.persistence.clone(),
+            let lifecycle = match record.lock() {
+                Ok(query) => query.lifecycle.clone(),
                 Err(_) => return,
             };
-            let _gate = persistence.as_ref().map(|context| {
-                context
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
+            let _gate = lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Ok(mut query) = record.lock() {
                 if query.state.is_active() {
                     query.state = QueryState::Failed;
+                    query.mutation = QueryMutation::None;
                     query.completion_time = completed;
                     query.reason = Some(QUERY_STORAGE_FAILURE.into());
                     query.scanned_bytes = scanned;
@@ -1459,7 +1531,7 @@ async fn run_query(
 ) {
     match commit_query_async(
         &record,
-        |state| state == QueryState::Queued,
+        |query| query.state == QueryState::Queued,
         |query| {
             query.state = QueryState::Running;
         },
@@ -1510,23 +1582,42 @@ async fn execute_query(
     effective_output_location: &S3Location,
     engine: Option<&dyn IcebergQueryEngine>,
 ) -> Result<(), WorkerFailure> {
+    let access = || duckdb::QueryAccess {
+        registry,
+        scope,
+        caller,
+        record,
+    };
     let unload =
         unload::parse(&spec.query_string).map_err(|reason| WorkerFailure::failed(reason, 0))?;
     let is_unload = unload.is_some();
+    let mut mutation = None;
     let (result, scanned) = match unload {
-        Some(query) => {
-            unload::execute(
-                query,
-                duckdb::QueryAccess {
-                    registry,
-                    scope,
-                    caller,
-                    record,
-                },
-                spec,
+        Some(query) => unload::execute(query, access(), spec, engine).await?,
+        None if matches!(
+            sql::statement_keyword(&spec.query_string).as_str(),
+            "INSERT" | "UPDATE" | "MERGE"
+        ) =>
+        {
+            let engine = engine.ok_or_else(|| {
+                WorkerFailure::failed(
+                    "Iceberg writes require the DuckDB engine. Configure LOCALLYCLOUD_DUCKDB_BIN",
+                    0,
+                )
+            })?;
+            let prepared = dml::prepare(
+                access(),
+                &spec.query_string,
+                spec.context
+                    .as_ref()
+                    .and_then(|context| context.database.as_deref()),
                 engine,
             )
-            .await?
+            .await?;
+            let result = QueryResult::count("rows".into(), prepared.updated);
+            let scanned = prepared.scanned;
+            mutation = Some(prepared);
+            (result, scanned)
         }
         None => read_query(registry, scope, caller, record, spec, engine).await?,
     };
@@ -1546,6 +1637,8 @@ async fn execute_query(
             scanned,
         ));
     }
+    let publication_started_at = now_epoch()
+        .map_err(|_| WorkerFailure::failed("Athena query clock is unavailable", scanned))?;
     if !spec.managed_results {
         put_object(
             registry,
@@ -1561,13 +1654,47 @@ async fn execute_query(
         drop(csv);
     }
 
-    let completed = now_epoch()
-        .map_err(|_| WorkerFailure::failed("Athena query clock is unavailable", scanned))?;
+    let mut completed_mutation = QueryMutation::None;
+    if let Some(prepared) = mutation {
+        let modified_rows = prepared.updated;
+        let intent = prepared
+            .intent()
+            .map(|(database, table, metadata_location)| IcebergPublication {
+                database: database.to_owned(),
+                table: table.to_owned(),
+                metadata_location: metadata_location.to_owned(),
+                updated: modified_rows,
+                scanned,
+            });
+        let publishing = commit_query_async(
+            record,
+            |query| query.state == QueryState::Running,
+            move |query| query.mutation = QueryMutation::Publishing(intent),
+        )
+        .await;
+        let publication = match publishing {
+            Ok(true) => prepared.publish(access()).await,
+            Ok(false) => Err(WorkerFailure::Cancelled),
+            Err(_) => Err(WorkerFailure::failed(QUERY_STORAGE_FAILURE, scanned)),
+        };
+        if let Err(error) = publication {
+            if !spec.managed_results {
+                remove_failed_query_result(access(), effective_output_location, scanned).await;
+            }
+            return Err(error);
+        }
+        completed_mutation = QueryMutation::Committed(modified_rows);
+    }
+    let completed = now_epoch().unwrap_or(publication_started_at);
+    // A published Iceberg version cannot be rolled back if Athena history fails afterward.
+    let catalog_result = completed_mutation.update_count().map(|_| result.clone());
+    let history_mutation = completed_mutation.clone();
     let committed = commit_query_async(
         record,
-        |state| state == QueryState::Running,
+        |query| query.state == QueryState::Running,
         move |query| {
             query.state = QueryState::Succeeded;
+            query.mutation = history_mutation;
             query.completion_time = Some(completed);
             query.scanned_bytes = scanned;
             query.result = Some(result);
@@ -1576,16 +1703,26 @@ async fn execute_query(
     )
     .await;
     if !matches!(committed, Ok(true)) {
+        if let Some(result) = catalog_result {
+            if let Ok(mut query) = record.lock() {
+                query.state = QueryState::Succeeded;
+                query.mutation = completed_mutation;
+                query.completion_time = Some(completed);
+                query.scanned_bytes = scanned;
+                query.result = Some(result);
+                query.lazy_result = false;
+                locallycloud_core::observability::log_service_error(
+                    "athena",
+                    Some("StartQueryExecution"),
+                    &query.id,
+                    "query_history_write_failed_after_iceberg_commit",
+                    500,
+                );
+            }
+            return Ok(());
+        }
         if !spec.managed_results && !matches!(committed, Err(QueryCommitError::Unavailable)) {
-            let _ = delete_object(
-                registry,
-                scope,
-                caller,
-                &effective_output_location.bucket,
-                &effective_output_location.key,
-                scanned,
-            )
-            .await;
+            remove_failed_query_result(access(), effective_output_location, scanned).await;
         }
         return match committed {
             Ok(_) => Err(WorkerFailure::Cancelled),
@@ -1593,6 +1730,34 @@ async fn execute_query(
         };
     }
     Ok(())
+}
+
+async fn remove_failed_query_result(
+    access: duckdb::QueryAccess<'_>,
+    output: &S3Location,
+    scanned: u64,
+) {
+    if delete_object(
+        access.registry,
+        access.scope,
+        access.caller,
+        &output.bucket,
+        &output.key,
+        scanned,
+    )
+    .await
+    .is_err()
+    {
+        if let Ok(query) = access.record.lock() {
+            locallycloud_core::observability::log_service_error(
+                "athena",
+                Some("StartQueryExecution"),
+                &query.id,
+                "failed_query_result_cleanup",
+                500,
+            );
+        }
+    }
 }
 
 async fn read_query(
@@ -1603,12 +1768,13 @@ async fn read_query(
     spec: &QuerySpec,
     engine: Option<&dyn IcebergQueryEngine>,
 ) -> Result<(QueryResult, u64), WorkerFailure> {
+    let keyword = sql::statement_keyword(&spec.query_string);
     if matches!(
-        sql::statement_keyword(&spec.query_string).as_str(),
+        keyword.as_str(),
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "ALTER" | "DROP" | "TRUNCATE"
     ) {
         return Err(WorkerFailure::failed(
-            "DML and DDL are not supported by local Athena",
+            format!("{keyword} is not supported in this Athena query context"),
             0,
         ));
     }
@@ -1941,6 +2107,8 @@ async fn iceberg_snapshot_objects(
 
 const MAX_RESULT_ROWS: usize = 100_000;
 const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+const ICEBERG_DELETE_ENGINE_REQUIRED: &str =
+    "Iceberg delete manifests require DuckDB for row-level merge-on-read; configure LOCALLYCLOUD_DUCKDB_BIN";
 
 async fn iceberg_rows(
     registry: &Weak<ServiceRegistry>,
@@ -1970,11 +2138,20 @@ async fn iceberg_rows(
             WorkerFailure::failed("Iceberg manifest list record is invalid", scanned)
         })?;
         let content = avro_integer(avro_field(&item, "content", scanned)?, scanned)?;
-        if content != 0 {
-            return Err(WorkerFailure::failed(
-                "Iceberg delete or unknown manifest is unsupported",
-                scanned,
-            ));
+        match content {
+            0 => {}
+            1 => {
+                return Err(WorkerFailure::failed(
+                    ICEBERG_DELETE_ENGINE_REQUIRED,
+                    scanned,
+                ))
+            }
+            _ => {
+                return Err(WorkerFailure::failed(
+                    "Iceberg manifest content is invalid",
+                    scanned,
+                ));
+            }
         }
         let path = avro_string(avro_field(&item, "manifest_path", scanned)?, scanned)?;
         let location = parse_s3_location(path)
@@ -2474,7 +2651,7 @@ fn count_manifest_list(body: &[u8], scanned: u64) -> Result<u64, WorkerFailure> 
             0 => {}
             1 => {
                 return Err(WorkerFailure::failed(
-                    "Iceberg delete manifests require row-level merge-on-read support",
+                    ICEBERG_DELETE_ENGINE_REQUIRED,
                     scanned,
                 ))
             }
@@ -3053,95 +3230,8 @@ async fn glue_json_request<T: DeserializeOwned>(
     operation: &str,
     body: Value,
 ) -> Result<T, WorkerFailure> {
-    let root = format!("arn:aws:glue:{}:{}:", scope.region(), scope.account_id());
-    let database = body
-        .get("DatabaseName")
-        .or_else(|| body.get("Name"))
-        .and_then(Value::as_str);
-    let table = body
-        .get("TableName")
-        .or_else(|| body.get("Name"))
-        .and_then(Value::as_str);
-    require_iam(
-        registry,
-        scope,
-        caller,
-        &format!("glue:{operation}"),
-        &format!("{root}catalog"),
-        0,
-    )?;
-    match operation {
-        "GetDatabase" => {
-            let database = database
-                .ok_or_else(|| WorkerFailure::failed("Glue database name is missing", 0))?;
-            require_iam(
-                registry,
-                scope,
-                caller,
-                "glue:GetDatabase",
-                &format!("{root}database/{database}"),
-                0,
-            )?;
-        }
-        "GetTable" | "GetPartitions" => {
-            let database = database
-                .ok_or_else(|| WorkerFailure::failed("Glue database name is missing", 0))?;
-            let table =
-                table.ok_or_else(|| WorkerFailure::failed("Glue table name is missing", 0))?;
-            require_iam(
-                registry,
-                scope,
-                caller,
-                &format!("glue:{operation}"),
-                &format!("{root}database/{database}"),
-                0,
-            )?;
-            require_iam(
-                registry,
-                scope,
-                caller,
-                &format!("glue:{operation}"),
-                &format!("{root}table/{database}/{table}"),
-                0,
-            )?;
-        }
-        _ => {}
-    }
-    let registry = registry
-        .upgrade()
-        .ok_or_else(|| WorkerFailure::failed("Service registry is unavailable", 0))?;
-    let dispatcher = registry
-        .internal_dispatcher()
-        .ok_or_else(|| WorkerFailure::failed("Internal dispatcher is unavailable", 0))?;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-amz-json-1.1"),
-    );
-    headers.insert(
-        "x-amz-target",
-        HeaderValue::from_str(&format!("AWSGlue.{operation}"))
-            .map_err(|_| WorkerFailure::failed("Glue operation target is invalid", 0))?,
-    );
-    attach_dispatch_identity(&mut headers, caller, scope.region(), "glue")
-        .map_err(|_| WorkerFailure::failed("Invalid Glue dispatch scope", 0))?;
-    let request_body = serde_json::to_vec(&body)
-        .map(Bytes::from)
-        .map_err(|_| WorkerFailure::failed("Failed to serialize Glue request", 0))?;
-    let uri: Uri = "/"
-        .parse()
-        .map_err(|_| WorkerFailure::failed("Glue request URI is invalid", 0))?;
-    let response = dispatcher
-        .dispatch_scoped(
-            &Method::POST,
-            &uri,
-            &headers,
-            request_body,
-            &Uuid::new_v4().to_string(),
-            scope.account_id(),
-            scope.region(),
-        )
-        .await;
+    let response =
+        glue_json_response(registry, scope, caller, operation, &body, HeaderMap::new()).await?;
     let status = response.status();
     let response_body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
@@ -3175,6 +3265,116 @@ async fn glue_json_request<T: DeserializeOwned>(
     }
     serde_json::from_slice(&response_body)
         .map_err(|_| WorkerFailure::failed(format!("Glue {operation} response is malformed"), 0))
+}
+
+fn authorize_glue_request(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    operation: &str,
+    body: &Value,
+) -> Result<(), WorkerFailure> {
+    let root = format!("arn:aws:glue:{}:{}:", scope.region(), scope.account_id());
+    let database = body
+        .get("DatabaseName")
+        .or_else(|| body.get("Name"))
+        .and_then(Value::as_str);
+    let table = body
+        .get("TableName")
+        .or_else(|| body.get("Name"))
+        .or_else(|| body.get("TableInput").and_then(|input| input.get("Name")))
+        .and_then(Value::as_str);
+    require_iam(
+        registry,
+        scope,
+        caller,
+        &format!("glue:{operation}"),
+        &format!("{root}catalog"),
+        0,
+    )?;
+    match operation {
+        "GetDatabase" => {
+            let database = database
+                .ok_or_else(|| WorkerFailure::failed("Glue database name is missing", 0))?;
+            require_iam(
+                registry,
+                scope,
+                caller,
+                "glue:GetDatabase",
+                &format!("{root}database/{database}"),
+                0,
+            )?;
+        }
+        "GetTable" | "GetPartitions" | "UpdateTable" => {
+            let database = database
+                .ok_or_else(|| WorkerFailure::failed("Glue database name is missing", 0))?;
+            let table =
+                table.ok_or_else(|| WorkerFailure::failed("Glue table name is missing", 0))?;
+            require_iam(
+                registry,
+                scope,
+                caller,
+                &format!("glue:{operation}"),
+                &format!("{root}database/{database}"),
+                0,
+            )?;
+            require_iam(
+                registry,
+                scope,
+                caller,
+                &format!("glue:{operation}"),
+                &format!("{root}table/{database}/{table}"),
+                0,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn glue_json_response(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    operation: &str,
+    body: &Value,
+    mut headers: HeaderMap,
+) -> Result<Response, WorkerFailure> {
+    authorize_glue_request(registry, scope, caller, operation, body)?;
+    let registry = registry
+        .upgrade()
+        .ok_or_else(|| WorkerFailure::failed("Service registry is unavailable", 0))?;
+    let dispatcher = registry
+        .internal_dispatcher()
+        .ok_or_else(|| WorkerFailure::failed("Internal dispatcher is unavailable", 0))?;
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-amz-json-1.1"),
+    );
+    headers.insert(
+        "x-amz-target",
+        HeaderValue::from_str(&format!("AWSGlue.{operation}"))
+            .map_err(|_| WorkerFailure::failed("Glue operation target is invalid", 0))?,
+    );
+    attach_dispatch_identity(&mut headers, caller, scope.region(), "glue")
+        .map_err(|_| WorkerFailure::failed("Invalid Glue dispatch scope", 0))?;
+    let request_body = serde_json::to_vec(body)
+        .map(Bytes::from)
+        .map_err(|_| WorkerFailure::failed("Failed to serialize Glue request", 0))?;
+    let uri: Uri = "/"
+        .parse()
+        .map_err(|_| WorkerFailure::failed("Glue request URI is invalid", 0))?;
+    Ok(dispatcher
+        .dispatch_scoped(
+            &Method::POST,
+            &uri,
+            &headers,
+            request_body,
+            &Uuid::new_v4().to_string(),
+            scope.account_id(),
+            scope.region(),
+        )
+        .await)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3670,6 +3870,8 @@ mod tests {
             },
             Arc::new(Mutex::new(QueryRecord {
                 lazy_result: false,
+                mutation: QueryMutation::None,
+                lifecycle: Arc::default(),
                 persistence: None,
                 id: "result".into(),
                 spec: QuerySpec {
@@ -4016,7 +4218,7 @@ mod tests {
         );
         assert!(matches!(
             count_manifest_list(&manifest_fixture(1, 0, 0, 2), 0),
-            Err(WorkerFailure::Failed { reason, .. }) if reason.contains("delete manifests")
+            Err(WorkerFailure::Failed { reason, .. }) if reason.contains("LOCALLYCLOUD_DUCKDB_BIN")
         ));
         assert!(matches!(
             count_manifest_list(&manifest_fixture(-1, 0, 0, 0), 0),
@@ -4101,6 +4303,8 @@ mod tests {
             },
             Arc::new(Mutex::new(QueryRecord {
                 lazy_result: false,
+                mutation: QueryMutation::None,
+                lifecycle: Arc::default(),
                 persistence: None,
                 id: id.clone(),
                 spec: QuerySpec {
@@ -4356,6 +4560,8 @@ mod tests {
             };
             let record = Arc::new(Mutex::new(QueryRecord {
                 lazy_result: false,
+                mutation: QueryMutation::None,
+                lifecycle: Arc::default(),
                 persistence: None,
                 id: format!("text-{index}"),
                 spec: spec.clone(),
@@ -4477,6 +4683,8 @@ mod tests {
         );
         let record = Arc::new(Mutex::new(QueryRecord {
             lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: Arc::default(),
             persistence: None,
             id: "query-iceberg".into(),
             spec: QuerySpec {
@@ -5155,6 +5363,8 @@ mod preview_tests {
         let spec=QuerySpec { query_string:"SELECT label, SUM(id) AS total FROM analytics_db.flat_items GROUP BY ALL ORDER BY label".into(), context:None,result_configuration:ResultConfiguration{output_location:String::new()},work_group:Some("preview".into()),engine:workgroups::Engine::DuckDB,selected_engine:"DuckDB".into(),managed_results:true };
         let record = Arc::new(Mutex::new(QueryRecord {
             lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: Arc::default(),
             persistence: None,
             id: "preview-query".into(),
             spec: spec.clone(),

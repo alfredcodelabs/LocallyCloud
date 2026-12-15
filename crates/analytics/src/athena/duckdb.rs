@@ -1,11 +1,14 @@
 //! Optional official DuckDB query engine behind the Athena authorization boundary.
 use super::*;
+use iceberg::spec::{DataContentType, DataFileFormat, ManifestContentType};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(test)]
+mod merge_on_read_test;
 mod select;
 
 const MAX_MIRROR_OBJECTS: usize = 4096;
@@ -15,6 +18,12 @@ const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 #[async_trait]
 pub(super) trait IcebergQueryEngine: Send + Sync {
     async fn query_sql(
+        &self,
+        access: QueryAccess<'_>,
+        sql: &str,
+        database: Option<&str>,
+    ) -> Result<(QueryResult, u64), WorkerFailure>;
+    async fn query_merge(
         &self,
         access: QueryAccess<'_>,
         sql: &str,
@@ -36,7 +45,17 @@ impl IcebergQueryEngine for DuckDbEngine {
         sql: &str,
         database: Option<&str>,
     ) -> Result<(QueryResult, u64), WorkerFailure> {
-        self.run(access, QueryInput::Sql(sql, database)).await
+        self.run(access, QueryInput::Sql(sql, database, select::Mode::Read))
+            .await
+    }
+    async fn query_merge(
+        &self,
+        access: QueryAccess<'_>,
+        sql: &str,
+        database: Option<&str>,
+    ) -> Result<(QueryResult, u64), WorkerFailure> {
+        self.run(access, QueryInput::Sql(sql, database, select::Mode::Merge))
+            .await
     }
     async fn query(
         &self,
@@ -50,7 +69,7 @@ impl IcebergQueryEngine for DuckDbEngine {
 
 enum QueryInput<'a> {
     Simple(&'a GlueTableOutput, &'a sql::ParsedQuery),
-    Sql(&'a str, Option<&'a str>),
+    Sql(&'a str, Option<&'a str>, select::Mode),
 }
 
 #[derive(Clone)]
@@ -117,7 +136,9 @@ impl DuckDbEngine {
             .map_err(|_| failure("Cannot secure DuckDB query directory", 0))?;
         let result = match input {
             QueryInput::Simple(table, parsed) => self.query_in(&work, access, table, parsed).await,
-            QueryInput::Sql(sql, database) => self.select_in(&work, access, sql, database).await,
+            QueryInput::Sql(sql, database, mode) => {
+                self.select_in(&work, access, sql, database, mode).await
+            }
         };
         let cleanup = tokio::fs::remove_dir_all(&work).await;
         match (result, cleanup) {
@@ -511,16 +532,13 @@ impl<'a> SnapshotMirror<'a> {
             self.manifests += 1;
             let descriptor = descriptor
                 .map_err(|_| failure("Iceberg manifest descriptor is invalid", self.scanned))?;
-            let content = avro_integer(
+            let manifest_content = i32::try_from(avro_integer(
                 avro_field(&descriptor, "content", self.scanned)?,
                 self.scanned,
-            )?;
-            if !matches!(content, 0 | 1) {
-                return Err(failure(
-                    "Iceberg manifest content is unsupported",
-                    self.scanned,
-                ));
-            }
+            )?)
+            .ok()
+            .and_then(|content| ManifestContentType::try_from(content).ok())
+            .ok_or_else(|| failure("Iceberg manifest content is unsupported", self.scanned))?;
             let spec = avro_integer(
                 avro_field(&descriptor, "partition_spec_id", self.scanned)?,
                 self.scanned,
@@ -547,6 +565,7 @@ impl<'a> SnapshotMirror<'a> {
                     }
                 }
                 let file = avro_field(&entry, "data_file", self.scanned)?;
+                validate_file_content(file, manifest_content, self.scanned)?;
                 if let Some(partition) = &partition {
                     let tuple = avro_field(file, "partition", self.scanned)?;
                     let value = partition.value(
@@ -582,6 +601,42 @@ impl<'a> SnapshotMirror<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn validate_file_content(
+    file: &AvroValue,
+    manifest: ManifestContentType,
+    scanned: u64,
+) -> Result<(), WorkerFailure> {
+    let content = i32::try_from(avro_integer(
+        avro_field(file, "content", scanned)?,
+        scanned,
+    )?)
+    .ok()
+    .and_then(|value| DataContentType::try_from(value).ok())
+    .ok_or_else(|| failure("Iceberg file content is unsupported", scanned))?;
+    match (manifest, content) {
+        (ManifestContentType::Data, DataContentType::Data) => Ok(()),
+        (
+            ManifestContentType::Deletes,
+            DataContentType::PositionDeletes | DataContentType::EqualityDeletes,
+        ) => {
+            let format = avro_string(avro_field(file, "file_format", scanned)?, scanned)?;
+            if format.parse::<DataFileFormat>().ok() != Some(DataFileFormat::Parquet) {
+                return Err(failure(
+                    "DuckDB supports only Parquet Iceberg v2 delete files",
+                    scanned,
+                ));
+            }
+            Ok(())
+        }
+        (ManifestContentType::Data, _) | (ManifestContentType::Deletes, DataContentType::Data) => {
+            Err(failure(
+                "Iceberg file content does not match its manifest",
+                scanned,
+            ))
+        }
     }
 }
 
@@ -759,6 +814,8 @@ mod tests {
             .unwrap();
         let record = Arc::new(Mutex::new(QueryRecord {
             lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: Arc::default(),
             persistence: None,
             id: "cli-compatibility".into(),
             spec: QuerySpec {

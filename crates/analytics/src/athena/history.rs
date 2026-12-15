@@ -14,7 +14,11 @@ pub(crate) struct QueryHistory {
 }
 
 impl QueryHistory {
-    pub(crate) fn restore(&self, persistence: &Arc<Persistence>) -> Result<(), PersistError> {
+    pub(crate) fn restore(
+        &self,
+        persistence: &Arc<Persistence>,
+        state: &crate::state::AnalyticsState,
+    ) -> Result<(), PersistError> {
         persistence.restore_queries(|scope, id, workgroup, payload, token_payload| {
             let stored: StoredQuery = serde_json::from_slice(payload)?;
             let context =
@@ -40,11 +44,40 @@ impl QueryHistory {
                 return Err(invalid_state());
             }
             if record.state.is_active() {
-                record.state = QueryState::Failed;
-                record.reason = Some(INTERRUPTED_REASON.into());
                 record.completion_time = Some(now_epoch().map_err(|_| invalid_state())?);
+                let publication = record.mutation.intent().cloned();
+                let confirmed = if let Some(intent) = &publication {
+                    state.iceberg_publication_visible(
+                        &scope,
+                        &intent.database,
+                        &intent.table,
+                        &intent.metadata_location,
+                    )?
+                } else {
+                    false
+                };
+                if let Some(intent) = publication.filter(|_| confirmed) {
+                    record.state = QueryState::Succeeded;
+                    record.mutation = QueryMutation::Committed(intent.updated);
+                    record.scanned_bytes = intent.scanned;
+                    record.result = Some(QueryResult::count("rows".into(), intent.updated));
+                } else {
+                    record.state = QueryState::Failed;
+                    record.reason = Some(if record.mutation.intent().is_some() {
+                        "The emulator restarted before the Iceberg catalog update could be confirmed".into()
+                    } else {
+                        INTERRUPTED_REASON.into()
+                    });
+                    record.mutation = QueryMutation::None;
+                }
                 if !context.update(&record)? {
                     return Err(invalid_state());
+                }
+                if record.state == QueryState::Succeeded {
+                    if let Some(result) = &mut record.result {
+                        result.rows.truncate(1);
+                    }
+                    record.lazy_result = record.spec.managed_results;
                 }
             }
             if let Some(token) = token {
@@ -182,6 +215,8 @@ impl QueryPersistence {
             completed_bits: record.completion_time.map(f64::to_bits),
             reason: record.reason.as_deref(),
             scanned_bytes: record.scanned_bytes,
+            update_count: record.mutation.update_count(),
+            publication: record.mutation.intent(),
             result,
             result_token: &record.result_token,
         })
@@ -210,6 +245,10 @@ struct QueryRef<'a> {
     completed_bits: Option<u64>,
     reason: Option<&'a str>,
     scanned_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<&'a IcebergPublication>,
     result: Option<ResultRef<'a>>,
     result_token: &'a str,
 }
@@ -234,6 +273,10 @@ struct StoredQuery {
     completed_bits: Option<u64>,
     reason: Option<String>,
     scanned_bytes: u64,
+    #[serde(default)]
+    update_count: Option<u64>,
+    #[serde(default)]
+    publication: Option<IcebergPublication>,
     result: Option<StoredResult>,
     result_token: String,
 }
@@ -259,6 +302,13 @@ impl StoredQuery {
         let lazy_result = self.state == QueryState::Succeeded && self.spec.managed_results;
         let record = QueryRecord {
             lazy_result,
+            mutation: match (self.update_count, self.publication) {
+                (Some(count), None) => QueryMutation::Committed(count),
+                (None, Some(intent)) => QueryMutation::Publishing(Some(intent)),
+                (None, None) => QueryMutation::None,
+                (Some(_), Some(_)) => return Err(invalid_state()),
+            },
+            lifecycle: persistence.lifecycle.clone(),
             id: self.id,
             spec: self.spec,
             effective_output_location: self.output,
@@ -379,6 +429,8 @@ fn validate_record(record: &QueryRecord) -> Result<(), PersistError> {
     let terminal = !record.state.is_active();
     if terminal != record.completion_time.is_some()
         || (record.state == QueryState::Succeeded) != record.result.is_some()
+        || (record.mutation.update_count().is_some() && record.state != QueryState::Succeeded)
+        || (record.mutation.is_publishing() && record.state != QueryState::Running)
         || (record.state.is_active() && record.reason.is_some())
         || (record.lazy_result
             && (record.state != QueryState::Succeeded || !record.spec.managed_results))
@@ -469,6 +521,8 @@ mod tests {
             QueryPersistence::new(persistence.clone(), scope.clone(), Arc::new(Mutex::new(())));
         let record = QueryRecord {
             lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: context.lifecycle.clone(),
             id: Uuid::new_v4().to_string(),
             spec: QuerySpec {
                 query_string: "SELECT 7 AS n".into(),

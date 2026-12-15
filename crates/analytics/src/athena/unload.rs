@@ -1,7 +1,9 @@
 //! Bounded Parquet UNLOAD using the existing authorized query and S3 paths.
 //! https://docs.aws.amazon.com/athena/latest/ug/unload.html
 use super::*;
-use parquet::basic::{Compression, ConvertedType, Repetition, Type as PhysicalType};
+use parquet::basic::{
+    Compression, ConvertedType, LogicalType, Repetition, TimeUnit, Type as PhysicalType,
+};
 use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FloatType, Int32Type, Int64Type,
 };
@@ -240,7 +242,7 @@ impl Kind {
             _ => Err("Unsupported result column type for native Parquet UNLOAD".into()),
         }
     }
-    fn schema(self, name: &str) -> Result<Arc<Type>, String> {
+    fn schema(self, name: &str, iceberg: Option<&IcebergColumn<'_>>) -> Result<Arc<Type>, String> {
         let physical = match self {
             Self::String => PhysicalType::BYTE_ARRAY,
             Self::Long | Self::Timestamp | Self::Decimal => PhysicalType::INT64,
@@ -261,6 +263,20 @@ impl Kind {
         let mut builder = Type::primitive_type_builder(name, physical)
             .with_repetition(Repetition::OPTIONAL)
             .with_converted_type(logical);
+        if let Some(column) = iceberg {
+            builder = builder.with_id(Some(column.id));
+            if column.required {
+                builder = builder.with_repetition(Repetition::REQUIRED);
+            }
+            if matches!(self, Self::Timestamp) {
+                builder = builder
+                    .with_converted_type(ConvertedType::NONE)
+                    .with_logical_type(Some(LogicalType::timestamp(
+                        column.kind == "timestamptz",
+                        TimeUnit::MICROS,
+                    )));
+            }
+        }
         if matches!(self, Self::Decimal) {
             builder = builder
                 .with_precision(DECIMAL_PRECISION)
@@ -274,6 +290,31 @@ impl Kind {
 }
 
 pub(super) fn encode(result: &QueryResult, compression: Compression) -> Result<Vec<u8>, String> {
+    encode_columns(result, compression, None)
+}
+
+pub(super) struct IcebergColumn<'a> {
+    pub name: &'a str,
+    pub kind: &'static str,
+    pub id: i32,
+    pub required: bool,
+}
+
+pub(super) fn encode_iceberg(
+    result: &QueryResult,
+    columns: &[IcebergColumn<'_>],
+) -> Result<Vec<u8>, String> {
+    if columns.len() != result.columns.len() {
+        return Err("Iceberg SELECT column count differs from its target schema".into());
+    }
+    encode_columns(result, Compression::SNAPPY, Some(columns))
+}
+
+fn encode_columns(
+    result: &QueryResult,
+    compression: Compression,
+    iceberg: Option<&[IcebergColumn<'_>]>,
+) -> Result<Vec<u8>, String> {
     let mut input_bytes = 0usize;
     for row in result.rows.iter().skip(1) {
         if row.len() != result.columns.len() {
@@ -288,16 +329,21 @@ pub(super) fn encode(result: &QueryResult, compression: Compression) -> Result<V
             }
         }
     }
-    let kinds = result
-        .columns
-        .iter()
-        .map(|column| Kind::parse(column.kind))
+    let kinds = (0..result.columns.len())
+        .map(|index| {
+            let kind = iceberg.map_or(result.columns[index].kind, |fields| fields[index].kind);
+            Kind::parse(kind)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let fields = result
         .columns
         .iter()
         .zip(&kinds)
-        .map(|(column, kind)| kind.schema(&column.name))
+        .enumerate()
+        .map(|(index, (column, kind))| {
+            let field = iceberg.map(|fields| &fields[index]);
+            kind.schema(field.map_or(&column.name, |field| field.name), field)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let schema = Arc::new(
         Type::group_type_builder("athena")
@@ -318,20 +364,24 @@ pub(super) fn encode(result: &QueryResult, compression: Compression) -> Result<V
             .next_row_group()
             .map_err(|_| "Cannot create Parquet row group")?;
         for (index, kind) in kinds.iter().enumerate() {
+            let values = ParquetValues {
+                rows: result.rows.get(1..).unwrap_or_default(),
+                index,
+                required: iceberg.is_some_and(|fields| fields[index].required),
+            };
             let mut column = group
                 .next_column()
                 .map_err(|_| "Cannot create Parquet column")?
                 .ok_or("Missing Parquet writer column")?;
             match kind {
-                Kind::String => write::<ByteArrayType>(&mut column, result, index, |value| {
-                    Ok(ByteArray::from(value))
-                })?,
-                Kind::Long => write::<Int64Type>(&mut column, result, index, number)?,
-                Kind::Int => write::<Int32Type>(&mut column, result, index, number)?,
-                Kind::Boolean => write::<BoolType>(&mut column, result, index, number)?,
-                Kind::Float => write::<FloatType>(&mut column, result, index, number)?,
-                Kind::Double => write::<DoubleType>(&mut column, result, index, number)?,
-                Kind::Date => write::<Int32Type>(&mut column, result, index, |value| {
+                Kind::String => values
+                    .write::<ByteArrayType>(&mut column, |value| Ok(ByteArray::from(value)))?,
+                Kind::Long => values.write::<Int64Type>(&mut column, number)?,
+                Kind::Int => values.write::<Int32Type>(&mut column, number)?,
+                Kind::Boolean => values.write::<BoolType>(&mut column, number)?,
+                Kind::Float => values.write::<FloatType>(&mut column, number)?,
+                Kind::Double => values.write::<DoubleType>(&mut column, number)?,
+                Kind::Date => values.write::<Int32Type>(&mut column, |value| {
                     let format =
                         time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
                             .map_err(|_| "Invalid date format")?;
@@ -341,7 +391,7 @@ pub(super) fn encode(result: &QueryResult, compression: Compression) -> Result<V
                         .checked_sub(UNIX_EPOCH_JULIAN_DAY)
                         .ok_or_else(|| "UNLOAD date is out of range".into())
                 })?,
-                Kind::Timestamp => write::<Int64Type>(&mut column, result, index, |value| {
+                Kind::Timestamp => values.write::<Int64Type>(&mut column, |value| {
                     let value = time::OffsetDateTime::parse(
                         value,
                         &time::format_description::well_known::Rfc3339,
@@ -350,7 +400,7 @@ pub(super) fn encode(result: &QueryResult, compression: Compression) -> Result<V
                     i64::try_from(value.unix_timestamp_nanos() / NANOSECONDS_PER_MICROSECOND)
                         .map_err(|_| "UNLOAD timestamp is out of range".into())
                 })?,
-                Kind::Decimal => write::<Int64Type>(&mut column, result, index, |value| {
+                Kind::Decimal => values.write::<Int64Type>(&mut column, |value| {
                     let scaled = sql::decimal_comparable(value)
                         .filter(|value| value % DECIMAL_CENTS_DIVISOR == 0)
                         .ok_or("Invalid decimal in UNLOAD result")?;
@@ -374,26 +424,37 @@ fn number<T: std::str::FromStr>(value: &str) -> Result<T, String> {
         .map_err(|_| "Invalid scalar in UNLOAD result".into())
 }
 
-fn write<T: DataType>(
-    column: &mut SerializedColumnWriter<'_>,
-    result: &QueryResult,
+struct ParquetValues<'a> {
+    rows: &'a [Vec<Option<String>>],
     index: usize,
-    parse: impl Fn(&str) -> Result<T::T, String>,
-) -> Result<(), String> {
-    let mut values = Vec::new();
-    let mut definitions = Vec::new();
-    for row in result.rows.iter().skip(1) {
-        match row.get(index).ok_or("UNLOAD row differs from its schema")? {
-            Some(value) => {
-                values.push(parse(value)?);
-                definitions.push(1);
+    required: bool,
+}
+
+impl ParquetValues<'_> {
+    fn write<T: DataType>(
+        &self,
+        column: &mut SerializedColumnWriter<'_>,
+        parse: impl Fn(&str) -> Result<T::T, String>,
+    ) -> Result<(), String> {
+        let mut values = Vec::new();
+        let mut definitions = Vec::new();
+        for row in self.rows {
+            match row
+                .get(self.index)
+                .ok_or("Parquet row differs from its schema")?
+            {
+                Some(value) => {
+                    values.push(parse(value)?);
+                    definitions.push(1);
+                }
+                None if self.required => return Err("Required Iceberg column contains NULL".into()),
+                None => definitions.push(0),
             }
-            None => definitions.push(0),
         }
+        column
+            .typed::<T>()
+            .write_batch(&values, (!self.required).then_some(&definitions), None)
+            .map_err(|_| "Cannot encode Parquet values")?;
+        Ok(())
     }
-    column
-        .typed::<T>()
-        .write_batch(&values, Some(&definitions), None)
-        .map_err(|_| "Cannot encode Parquet values")?;
-    Ok(())
 }

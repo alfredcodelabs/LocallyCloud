@@ -137,7 +137,7 @@ impl AnalyticsState {
         };
         if let Some(persistence) = &state.persistence {
             persistence.restore(&state)?;
-            state.query_history.restore(persistence)?;
+            state.query_history.restore(persistence, &state)?;
         }
         Ok(state)
     }
@@ -147,5 +147,34 @@ impl AnalyticsState {
             .entry(scope.clone())
             .or_insert_with(|| Arc::new(Mutex::new(Catalog::default())))
             .clone()
+    }
+
+    pub(crate) fn iceberg_publication_visible(
+        &self,
+        scope: &Scope,
+        database: &str,
+        table: &str,
+        metadata_location: &str,
+    ) -> Result<bool, crate::persistence::PersistError> {
+        let Some(catalog) = self
+            .catalogs
+            .get(scope)
+            .map(|entry| Arc::clone(entry.value()))
+        else {
+            return Ok(false);
+        };
+        let catalog = catalog
+            .lock()
+            .map_err(|_| std::io::Error::other("Glue catalog is unavailable"))?;
+        let parameters = catalog
+            .databases
+            .get(database)
+            .and_then(|database| database.tables.get(table))
+            .and_then(|table| table.input.fields.get("Parameters"));
+        Ok(parameters.is_some_and(|parameters| {
+            ["metadata_location", "previous_metadata_location"]
+                .into_iter()
+                .any(|key| parameters.get(key).and_then(Value::as_str) == Some(metadata_location))
+        }))
     }
 }

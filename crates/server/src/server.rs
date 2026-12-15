@@ -39,6 +39,10 @@ pub enum ServerError {
     },
     #[error("server error: {0}")]
     Serve(#[source] std::io::Error),
+    #[error("server task failed: {0}")]
+    ServeTask(#[from] tokio::task::JoinError),
+    #[error("server stopped before a shutdown request")]
+    UnexpectedShutdown,
     #[error("invalid configured control-plane TLS identity: {0}")]
     Tls(#[source] std::io::Error),
 }
@@ -308,24 +312,32 @@ impl LocallyCloudServer {
             shutdown.await;
             let _ = signal_tx.send(());
         });
-        let serve_task = tokio::spawn(async move { serve.await });
+        let mut serve_task = tokio::spawn(async move { serve.await });
 
         // Wait for the signal, then bound the drain by the grace period (Req 3.1–3.4).
-        let _ = signal_rx.await;
-        tracing::info!(
-            ?grace,
-            "shutdown signal received; draining in-flight requests"
-        );
-        match tokio::time::timeout(grace, serve_task).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(e))) => return Err(ServerError::Serve(e)),
-            Ok(Err(join_err)) => tracing::error!(error = %join_err, "serve task join error"),
-            Err(_elapsed) => {
-                tracing::warn!(
-                    ?grace,
-                    "grace period exceeded; cancelling remaining requests"
-                );
+        let shutdown_requested = tokio::select! {
+            biased;
+            result = signal_rx => result.is_ok(),
+            result = &mut serve_task => {
+                result?.map_err(ServerError::Serve)?;
+                return Err(ServerError::UnexpectedShutdown);
             }
+        };
+        if shutdown_requested {
+            tracing::info!(
+                ?grace,
+                "shutdown signal received; draining in-flight requests"
+            );
+        }
+        match tokio::time::timeout(grace, &mut serve_task).await {
+            Ok(result) => result?.map_err(ServerError::Serve)?,
+            Err(_elapsed) => {
+                serve_task.abort();
+                tracing::warn!(?grace, "shutdown grace period exceeded");
+            }
+        }
+        if !shutdown_requested {
+            return Err(ServerError::UnexpectedShutdown);
         }
         tracing::info!("shutdown complete");
         Ok(())
@@ -1236,7 +1248,11 @@ async fn dispatch_handler(State(state): State<AppState>, req: Request) -> Respon
 /// Resolve when an OS termination signal (SIGINT or, on unix, SIGTERM) is received.
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, signal = "SIGINT", "cannot listen for shutdown signal");
+            std::future::pending::<()>().await;
+        }
+        "SIGINT"
     };
 
     #[cfg(unix)]
@@ -1244,17 +1260,51 @@ async fn shutdown_signal() {
         use tokio::signal::unix::{signal, SignalKind};
         match signal(SignalKind::terminate()) {
             Ok(mut s) => {
-                s.recv().await;
+                if s.recv().await.is_none() {
+                    tracing::warn!(signal = "SIGTERM", "shutdown signal listener closed");
+                    std::future::pending::<()>().await;
+                }
+                "SIGTERM"
             }
-            Err(_) => std::future::pending::<()>().await,
+            Err(error) => {
+                tracing::warn!(%error, signal = "SIGTERM", "cannot listen for shutdown signal");
+                std::future::pending().await
+            }
         }
     };
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    let terminate = std::future::pending();
 
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
+    let signal = tokio::select! {
+        signal = ctrl_c => signal,
+        signal = terminate => signal,
+    };
+    tracing::info!(signal, "received OS termination signal");
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn reports_failed_shutdown_watcher_instead_of_success() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = LocallyCloudConfig::resolve(&|_| None).unwrap();
+        config.allow_http = true;
+        config.ui_enabled = false;
+        let server = LocallyCloudServer::new(config, Arc::new(ServiceRegistry::new()));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.run_on_listener(
+                listener,
+                async { panic!("simulated shutdown watcher failure") },
+                || {},
+            ),
+        )
+        .await
+        .expect("server should observe the watcher failure");
+        assert!(matches!(result, Err(ServerError::UnexpectedShutdown)));
     }
 }
 

@@ -121,6 +121,8 @@ async fn seed_active(handler: AthenaHandler, scope: Scope, state: QueryState) ->
         );
         let record = QueryRecord {
             lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: handler.lifecycle.clone(),
             persistence: Some(persistence.clone()),
             id: id.clone(),
             spec: QuerySpec {
@@ -352,6 +354,120 @@ async fn restart_marks_unfinished_jobs_failed_and_keeps_cancellation() {
 }
 
 #[tokio::test]
+async fn restart_recovers_iceberg_result_only_when_catalog_published_its_pointer() {
+    use crate::state::{DatabaseInput, DatabaseRecord, TableInput, TableRecord};
+
+    let (root, db) = fixture().await;
+    let (registry, handler) = restore(db.clone()).await;
+    group(&handler, OWNER, REGION).await;
+    let scope = Scope::new(OWNER, REGION);
+    let confirmed = seed_active(handler.clone(), scope.clone(), QueryState::Running).await;
+    let interrupted = seed_active(handler.clone(), scope.clone(), QueryState::Running).await;
+    let actual = "s3://catalog/entries/metadata/published.json";
+    for (id, pointer) in [
+        (&confirmed, actual),
+        (&interrupted, "s3://catalog/entries/metadata/staged.json"),
+    ] {
+        let record = handler.query(OWNER, REGION, id).unwrap();
+        assert!(commit_query_async(
+            &record,
+            |_| true,
+            move |query| {
+                query.spec.query_string = "UPDATE lake.entries SET flag = true".into();
+                query.mutation = QueryMutation::Publishing(Some(IcebergPublication {
+                    database: "lake".into(),
+                    table: "entries".into(),
+                    metadata_location: pointer.into(),
+                    updated: 4,
+                    scanned: 256,
+                }));
+            }
+        )
+        .await
+        .unwrap());
+    }
+    call(
+        &handler,
+        OWNER,
+        REGION,
+        "StopQueryExecution",
+        json!({"QueryExecutionId": confirmed}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        handler
+            .query(OWNER, REGION, &confirmed)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .state,
+        QueryState::Running
+    );
+    let persistence = handler.state.persistence.as_ref().unwrap().clone();
+    tokio::task::spawn_blocking(move || {
+        let now = now_epoch().unwrap();
+        persistence
+            .save_database(
+                &scope,
+                &DatabaseRecord {
+                    input: DatabaseInput {
+                        name: "lake".into(),
+                        fields: Default::default(),
+                    },
+                    create_time: now,
+                    update_time: now,
+                    tables: Default::default(),
+                },
+            )
+            .unwrap();
+        persistence
+            .save_table(
+                &scope,
+                "lake",
+                &TableRecord {
+                    input: TableInput {
+                        name: "entries".into(),
+                        fields: [("Parameters".into(), json!({"metadata_location": actual}))]
+                            .into_iter()
+                            .collect(),
+                    },
+                    create_time: now,
+                    update_time: now,
+                    version_id: 2,
+                    partitions: Vec::new(),
+                },
+            )
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    drop(handler);
+    drop(registry);
+    let (registry, handler) = restore(db.clone()).await;
+    let results = call(
+        &handler,
+        OWNER,
+        REGION,
+        "GetQueryResults",
+        json!({"QueryExecutionId": confirmed}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(results["UpdateCount"], 4);
+    let status = completed(&handler, &interrupted).await;
+    assert_eq!(status["QueryExecution"]["Status"]["State"], "FAILED");
+    assert!(status["QueryExecution"]["Status"]["StateChangeReason"]
+        .as_str()
+        .unwrap()
+        .contains("could be confirmed"));
+    drop(handler);
+    drop(registry);
+    drop(db);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
 async fn rejected_storage_writes_preserve_acceptance_stop_and_workgroup_state() {
     let (root, db) = fixture().await;
     let (registry, handler) = restore(db.clone()).await;
@@ -446,11 +562,12 @@ async fn rejected_storage_writes_preserve_acceptance_stop_and_workgroup_state() 
     assert!(handler.query(OWNER, REGION, &id).is_err());
     assert!(workgroups::resolve(&handler.state, &scope, GROUP).is_err());
     assert_eq!(record.lock().unwrap().state, QueryState::Cancelled);
-    assert!(
-        !commit_query(&record, QueryState::is_active, |query| query.state =
-            QueryState::Running)
-        .unwrap()
-    );
+    assert!(!commit_query(
+        &record,
+        |query| query.state.is_active(),
+        |query| query.state = QueryState::Running
+    )
+    .unwrap());
     drop(record);
     drop(handler);
     drop(registry);
@@ -492,7 +609,7 @@ async fn blocked_history_write_keeps_prior_state_readable() {
     let writer = tokio::task::spawn_blocking(move || {
         commit_query(
             &writing,
-            |state| state == QueryState::Queued,
+            |query| query.state == QueryState::Queued,
             |query| query.state = QueryState::Running,
         )
     });
