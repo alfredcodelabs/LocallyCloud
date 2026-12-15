@@ -10,7 +10,10 @@ use rusqlite::Transaction;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::backend_runtime::{BackendConnection, BackendFailure, BackendRuntime};
+use super::backend_runtime::{
+    BackendConnection, BackendFailure, BackendRuntime, MigrationError, MigrationFailure,
+    MigrationProgress,
+};
 use super::model::{AppBackend, DefaultEnvironment, Document, Permissions};
 use super::storage::{BackendRecord, Store};
 use super::{create_app_rows, model, update_app_web, Error, Handler, Page, Target, SERVICE};
@@ -321,6 +324,65 @@ fn backend_metadata(config: &AppBackend, previous: Option<&Value>) -> Value {
             .unwrap_or(DEFAULT_MIGRATIONS_DIRECTORY),
     };
     json!({"MigrationsDirectory": migrations_directory, "Status": "READY"})
+}
+
+pub(super) struct DeploymentBackend {
+    id: Uuid,
+    pub(super) migrations_directory: String,
+}
+
+impl DeploymentBackend {
+    pub(super) fn same_generation(before: Option<&Self>, after: Option<&Self>) -> bool {
+        before.map(|backend| backend.id) == after.map(|backend| backend.id)
+    }
+
+    pub(super) fn load(
+        store: &Store,
+        db: &Transaction<'_>,
+        target: &Target,
+    ) -> Result<Option<Self>, Error> {
+        let Some(backend) = store.backend(db, target)? else {
+            return Ok(None);
+        };
+        let app = store.get(db, &target.app())?;
+        let migrations_directory = app
+            .pointer("/Backend/MigrationsDirectory")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_MIGRATIONS_DIRECTORY)
+            .to_owned();
+        Ok(Some(Self {
+            id: backend.id,
+            migrations_directory,
+        }))
+    }
+
+    pub(super) fn branch_metadata(
+        &self,
+        port: NonZeroU16,
+        target: &Target,
+        environment: &Value,
+    ) -> Value {
+        let branch = branch_for(environment);
+        json!({
+            "BranchName": branch,
+            "BranchArn": branch_arn(target, branch),
+            "Backend": {
+                "Url": backend_origin(port, self.id),
+                "PublishableKeyId": self.id.simple().to_string()
+            }
+        })
+    }
+
+    pub(super) async fn apply_migrations(
+        &self,
+        runtime: Option<&Arc<BackendRuntime>>,
+        files: Vec<(String, String)>,
+    ) -> Result<MigrationProgress, MigrationError> {
+        runtime
+            .ok_or(MigrationFailure::Backend(BackendFailure::Unavailable))?
+            .apply_migrations(self.id, files)
+            .await
+    }
 }
 
 fn require_generation(value: &Value, previous: &Value) -> Result<(), Error> {

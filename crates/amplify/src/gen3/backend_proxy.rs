@@ -17,10 +17,12 @@ const GATEWAY_HOST: &str = "localhost";
 enum Route {
     Auth,
     Data,
+    Health,
 }
 
 fn route(method: &Method, path: &str) -> Option<Route> {
     match (method, path) {
+        (&Method::GET, "/health") => Some(Route::Health),
         (&Method::GET, "/auth/get-session" | "/auth/token")
         | (&Method::POST, "/auth/sign-up/email" | "/auth/sign-in/email" | "/auth/sign-out") => {
             Some(Route::Auth)
@@ -58,6 +60,9 @@ fn constrain(request: &mut Request<Body>, id: Uuid) -> Result<(), StatusCode> {
         request.method().clone()
     };
     let route = route(&method, request.uri().path()).ok_or(StatusCode::NOT_FOUND)?;
+    if route == Route::Health && (preflight || request.uri().query().is_some()) {
+        return Err(StatusCode::NOT_FOUND);
+    }
     if request.uri().query().is_some_and(|query| {
         form_urlencoded::parse(query.as_bytes())
             .any(|(key, _)| key.to_ascii_lowercase().starts_with("x-amz-"))
@@ -66,7 +71,8 @@ fn constrain(request: &mut Request<Body>, id: Uuid) -> Result<(), StatusCode> {
     }
     let headers = request.headers_mut();
     let mut api_keys = headers.get_all(API_KEY).iter();
-    if !preflight
+    let requires_key = !preflight && route != Route::Health;
+    if requires_key
         && (api_keys
             .next()
             .is_none_or(|key| key.as_bytes() != publishable_key(id).as_bytes())
@@ -94,22 +100,24 @@ fn constrain(request: &mut Request<Body>, id: Uuid) -> Result<(), StatusCode> {
         }
     }
     let mut allowed = HeaderMap::new();
-    for (name, value) in headers.iter() {
-        let known = match name.as_str() {
-            "accept" | "content-type" | "origin" | "connection" => true,
-            "access-control-request-method" | "access-control-request-headers" => preflight,
-            "authorization" | "prefer" | "range" | "range-unit" => route == Route::Data,
-            AUTH_SESSION => route == Route::Auth,
-            _ => false,
-        };
-        if known {
-            allowed.append(name, value.clone());
+    if route != Route::Health {
+        for (name, value) in headers.iter() {
+            let known = match name.as_str() {
+                "accept" | "content-type" | "origin" | "connection" => true,
+                "access-control-request-method" | "access-control-request-headers" => preflight,
+                "authorization" | "prefer" | "range" | "range-unit" => route == Route::Data,
+                AUTH_SESSION => route == Route::Auth,
+                _ => false,
+            };
+            if known {
+                allowed.append(name, value.clone());
+            }
         }
     }
     // The local gateway only accepts loopback Host values. Public TLS/SNI was
     // verified at ingress, and the workload has its public auth URL in config.
     allowed.insert(header::HOST, header::HeaderValue::from_static(GATEWAY_HOST));
-    if !preflight {
+    if requires_key {
         allowed.insert(
             API_KEY,
             header::HeaderValue::from_static(LOCAL_PUBLISHABLE_KEY),
@@ -221,5 +229,19 @@ mod tests {
         constrain(&mut right, BACKEND).unwrap();
         assert_eq!(right.headers()[API_KEY], LOCAL_PUBLISHABLE_KEY);
         assert_eq!(right.headers()[header::HOST], GATEWAY_HOST);
+    }
+
+    #[test]
+    fn cli_checks_gateway_health_without_credentials() {
+        let mut probe = Request::get("/health").body(Body::empty()).unwrap();
+        constrain(&mut probe, BACKEND).unwrap();
+        assert_eq!(probe.headers().len(), 1);
+        assert_eq!(probe.headers()[header::HOST], GATEWAY_HOST);
+        for uri in ["/health?verbose=1", "/auth/health", "/mgmt/health"] {
+            assert_eq!(
+                constrain(&mut request(uri), BACKEND),
+                Err(StatusCode::NOT_FOUND)
+            );
+        }
     }
 }

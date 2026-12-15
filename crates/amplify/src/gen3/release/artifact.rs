@@ -43,7 +43,10 @@ pub(super) struct Artifact {
 }
 
 pub(super) fn read(bytes: &[u8]) -> Result<Artifact, &'static str> {
-    let mut files = Archive::extract(bytes)?;
+    from_files(Archive::extract(bytes)?)
+}
+
+pub(super) fn from_files(mut files: Files) -> Result<Artifact, &'static str> {
     let manifest = files.remove(MANIFEST);
     let wrapped = files.remove(WRAPPED_MANIFEST);
     let modern = files.remove(MANIFEST_NAME);

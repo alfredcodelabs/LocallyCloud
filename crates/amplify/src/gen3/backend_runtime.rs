@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -29,6 +29,11 @@ use tokio::{
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
+
+mod migrations;
+pub(super) use migrations::{
+    valid_migration_filename, MigrationError, MigrationFailure, MigrationProgress,
+};
 
 const SERVICE: &str = "amplifygen3";
 const TASK_PREFIX: &str = "amplifygen3-backend-";
@@ -157,6 +162,7 @@ pub struct BackendRuntime {
     lifecycle: Semaphore,
     admission: Arc<Semaphore>,
     live: Mutex<HashMap<Uuid, Guest>>,
+    migration_gates: Mutex<HashMap<Uuid, Weak<Semaphore>>>,
 }
 
 impl BackendRuntime {
@@ -171,6 +177,7 @@ impl BackendRuntime {
             lifecycle: Semaphore::new(1),
             admission: Arc::new(Semaphore::new(MAX_PENDING)),
             live: Mutex::new(HashMap::new()),
+            migration_gates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -251,6 +258,11 @@ impl BackendRuntime {
         let pending = self.admit()?;
         tokio::spawn(async move {
             let _pending = pending;
+            let _migration = runtime
+                .migration_gate(id)?
+                .acquire_owned()
+                .await
+                .map_err(|_| BackendFailure::Cleanup)?;
             let _operation = runtime.operation().await?;
             // Absent generations are safe to retry even on a host without OCI installed.
             if !has_directory(&runtime.directory(id)).await? {
@@ -460,7 +472,9 @@ impl BackendRuntime {
                 return Ok(());
             }
             live.iter()
-                .filter(|(_, guest)| Arc::strong_count(&guest.uses) == 1)
+                .filter(|(id, guest)| {
+                    Arc::strong_count(&guest.uses) == 1 && !self.migration_in_progress(**id)
+                })
                 .min_by_key(|(_, guest)| guest.last_used)
                 .map(|(id, _)| *id)
         };

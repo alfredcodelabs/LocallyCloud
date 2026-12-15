@@ -1,6 +1,7 @@
 //! Gen 3 prebuilt deployments, source reservations and public HTTPS reads.
 mod artifact;
 mod manifest;
+mod migrations;
 mod source;
 mod ssr;
 
@@ -18,8 +19,12 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use super::{document, model, Error, Handler, Page, ServiceRequest, Store, Target, SERVICE};
+use super::{
+    backend::DeploymentBackend, document, model, Error, Handler, Page, ServiceRequest, Store,
+    Target, SERVICE,
+};
 use crate::{
+    archive::Archive,
     deployment::{gen3_domain, mint_token, upload_body, upload_token_hash, AssetRequest},
     PublicOrigin,
 };
@@ -219,18 +224,76 @@ fn deployment_context<'a>(target: &'a Target, id: &'a str) -> [&'a str; 7] {
     ]
 }
 
-fn created_at(store: &Store, db: &Transaction<'_>, target: &Target) -> Result<Value, Error> {
-    store
-        .get(db, target)?
-        .get("CreatedAt")
-        .cloned()
-        .ok_or(Error::Internal)
-}
-
 struct Prepared {
     environment_created_at: Value,
+    backend: Option<DeploymentBackend>,
+    branch: Option<Value>,
     artifact: Result<artifact::Artifact, &'static str>,
+    migrations: Option<Result<migrations::FilesToApply, &'static str>>,
     zip: Zeroizing<Vec<u8>>,
+}
+
+impl Prepared {
+    fn read(
+        store: &Store,
+        db: &Transaction<'_>,
+        target: &Target,
+        upload: &str,
+        port: NonZeroU16,
+    ) -> Result<Self, Error> {
+        let environment = store.get(db, target)?;
+        let environment_created_at = environment
+            .get("CreatedAt")
+            .cloned()
+            .ok_or(Error::Internal)?;
+        let backend = DeploymentBackend::load(store, db, target)?;
+        let branch = backend
+            .as_ref()
+            .map(|backend| backend.branch_metadata(port, target, &environment));
+        let zip = source::archive(store, db, target, upload)?;
+        let mut migrations = None;
+        let artifact = Archive::extract(&zip).and_then(|files| {
+            let assets = if backend.is_some() {
+                let (assets, inputs) = migrations::split(files);
+                migrations = Some(inputs);
+                assets
+            } else if files
+                .keys()
+                .any(|path| migrations::filename(path).is_some())
+            {
+                return Err("Prebuilt migrations require an enabled environment backend");
+            } else {
+                files
+            };
+            artifact::from_files(assets)
+        });
+        Ok(Self {
+            environment_created_at,
+            backend,
+            branch,
+            artifact,
+            migrations,
+            zip,
+        })
+    }
+
+    fn confirm_environment(
+        &self,
+        store: &Store,
+        db: &Transaction<'_>,
+        target: &Target,
+    ) -> Result<(), Error> {
+        if store.get(db, target)?.get("CreatedAt") != Some(&self.environment_created_at) {
+            return Err(Error::NotFound);
+        }
+        let backend = DeploymentBackend::load(store, db, target)?;
+        if !DeploymentBackend::same_generation(self.backend.as_ref(), backend.as_ref()) {
+            return Err(Error::Conflict(
+                "Environment backend changed while deploying",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Handler {
@@ -258,51 +321,64 @@ impl Handler {
     }
 
     async fn create_deployment(&self, target: Target, create: Create) -> Result<Value, Error> {
-        require_https(self.hosting.port)?;
+        let port = require_https(self.hosting.port)?;
         let permit = self.hosting.permit().map_err(|_| Error::Busy)?;
-        let scope = target.clone();
-        let upload = create.upload.clone();
-        let (mut prepared, permit) = self
-            .store
-            .run(false, move |store, db| {
-                let environment_created_at = created_at(store, db, &scope)?;
-                let zip = source::archive(store, db, &scope, &upload)?;
-                Ok((
-                    Prepared {
-                        environment_created_at,
-                        artifact: artifact::read(&zip),
-                        zip,
-                    },
-                    permit,
-                ))
-            })
-            .await?;
-        if let Some(compute) = prepared
-            .artifact
-            .as_mut()
-            .ok()
-            .and_then(|artifact| artifact.compute.take())
-        {
-            let startup = match &self.ssr {
-                Some(runtime) => runtime.probe(compute).await.map_err(ssr::Failure::reason),
-                None => Err(ssr::NOT_CONFIGURED),
-            };
-            if let Err(reason) = startup {
-                prepared.artifact = Err(reason);
+        let store = self.store.clone();
+        let ssr = self.ssr.clone();
+        let runtime = self.gen3_backend.clone();
+        tokio::spawn(async move {
+            // Committed migrations outlive the request, so keep the admission slot and finish
+            // publishing the outcome even if the caller disconnects after the guest starts.
+            let _permit = permit;
+            let started_at = crate::timestamp();
+            let scope = target.clone();
+            let upload = create.upload.clone();
+            let mut prepared = store
+                .run(false, move |store, db| {
+                    Prepared::read(store, db, &scope, &upload, port)
+                })
+                .await?;
+            let mut migration = None;
+            if let (true, Some(inputs)) = (prepared.artifact.is_ok(), prepared.migrations.take()) {
+                let scope = target.clone();
+                let upload = create.upload.clone();
+                prepared = store
+                    .run(false, move |store, db| {
+                        prepared.confirm_environment(store, db, &scope)?;
+                        if !source::is_available(db, &scope, &upload)? {
+                            return Err(Error::validation("Unknown or expired SourceUploadId"));
+                        }
+                        Ok(prepared)
+                    })
+                    .await?;
+                let backend = prepared.backend.as_ref().ok_or(Error::Internal)?;
+                migration = Some(migrations::Step::apply(backend, runtime.as_ref(), inputs).await);
             }
-        }
-        self.store
-            .run(true, move |store, db| {
-                let _permit = permit;
-                if created_at(store, db, &target)? != prepared.environment_created_at {
-                    return Err(Error::NotFound);
+            let compute = prepared
+                .artifact
+                .as_mut()
+                .ok()
+                .and_then(|artifact| artifact.compute.take());
+            if let (true, Some(compute)) = (
+                migration.as_ref().is_none_or(|step| step.failure.is_none()),
+                compute,
+            ) {
+                let startup = match ssr {
+                    Some(runtime) => runtime.probe(compute).await.map_err(ssr::Failure::reason),
+                    None => Err(ssr::NOT_CONFIGURED),
+                };
+                if let Err(reason) = startup {
+                    prepared.artifact = Err(reason);
                 }
-                if !source::is_available(db, &target, &create.upload)? {
-                    return Err(Error::validation("Unknown or expired SourceUploadId"));
-                }
-                publish(store, db, &target, create, prepared.artifact, &prepared.zip)
-            })
-            .await
+            }
+            store
+                .run(true, move |store, db| {
+                    publish(store, db, &target, create, prepared, migration, started_at)
+                })
+                .await
+        })
+        .await
+        .map_err(|_| Error::Internal)?
     }
 
     pub async fn serve_public(&self, origin: PublicOrigin<'_>, request: Request<Body>) -> Response {
@@ -460,34 +536,49 @@ fn publish(
     db: &Transaction<'_>,
     target: &Target,
     create: Create,
-    artifact: Result<artifact::Artifact, &'static str>,
-    zip: &[u8],
+    prepared: Prepared,
+    migration: Option<migrations::Step>,
+    started_at: f64,
 ) -> Result<Value, Error> {
+    prepared.confirm_environment(store, db, target)?;
     let id: String = mint_token().chars().take(DEPLOYMENT_ID_LENGTH).collect();
     let origin = mint_token();
     let arn = deployment_arn(target, &id);
-    let created = crate::timestamp();
-    let status = if artifact.is_ok() { SUCCEEDED } else { FAILED };
+    let migration_failure = migration.as_ref().and_then(|step| step.failure.as_deref());
+    let reason = migration_failure.or_else(|| prepared.artifact.as_ref().err().copied());
+    let status = if reason.is_none() { SUCCEEDED } else { FAILED };
     let mut details = json!({
         "AppName": target.app, "EnvironmentName": target.environment, "DeploymentId": id,
-        "DeploymentArn": arn, "Status": status, "CreatedAt": created,
-        "StartedAt": created, "EndedAt": created,
+        "DeploymentArn": arn, "Status": status, "CreatedAt": started_at,
+        "StartedAt": started_at, "EndedAt": crate::timestamp(),
         "SourceConfig": {"ManualUploadSource": {"SourceUploadId": create.upload, "SourceType": SOURCE_TYPE}},
     });
     if let Some(description) = create.description {
         details["Description"] = json!(description);
     }
-    if let Err(reason) = &artifact {
+    if let Some(reason) = reason {
         details["StatusReason"] = json!(reason);
+    }
+    if migration_failure.is_some() {
+        details["StatusReasonCode"] = json!("MIGRATION_FAILED");
+    }
+    if let Some(backend) = prepared.backend {
+        details["Backend"] = json!({"MigrationsDirectory": backend.migrations_directory});
+    }
+    if let Some(branch) = prepared.branch {
+        details["Branch"] = branch;
+    }
+    if let Some(step) = &migration {
+        details["Steps"] = json!({"Migration": step.details()});
     }
     let bytes = serde_json::to_vec(&details).map_err(|_| Error::Internal)?;
     let sealed = store.seal(&deployment_context(target, &id), &bytes)?;
     db.execute(
         "INSERT INTO amplifygen3_deployments(account,region,app,environment,id,origin,created,payload)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![target.account,target.region,target.app,target.environment,id,origin,created,sealed],
+        params![target.account,target.region,target.app,target.environment,id,origin,started_at,sealed],
     )?;
-    if let Ok(artifact) = artifact {
+    if let (None, Ok(artifact)) = (reason, prepared.artifact) {
         let mut insert =
             db.prepare("INSERT INTO amplifygen3_assets(origin,path,payload) VALUES(?1,?2,?3)")?;
         for (path, bytes) in artifact.files {
@@ -496,7 +587,7 @@ fn publish(
         }
         if let Some(manifest) = artifact.manifest {
             let manifest = store.seal(&[SERVICE, "compute-manifest", &origin], &manifest)?;
-            let archive = store.seal(&[SERVICE, "compute-archive", &origin], zip)?;
+            let archive = store.seal(&[SERVICE, "compute-archive", &origin], &prepared.zip)?;
             db.execute(
                 "INSERT INTO amplifygen3_compute(origin,manifest,archive) VALUES(?1,?2,?3)",
                 params![origin, manifest, archive],
@@ -607,14 +698,18 @@ fn list(
         }
         let id: String = row.get(0)?;
         let origin: String = row.get(1)?;
-        deployments.push(details(
-            store,
-            t,
-            &id,
-            &origin,
-            &row.get::<_, Vec<u8>>(3)?,
-            port,
-        )?);
+        let mut deployment = details(store, t, &id, &origin, &row.get::<_, Vec<u8>>(3)?, port)?;
+        let fields = deployment.as_object_mut().ok_or(Error::Internal)?;
+        fields.remove("Backend");
+        fields.remove("Steps");
+        if let Some(Value::Object(mut branch)) = fields.remove("Branch") {
+            for name in ["BranchName", "BranchArn"] {
+                if let Some(value) = branch.remove(name) {
+                    fields.insert(name.into(), value);
+                }
+            }
+        }
+        deployments.push(deployment);
         last = (Some(row.get(2)?), Some(id));
     }
     let mut response = json!({"Deployments": deployments});
@@ -623,3 +718,6 @@ fn list(
     }
     Ok(response)
 }
+
+#[cfg(test)]
+mod tests;
