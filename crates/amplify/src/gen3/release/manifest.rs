@@ -85,7 +85,7 @@ impl HostingManifest {
             .map_err(|_| "Unsupported or invalid Gen 3 deployment manifest")?;
         if version != VERSION
             || routes.len() > MAX_ROUTES
-            || !routes.last().is_some_and(|route| route.source == CATCH_ALL)
+            || routes.last().is_none_or(|route| route.source != CATCH_ALL)
             || compute.len() != 1
         {
             return Err("Gen 3 deployments require version 1, one compute resource and a final catch-all route");

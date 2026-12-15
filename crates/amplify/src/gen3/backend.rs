@@ -631,9 +631,9 @@ impl Handler {
         self.provision_backends(vec![id], move |store, db| {
             let current = store.get(db, &target.app())?;
             require_generation(&current, &app)?;
-            if !store
+            if store
                 .backend(db, &target.environment(PRODUCTION_BRANCH))?
-                .is_some_and(|record| record.id == generation)
+                .is_none_or(|record| record.id != generation)
             {
                 return Err(Error::Conflict(
                     "App backend changed while creating the environment",
