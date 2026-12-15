@@ -968,11 +968,22 @@ async fn tls_domain_handler(
     }
     let dashboard_path = req.uri().path().starts_with("/_locallycloud")
         || req.uri().path().starts_with("/_localstack");
-    let host = req
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let host = req.headers().get(http::header::HOST);
+    let host = match (req.version(), req.uri().authority(), host) {
+        (http::Version::HTTP_2, Some(authority), Some(host))
+            if !host
+                .as_bytes()
+                .eq_ignore_ascii_case(authority.as_str().as_bytes()) =>
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        (http::Version::HTTP_2, Some(authority), _) => authority.as_str(),
+        (_, _, Some(host)) => match host.to_str() {
+            Ok(host) => host,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        },
+        (_, _, None) => "",
+    };
     let authority = match host.parse::<http::uri::Authority>() {
         Ok(authority) => {
             let raw = authority.as_str();

@@ -22,6 +22,7 @@ fn handler(db: Arc<StateDb>) -> Handler {
         store: Arc::new(Store::open(db, StateCipher::with_key(&STATE_KEY)).unwrap()),
         registry: Weak::new(),
         hosting: Hosting::new(NonZeroU16::new(4566)),
+        ssr: None,
     }
 }
 
@@ -200,7 +201,7 @@ async fn local_frontend_metadata_updates_and_rejects_unsupported_settings() {
     );
 }
 
-fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
     use std::io::Write;
     let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (path, bytes) in files {

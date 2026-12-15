@@ -1,6 +1,10 @@
-//! Gen 3 prebuilt static deployments, source reservations and public HTTPS reads.
+//! Gen 3 prebuilt deployments, source reservations and public HTTPS reads.
 mod artifact;
+mod manifest;
 mod source;
+mod ssr;
+
+pub use ssr::SsrRuntime;
 
 use std::num::NonZeroU16;
 
@@ -12,6 +16,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use http::{Method, Request, StatusCode};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use super::{document, model, Error, Handler, Page, ServiceRequest, Store, Target, SERVICE};
 use crate::{
@@ -38,6 +43,10 @@ CREATE INDEX IF NOT EXISTS amplifygen3_deployments_created
 CREATE TABLE IF NOT EXISTS amplifygen3_assets (
     origin TEXT NOT NULL REFERENCES amplifygen3_deployments(origin) ON DELETE CASCADE,
     path TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(origin,path)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS amplifygen3_compute (
+    origin TEXT PRIMARY KEY REFERENCES amplifygen3_deployments(origin) ON DELETE CASCADE,
+    manifest BLOB NOT NULL, archive BLOB NOT NULL
 ) WITHOUT ROWID;";
 
 pub(super) fn install_schema(db: &rusqlite::Connection) -> Result<(), Error> {
@@ -220,7 +229,8 @@ fn created_at(store: &Store, db: &Transaction<'_>, target: &Target) -> Result<Va
 
 struct Prepared {
     environment_created_at: Value,
-    files: Result<crate::deployment::Files, &'static str>,
+    artifact: Result<artifact::Artifact, &'static str>,
+    zip: Zeroizing<Vec<u8>>,
 }
 
 impl Handler {
@@ -252,7 +262,7 @@ impl Handler {
         let permit = self.hosting.permit().map_err(|_| Error::Busy)?;
         let scope = target.clone();
         let upload = create.upload.clone();
-        let (prepared, permit) = self
+        let (mut prepared, permit) = self
             .store
             .run(false, move |store, db| {
                 let environment_created_at = created_at(store, db, &scope)?;
@@ -260,12 +270,27 @@ impl Handler {
                 Ok((
                     Prepared {
                         environment_created_at,
-                        files: artifact::read(&zip),
+                        artifact: artifact::read(&zip),
+                        zip,
                     },
                     permit,
                 ))
             })
             .await?;
+        if let Some(compute) = prepared
+            .artifact
+            .as_mut()
+            .ok()
+            .and_then(|artifact| artifact.compute.take())
+        {
+            let startup = match &self.ssr {
+                Some(runtime) => runtime.probe(compute).await.map_err(ssr::Failure::reason),
+                None => Err(ssr::NOT_CONFIGURED),
+            };
+            if let Err(reason) = startup {
+                prepared.artifact = Err(reason);
+            }
+        }
         self.store
             .run(true, move |store, db| {
                 let _permit = permit;
@@ -275,7 +300,7 @@ impl Handler {
                 if !source::is_available(db, &target, &create.upload)? {
                     return Err(Error::validation("Unknown or expired SourceUploadId"));
                 }
-                publish(store, db, &target, create, prepared.files)
+                publish(store, db, &target, create, prepared.artifact, &prepared.zip)
             })
             .await
     }
@@ -287,12 +312,87 @@ impl Handler {
             {
                 self.upload_artifact(request).await
             }
-            PublicOrigin::Gen3Site(id) => self.artifact_asset(id, request).await,
+            PublicOrigin::Gen3Site(id) => self.serve_site(id, request).await,
             PublicOrigin::Upload | PublicOrigin::Site(_) | PublicOrigin::Gen3Upload => {
                 Err(StatusCode::NOT_FOUND)
             }
         };
         result.unwrap_or_else(IntoResponse::into_response)
+    }
+
+    async fn serve_site(
+        &self,
+        origin: &str,
+        request: Request<Body>,
+    ) -> Result<Response, StatusCode> {
+        let site = origin.to_owned();
+        let manifest = self
+            .store
+            .run(false, move |store, db| {
+                let document: Option<Vec<u8>> = db
+                    .query_row(
+                        "SELECT manifest FROM amplifygen3_compute WHERE origin=?1",
+                        [&site],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                document
+                    .map(|sealed| {
+                        let bytes =
+                            store.open_payload(&[SERVICE, "compute-manifest", &site], &sealed)?;
+                        manifest::HostingManifest::parse(&bytes).map_err(|_| Error::Internal)
+                    })
+                    .transpose()
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        match manifest
+            .as_ref()
+            .map(|manifest| manifest.target(request.uri().path()))
+        {
+            Some(Some(manifest::Target::Compute { .. })) => {
+                self.compute_asset(origin, request).await
+            }
+            None | Some(Some(manifest::Target::Static)) => {
+                self.artifact_asset(origin, request).await
+            }
+            Some(None) => Err(StatusCode::NOT_FOUND),
+        }
+    }
+
+    async fn compute_asset(
+        &self,
+        origin: &str,
+        request: Request<Body>,
+    ) -> Result<Response, StatusCode> {
+        let runtime = self.ssr.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let permit = runtime
+            .admit()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let site = origin.to_owned();
+        let compute = self
+            .store
+            .run(false, move |store, db| {
+                let sealed: Vec<u8> = db
+                    .query_row(
+                        "SELECT archive FROM amplifygen3_compute WHERE origin=?1",
+                        [&site],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or(Error::NotFound)?;
+                let bytes = store.open_payload(&[SERVICE, "compute-archive", &site], &sealed)?;
+                artifact::read(&bytes)
+                    .map_err(|_| Error::Internal)?
+                    .compute
+                    .ok_or(Error::Internal)
+            })
+            .await
+            .map_err(|error| match error {
+                Error::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            })?;
+        runtime.serve(compute, request, permit).await
     }
 
     async fn upload_artifact(&self, request: Request<Body>) -> Result<Response, StatusCode> {
@@ -351,9 +451,7 @@ impl Handler {
 }
 
 fn require_https(port: Option<NonZeroU16>) -> Result<NonZeroU16, Error> {
-    port.ok_or_else(|| {
-        Error::Unsupported("Static deployments require automatic LocallyCloud TLS".into())
-    })
+    port.ok_or_else(|| Error::Unsupported("Deployments require automatic LocallyCloud TLS".into()))
 }
 
 fn publish(
@@ -361,13 +459,14 @@ fn publish(
     db: &Transaction<'_>,
     target: &Target,
     create: Create,
-    files: Result<crate::deployment::Files, &'static str>,
+    artifact: Result<artifact::Artifact, &'static str>,
+    zip: &[u8],
 ) -> Result<Value, Error> {
     let id: String = mint_token().chars().take(DEPLOYMENT_ID_LENGTH).collect();
     let origin = mint_token();
     let arn = deployment_arn(target, &id);
     let created = crate::timestamp();
-    let status = if files.is_ok() { SUCCEEDED } else { FAILED };
+    let status = if artifact.is_ok() { SUCCEEDED } else { FAILED };
     let mut details = json!({
         "AppName": target.app, "EnvironmentName": target.environment, "DeploymentId": id,
         "DeploymentArn": arn, "Status": status, "CreatedAt": created,
@@ -377,7 +476,7 @@ fn publish(
     if let Some(description) = create.description {
         details["Description"] = json!(description);
     }
-    if let Err(reason) = &files {
+    if let Err(reason) = &artifact {
         details["StatusReason"] = json!(reason);
     }
     let bytes = serde_json::to_vec(&details).map_err(|_| Error::Internal)?;
@@ -387,12 +486,20 @@ fn publish(
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![target.account,target.region,target.app,target.environment,id,origin,created,sealed],
     )?;
-    if let Ok(files) = files {
+    if let Ok(artifact) = artifact {
         let mut insert =
             db.prepare("INSERT INTO amplifygen3_assets(origin,path,payload) VALUES(?1,?2,?3)")?;
-        for (path, bytes) in files {
+        for (path, bytes) in artifact.files {
             let payload = store.seal(&[SERVICE, "asset", &origin, &path], &bytes)?;
             insert.execute(params![origin, path, payload])?;
+        }
+        if let Some(manifest) = artifact.manifest {
+            let manifest = store.seal(&[SERVICE, "compute-manifest", &origin], &manifest)?;
+            let archive = store.seal(&[SERVICE, "compute-archive", &origin], zip)?;
+            db.execute(
+                "INSERT INTO amplifygen3_compute(origin,manifest,archive) VALUES(?1,?2,?3)",
+                params![origin, manifest, archive],
+            )?;
         }
     }
     Ok(json!({"DeploymentId": id, "DeploymentArn": arn, "Status": status}))

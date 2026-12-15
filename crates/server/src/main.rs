@@ -579,6 +579,7 @@ async fn main() {
     let state_events_retry_interval =
         std::time::Duration::from_millis(startup.lambda.state_events_retry_interval_ms);
     let rds_packs = startup.lambda.runtime_packs_dir.clone();
+    let amplify_packs = rds_packs.clone();
     let lambda_handler = locallycloud_lambda::service::register_with_execution_settings(
         &registry,
         endpoint.guest_endpoint(),
@@ -1060,11 +1061,18 @@ async fn main() {
         })
         .await
     };
+    let mut amplify_work = state.path().as_os_str().to_owned();
+    amplify_work.push(".amplify-gen3-ssr");
+    let amplify_ssr = Arc::new(locallycloud_amplify::gen3::SsrRuntime::new(
+        amplify_packs,
+        amplify_work.into(),
+    ));
     let amplify_gen3 = {
         let registry = registry.clone();
         let state = state.clone();
+        let ssr = amplify_ssr.clone();
         initialize_persistent_service("amplifygen3", move || {
-            locallycloud_amplify::gen3::register_with_state(&registry, state, amplify_port)
+            locallycloud_amplify::gen3::register_with_state(&registry, state, amplify_port, ssr)
         })
         .await
     };
@@ -1200,6 +1208,7 @@ async fn main() {
         })
         .await;
     ecs_runtime.shutdown().await;
+    amplify_ssr.shutdown().await;
     ec2.shutdown().await;
     if let Some(handler) = lambda_handler {
         handler.shutdown().await;

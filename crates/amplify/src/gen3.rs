@@ -36,6 +36,8 @@ use storage::Store;
 
 use crate::deployment::Hosting;
 
+pub use release::SsrRuntime;
+
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_RESULTS: u32 = 50;
 const MAX_NEXT_TOKEN: usize = 2000;
@@ -391,6 +393,7 @@ pub struct Handler {
     store: Arc<Store>,
     hosting: Hosting,
     registry: Weak<ServiceRegistry>,
+    ssr: Option<Arc<SsrRuntime>>,
 }
 
 impl Handler {
@@ -589,6 +592,7 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     db: Arc<StateDb>,
     port: Option<NonZeroU16>,
+    ssr: Arc<SsrRuntime>,
 ) -> Result<Arc<Handler>, &'static str> {
     let cipher = StateCipher::from_env().map_err(|_| "Amplify Gen 3 state key is unavailable")?;
     let store = Store::open(db, cipher).map_err(|_| {
@@ -598,6 +602,7 @@ pub fn register_with_state(
         store: Arc::new(store),
         hosting: Hosting::new(port),
         registry: Arc::downgrade(registry),
+        ssr: Some(ssr),
     });
     registry.register_native(
         ServiceName::new(SERVICE),
