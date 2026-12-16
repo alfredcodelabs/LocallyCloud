@@ -135,6 +135,7 @@ and the [settings reference](docs/SETUP.md#configuration).
 
 - [Setup and configuration](docs/SETUP.md): installation, AWS profiles, variables and uninstallation.
 - [Lambda runtimes](docs/LAMBDA.md): install, update, rollback and shared memory budget.
+- [Billing](docs/FINOPS.md) for cost estimates and forecasts.
 - [SES email](docs/SES.md): local capture, optional Resend delivery and supported AWS operations.
 - [Threat modeling](docs/THREAT_MODELING.md): OWASP threat models generated from your deployed stacks, with an agent companion.
 - [Available services](docs/SERVICES.md): compatibility, persistence and principal limits.

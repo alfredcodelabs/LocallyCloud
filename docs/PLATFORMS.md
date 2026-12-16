@@ -51,7 +51,8 @@ systemd=true
 ```
 
 Run `wsl --shutdown` from Windows and reopen the distribution. With WSL localhost
-forwarding, Windows tools can reach the Linux server at `http://127.0.0.1:4566`.
+forwarding, Windows tools can reach the Linux server at `https://127.0.0.1:4566`
+with the [LocallyCloud CA trusted by the client](SETUP.md#https-for-aws-clients).
 See [WSL networking](https://learn.microsoft.com/windows/wsl/networking#accessing-linux-networking-apps-from-windows-localhost).
 
 If `aws.localhost` does not resolve inside Ubuntu, use the

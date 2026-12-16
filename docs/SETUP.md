@@ -110,7 +110,8 @@ The server can start without a compute runtime. Install these dependencies only 
 | Invoke Lambda, run ECS/Fargate tasks, or run EC2 instances | `crun` or `youki` available in `PATH`, a systemd user session with a user D-Bus (`dbus-user-session` on Debian and Ubuntu), and delegated cgroup v2 memory control on a compatible Linux host. |
 | Run ECS/Fargate tasks | The OCI prerequisites above, delegated cgroup v2 CPU control, `ip` and `nft` in `PATH` (`iproute2` and `nftables` packages), and kernel netfilter redirect support (`nft_redir`). Task networking is configured inside owned guest namespaces; run the emulator as your ordinary user. |
 | Run Lambda code | A matching [official runtime pack](LAMBDA.md). Python 3 is needed only to install, check or update packs. |
-| Route Firehose Iceberg records with `MetadataExtraction` | `jq` at `firehose.metadata_jq_path` (default `/usr/bin/jq`). |
+| Run Amplify Gen 3 SSR or backend environments | The OCI prerequisites and the matching pack for [SSR](SERVICES.md#amplify-gen-3-ssr) or [backend environments](SERVICES.md#gen-3-backend-runtime-pack). |
+| Route Firehose Iceberg records or partition Extended S3 records with `MetadataExtraction` | `jq` at `firehose.metadata_jq_path` (default `/usr/bin/jq`). |
 | Run broader Athena SQL on Glue text or Parquet tables and Iceberg snapshots | [DuckDB CLI and matching official extensions](#duckdb). |
 | Run EC2 instances | The OCI prerequisites above and `LOCALLYCLOUD_EC2_IMAGE_ROOTFS` pointing to the image's root filesystem. |
 | Run RDS PostgreSQL or Aurora PostgreSQL, including RDS Data API access | The OCI prerequisites above and an explicitly installed PostgreSQL pack: `locallycloud runtime install postgres18`. PostgreSQL 16, 17 and 18 are supported; the default is 18. No host PostgreSQL installation is required. |
@@ -324,6 +325,10 @@ RDS resolves paths and the Host/OCI selection once at startup. Environment overr
 file. PostgreSQL tools are checked on first use; an unavailable explicit host
 path returns an error and keeps that selection. OCI uses `lambda.runtime_packs_dir`.
 
+An explicit state database path defaults RDS to a sibling `<state-db>.rds`
+directory. To reopen existing RDS databases stored under the previous shared
+directory, set `LOCALLYCLOUD_RDS_DATA_DIR` to that directory before restarting.
+
 The `rds.runtime` object controls local runtime deadlines; it does not change AWS
 quotas. Each `LOCALLYCLOUD_RDS_*` deadline override takes precedence over that
 object. Route 53 DNS remains opt-in and loopback-only. ECR upload inactivity and
@@ -468,7 +473,7 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_ROUTE53_DNS_TCP_TIMEOUT_SECS` | Complete DNS TCP exchange deadline; 1–300 seconds | `2` |
 | `LOCALLYCLOUD_ROUTE53_DNS_MAX_TCP_CONNECTIONS` | Concurrent DNS TCP connections; 1–1024 | `32` |
 | `LOCALLYCLOUD_ECR_UPLOAD_IDLE_TIMEOUT_SECS` | Pending-session and upload-body inactivity deadline; 1–86400 seconds | `3600` |
-| `LOCALLYCLOUD_RDS_DATA_DIR` | Absolute directory for local RDS databases | `${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/rds` |
+| `LOCALLYCLOUD_RDS_DATA_DIR` | Absolute directory for local RDS databases | `<state-db>.rds` when the state database path is explicit. Otherwise `${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/rds` |
 | `LOCALLYCLOUD_RDS_TOOL_CHECK_TIMEOUT_SECS` | Server Host-tool version-check deadline; 1–300 seconds | `5` |
 | `LOCALLYCLOUD_RDS_COMMAND_TIMEOUT_SECS` | Host command and OCI tool/query deadline; 1–3600 seconds | `60` |
 | `LOCALLYCLOUD_RDS_CONNECT_TIMEOUT_SECS` | OCI SQL and proxy connection deadline; 1–300 seconds | `5` |

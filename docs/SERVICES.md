@@ -13,10 +13,12 @@
 | 📦 Storage and messaging | S3, DynamoDB, DynamoDB Streams, SQS, SNS, SES |
 | ⚡ Compute and containers | Lambda, EC2/VPC, ECS/Fargate, ECR |
 | 🌐 Networking and delivery | API Gateway REST and v2, Elastic Load Balancing v2, Route 53, CloudFront |
+| Web applications | [Amplify Hosting](#amplify-hosting), [Amplify Gen 3](#amplify-gen-3) |
 | 🔀 Events and workflows | EventBridge Events, Scheduler, Pipes, and Schemas; Step Functions |
 | 🌊 Streaming and data | Kinesis Data Streams, Data Firehose, Glue, Athena, RDS, RDS Data API |
 | 🔐 Identity and security | IAM, STS, KMS, Systems Manager, Secrets Manager, Cognito User Pools, Certificate Manager, WAF v2 |
 | 🔎 Infrastructure and observability | CloudFormation, Organizations, Resource Access Manager (RAM), CloudWatch Logs and Metrics, CloudTrail, X-Ray |
+| Cost estimates | [Billing](FINOPS.md), selected Cost Explorer and Pricing Calculator reads |
 | 🔄 Recovery | ARC configuration and routing controls, manual Region Switch |
 
 Services without a native handler use the optional fallback backend. If it cannot
@@ -261,6 +263,10 @@ virtual hostname models stable routing. DNS propagation delays, temporary `307`
 redirects and region-launch-specific legacy DNS restrictions are not simulated.
 A custom emulator endpoint continues to reach buckets through one address.
 
+S3 lifecycle rules support size filters. Storage transitions update metadata
+only. Replication requires same-account, versioned buckets using SSE-S3.
+Existing objects are excluded from replication.
+
 [S3 Control](https://docs.aws.amazon.com/AmazonS3/latest/API/API_control_CreateMultiRegionAccessPoint.html)
 supports Multi-Region Access Point create/get/list/delete, operation
 status, policy get/put/status, and active/passive routes. MRAP records, operation
@@ -344,6 +350,10 @@ parameter constraints and lifecycle request tokens are persisted. Supported read
 operations paginate and validate their cursors. See the [limits](#cloudformation-limits)
 for what fails before any resource changes.
 
+CloudFormation supports [Amplify Hosting](#amplify-hosting) apps and branches
+and [Amplify Gen 3](#amplify-gen-3) frontend apps and environments. Repository
+builds and Gen 3 backend provisioning through CloudFormation are unsupported.
+
 Supports Lambda `Architectures`, [logging](LAMBDA.md#logging), Lambda-backed custom
 resources, rollback, live resource progress and paginated `ListChangeSets`.
 Install custom-resource runtimes before deployment; missing callbacks wait until
@@ -361,6 +371,13 @@ downgrade. `SecureString`, nonempty `AllowedPattern`, parameter lifecycle polici
 `AWS::DynamoDB::Table` forwards `DeletionProtectionEnabled` on creation and update.
 Stack deletion respects the native table's protection instead of bypassing it;
 disable protection before deleting that table through its stack.
+
+`AWS::DynamoDB::GlobalTable` applies `TimeToLiveSpecification` to all replicas of
+a same-account MREC table. Disable TTL before changing an active TTL attribute.
+
+`AWS::S3::Bucket` can enable Object Lock on creation and manage fixed default
+retention on locked buckets. Enabling Object Lock on a bucket that was created
+unlocked and setting `DefaultEventHold` are unsupported.
 
 IAM role creation forwards `PermissionsBoundary` and `Tags` in the same authorized
 `CreateRole` call. Updates change the boundary, tags, description and maximum
@@ -414,13 +431,10 @@ without deleting the topics. `Fn::GetAtt Id` returns the resource ID. Failed
 multi-topic writes attempt to restore the policies already changed. Policy snapshots
 are limited to 8 MiB per resource operation as a local memory safeguard.
 
-`AWS::Logs::SubscriptionFilter` creates, updates and deletes native Logs filters
-for direct Lambda destinations. `Ref` returns the filter name. Pattern and
-destination changes update in place. Changing `FilterName` or `LogGroupName`
-installs the replacement before retiring the previous filter. If the destination
-already has a filter with that name, the update fails before overwriting it.
-The native Lambda path rejects a stream role, transformed-log filtering,
-field-selection criteria and system-field emission.
+`AWS::Logs::SubscriptionFilter` supports direct Lambda, Kinesis, and Firehose
+destinations in the same account and Region. Stream destinations require a
+delivery role. Cross-account logical destinations and transformed logs are
+unsupported.
 
 For `AWS::Pipes::Pipe`, a name conflict fails creation or replacement while
 preserving the existing Pipe. A failed replacement also keeps the stack's
@@ -467,6 +481,9 @@ changes their handler does not support before any effect.
 | `AWS::Route53::HealthCheck` | — | any configuration change |
 | ECS and ELBv2 resources | — | replacement |
 
+CloudWatch and CloudFormation support anomaly alarms with a local historical
+band. Managed seasonal models and anomaly detector APIs are unsupported.
+
 `DeletionPolicy` and `UpdateReplacePolicy` `Snapshot` fall back to `Delete` for types
 without snapshots, as AWS documents. No snapshot-capable type is supported yet.
 
@@ -476,8 +493,9 @@ These fail with an actionable error before any resource changes:
 
 - Nested stacks, drift detection, resource imports, StackSets, registry and hooks,
   and generated templates return `UnsupportedOperation`.
-- AWS-specific and SSM template input parameter types are unsupported. `String`, `Number`,
-  `CommaDelimitedList` and `List<Number>` are supported.
+- Template parameters support basic CloudFormation types and same-Region SSM
+  `String` values. Use the full ARN for a shared parameter.
+
 - Change-set `ClientToken` is rejected. Lifecycle request tokens prevent repeated
   stack operations, but do not make downstream service changes crash-atomic.
 - Template nesting and cumulative condition evaluation stop at a depth of 128. This
@@ -490,6 +508,10 @@ paging may be missing from later pages. An import that arrives while its produce
 stack is changing fails validation; retry it.
 
 ### Firehose destinations
+
+Extended S3 supports dynamic partitioning for Direct PUT JSON records. Install
+[jq](SETUP.md#optional-runtime-dependencies) for metadata extraction. Dynamic
+partitioning retry options are unsupported.
 
 CloudFormation and `UpdateDestination` support in-place changes to Iceberg
 `BufferingHints` and Extended S3 `Prefix`. Use an explicit, nonempty Extended
@@ -525,6 +547,10 @@ and `ORDER BY` over authorized Glue text/Parquet tables and Iceberg snapshots.
 Recursive CTEs, UNION, other window functions and table functions remain
 unsupported; scalar functions and result types are restricted. Queries are
 limited to one statement and 256 KiB, with bounded scans, results and execution time.
+
+DuckDB supports Iceberg v2 reads and writes. Writes require an unsorted table
+with no partition or one identity partition on a date or string column. Row
+updates and deletes require the current partition layout.
 
 Use `UNLOAD` to export a query to an empty prefix in an existing S3 bucket:
 
@@ -713,19 +739,31 @@ are supported. A regression test covers request and response mapping to a Step
 Functions EXPRESS workflow with application templates; validate the rest of your
 application separately.
 
+## Amplify Hosting
+
+Deploy static sites from a ZIP or individual files. Include `index.html` at
+the root and trust the [local CA](SETUP.md#https-for-aws-clients). Repository
+builds and SSR are unsupported in Hosting.
+
+## Amplify Gen 3
+
+Deploy [prebuilt artifacts](https://docs.aws.amazon.com/cli/latest/reference/amplifygen3/deploy.html)
+with `aws amplifygen3 deploy --prebuilt`. Point Amplify and
+`AWS_ENDPOINT_URL_STS` at the same local HTTPS endpoint and trust the local CA.
+Source builds and deployment aliases are unsupported.
+
+### Amplify Gen 3 SSR
+
+Install `nodejs24.x` with `locallycloud runtime install` and deploy the
+Node.js 24 adapter output. SSR requires [rootless OCI](SETUP.md#optional-runtime-dependencies).
+The guest filesystem is read-only.
+
 ### Gen 3 backend runtime pack
 
-Prepare the official Gen 3 local backend for this machine with
-`locallycloud runtime install amplifygen3-backend`. The command downloads
-AWS release 1.2.1 directly from Amazon ECR Public and verifies the reviewed
-image index, platform manifest and layers. The pack is available for x86_64 and
-arm64. `locallycloud runtime update amplifygen3-backend` selects the release
-reviewed by the installed LocallyCloud version. Checking for updates compares
-with that catalog without contacting the registry.
-
-The pack provides the gateway, PostgreSQL, authentication and Data API.
-Provisioning a backend through the Gen 3 app and environment APIs remains
-pending. [AWS local backend](https://docs.aws.amazon.com/amplify/latest/userguide/backend-local.html)
+Run `locallycloud runtime install amplifygen3-backend` to use per-environment
+PostgreSQL, email/password sign-in, and Data API access. Enable the backend before
+deploying with migrations. Keep previously applied migration files in every
+upload. Cookie-mode auth and explicit trusted origins are unsupported.
 
 ## Compute and networking limits
 

@@ -49,6 +49,19 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.1.9 release
+
+Proposed tag `v0.1.9`, packaging revision 1.
+
+- [Amplify Hosting](../docs/SERVICES.md#amplify-hosting) and [Gen 3](../docs/SERVICES.md#amplify-gen-3) are available, including prebuilt Gen 3 SSR.
+- [Athena](../docs/SERVICES.md#athena-and-duckdb) adds Iceberg v2 writes through DuckDB.
+- The dashboard adds [Billing](../docs/FINOPS.md) and Amplify resource explorers.
+
+[Back up state and keep the master key](../docs/FAQ.md#will-my-resources-survive-a-restart)
+before upgrading. Check the [RDS data directory setting](../docs/SETUP.md#configuration)
+if you use an explicit state database path. Complete the [release gates](#publish-a-release)
+before tagging.
+
 ## 0.1.8 release
 
 Proposed tag `v0.1.8`, packaging revision 1.
