@@ -74,6 +74,7 @@ mod tests {
     #[test]
     fn every_internal_path_used_by_the_client_is_served() {
         let sources = [
+            include_str!("amplify.js"),
             include_str!("costs.js"),
             crate::status::DASHBOARD_HTML,
             crate::status::DASHBOARD_JS,

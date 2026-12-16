@@ -216,6 +216,8 @@
       return serviceName(parent);
     };
     function sectionName(key) {
+      if (key === "amplify") return "Hosting";
+      if (key === "amplifygen3") return "Gen 3";
       const names = { events: "eventBuses", pipes: "pipes", scheduler: "schedules", schemas: "eventSchemas",
         logs: "logs", monitoring: "metrics", dynamodb: "tables", apigateway: "restApis",
         apigatewayv2: "httpApis", "execute-api": "apiCalls" };
@@ -740,7 +742,21 @@
         })))];
     }
 
+    function amplifyPage(id = "") {
+      const root = h("section", { cls: "amp", "aria-label": "Amplify" }, msg("loading"));
+      const { signal } = state.readController;
+      const context = { signal, id, service: state.svc, ...readContext(), account: state.identity.Account,
+        inventory: state.inventory?.accountId === state.identity.Account ? state.inventory.services : null,
+        h, t, msg, errBox, restRead, resourceHref, link, contextual, fmtDate, fmtInt, refresh: route };
+      import("/_locallycloud/views/amplify.js").then(module => {
+        if (!signal.aborted) module.mount(root, context);
+      }).catch(error => { if (!signal.aborted) root.replaceChildren(errBox(error)); });
+      return root;
+    }
+
     const PAGES = {
+      amplify: [amplifyPage, amplifyPage],
+      amplifygen3: [amplifyPage, amplifyPage],
       events: [
         () => paginatedPanel(t("eventBuses"), (token) => api("events", "ListEventBuses", { NextToken: token }),
           "EventBuses", "NextToken", ["name", "ARN"], (buses) => buses.map((bus) => [link(resourceHref("events", bus.Name), bus.Name), bus.Arn])), eventBusPage,
@@ -1173,7 +1189,11 @@
       const crumbs = [[t("overview"), contextual(homePath())]];
       if (group) crumbs.push([consoleName(svc), contextual(servicePath(group[0]))]);
       crumbs.push([group ? sectionName(svc) : serviceName(svc), contextual(servicePath(svc))]);
-      if (id) crumbs.push([svc === "states" ? arnName(id) : id]);
+      const isAmplify = svc === "amplify" || svc === "amplifygen3";
+      if (isAmplify && id.includes("/")) {
+        const app = id.slice(0, id.indexOf("/"));
+        crumbs.push([app, resourceHref(svc, app)], [id.slice(app.length + 1)]);
+      } else if (id) crumbs.push([svc === "states" ? arnName(id) : id]);
       crumbs[crumbs.length - 1][1] = null;
       $("crumbs").firstElementChild.replaceChildren(...crumbs.map(([txt, href]) =>
         h("li", null, href ? link(href, txt) : h("span", { "aria-current": "page", text: txt }))));

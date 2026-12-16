@@ -659,6 +659,26 @@ async fn explorer_read_handler(
                 bytes::Bytes::from(body),
             )
         }
+        "amplify" | "amplifygen3" => {
+            let Some((view, uri)) = crate::amplify_dashboard::View::parse(
+                &read.service,
+                read.path.as_deref().unwrap_or(""),
+            ) else {
+                return dashboard_error("unsupported Amplify read", 400);
+            };
+            headers.insert("host", http::HeaderValue::from_static("localhost"));
+            let response = dashboard_read(
+                &state,
+                &read.context,
+                &http::Method::GET,
+                &uri,
+                headers,
+                bytes::Bytes::new(),
+                &read.service,
+            )
+            .await;
+            return view.response(response).await;
+        }
         "apigateway" | "scheduler" | "pipes" | "schemas" => {
             let uri = match rest_read(&read.service, read.path.as_deref().unwrap_or("")) {
                 Ok(uri) => uri,
