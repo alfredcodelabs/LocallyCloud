@@ -180,6 +180,14 @@
       $("identity-error").textContent = state.identityError;
     }
     const SERVICE_NAMES = {
+      acm: "AWS Certificate Manager", apigatewayv2: "API Gateway V2", "execute-api": "API Gateway · Invoke",
+      "arc-region-switch": "ARC Region Switch", athena: "Athena", cloudfront: "CloudFront", cloudtrail: "CloudTrail",
+      "cognito-idp": "Cognito User Pools", ec2: "EC2", ecr: "ECR", ecs: "ECS", elasticloadbalancing: "Elastic Load Balancing",
+      glue: "Glue", iam: "IAM", kinesis: "Kinesis Data Streams", rds: "RDS", "rds-data": "RDS Data API",
+      route53: "Route 53", "route53-recovery-cluster": "ARC Recovery Cluster",
+      "route53-recovery-control-config": "ARC Recovery Control Config", scheduler: "EventBridge Scheduler",
+      schemas: "EventBridge Schemas", secretsmanager: "Secrets Manager", ssm: "Systems Manager",
+      "streams.dynamodb": "DynamoDB Streams", sts: "STS", wafv2: "WAF V2", xray: "X-Ray",
       kms: "KMS", firehose: "Data Firehose", pipes: "EventBridge Pipes",
       amplify: "Amplify", amplifygen3: "Amplify Gen 3", "bcm-pricing-calculator": "Pricing Calculator",
       ce: "Cost Explorer", organizations: "Organizations", ram: "Resource Access Manager", ses: "Simple Email Service",
@@ -941,6 +949,9 @@
       });
     }
 
+    const comparisons = new Map();
+    let costImpact = null;
+    const impactKey = name => JSON.stringify([state.identity?.Account, state.profile, state.region, name]);
     async function showBilling(stack) {
       document.title = t("billing") + " · LocallyCloud";
       const root = $("cost-report"), { signal } = state.readController;
@@ -949,6 +960,9 @@
       try {
         const view = await import("/_locallycloud/views/costs.js");
         if (!signal.aborted) view.mount(root, { stack, signal, readContext, api, call, t, h, table, msg, errBox,
+          comparisons, serviceLabel, setImpacts: (name, values) => {
+            costImpact = values ? { scope: impactKey(name), values } : null;
+          },
           fmtInt, fmtBytes, serviceName, link, contextual, servicePath, homePath, lang: state.lang });
       } catch (e) {
         if (!signal.aborted) root.replaceChildren(errBox(e));
@@ -986,6 +1000,7 @@
       if (controller.signal.aborted) return;
       root.replaceChildren();
       architecture = { url: location.pathname + location.search, page: view.mount(root, {
+        impacts: costImpact?.scope === impactKey(stack) ? costImpact.values : null,
         t, lang: () => state.lang, call, api, profile: state.profile, region: state.region, stack, signal: controller.signal, contextual, homePath,
       }) };
     }
@@ -1159,7 +1174,7 @@
       visible.sort((a, b) =>
         state.sort === "requests" && b.requests !== a.requests
           ? (b.requests ?? 0) - (a.requests ?? 0)
-          : a.name.localeCompare(b.name));
+          : serviceName(a.name).localeCompare(serviceName(b.name)));
 
       const tbody = $("rows");
       const seen = new Set();
@@ -1234,13 +1249,65 @@
     function start() { if (!timer) { poll(); timer = setInterval(poll, POLL_MS); } }
     function stop() { clearInterval(timer); timer = null; }
 
+    const groups = {
+      quickCompute: "amplify amplifygen3 apigateway apigatewayv2 cloudfront ec2 ecr ecs elasticloadbalancing execute-api lambda route53",
+      quickData: "athena dynamodb firehose glue kinesis rds rds-data s3 streams.dynamodb",
+      quickEvents: "events pipes scheduler schemas ses sns sqs states",
+      quickOps: "acm arc-region-switch bcm-pricing-calculator ce cloudformation cloudtrail cognito-idp iam kms logs monitoring organizations ram route53-recovery-cluster route53-recovery-control-config secretsmanager ssm sts wafv2 xray",
+      quickOther: "",
+    };
+    const categories = new Map(Object.entries(groups).flatMap(([key, names]) => names.split(" ").map(name => [name, key])));
+    const picker = $("quick-services");
+    const filter = $("quick-search");
+    function findServices() {
+      const q = filter.value.trim().toLowerCase();
+      const list = (state.doc?.services || []).filter(s => s.disposition === "Native" &&
+        (s.name + " " + serviceName(s.name)).toLowerCase().includes(q));
+      const results = $("quick-results");
+      results.replaceChildren();
+      for (const category of Object.keys(groups)) {
+        const links = list.filter(s => (categories.get(s.name) || "quickOther") === category)
+          .map(s => h("a", { href: contextual(servicePath(s.name)), onclick: () => picker.close() }, serviceLabel(s.name)));
+        if (links.length) results.append(h("h3", { text: t(category) }), ...links);
+      }
+      if (!list.length) results.append(msg("quickEmpty"));
+      picker.scrollTop = 0;
+    }
+    function openServices() {
+      filter.value = "";
+      findServices();
+      picker.showModal();
+      filter.focus();
+    }
+    $("quick-open").onclick = openServices;
+    $("quick-close").onclick = () => picker.close();
+    filter.oninput = findServices;
+    filter.onkeydown = event => {
+      if (event.key === "Enter") $("quick-results").querySelector("a")?.click();
+    };
+    document.addEventListener("keydown", event => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        if (picker.open) picker.close();
+        else openServices();
+      }
+    });
+    for (const [index, key] of ["status", "requests", "apiErrors"].entries()) {
+      const pref = "hideColumn." + key;
+      const box = h("input", { type: "checkbox", checked: store.get(pref, "0") !== "1" });
+      const apply = () => $("ov").classList.toggle("hide-col-" + (index + 2), !box.checked);
+      box.onchange = () => { apply(); store.set(pref, box.checked ? "0" : "1"); };
+      $("service-columns").append(h("label", null, box, h("span", { "data-i18n": key, text: t(key) })));
+      apply();
+    }
     $("session-cost").ontoggle = () => { if ($("session-cost").open) renderBilling(); };
     $("lang").onchange = (e) => { state.lang = e.target.value; store.set("lang", state.lang); applyLanguage(); route(); };
     $("sort").value = state.sort;
     $("sort").onchange = (e) => { state.sort = e.target.value; store.set("serviceSort", state.sort); renderRows(); };
     $("hideIdle").checked = state.hideIdle;
     $("hideIdle").onchange = (e) => setHideIdle(e.target.checked);
-    $("search").oninput = (e) => { state.query = e.target.value; renderRows(); renderActivity(); };
+    $("search").value = state.query = store.get("serviceQuery", "");
+    $("search").oninput = (e) => { state.query = e.target.value; store.set("serviceQuery", state.query); renderRows(); renderActivity(); };
     document.addEventListener("visibilitychange", () => (document.hidden ? stop() : start()));
     document.addEventListener("click", (e) => {
       const a = e.target.closest("a");

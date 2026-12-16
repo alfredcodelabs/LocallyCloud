@@ -61,7 +61,13 @@
       <a href="/dashboard/" id="nav-overview" data-i18n="overview"></a>
       <a href="/dashboard/billing/" id="nav-billing" data-i18n="billing"></a>
       <a href="/dashboard/architecture/" id="nav-architecture" data-i18n="architecture"></a>
+      <button type="button" id="quick-open" aria-haspopup="dialog"><span data-i18n="quickFind"></span> <kbd>Ctrl K</kbd></button>
     </nav>
+    <dialog id="quick-services" aria-labelledby="quick-title">
+      <div><h2 id="quick-title" data-i18n="quickFind"></h2><button type="button" id="quick-close" data-i18n="quickClose"></button>
+      <input type="search" id="quick-search" data-i18n-placeholder="quickFind" aria-labelledby="quick-title" autocomplete="off"></div>
+      <div id="quick-results"></div>
+    </dialog>
     <nav class="crumbs" id="crumbs" data-i18n-label="crumbs" hidden><ol></ol></nav>
     <p id="notice" class="notice" role="alert" hidden></p>
 
@@ -79,6 +85,7 @@
           <option value="name" data-i18n="sortName"></option>
         </select></span>
       </label>
+      <details id="service-columns"><summary data-i18n="chooseColumns"></summary></details>
     </div>
 
     <div class="table">

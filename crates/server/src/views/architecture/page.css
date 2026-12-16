@@ -126,3 +126,5 @@
 }
 .ar .ar-report td, .ar .ar-report th { overflow-wrap: break-word; word-break: normal; }
 .ar .ar-report [class^="ar-sev-"] { white-space: nowrap; }
+.ar .ar-node.cost-primary > rect { fill: color-mix(in srgb, var(--warn) 14%, var(--surface)); }
+.ar .ar-node.cost-secondary > rect { fill: color-mix(in srgb, var(--ok) 8%, var(--surface)); }

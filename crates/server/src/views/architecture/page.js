@@ -1304,6 +1304,12 @@ export function mount(root, ctx) {
       canvas.append(g);
     }
     const query = $("search").value.toLowerCase();
+    const costServices = new Map([
+      ["AWS::SQS::Queue", "sqs"], ["AWS::DynamoDB::Table", "dynamodb"], ["AWS::DynamoDB::GlobalTable", "dynamodb"],
+      ["AWS::Lambda::Function", "lambda"], ["AWS::S3::Bucket", "s3"], ["AWS::SNS::Topic", "sns"],
+      ["AWS::Logs::LogGroup", "logs"], ["AWS::KMS::Key", "kms"], ["AWS::StepFunctions::StateMachine", "states"],
+      ["AWS::Events::Rule", "events"], ["AWS::CloudTrail::Trail", "cloudtrail"],
+    ]);
     for (const node of graph.nodes) {
       const target = "n:" + node.id,
         dim =
@@ -1317,6 +1323,7 @@ export function mount(root, ctx) {
         "aria-label": `${node.name}, ${node.type}, ${node.status}`,
       });
       const icon = serviceIcon(node.type);
+      const impact = node.physicalId && ctx.impacts?.get(costServices.get(node.type));
       g.append(svg("rect", { width: 200, height: 105, rx: 6 }));
       if (icon) {
         g.append(
@@ -1341,6 +1348,11 @@ export function mount(root, ctx) {
         svg("text", { x: 14, y: 94, class: "status" }, short(node.status, 29)),
         svg("title", {}, `${node.name}\n${node.type}\n${node.status}`),
       );
+      if (impact) {
+        g.classList.add(impact.leader ? "cost-primary" : "cost-secondary");
+        g.append(svg("text", { x: 188, y: 30, class: "mark", "text-anchor": "end" }, impact.share));
+        g.setAttribute("aria-label", g.getAttribute("aria-label") + ", " + t("share") + " " + impact.share);
+      }
       g.addEventListener("click", () => choose(target));
       g.addEventListener("keydown", (event) => activate(event, target));
       canvas.append(g);
@@ -1637,6 +1649,7 @@ export function mount(root, ctx) {
       model.scope.account,
       model.scope.region,
       model.scope.capturedAt,
+      ctx.impacts ? t("costMapNote") : "",
     ]
       .filter(Boolean)
       .join(" · ");

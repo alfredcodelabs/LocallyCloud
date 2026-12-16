@@ -273,3 +273,71 @@ td { vertical-align: top; }
 #cost-report .cost-forecast .cost-fields select { width:100%; }
 #cost-report .cost-forecast details[open] { border-top:1px solid var(--line); padding-top:12px; }
 #cost-report .cost-forecast details[open] .dim { margin:6px 0 12px; }
+
+/* Forecast controls, service contributions and comparable 30-day totals. */
+.cost-forecast { padding:20px; font-variant-numeric:tabular-nums; }
+.cost-forecast h3 { font-size:15px; margin:0 0 12px; }
+#cost-report .cost-summary { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; margin:18px 0 12px; }
+.cost-summary .stat { padding:12px 14px; border-radius:8px; background:var(--bg); overflow-wrap:anywhere; }
+.cost-summary .stat:first-child { background:var(--text); color:var(--bg); }
+.cost-summary .stat:first-child span { color:inherit; }
+.cost-summary .stat:last-child b { font-size:18px; }
+.cost-basis { color:var(--muted); font-size:13px; overflow-wrap:anywhere; }
+.cost-note { color:var(--warn); font-weight:600; margin-inline-end:8px; }
+.cost-controls { display:flex; flex-wrap:wrap; gap:0 22px; }
+#billing .cost-controls details { margin:12px 0; }
+#billing .cost-controls details[open] { width:100%; }
+#billing .cost-controls summary { margin:0; font-size:13px; color:var(--accent); }
+.cost-pair { display:grid; grid-template-columns:1fr 1.08fr; gap:24px; padding:18px 0; border-block:1px solid var(--line); }
+.cost-pair > div { min-width:0; }
+#cost-report .cost-bars details { padding:0; margin:0; border:none; }
+#billing .cost-bars summary { display:grid; grid-template-columns:1.7fr 1fr .7fr 1fr; align-items:center; gap:8px; font-weight:400; font-size:13px; text-align:right; margin:0; padding:10px 0; }
+.cost-name { display:flex; text-align:left; align-items:center; gap:6px; overflow-wrap:anywhere; }
+.cost-name svg { flex:none; width:20px; height:20px; }
+.cost-name::before { content:"▸"; color:var(--muted); }
+details[open] > summary .cost-name::before { content:"▾"; }
+.cost-bars progress { accent-color:var(--ok); width:100%; min-width:0; height:13px; }
+.cost-bars ul { color:var(--muted); max-height:200px; overflow:auto; font-size:13px; padding-left:20px; }
+.cost-bars a { display:inline-block; margin-top:14px; font-size:13px; }
+.cost-line { display:grid; grid-template-columns:1fr .95fr 1fr 1.15fr; text-align:right; align-items:center; gap:6px; font-size:13px; padding:5px 0; overflow-wrap:anywhere; }
+.cost-line > :first-child { text-align:left; }
+.cost-line:has([aria-pressed=true]) { background:var(--bg); }
+#cost-report .cost-line button { color:var(--accent); padding:4px; background:none; border:none; text-decoration:underline; }
+#cost-report .cost-line button[aria-pressed=true] { text-decoration:none; font-weight:700; color:var(--ok); }
+#cost-report button.cost-quiet { color:var(--accent); border:1px solid var(--line); background:var(--surface); font-size:13px; margin-top:8px; }
+#cost-report button:hover, .cost-bars summary:hover, #quick-results a:hover { outline:1px solid var(--accent); outline-offset:1px; }
+.cost-actions { display:flex; align-items:center; flex-wrap:wrap; gap:12px 20px; margin:16px 0; font-size:13px; }
+.cost-actions input { margin-inline-start:8px; font:inherit; width:98px; padding:7px; border:1px solid var(--line); background:var(--surface); color:inherit; border-radius:6px; }
+.cost-entry { display:grid; grid-template-columns:1fr auto auto; padding:8px 0; gap:16px; font-size:13px; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+.cost-advice { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(215px,100%),1fr)); gap:10px; margin-top:18px; }
+.cost-advice h3 { grid-column:1/-1; margin:0; }
+.cost-advice article { padding:12px; background:var(--bg); border-radius:8px; font-size:13px; overflow-wrap:anywhere; }
+.cost-advice p { margin:5px 0; }
+.cost-advice span { color:var(--ok); }
+#quick-open, #quick-close { font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:6px; padding:5px 10px; cursor:pointer; }
+#quick-open { margin:0 0 5px auto; }
+#quick-open kbd { color:var(--muted); font-size:12px; }
+#quick-services { margin:0 0 0 auto; width:min(375px,100%); max-width:100%; height:100dvh; max-height:100dvh; color:var(--text); background:var(--surface); padding:0 18px 24px; border:0; }
+#quick-services::backdrop { background:rgb(0 0 0 / 35%); }
+#quick-services > div:first-child { position:sticky; top:0; background:var(--surface); padding:18px 0 12px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+#quick-search { width:100%; }
+#quick-results h3 { font-size:13px; color:var(--muted); margin:12px 0 6px; }
+#quick-results a { display:flex; align-items:center; gap:10px; padding:6px; text-decoration:none; }
+#service-columns summary { margin:0; font-size:13px; }
+#service-columns label { display:block; }
+#ov.hide-col-2 tr > :nth-child(2), #ov.hide-col-3 tr > :nth-child(3), #ov.hide-col-4 tr > :nth-child(4) { display:none; }
+@media(max-width:960px) {
+  .cost-pair { grid-template-columns:minmax(0,1fr); }
+  #cost-report .cost-summary { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+}
+@media(max-width:600px) {
+  .topnav { flex-wrap:wrap; gap:6px 12px; }
+  #quick-open { margin-left:0; }
+  .cost-forecast { padding:12px; }
+  .cost-summary .stat { padding:9px; }
+  .cost-summary .stat span, .cost-line, #billing .cost-bars summary { font-size:12px; }
+  #billing .cost-bars summary { grid-template-columns:1.5fr .65fr 1fr; gap:4px; }
+  .cost-bars progress { grid-area:2/1/3/-1; }
+  .cost-entry { grid-template-columns:1fr 1fr; gap:6px; }
+  .cost-entry span:first-child { grid-column:1/-1; }
+}

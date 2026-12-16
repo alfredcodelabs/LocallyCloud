@@ -64,7 +64,7 @@ export function exampleRows(values, rates, arm) {
       const rate = arm ? "lambdaArm" : "lambda";
       if (rates[rate] == null || rates[rate + "Time"] == null) return null;
       price = rates[rate] + rates[rate + "Time"] * values.memory * values.duration / 1024000;
-      operation = (arm ? "ARM64" : "x86_64") + " · " + values.memory + " MiB · " + values.duration + " ms";
+      operation = "Lambda · " + (arm ? "ARM64" : "x86_64") + " · " + values.memory + " MiB · " + values.duration + " ms";
     }
     if (price == null) return null;
     rows.push({ service, operation, usd: n * price, usage: { requests: n } });
@@ -87,8 +87,10 @@ export function forecast(rows, sample, volume, days, extras = {}) {
       ![1, 7, 30].includes(days)) return null;
   const events = volume * 30 / days;
   const services = new Map(), hops = [];
-  function add(service, driver, cost, review) {
-    const group = services.get(service) || { service, cost: 0, peak: -1 };
+  let base = null, extra = 0;
+  function add(service, driver, cost, review, units) {
+    const group = services.get(service) || { service, cost: 0, peak: -1, lines: [] };
+    group.lines.push({ driver, cost, units });
     group.cost += cost;
     if (cost > group.peak) Object.assign(group, { peak: cost, driver, review });
     services.set(service, group);
@@ -102,21 +104,35 @@ export function forecast(rows, sample, volume, days, extras = {}) {
     }
     if (row.usd == null) continue;
     const driver = [row.operation, row.resource].filter(Boolean).join(" · ");
-    add(row.service, driver, row.usd / sample * events, "review_" + row.service);
+    const amount = row.usd / sample * events;
+    base = (base ?? 0) + amount;
+    add(row.service, driver, amount, "review_" + row.service, row.usage?.requests / sample * events);
   }
   for (const [service, key, rate, review] of supplemental) {
     const units = extras[key] ?? 0;
     if (!Number.isFinite(units) || units < 0 || units > 1e9) return null;
-    if (units) add(service, key, units * events * rate, review);
+    if (units) {
+      extra += units * events * rate;
+      add(service, key, units * events * rate, review, units * events);
+    }
   }
   const ranked = [...services.values()].sort((a, b) => b.cost - a.cost);
   const total = ranked.reduce((sum, item) => sum + item.cost, 0);
   hops.sort((a, b) => (b.cost ?? -1) - (a.cost ?? -1) || b.perEvent - a.perEvent);
-  return { events, ranked, hops, total: ranked.length ? total : null };
+  return { events, ranked, hops, base, extra, total: ranked.length ? total : null };
+}
+
+export function compareTraffic(model, selected) {
+  const volumes = new Set([100000, 1000000, 10000000, selected]);
+  return [...volumes].sort((a, b) => a - b).map(volume => {
+    const scale = volume / selected;
+    return { volume, base: model.base == null ? null : model.base * scale,
+      extra: model.extra * scale, total: model.total * scale };
+  });
 }
 
 function simulator(data, ui, run) {
-  const { h, t, msg, fmtInt, serviceName, table } = ui;
+  const { h, t, msg, fmtInt, serviceName } = ui;
   const choice = (value, text) => h("option", { value, text });
   const field = (label, control) => h("label", null, t(label), control);
   const volume = h("select", { id: "cost-volume" },
@@ -142,7 +158,7 @@ function simulator(data, ui, run) {
     params.append(h("label", null, label, input));
     if (key === "lambda") params.append(h("label", null, "Lambda · CPU", arch));
   }
-  const example = h("details", { open: true }, h("summary", { text: t("exampleInputs") }),
+  const example = h("details", null, h("summary", { text: t("exampleInputs") }),
     msg("exampleHint"), params);
   const sampleBox = h("div", { cls: "cost-fields" }, sampleField);
   const switchMode = () => {
@@ -162,6 +178,12 @@ function simulator(data, ui, run) {
   } else {
     assumptions.append(msg("extraRegion"));
   }
+  const historyRows = ui.historyRows;
+  const signed = new Intl.NumberFormat(ui.lang, { style: "currency", currency: "USD", signDisplay: "exceptZero", maximumFractionDigits: 4 });
+  const basis = h("div", { cls: "cost-basis" });
+  const budget = h("input", { type: "number", min: 0, step: "any", id: "cost-budget", placeholder: "100" });
+  const budgetField = field("costLimit", budget);
+  const budgetInfo = h("span", { role: "status" });
   const totals = h("div", { "aria-live": "polite" });
   const result = h("div");
   const money = new Intl.NumberFormat(ui.lang, { style: "currency", currency: "USD", maximumFractionDigits: 4 });
@@ -169,6 +191,8 @@ function simulator(data, ui, run) {
   const share = new Intl.NumberFormat(ui.lang, { style: "percent", maximumFractionDigits: 1 });
   function refresh() {
     totals.replaceChildren();
+    basis.replaceChildren();
+    ui.setImpacts(null);
     switchMode();
     custom.hidden = volume.value !== "custom";
     const extras = {};
@@ -212,28 +236,125 @@ function simulator(data, ui, run) {
       result.replaceChildren(msg("noForecast"), ...routes);
       return;
     }
-    const summary = h("div", { cls: "stats" }, [
-      [usd(model.total), "estimatedMonth"], [fmtInt(Math.round(model.events)), "monthEvents"],
-      [usd(model.total / model.events * 1000), "perThousand"]
-    ].map(([value, label]) => h("div", { cls: "stat" }, h("b", { text: value }), h("span", { text: t(label) }))));
-    const recommendations = model.ranked.slice(0, 3).map(item => h("li", null,
-      h("strong", { text: serviceName(item.service) }), " · ", t(item.review), " ",
-      t("saveQuarter", { amount: usd(item.cost / 4) })));
-    const breakdown = table(["service", "driver", "share|num", "estimatedMonth|num"], model.ranked.map(item => [
-      serviceName(item.service), h("span", { text: inputs.has(item.driver) ? t(item.driver) : item.driver }),
-      share.format(item.cost / model.total),
-      usd(item.cost)]));
+    const lead = model.ranked[0];
+    const ratio = item => model.total ? item.cost / model.total : 0;
+    const summary = h("div", { cls: "stats cost-summary" }, [
+      [usd(model.total), t("estimatedMonth")], [usd(model.total / model.events * 1000), t("perThousand")],
+      [fmtInt(Math.round(model.events)), t("monthEvents")],
+      [serviceName(lead.service), t("costLeader") + " · " + share.format(ratio(lead))]
+    ].map(([value, text]) => h("div", { cls: "stat" }, h("b", { text: value }), h("span", { text }))));
+    const warning = h("span", { cls: "cost-note", text: t("costPartial") });
+    totals.replaceChildren(summary);
+    const fmtDriver = driver => inputs.has(driver) ? t(driver) : driver;
+    const breakdown = h("div", { cls: "cost-bars" }, h("h3", { text: t("costByService") }));
+    const serviceKeys = { "CloudWatch Logs": "logs", "CloudTrail": "cloudtrail", KMS: "kms",
+      EventBridge: "events", "Step Functions Express": "states" };
+    const impacts = new Map();
+    const decimal = new Intl.NumberFormat(ui.lang, { maximumSignificantDigits: 5 });
+    const rate = new Intl.NumberFormat(ui.lang, { style: "currency", currency: "USD", maximumSignificantDigits: 6 });
+    for (const item of model.ranked) {
+      const fraction = ratio(item);
+      const key = serviceKeys[item.service] || item.service;
+      impacts.set(key, { share: share.format(fraction), leader: item === lead });
+      const icon = ui.serviceLabel(key).filter(node => typeof node !== "string");
+      const row = h("details", null, h("summary", null,
+        h("span", { cls: "cost-name" }, ...icon, serviceName(item.service)),
+        h("progress", { value: fraction, max: 1, "aria-label": serviceName(item.service) }),
+        h("span", { text: share.format(fraction) }), h("strong", { text: usd(item.cost) })));
+      row.ontoggle = () => {
+        if (!row.open || row.childElementCount > 1) return;
+        row.append(h("ul", null, item.lines.map(line =>
+          h("li", null, h("strong", { text: fmtDriver(line.driver) }),
+            " · " + usd(line.cost), line.units > 0 ? " · " + decimal.format(line.units) + " × " +
+              rate.format(line.cost / line.units) + " " + t("costEach") : ""))));
+      };
+      breakdown.append(row);
+    }
+    if (data.stack) {
+      ui.setImpacts(impacts);
+      breakdown.append(ui.link(ui.contextual(ui.homePath() + "architecture/" + encodeURIComponent(ui.stackName)),
+        t("costDetailsMap")));
+    }
+    const traffic = custom.hidden ? Number(volume.value) : custom.valueAsNumber;
+    const grid = h("div", { cls: "cost-compare" }, h("h3", { text: t("costCompare") }),
+      h("div", { cls: "cost-line dim" }, [cadence.selectedOptions[0].textContent, t("costBase"), t("costExtra"), t("costTotal")]
+        .map(text => h("span", { text }))));
+    for (const line of compareTraffic(model, traffic)) {
+      const pick = h("button", { type: "button", text: fmtInt(line.volume), "aria-pressed": String(line.volume === traffic),
+        onclick: () => {
+          if (traffic === line.volume) return;
+          volume.value = line.volume;
+          refresh();
+          volume.focus({ preventScroll: true });
+        } });
+      grid.append(h("div", { cls: "cost-line" }, pick,
+        h("span", { text: line.base == null ? "—" : usd(line.base), title: line.base == null ? t("costNoBase") : null }),
+        h("span", { text: usd(line.extra) }), h("strong", { text: usd(line.total) })));
+    }
+    const logInput = inputs.get("logKiB");
+    if (logInput) {
+      const plus = logInput.valueAsNumber >= 10 ? -10 : 10;
+      grid.append(h("button", { type: "button", cls: "cost-quiet", text: t(plus > 0 ? "costAddLogs" : "costUndoLogs"),
+        onclick: () => {
+          logInput.value = Number(logInput.value) + plus;
+          refresh();
+          result.querySelector(".cost-compare button.cost-quiet").focus({ preventScroll: true });
+        } }));
+    }
+    const advice = h("div", { cls: "cost-advice" }, h("h3", { text: t("costAdvice") }),
+      model.ranked.slice(0, 3).map(item => h("article", null,
+        h("strong", { text: serviceName(item.service) }), " · ", fmtDriver(item.driver),
+        h("p", { text: t(item.review) }), h("span", { text: t("saveQuarter", { amount: usd(item.cost / 4) }) }))));
+    function updateBudget() {
+      const limit = budget.valueAsNumber;
+      const difference = limit - model.total;
+      budgetInfo.className = difference < 0 || !budget.validity.valid ? "b-bad" : "";
+      budgetInfo.textContent = budget.validity.badInput || limit <= 0 ? t("costInvalidBudget") :
+        budget.value ? t(difference < 0 ? "costOver" : "costLeft", { amount: usd(Math.abs(difference)) }) : "";
+    }
+    updateBudget();
+    budget.oninput = event => {
+      event.stopPropagation();
+      updateBudget();
+    };
+    const saved = h("div", { cls: "cost-saved" });
+    const save = h("button", { type: "button", text: t("costSave"), onclick: () => {
+      historyRows.unshift({ name: ui.stackName || t("allStacks"), traffic, days: cadence.value, total: model.total,
+        basis: mode.value, extras: model.extra });
+      historyRows.splice(4);
+      showSaved();
+    } });
+    function showSaved() {
+      saved.replaceChildren();
+      if (!historyRows.length) return;
+      saved.append(h("h4", { text: t("costSaved") }), h("div", { cls: "dim", text: t("costDelta") }),
+        ...historyRows.map(entry => h("div", { cls: "cost-entry" },
+          h("span", { text: [entry.name, t(entry.basis === "example" ? "fromExample" : "fromSample"),
+            fmtInt(entry.traffic), t({ 1: "perDay", 7: "perWeek", 30: "perMonth" }[entry.days]),
+            t("costExtra") + " " + usd(entry.extras)].join(" · ") }),
+          h("b", { text: usd(entry.total) }), h("span", { text: signed.format(model.total - entry.total) }))),
+        h("button", { type: "button", cls: "cost-quiet", text: t("costClear"), onclick: () => {
+          historyRows.length = 0;
+          showSaved();
+          save.focus();
+        } }));
+    }
+    showSaved();
+    const terms = manual ? rows.map(row => decimal.format(row.usage.requests) + " × " + row.operation).join(" · ") :
+      t("sampleEvents") + " · " + fmtInt(sample.valueAsNumber);
+    const activeExtras = Object.entries(extras).filter(([, n]) => n > 0).map(([key, n]) => decimal.format(n) + " × " + t(key));
+    basis.replaceChildren(warning, manual ? t("costPerEvent") + " · " : " ", [terms, ...activeExtras].filter(Boolean).join(" · "));
     const sensitivity = data.region === "us-east-1" ? msg("logImpact", {
       logs: usd(model.events * 10 * 0.5 / 1048576), trail: usd(model.events * 0.1 / 100000),
       kms: usd(model.events * 0.03 / 10000)
     }) : null;
-    totals.replaceChildren(summary);
-    result.replaceChildren(breakdown, ...routes, h("h3", { text: t("costAdvice") }), h("ul", null, recommendations),
+    result.replaceChildren(h("div", { cls: "cost-pair" }, breakdown, grid),
+      h("div", { cls: "cost-actions" }, save, budgetField, budgetInfo), saved, advice, ...routes,
       ...[sensitivity, manual ? msg("exampleLimits") : msg("forecastLimits", {
         n: fmtInt(data.requests - data.pricedRequests) })].filter(Boolean));
   }
   const section = h("section", { cls: "cost-forecast", oninput: refresh },
-    h("h3", { text: t("costSimulate") }), fields, sampleBox, totals, example, assumptions, result);
+    h("h3", { text: t("costSimulate") }), fields, sampleBox, totals, basis, h("div", { cls: "cost-controls" }, example, assumptions), result);
   refresh();
   return section;
 }
@@ -318,6 +439,10 @@ export function mount(root, ui) {
     }
   }
   function draw(data, name, run) {
+    const scopeKey = JSON.stringify([data.accountId, data.region, ui.readContext().profile]);
+    const historyRows = ui.comparisons.get(scopeKey) || [];
+    ui.comparisons.set(scopeKey, historyRows);
+    const context = { ...ui, stackName: name, historyRows, setImpacts: impacts => ui.setImpacts(name, impacts) };
     const scope = [data.accountId, data.region, name, data.days === 1 ? data.start : data.start + " · " + t("days", { n: data.days })].filter(Boolean).join(" / ");
     const stat = (label, value) => h("div", { cls: "stat" }, value, h("span", { text: t(label) }));
     const stats = h("section", { cls: "stats" },
@@ -348,18 +473,22 @@ export function mount(root, ui) {
     const badges = counts => Object.entries(counts || {})
       .sort((a, b) => b[1] - a[1])
       .map(([key, count]) => h("span", { text: fmtInt(count) + " " + (labels[key] || serviceName(key)) }));
-    const content = [h("p", { cls: "dim", text: scope })];
+    const info = [h("p", { cls: "dim", text: scope })];
     const inventory = badges(data.inventory);
     const missing = badges(data.withoutPhysicalId);
-    if (inventory.length) content.push(h("div", { cls: "cost-inventory" }, inventory));
-    if (missing.length) content.push(h("details", null, h("summary", { text: t("costExcluded") }),
+    if (inventory.length) info.push(h("div", { cls: "cost-inventory" }, inventory));
+    if (missing.length) info.push(h("details", null, h("summary", { text: t("costExcluded") }),
       h("div", { cls: "cost-inventory" }, missing)));
+    const pollNote = polls ? h("p", { cls: "cost-polls", text: t("pollNotice", { n: fmtInt(polls) }) }) : null;
+    const content = [simulator(data, context, run)];
     if (data.loggedWorkflows) content.push(msg("loggedFlows", { n: fmtInt(data.loggedWorkflows) }));
-    if (polls) content.push(h("p", { cls: "cost-polls", text: t("pollNotice", { n: fmtInt(polls) }) }));
-    content.push(simulator(data, ui, run), h("h3", { text: t("actualUsage") }), stats,
+    content.push(h("details", null, h("summary", { text: t("costScopeInfo") +
+      (missing.length ? " · " + t("costExcluded") : "") }), ...info),
+      h("h3", { text: t("actualUsage") }), stats,
       h("details", null, h("summary", { text: t("costMethod") }),
         data.published ? msg("costSource", { date: new Intl.DateTimeFormat(ui.lang, { timeZone: "UTC" }).format(new Date(data.published)) }) : null,
         msg("costModel")));
+    if (pollNote) content.push(pollNote);
     if (run && !data.requests) content.push(msg("costEmptyRun"));
     if (!data.published) content.push(msg("costMissing", { region: data.region }));
     if (name) content.push(msg("costUnassigned", { n: fmtInt(data.unassigned) }));

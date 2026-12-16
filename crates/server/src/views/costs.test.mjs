@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { measuredRun, forecast, exampleUnits, exampleRows } from "./costs.js";
+import { measuredRun, compareTraffic, forecast, exampleUnits, exampleRows } from "./costs.js";
 
 function snapshot(count) {
   return {
@@ -106,4 +106,21 @@ test("an editable example uses unit prices and does not multiply by installed re
   assert.equal(exampleRows({ ...units, memory: 0 }, rates, true), null);
   assert.equal(exampleRows(units, {}, true), null);
   assert.equal(exampleUnits({ sqs: 1 }).lambda, 0);
+});
+
+test("traffic comparison preserves weekly cadence and splits out optional costs", () => {
+  const model = forecast(snapshot(3).rows, 1, 250000, 7, { logKiB: 10 });
+  const lines = compareTraffic(model, 250000);
+  assert.deepEqual(lines.map(line => line.volume), [100000, 250000, 1000000, 10000000]);
+  assert.equal(lines[1].total, model.total);
+  assert.ok(Math.abs(lines[0].base - 3 * 0.0000004 * 100000 * 30 / 7) < 1e-12);
+  assert.ok(Math.abs(lines[2].extra - 10 * 0.5 / 1048576 * 1e6 * 30 / 7) < 1e-12);
+  assert.equal(model.ranked[0].lines[0].units, 10 * model.events);
+});
+
+test("an extras-only comparison keeps the unknown base distinct from zero", () => {
+  const lines = compareTraffic(forecast([], 1, 100000, 1, { keyCalls: 1 }), 100000);
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0].base, null);
+  assert.equal(lines[0].total, 9);
 });
