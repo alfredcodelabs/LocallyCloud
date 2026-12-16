@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { measuredRun, forecast } from "./costs.js";
+import { measuredRun, forecast, exampleUnits, exampleRows } from "./costs.js";
 
 function snapshot(count) {
   return {
@@ -86,4 +86,24 @@ test("internal calls without rates remain visible", () => {
   assert.equal(model.hops[0].cost, null);
   assert.equal(model.hops[0].perEvent, 2);
   assert.equal(model.total, null);
+});
+
+test("SQS polling remains observable without becoming traffic per business event", () => {
+  const poll = { ...snapshot(1735).rows[0], operation: "ReceiveMessage", sourceArn: "consumer" };
+  const only = forecast([poll], 1, 100000, 1);
+  assert.equal(only.total, null);
+  assert.equal(only.hops.length, 0);
+  const mixed = forecast([poll, ...snapshot(1).rows], 1, 100000, 1);
+  assert.ok(Math.abs(mixed.total - 1.2) < 1e-10);
+});
+
+test("an editable example uses unit prices and does not multiply by installed resources", () => {
+  const units = exampleUnits({ sqs: 26, lambda: 32, dynamodb: 4 });
+  const rates = { sqs: 4e-7, dbWrite: 6.25e-7, lambdaArm: 2e-7, lambdaArmTime: 0.0000133334 };
+  const rows = exampleRows(units, rates, true);
+  assert.equal(rows.length, 3);
+  assert.ok(Math.abs(forecast(rows, 1, 100000, 1).total - 8.07501) < 1e-8);
+  assert.equal(exampleRows({ ...units, memory: 0 }, rates, true), null);
+  assert.equal(exampleRows(units, {}, true), null);
+  assert.equal(exampleUnits({ sqs: 1 }).lambda, 0);
 });

@@ -13,6 +13,36 @@ const MAX_GROUPS: usize = 2000;
 struct StackResources {
     destinations: BTreeSet<(String, String)>,
     sources: BTreeSet<String>,
+    counts: BTreeMap<String, usize>,
+    missing: BTreeMap<String, usize>,
+    logged_workflows: usize,
+}
+
+// Internal consumers use AWS queue URLs, whereas CloudFormation returns the local endpoint.
+// Compare account and queue only after checking the regional endpoint and path.
+fn destination(service: &str, id: &str, account: &str, region: &str) -> (String, String) {
+    let original = || (service.to_owned(), id.to_owned());
+    if service != "sqs" {
+        return original();
+    }
+    let Ok(uri) = id.parse::<http::Uri>() else {
+        return original();
+    };
+    let Some(host) = uri.host() else {
+        return original();
+    };
+    if !matches!(host, "aws.localhost" | "localhost" | "127.0.0.1" | "[::1]")
+        && host != format!("sqs.{region}.amazonaws.com")
+    {
+        return original();
+    }
+    let Some((owner, name)) = uri.path().strip_prefix('/').and_then(|p| p.split_once('/')) else {
+        return original();
+    };
+    if owner != account || name.is_empty() || name.contains('/') || uri.query().is_some() {
+        return original();
+    }
+    ("sqs".into(), format!("arn:aws:sqs:{region}:{owner}:{name}"))
 }
 
 fn stack_resources(topology: &Value, account: &str, region: &str) -> Result<StackResources> {
@@ -31,11 +61,26 @@ fn stack_resources(topology: &Value, account: &str, region: &str) -> Result<Stac
             Some("AWS::StepFunctions::StateMachine") => "states",
             Some("AWS::SNS::Topic") => "sns",
             Some("AWS::Events::Rule") => "events",
+            Some("AWS::CloudWatch::Alarm") => "monitoring",
+            Some("AWS::KMS::Key") => "kms",
+            Some("AWS::KinesisFirehose::DeliveryStream") => "firehose",
+            Some("AWS::Lambda::EventSourceMapping") => "eventSources",
             Some("AWS::Pipes::Pipe") => "pipes",
             _ => continue,
         };
         if let Some(id) = node["physicalId"].as_str().filter(|id| !id.is_empty()) {
-            ids.destinations.insert((service.into(), id.into()));
+            *ids.counts.entry(service.into()).or_default() += 1;
+            if service == "states"
+                && node["facts"].as_array().is_some_and(|facts| {
+                    facts
+                        .iter()
+                        .any(|f| f["id"] == "execution-logging" && f["value"] == "enabled")
+                })
+            {
+                ids.logged_workflows += 1;
+            }
+            ids.destinations
+                .insert(destination(service, id, account, region));
             let source = match service {
                 "s3" => Arn::for_resource("s3", "", "", id).to_arn_string(),
                 "pipes" => Arn::for_resource("pipes", region, account, &format!("pipe/{id}"))
@@ -50,6 +95,8 @@ fn stack_resources(topology: &Value, account: &str, region: &str) -> Result<Stac
                 _ => continue,
             };
             ids.sources.insert(source);
+        } else {
+            *ids.missing.entry(service.into()).or_default() += 1;
         }
     }
     Ok(ids)
@@ -98,7 +145,7 @@ fn build(
                 (Some(source), _) => ids.sources.contains(source),
                 (None, Some(resource)) => ids
                     .destinations
-                    .contains(&(d.service.clone(), resource.clone())),
+                    .contains(&destination(&d.service, resource, account, region)),
                 (None, None) => {
                     unassigned += usage.requests;
                     false
@@ -119,10 +166,17 @@ fn build(
     let mut rows = Vec::new();
     let mut total = 0.0;
     let mut priced = 0;
+    let mut event_cost = None;
+    let mut polls = 0;
     let mut requests = 0;
     for (dimension, usage) in groups {
         let usd = catalog.quote(&dimension, usage);
         requests += usage.requests;
+        if dimension.service == "sqs" && dimension.operation == "ReceiveMessage" {
+            polls += usage.requests;
+        } else if let Some(amount) = usd {
+            *event_cost.get_or_insert(0.0) += amount;
+        }
         if let Some(amount) = usd {
             total += amount;
             priced += usage.requests;
@@ -173,7 +227,11 @@ fn build(
         "stack":topology.as_ref().map(|t|&t["scope"]["stack"]),
         "unassigned":unassigned, "omitted":omitted,
         "requests":requests, "pricedRequests":priced, "usd":estimate,
-        "catalogId":catalog_id,
+        "catalogId":catalog_id, "unitRates":catalog.scenario_rates(),
+        "pollRequests":polls, "eventUsd":event_cost,
+        "inventory":filter.as_ref().map(|ids| &ids.counts),
+        "withoutPhysicalId":filter.as_ref().map(|ids| &ids.missing),
+        "loggedWorkflows":filter.as_ref().map(|ids| ids.logged_workflows),
         "spike":spike, "baselineUsd":mean, "daily":series, "rows":rows
     }))
 }

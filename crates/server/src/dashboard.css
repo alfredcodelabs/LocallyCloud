@@ -264,3 +264,12 @@ td { vertical-align: top; }
 .cost-hops li { border-top:1px solid var(--line); padding:10px 0; }
 .cost-hops span { color:var(--muted); margin-inline-start:12px; }
 .cost-hops div { font-size:13px; margin-top:4px; }
+#cost-report [hidden] { display:none; }
+.cost-inventory { display:flex; flex-wrap:wrap; gap:6px; }
+.cost-inventory span { padding:4px 9px; background:var(--surface); border:1px solid var(--line); border-radius:6px; font-size:13px; }
+.cost-polls { border-inline-start:3px solid var(--warn); padding-inline-start:12px; }
+.cost-forecast > .cost-fields + .cost-fields { margin-top:12px; }
+#cost-report .cost-forecast .cost-fields { grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr)); }
+#cost-report .cost-forecast .cost-fields select { width:100%; }
+#cost-report .cost-forecast details[open] { border-top:1px solid var(--line); padding-top:12px; }
+#cost-report .cost-forecast details[open] .dim { margin:6px 0 12px; }

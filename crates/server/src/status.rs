@@ -13,6 +13,22 @@ pub const DASHBOARD_CSS: &str = include_str!("dashboard.css");
 #[cfg(test)]
 mod tests {
     use super::*;
+    use locallycloud_core::registry::ServiceRegistry;
+
+    #[test]
+    fn registered_services_reference_unique_embedded_symbols() {
+        let sprite = include_str!("icons/sprite.svg");
+        for entry in ServiceRegistry::with_known_services().statuses() {
+            let name = entry.name.as_str();
+            let symbol = service_icon(name).unwrap_or_else(|| panic!("missing icon for {name}"));
+            assert_eq!(
+                sprite.matches(&format!(r#"<symbol id="{symbol}""#)).count(),
+                1,
+                "{name} must resolve to exactly one icon"
+            );
+        }
+    }
+
     #[test]
     fn dashboard_html_is_embedded() {
         assert!(DASHBOARD_HTML.contains("locallycloud"));

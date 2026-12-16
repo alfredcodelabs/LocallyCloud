@@ -14,6 +14,13 @@ const STACK_PAGES = 20;
 const DESIGN_KINDS = ["External actor", "Process", "Data store"];
 const ICONS = new Set([
   "acm",
+  "amplify",
+  "ce",
+  "bcm-pricing-calculator",
+  "organizations",
+  "ram",
+  "ses",
+
   "apigateway",
   "athena",
   "cloudformation",
@@ -45,6 +52,10 @@ const ICONS = new Set([
   "xray",
 ]);
 const ICON_ALIASES = new Map([
+  ["amplifygen3", "amplify"],
+  ["amplifyuibuilder", "amplify"],
+  ["bcmpricingcalculator", "bcm-pricing-calculator"],
+  ["costexplorer", "ce"],
   ["apigatewayv2", "apigateway"],
   ["cognito", "cognito-idp"],
   ["kinesisfirehose", "firehose"],

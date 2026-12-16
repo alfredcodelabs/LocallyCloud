@@ -149,7 +149,7 @@ pub async fn execute(opts: Options, config: &StartupConfig) -> Result<(), &'stat
             let mut report: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid report")?;
             if opts.action == Action::Estimate {
                 report["multiplier"] = json!(opts.multiplier);
-                report["scenarioUsd"] = json!(report["usd"]
+                report["scenarioUsd"] = json!(report["eventUsd"]
                     .as_f64()
                     .map(|v| v * f64::from(opts.multiplier)));
                 report

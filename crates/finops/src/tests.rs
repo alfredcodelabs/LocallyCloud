@@ -215,3 +215,50 @@ fn legacy_dimensions_keep_their_storage_identity() {
     assert!(parsed.source_arn.is_none());
     assert_eq!(serde_json::to_string(&parsed).unwrap(), original);
 }
+
+#[tokio::test]
+async fn regional_queue_polls_match_local_stack_without_scaling_as_events() {
+    let (_tmp, db) = database();
+    let ledger = open(&db);
+    let observer = Collector(ledger.clone());
+    for (region, owner, count) in [
+        (REGION, ACCOUNT, 9),
+        ("us-west-1", ACCOUNT, 5),
+        (REGION, "222222222222", 4),
+    ] {
+        let url = format!("https://sqs.{region}.amazonaws.com/{owner}/ingress");
+        observer.push(
+            key("sqs", "ReceiveMessage", Some(&url)),
+            Usage {
+                requests: count,
+                ..Usage::default()
+            },
+        );
+    }
+    let stack = json!({"nodes":[{"type":"AWS::SQS::Queue","physicalId":format!("https://aws.localhost:4566/{ACCOUNT}/ingress")},{"type":"AWS::Lambda::Function"}]});
+    let data = ledger
+        .report(ACCOUNT.into(), REGION.into(), 1, Some(stack.clone()))
+        .await
+        .unwrap();
+    assert_eq!(data["inventory"]["sqs"], 1);
+    assert!(data["inventory"].get("lambda").is_none());
+    assert_eq!(data["withoutPhysicalId"]["lambda"], 1);
+    assert_eq!(data["requests"], 9);
+    assert_eq!(data["pollRequests"], 9);
+    assert_eq!(data["eventUsd"], Value::Null);
+    let url = format!("https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/ingress");
+    observer.push(
+        key("sqs", "SendMessage", Some(&url)),
+        Usage {
+            requests: 1,
+            ..Usage::default()
+        },
+    );
+    let data = ledger
+        .report(ACCOUNT.into(), REGION.into(), 1, Some(stack))
+        .await
+        .unwrap();
+    assert_eq!(data["requests"], 10);
+    assert_eq!(data["eventUsd"], data["unitRates"]["sqs"]);
+    assert_eq!(data["eventUsd"], 0.0000004);
+}

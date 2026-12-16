@@ -179,7 +179,11 @@
       $("identity-error").hidden = !state.identityError;
       $("identity-error").textContent = state.identityError;
     }
-    const SERVICE_NAMES = { dynamodb: "DynamoDB", s3: "S3", lambda: "Lambda", logs: "CloudWatch Logs", monitoring: "CloudWatch Metrics", states: "Step Functions", sqs: "SQS", sns: "SNS", events: "EventBridge", eventbridge: "EventBridge", apigateway: "API Gateway", cloudformation: "CloudFormation" };
+    const SERVICE_NAMES = {
+      kms: "KMS", firehose: "Data Firehose", pipes: "EventBridge Pipes",
+      amplify: "Amplify", amplifygen3: "Amplify Gen 3", "bcm-pricing-calculator": "Pricing Calculator",
+      ce: "Cost Explorer", organizations: "Organizations", ram: "Resource Access Manager", ses: "Simple Email Service",
+      dynamodb: "DynamoDB", s3: "S3", lambda: "Lambda", logs: "CloudWatch Logs", monitoring: "CloudWatch Metrics", states: "Step Functions", sqs: "SQS", sns: "SNS", events: "EventBridge", eventbridge: "EventBridge", apigateway: "API Gateway", cloudformation: "CloudFormation" };
     const serviceName = (slug) => SERVICE_NAMES[slug] || slug;
     function serviceLabel(slug) {
       const icon = state.doc?.services?.find((service) => service.name === slug)?.icon;

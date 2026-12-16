@@ -29,6 +29,49 @@ export function measuredRun(before, after) {
     unassigned: after.unassigned - before.unassigned, daily: [], spike: false };
 }
 
+const isPoll = row => row.service === "sqs" && row.operation === "ReceiveMessage";
+
+const units = [
+  ["sqs", "sqs", "SQS · Standard"],
+  ["lambda", "lambda", "Lambda"],
+  ["lambda", "memory", "Lambda · MiB"],
+  ["lambda", "duration", "Lambda · ms"],
+  ["dynamodb", "dbRead", "DynamoDB · RRU"],
+  ["dynamodb", "dbWrite", "DynamoDB · WRU"],
+  ["s3", "s3Write", "S3 · PUT"],
+  ["s3", "s3Read", "S3 · GET"],
+  ["sns", "sns", "SNS · Publish"],
+];
+
+// Editable example of one queue consumer. Resource counts never multiply usage.
+export function exampleUnits(inventory) {
+  const present = service => !inventory || inventory[service] > 0;
+  return { sqs: present("sqs") ? 3 : 0, lambda: present("lambda") ? 1 : 0,
+    memory: 512, duration: 100, dbWrite: present("dynamodb") ? 1 : 0,
+    dbRead: 0, s3Write: 0, s3Read: 0, sns: 0 };
+}
+
+export function exampleRows(values, rates, arm) {
+  const rows = [];
+  for (const [service, key, label] of units) {
+    const n = values[key];
+    if (!Number.isFinite(n) || n < 0 || n > 1e9) return null;
+    if (!n || key === "memory" || key === "duration") continue;
+    let price = rates[key];
+    let operation = label;
+    if (key === "lambda") {
+      if (values.memory < 128 || values.memory > 10240 || values.duration < 1 || values.duration > 900000) return null;
+      const rate = arm ? "lambdaArm" : "lambda";
+      if (rates[rate] == null || rates[rate + "Time"] == null) return null;
+      price = rates[rate] + rates[rate + "Time"] * values.memory * values.duration / 1024000;
+      operation = (arm ? "ARM64" : "x86_64") + " · " + values.memory + " MiB · " + values.duration + " ms";
+    }
+    if (price == null) return null;
+    rows.push({ service, operation, usd: n * price, usage: { requests: n } });
+  }
+  return rows;
+}
+
 // USD per input unit for us-east-1. Sources and assumptions are in docs/FINOPS.md.
 const supplemental = [
   ["CloudWatch Logs", "logKiB", 0.50 / 1048576, "reviewLogs"],
@@ -51,6 +94,7 @@ export function forecast(rows, sample, volume, days, extras = {}) {
     services.set(service, group);
   }
   for (const row of rows) {
+    if (isPoll(row)) continue;
     if (row.sourceArn) {
       hops.push({ source: row.sourceArn, service: row.service, target: row.resource,
         operation: row.operation, perEvent: row.usage.requests / sample,
@@ -71,7 +115,7 @@ export function forecast(rows, sample, volume, days, extras = {}) {
   return { events, ranked, hops, total: ranked.length ? total : null };
 }
 
-function simulator(data, ui) {
+function simulator(data, ui, run) {
   const { h, t, msg, fmtInt, serviceName, table } = ui;
   const choice = (value, text) => h("option", { value, text });
   const field = (label, control) => h("label", null, t(label), control);
@@ -81,8 +125,30 @@ function simulator(data, ui) {
   const cadence = h("select", { id: "cost-cadence" },
     choice(1, t("perDay")), choice(7, t("perWeek")), choice(30, t("perMonth")));
   const sample = h("input", { type: "number", id: "cost-sample", min: 1, max: 1e9, placeholder: "1, 10, 100…" });
-  const fields = h("div", { cls: "cost-fields" }, field("sampleEvents", sample),
+  const measured = data.rows.some(row => !isPoll(row) && row.usd != null);
+  const mode = h("select", { id: "cost-mode" }, choice("observed", t("fromSample")),
+    data.published ? choice("example", t("fromExample")) : null);
+  if (data.published && !run && !measured) mode.value = "example";
+  const fields = h("div", { cls: "cost-fields" }, field("forecastBasis", mode),
     field("targetEvents", volume), custom, field("cadence", cadence));
+  const sampleField = field("sampleEvents", sample);
+  const defaults = exampleUnits(data.inventory);
+  const controls = new Map();
+  const arch = h("select", { id: "cost-arch" }, choice("arm", "ARM64"), choice("x86", "x86_64"));
+  const params = h("div", { cls: "cost-fields" });
+  for (const [, key, label] of units) {
+    const input = h("input", { type: "number", min: 0, step: "any", max: 1e9, value: defaults[key], id: "units-" + key });
+    controls.set(key, input);
+    params.append(h("label", null, label, input));
+    if (key === "lambda") params.append(h("label", null, "Lambda · CPU", arch));
+  }
+  const example = h("details", { open: true }, h("summary", { text: t("exampleInputs") }),
+    msg("exampleHint"), params);
+  const sampleBox = h("div", { cls: "cost-fields" }, sampleField);
+  const switchMode = () => {
+    example.hidden = mode.value !== "example";
+    sampleBox.hidden = !example.hidden;
+  };
   const inputs = new Map();
   const assumptions = h("details", null, h("summary", { text: t("indirect") }), msg("indirectHint"));
   if (data.region === "us-east-1") {
@@ -96,19 +162,30 @@ function simulator(data, ui) {
   } else {
     assumptions.append(msg("extraRegion"));
   }
-  const result = h("div", { "aria-live": "polite" });
+  const totals = h("div", { "aria-live": "polite" });
+  const result = h("div");
   const money = new Intl.NumberFormat(ui.lang, { style: "currency", currency: "USD", maximumFractionDigits: 4 });
   const usd = n => n > 0 && n < 0.0001 ? "< " + money.format(0.0001) : money.format(n);
+  const share = new Intl.NumberFormat(ui.lang, { style: "percent", maximumFractionDigits: 1 });
   function refresh() {
+    totals.replaceChildren();
+    switchMode();
     custom.hidden = volume.value !== "custom";
     const extras = {};
     for (const [key, input] of inputs) {
       if (input.value || input.validity.badInput) extras[key] = input.valueAsNumber;
     }
-    const model = forecast(data.rows, sample.valueAsNumber,
+    const manual = mode.value === "example";
+    const rows = manual ? exampleRows(Object.fromEntries([...controls].map(([key, input]) =>
+      [key, input.valueAsNumber])), data.unitRates, arch.value === "arm") : data.rows;
+    if (!rows) {
+      result.replaceChildren(msg("invalidUnits"));
+      return;
+    }
+    const model = forecast(rows, manual ? 1 : sample.valueAsNumber,
       custom.hidden ? Number(volume.value) : custom.valueAsNumber, Number(cadence.value), extras);
     if (!model) {
-      result.replaceChildren(msg(sample.value ? "invalidForecast" : "sampleHint"));
+      result.replaceChildren(msg(manual || sample.value ? "invalidForecast" : "sampleHint"));
       return;
     }
     const routes = [];
@@ -144,13 +221,19 @@ function simulator(data, ui) {
       t("saveQuarter", { amount: usd(item.cost / 4) })));
     const breakdown = table(["service", "driver", "share|num", "estimatedMonth|num"], model.ranked.map(item => [
       serviceName(item.service), h("span", { text: inputs.has(item.driver) ? t(item.driver) : item.driver }),
-      new Intl.NumberFormat(ui.lang, { style: "percent", maximumFractionDigits: 1 }).format(item.cost / model.total),
+      share.format(item.cost / model.total),
       usd(item.cost)]));
-    result.replaceChildren(summary, breakdown, ...routes, h("h3", { text: t("costAdvice") }), h("ul", null, recommendations),
-      msg("forecastLimits", { n: fmtInt(data.requests - data.pricedRequests) }));
+    const sensitivity = data.region === "us-east-1" ? msg("logImpact", {
+      logs: usd(model.events * 10 * 0.5 / 1048576), trail: usd(model.events * 0.1 / 100000),
+      kms: usd(model.events * 0.03 / 10000)
+    }) : null;
+    totals.replaceChildren(summary);
+    result.replaceChildren(breakdown, ...routes, h("h3", { text: t("costAdvice") }), h("ul", null, recommendations),
+      ...[sensitivity, manual ? msg("exampleLimits") : msg("forecastLimits", {
+        n: fmtInt(data.requests - data.pricedRequests) })].filter(Boolean));
   }
   const section = h("section", { cls: "cost-forecast", oninput: refresh },
-    h("h3", { text: t("costSimulate") }), fields, assumptions, result);
+    h("h3", { text: t("costSimulate") }), fields, sampleBox, totals, example, assumptions, result);
   refresh();
   return section;
 }
@@ -162,30 +245,54 @@ export function mount(root, ui) {
   const usd = (amount) => amount == null ? t("unpriced") : money.format(amount);
   const days = h("select", { "aria-label": t("costPeriod") }, [1, 7, 30, 90].map(n =>
     h("option", { value: n, text: n === 1 ? t("costToday") : t("costScope", { n }) })));
-  const options = h("datalist", { id: "cost-stacks" });
-  const stack = h("input", { list: options.id, type: "search", maxlength: 1024, value: ui.stack,
+  const options = h("select", { id: "cost-stacks", "aria-label": t("stacks") },
+    h("option", { value: "", text: t("allStacks") }), h("option", { value: "*", text: t("otherStack") }));
+  const stack = h("input", { hidden: !ui.stack, type: "search", maxlength: 1024, value: ui.stack,
     placeholder: t("costStack"), "aria-label": t("costStack") });
   const submit = h("button", { type: "submit", text: t("refresh") });
   const output = h("div");
   const measure = h("button", { type: "button", text: t("costStart"), onclick: () => load(true) });
-  const form = h("form", { cls: "toolbar", onsubmit: e => { e.preventDefault(); load(); } }, days, stack, submit, measure);
-  root.replaceChildren(form, options, output);
+  const form = h("form", { cls: "toolbar", onsubmit: e => { e.preventDefault(); load(); } }, options, stack, days, submit, measure);
+  root.replaceChildren(form, output);
+  if (ui.stack) options.value = "*";
+  options.onchange = () => {
+    stack.hidden = options.value !== "*";
+    stack.value = stack.hidden ? options.value : "";
+    if (!stack.hidden) stack.focus();
+    else load();
+  };
   // Stack discovery is optional. Profiles without ListStacks can still type an authorized name.
-  ui.api("cloudformation", "ListStacks").then(response => {
-    if (signal.aborted) return;
-    for (const item of response.StackSummaries || []) {
-      if (item.StackStatus !== "DELETE_COMPLETE") options.append(h("option", { value: item.StackName }));
+  async function listStacks() {
+    let token;
+    const names = new Set();
+    for (let page = 0; page < 20; page++) {
+      const response = await ui.api("cloudformation", "ListStacks", { NextToken: token });
+      if (signal.aborted) return;
+      for (const item of response.StackSummaries || []) {
+        if (item.StackStatus !== "DELETE_COMPLETE" && item.StackName) names.add(item.StackName);
+      }
+      token = response.NextToken;
+      if (!token) break;
     }
-  }).catch(() => {});
+    for (const name of [...names].sort()) {
+      options.insertBefore(h("option", { value: name, text: name }), options.lastChild);
+    }
+    if (names.has(stack.value)) {
+      options.value = stack.value;
+      stack.hidden = true;
+    }
+  }
+  listStacks().catch(() => { /* Manual entry remains available. */ });
   days.onchange = () => load();
   let baseline = null;
   async function load(measuring = false) {
     if (measure.disabled || (baseline && !measuring)) return;
     const name = stack.value.trim();
     output.replaceChildren(h("p", { role: "status", text: t("loading") }));
-    days.disabled = stack.disabled = submit.disabled = measure.disabled = true;
+    days.disabled = options.disabled = stack.disabled = submit.disabled = measure.disabled = true;
     try {
-      const data = await call("/_locallycloud/costs", { method: "POST", signal,
+      const data = await call("/_locallycloud/costs", { method: "POST",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(35000)]),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...ui.readContext(), days: measuring ? 1 : Number(days.value), stack: name || undefined }) });
       if (signal.aborted) return;
@@ -207,7 +314,7 @@ export function mount(root, ui) {
       if (!signal.aborted) output.replaceChildren(ui.errBox(error));
     } finally {
       measure.disabled = false;
-      days.disabled = stack.disabled = submit.disabled = !!baseline;
+      days.disabled = options.disabled = stack.disabled = submit.disabled = !!baseline;
     }
   }
   function draw(data, name, run) {
@@ -236,10 +343,23 @@ export function mount(root, ui) {
         data.rows.sort(rank).map(row => [service(row.service), row.sourceArn, row.resource, row.operation, fmtInt(row.usage.requests),
           fmtInt(row.usage.errors), fmtBytes(row.usage.bytesIn), usd(row.usd)])));
     };
-    const content = [h("p", { cls: "dim", text: scope }), simulator(data, ui), stats,
+    const polls = data.rows.filter(isPoll).reduce((n, row) => n + row.usage.requests, 0);
+    const labels = { eventSources: t("eventMappings"), monitoring: t("costAlarms") };
+    const badges = counts => Object.entries(counts || {})
+      .sort((a, b) => b[1] - a[1])
+      .map(([key, count]) => h("span", { text: fmtInt(count) + " " + (labels[key] || serviceName(key)) }));
+    const content = [h("p", { cls: "dim", text: scope })];
+    const inventory = badges(data.inventory);
+    const missing = badges(data.withoutPhysicalId);
+    if (inventory.length) content.push(h("div", { cls: "cost-inventory" }, inventory));
+    if (missing.length) content.push(h("details", null, h("summary", { text: t("costExcluded") }),
+      h("div", { cls: "cost-inventory" }, missing)));
+    if (data.loggedWorkflows) content.push(msg("loggedFlows", { n: fmtInt(data.loggedWorkflows) }));
+    if (polls) content.push(h("p", { cls: "cost-polls", text: t("pollNotice", { n: fmtInt(polls) }) }));
+    content.push(simulator(data, ui, run), h("h3", { text: t("actualUsage") }), stats,
       h("details", null, h("summary", { text: t("costMethod") }),
         data.published ? msg("costSource", { date: new Intl.DateTimeFormat(ui.lang, { timeZone: "UTC" }).format(new Date(data.published)) }) : null,
-        msg("costModel"))];
+        msg("costModel")));
     if (run && !data.requests) content.push(msg("costEmptyRun"));
     if (!data.published) content.push(msg("costMissing", { region: data.region }));
     if (name) content.push(msg("costUnassigned", { n: fmtInt(data.unassigned) }));

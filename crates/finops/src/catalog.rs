@@ -175,6 +175,27 @@ impl Catalog {
         }
         Ok(catalog)
     }
+    pub(crate) fn scenario_rates(&self) -> Value {
+        let lookup = |code, kind| {
+            self.rates
+                .iter()
+                .find(|r| r.service_code == code && matches_usage(&r.usage_type, kind))
+                .map(|r| r.usd)
+        };
+        serde_json::json!({
+            "sqs":lookup("AWSQueueService","Requests-RBP"),
+            "s3Write":lookup("AmazonS3","Requests-Tier1"),
+            "s3Read":lookup("AmazonS3","Requests-Tier2"),
+            "dbWrite":lookup("AmazonDynamoDB","WriteRequestUnits"),
+            "dbRead":lookup("AmazonDynamoDB","ReadRequestUnits"),
+            "lambda":lookup("AWSLambda","Request"),
+            "lambdaTime":lookup("AWSLambda","Lambda-GB-Second"),
+            "lambdaArm":lookup("AWSLambda","Request-ARM"),
+            "lambdaArmTime":lookup("AWSLambda","Lambda-GB-Second-ARM"),
+            "sns":lookup("AmazonSNS","Requests-Tier1")
+        })
+    }
+
     pub(crate) fn quote(&self, d: &Dimension, u: Usage) -> Option<f64> {
         let (code, kind) = match (d.service.as_str(), d.operation.as_str()) {
             ("lambda", "Invoke" | "InvokeArm") => {
