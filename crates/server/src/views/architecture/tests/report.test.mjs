@@ -74,3 +74,56 @@ test('every report text exists in every language', () => {
     }
   }
 });
+
+test('priority skips settled decisions until a new review is due', () => {
+  const findings = Report.build(model()).findings.map(f => ({ ...f, decision: 'accepted' }));
+  assert.equal(Report.priority(findings, []), undefined);
+  findings[1].decision = 'open';
+  assert.equal(Report.priority(findings, []), findings[1]);
+  const first = findings[0];
+  assert.equal(Report.priority(findings, [{ target: first.element.target, catalogId: first.rule, needsReview: true }]), first);
+  first.decision = null;
+  assert.equal(Report.priority(findings, []), first);
+});
+
+test('documented views share resources, reject dependencies and preserve missing links on refresh', async () => {
+  const R = await import('../engine.js');
+  const base = M.validate(snapshot());
+  const boundary = { stage: 'A', actor: 'Reader', owner: 'Team', control: 'Review', data: 'Events', source: 'ADR', crossing: 'Queue to worker', flowIds: [base.edges[0].id] };
+  const view = { id: 'B1', name: 'Delivery', nodeIds: ['Queue', 'Worker', 'Table'], boundary };
+  const command = { type: 'add-boundaries', views: [view, { ...view, id: 'B2' }] };
+  const reviewed = M.validate(await R.checkProposal(base, await R.proposal(base, command)));
+  const report = Report.build(reviewed);
+  assert.equal(report.boundaries.length, 2);
+  assert.equal(report.boundaries[0].configured, 1);
+  assert.equal(report.boundaries[0].evidenceCount, 0);
+  assert.deepEqual(report.findings, Report.build(base).findings);
+  assert.deepEqual(M.importModel(JSON.parse(JSON.stringify(reviewed))).views, reviewed.views);
+  const refreshed = M.merge(reviewed, M.validate(snapshot({ only: ['Queue', 'Table'] })));
+  assert.equal(Report.build(refreshed).boundaries[0].missing, 2);
+  assert.throws(() => R.command(reviewed, command), /Duplicate/);
+  boundary.flowIds = [base.edges.find(e => e.kind === 'dependency').id];
+  assert.throws(() => R.command(base, command), /Invalid boundary flow/);
+  boundary.flowIds = [];
+  boundary.verified = true;
+  assert.throws(() => R.command(base, command), /Unsupported/);
+});
+
+test('boundary context survives refresh and pending work follows the selected scope', () => {
+  const m = M.validate(snapshot());
+  const boundary = { stage: 'One', crossing: 'Queue to worker', actor: 'Worker', data: 'Message', owner: 'Ops',
+    control: 'Check publisher', source: 'ADR', context: 'Internal publisher only', flowIds: [m.edges[0].id] };
+  m.views.push({ id: 'L1', name: 'Delivery', nodeIds: ['Queue', 'Worker'], layout: [], boundary });
+  for (const [id, target, status, needsReview] of [
+    ['a', 'n:Queue', 'open', false], ['b', 'n:Table', 'open', false],
+    ['c', 'e:' + m.edges[0].id, 'accepted', true], ['d', 'n:Worker', 'accepted', false],
+  ]) {
+    m.threats.push({ id, target, title: id, category: 'Tampering', status, needsReview, note: 'Review' });
+  }
+  const review = M.importModel(JSON.parse(JSON.stringify(m)));
+  const [result] = Report.build(review).boundaries;
+  assert.deepEqual(result.pendingIds, ['a', 'c']);
+  assert.equal(M.merge(review, M.validate(snapshot())).views[0].boundary.context, boundary.context);
+  boundary.context = 'x'.repeat(1025);
+  assert.throws(() => M.validate(m), /oversized/);
+});

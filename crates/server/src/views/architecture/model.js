@@ -97,6 +97,7 @@ export function validate(input) {
   unique(threats, 'threat');
   const views = records(input.views || [], LIMIT.views).map(v => ({
     id: text(v.id), name: text(v.name),
+    ...(v.boundary != null ? { boundary: Review.boundary(v.boundary) } : {}),
     nodeIds: [...new Set(array(v.nodeIds, LIMIT.nodes).map(id => text(id)))],
     layout: records(v.layout || [], LIMIT.nodes).map(n => ({ id: text(n.id), x: finite(n.x, 60), y: finite(n.y, 100) })),
   }));

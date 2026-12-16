@@ -76,9 +76,6 @@ impl CloudFormationTopology {
             stack::resources(&reads, &stack.id),
             stack::processed_template(&reads, &stack.id),
         )?;
-        if resources.len() > MAX_NODES {
-            return Err(limit(crate::domain::LimitExceeded::Nodes));
-        }
         let view = template.as_ref().and_then(TemplateView::new);
         let mut topology = Topology::new(SnapshotMeta {
             stack_id: stack.id.clone(),

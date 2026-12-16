@@ -34,7 +34,7 @@
   ],
   "threats": [
     { "id": "LC-API-S-001", "methodology": "STRIDE", "category": "Spoofing", "appliesTo": { "node": ["AWS::ApiGateway::RestApi", "AWS::ApiGatewayV2::Api"] },
-      "title": { "en": "API accepts callers that are not authenticated", "es": "La API acepta clientes no autenticados", "pt": "A API aceita clientes não autenticados" },
+      "title": { "en": "API authorization missing from the template for one or more routes", "es": "La plantilla no declara autorización para una o más rutas de la API", "pt": "O modelo não declara autorização para uma ou mais rotas da API" },
       "controls": ["LC-CTL-API-AUTH"], "refs": { "cwe": ["CWE-306"], "capec": ["CAPEC-151"], "owasp": ["A07:2025", "API2:2023"] },
       "risk": { "likelihood": { "skill": 7, "motive": 6, "opportunity": 9, "size": 9, "discovery": 7, "exploit": 7, "awareness": 6, "detection": 6 }, "impact": { "confidentiality": 7, "integrity": 6, "availability": 3, "accountability": 7 } } },
     { "id": "LC-API-E-001", "methodology": "STRIDE", "category": "Elevation of privilege", "appliesTo": { "node": ["AWS::ApiGateway::RestApi", "AWS::ApiGatewayV2::Api"] },

@@ -128,3 +128,27 @@
 .ar .ar-report [class^="ar-sev-"] { white-space: nowrap; }
 .ar .ar-node.cost-primary > rect { fill: color-mix(in srgb, var(--warn) 14%, var(--surface)); }
 .ar .ar-node.cost-secondary > rect { fill: color-mix(in srgb, var(--ok) 8%, var(--surface)); }
+
+.ar .ar-overview {
+  margin: 12px 0; padding: 14px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--surface); overflow-wrap: anywhere;
+}
+.ar .ar-overview > .ar-actions { justify-content: space-between; }
+.ar .ar-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 8px; margin-top: 12px; }
+.ar .ar-metrics > div { display: flex; align-items: center; gap: 8px; background: var(--bg); padding: 8px 12px; border-radius: 6px; font-size: 13px; }
+.ar .ar-metrics strong { font-size: 21px; font-variant-numeric: tabular-nums; }
+.ar .ar-priority { margin-top: 14px; font-size: 13px; }
+.ar .ar-priority .ar-actions { margin-top: 10px; }
+.ar .ar-priority button:last-child { border-color: var(--accent); color: var(--accent); }
+.ar .ar-browser { padding: 9px 12px; font-size: 13px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.ar .ar-browser summary { cursor: pointer; color: var(--accent); }
+.ar .ar-browser[open] { max-height: 260px; overflow: auto; }
+.ar .ar-browser .badge { margin-inline-start: 6px; }
+.ar .ar-browser .ar-actions, .ar #ar-services details { padding: 5px 0; }
+.ar #ar-services button { display: block; margin: 6px 12px; overflow-wrap: anywhere; }
+.ar #ar-services { margin-top: 6px; }
+.ar .ar-files summary { cursor: pointer; color: var(--accent); font-size: 13px; padding: 6px 0; }
+.ar .ar-boundaries details { border-top: 1px solid var(--line); padding: 8px 0; font-size: 13px; }
+.ar .ar-boundaries summary { cursor: pointer; color: var(--accent); }
+.ar .ar-boundaries details[open] summary { margin-bottom: 10px; }
+.ar .ar-boundaries .ar-actions { margin-top: 8px; max-height: 160px; overflow: auto; }

@@ -1,6 +1,6 @@
 //! CloudFormation reads: the stack, its deployed inventory and its processed template.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use locallycloud_core::views::architecture::{Scope, TopologyError};
 use serde_json::Value;
@@ -102,13 +102,25 @@ pub(crate) async fn resources(
     reads: &Reads<'_>,
     stack_id: &str,
 ) -> Result<Vec<StackResource>, TopologyError> {
-    let result = call(reads, "DescribeStackResources", &[("StackName", stack_id)]).await?;
-    let members = result
-        .child("StackResources")
-        .ok_or_else(|| unusable("DescribeStackResources"))?;
-    members
-        .members()
-        .map(|member| {
+    const OP: &str = "ListStackResources";
+    const MAX_TOKEN_BYTES: usize = 1024;
+    let mut inventory = Vec::new();
+    let mut seen = HashSet::new();
+    let mut tokens = HashSet::new();
+    let mut cursor = None::<String>;
+    loop {
+        let mut params = vec![("StackName", stack_id)];
+        if let Some(token) = cursor.as_deref() {
+            params.push(("NextToken", token));
+        }
+        let result = call(reads, OP, &params).await?;
+        let members = result
+            .child("StackResourceSummaries")
+            .ok_or_else(|| unusable(OP))?;
+        for member in members.members() {
+            if inventory.len() >= super::MAX_NODES {
+                return Err(super::limit(crate::domain::LimitExceeded::Nodes));
+            }
             let field = |name| member.text_of(name).unwrap_or_default().to_owned();
             let resource = StackResource {
                 logical_id: field("LogicalResourceId"),
@@ -116,12 +128,23 @@ pub(crate) async fn resources(
                 physical_id: field("PhysicalResourceId"),
                 status: field("ResourceStatus"),
             };
-            if resource.logical_id.is_empty() || resource.resource_type.is_empty() {
-                return Err(unusable("DescribeStackResources"));
+            if resource.logical_id.is_empty()
+                || resource.resource_type.is_empty()
+                || resource.status.is_empty()
+                || !seen.insert(resource.logical_id.clone())
+            {
+                return Err(unusable(OP));
             }
-            Ok(resource)
-        })
-        .collect()
+            inventory.push(resource);
+        }
+        let Some(token) = result.text_of("NextToken") else {
+            return Ok(inventory);
+        };
+        if token.is_empty() || token.len() > MAX_TOKEN_BYTES || !tokens.insert(token.to_owned()) {
+            return Err(unusable(OP));
+        }
+        cursor = Some(token.to_owned());
+    }
 }
 
 /// The processed template, or `None` when it is not a JSON document with `Resources`.
