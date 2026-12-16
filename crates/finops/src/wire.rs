@@ -409,6 +409,7 @@ mod tests {
                         service: "s3".into(),
                         operation: "PutObject".into(),
                         resource: Some("test-bucket".into()),
+                        source_arn: None,
                     },
                 },
                 Usage {

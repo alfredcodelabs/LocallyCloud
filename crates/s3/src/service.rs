@@ -195,11 +195,14 @@ async fn deliver_notification(
         },
         pattern: None,
     };
+    let source = delivery
+        .headers
+        .get("x-locallycloud-source-arn")
+        .and_then(|arn| arn.to_str().ok());
+    let engine = DeliveryEngine::new(dispatcher).with_source_arn(source);
     if target == DeliveryTarget::EventBridge {
         for attempt in 0..3 {
-            let response = DeliveryEngine::new(dispatcher.clone())
-                .deliver_sync(call())
-                .await;
+            let response = engine.deliver_sync(call()).await;
             let status = response.status().as_u16();
             if (200..300).contains(&status) {
                 if let Ok(body) = axum::body::to_bytes(response.into_body(), 1024 * 1024).await {
@@ -237,9 +240,7 @@ async fn deliver_notification(
         on_failure: None,
     };
     if target == DeliveryTarget::Replication {
-        let result = DeliveryEngine::new(dispatcher)
-            .deliver_async(call(), &policy)
-            .await;
+        let result = engine.deliver_async(call(), &policy).await;
         return match result {
             Ok(()) => true,
             Err(ref error) => {
@@ -247,10 +248,7 @@ async fn deliver_notification(
             }
         };
     }
-    match DeliveryEngine::new(dispatcher)
-        .deliver_async(call(), &policy)
-        .await
-    {
+    match engine.deliver_async(call(), &policy).await {
         Ok(_) => true,
         Err(_) => {
             log_service_error(

@@ -16,6 +16,8 @@ pub struct Dimension {
     pub service: String,
     pub operation: String,
     pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_arn: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd)]

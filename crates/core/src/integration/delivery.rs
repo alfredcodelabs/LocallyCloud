@@ -95,12 +95,21 @@ pub struct DeliveryError {
 }
 
 pub struct DeliveryEngine {
+    source_arn: Option<String>,
     dispatcher: Arc<InternalDispatcher>,
 }
 
 impl DeliveryEngine {
     pub fn new(dispatcher: Arc<InternalDispatcher>) -> Self {
-        DeliveryEngine { dispatcher }
+        DeliveryEngine {
+            dispatcher,
+            source_arn: None,
+        }
+    }
+
+    pub fn with_source_arn(mut self, arn: Option<&str>) -> Self {
+        self.source_arn = arn.filter(|s| s.len() <= 1024).map(str::to_owned);
+        self
     }
 
     /// Classify an HTTP status: throttling (429) and server errors (5xx) are retriable;
@@ -231,7 +240,7 @@ impl DeliveryEngine {
         let mut headers = call.headers.clone();
         IdentityPropagator::attach(&mut headers, &call.identity);
         self.dispatcher
-            .dispatch_scoped(
+            .dispatch_scoped_from(
                 &call.method,
                 &call.uri,
                 &headers,
@@ -239,6 +248,7 @@ impl DeliveryEngine {
                 &call.correlation.flow_id,
                 &call.account_id,
                 &call.region,
+                self.source_arn.as_deref(),
             )
             .await
     }

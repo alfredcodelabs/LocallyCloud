@@ -362,7 +362,7 @@ pub async fn deliver(
             .map(|_| ());
     }
     let dispatcher = registry.internal_dispatcher().ok_or(DeliveryFailure)?;
-    let engine = DeliveryEngine::new(dispatcher);
+    let engine = DeliveryEngine::new(dispatcher).with_source_arn(request.source_arn.as_deref());
     let result = if event_expired(request, OffsetDateTime::now_utc()) {
         Err(())
     } else {
@@ -496,6 +496,7 @@ pub async fn deliver_sync(
         return Err(DeliveryFailure);
     }
     let response = DeliveryEngine::new(dispatcher)
+        .with_source_arn(request.source_arn.as_deref())
         .deliver_sync(
             target_call(request, region, account, InvocationMode::SyncEnrichment)
                 .map_err(|_| DeliveryFailure)?,

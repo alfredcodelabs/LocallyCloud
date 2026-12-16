@@ -635,13 +635,32 @@ impl InternalDispatcher {
         account_id: &str,
         region: &str,
     ) -> Response {
+        self.dispatch_scoped_from(
+            method, uri, headers, body, request_id, account_id, region, None,
+        )
+        .await
+    }
+
+    /// The optional caller is local usage metadata only. It never changes authorization.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_scoped_from(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: Bytes,
+        request_id: &str,
+        account_id: &str,
+        region: &str,
+        source_arn: Option<&str>,
+    ) -> Response {
         self.dispatch_in_scope(
             method,
             uri,
             headers,
             body.into(),
             request_id,
-            Some((account_id, region)),
+            Some((account_id, region, source_arn)),
             false,
             None,
             None,
@@ -668,7 +687,7 @@ impl InternalDispatcher {
             headers,
             body.into(),
             request_id,
-            Some((account_id, region)),
+            Some((account_id, region, None)),
             true,
             None,
             None,
@@ -746,26 +765,27 @@ impl InternalDispatcher {
         headers: &HeaderMap,
         body: RequestBody,
         request_id: &str,
-        scope: Option<(&str, &str)>,
+        scope: Option<(&str, &str, Option<&str>)>,
         suppressed: bool,
         peer_ip: Option<(IpAddr, bool)>,
         dashboard_service: Option<&str>,
         private_ingress: Option<PrivateApiIngress>,
     ) -> Response {
-        let response = self
-            .dispatch_in_scope_inner(
-                method,
-                uri,
-                headers,
-                body,
-                request_id,
-                scope,
-                suppressed,
-                peer_ip,
-                dashboard_service,
-                private_ingress,
-            )
-            .await;
+        let source = scope.and_then(|(_, _, source)| source);
+        let request = self.dispatch_in_scope_inner(
+            method,
+            uri,
+            headers,
+            body,
+            request_id,
+            scope.map(|(account, region, _)| (account, region)),
+            suppressed,
+            peer_ip,
+            dashboard_service,
+            private_ingress,
+        );
+        // Nested service dispatches must not embed another full handler future in every caller.
+        let response = crate::metering::scoped_usage(source, Box::pin(request)).await;
         if crate::error_mapping::cloudwatch_cbor_request(uri, headers) {
             crate::error_mapping::cloudwatch_cbor_error(response).await
         } else {

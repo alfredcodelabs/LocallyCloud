@@ -65,3 +65,25 @@ test("missing samples, empty coverage and invalid inputs never become a zero quo
   assert.equal(forecast([], 1, 100000, 0), null);
   assert.equal(forecast([], 1, 100000, 1, { keyCalls: -1 }), null);
 });
+
+test("independent callers sharing a queue stay separate without doubling the forecast", () => {
+  const pair = (first, second) => ({ ...snapshot(0), rows: [
+    { ...snapshot(first).rows[0], sourceArn: "payments" },
+    { ...snapshot(second).rows[0], sourceArn: "ledger" }
+  ] });
+  const run = measuredRun(pair(9, 20), pair(10, 23));
+  assert.equal(run.requests, 4);
+  const model = forecast(run.rows, 2, 100000, 1);
+  assert.equal(model.hops[0].source, "ledger");
+  assert.equal(model.hops[0].perEvent, 1.5);
+  assert.equal(model.hops[1].perEvent, 0.5);
+  assert.ok(Math.abs(model.total - 2.4) < 1e-10);
+  assert.equal(model.total, model.hops[0].cost + model.hops[1].cost);
+});
+
+test("internal calls without rates remain visible", () => {
+  const model = forecast([{ service: "events", sourceArn: "payments", usage: { requests: 2 }, usd: null }], 1, 100000, 1);
+  assert.equal(model.hops[0].cost, null);
+  assert.equal(model.hops[0].perEvent, 2);
+  assert.equal(model.total, null);
+});

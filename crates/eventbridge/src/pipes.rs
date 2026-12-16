@@ -1512,7 +1512,7 @@ async fn dispatch_json(
     );
     let uri: Uri = "/".parse().map_err(|_| ())?;
     let response = dispatcher
-        .dispatch_scoped(
+        .dispatch_scoped_from(
             &Method::POST,
             &uri,
             &headers,
@@ -1520,6 +1520,7 @@ async fn dispatch_json(
             &uuid::Uuid::new_v4().to_string(),
             account,
             region,
+            Some(&pipe.arn),
         )
         .await;
     if !response.status().is_success() {

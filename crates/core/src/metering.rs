@@ -9,6 +9,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
 
+tokio::task_local! {
+    static USAGE_SOURCE: Option<String>;
+}
+
+/// Each dispatch gets its own attribution, even when nested in another handler.
+/// The value never crosses a wire or leaks to unrelated background workers.
+pub(crate) async fn scoped_usage<T>(
+    source: Option<&str>,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    let source = source.filter(|arn| arn.len() <= 1024 && !arn.chars().any(char::is_control));
+    USAGE_SOURCE.scope(source.map(str::to_owned), request).await
+}
+
+pub fn usage_source() -> Option<String> {
+    USAGE_SOURCE.try_with(Clone::clone).ok().flatten()
+}
+
 /// Resource resolved by the service itself. Response extensions stay off the wire.
 #[derive(Clone)]
 pub struct UsageResource(pub String);
@@ -145,5 +163,27 @@ mod tests {
             h.await.unwrap();
         }
         assert_eq!(m.total_requests(), 100);
+    }
+}
+
+#[cfg(test)]
+mod usage_scope_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn nested_dispatch_resets_source_and_restores_parent() {
+        scoped_usage(Some("parent"), async {
+            assert_eq!(usage_source().as_deref(), Some("parent"));
+            scoped_usage(None, async { assert_eq!(usage_source(), None) }).await;
+            scoped_usage(Some("child"), async {
+                tokio::task::yield_now().await;
+                assert_eq!(usage_source().as_deref(), Some("child"));
+            })
+            .await;
+            assert_eq!(usage_source().as_deref(), Some("parent"));
+            assert_eq!(tokio::spawn(async { usage_source() }).await.unwrap(), None);
+        })
+        .await;
+        assert_eq!(usage_source(), None);
     }
 }

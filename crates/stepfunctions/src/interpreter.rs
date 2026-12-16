@@ -2648,7 +2648,7 @@ impl Interpreter {
                 .map_err(|_| AslError::runtime("Invalid account"))?,
         );
         let response = dispatcher
-            .dispatch_scoped(
+            .dispatch_scoped_from(
                 &Method::POST,
                 &"/v2/email/outbound-emails"
                     .parse()
@@ -2658,6 +2658,7 @@ impl Interpreter {
                 &uuid::Uuid::new_v4().to_string(),
                 &self.account,
                 &self.region,
+                Some(&self.sm_arn),
             )
             .await;
         parse_target_response(response, Some("sesv2")).await
@@ -3117,7 +3118,7 @@ impl Interpreter {
             },
         );
         let response = dispatcher
-            .dispatch_scoped(
+            .dispatch_scoped_from(
                 &method,
                 &uri,
                 &headers,
@@ -3125,6 +3126,7 @@ impl Interpreter {
                 &uuid::Uuid::new_v4().to_string(),
                 &self.account,
                 &self.region,
+                Some(&self.sm_arn),
             )
             .await;
         let status = response.status();
@@ -3275,7 +3277,7 @@ impl Interpreter {
         let body = Bytes::from(payload.to_string().into_bytes());
         let request_id = uuid::Uuid::new_v4().to_string();
         let resp = dispatcher
-            .dispatch_scoped(
+            .dispatch_scoped_from(
                 &Method::POST,
                 &uri,
                 &headers,
@@ -3283,6 +3285,7 @@ impl Interpreter {
                 &request_id,
                 &self.account,
                 &self.region,
+                Some(&self.sm_arn),
             )
             .await;
         parse_target_response(resp, Some(service)).await
@@ -3385,7 +3388,7 @@ impl Interpreter {
         .parse()
         .map_err(|_| AslError::task_failed("invalid Lambda function name"))?;
         Ok(dispatcher
-            .dispatch_scoped(
+            .dispatch_scoped_from(
                 &Method::POST,
                 &uri,
                 &headers,
@@ -3393,6 +3396,7 @@ impl Interpreter {
                 &uuid::Uuid::new_v4().to_string(),
                 &self.account,
                 &self.region,
+                Some(&self.sm_arn),
             )
             .await)
     }

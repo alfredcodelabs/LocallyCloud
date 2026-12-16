@@ -436,6 +436,7 @@ async fn dispatch_sqs_delivery(
         pattern: None,
     };
     locallycloud_core::integration::delivery::DeliveryEngine::new(dispatcher)
+        .with_source_arn(Some(&delivery.topic_arn))
         .deliver_sync(call)
         .await
         .status()

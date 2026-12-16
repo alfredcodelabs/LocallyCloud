@@ -9,8 +9,15 @@ const SPIKE_FACTOR: f64 = 2.0;
 const MIN_BASELINE_DAYS: usize = 3;
 const MAX_GROUPS: usize = 2000;
 
-fn stack_resources(topology: &Value) -> Result<BTreeSet<(String, String)>> {
-    let mut ids = BTreeSet::new();
+#[derive(Default)]
+struct StackResources {
+    destinations: BTreeSet<(String, String)>,
+    sources: BTreeSet<String>,
+}
+
+fn stack_resources(topology: &Value, account: &str, region: &str) -> Result<StackResources> {
+    use locallycloud_core::integration::arn::Arn;
+    let mut ids = StackResources::default();
     for node in topology["nodes"]
         .as_array()
         .ok_or("invalid stack snapshot")?
@@ -23,10 +30,26 @@ fn stack_resources(topology: &Value) -> Result<BTreeSet<(String, String)>> {
             Some("AWS::Logs::LogGroup") => "logs",
             Some("AWS::StepFunctions::StateMachine") => "states",
             Some("AWS::SNS::Topic") => "sns",
+            Some("AWS::Events::Rule") => "events",
+            Some("AWS::Pipes::Pipe") => "pipes",
             _ => continue,
         };
         if let Some(id) = node["physicalId"].as_str().filter(|id| !id.is_empty()) {
-            ids.insert((service.into(), id.into()));
+            ids.destinations.insert((service.into(), id.into()));
+            let source = match service {
+                "s3" => Arn::for_resource("s3", "", "", id).to_arn_string(),
+                "pipes" => Arn::for_resource("pipes", region, account, &format!("pipe/{id}"))
+                    .to_arn_string(),
+                "events" => {
+                    let Some(arn) = node["ruleArn"].as_str() else {
+                        continue;
+                    };
+                    arn.to_owned()
+                }
+                "states" | "sns" => id.to_owned(),
+                _ => continue,
+            };
+            ids.sources.insert(source);
         }
     }
     Ok(ids)
@@ -60,18 +83,28 @@ fn build(
     let end = today() + time::Duration::DAY;
     let start = end - time::Duration::days(i64::from(days));
     let catalog = store.catalog(region)?;
-    let filter = topology.as_ref().map(stack_resources).transpose()?;
+    let filter = topology
+        .as_ref()
+        .map(|t| stack_resources(t, account, region))
+        .transpose()?;
     let mut groups = BTreeMap::<Dimension, Usage>::new();
     let mut daily = BTreeMap::<Date, f64>::new();
     let mut unassigned = 0;
     for (key, usage) in store.load(account, Some(region), start, end)? {
         let d = key.dimension;
         if let Some(ids) = &filter {
-            let Some(resource) = d.resource.as_ref() else {
-                unassigned += usage.requests;
-                continue;
+            // One owner per hop. A known caller takes precedence over a shared destination.
+            let included = match (&d.source_arn, &d.resource) {
+                (Some(source), _) => ids.sources.contains(source),
+                (None, Some(resource)) => ids
+                    .destinations
+                    .contains(&(d.service.clone(), resource.clone())),
+                (None, None) => {
+                    unassigned += usage.requests;
+                    false
+                }
             };
-            if !ids.contains(&(d.service.clone(), resource.clone())) {
+            if !included {
                 continue;
             }
         }
@@ -112,6 +145,7 @@ fn build(
          "service":dimension.service,
          "operation":dimension.operation,
          "resource":dimension.resource,
+         "sourceArn":dimension.source_arn,
          "usage":usage,
          "usd":usd,
          "advice":advice

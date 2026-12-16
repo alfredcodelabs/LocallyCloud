@@ -45,6 +45,17 @@ pub(super) async fn extract(
         .and_then(Value::as_str)
         .map_or(bus, bus_name);
     let mut findings = Vec::new();
+    // A rule name alone is ambiguous across buses.
+    if !matches!(ctx.declared(id, "EventBusName"), Declared::Unresolved)
+        || resource.physical_id.contains('|')
+    {
+        if let Some(arn) = rule.get("Arn").and_then(Value::as_str) {
+            findings.push(Finding::RuleArn {
+                target: id.to_owned(),
+                arn: arn.to_owned(),
+            });
+        }
+    }
     match ctx
         .identities
         .resolve(&bus, Accept::Types(&[types::EVENT_BUS]))

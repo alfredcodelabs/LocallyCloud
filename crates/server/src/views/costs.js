@@ -2,7 +2,7 @@
 export function measuredRun(before, after) {
   const keys = ["accountId", "region", "stack", "start", "catalogId", "omitted"];
   if (keys.some(key => before[key] !== after[key])) return null;
-  const id = row => JSON.stringify([row.service, row.operation, row.resource]);
+  const id = row => JSON.stringify([row.service, row.operation, row.resource, row.sourceArn]);
   const previous = new Map(before.rows.map(row => [id(row), row]));
   const rows = [];
   let requests = 0, pricedRequests = 0, total = 0;
@@ -43,7 +43,7 @@ export function forecast(rows, sample, volume, days, extras = {}) {
   if (![volume, sample].every(n => Number.isSafeInteger(n) && n > 0 && n <= 1e9) ||
       ![1, 7, 30].includes(days)) return null;
   const events = volume * 30 / days;
-  const services = new Map();
+  const services = new Map(), hops = [];
   function add(service, driver, cost, review) {
     const group = services.get(service) || { service, cost: 0, peak: -1 };
     group.cost += cost;
@@ -51,6 +51,11 @@ export function forecast(rows, sample, volume, days, extras = {}) {
     services.set(service, group);
   }
   for (const row of rows) {
+    if (row.sourceArn) {
+      hops.push({ source: row.sourceArn, service: row.service, target: row.resource,
+        operation: row.operation, perEvent: row.usage.requests / sample,
+        cost: row.usd == null ? null : row.usd / sample * events });
+    }
     if (row.usd == null) continue;
     const driver = [row.operation, row.resource].filter(Boolean).join(" · ");
     add(row.service, driver, row.usd / sample * events, "review_" + row.service);
@@ -62,7 +67,8 @@ export function forecast(rows, sample, volume, days, extras = {}) {
   }
   const ranked = [...services.values()].sort((a, b) => b.cost - a.cost);
   const total = ranked.reduce((sum, item) => sum + item.cost, 0);
-  return { events, ranked, total: ranked.length ? total : null };
+  hops.sort((a, b) => (b.cost ?? -1) - (a.cost ?? -1) || b.perEvent - a.perEvent);
+  return { events, ranked, hops, total: ranked.length ? total : null };
 }
 
 function simulator(data, ui) {
@@ -105,8 +111,28 @@ function simulator(data, ui) {
       result.replaceChildren(msg(sample.value ? "invalidForecast" : "sampleHint"));
       return;
     }
+    const routes = [];
+    if (model.hops.length) {
+      const decimal = new Intl.NumberFormat(ui.lang, { maximumSignificantDigits: 4 });
+      const list = h("ol", { cls: "cost-hops" });
+      const render = hop => h("li", null,
+        h("b", { text: hop.cost == null ? t("unpriced") : usd(hop.cost) }),
+        h("span", { text: " · " + decimal.format(hop.perEvent) + " " + t(hop.perEvent === 1 ? "callPerEvent" : "callsPerEvent") }),
+        h("div", { text: hop.source + " → " + serviceName(hop.service) + " · " +
+          [hop.operation, hop.target].filter(Boolean).join(" · ") }));
+      let shown = 0;
+      const more = h("button", { type: "button", text: t("loadMore"), onclick: append });
+      function append() {
+        const batch = model.hops.slice(shown, shown + 5);
+        list.append(...batch.map(render));
+        shown += batch.length;
+        more.hidden = shown >= model.hops.length;
+      }
+      append();
+      routes.push(h("h3", { text: t("costHops") }), msg("hopHint"), list, more);
+    }
     if (model.total == null) {
-      result.replaceChildren(msg("noForecast"));
+      result.replaceChildren(msg("noForecast"), ...routes);
       return;
     }
     const summary = h("div", { cls: "stats" }, [
@@ -120,7 +146,7 @@ function simulator(data, ui) {
       serviceName(item.service), h("span", { text: inputs.has(item.driver) ? t(item.driver) : item.driver }),
       new Intl.NumberFormat(ui.lang, { style: "percent", maximumFractionDigits: 1 }).format(item.cost / model.total),
       usd(item.cost)]));
-    result.replaceChildren(summary, breakdown, h("h3", { text: t("costAdvice") }), h("ul", null, recommendations),
+    result.replaceChildren(summary, breakdown, ...routes, h("h3", { text: t("costAdvice") }), h("ul", null, recommendations),
       msg("forecastLimits", { n: fmtInt(data.requests - data.pricedRequests) }));
   }
   const section = h("section", { cls: "cost-forecast", oninput: refresh },
@@ -206,8 +232,8 @@ export function mount(root, ui) {
     const detail = h("details", null, h("summary", { text: t("costDetails") }));
     detail.ontoggle = () => {
       if (!detail.open || detail.childElementCount > 1) return;
-      detail.append(table(["service", "resource", "operation", "requests|num", "errors|num", "costBytes|num", "cost|num"],
-        data.rows.sort(rank).map(row => [service(row.service), row.resource, row.operation, fmtInt(row.usage.requests),
+      detail.append(table(["service", "costCaller", "resource", "operation", "requests|num", "errors|num", "costBytes|num", "cost|num"],
+        data.rows.sort(rank).map(row => [service(row.service), row.sourceArn, row.resource, row.operation, fmtInt(row.usage.requests),
           fmtInt(row.usage.errors), fmtBytes(row.usage.bytesIn), usd(row.usd)])));
     };
     const content = [h("p", { cls: "dim", text: scope }), simulator(data, ui), stats,

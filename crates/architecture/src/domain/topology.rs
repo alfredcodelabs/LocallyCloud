@@ -60,6 +60,10 @@ pub enum Finding {
     Gap(Unresolved),
     /// A REST API exposes methods; the reviewer must validate who can call it.
     HttpInterface(String),
+    RuleArn {
+        target: String,
+        arn: String,
+    },
     Fact {
         target: String,
         fact: Fact,
@@ -155,6 +159,7 @@ impl Topology {
             resource_type: bounded_text(resource.resource_type, TEXT),
             physical_id: bounded_text(resource.physical_id, PHYSICAL_ID),
             status: bounded_text(resource.status, TEXT),
+            rule_arn: None,
             origin: None,
             zone: String::new(),
             x,
@@ -178,6 +183,14 @@ impl Topology {
             Finding::HttpInterface(api) => {
                 if self.contains(&api) && !self.http_apis.contains(&api) {
                     self.http_apis.push(api);
+                }
+                Ok(())
+            }
+            Finding::RuleArn { target, arn } => {
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.id == target) {
+                    if arn.len() <= PHYSICAL_ID && !arn.chars().any(char::is_control) {
+                        node.rule_arn = Some(arn);
+                    }
                 }
                 Ok(())
             }
@@ -311,6 +324,7 @@ impl Topology {
             resource_type: HTTP_CLIENT_TYPE.into(),
             physical_id: String::new(),
             status: INFERRED.into(),
+            rule_arn: None,
             origin: Some(Origin::Declared),
             zone: String::new(),
             x: 60,

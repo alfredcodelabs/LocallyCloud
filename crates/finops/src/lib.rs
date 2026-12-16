@@ -116,6 +116,14 @@ impl Collector {
         }
     }
 }
+fn local_source(account: &str, region: &str) -> Option<String> {
+    let source = locallycloud_core::metering::usage_source()?;
+    let arn = locallycloud_core::integration::arn::Arn::parse(&source).ok()?;
+    let local = (arn.account_id == account && arn.region == region)
+        || (arn.service == "s3" && arn.account_id.is_empty() && arn.region.is_empty());
+    (local && !arn.resource.is_empty()).then_some(source)
+}
+
 impl UsageObserver for Collector {
     fn record(&self, o: &DispatchOutcome, operation: &str, resource: Option<&str>, bytes_in: u64) {
         // Executions (including asynchronous ones) are reported by the runtime once complete.
@@ -126,6 +134,7 @@ impl UsageObserver for Collector {
         }
         let dimension = Dimension {
             service: o.service.clone(),
+            source_arn: local_source(&o.account_id, &o.region),
             operation: operation.to_owned(),
             resource: resource
                 .filter(|id| id.len() <= 512 && !id.chars().any(char::is_control))
@@ -156,6 +165,7 @@ impl UsageObserver for Collector {
             service: "lambda".into(),
             operation: if i.arm { "InvokeArm" } else { "Invoke" }.into(),
             resource: Some(i.function.to_owned()),
+            source_arn: local_source(i.account, i.region),
         };
         self.push(
             Key {
