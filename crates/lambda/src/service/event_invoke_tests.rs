@@ -223,6 +223,7 @@ async fn event_configs_are_qualified_validated_paginated_and_durable() {
         .unwrap()
         .execute_batch("DROP TRIGGER reject_event_config;")
         .unwrap();
+    handler.shutdown().await;
     drop(handler);
     let restored = durable();
     for (q, retries) in [("%24LATEST", 0), ("1", 1), ("prod", 2)] {
@@ -291,9 +292,10 @@ async fn event_configs_are_qualified_validated_paginated_and_durable() {
         .0,
         200
     );
+    restored.shutdown().await;
     drop(restored);
     drop(state);
-    std::fs::remove_dir_all(root).unwrap();
+    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]

@@ -131,10 +131,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       RUST_TEST_THREADS: '2'
     steps:
-      - name: Install build dependencies
+      - name: Install build and test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates curl git cmake clang libclang-dev pkg-config python3
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git cmake clang libclang-dev pkg-config python3 jq
+          jq --version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -195,7 +196,20 @@ jobs:
           export SQLITE3_LIB_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/lib"
           export SQLITE3_INCLUDE_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/include"
           export SQLITE3_STATIC=1
-          cargo test --workspace --locked
+          log="$(mktemp "$RUNNER_TEMP/debian-workspace-tests.XXXXXX")"
+          if cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          {
+            echo '### Debian workspace test failures (${{ matrix.arch }})'
+            echo
+            echo '```text'
+            grep -Em 40 '^test .* \.\.\. FAILED$|^error:|^  process didn.t exit successfully:' "$log" || tail -n 20 "$log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: package-extenddb-${{ matrix.arch == 'amd64' && 'x86_64' || 'arm64' }}
