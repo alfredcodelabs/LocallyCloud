@@ -9,8 +9,8 @@
     const browserLang = (navigator.language || "en").slice(0, 2);
     const state = {
       lang: [store.get("lang"), browserLang].find((l) => I18N[l]) || "en",
-      sort: store.get("serviceSort", "name"),
-      hideIdle: store.get("activeServicesOnly", "0") === "1",
+      sort: store.get("serviceSort", "priority"),
+      serviceFilter: "all",
       query: "",
       doc: null,
       activity: null, activityError: "",
@@ -98,6 +98,7 @@
     function syncContextLinks() {
       document.querySelector(".brand a").href = contextual(homePath());
       $("nav-overview").href = contextual(homePath());
+      renderShortcuts();
       $("nav-billing").href = contextual(homePath() + "billing/");
       $("nav-architecture").href = contextual(homePath() + "architecture/");
     }
@@ -193,12 +194,70 @@
       ce: "Cost Explorer", organizations: "Organizations", ram: "Resource Access Manager", ses: "Simple Email Service",
       dynamodb: "DynamoDB", s3: "S3", lambda: "Lambda", logs: "CloudWatch Logs", monitoring: "CloudWatch Metrics", states: "Step Functions", sqs: "SQS", sns: "SNS", events: "EventBridge", eventbridge: "EventBridge", apigateway: "API Gateway", cloudformation: "CloudFormation" };
     const serviceName = (slug) => SERVICE_NAMES[slug] || slug;
-    function serviceLabel(slug) {
+    // The console groups APIs for navigation. Requests and IAM retain their original service.
+    const consoles = [
+      ["events", "pipes", "scheduler", "schemas"],
+      ["apigateway", "apigatewayv2", "execute-api"],
+      ["amplify", "amplifygen3"],
+      ["arc-region-switch", "route53-recovery-cluster", "route53-recovery-control-config"],
+      ["logs", "monitoring", "xray"],
+      ["dynamodb", "streams.dynamodb"],
+      ["rds", "rds-data"],
+      ["iam", "sts"],
+      ["ce", "bcm-pricing-calculator"],
+    ];
+    const members = new Map(consoles.flatMap(group => group.map(key => [key, group])));
+    const parentService = key => members.get(key)?.[0] || key;
+    const consoleName = key => {
+      const parent = parentService(key);
+      if (parent === "ce") return t("costConsole");
+      if (parent === "logs") return "CloudWatch";
+      if (parent === "arc-region-switch") return "Application Recovery Controller (ARC)";
+      return serviceName(parent);
+    };
+    function sectionName(key) {
+      const names = { events: "eventBuses", pipes: "pipes", scheduler: "schedules", schemas: "eventSchemas",
+        logs: "logs", monitoring: "metrics", dynamodb: "tables", apigateway: "restApis",
+        apigatewayv2: "httpApis", "execute-api": "apiCalls" };
+      return names[key] ? t(names[key]) : serviceName(key);
+    }
+    function consoleSections(key) {
+      const group = members.get(key);
+      if (!group) return null;
+      const nav = h("nav", { cls: "console-sections", "aria-label": consoleName(key) });
+      for (const item of group) {
+        nav.append(h("a", { href: contextual(servicePath(item)), text: sectionName(item),
+          "aria-current": key === item ? "page" : null }));
+      }
+      if (group[0] === "ce") nav.append(link(contextual(homePath() + "billing/"), t("costSimulate")));
+      return nav;
+    }
+    function catalogEntries(native) {
+      const byName = new Map(native.map(item => [item.name, item]));
+      return native.filter(item => parentService(item.name) === item.name || !byName.has(parentService(item.name)))
+        .map(item => {
+          const parts = (members.get(item.name) || [item.name]).map(key => byName.get(key)).filter(Boolean);
+          return { ...item, parts, resources: parts.some(part => part.resources),
+            requests: parts.some(part => part.requests) ? 1 : 0, errors: parts.some(part => part.errors) ? 1 : 0 };
+        });
+    }
+    function searchTarget(item, query) {
+      if (!query || consoleName(item.name).toLowerCase().includes(query)) return item.name;
+      return item.parts.find(part => [part.name, serviceName(part.name), sectionName(part.name),
+        ...(part.operations || [])].join(" ").toLowerCase().includes(query))?.name;
+    }
+    function resultLabel(parent, target) {
+      const title = consoleName(parent);
+      if (target === parent) return title;
+      const section = sectionName(target);
+      return section.startsWith(title + " ") ? section : title + " · " + section;
+    }
+    function serviceLabel(slug, title = serviceName(slug)) {
       const icon = state.doc?.services?.find((service) => service.name === slug)?.icon;
-      if (!icon) return [serviceName(slug)];
+      if (!icon) return [title];
       const image = svg("svg", { width: 24, height: 24, "aria-hidden": "true", focusable: "false" });
       image.append(svg("use", { href: icon }));
-      return [image, serviceName(slug)];
+      return [image, title];
     }
     const arnName = (arn) => String(arn || "").split(/[:/]/).pop();
     const badge = (text, kind) => h("span", { cls: "badge" + (kind ? " b-" + kind : ""), text });
@@ -661,7 +720,7 @@
           return { items: data.items || data.item || [], token: data.nextToken || data.position };
         }, "items", "token", ["name", "config"], (items) => items.map((item) => {
           const name = item.id || item.routeId || item.integrationId || item.stageName || item.path;
-          const href = suffix === "resources" ? null : resourceHref("apigateway", id + "/" + suffix + "/" + name);
+          const href = suffix === "resources" ? null : resourceHref(kind === "v2" ? "apigatewayv2" : "apigateway", id + "/" + suffix + "/" + name);
           const label = item.routeKey || item.stageName || item.path || name;
           const config = h("div", null, jsonDetails(item));
           const integration = item.integrationUri || item.uri;
@@ -685,6 +744,15 @@
       events: [
         () => paginatedPanel(t("eventBuses"), (token) => api("events", "ListEventBuses", { NextToken: token }),
           "EventBuses", "NextToken", ["name", "ARN"], (buses) => buses.map((bus) => [link(resourceHref("events", bus.Name), bus.Name), bus.Arn])), eventBusPage,
+      ],
+      schemas: [
+        () => paginatedPanel(t("schemaRegistries"), token => restRead("schemas", "/v1/registries" +
+          (token ? "?nextToken=" + enc(token) : "")), "Registries", "NextToken", ["name", "ARN"],
+          registries => registries.map(r => [link(resourceHref("schemas", r.RegistryName), r.RegistryName), r.RegistryArn])),
+        registry => paginatedPanel(t("eventSchemas"), token => restRead("schemas",
+          "/v1/registries/name/" + enc(registry) + "/schemas" + (token ? "?nextToken=" + enc(token) : "")),
+          "Schemas", "NextToken", ["name", "schemaVersions", "ARN"],
+          schemas => schemas.map(item => [item.SchemaName, fmtInt(item.VersionCount), item.SchemaArn])),
       ],
       scheduler: [
         () => paginatedPanel(t("schedules"), (token) => restRead("scheduler", "/schedules" + (token ? "?NextToken=" + enc(token) : "")),
@@ -726,8 +794,12 @@
             const data = await restRead("apigateway", "/restapis" + (token ? "?position=" + enc(token) : ""));
             return { items: data.item || [], position: data.position };
           }, "items", "position", ["name", "type"], (apis) => apis.map((api) => [link(resourceHref("apigateway", "rest/" + api.id), api.name || api.id), "REST"])),
+        ], apiGatewayPage,
+      ],
+      apigatewayv2: [
+        () => [
           paginatedPanel(t("httpApis"), (token) => restRead("apigateway", "/v2/apis" + (token ? "?nextToken=" + enc(token) : "")),
-            "items", "nextToken", ["name", "type"], (apis) => apis.map((api) => [link(resourceHref("apigateway", "v2/" + api.apiId), api.name || api.apiId), api.protocolType])),
+            "items", "nextToken", ["name", "type"], (apis) => apis.map((api) => [link(resourceHref("apigatewayv2", "v2/" + api.apiId), api.name || api.apiId), api.protocolType])),
         ], apiGatewayPage,
       ],
       cloudformation: [
@@ -890,8 +962,7 @@
       ],
     };
 
-    PAGES.apigatewayv2 = PAGES.apigateway;
-    PAGES["execute-api"] = PAGES.apigateway;
+    PAGES["execute-api"] = [() => [], apiGatewayPage];
 
     const GLOBAL_SERVICES = new Set(["iam", "sts", "route53", "cloudfront"]);
     const observedRecords = () => (state.activity?.records || []).filter((record) =>
@@ -926,9 +997,9 @@
         fmtMs(record.durationMs), h("code", { title: record.requestId + " · " + record.region + " · " + record.accountId, text: record.requestId.slice(0, 8) }),
       ])), ...(state.activity?.evicted ? [msg("evictedActivity", { n: fmtInt(state.activity.evicted) })] : []));
     }
-    function serviceDiagnostics() {
+    function serviceDiagnostics(open) {
       activityViewKey = "";
-      return h("details", { cls: "panel" }, h("summary", { text: t("serviceActivity") }),
+      return h("details", { cls: "panel", open }, h("summary", { text: t("serviceActivity") }),
         msg("serviceScope"), h("label", { cls: "check" }, h("input", { type: "checkbox", checked: state.errorsOnly,
           onchange: (e) => { state.errorsOnly = e.target.checked; renderActivity(); } }), t("errorsOnly")),
         h("div", { id: "service-activity" }));
@@ -1055,8 +1126,9 @@
       const reserved = RESERVED_PAGES.find((page) => page.name === parts[0]);
       const rest = reserved && parts.length > 1 ? decode(parts.slice(1).join("/")) : "";
       const selected = !reserved && parts[0] ? decodeURIComponent(parts[0]) : "";
-      const svc = selected === "dynamo" ? "dynamodb" : selected;
+      let svc = selected === "dynamo" ? "dynamodb" : selected;
       let id = svc && parts.length > 1 ? decodeURIComponent(parts.slice(1).join("/")) : "";
+      if (svc === "apigateway" && id.startsWith("v2/")) svc = "apigatewayv2";
       if (svc === "states" && id && !id.startsWith("arn:")) {
         const [machine, execution] = id.split("/executions/");
         id = `arn:aws:states:${state.region}:${state.identity.Account}:${execution ? "execution" : "stateMachine"}:${machine}${execution ? ":" + execution : ""}`;
@@ -1092,16 +1164,31 @@
         $("detail").replaceChildren(); document.title = "LocallyCloud";
         renderRows(); return;
       }
-      const crumbs = [[t("overview"), contextual(homePath())], [serviceName(svc), contextual(servicePath(svc))]];
+      if (state.doc?.services.some(item => item.disposition === "Native" && item.name === svc)) {
+        rememberVisit(svc);
+      } else if (!state.doc) {
+        pendingVisit = svc;
+      }
+      const group = members.get(svc);
+      const crumbs = [[t("overview"), contextual(homePath())]];
+      if (group) crumbs.push([consoleName(svc), contextual(servicePath(group[0]))]);
+      crumbs.push([group ? sectionName(svc) : serviceName(svc), contextual(servicePath(svc))]);
       if (id) crumbs.push([svc === "states" ? arnName(id) : id]);
       crumbs[crumbs.length - 1][1] = null;
       $("crumbs").firstElementChild.replaceChildren(...crumbs.map(([txt, href]) =>
         h("li", null, href ? link(href, txt) : h("span", { "aria-current": "page", text: txt }))));
       document.title = crumbs.at(-1)[0] + " · LocallyCloud";
       const page = PAGES[svc];
+      const activityMode = new URLSearchParams(location.search).get("activity");
+      state.errorsOnly = activityMode === "errors";
+      const showActivity = state.errorsOnly || activityMode === "recent" || svc === "execute-api";
+      const diagnostics = serviceDiagnostics(showActivity);
       $("detail").replaceChildren(
-        h("div", { cls: "phead" }, h("h2", { cls: "title", text: crumbs.at(-1)[0] }), h("button", { type: "button", cls: "link", text: t("refresh"), onclick: route })), h("p", { cls: "meta", id: "svcmeta" }),
-        ...[page ? (id ? page[1](id) : page[0]()) : msg("noExplorer")].flat(), serviceDiagnostics());
+        h("div", { cls: "phead" }, h("h2", { cls: "title", text: group && !id ? consoleName(svc) : crumbs.at(-1)[0] }), h("button", { type: "button", cls: "link", text: t("refresh"), onclick: route })),
+        ...(group ? [consoleSections(svc)] : []), h("p", { cls: "meta", id: "svcmeta" }),
+        ...(showActivity ? [diagnostics] : []),
+        ...[page ? (id ? page[1](id) : page[0]()) : msg("noExplorer")].flat(),
+        ...(showActivity ? [] : [diagnostics]));
       if (charts.length) { loadCharts(); every(60000, () => !document.hidden && loadCharts()); }
       renderSvcMeta(); renderActivity(); renderRows();
       window.scrollTo(0, 0);
@@ -1149,91 +1236,193 @@
       $("ago").textContent = secs < 60 ? rtf.format(-secs, "second") : rtf.format(-Math.round(secs / 60), "minute");
     }
 
-    function makeRow() {
-      const tr = document.createElement("tr");
-      tr.innerHTML = '<td class="svc"><a></a></td><td></td><td class="num"></td><td class="num"></td>';
-      return tr;
+    let pendingVisit = "";
+    const visited = () => [...new Set(store.get("visitedServices", "").split(",").filter(Boolean).map(parentService))];
+    function rememberVisit(key) {
+      const slug = parentService(key);
+      store.set("visitedServices", [slug, ...visited().filter(name => name !== slug)].slice(0, 12).join(","));
+    }
+
+    function renderShortcuts() {
+      const nav = $("svc-shortcuts");
+      const active = new Set((state.doc?.services || []).filter(s => s.disposition === "Native").map(s => s.name));
+      const names = [...favorites].filter(name => active.has(name));
+      const key = JSON.stringify([state.region, state.profile, state.lang, names]);
+      if (nav.dataset.key === key) return;
+      nav.dataset.key = key;
+      nav.hidden = !names.length;
+      nav.replaceChildren(...names.map(name => h("a", { href: contextual(servicePath(name)) }, serviceLabel(name, consoleName(name)))));
+    }
+
+    function updatePin(pin, key) {
+      const slug = parentService(key);
+      const favorite = favorites.has(slug);
+      pin.textContent = favorite ? "★" : "☆";
+      pin.setAttribute("aria-pressed", String(favorite));
+      pin.title = t("svcPin", { service: consoleName(slug) });
+      pin.setAttribute("aria-label", pin.title);
+    }
+
+    function servicePin(key) {
+      const slug = parentService(key);
+      const pin = h("button", { type: "button", cls: "svc-pin", onclick: () => {
+        if (favorites.has(slug)) favorites.delete(slug);
+        else favorites.add(slug);
+        store.set("favoriteServices", [...favorites].join(","));
+        updatePin(pin, slug);
+        renderShortcuts();
+        renderRows();
+      } });
+      updatePin(pin, slug);
+      return pin;
+    }
+
+    function makeRow(slug) {
+      return h("tr", null, h("td", { cls: "svc" }, servicePin(slug), h("a")),
+        h("td"), h("td", { cls: "svc-last" }), h("td", { cls: "num" }), h("td", { cls: "num" }));
+    }
+
+    function serviceOrder(a, b) {
+      const byName = () => serviceName(a.name).localeCompare(serviceName(b.name));
+      if (state.sort === "name") return byName();
+      if (state.sort === "requests") return b.requests - a.requests || byName();
+      if (state.sort === "errors") return b.errors - a.errors || byName();
+      return b.errors - a.errors || (b.requests - b.polls) - (a.requests - a.polls) ||
+        b.requests - a.requests || Number(b.resources) - Number(a.resources) || byName();
     }
 
     function renderRows() {
-      const counts = new Map();
-      for (const record of observedRecords()) {
-        const count = counts.get(record.service) || { requests: 0, errors: 0 };
-        count.requests++; if (hasError(record)) count.errors++;
-        counts.set(record.service, count);
-      }
-      const inventory = state.inventory && state.identity && state.inventory.accountId === state.identity.Account ? state.inventory.services : {};
-      const active = (name) => inventory?.[name]?.global || inventory?.[name]?.regions?.includes(state.region);
-      const services = (state.doc?.services ?? []).filter((service) => service.disposition === "Native").map((service) => ({ ...service, ...(counts.get(service.name) || { requests: 0, errors: 0 }) }));
-      $("service-count").textContent = state.doc ? t("serviceCount", {
-        active: fmtInt(services.filter((s) => active(s.name)).length), total: fmtInt(services.length),
-      }) : "";
-      const q = state.query.trim().toLowerCase();
-      const matched = services.filter((s) => !q || (s.name + " " + serviceName(s.name)).toLowerCase().includes(q));
-      const visible = matched.filter((s) => !state.hideIdle || active(s.name));
-      visible.sort((a, b) =>
-        state.sort === "requests" && b.requests !== a.requests
-          ? (b.requests ?? 0) - (a.requests ?? 0)
-          : serviceName(a.name).localeCompare(serviceName(b.name)));
-
-      const tbody = $("rows");
-      const seen = new Set();
-      for (const s of visible) {
-        let tr = rowsByName.get(s.name);
-        if (!tr) { tr = makeRow(); rowsByName.set(s.name, tr); }
-        const [name, status, reqs, errors] = tr.children;
-        if (name.firstChild.dataset.icon !== (s.icon || "")) {
-          name.firstChild.replaceChildren(...serviceLabel(s.name));
-          name.firstChild.dataset.icon = s.icon || "";
+      if ($("ov").hidden) return;
+      const native = (state.doc?.services || []).filter(s => s.disposition === "Native");
+      const inventory = state.inventory?.accountId === state.identity?.Account ? state.inventory?.services : null;
+      const records = observedRecords();
+      const services = new Map(native.map(({ name, icon }) => {
+        const item = inventory?.[name];
+        return [name, { name, icon, requests: 0, errors: 0, polls: 0, operations: new Set(),
+          resources: !!(item?.global || item?.regions?.includes(state.region)) }];
+      }));
+      let polls = 0;
+      for (const record of records) {
+        const s = services.get(record.service);
+        if (!s) continue;
+        s.last ??= record;
+        s.operations.add(record.operation);
+        s.requests++;
+        if (hasError(record)) {
+          s.errors++;
+          s.failure ??= record;
         }
-        name.firstChild.href = contextual(servicePath(s.name));
-        reqs.textContent = state.activityError ? "–" : fmtInt(s.requests);
-        errors.textContent = state.activityError ? "–" : fmtInt(s.errors);
-        errors.className = "num " + (!state.activityError && s.errors ? "b-bad" : "dim");
-        status.replaceChildren(state.activityError ? badge(t("activityUnavailableShort"), "")
-          : badge(t(s.errors ? "recentErrors" : s.requests ? "noErrors" : "noActivity"), s.errors ? "bad" : s.requests ? "ok" : ""));
-        tr.classList.toggle("idle", !active(s.name));
-        tbody.appendChild(tr); // moves existing node into sorted position
-        seen.add(s.name);
+        if (s.name === "sqs" && record.operation === "ReceiveMessage") {
+          s.polls++;
+          polls++;
+        }
       }
+      const catalog = state.view === "catalog";
+      const all = catalog ? catalogEntries([...services.values()]) : [...services.values()];
+      const recent = visited();
+      const category = $("svc-category").value;
+      const filters = {
+        visited: s => recent.includes(parentService(s.name)),
+        all: () => true, resources: s => s.resources, traffic: s => s.requests > 0,
+        errors: s => s.errors > 0, favorites: s => favorites.has(parentService(s.name)),
+      };
+      const unavailable = { resources: !inventory, traffic: !state.activity, errors: !state.activity };
+      const selected = unavailable[state.serviceFilter] ? "all" : state.serviceFilter;
+      for (const button of $("svc-filters").children) {
+        const key = button.dataset.filter;
+        const count = all.filter(filters[key]).length;
+        button.disabled = !state.doc || unavailable[key] === true;
+        button.firstChild.textContent = button.disabled ? "–" : fmtInt(count);
+        button.setAttribute("aria-pressed", String(!category && selected === key));
+        button.classList.toggle("has-errors", key === "errors" && count > 0);
+      }
+      const q = state.query.trim().toLowerCase();
+      $("ov").classList.toggle("catalog", catalog);
+      for (const button of $("svc-mode").children) {
+        button.setAttribute("aria-pressed", String(state.view === button.dataset.mode));
+      }
+      for (const button of document.querySelectorAll("#svc-groups button")) {
+        button.setAttribute("aria-pressed", String(category === button.dataset.category));
+      }
+      const current = serviceFilterButtons.find(button => button.dataset.filter === selected);
+      $("svc-heading").textContent = category ? t(category) : current.lastElementChild.textContent;
+      const visible = all.filter(s => filters[selected](s) &&
+        (!category || (categories.get(s.name) || "quickOther") === category) &&
+        (catalog ? searchTarget(s, q) : !q || [s.name, serviceName(s.name), ...s.operations].join(" ").toLowerCase().includes(q)));
+      if (selected === "visited") visible.sort((a, b) => recent.indexOf(parentService(a.name)) - recent.indexOf(parentService(b.name)));
+      else if (catalog) visible.sort((a, b) => consoleName(a.name).localeCompare(consoleName(b.name), state.lang));
+      else visible.sort(serviceOrder);
+      $("sort").disabled = selected === "visited";
+      const summary = state.doc ? t(catalog ? "svcResult" : "svcApiResult", { n: fmtInt(visible.length), total: fmtInt(all.length) }) : t("loading");
+      if ($("service-count").textContent !== summary) $("service-count").textContent = summary;
+      $("svc-reset").hidden = !q && !category && state.serviceFilter === "all";
+      $("svc-sample").textContent = state.activityError || (state.activity ?
+        [t("svcWindow", { n: fmtInt(records.length) }), polls ? t("svcPoll", { n: fmtInt(polls) }) : ""].join(" ") : "");
+      $("sort").title = state.sort === "priority" ? t("svcPriorityHint") : "";
+      const tbody = $("rows");
+      const seen = new Set(visible.map(s => s.name));
       for (const [name, tr] of rowsByName) {
         if (!seen.has(name)) { tr.remove(); rowsByName.delete(name); }
       }
-
-      const more = $("more");
-      const hidden = matched.length - visible.length;
-      const cell = more.firstElementChild;
-      cell.textContent = "";
-      if (!state.doc) {
-        more.hidden = true;
-      } else if (hidden > 0) {
-        more.hidden = false;
-        cell.append(t("idleHidden", { n: hidden }) + " · ");
-        const btn = document.createElement("button");
-        btn.className = "link";
-        btn.type = "button";
-        btn.textContent = t("show");
-        btn.onclick = () => setHideIdle(false);
-        cell.append(btn);
-      } else if (visible.length === 0) {
-        more.hidden = false;
-        cell.textContent = t("noMatch");
-      } else {
-        more.hidden = true;
+      let index = 0;
+      for (const s of visible) {
+        let tr = rowsByName.get(s.name);
+        if (!tr) { tr = makeRow(s.name); rowsByName.set(s.name, tr); }
+        const [name, resources, last, reqs, errors] = tr.children;
+        const [pin, anchor] = name.children;
+        updatePin(pin, s.name);
+        const target = catalog ? searchTarget(s, q) : s.name;
+        const display = catalog ? resultLabel(s.name, target) : serviceName(s.name);
+        if (anchor.dataset.icon !== (s.icon || "") || anchor.textContent !== display) {
+          anchor.replaceChildren(...serviceLabel(s.name, display));
+          anchor.dataset.icon = s.icon || "";
+        }
+        anchor.href = contextual(servicePath(target));
+        resources.textContent = !inventory ? "–" : t(s.resources ? "svcPresent" : "svcNone");
+        resources.className = s.resources ? "svc-present" : "dim";
+        tr.classList.toggle("idle", !s.resources && !s.requests);
+        const activityKey = [state.lang, anchor.href, !!state.activity, s.last?.requestId, s.last?.completedAt,
+          s.requests, s.errors, s.polls, s.failure?.requestId].join("|");
+        if (tr.dataset.activity !== activityKey) {
+          tr.dataset.activity = activityKey;
+          last.replaceChildren();
+          if (s.last) {
+            const activity = link(contextual(servicePath(s.name) + "?activity=recent"), s.last.operation);
+            activity.title = t("svcOpen", { service: serviceName(s.name) });
+            const time = fmtClock(s.last.completedAt);
+            last.append(activity, h("small", { text: s.polls === s.requests ? t("svcOnlyPoll") + " · " + time : time }));
+          } else {
+            last.append(h("span", { cls: "dim", text: t(state.activity ? "svcEmpty" : "activityUnavailableShort") }));
+          }
+          reqs.textContent = state.activity ? fmtInt(s.requests) : "–";
+          errors.textContent = state.activity ? "0" : "–";
+          if (s.errors) {
+            const failure = link(contextual(servicePath(s.name) + "?activity=errors"), fmtInt(s.errors));
+            failure.className = "b-bad";
+            failure.title = s.failure.errorCode || "HTTP " + s.failure.httpStatus;
+            failure.setAttribute("aria-label", t("svcErrorOpen", { service: serviceName(s.name) }) + " · " + fmtInt(s.errors));
+            errors.replaceChildren(failure);
+          }
+          reqs.dataset.label = t("requests");
+          errors.dataset.label = t("errors");
+          resources.dataset.label = t("resources");
+        }
+        if (tbody.children[index] !== tr) tbody.insertBefore(tr, tbody.children[index] || null);
+        index++;
       }
-    }
-
-    function setHideIdle(v) {
-      state.hideIdle = v;
-      $("hideIdle").checked = v;
-      store.set("activeServicesOnly", v ? "1" : "0");
-      renderRows();
+      $("more").hidden = !state.doc || visible.length > 0;
+      const empty = { favorites: "svcNoFavorites", visited: "svcFirstVisit" };
+      $("more").firstElementChild.textContent = t(!all.some(filters[selected]) && empty[selected] || "noMatch");
     }
 
     let timer = null;
     async function poll() {
       try {
         state.doc = await call(STATUS_URL);
+        if (pendingVisit) {
+          if (state.doc.services.some(item => item.disposition === "Native" && item.name === pendingVisit)) rememberVisit(pendingVisit);
+          pendingVisit = "";
+        }
         if (state.identity) await Promise.all([refreshRegions(), refreshActivity()]);
         state.lastOk = Date.now();
         state.health = state.doc.ready ? "ready" : "starting";
@@ -1250,10 +1439,18 @@
     function stop() { clearInterval(timer); timer = null; }
 
     const groups = {
-      quickCompute: "amplify amplifygen3 apigateway apigatewayv2 cloudfront ec2 ecr ecs elasticloadbalancing execute-api lambda route53",
-      quickData: "athena dynamodb firehose glue kinesis rds rds-data s3 streams.dynamodb",
-      quickEvents: "events pipes scheduler schemas ses sns sqs states",
-      quickOps: "acm arc-region-switch bcm-pricing-calculator ce cloudformation cloudtrail cognito-idp iam kms logs monitoring organizations ram route53-recovery-cluster route53-recovery-control-config secretsmanager ssm sts wafv2 xray",
+      quickCompute: "ec2 lambda",
+      quickStorage: "s3",
+      quickData: "dynamodb rds rds-data streams.dynamodb",
+      quickNetworking: "arc-region-switch cloudfront elasticloadbalancing route53 route53-recovery-cluster route53-recovery-control-config",
+      quickEvents: "apigateway apigatewayv2 execute-api events pipes scheduler schemas sns sqs states",
+      quickContainers: "ecr ecs",
+      quickAnalytics: "athena firehose glue kinesis",
+      quickSecurity: "acm cognito-idp iam kms ram secretsmanager sts wafv2",
+      quickOps: "cloudformation cloudtrail logs monitoring organizations ssm xray",
+      quickCost: "bcm-pricing-calculator ce",
+      quickFront: "amplify amplifygen3",
+      quickMail: "ses",
       quickOther: "",
     };
     const categories = new Map(Object.entries(groups).flatMap(([key, names]) => names.split(" ").map(name => [name, key])));
@@ -1261,13 +1458,18 @@
     const filter = $("quick-search");
     function findServices() {
       const q = filter.value.trim().toLowerCase();
-      const list = (state.doc?.services || []).filter(s => s.disposition === "Native" &&
-        (s.name + " " + serviceName(s.name)).toLowerCase().includes(q));
+      const list = catalogEntries((state.doc?.services || []).filter(s => s.disposition === "Native"))
+        .filter(s => searchTarget(s, q));
       const results = $("quick-results");
       results.replaceChildren();
       for (const category of Object.keys(groups)) {
         const links = list.filter(s => (categories.get(s.name) || "quickOther") === category)
-          .map(s => h("a", { href: contextual(servicePath(s.name)), onclick: () => picker.close() }, serviceLabel(s.name)));
+          .map(s => {
+            const target = searchTarget(s, q);
+            const title = resultLabel(s.name, target);
+            return h("div", { cls: "quick-entry" }, servicePin(s.name),
+              h("a", { href: contextual(servicePath(target)), onclick: () => picker.close() }, serviceLabel(s.name, title)));
+          });
         if (links.length) results.append(h("h3", { text: t(category) }), ...links);
       }
       if (!list.length) results.append(msg("quickEmpty"));
@@ -1292,22 +1494,64 @@
         else openServices();
       }
     });
-    for (const [index, key] of ["status", "requests", "apiErrors"].entries()) {
+    const favorites = new Set(store.get("favoriteServices", "").split(",").filter(Boolean).map(parentService));
+    const serviceFilterButtons = [...$("svc-filters").children];
+    const categorySelect = $("svc-category");
+    state.view = store.get("serviceView", "catalog") === "diagnostics" ? "diagnostics" : "catalog";
+    function changeView(mode) {
+      state.view = mode;
+      store.set("serviceView", mode);
+      renderRows();
+    }
+    for (const button of $("svc-mode").children) button.onclick = () => changeView(button.dataset.mode);
+    function selectServices(key, category = "") {
+      state.serviceFilter = key;
+      store.set("serviceFilter", key);
+      store.set("serviceCategory", category);
+      store.set("serviceQuery", "");
+      categorySelect.value = category;
+      $("search").value = state.query = "";
+      if (key === "traffic" || key === "errors") state.view = "diagnostics";
+      else state.view = store.get("serviceView", "catalog");
+      renderRows();
+    }
+    for (const button of serviceFilterButtons) {
+      button.onclick = () => selectServices(button.dataset.filter);
+    }
+    for (const key of Object.keys(groups)) {
+      if (!groups[key]) continue;
+      categorySelect.append(h("option", { value: key, "data-i18n": key, text: t(key) }));
+      $("svc-groups").append(h("button", { type: "button", "data-category": key, "data-i18n": key, text: t(key),
+        onclick: () => selectServices("all", key) }));
+    }
+    const preferredFilter = store.get("serviceFilter", "all");
+    if (serviceFilterButtons.some(button => button.dataset.filter === preferredFilter)) state.serviceFilter = preferredFilter;
+    categorySelect.value = store.get("serviceCategory", "");
+    if (categorySelect.selectedIndex < 0) categorySelect.value = "";
+    if (categorySelect.value) state.serviceFilter = "all";
+    if (["traffic", "errors"].includes(state.serviceFilter)) state.view = "diagnostics";
+    categorySelect.onchange = () => selectServices("all", categorySelect.value);
+    $("svc-reset").onclick = () => {
+      selectServices("all");
+      $("search").focus();
+    };
+    document.addEventListener("click", event => {
+      if (!$("service-columns").contains(event.target)) $("service-columns").open = false;
+    });
+    for (const [index, key] of ["resources", "svcRecent", "requests", "apiErrors"].entries()) {
       const pref = "hideColumn." + key;
       const box = h("input", { type: "checkbox", checked: store.get(pref, "0") !== "1" });
       const apply = () => $("ov").classList.toggle("hide-col-" + (index + 2), !box.checked);
       box.onchange = () => { apply(); store.set(pref, box.checked ? "0" : "1"); };
-      $("service-columns").append(h("label", null, box, h("span", { "data-i18n": key, text: t(key) })));
+      $("service-columns").lastElementChild.append(h("label", null, box, h("span", { "data-i18n": key, text: t(key) })));
       apply();
     }
     $("session-cost").ontoggle = () => { if ($("session-cost").open) renderBilling(); };
     $("lang").onchange = (e) => { state.lang = e.target.value; store.set("lang", state.lang); applyLanguage(); route(); };
     $("sort").value = state.sort;
     $("sort").onchange = (e) => { state.sort = e.target.value; store.set("serviceSort", state.sort); renderRows(); };
-    $("hideIdle").checked = state.hideIdle;
-    $("hideIdle").onchange = (e) => setHideIdle(e.target.checked);
     $("search").value = state.query = store.get("serviceQuery", "");
-    $("search").oninput = (e) => { state.query = e.target.value; store.set("serviceQuery", state.query); renderRows(); renderActivity(); };
+    $("search").oninput = (e) => { state.query = e.target.value; store.set("serviceQuery", state.query); renderRows(); };
     document.addEventListener("visibilitychange", () => (document.hidden ? stop() : start()));
     document.addEventListener("click", (e) => {
       const a = e.target.closest("a");

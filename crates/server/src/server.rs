@@ -659,7 +659,7 @@ async fn explorer_read_handler(
                 bytes::Bytes::from(body),
             )
         }
-        "apigateway" | "scheduler" | "pipes" => {
+        "apigateway" | "scheduler" | "pipes" | "schemas" => {
             let uri = match rest_read(&read.service, read.path.as_deref().unwrap_or("")) {
                 Ok(uri) => uri,
                 Err(message) => return dashboard_error(message, 400),

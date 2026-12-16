@@ -311,7 +311,18 @@ pub(crate) fn rest_read(service: &str, path: &str) -> Result<http::Uri, &'static
                 ["schedules" | "schedule-groups"] | ["schedules" | "schedule-groups", _]
             )
             | ("pipes", ["v1", "pipes"] | ["v1", "pipes", _])
+            | ("schemas", ["v1", "registries"])
+            | ("schemas", ["v1", "registries", "name", _, "schemas"])
     );
+    if service == "schemas"
+        && parts.get(3).is_some_and(|name| {
+            !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+    {
+        return Err("invalid registry name");
+    }
     if !allowed {
         return Err("unsupported dashboard REST read");
     }
@@ -326,6 +337,7 @@ pub(crate) fn rest_read(service: &str, path: &str) -> Result<http::Uri, &'static
             "apigateway" => matches!(key, "position" | "limit" | "nextToken" | "maxResults"),
             "scheduler" => matches!(key, "NextToken" | "MaxResults" | "GroupName" | "groupName"),
             "pipes" => matches!(key, "NextToken" | "Limit"),
+            "schemas" => key == "nextToken",
             _ => false,
         };
         if !valid {
@@ -384,6 +396,15 @@ mod tests {
         assert!(rest_read("apigateway", "/apikeys?includeValues=true").is_err());
         assert!(rest_read("apigateway", "/restapis/id/stage/_user_request_/path").is_err());
         assert!(rest_read("pipes", "/v1/pipes/orders/start").is_err());
+        assert!(rest_read("schemas", "/v1/registries").is_ok());
+        assert!(rest_read(
+            "schemas",
+            "/v1/registries/name/aws.events/schemas?nextToken=2"
+        )
+        .is_ok());
+        assert!(rest_read("schemas", "/v1/registries/name/a%2Fb/schemas").is_err());
+        assert!(rest_read("schemas", "/v1/registries/name/orders/schemas/name/test").is_err());
+        assert!(rest_read("schemas", "/v1/registries?other=1").is_err());
         assert!(rest_read("apigateway", "http://example.com/v2/apis").is_err());
         let ini =
             parse_ini("[profile dev]\nregion = us-west-2\nendpoint_url=http://localhost:4566\n");
