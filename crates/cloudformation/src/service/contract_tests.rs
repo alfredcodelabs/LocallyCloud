@@ -97,28 +97,25 @@ impl Fixture {
     async fn terminal_named(&self, name: &str) -> Stack {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let stack = self
-                    .handler
-                    .store
-                    .get(ACCOUNT, REGION, name)
-                    .or_else(|| {
-                        self.handler
-                            .store
-                            .list_with_deleted(ACCOUNT, REGION)
-                            .into_iter()
-                            .find(|stack| stack.stack_name == name)
-                    })
-                    .unwrap();
-                if !stack.status.is_in_progress()
-                    && self.handler.store.operation(ACCOUNT, REGION, name).is_ok()
-                {
+                let stack = self.handler.store.get(ACCOUNT, REGION, name).or_else(|| {
+                    self.handler
+                        .store
+                        .list_with_deleted(ACCOUNT, REGION)
+                        .into_iter()
+                        .find(|stack| stack.stack_name == name)
+                });
+                // The stack can briefly be absent while it moves into the deletion archive.
+                if let Some(stack) = stack.filter(|stack| {
+                    !stack.status.is_in_progress()
+                        && self.handler.store.operation(ACCOUNT, REGION, name).is_ok()
+                }) {
                     return stack;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap()
+        .unwrap_or_else(|_| panic!("stack {name} did not reach a terminal state"))
     }
     async fn queue_visibility(&self, url: &str) -> String {
         let headers = [(
