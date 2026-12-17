@@ -190,7 +190,7 @@ impl DeliveryStream {
     }
 
     pub(super) fn retry_remaining(&self, now: Instant) -> Option<Duration> {
-        let retention = if self.is_direct_s3() {
+        let retention = if self.is_direct_s3() || self.destination.s3_partitioning.is_some() {
             DIRECT_S3_RETENTION
         } else {
             Duration::from_secs(u64::from(self.iceberg_policy()?.retry_seconds))

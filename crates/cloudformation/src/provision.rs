@@ -34,6 +34,7 @@ mod ecs_alb;
 mod ecs_sg;
 pub(crate) use ecs_alb::validate_ecs_alb_property_names;
 mod dynamodb_multi_account;
+mod event_bus_policy;
 mod event_invoke_config;
 mod firehose;
 mod global_endpoints;
@@ -121,6 +122,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::SNS::Subscription",
     "AWS::Events::Endpoint",
     "AWS::Events::EventBus",
+    event_bus_policy::RESOURCE_TYPE,
     "AWS::Events::Rule",
     "AWS::Pipes::Pipe",
     "AWS::Scheduler::Schedule",
@@ -350,6 +352,7 @@ impl Provisioner {
             "AWS::SNS::TopicPolicy" => self.sns_topic_policy(logical_id, properties, None).await,
             "AWS::SNS::Subscription" => self.sns_subscription(logical_id, properties).await,
             "AWS::Events::EventBus" => self.events_event_bus(logical_id, properties).await,
+            event_bus_policy::RESOURCE_TYPE => self.event_bus_policy(logical_id, properties).await,
             "AWS::Events::Rule" => self.events_rule(logical_id, stack_name, properties).await,
             "AWS::Pipes::Pipe" => self.pipes_pipe(logical_id, stack_name, properties).await,
             "AWS::Scheduler::Schedule" => {
@@ -750,6 +753,7 @@ impl Provisioner {
                 self.update_events_event_bus(logical_id, current, previous_properties, properties)
                     .await
             }
+            event_bus_policy::RESOURCE_TYPE => self.event_bus_policy(logical_id, properties).await,
             "AWS::Events::Rule" => {
                 self.update_events_rule(
                     logical_id,
@@ -1155,6 +1159,7 @@ impl Provisioner {
             "AWS::SNS::Topic" => self.delete_sns_topic(physical_id).await,
             "AWS::SNS::Subscription" => self.delete_sns_subscription(physical_id).await,
             "AWS::Events::EventBus" => self.delete_events_event_bus(physical_id).await,
+            event_bus_policy::RESOURCE_TYPE => self.delete_event_bus_policy(physical_id).await,
             "AWS::Events::Rule" => self.delete_events_rule(physical_id, properties).await,
             "AWS::Pipes::Pipe" => self.delete_pipes_pipe(physical_id).await,
             "AWS::Scheduler::Schedule" => {

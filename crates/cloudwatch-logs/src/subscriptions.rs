@@ -58,15 +58,18 @@ pub(crate) async fn put(
             "distribution must be ByLogStream or Random".into(),
         ));
     }
-    let destination = Destination::parse(&request.destination_arn, request.role_arn, &scope)?;
+    let mut destination = Destination::parse(&request.destination_arn, request.role_arn, &scope)?;
     let pattern = Arc::new(FilterPattern::compile(Some(&request.filter_pattern))?);
 
-    match &destination {
+    match &mut destination {
         Destination::Lambda(function_name) => {
             validate_lambda(registry, &scope, &request.log_group_name, function_name).await?;
         }
         Destination::Stream(stream) => {
             stream.validate(registry, &scope, &request.log_group_name, operator)?;
+        }
+        Destination::Logical(reference) => {
+            crate::destinations::authorize_subscription(store, registry, reference, operator)?;
         }
     }
     store.put_subscription_filter(

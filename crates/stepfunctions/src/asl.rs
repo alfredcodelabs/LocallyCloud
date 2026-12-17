@@ -19,6 +19,64 @@ pub struct StateMachine {
     pub definition: Value,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DiagnosticCode {
+    SchemaValidationFailed,
+    UnreachableState { state: String, root: bool },
+}
+
+impl DiagnosticCode {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::SchemaValidationFailed => "SCHEMA_VALIDATION_FAILED",
+            Self::UnreachableState { .. } => "MISSING_TRANSITION_TARGET",
+        }
+    }
+}
+
+pub(crate) struct Diagnostic {
+    code: DiagnosticCode,
+    message: String,
+}
+
+impl Diagnostic {
+    pub(crate) fn into_response(self) -> Value {
+        let mut response = serde_json::json!({
+            "severity": "ERROR",
+            "code": self.code.as_str(),
+            "message": self.message,
+        });
+        if let DiagnosticCode::UnreachableState { state, root: true } = self.code {
+            response["message"] = serde_json::json!(format!("State \"{state}\" is not reachable."));
+            let escaped = state.replace('~', "~0").replace('/', "~1");
+            response["location"] = serde_json::json!(format!("/States/{escaped}"));
+        }
+        response
+    }
+}
+
+#[derive(Default)]
+struct Diagnostics(Vec<Diagnostic>);
+
+impl Diagnostics {
+    fn push(&mut self, message: String) {
+        self.0.push(Diagnostic {
+            code: DiagnosticCode::SchemaValidationFailed,
+            message,
+        });
+    }
+
+    fn unreachable_state(&mut self, scope: &str, state: &str) {
+        self.0.push(Diagnostic {
+            code: DiagnosticCode::UnreachableState {
+                state: state.into(),
+                root: scope == "definition",
+            },
+            message: format!("{scope} state '{state}' is unreachable from StartAt"),
+        });
+    }
+}
+
 const VALID_TYPES: &[&str] = &[
     "Pass", "Task", "Choice", "Wait", "Succeed", "Fail", "Parallel", "Map",
 ];
@@ -48,8 +106,8 @@ impl StateMachine {
 
     pub fn parse_for_type(definition: &str, machine_type: Option<&str>) -> Result<Self, SfnError> {
         let diagnostics = Self::diagnostics(definition, machine_type);
-        if let Some(message) = diagnostics.first() {
-            return Err(SfnError::InvalidDefinition(message.clone()));
+        if let Some(diagnostic) = diagnostics.into_iter().next() {
+            return Err(SfnError::InvalidDefinition(diagnostic.message));
         }
         let value: Value = serde_json::from_str(definition).map_err(|error| {
             SfnError::InvalidDefinition(format!("definition is not valid JSON: {error}"))
@@ -57,23 +115,28 @@ impl StateMachine {
         Self::from_validated_value(value)
     }
 
-    pub fn diagnostics(definition: &str, machine_type: Option<&str>) -> Vec<String> {
+    pub(crate) fn diagnostics(definition: &str, machine_type: Option<&str>) -> Vec<Diagnostic> {
+        let mut diagnostics = Diagnostics::default();
         if definition.len() > MAX_DEFINITION_BYTES {
-            return vec![format!(
+            diagnostics.push(format!(
                 "definition exceeds the {MAX_DEFINITION_BYTES}-byte limit"
-            )];
+            ));
+            return diagnostics.0;
         }
         let value: Value = match serde_json::from_str(definition) {
             Ok(value) => value,
-            Err(error) => return vec![format!("definition is not valid JSON: {error}")],
+            Err(error) => {
+                diagnostics.push(format!("definition is not valid JSON: {error}"));
+                return diagnostics.0;
+            }
         };
         validate_definition(&value, machine_type)
     }
 
     pub fn from_value(value: Value) -> Result<Self, SfnError> {
         let diagnostics = validate_definition(&value, None);
-        if let Some(message) = diagnostics.first() {
-            return Err(SfnError::InvalidDefinition(message.clone()));
+        if let Some(diagnostic) = diagnostics.into_iter().next() {
+            return Err(SfnError::InvalidDefinition(diagnostic.message));
         }
         Self::from_validated_value(value)
     }
@@ -128,7 +191,7 @@ pub fn validate_single_state(state: &Value) -> Vec<String> {
         .get("QueryLanguage")
         .and_then(Value::as_str)
         .unwrap_or("JSONPath");
-    let mut errors = Vec::new();
+    let mut errors = Diagnostics::default();
     validate_scope(
         &states,
         Some("TestState"),
@@ -139,12 +202,17 @@ pub fn validate_single_state(state: &Value) -> Vec<String> {
         &mut errors,
     );
     errors
+        .0
+        .into_iter()
+        .map(|diagnostic| diagnostic.message)
+        .collect()
 }
 
-fn validate_definition(value: &Value, machine_type: Option<&str>) -> Vec<String> {
-    let mut errors = Vec::new();
+fn validate_definition(value: &Value, machine_type: Option<&str>) -> Vec<Diagnostic> {
+    let mut errors = Diagnostics::default();
     let Some(object) = value.as_object() else {
-        return vec!["definition must be a JSON object".into()];
+        errors.push("definition must be a JSON object".into());
+        return errors.0;
     };
     let default_ql =
         validate_query_language(object.get("QueryLanguage"), "definition", &mut errors)
@@ -179,7 +247,7 @@ fn validate_definition(value: &Value, machine_type: Option<&str>) -> Vec<String>
     }
     let Some(states) = object.get("States").and_then(Value::as_object) else {
         errors.push("missing States".into());
-        return errors;
+        return errors.0;
     };
     if states.is_empty() {
         errors.push("States must not be empty".into());
@@ -198,7 +266,7 @@ fn validate_definition(value: &Value, machine_type: Option<&str>) -> Vec<String>
         "definition",
         &mut errors,
     );
-    errors
+    errors.0
 }
 
 fn validate_scope(
@@ -208,7 +276,7 @@ fn validate_scope(
     machine_type: Option<&str>,
     depth: usize,
     scope: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     if depth > MAX_NESTING_DEPTH {
         errors.push(format!(
@@ -252,7 +320,7 @@ fn validate_scope(
 fn validate_query_language<'a>(
     value: Option<&'a Value>,
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) -> Option<&'a str> {
     match value {
         None => None,
@@ -270,7 +338,7 @@ fn validate_language_fields(
     state: &Map<String, Value>,
     query_language: &str,
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     let forbidden = if query_language == "JSONata" {
         JSONPATH_FIELDS
@@ -301,7 +369,7 @@ fn validate_transition(
     state_type: &str,
     states: &Map<String, Value>,
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     let has_next = state.contains_key("Next");
     let has_end = state.contains_key("End");
@@ -341,7 +409,7 @@ fn validate_state_fields(
     machine_type: Option<&str>,
     depth: usize,
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     match state_type {
         "Task" => {
@@ -536,7 +604,7 @@ fn validate_nested_machine(
     machine_type: Option<&str>,
     depth: usize,
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     let Some(object) = value.as_object() else {
         errors.push(format!("{label} must be an object"));
@@ -573,7 +641,7 @@ fn validate_choice(
     states: &Map<String, Value>,
     query_language: &str,
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     match state.get("Choices").and_then(Value::as_array) {
         Some(choices) if !choices.is_empty() => {
@@ -613,7 +681,7 @@ fn validate_retry_and_catch(
     state_type: &str,
     states: &Map<String, Value>,
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     if (state.contains_key("Retry") || state.contains_key("Catch"))
         && !matches!(state_type, "Task" | "Parallel" | "Map")
@@ -693,7 +761,7 @@ fn validate_reference(
     value: Option<&Value>,
     states: &Map<String, Value>,
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     match value.and_then(Value::as_str) {
         Some(next) if states.contains_key(next) => {}
@@ -706,7 +774,7 @@ fn validate_mutually_exclusive(
     state: &Map<String, Value>,
     pairs: &[(&str, &str)],
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     for (left, right) in pairs {
         if state.contains_key(*left) && state.contains_key(*right) {
@@ -719,7 +787,7 @@ fn validate_positive_integer_fields(
     state: &Map<String, Value>,
     fields: &[&str],
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     for field in fields {
         if let Some(value) = state.get(*field) {
@@ -734,7 +802,7 @@ fn validate_non_negative_number_fields(
     state: &Map<String, Value>,
     fields: &[&str],
     label: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     for field in fields {
         if let Some(value) = state.get(*field) {
@@ -749,7 +817,7 @@ fn validate_reachability(
     states: &Map<String, Value>,
     start_at: Option<&str>,
     scope: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Diagnostics,
 ) {
     let Some(start) = start_at.filter(|start| states.contains_key(*start)) else {
         return;
@@ -777,9 +845,7 @@ fn validate_reachability(
         }
     }
     for name in states.keys().filter(|name| !reachable.contains(*name)) {
-        errors.push(format!(
-            "{scope} state '{name}' is unreachable from StartAt"
-        ));
+        errors.unreachable_state(scope, name);
     }
     if !has_terminal {
         errors.push(format!("{scope} has no reachable terminal state"));
@@ -817,6 +883,14 @@ mod tests {
         assert_eq!(fixture["response"]["result"], "FAIL");
         assert_eq!(fixture["response"]["diagnostics"][0]["severity"], "ERROR");
         let mut definition = fixture["definition"].clone();
+        let diagnostics: Vec<_> = super::StateMachine::diagnostics(&definition.to_string(), None)
+            .into_iter()
+            .map(super::Diagnostic::into_response)
+            .collect();
+        assert_eq!(
+            serde_json::json!(diagnostics),
+            fixture["response"]["diagnostics"]
+        );
         let error = super::StateMachine::parse(&definition.to_string()).unwrap_err();
         assert!(error.to_string().contains("unreachable"));
         definition["States"]

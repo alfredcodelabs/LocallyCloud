@@ -4,6 +4,7 @@ mod config;
 pub use config::LogsConfig;
 
 mod clock;
+mod destinations;
 mod emf;
 mod error;
 mod events;

@@ -833,8 +833,11 @@ impl FirehoseHandler {
         if let Some(prefix) = &stream.destination.s3_error_output_prefix {
             extended_s3["ErrorOutputPrefix"] = json!(prefix);
         }
-        if stream.destination.s3_partitioning.is_some() {
-            extended_s3["DynamicPartitioningConfiguration"] = json!({"Enabled": true});
+        if let Some(partitioning) = &stream.destination.s3_partitioning {
+            extended_s3["DynamicPartitioningConfiguration"] = json!({
+                "Enabled": true,
+                "RetryOptions": {"DurationInSeconds": partitioning.retry_seconds}
+            });
         }
         if let Some(processing) = routing::s3_processing_description(
             stream
@@ -2008,6 +2011,9 @@ impl Inner {
                     records: records.len(),
                     bytes: records.iter().map(Vec::len).sum(),
                 });
+                let legacy_kinesis_s3 = stream.source.is_some()
+                    && stream.iceberg_policy().is_none()
+                    && destination.s3_partitioning.is_none();
                 Some(Batch {
                     phase: stream.phase,
                     primary_failure: stream.primary_failure,
@@ -2021,7 +2027,7 @@ impl Inner {
                     role_caller: stream.role_caller.clone(),
                     records,
                     started_ms: stream.retry_started.map(|started| started.unix_ms),
-                    legacy_kinesis_s3: stream.source.is_some() && stream.iceberg_policy().is_none(),
+                    legacy_kinesis_s3,
                 })
             })
             .collect()

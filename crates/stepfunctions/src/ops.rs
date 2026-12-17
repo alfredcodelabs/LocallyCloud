@@ -906,13 +906,7 @@ pub async fn validate_state_machine_definition(
     let diagnostics: Vec<Value> = all_diagnostics
         .into_iter()
         .take(maximum)
-        .map(|message| {
-            json!({
-                "severity": "ERROR",
-                "code": "SCHEMA_VALIDATION_FAILED",
-                "message": message,
-            })
-        })
+        .map(crate::asl::Diagnostic::into_response)
         .collect();
     Ok(json!({
         "result": if diagnostics.is_empty() { "OK" } else { "FAIL" },

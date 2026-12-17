@@ -114,7 +114,7 @@ async fn run(
             let mut failed = false;
             for delivery in deliveries {
                 let id = delivery.id;
-                let delivered = deliver(&registry, delivery).await;
+                let delivered = deliver(&store, &registry, delivery).await;
                 let owned = store.clone();
                 let correlation = format!("logs-subscription:{id}");
                 let finished = tokio::task::spawn_blocking(move || {
@@ -152,7 +152,11 @@ async fn run(
     }
 }
 
-async fn deliver(registry: &Weak<ServiceRegistry>, delivery: PendingSubscriptionDelivery) -> bool {
+async fn deliver(
+    store: &LogsStore,
+    registry: &Weak<ServiceRegistry>,
+    delivery: PendingSubscriptionDelivery,
+) -> bool {
     let Some(registry) = registry.upgrade() else {
         return false;
     };
@@ -160,6 +164,14 @@ async fn deliver(registry: &Weak<ServiceRegistry>, delivery: PendingSubscription
         return false;
     };
     let delivery = Arc::new(delivery);
+    let logical = if let Destination::Logical(reference) = &delivery.destination {
+        let Ok(destination) = crate::destinations::resolve(store, reference) else {
+            return false;
+        };
+        Some((reference, destination.stream))
+    } else {
+        None
+    };
     let payloads = {
         let delivery = delivery.clone();
         match tokio::task::spawn_blocking(move || split_payloads(&delivery)).await {
@@ -182,6 +194,12 @@ async fn deliver(registry: &Weak<ServiceRegistry>, delivery: PendingSubscription
                 "Event",
             ),
             Destination::Stream(stream) => stream.call(&delivery, payload),
+            Destination::Logical(_) => {
+                let Some((reference, stream)) = &logical else {
+                    return false;
+                };
+                stream.call_in_scope(&delivery, &reference.scope, payload)
+            }
         };
         let Ok(call) = call else {
             return false;
@@ -196,6 +214,13 @@ async fn deliver(registry: &Weak<ServiceRegistry>, delivery: PendingSubscription
                     None,
                 )
                 .is_ok(),
+            Destination::Logical(_) => logical.as_ref().is_some_and(|(reference, stream)| {
+                crate::destinations::resolve(store, reference)
+                    .is_ok_and(|current| &current.stream == stream)
+                    && stream
+                        .authorize_from(&registry, &reference.scope, &reference.arn(), None)
+                        .is_ok()
+            }),
         };
         if engine
             .deliver_async_checked(call, &policy, allowed)
@@ -271,7 +296,7 @@ fn encode_payload(
                     LogsError::ServiceUnavailable("subscription serialization failed".into())
                 })
         }
-        Destination::Stream(_) => Ok(compressed),
+        Destination::Stream(_) | Destination::Logical(_) => Ok(compressed),
     }
 }
 

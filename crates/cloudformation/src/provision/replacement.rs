@@ -119,6 +119,14 @@ const RULES: &[Rule] = &[
         create_only: &[("/Name", None), ("/EventSourceName", None)],
     },
     Rule {
+        resource_type: super::event_bus_policy::RESOURCE_TYPE,
+        name: None,
+        create_only: &[
+            ("/EventBusName", Some(super::event_bus_policy::DEFAULT_BUS)),
+            ("/StatementId", None),
+        ],
+    },
+    Rule {
         resource_type: "AWS::Pipes::Pipe",
         name: Some("/Name"),
         create_only: &[("/Name", None), ("/Source", None)],

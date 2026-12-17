@@ -180,6 +180,13 @@ impl IamStsState {
                 "scheduler.amazonaws.com" => ("scheduler", "schedule-group/"),
                 "apigateway.amazonaws.com" => ("execute-api", ""),
                 "cloudformation.amazonaws.com" => ("cloudformation", "stack/"),
+                "logs.amazonaws.com"
+                    if parts
+                        .get(5)
+                        .is_some_and(|resource| resource.starts_with("destination:")) =>
+                {
+                    ("logs", "destination:")
+                }
                 "logs.amazonaws.com" => ("logs", "log-group:"),
                 "s3.amazonaws.com" => ("s3", ""),
                 amplifygen3::SERVICE_PRINCIPAL => (amplifygen3::SERVICE, amplifygen3::APP_PREFIX),

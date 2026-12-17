@@ -137,6 +137,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::ApiGatewayV2::ApiMapping" => &["ApiMappingId,DomainName"],
         "AWS::SNS::Subscription" => &["Arn"],
         "AWS::Events::Rule" => &["Arn", "RuleName"],
+        "AWS::Events::EventBusPolicy" => &["EventBusName,StatementId"],
         "AWS::StepFunctions::StateMachine" => &["Arn", "StateMachineName"],
         "AWS::EC2::VPCGatewayAttachment" => &["AttachmentType,VpcId"],
         "AWS::S3::BucketPolicy" => &["Bucket"],
@@ -239,7 +240,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 14, // Additional resource identifiers have public schema coverage below.
+            expected.len() + 15, // Additional resource identifiers have schema or observed coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -254,6 +255,18 @@ mod tests {
         assert!(xml.contains("<ResourceTypes><member>AWS::SQS::Queue</member></ResourceTypes>"));
         assert!(xml.contains("<LogicalResourceIds><member>First</member><member>Second</member></LogicalResourceIds><ResourceIdentifiers><member>QueueUrl</member></ResourceIdentifiers>"));
         assert!(!xml.contains("<Capabilities>") && !xml.contains("<CapabilitiesReason>"));
+    }
+
+    #[test]
+    fn event_bus_policy_identifiers_match_aws_get_template_summary() {
+        // Observed using GetTemplateSummary in us-east-1 on 2026-12-17.
+        let template =
+            Template::parse(r#"{"Resources":{"Policy":{"Type":"AWS::Events::EventBusPolicy"}}}"#)
+                .unwrap();
+        let summary = render_template_summary(&template, true);
+        assert!(summary.contains(
+            "<ResourceIdentifiers><member>EventBusName,StatementId</member></ResourceIdentifiers>"
+        ));
     }
 
     #[test]

@@ -617,12 +617,29 @@ impl LogsApi {
                 subscriptions::delete(&self.store, decode(body)?, scope)?;
                 Ok(json!({}))
             }
-            Operation::PutDestination
-            | Operation::PutDestinationPolicy
-            | Operation::DescribeDestinations
-            | Operation::DeleteDestination => Err(LogsError::OperationUnavailable(
-                "destination resources require a concrete supported destination adapter".into(),
-            )),
+            Operation::PutDestination | Operation::PutDestinationPolicy => {
+                let registry = self.registry.upgrade().ok_or_else(|| {
+                    LogsError::OperationUnavailable("destination policy is unavailable".into())
+                })?;
+                if operation == Operation::PutDestination {
+                    crate::destinations::put(
+                        &self.store,
+                        &registry,
+                        scope,
+                        decode(body)?,
+                        request,
+                        self.clock.now_ms(),
+                    )
+                } else {
+                    crate::destinations::put_policy(&self.store, &registry, scope, decode(body)?)
+                }
+            }
+            Operation::DescribeDestinations => {
+                crate::destinations::describe(&self.store, scope, decode(body)?)
+            }
+            Operation::DeleteDestination => {
+                crate::destinations::delete(&self.store, scope, decode(body)?)
+            }
             Operation::StartQuery => serde_json::to_value(insights::start(
                 &self.store,
                 decode(body)?,

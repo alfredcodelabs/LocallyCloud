@@ -35,9 +35,10 @@ pub(crate) enum Destination {
     // A string is also the value stored in older Lambda subscription and delivery rows.
     Lambda(String),
     Stream(StreamDestination),
+    Logical(crate::destinations::DestinationRef),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StreamDestination {
     kind: StreamKind,
     arn: String,
@@ -45,7 +46,7 @@ pub(crate) struct StreamDestination {
     role_arn: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum StreamKind {
     Kinesis,
     Firehose,
@@ -84,11 +85,18 @@ impl Destination {
             return Err(invalid_destination());
         }
         let arn = Arn::parse(value).map_err(|_| invalid_destination())?;
-        if arn.partition != "aws"
-            || arn.region != scope.region
-            || arn.account_id != scope.account_id
-            || arn.to_arn_string() != value
-        {
+        if arn.partition != "aws" || arn.region != scope.region || arn.to_arn_string() != value {
+            return Err(invalid_destination());
+        }
+        if arn.service == "logs" && arn.account_id != scope.account_id {
+            if role.is_some() {
+                return Err(LogsError::InvalidParameter(
+                    "roleArn is not supported for this logical destination".into(),
+                ));
+            }
+            return crate::destinations::DestinationRef::from_arn(arn).map(Self::Logical);
+        }
+        if arn.account_id != scope.account_id {
             return Err(invalid_destination());
         }
         let (prefix, max_name, kind) = match arn.service.as_str() {
@@ -147,7 +155,7 @@ impl Destination {
 
     pub(crate) fn role_arn(&self) -> Option<&str> {
         match self {
-            Self::Lambda(_) => None,
+            Self::Lambda(_) | Self::Logical(_) => None,
             Self::Stream(stream) => Some(&stream.role_arn),
         }
     }
@@ -159,12 +167,16 @@ impl Destination {
                 StreamKind::Kinesis => KINESIS_RECORD_BYTES - KINESIS_PARTITION_KEY_BYTES,
                 StreamKind::Firehose => FIREHOSE_RECORD_BYTES,
             },
+            Self::Logical(_) => FIREHOSE_RECORD_BYTES,
         }
     }
 }
 
 fn invalid_destination() -> LogsError {
-    LogsError::InvalidParameter("destinationArn must identify an unqualified Lambda function, Kinesis stream or Firehose delivery stream in this account and Region".into())
+    LogsError::InvalidParameter(
+        "destinationArn must identify a supported target or logical destination in this Region"
+            .into(),
+    )
 }
 
 pub(crate) fn source_arn(scope: &ScopeKey, group: &str) -> String {
@@ -182,6 +194,16 @@ impl StreamDestination {
         group: &str,
         request: &ServiceRequest,
     ) -> Result<(), LogsError> {
+        self.validate_from(registry, scope, &source_arn(scope, group), request)
+    }
+
+    pub(crate) fn validate_from(
+        &self,
+        registry: &ServiceRegistry,
+        scope: &ScopeKey,
+        source: &str,
+        operator: &ServiceRequest,
+    ) -> Result<(), LogsError> {
         if registry
             .native_handler(&ServiceName::new(self.kind.service()))
             .is_none()
@@ -191,7 +213,7 @@ impl StreamDestination {
                 "a native stream destination and internal dispatcher are required".into(),
             ));
         }
-        self.authorize(registry, scope, group, Some(request))
+        self.authorize_from(registry, scope, source, Some(operator))
             .map_err(|error| match error {
                 AuthorizationError::Denied | AuthorizationError::InvalidRequest => {
                     LogsError::AccessDenied(
@@ -213,18 +235,28 @@ impl StreamDestination {
         group: &str,
         operator: Option<&ServiceRequest>,
     ) -> Result<(), AuthorizationError> {
+        self.authorize_from(registry, scope, &source_arn(scope, group), operator)
+    }
+
+    pub(crate) fn authorize_from(
+        &self,
+        registry: &ServiceRegistry,
+        owner: &ScopeKey,
+        source: &str,
+        operator: Option<&ServiceRequest>,
+    ) -> Result<(), AuthorizationError> {
         let evaluator = registry
             .authorization_evaluator(&ServiceName::new("iam"))
             .ok_or(AuthorizationError::Unavailable)?;
         let mut authorization = ServiceRoleAuthorizationRequest {
-            execution_region: Some(scope.region.clone()),
+            execution_region: Some(owner.region.clone()),
             role_arn: self.role_arn.clone(),
-            source_arn: Some(source_arn(scope, group)),
+            source_arn: Some(source.into()),
             service_principal: LOGS_PRINCIPAL.into(),
             action: self.kind.action().into(),
             resource: self.arn.clone(),
             caller: RequestIdentity {
-                account_id: scope.account_id.clone(),
+                account_id: owner.account_id.clone(),
                 access_key_id: None,
                 arn: None,
             },
@@ -246,6 +278,15 @@ impl StreamDestination {
     pub(crate) fn call(
         &self,
         delivery: &PendingSubscriptionDelivery,
+        payload: Vec<u8>,
+    ) -> Result<CrossServiceCall, LogsError> {
+        self.call_in_scope(delivery, &delivery.group_key.scope, payload)
+    }
+
+    pub(crate) fn call_in_scope(
+        &self,
+        delivery: &PendingSubscriptionDelivery,
+        target_scope: &ScopeKey,
         payload: Vec<u8>,
     ) -> Result<CrossServiceCall, LogsError> {
         let scope = &delivery.group_key.scope;
@@ -286,7 +327,7 @@ impl StreamDestination {
                 "authorization",
                 format!(
                     "AWS4-HMAC-SHA256 Credential=locallycloud/19700101/{}/{}/aws4_request",
-                    scope.region,
+                    target_scope.region,
                     self.kind.service()
                 ),
             ),
@@ -300,8 +341,8 @@ impl StreamDestination {
         }
         Ok(CrossServiceCall {
             source_service: ServiceName::new("logs"),
-            account_id: scope.account_id.clone(),
-            region: scope.region.clone(),
+            account_id: target_scope.account_id.clone(),
+            region: target_scope.region.clone(),
             method: Method::POST,
             uri: Uri::from_static("/"),
             headers,

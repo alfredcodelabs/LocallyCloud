@@ -614,8 +614,13 @@ impl EventsService {
                         .into(),
                 ));
             }
-            serde_json::from_str::<Value>(&raw)
-                .map_err(|_| EventsError::Validation("Policy must be valid JSON".into()))?
+            let policy: Value = serde_json::from_str(&raw)
+                .map_err(|_| EventsError::Validation("Policy must be valid JSON".into()))?;
+            if policy.get("Statement").is_none() && policy.get("Sid").is_some() {
+                upsert_bus_policy_statement(bus.policy.as_ref(), policy)?
+            } else {
+                policy
+            }
         } else {
             if body.get("Condition").is_some() {
                 return Err(EventsError::Validation(
@@ -626,23 +631,10 @@ impl EventsService {
             let sid = required(body, "StatementId")?;
             let action = required(body, "Action")?;
             let principal = required(body, "Principal")?;
-            let mut policy = bus
-                .policy
-                .clone()
-                .unwrap_or_else(|| json!({"Version":"2012-10-17","Statement":[]}));
-            let statements = policy
-                .get_mut("Statement")
-                .ok_or_else(|| EventsError::Validation("stored policy is invalid".into()))?;
-            if statements.is_object() {
-                *statements = Value::Array(vec![statements.clone()]);
-            }
-            let statements = statements
-                .as_array_mut()
-                .ok_or_else(|| EventsError::Validation("stored policy is invalid".into()))?;
-            statements
-                .retain(|statement| statement.get("Sid").and_then(Value::as_str) != Some(sid));
-            statements.push(json!({"Sid":sid,"Effect":"Allow","Principal":{"AWS":principal},"Action":action,"Resource":bus.arn}));
-            policy
+            upsert_bus_policy_statement(
+                bus.policy.as_ref(),
+                json!({"Sid":sid,"Effect":"Allow","Principal":{"AWS":principal},"Action":action,"Resource":bus.arn}),
+            )?
         };
         let document = policy.to_string();
         if document.len() > 10 * 1024 {
@@ -704,6 +696,28 @@ impl EventsService {
         }
         Ok(json!({}))
     }
+}
+
+fn upsert_bus_policy_statement(
+    current: Option<&Value>,
+    statement: Value,
+) -> Result<Value, EventsError> {
+    let sid = required(&statement, "Sid")?;
+    let mut policy = current
+        .cloned()
+        .unwrap_or_else(|| json!({"Version":"2012-10-17","Statement":[]}));
+    let statements = policy
+        .get_mut("Statement")
+        .ok_or_else(|| EventsError::Validation("stored policy is invalid".into()))?;
+    if statements.is_object() {
+        *statements = Value::Array(vec![statements.clone()]);
+    }
+    let statements = statements
+        .as_array_mut()
+        .ok_or_else(|| EventsError::Validation("stored policy is invalid".into()))?;
+    statements.retain(|existing| existing.get("Sid").and_then(Value::as_str) != Some(sid));
+    statements.push(statement);
+    Ok(policy)
 }
 
 fn insert_opt(out: &mut Value, key: &str, value: Option<Value>) {
@@ -3768,6 +3782,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn event_bus_policy_statement_update_preserves_other_permissions() {
+        let first = json!({"Sid":"First","Effect":"Allow"});
+        let second = json!({"Sid":"Second","Effect":"Deny"});
+        let initial = json!({"Version":"2012-10-17","Statement":first});
+        let merged = upsert_bus_policy_statement(Some(&initial), second.clone()).unwrap();
+        assert_eq!(merged["Statement"], json!([first, second]));
+        let updated = json!({"Sid":"First","Effect":"Deny"});
+        let replaced = upsert_bus_policy_statement(Some(&merged), updated.clone()).unwrap();
+        assert_eq!(replaced["Statement"], json!([second, updated]));
+    }
 
     #[test]
     fn detail_validation_preserves_nested_json() {

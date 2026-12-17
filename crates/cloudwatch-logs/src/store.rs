@@ -67,6 +67,7 @@ pub(crate) struct NewQuery {
 
 #[derive(Default)]
 pub(crate) struct StoreState {
+    pub(crate) destinations: BTreeMap<(ScopeKey, String), crate::destinations::LogicalDestination>,
     pub(crate) resource_policies:
         BTreeMap<(ScopeKey, String, String), crate::resource_policies::ResourcePolicy>,
     pub(crate) revision: u64,
@@ -123,7 +124,11 @@ impl LogsStore {
         self.persistence.clone()
     }
 
-    fn commit(&self, state: &mut StoreState, mut changes: Vec<Change>) -> Result<(), LogsError> {
+    pub(crate) fn commit(
+        &self,
+        state: &mut StoreState,
+        mut changes: Vec<Change>,
+    ) -> Result<(), LogsError> {
         if changes.is_empty() {
             return Ok(());
         }
@@ -208,13 +213,16 @@ impl LogsStore {
     }
 
     pub(crate) fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
-        Ok(self
-            .read()
-            .map_err(|_| "log inventory unavailable")?
+        let state = self.read().map_err(|_| "log inventory unavailable")?;
+        Ok(state
             .groups
             .keys()
-            .filter(|k| k.scope.account_id == account)
-            .map(|k| k.scope.region.clone())
+            .map(|key| &key.scope)
+            .chain(state.destinations.keys().map(|(scope, _)| scope))
+            .filter(|scope| scope.account_id == account)
+            .map(|scope| scope.region.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect())
     }
 
@@ -1793,7 +1801,7 @@ impl LogsStore {
         Ok(())
     }
 
-    fn read(&self) -> Result<std::sync::RwLockReadGuard<'_, StoreState>, LogsError> {
+    pub(crate) fn read(&self) -> Result<std::sync::RwLockReadGuard<'_, StoreState>, LogsError> {
         if self.faulted.load(Ordering::Acquire) {
             return Err(unavailable());
         }
@@ -1804,7 +1812,7 @@ impl LogsStore {
         Ok(guard)
     }
 
-    fn write(&self) -> Result<std::sync::RwLockWriteGuard<'_, StoreState>, LogsError> {
+    pub(crate) fn write(&self) -> Result<std::sync::RwLockWriteGuard<'_, StoreState>, LogsError> {
         if self.faulted.load(Ordering::Acquire) {
             return Err(unavailable());
         }

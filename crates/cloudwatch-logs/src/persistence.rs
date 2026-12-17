@@ -192,6 +192,11 @@ impl Persistence {
                 name: group,
             };
             match kind.as_str() {
+                "destination" => {
+                    state
+                        .destinations
+                        .insert((key.scope, id), decode(&plaintext)?);
+                }
                 "resource-policy" => {
                     state
                         .resource_policies

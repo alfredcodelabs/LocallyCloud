@@ -15,6 +15,14 @@ pub(super) struct Settings {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Config {
     pub query: String,
+    #[serde(default = "default_retry_seconds")]
+    pub retry_seconds: u32,
+}
+
+const MAX_RETRY_SECONDS: i64 = 7200;
+
+fn default_retry_seconds() -> u32 {
+    300
 }
 
 enum Part<'a> {
@@ -48,12 +56,18 @@ impl Config {
         settings: Option<&Settings>,
         query: Option<String>,
     ) -> Result<Option<Self>, FirehoseError> {
-        if settings
+        let retry_seconds = match settings
             .and_then(|settings| settings.retry_options.as_ref())
-            .is_some_and(|options| options.duration_in_seconds.is_some())
+            .and_then(|options| options.duration_in_seconds)
         {
-            return Err(unsupported("DynamicPartitioningConfiguration.RetryOptions"));
-        }
+            None => default_retry_seconds(),
+            Some(seconds) if (0..=MAX_RETRY_SECONDS).contains(&seconds) => seconds as u32,
+            Some(_) => {
+                return Err(FirehoseError::InvalidArgument(format!(
+                    "DynamicPartitioningConfiguration.RetryOptions.DurationInSeconds must be 0-{MAX_RETRY_SECONDS}"
+                )));
+            }
+        };
         if let Some(error_prefix) = error_prefix {
             parse_prefix(error_prefix, true)?;
         }
@@ -64,7 +78,7 @@ impl Config {
             }
             (true, Some(query)) if error_prefix.is_some() => {
                 validate_data_prefix(prefix)?;
-                Ok(Some(Self { query }))
+                Ok(Some(Self { query, retry_seconds }))
             }
             (true, _) => Err(FirehoseError::InvalidArgument(
                 "DynamicPartitioningConfiguration requires MetadataExtraction and ErrorOutputPrefix"
@@ -210,6 +224,34 @@ struct Object {
     records: Vec<usize>,
     failed: bool,
     acknowledged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<PartitionRetry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum PartitionRetry {
+    Retrying {
+        started_ms: u64,
+        failure: FailureCode,
+    },
+    ErrorOutput {
+        key: String,
+        failure: FailureCode,
+    },
+}
+
+impl PartitionRetry {
+    fn expired(&self, now_ms: u64, retry_seconds: u32) -> Option<FailureCode> {
+        match self {
+            Self::Retrying {
+                started_ms,
+                failure,
+            } if now_ms.saturating_sub(*started_ms) >= u64::from(retry_seconds) * 1_000 => {
+                Some(*failure)
+            }
+            Self::Retrying { .. } | Self::ErrorOutput { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -228,6 +270,11 @@ impl Plan {
                 || !safe_key(&object.key)
                 || object.key.len() > 1024
                 || !keys.insert(&object.key)
+                || matches!(
+                    &object.retry,
+                    Some(PartitionRetry::ErrorOutput { key, .. })
+                        if !safe_key(key) || key.len() > 1024 || !keys.insert(key)
+                )
             {
                 return false;
             }
@@ -250,17 +297,7 @@ impl Inner {
                 .map_err(|_| FailureCode::InternalError)?;
         let prefix = parse_prefix(&batch.destination.prefix, false)
             .map_err(|_| FailureCode::InternalError)?;
-        let error_prefix = parse_prefix(
-            batch
-                .destination
-                .s3_error_output_prefix
-                .as_deref()
-                .ok_or(FailureCode::InternalError)?,
-            true,
-        )
-        .ok()
-        .and_then(|parts| render_prefix(&parts, &[], arrival))
-        .ok_or(FailureCode::InternalError)?;
+        let error_prefix = error_prefix(batch, arrival)?;
 
         // Exclude malformed JSON before passing the batch to jq so one bad record
         // cannot prevent the other records from being partitioned.
@@ -322,6 +359,7 @@ impl Inner {
                 records,
                 failed: false,
                 acknowledged: false,
+                retry: None,
             })
             .collect::<Vec<_>>();
         if !failed.is_empty() {
@@ -338,6 +376,7 @@ impl Inner {
                 records: failed,
                 failed: true,
                 acknowledged: false,
+                retry: None,
             });
         }
         Ok(Plan {
@@ -378,7 +417,11 @@ impl Inner {
             .ok_or(FailureCode::InternalError)?
             .objects
             .len();
+        let mut first_failure = None;
         for group in 0..object_count {
+            let now_ms = StartedAt::at(Instant::now())
+                .map_err(|_| FailureCode::InternalError)?
+                .unix_ms;
             let plan = journal
                 .partitioned_s3
                 .as_mut()
@@ -387,16 +430,56 @@ impl Inner {
             if object.acknowledged {
                 continue;
             }
+            if let Some(failure) = object
+                .retry
+                .as_ref()
+                .and_then(|retry| retry.expired(now_ms, config.retry_seconds))
+            {
+                let arrival = time::OffsetDateTime::from_unix_timestamp_nanos(
+                    i128::from(plan.started_ms) * 1_000_000,
+                )
+                .map_err(|_| FailureCode::InternalError)?;
+                let key = object_key(
+                    &error_prefix(batch, arrival)?,
+                    &batch.key.name,
+                    batch.version,
+                    arrival,
+                    routing::prefix_token(batch.token, &object.key),
+                );
+                object.retry = Some(PartitionRetry::ErrorOutput { key, failure });
+                self.remember_routing_plan(batch, journal.clone()).await?;
+            }
+            let plan = journal
+                .partitioned_s3
+                .as_mut()
+                .ok_or(FailureCode::InternalError)?;
+            let object = &mut plan.objects[group];
+            let (key, error) = match &object.retry {
+                Some(PartitionRetry::ErrorOutput { key, failure }) => (
+                    key.as_str(),
+                    Some((
+                        failure.code(),
+                        "The record could not be delivered to its S3 partition",
+                    )),
+                ),
+                Some(PartitionRetry::Retrying { .. }) | None => (
+                    object.key.as_str(),
+                    object.failed.then_some((
+                        METADATA_ERROR,
+                        "The record could not be assigned to an S3 partition",
+                    )),
+                ),
+            };
             let mut body = Vec::new();
             for index in &object.records {
                 let record = &batch.records[*index];
-                if object.failed {
+                if let Some((code, message)) = error {
                     serde_json::to_writer(
                         &mut body,
                         &json!({
                             "approximateArrivalTimestamp": plan.started_ms,
-                            "errorCode": METADATA_ERROR,
-                            "errorMessage": "The record could not be assigned to an S3 partition",
+                            "errorCode": code,
+                            "errorMessage": message,
                             "rawData": base64::engine::general_purpose::STANDARD.encode(record),
                         }),
                     )
@@ -409,10 +492,57 @@ impl Inner {
                     }
                 }
             }
-            self.put_s3(batch, &object.key, Bytes::from(body)).await?;
-            object.acknowledged = true;
+            match self.put_s3(batch, key, Bytes::from(body)).await {
+                Ok(()) => object.acknowledged = true,
+                Err(failure) => {
+                    first_failure.get_or_insert(failure);
+                    if error.is_some() || object.retry.is_some() {
+                        continue;
+                    }
+                    object.retry = Some(PartitionRetry::Retrying {
+                        started_ms: StartedAt::at(Instant::now())
+                            .map_err(|_| FailureCode::InternalError)?
+                            .unix_ms,
+                        failure,
+                    });
+                }
+            }
             self.remember_routing_plan(batch, journal.clone()).await?;
         }
-        Ok(())
+        first_failure.map_or(Ok(()), Err)
+    }
+}
+
+fn error_prefix(batch: &Batch, arrival: time::OffsetDateTime) -> Result<String, FailureCode> {
+    let template = batch
+        .destination
+        .s3_error_output_prefix
+        .as_deref()
+        .ok_or(FailureCode::InternalError)?;
+    let parts = parse_prefix(template, true).map_err(|_| FailureCode::InternalError)?;
+    render_prefix(&parts, &[], arrival).ok_or(FailureCode::InternalError)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_retry_deadline_survives_journal_reload() {
+        let retry = PartitionRetry::Retrying {
+            started_ms: 500,
+            failure: FailureCode::S3NotAcknowledged,
+        };
+        let restored: PartitionRetry =
+            serde_json::from_slice(&serde_json::to_vec(&retry).unwrap()).unwrap();
+        assert_eq!(restored.expired(1_499, 1), None);
+        assert_eq!(
+            restored.expired(1_500, 1),
+            Some(FailureCode::S3NotAcknowledged)
+        );
+        assert_eq!(
+            restored.expired(500, 0),
+            Some(FailureCode::S3NotAcknowledged)
+        );
     }
 }
