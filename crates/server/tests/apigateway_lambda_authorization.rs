@@ -38,14 +38,14 @@ struct RecordLambda {
     records: Arc<Mutex<Vec<Recorded>>>,
 }
 
-/// Supply a successful authorizer result only after the real Lambda boundary authorizes
-/// the call and reports its missing runtime. Denials still pass through unchanged.
-struct SuccessfulAuthorizer {
+/// Emulate the runtime result after the real Lambda boundary authorizes the call.
+struct AuthorizerResult {
     inner: Arc<dyn NativeHandler>,
     source: String,
+    result: Result<Value, Value>,
 }
 #[async_trait::async_trait]
-impl NativeHandler for SuccessfulAuthorizer {
+impl NativeHandler for AuthorizerResult {
     async fn handle(&self, request: ServiceRequest) -> Response {
         let authorizer = request
             .headers
@@ -54,11 +54,16 @@ impl NativeHandler for SuccessfulAuthorizer {
             == Some(self.source.as_str());
         let response = self.inner.handle(request).await;
         if authorizer && response.status().as_u16() == 501 {
-            return Response::builder()
-                .status(200)
-                .body(axum::body::Body::from(
-                    json!({"isAuthorized":true,"context":{"control":"authorized"}}).to_string(),
-                ))
+            let response = Response::builder().status(200);
+            let (response, payload) = match &self.result {
+                Ok(payload) => (response, payload),
+                Err(payload) => (
+                    response.header("x-amz-function-error", "Unhandled"),
+                    payload,
+                ),
+            };
+            return response
+                .body(axum::body::Body::from(payload.to_string()))
                 .unwrap();
         }
         response
@@ -412,6 +417,12 @@ impl Fixture {
             .collect()
     }
     fn successful_authorizer(&self, source: &str) {
+        self.authorizer_result(
+            source,
+            Ok(json!({"isAuthorized":true,"context":{"control":"authorized"}})),
+        );
+    }
+    fn authorizer_result(&self, source: &str, result: Result<Value, Value>) {
         let inner = self
             ._registry
             .native_handler(&ServiceName::new("lambda"))
@@ -419,9 +430,10 @@ impl Fixture {
         self._registry.register_native(
             ServiceName::new("lambda"),
             ServiceMetadata::new(AwsProtocol::RestJson, None),
-            Arc::new(SuccessfulAuthorizer {
+            Arc::new(AuthorizerResult {
                 inner,
                 source: source.into(),
+                result,
             }),
         );
     }
@@ -614,6 +626,17 @@ async fn rest_and_http_authorizers_use_the_authorizer_source_arn() {
             .as_str()
             .unwrap();
         if rest {
+            // https://docs.aws.amazon.com/apigateway/latest/developerguide/supported-gateway-response-types.html
+            for kind in ["AUTHORIZER_CONFIGURATION_ERROR", "AUTHORIZER_FAILURE"] {
+                let template = json!({"kind":kind}).to_string();
+                ok(
+                    &fixture.gateway,
+                    Method::PUT,
+                    &format!("/restapis/{api}/gatewayresponses/{kind}"),
+                    json!({"responseTemplates":{"application/json":template}}),
+                )
+                .await;
+            }
             let resources = ok(
                 &fixture.gateway,
                 Method::GET,
@@ -658,8 +681,18 @@ async fn rest_and_http_authorizers_use_the_authorizer_source_arn() {
         }
         let source =
             format!("arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/authorizers/{authorizer_id}");
-        fixture.invoke(&api, rest).await;
+        let denied = fixture.invoke(&api, rest).await;
         fixture.last(&source, 403, "apigateway.amazonaws.com");
+        assert_eq!(denied.status(), 500);
+        if rest {
+            let bytes = axum::body::to_bytes(denied.into_body(), 65536)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"kind":"AUTHORIZER_CONFIGURATION_ERROR"})
+            );
+        }
         fixture
             .permission(&format!(
                 "arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/prod/GET/"
@@ -669,8 +702,19 @@ async fn rest_and_http_authorizers_use_the_authorizer_source_arn() {
         fixture.last(&source, 403, "apigateway.amazonaws.com");
         fixture.remove_permission().await;
         fixture.permission(&source).await;
-        fixture.invoke(&api, rest).await;
+        fixture.authorizer_result(&source, Err(json!({"errorMessage":"Internal detail"})));
+        let failed = fixture.invoke(&api, rest).await;
         fixture.last(&source, 501, "apigateway.amazonaws.com");
+        assert_eq!(failed.status(), 500);
+        if rest {
+            let bytes = axum::body::to_bytes(failed.into_body(), 65536)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"kind":"AUTHORIZER_FAILURE"})
+            );
+        }
     }
 }
 

@@ -718,11 +718,9 @@ fn execution_role_survives_restart_and_failed_persistence_does_not_publish_role_
     const CHILD_PATH: &str = "LOCALLYCLOUD_CFN_ROLE_TEST_DB";
     let Some(path) = std::env::var_os(CHILD_PATH) else {
         use std::os::unix::fs::DirBuilderExt;
-        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../compatibility-tests/.work")
-            .join(format!("cfn-role-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("locallycloud-cfn-role-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new()
-            .recursive(true)
             .mode(0o700)
             .create(&directory)
             .unwrap();

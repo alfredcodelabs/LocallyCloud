@@ -124,9 +124,10 @@ async fn continue_rollback_restores_resources_after_restart_and_excludes_concurr
         "us-east-1".into(),
         "000000000000".into(),
     )));
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.kiro/localcloud-tmp/rollback-tests")
-        .join(uuid::Uuid::new_v4().to_string());
+    let root = std::env::temp_dir().join(format!(
+        "locallycloud-rollback-tests-{}",
+        uuid::Uuid::new_v4()
+    ));
     let db = StateDb::open(root.join("state.sqlite3")).unwrap();
     let mut handler = CfnHandler {
         store: CfnStore::with_cipher(&db, StateCipher::with_key(&[7; 32])).unwrap(),

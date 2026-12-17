@@ -1170,9 +1170,10 @@ mod tests {
 
     #[test]
     fn configured_stack_operation_capacity_is_enforced_and_released() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../compatibility-tests/.work/cfn-capacity")
-            .join(uuid::Uuid::new_v4().to_string());
+        let root = std::env::temp_dir().join(format!(
+            "locallycloud-cfn-capacity-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = StateDb::open(root.join("state.sqlite3")).unwrap();
         let store = CfnStore::with_cipher_and_config(
             &db,
@@ -1197,9 +1198,10 @@ mod tests {
 
     #[test]
     fn progress_is_incremental_visible_and_recovered_before_interruption() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../compatibility-tests/.work/cfn-progress")
-            .join(uuid::Uuid::new_v4().to_string());
+        let root = std::env::temp_dir().join(format!(
+            "locallycloud-cfn-progress-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = StateDb::open(root.join("state.sqlite3")).unwrap();
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[47; 32])).unwrap();
         let store = reopen();
@@ -1409,9 +1411,10 @@ mod tests {
 
     #[test]
     fn durable_ownership_restart_isolation_claim_archive_and_failed_commit() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/cfn-durable-tests")
-            .join(uuid::Uuid::new_v4().to_string());
+        let root = std::env::temp_dir().join(format!(
+            "locallycloud-cfn-durable-tests-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = StateDb::open(root.join("state.sqlite3")).unwrap();
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[31; 32])).unwrap();
         let store = reopen();

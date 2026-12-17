@@ -21,7 +21,7 @@ use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_wafv2::{WafDecision, WafEvaluator, WafRequest};
 
-use crate::error::InvokeFailure;
+use crate::error::{AuthorizerFailure, InvokeFailure};
 use crate::integration_timeout;
 
 use crate::auth::{
@@ -973,43 +973,34 @@ async fn invoke_rest_inner(
             ..AuthContext::default()
         }
     } else if auth_type == "CUSTOM" {
-        match authorizer {
-            Some((id, authorizer)) => match lambda_authorize(
-                ctx,
-                ApiKind::Rest,
-                target.api_id,
-                &id,
-                &authorizer,
-                method,
-                host,
-                &stage,
-                &path,
-                uri,
-                headers,
-                &body,
-                &route,
-                &variables,
-                resource_decision.unwrap_or(ResourcePolicyDecision::ImplicitDeny),
-            )
-            .await
-            {
-                Ok(auth) => auth,
-                Err(status) => {
-                    let (response_type, message) = match status {
-                        401 => ("UNAUTHORIZED", "Unauthorized"),
-                        403 => ("ACCESS_DENIED", "Forbidden"),
-                        _ => ("AUTHORIZER_FAILURE", "Internal server error"),
-                    };
-                    return rest_error(&gateway_responses, response_type, status, message);
-                }
-            },
-            None => {
-                return rest_error(
-                    &gateway_responses,
-                    "AUTHORIZER_FAILURE",
-                    500,
-                    "Internal server error",
+        let result = match authorizer {
+            Some((id, authorizer)) => {
+                lambda_authorize(
+                    ctx,
+                    ApiKind::Rest,
+                    target.api_id,
+                    &id,
+                    &authorizer,
+                    method,
+                    host,
+                    &stage,
+                    &path,
+                    uri,
+                    headers,
+                    &body,
+                    &route,
+                    &variables,
+                    resource_decision.unwrap_or(ResourcePolicyDecision::ImplicitDeny),
                 )
+                .await
+            }
+            None => Err(AuthorizerFailure::Configuration),
+        };
+        match result {
+            Ok(auth) => auth,
+            Err(error) => {
+                let (response_type, message) = error.rest_response();
+                return rest_error(&gateway_responses, response_type, error.status(), message);
             }
         }
     } else {
@@ -1523,7 +1514,8 @@ async fn invoke_http_inner(
             .await
             {
                 Ok(auth) => auth,
-                Err(status) => {
+                Err(error) => {
+                    let status = error.status();
                     return with_cors(
                         plain(
                             status,
@@ -1535,7 +1527,7 @@ async fn invoke_http_inner(
                         ),
                         cors.as_ref(),
                         headers,
-                    )
+                    );
                 }
             },
             None => return with_cors(plain(500, "Internal Server Error"), cors.as_ref(), headers),
@@ -1761,7 +1753,7 @@ async fn lambda_authorize(
     route: &RouteMatch,
     stage_variables: &BTreeMap<String, String>,
     resource_decision: ResourcePolicyDecision,
-) -> Result<AuthContext, u16> {
+) -> Result<AuthContext, AuthorizerFailure> {
     let query = query_map(uri.query().unwrap_or(""));
     let route_template = route.template.as_str();
     let path_params = &route.params;
@@ -1770,7 +1762,7 @@ async fn lambda_authorize(
             .value
             .get("routeKey")
             .and_then(Value::as_str)
-            .ok_or(500_u16)?
+            .ok_or(AuthorizerFailure::Configuration)?
             .to_owned(),
         ApiKind::Rest => format!("{} {}", method, route_template),
     };
@@ -1795,7 +1787,7 @@ async fn lambda_authorize(
         },
     );
     if (kind == ApiKind::Rest && identities.is_empty()) || identities.iter().any(String::is_empty) {
-        return Err(401);
+        return Err(AuthorizerFailure::Unauthorized);
     }
     let method_arn = format!(
         "arn:aws:execute-api:{}:{}:{}/{}/{}{}",
@@ -1807,7 +1799,7 @@ async fn lambda_authorize(
     };
     let cache_key =
         serde_json::to_string(&(kind_name(kind), authorizer_id, cache_scope, &identities))
-            .map_err(|_| 500_u16)?;
+            .map_err(|_| AuthorizerFailure::Execution)?;
     let ttl = match kind {
         ApiKind::Http => crate::v2::http_authorizer_ttl(authorizer),
         ApiKind::Rest => authorizer
@@ -1896,7 +1888,7 @@ async fn lambda_authorize(
         .get("authorizerUri")
         .or_else(|| authorizer.get("authorizerURI"))
         .and_then(Value::as_str)
-        .ok_or(500u16)?;
+        .ok_or(AuthorizerFailure::Configuration)?;
     let source_arn = format!(
         "arn:aws:execute-api:{}:{}:{api_id}/authorizers/{authorizer_id}",
         ctx.region, ctx.account
@@ -1912,8 +1904,7 @@ async fn lambda_authorize(
             .or_else(|| authorizer.get("authorizerCredentialsArn"))
             .and_then(Value::as_str),
     )
-    .await
-    .map_err(|_| 500u16)?;
+    .await?;
     let result = authorizer_result(kind, &output)?;
     let interpreted =
         interpret_authorizer(kind, authorizer, &result, &method_arn, resource_decision)?;
@@ -1930,15 +1921,18 @@ async fn lambda_authorize(
     Ok(interpreted)
 }
 
-fn authorizer_result(kind: ApiKind, output: &LambdaOutput) -> Result<Value, u16> {
-    let result: Value = serde_json::from_slice(&output.body).map_err(|_| 500u16)?;
+fn authorizer_result(kind: ApiKind, output: &LambdaOutput) -> Result<Value, AuthorizerFailure> {
+    let result: Value =
+        serde_json::from_slice(&output.body).map_err(|_| AuthorizerFailure::Execution)?;
     match (
         output.function_error,
         kind,
         result.get("errorMessage").and_then(Value::as_str),
     ) {
-        (true, _, Some("Unauthorized")) | (false, ApiKind::Http, Some("Unauthorized")) => Err(401),
-        (true, _, _) => Err(500),
+        (true, _, Some("Unauthorized")) | (false, ApiKind::Http, Some("Unauthorized")) => {
+            Err(AuthorizerFailure::Unauthorized)
+        }
+        (true, _, _) => Err(AuthorizerFailure::Execution),
         (false, _, _) => Ok(result),
     }
 }
@@ -1956,7 +1950,7 @@ fn interpret_authorizer(
     result: &Value,
     route_arn: &str,
     resource_decision: ResourcePolicyDecision,
-) -> Result<AuthContext, u16> {
+) -> Result<AuthContext, AuthorizerFailure> {
     if kind == ApiKind::Http
         && authorizer
             .get("enableSimpleResponses")
@@ -1964,7 +1958,7 @@ fn interpret_authorizer(
             == Some(true)
     {
         if result.get("isAuthorized").and_then(Value::as_bool) != Some(true) {
-            return Err(403);
+            return Err(AuthorizerFailure::Denied);
         }
         return Ok(AuthContext {
             iam: None,
@@ -1974,16 +1968,18 @@ fn interpret_authorizer(
     }
     if kind == ApiKind::Rest {
         if !valid_rest_authorizer_policy(result) {
-            return Err(500);
+            return Err(AuthorizerFailure::Execution);
         }
         match (policy_decision(result, route_arn), resource_decision) {
             (ResourcePolicyDecision::ExplicitDeny, _)
-            | (_, ResourcePolicyDecision::ExplicitDeny) => return Err(403),
+            | (_, ResourcePolicyDecision::ExplicitDeny) => return Err(AuthorizerFailure::Denied),
             (ResourcePolicyDecision::Allow, _) | (_, ResourcePolicyDecision::Allow) => {}
-            _ => return Err(403),
+            (ResourcePolicyDecision::ImplicitDeny, ResourcePolicyDecision::ImplicitDeny) => {
+                return Err(AuthorizerFailure::Denied);
+            }
         }
     } else if !policy_allows(result, route_arn) {
-        return Err(403);
+        return Err(AuthorizerFailure::Denied);
     }
     let mut context = result
         .get("context")
@@ -3154,7 +3150,7 @@ async fn invoke_lambda(
     }
     let response = response.map_err(|_| InvokeFailure::Timeout)?;
     if !response.status().is_success() {
-        return Err(InvokeFailure::Dispatch);
+        return Err(InvokeFailure::LambdaRejected(response.status()));
     }
     let status = response.status().as_u16();
     let headers = response.headers().clone();

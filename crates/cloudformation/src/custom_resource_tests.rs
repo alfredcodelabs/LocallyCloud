@@ -243,10 +243,15 @@ async fn custom_resource_stack_lifecycle_and_replacement_use_provider_identity()
 
 #[tokio::test]
 async fn public_stack_operations_presign_with_injected_live_profile_credentials() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../compatibility-tests/.work/cfn-live-credentials")
-        .join(uuid::Uuid::new_v4().to_string());
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "locallycloud-cfn-live-credentials-{}",
+        uuid::Uuid::new_v4()
+    ));
+    tokio::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .await
+        .unwrap();
     let path = root.join("credentials");
     let profile = |secret: &str| {
         format!("[owned]\naws_access_key_id=INJECTED\naws_secret_access_key={secret}\n")

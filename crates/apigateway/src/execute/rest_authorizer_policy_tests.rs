@@ -41,7 +41,7 @@ fn rest_authorizer_and_resource_policies_follow_table_a() {
             assert_eq!(context["principalId"], "subject");
             assert_eq!(context["team"], "core");
         } else {
-            assert_eq!(result.unwrap_err(), 403);
+            assert_eq!(result.unwrap_err().status(), 403);
         }
     }
 }
@@ -79,7 +79,8 @@ fn resource_allow_does_not_rescue_malformed_or_unsupported_authorizer_responses(
                 ROUTE,
                 ResourcePolicyDecision::Allow
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .status(),
             500
         );
     }
@@ -105,7 +106,9 @@ fn cached_authorizer_policy_is_recombined_with_the_current_resource_decision() {
         ResourcePolicyDecision::ImplicitDeny,
     ] {
         assert_eq!(
-            interpret_authorizer(ApiKind::Rest, &json!({}), &cached, ROUTE, resource).unwrap_err(),
+            interpret_authorizer(ApiKind::Rest, &json!({}), &cached, ROUTE, resource)
+                .unwrap_err()
+                .status(),
             403
         );
     }
@@ -132,7 +135,8 @@ fn rest_singleton_policies_work_without_changing_http_or_websocket_policy_shape(
             ROUTE,
             ResourcePolicyDecision::Allow
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
     assert_eq!(
@@ -143,7 +147,8 @@ fn rest_singleton_policies_work_without_changing_http_or_websocket_policy_shape(
             ROUTE,
             ResourcePolicyDecision::Allow
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
     assert!(interpret_authorizer(
@@ -162,7 +167,8 @@ fn rest_singleton_policies_work_without_changing_http_or_websocket_policy_shape(
             ROUTE,
             ResourcePolicyDecision::Allow
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
 }
@@ -178,7 +184,8 @@ fn resource_allow_cannot_override_authorizer_deny_with_question_mark_wildcards()
             ROUTE,
             ResourcePolicyDecision::Allow
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
     let allow = json!({"principalId":"subject","policyDocument":{"Statement":[{"Effect":"Allow","Action":"EXECUTE-API:INVOKE","Resource":ROUTE}]}});
@@ -198,7 +205,8 @@ fn resource_allow_cannot_override_authorizer_deny_with_question_mark_wildcards()
             &ROUTE.replace("items", "ITEMS"),
             ResourcePolicyDecision::ImplicitDeny
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
 }
@@ -217,7 +225,10 @@ fn lambda_unauthorized_errors_are_distinct_from_authorizer_failures() {
                 function_error: true,
                 body: Bytes::from(json!({"errorType":"Error","errorMessage":message}).to_string()),
             };
-            assert_eq!(authorizer_result(kind, &output).unwrap_err(), expected);
+            assert_eq!(
+                authorizer_result(kind, &output).unwrap_err().status(),
+                expected
+            );
         }
     }
     let output = LambdaOutput {
@@ -226,6 +237,11 @@ fn lambda_unauthorized_errors_are_distinct_from_authorizer_failures() {
         function_error: false,
         body: Bytes::from_static(br#"{"errorMessage":"Unauthorized"}"#),
     };
-    assert_eq!(authorizer_result(ApiKind::Http, &output).unwrap_err(), 401);
+    assert_eq!(
+        authorizer_result(ApiKind::Http, &output)
+            .unwrap_err()
+            .status(),
+        401
+    );
     assert!(authorizer_result(ApiKind::Rest, &output).is_ok());
 }

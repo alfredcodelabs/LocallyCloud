@@ -1,7 +1,7 @@
 //! API Gateway error model rendered as the REST-JSON `{"message":...}` shape with an
 //! `x-amzn-errortype` header (shared by the v1 and v2 control planes).
 
-use axum::http::{header::RETRY_AFTER, HeaderValue};
+use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::registry::AwsProtocol;
@@ -99,11 +99,56 @@ impl ApiGwError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthorizerFailure {
+    Unauthorized,
+    Denied,
+    Configuration,
+    Execution,
+}
+
+impl AuthorizerFailure {
+    pub(crate) fn status(self) -> u16 {
+        match self {
+            Self::Unauthorized => 401,
+            Self::Denied => 403,
+            Self::Configuration | Self::Execution => 500,
+        }
+    }
+
+    pub(crate) fn rest_response(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Unauthorized => ("UNAUTHORIZED", "Unauthorized"),
+            Self::Denied => ("ACCESS_DENIED", "Forbidden"),
+            Self::Configuration => ("AUTHORIZER_CONFIGURATION_ERROR", "Internal server error"),
+            Self::Execution => ("AUTHORIZER_FAILURE", "Internal server error"),
+        }
+    }
+}
+
+impl From<InvokeFailure> for AuthorizerFailure {
+    fn from(failure: InvokeFailure) -> Self {
+        match failure {
+            InvokeFailure::Configuration
+            | InvokeFailure::LambdaRejected(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
+                Self::Configuration
+            }
+            InvokeFailure::Dispatch
+            | InvokeFailure::LambdaRejected(_)
+            | InvokeFailure::Timeout
+            | InvokeFailure::Http(_)
+            | InvokeFailure::ResponseTooLarge
+            | InvokeFailure::ResponseRead => Self::Execution,
+        }
+    }
+}
+
 /// Internal invocation causes remain distinct from control-plane AWS exceptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InvokeFailure {
     Configuration,
     Dispatch,
+    LambdaRejected(StatusCode),
     Timeout,
     Http(crate::http_integration::HttpIntegrationError),
     ResponseTooLarge,
@@ -150,6 +195,7 @@ impl InvokeFailure {
             Self::Timeout | Self::Http(HttpError::Timeout) => 504,
             Self::Configuration
             | Self::Dispatch
+            | Self::LambdaRejected(_)
             | Self::ResponseTooLarge
             | Self::ResponseRead
             | Self::Http(
@@ -186,7 +232,9 @@ impl InvokeFailure {
             ) => GatewayFailure::Configuration,
             // AWS's exact oversized backend response error is not yet verified.
             // Preserve its existing generic 500, rather than treating it as request 413.
-            Self::ResponseTooLarge | Self::Dispatch => GatewayFailure::Internal,
+            Self::ResponseTooLarge | Self::Dispatch | Self::LambdaRejected(_) => {
+                GatewayFailure::Internal
+            }
         }
     }
 
@@ -194,7 +242,7 @@ impl InvokeFailure {
         use crate::http_integration::HttpIntegrationError as HttpError;
         match self {
             Self::Configuration => "integration_configuration",
-            Self::Dispatch => "integration_dispatch",
+            Self::Dispatch | Self::LambdaRejected(_) => "integration_dispatch",
             Self::Timeout | Self::Http(HttpError::Timeout) => "integration_timeout",
             Self::Http(HttpError::InvalidUrl | HttpError::InvalidOrigin(_)) => {
                 "invalid_integration_url"

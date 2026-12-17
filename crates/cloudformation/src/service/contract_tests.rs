@@ -27,9 +27,10 @@ impl Fixture {
             REGION.into(),
             ACCOUNT.into(),
         )));
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/cfn-contract-tests")
-            .join(uuid::Uuid::new_v4().to_string());
+        let root = std::env::temp_dir().join(format!(
+            "locallycloud-cfn-contract-tests-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = StateDb::open(root.join("state.sqlite3")).unwrap();
         let handler = CfnHandler {
             store: CfnStore::with_cipher(&db, StateCipher::with_key(&[9; 32])).unwrap(),

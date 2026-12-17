@@ -4575,9 +4575,10 @@ mod tests {
     #[tokio::test]
     async fn durable_completed_stack_restart_updates_and_deletes_actual_queue() {
         use locallycloud_state::{StateCipher, StateDb};
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/cfn-durable-tests")
-            .join(uuid::Uuid::new_v4().to_string());
+        let root = std::env::temp_dir().join(format!(
+            "locallycloud-cfn-durable-tests-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         let make_handler = || {
             let registry = Arc::new(ServiceRegistry::new());
@@ -6720,9 +6721,10 @@ mod interrupted_progress_tests {
     #[tokio::test]
     async fn interrupted_create_and_update_expose_and_recover_owned_resources() {
         for updating in [false, true] {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../compatibility-tests/.work/cfn-progress-recovery")
-                .join(uuid::Uuid::new_v4().to_string());
+            let root = std::env::temp_dir().join(format!(
+                "locallycloud-cfn-progress-recovery-{}",
+                uuid::Uuid::new_v4()
+            ));
             let db = StateDb::open(root.join("state.sqlite3")).unwrap();
             let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[47; 32])).unwrap();
             let registry = Arc::new(ServiceRegistry::new());

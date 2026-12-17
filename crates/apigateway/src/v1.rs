@@ -879,9 +879,38 @@ fn validate_rest_deployment(api: &Value) -> Result<(), ApiGwError> {
     Ok(())
 }
 
+const STAGE_VARIABLE_VALUE_PUNCTUATION: &[u8] = b"-._~:/?#&=,";
+
+fn validate_deployment_stage_variables(variables: &Value) -> Result<(), ApiGwError> {
+    let variables = variables.as_object().ok_or_else(|| {
+        ApiGwError::BadRequest("variables must be an object with string values".into())
+    })?;
+    for (name, value) in variables {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(ApiGwError::BadRequest("Invalid stage variable name".into()));
+        }
+        let valid_value = value.as_str().is_some_and(|value| {
+            !value.is_empty()
+                && value.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || STAGE_VARIABLE_VALUE_PUNCTUATION.contains(&b)
+                })
+        });
+        if !valid_value {
+            return Err(ApiGwError::BadRequest(
+                "Invalid stage variable value".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_deployment(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
     let r = rest(ctx, api_id).await?;
     validate_rest_deployment(&r.read().await.api)?;
+    let variables = body.get("variables");
+    if let Some(variables) = variables {
+        validate_deployment_stage_variables(variables)?;
+    }
     let id = gen_id();
     let deployment = json!({
         "id": id,
@@ -896,15 +925,20 @@ pub async fn create_deployment(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out
                 .ok_or_else(|| {
                     ApiGwError::BadRequest("stageName must be a non-empty string".into())
                 })?;
-            let stage_description = match body.get("stageDescription") {
+            let mut stage_description = match body.get("stageDescription") {
+                Some(Value::String(text)) => json!({ "description": text }),
+                // CloudFormation dispatches normalized StageDescription properties together.
                 Some(value) if value.is_object() => value.clone(),
                 Some(_) => {
                     return Err(ApiGwError::BadRequest(
-                        "stageDescription must be an object".into(),
+                        "stageDescription must be a string".into(),
                     ))
                 }
                 None => json!({}),
             };
+            if let Some(variables) = variables {
+                stage_description["variables"] = variables.clone();
+            }
             let stage = stage_value(stage_name, &id, &stage_description)?;
             let logging = rest_stage_logging(&stage, ctx.account, ctx.region, api_id, stage_name)?;
             preflight(
@@ -2538,6 +2572,82 @@ pub async fn delete_base_path_mapping(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn create_deployment_publishes_stage_variables_and_validates_before_writes() {
+        let ctx = Ctx {
+            invoke_endpoint: &crate::endpoint::InvokeEndpoint::default(),
+            store: &ApiGwStore::new(),
+            registry: &Weak::new(),
+            region: "us-east-1",
+            account: "000000000000",
+            request_id: "request",
+            waf: None,
+            domains: &crate::domains::DomainBindings::default(),
+        };
+        let (_, api) = create_rest_api(&ctx, &json!({ "name": "deployment-variables" }))
+            .await
+            .unwrap();
+        let api_id = api["id"].as_str().unwrap();
+
+        // https://docs.aws.amazon.com/apigateway/latest/api/API_CreateDeployment.html
+        let variables = json!({ "backend_url": "https://backend.example/v1?a=1&b=2#fragment" });
+        let (status, deployment) = create_deployment(
+            &ctx,
+            api_id,
+            &json!({
+                "stageName": "test",
+                "stageDescription": "Public API stage",
+                "variables": variables,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 201);
+        let (_, stage) = get_stage(&ctx, api_id, "test").await.unwrap();
+        assert_eq!(stage["deploymentId"], deployment["id"]);
+        assert_eq!(stage["description"], "Public API stage");
+        assert_eq!(stage["variables"], variables);
+
+        create_deployment(
+            &ctx,
+            api_id,
+            &json!({
+                "stageName": "cfn",
+                "stageDescription": {
+                    "description": "CloudFormation stage",
+                    "variables": { "environment": "prod" },
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let (_, cfn_stage) = get_stage(&ctx, api_id, "cfn").await.unwrap();
+        assert_eq!(cfn_stage["description"], "CloudFormation stage");
+        assert_eq!(cfn_stage["variables"], json!({ "environment": "prod" }));
+
+        let before = get_deployments(&ctx, api_id).await.unwrap();
+        for variables in [
+            json!([]),
+            json!({ "wrong-name": "valid" }),
+            json!({ "name": "bad value" }),
+            json!({ "name": 123 }),
+            json!({ "name": "" }),
+        ] {
+            let result = create_deployment(
+                &ctx,
+                api_id,
+                &json!({ "stageName": "invalid", "variables": variables }),
+            )
+            .await;
+            assert!(matches!(result, Err(ApiGwError::BadRequest(_))));
+        }
+        assert_eq!(get_deployments(&ctx, api_id).await.unwrap(), before);
+        assert!(matches!(
+            get_stage(&ctx, api_id, "invalid").await,
+            Err(ApiGwError::NotFound(_))
+        ));
+    }
 
     #[test]
     fn stage_replace_initializes_optional_logging_fields() {
