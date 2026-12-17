@@ -32,6 +32,7 @@ mod failure;
 mod partitioning;
 mod persistence;
 mod routing;
+mod s3_encryption;
 mod timing;
 
 use failure::{DeliveryPhase, ErrorBackup, FailureCode, LoggingOptions};
@@ -109,8 +110,12 @@ struct DestinationConfig {
     routing: Option<routing::RoutingConfiguration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     s3_partitioning: Option<partitioning::Config>,
+    #[serde(default)]
+    s3_append_delimiter: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     s3_error_output_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    s3_kms_key: Option<String>,
     #[serde(default)]
     s3_buffering_hints: Option<BufferingHints>,
     #[serde(default)]
@@ -194,8 +199,10 @@ struct InFlight {
 struct Batch {
     phase: DeliveryPhase,
     primary_failure: FailureCode,
+    first_attempt: bool,
     key: StreamKey,
     generation: Uuid,
+    version: u64,
     token: Uuid,
     destination: DestinationConfig,
     role_caller: Option<RequestIdentity>,
@@ -387,10 +394,8 @@ impl FirehoseHandler {
                     destination.prefix = validate_extended_s3_prefix(prefix)?;
                     if destination.s3_partitioning.is_some() {
                         partitioning::validate_data_prefix(&destination.prefix)?;
-                    } else if destination.prefix.contains("!{") {
-                        return Err(unsupported(
-                            "Prefix expressions require DynamicPartitioningConfiguration",
-                        ));
+                    } else {
+                        partitioning::validate_static_prefix(&destination.prefix)?;
                     }
                 }
             }
@@ -798,8 +803,12 @@ impl FirehoseHandler {
                         "Prefix": stream.destination.prefix,
                         "BufferingHints": {"SizeInMBs": s3_size_mib, "IntervalInSeconds": s3_interval_seconds},
                         "CompressionFormat": "UNCOMPRESSED",
-                        "EncryptionConfiguration": {"NoEncryptionConfig": "NoEncryption"},
-                        "CloudWatchLoggingOptions": {"Enabled": false},
+                        "EncryptionConfiguration": match &stream.destination.s3_kms_key {
+                            Some(key) => json!({"KMSEncryptionConfig": {"AWSKMSKeyARN": key}}),
+                            None => json!({"NoEncryptionConfig": "NoEncryption"}),
+                        },
+                        "CloudWatchLoggingOptions": stream.destination.logging.as_ref()
+                            .map_or_else(|| json!({"Enabled": false}), |options| json!(options)),
                         "S3BackupMode": "Disabled"
                     }
                 }],
@@ -811,10 +820,18 @@ impl FirehoseHandler {
         if let Some(prefix) = &stream.destination.s3_error_output_prefix {
             extended_s3["ErrorOutputPrefix"] = json!(prefix);
         }
-        if let Some(partitioning) = &stream.destination.s3_partitioning {
+        if stream.destination.s3_partitioning.is_some() {
             extended_s3["DynamicPartitioningConfiguration"] = json!({"Enabled": true});
-            extended_s3["ProcessingConfiguration"] =
-                json!(routing::processing_description(&partitioning.query));
+        }
+        if let Some(processing) = routing::s3_processing_description(
+            stream
+                .destination
+                .s3_partitioning
+                .as_ref()
+                .map(|config| config.query.as_str()),
+            stream.destination.s3_append_delimiter,
+        ) {
+            extended_s3["ProcessingConfiguration"] = json!(processing);
         }
         if let Some(target) = &stream.destination.iceberg {
             description["DeliveryStreamDescription"]["Destinations"][0] = json!({
@@ -897,9 +914,10 @@ impl FirehoseHandler {
             description["DeliveryStreamDescription"]["DeliveryStreamEncryptionConfiguration"] =
                 json!({"KeyType": key_type, "Status": "ENABLED"});
         }
-        if stream.terminal_failure {
+        if stream.terminal_failure || (stream.is_direct_s3() && stream.delivery_attempts > 0) {
             description["DeliveryStreamDescription"]["LocallyCloudDeliveryFailure"] = json!({
-                "State": "RETRY_EXHAUSTED",
+                "State": if stream.terminal_failure { "RETRY_EXHAUSTED" } else { "RETRYING" },
+                "ErrorCode": stream.primary_failure.code(),
                 "Attempts": stream.delivery_attempts,
                 "RetainedRecordCount": stream.retained.len(),
                 "PendingRecordCount": stream.pending.len(),
@@ -1391,14 +1409,25 @@ impl Inner {
                     let observed_at = Instant::now();
                     if let Err(failure) = outcome {
                         let (cause, status) = failure.diagnostic();
-                        locallycloud_core::observability::log_service_error(
-                            "firehose",
-                            Some("DeliverBatch"),
-                            &batch.token.to_string(),
-                            cause,
-                            status,
-                        );
-                        self.log_delivery_error(&batch, failure).await;
+                        let direct_s3 =
+                            batch.destination.iceberg.is_none() && !batch.legacy_kinesis_s3;
+                        let new_failure = batch.first_attempt || batch.primary_failure != failure;
+                        if direct_s3 && new_failure {
+                            tracing::warn!(service = "firehose", operation = "DeliverBatch",
+                                request_id = %batch.token, cause_code = cause, status,
+                                "Firehose could not deliver the retained S3 batch");
+                        } else if !direct_s3 {
+                            locallycloud_core::observability::log_service_error(
+                                "firehose",
+                                Some("DeliverBatch"),
+                                &batch.token.to_string(),
+                                cause,
+                                status,
+                            );
+                        }
+                        if !direct_s3 || new_failure {
+                            self.log_delivery_error(&batch, failure).await;
+                        }
                     }
                     let inner = self.clone();
                     if tokio::task::spawn_blocking(move || {
@@ -1909,6 +1938,13 @@ impl Inner {
                 let pin_prefix =
                     stream.iceberg_policy().is_none() && stream.batch_s3_prefix.is_none();
                 if pin_prefix {
+                    if destination.s3_partitioning.is_none() && destination.prefix.contains("!{") {
+                        let started = stream.pending_since.or_else(|| StartedAt::at(now).ok())?;
+                        destination.prefix = partitioning::render_static_prefix(
+                            &destination.prefix,
+                            started.unix_ms,
+                        )?;
+                    }
                     stream.batch_s3_prefix = Some(destination.prefix.clone());
                 } else if let Some(prefix) = &stream.batch_s3_prefix {
                     destination.prefix.clone_from(prefix);
@@ -1952,8 +1988,10 @@ impl Inner {
                 Some(Batch {
                     phase: stream.phase,
                     primary_failure: stream.primary_failure,
+                    first_attempt: stream.delivery_attempts == 0,
                     key: key.clone(),
                     generation: stream.generation,
+                    version: stream.version,
                     token,
                     destination,
                     role_caller: stream.role_caller.clone(),
@@ -2097,8 +2135,14 @@ impl Inner {
             .map_err(FailureCode::from);
         }
         let key = object_key(&batch.destination.prefix, &batch.key.name, batch.token);
-        let body = Bytes::from(batch.records.iter().flatten().copied().collect::<Vec<_>>());
-        self.put_s3(batch, &key, body).await
+        let mut body = Vec::new();
+        for record in &batch.records {
+            body.extend(record);
+            if batch.destination.s3_append_delimiter {
+                body.push(b'\n');
+            }
+        }
+        self.put_s3(batch, &key, Bytes::from(body)).await
     }
 
     async fn put_s3(&self, batch: &Batch, key: &str, body: Bytes) -> Result<(), FailureCode> {
@@ -2131,6 +2175,14 @@ impl Inner {
             return Err(FailureCode::InternalError);
         };
         headers.insert(http::header::AUTHORIZATION, authorization);
+        if let Some(key_arn) = &batch.destination.s3_kms_key {
+            let key_arn = HeaderValue::from_str(key_arn).map_err(|_| FailureCode::InternalError)?;
+            headers.insert(
+                "x-amz-server-side-encryption",
+                HeaderValue::from_static("aws:kms"),
+            );
+            headers.insert("x-amz-server-side-encryption-aws-kms-key-id", key_arn);
+        }
         locallycloud_core::integration::identity::IdentityPropagator::attach(
             &mut headers,
             &locallycloud_core::integration::identity::CallerIdentity::AssumedRole {
@@ -2160,7 +2212,11 @@ impl Inner {
             .get("etag")
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| !value.is_empty());
-        if response.status() == http::StatusCode::FORBIDDEN {
+        if matches!(
+            response.status(),
+            http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN
+        ) {
+            use iceberg::S3ErrorCode;
             let status = response.status();
             let body = tokio::time::timeout(
                 Duration::from_secs(self.config.s3_dispatch_timeout_secs),
@@ -2169,10 +2225,20 @@ impl Inner {
             .await
             .map_err(|_| FailureCode::InternalError)?
             .map_err(|_| FailureCode::InternalError)?;
-            return Err(if iceberg::s3_access_denied(status, &body) {
-                FailureCode::S3AccessDenied
-            } else {
-                FailureCode::InternalError
+            return Err(match (status, iceberg::s3_error_code(&body)) {
+                (http::StatusCode::FORBIDDEN, Some(S3ErrorCode::AccessDenied)) => {
+                    FailureCode::S3AccessDenied
+                }
+                (http::StatusCode::BAD_REQUEST, Some(S3ErrorCode::KmsDisabled)) => {
+                    FailureCode::S3KmsDisabled
+                }
+                (http::StatusCode::BAD_REQUEST, Some(S3ErrorCode::KmsInvalidState)) => {
+                    FailureCode::S3KmsInvalidState
+                }
+                (http::StatusCode::BAD_REQUEST, Some(S3ErrorCode::KmsNotFound)) => {
+                    FailureCode::S3KmsNotFound
+                }
+                _ => FailureCode::S3NotAcknowledged,
             });
         }
         if !response.status().is_success() || !has_etag {
@@ -2546,6 +2612,8 @@ struct ExtendedS3DestinationConfiguration {
     dynamic_partitioning_configuration: Option<partitioning::Settings>,
     processing_configuration: Option<routing::ProcessingConfiguration>,
     error_output_prefix: Option<String>,
+    encryption_configuration: Option<s3_encryption::S3EncryptionConfiguration>,
+    cloud_watch_logging_options: Option<LoggingOptions>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2651,14 +2719,23 @@ impl DestinationConfig {
             return Err(unsupported("CompressionFormat must be UNCOMPRESSED"));
         }
         let prefix = validate_extended_s3_prefix(config.prefix.unwrap_or_default())?;
+        let processors = routing::parse_processors(config.processing_configuration.as_ref(), true)?;
         let s3_partitioning = partitioning::Config::parse(
             &prefix,
             config.error_output_prefix.as_deref(),
             config.dynamic_partitioning_configuration.as_ref(),
-            config.processing_configuration.as_ref(),
+            processors.query,
         )?;
         let bucket = validate_bucket_arn(&config.bucket_arn)?;
         validate_role_arn(&config.role_arn, &scope.account_id)?;
+        let s3_kms_key = match config.encryption_configuration {
+            Some(encryption) => encryption.kms_key(scope)?,
+            None => None,
+        };
+        let logging = config.cloud_watch_logging_options;
+        if let Some(options) = &logging {
+            options.validate()?;
+        }
         Ok(Self {
             s3_role_arn: config.role_arn.clone(),
             role_arn: config.role_arn,
@@ -2668,14 +2745,16 @@ impl DestinationConfig {
             iceberg: None,
             routing: None,
             s3_partitioning,
+            s3_append_delimiter: processors.append_delimiter,
             s3_error_output_prefix: config.error_output_prefix,
+            s3_kms_key,
             s3_buffering_hints: Some(BufferingHints {
                 size_in_m_bs: Some(i64::from(size_mib)),
                 interval_in_seconds: Some(i64::from(interval_seconds)),
             }),
             iceberg_delivery: None,
             error_backup: None,
-            logging: None,
+            logging,
         })
     }
 }
@@ -2799,7 +2878,9 @@ fn validate_iceberg_configuration(
         iceberg_delivery: Some(policy),
         routing,
         s3_partitioning: None,
+        s3_append_delimiter: false,
         s3_error_output_prefix: None,
+        s3_kms_key: None,
         s3_buffering_hints: config.s3_configuration.buffering_hints,
         error_backup,
         logging,
@@ -3037,7 +3118,9 @@ mod tests {
                 iceberg: None,
                 routing: None,
                 s3_partitioning: None,
+                s3_append_delimiter: false,
                 s3_error_output_prefix: None,
+                s3_kms_key: None,
                 s3_buffering_hints: None,
                 iceberg_delivery: None,
                 error_backup: None,
@@ -3307,7 +3390,9 @@ mod tests {
                     iceberg: None,
                     routing: None,
                     s3_partitioning: None,
+                    s3_append_delimiter: false,
                     s3_error_output_prefix: None,
+                    s3_kms_key: None,
                     s3_buffering_hints: None,
                     iceberg_delivery: None,
                     error_backup: None,
@@ -3378,7 +3463,9 @@ mod tests {
                     iceberg: None,
                     routing: None,
                     s3_partitioning: None,
+                    s3_append_delimiter: false,
                     s3_error_output_prefix: None,
+                    s3_kms_key: None,
                     s3_buffering_hints: None,
                     iceberg_delivery: None,
                     error_backup: None,

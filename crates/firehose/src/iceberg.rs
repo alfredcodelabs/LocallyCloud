@@ -140,9 +140,22 @@ pub(super) enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 pub(super) fn s3_access_denied(status: http::StatusCode, body: &[u8]) -> bool {
+    status == http::StatusCode::FORBIDDEN && s3_error_code(body) == Some(S3ErrorCode::AccessDenied)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum S3ErrorCode {
+    AccessDenied,
+    KmsDisabled,
+    KmsInvalidState,
+    KmsNotFound,
+    Other,
+}
+
+pub(super) fn s3_error_code(body: &[u8]) -> Option<S3ErrorCode> {
     use quick_xml::events::Event;
-    if status != http::StatusCode::FORBIDDEN || body.len() > MAX_S3_ERROR_BODY {
-        return false;
+    if body.len() > MAX_S3_ERROR_BODY {
+        return None;
     }
     let mut reader = quick_xml::Reader::from_reader(body);
     let mut depth = 0_u8;
@@ -153,36 +166,42 @@ pub(super) fn s3_access_denied(status: http::StatusCode, body: &[u8]) -> bool {
         match reader.read_event() {
             Ok(Event::Start(tag)) => {
                 if in_code || depth >= 8 {
-                    return false;
+                    return None;
                 }
                 if depth == 0 {
                     if root_seen || tag.local_name().as_ref() != "Error" {
-                        return false;
+                        return None;
                     }
                     root_seen = true;
                 }
                 depth += 1;
                 if depth == 2 && tag.local_name().as_ref() == "Code" {
                     if code.is_some() {
-                        return false;
+                        return None;
                     }
                     in_code = true;
                 }
             }
             Ok(Event::Text(text)) if in_code => {
                 if code.is_some() {
-                    return false;
+                    return None;
                 }
-                code = Some(text.as_ref() == "AccessDenied");
+                code = Some(match text.as_ref() {
+                    "AccessDenied" => S3ErrorCode::AccessDenied,
+                    "KMS.DisabledException" => S3ErrorCode::KmsDisabled,
+                    "KMS.KMSInvalidStateException" => S3ErrorCode::KmsInvalidState,
+                    "KMS.NotFoundException" => S3ErrorCode::KmsNotFound,
+                    _ => S3ErrorCode::Other,
+                });
             }
             Ok(Event::Text(text))
                 if depth == 0 && !text.as_ref().bytes().all(|b| b.is_ascii_whitespace()) =>
             {
-                return false
+                return None
             }
             Ok(Event::End(_)) => {
                 if depth == 0 || (in_code && code.is_none()) {
-                    return false;
+                    return None;
                 }
                 in_code = false;
                 depth -= 1;
@@ -193,12 +212,12 @@ pub(super) fn s3_access_denied(status: http::StatusCode, body: &[u8]) -> bool {
                     || in_code
                     || (depth == 1 && tag.local_name().as_ref() == "Code") =>
             {
-                return false
+                return None
             }
-            Ok(Event::DocType(_)) | Err(_) => return false,
-            Ok(Event::CData(_) | Event::GeneralRef(_)) if in_code || depth == 0 => return false,
-            Ok(Event::Decl(_)) if root_seen => return false,
-            Ok(Event::Eof) => return root_seen && depth == 0 && code == Some(true),
+            Ok(Event::DocType(_)) | Err(_) => return None,
+            Ok(Event::CData(_) | Event::GeneralRef(_)) if in_code || depth == 0 => return None,
+            Ok(Event::Decl(_)) if root_seen => return None,
+            Ok(Event::Eof) => return code.filter(|_| root_seen && depth == 0),
             _ => {}
         }
     }

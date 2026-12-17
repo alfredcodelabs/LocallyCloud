@@ -363,10 +363,15 @@ pub async fn deliver(
     }
     let dispatcher = registry.internal_dispatcher().ok_or(DeliveryFailure)?;
     let engine = DeliveryEngine::new(dispatcher).with_source_arn(request.source_arn.as_deref());
+    let mut correlation = None;
     let result = if event_expired(request, OffsetDateTime::now_utc()) {
         Err(())
     } else {
-        match target_call(request, region, account, InvocationMode::AsyncTarget) {
+        let call = target_call(request, region, account, InvocationMode::AsyncTarget);
+        if request.dead_letter_arn.is_some() {
+            correlation = call.as_ref().ok().map(|call| call.correlation.clone());
+        }
+        match call {
             Ok(call) if arn_service(&request.arn) == Some("events") => {
                 let delivery = deliver_event_bus(&engine, registry, request, region, account, call);
                 tokio::time::timeout(remaining_age_or_max(request), delivery)
@@ -408,9 +413,13 @@ pub async fn deliver(
 
     // DeliveryEngine only reports the failure; EventBridge owns one explicit DLQ attempt.
     if let Some(dlq_request) = request.dead_letter_request(region) {
-        let call = target_call(&dlq_request, region, account, InvocationMode::AsyncTarget)
+        let mut call = target_call(&dlq_request, region, account, InvocationMode::AsyncTarget)
             .map_err(|_| DeliveryFailure)?;
-        if engine
+        if let Some(correlation) = correlation {
+            call.correlation = correlation.child();
+        }
+        let flow_id = call.correlation.flow_id.clone();
+        let result = engine
             .deliver_async_checked(
                 call,
                 &AsyncDeliveryPolicy {
@@ -427,10 +436,26 @@ pub async fn deliver(
                     )
                 },
             )
-            .await
-            .is_ok()
-        {
-            return Ok(());
+            .await;
+        match result {
+            Ok(()) => {
+                tracing::info!(
+                    service = request.source_service,
+                    %flow_id,
+                    cause_code = "dead_letter_delivered",
+                    "Failed target invocation delivered to its dead-letter queue"
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    service = request.source_service,
+                    %flow_id,
+                    cause_code = "dead_letter_delivery_failed",
+                    status = error.last_status,
+                    "Failed target invocation could not be delivered to its dead-letter queue"
+                );
+            }
         }
     }
     Err(DeliveryFailure)
@@ -989,6 +1014,53 @@ mod tests {
             request.dead_letter_request("us-east-1").unwrap().arn,
             valid_cross_account
         );
+    }
+
+    #[tokio::test]
+    async fn failed_rule_target_and_dead_letter_delivery_share_the_same_flow() {
+        use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+        use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct QueueRecorder(Mutex<Vec<(String, String)>>);
+
+        #[async_trait::async_trait]
+        impl NativeHandler for QueueRecorder {
+            async fn handle(&self, request: ServiceRequest) -> axum::response::Response {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let url = body["QueueUrl"].as_str().unwrap();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((url.into(), request.request_id));
+                let status = if url.ends_with("/dlq") { 200 } else { 400 };
+                http::Response::builder()
+                    .status(status)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }
+        }
+
+        let registry = ServiceRegistry::with_known_services();
+        let recorder = Arc::new(QueueRecorder::default());
+        registry.register_native(
+            ServiceName::new("sqs"),
+            ServiceMetadata::new(AwsProtocol::Json10, Some("AmazonSQS")),
+            recorder.clone(),
+        );
+        crate::register(&registry);
+        let request = request("arn:aws:sqs:us-east-1:000000000000:ingestion", json!({}));
+        assert!(deliver(&registry, &request, "us-east-1", "000000000000")
+            .await
+            .is_ok());
+        let calls = recorder.0.lock().unwrap();
+        let [(target, target_flow), (dlq, dlq_flow)] = calls.as_slice() else {
+            panic!("expected one target attempt and one dead-letter attempt: {calls:?}");
+        };
+        assert!(target.ends_with("/ingestion"));
+        assert!(dlq.ends_with("/dlq"));
+        assert_eq!(target_flow, dlq_flow);
     }
 
     #[test]

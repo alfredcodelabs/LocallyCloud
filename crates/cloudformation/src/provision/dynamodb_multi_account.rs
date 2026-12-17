@@ -118,6 +118,7 @@ impl Provisioner {
                 "{logical} multi-account GlobalTable must contain only the local replica"
             )));
         };
+        validate_dynamodb_replica_encryption(logical, replica)?;
         dynamodb_known_object_fields(
             logical,
             "Replica",

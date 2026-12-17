@@ -28,6 +28,8 @@ mod pipe_stream;
 
 pub(crate) const PIPE_LIST_LIMIT: &str = "Limit";
 const MAX_PIPE_LIST_RESULTS: u64 = 100;
+const MAX_SOURCE_ERROR_BYTES: usize = 4096;
+const RECEIVE_MESSAGE: &str = "AmazonSQS.ReceiveMessage";
 
 pub struct PipesService {
     pub store: Arc<EbStore>,
@@ -389,6 +391,7 @@ impl PipesService {
             source_creation_timestamp: None,
             source_start_timestamp: crate::model::source_start_timestamp(),
             source_cursor: 0,
+            state_reason: None,
         };
         pipe_persistence::save(self.store.state_db(), account, region, &pipe)
             .map_err(PipesError::Internal)?;
@@ -715,6 +718,7 @@ impl PipesService {
                     && stored.desired_state == item.desired_state
                 {
                     stored.current_state = "STOPPED".into();
+                    stored.state_reason = None;
                 }
             });
             if let Ok(mut workers) = self.workers.lock() {
@@ -740,6 +744,7 @@ impl PipesService {
                     return;
                 }
                 stored.current_state = "RUNNING".into();
+                stored.state_reason = None;
             }
             loop {
                 let scope = store.scope(&account, &region).await;
@@ -765,14 +770,30 @@ impl PipesService {
                     tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
                     continue;
                 }
-                let batch = match poll_source(&registry, &current, &region, &account, &store.config)
-                    .await
-                {
-                    Ok(batch) => batch,
-                    Err(()) => {
-                        tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
-                        continue;
+                let poll = poll_sqs_source(&registry, &current, &region, &account).await;
+                let reason = poll.as_ref().err().map(|failure| failure.state_reason());
+                if current.state_reason != reason {
+                    let mut state = scope.write().await;
+                    let Some(stored) = state.pipes.get_mut(&item.name).filter(|stored| {
+                        stored.generation == item.generation && stored.current_state == "RUNNING"
+                    }) else {
+                        break;
+                    };
+                    stored.state_reason = reason;
+                    if let Err(failure) = &poll {
+                        warn!(
+                            service = "pipes",
+                            operation = "ReceiveMessage",
+                            cause_code = "pipe_source_poll_failed",
+                            pipe_arn = %current.arn,
+                            status = failure.status().map(|status| status.as_u16()),
+                            "Pipe could not poll its SQS source"
+                        );
                     }
+                }
+                let Ok(batch) = poll else {
+                    tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
+                    continue;
                 };
                 for record in &batch.records {
                     if !process_record(
@@ -842,16 +863,21 @@ fn worker_key(account: &str, region: &str, name: &str) -> String {
     format!("{account}:{region}:{name}")
 }
 fn pipe_json(pipe: &Pipe) -> Value {
-    let mut value = json!({"Name":pipe.name,"Arn":pipe.arn,"Source":pipe.source,"SourceParameters":pipe.source_parameters,"Enrichment":pipe.enrichment,"EnrichmentParameters":pipe.enrichment_parameters,"Target":pipe.target,"TargetParameters":pipe.target_parameters,"RoleArn":pipe.role_arn,"DesiredState":pipe.desired_state,"CurrentState":pipe.current_state});
-    if let Some(description) = &pipe.description {
-        value["Description"] = json!(description);
-    }
+    let mut value = pipe_summary(pipe);
+    value["SourceParameters"] = pipe.source_parameters.clone();
+    value["Enrichment"] = json!(pipe.enrichment);
+    value["EnrichmentParameters"] = pipe.enrichment_parameters.clone();
+    value["TargetParameters"] = pipe.target_parameters.clone();
+    value["RoleArn"] = json!(pipe.role_arn);
     value
 }
 fn pipe_summary(pipe: &Pipe) -> Value {
     let mut value = json!({"Name":pipe.name,"Arn":pipe.arn,"Source":pipe.source,"Target":pipe.target,"DesiredState":pipe.desired_state,"CurrentState":pipe.current_state});
     if let Some(description) = &pipe.description {
         value["Description"] = json!(description);
+    }
+    if let Some(reason) = pipe.state_reason {
+        value["StateReason"] = json!(reason);
     }
     value
 }
@@ -869,6 +895,63 @@ struct PollBatch {
     source_creation_timestamp: Option<f64>,
 }
 
+async fn poll_sqs_source(
+    registry: &ServiceRegistry,
+    pipe: &Pipe,
+    region: &str,
+    account: &str,
+) -> Result<PollBatch, SourceDispatchFailure> {
+    if PipeSource::of(&pipe.source) != Some(PipeSource::Sqs) {
+        return Err(SourceDispatchFailure::InvalidRequest);
+    }
+    let name = pipe
+        .source
+        .rsplit(':')
+        .next()
+        .ok_or(SourceDispatchFailure::InvalidRequest)?;
+    let queue_region = pipe.source.split(':').nth(3).unwrap_or(region);
+    let queue_account = pipe.source.split(':').nth(4).unwrap_or(account);
+    let url = format!("https://sqs.{queue_region}.amazonaws.com/{queue_account}/{name}");
+    let batch = find_number(&pipe.source_parameters, "BatchSize").unwrap_or(10);
+    let response = dispatch_json(
+        registry,
+        pipe,
+        account,
+        "sqs",
+        RECEIVE_MESSAGE,
+        json!({"QueueUrl":url,"MaxNumberOfMessages":batch}),
+        region,
+    )
+    .await?;
+    let records = response
+        .get("Messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|message| {
+            let body = message
+                .get("Body")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let parsed = serde_json::from_str(body)
+                .unwrap_or_else(|_| Value::String(body.into()));
+            PolledRecord {
+                payload: json!({"body":parsed,"messageId":message.get("MessageId"),"attributes":message.get("Attributes")}),
+                receipt: message
+                    .get("ReceiptHandle")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                stream_checkpoint: None,
+                source_expires_at: None,
+            }
+        })
+        .collect();
+    Ok(PollBatch {
+        records,
+        source_creation_timestamp: None,
+    })
+}
+
 async fn poll_source(
     registry: &ServiceRegistry,
     pipe: &Pipe,
@@ -877,50 +960,6 @@ async fn poll_source(
     config: &crate::EventBridgeConfig,
 ) -> Result<PollBatch, ()> {
     let kind = PipeSource::of(&pipe.source).ok_or(())?;
-    if kind == PipeSource::Sqs {
-        let name = pipe.source.rsplit(':').next().ok_or(())?;
-        let queue_region = pipe.source.split(':').nth(3).unwrap_or(region);
-        let queue_account = pipe.source.split(':').nth(4).unwrap_or(account);
-        let url = format!("https://sqs.{queue_region}.amazonaws.com/{queue_account}/{name}");
-        let batch = find_number(&pipe.source_parameters, "BatchSize").unwrap_or(10);
-        let response = dispatch_json(
-            registry,
-            pipe,
-            account,
-            "sqs",
-            "AmazonSQS.ReceiveMessage",
-            json!({"QueueUrl":url,"MaxNumberOfMessages":batch}),
-            region,
-        )
-        .await?;
-        let records = response
-            .get("Messages")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|message| {
-                let body = message
-                    .get("Body")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let parsed = serde_json::from_str(body)
-                    .unwrap_or_else(|_| Value::String(body.into()));
-                PolledRecord {
-                    payload: json!({"body":parsed,"messageId":message.get("MessageId"),"attributes":message.get("Attributes")}),
-                    receipt: message
-                        .get("ReceiptHandle")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    stream_checkpoint: None,
-                    source_expires_at: None,
-                }
-            })
-            .collect();
-        return Ok(PollBatch {
-            records,
-            source_creation_timestamp: None,
-        });
-    }
 
     let mut source_retention_seconds = KINESIS_DEFAULT_RETENTION_HOURS * 3600.0;
     let source_creation_timestamp = if kind == PipeSource::Kinesis {
@@ -934,7 +973,8 @@ async fn poll_source(
             json!({"StreamName":kinesis_stream_name(&pipe.source).ok_or(())?}),
             region,
         )
-        .await?;
+        .await
+        .map_err(|_| ())?;
         source_retention_seconds = description["StreamDescription"]["RetentionPeriodHours"]
             .as_f64()
             .unwrap_or(KINESIS_DEFAULT_RETENTION_HOURS)
@@ -986,7 +1026,7 @@ async fn poll_source(
             let response = dispatch_json(
             registry, pipe, account, service, &target,
             json!({"ShardIterator":cursor,"Limit":limit.saturating_sub(records.len() as u64).max(1)}), region,
-        ).await?;
+        ).await.map_err(|_| ())?;
             for payload in response
                 .get("Records")
                 .and_then(Value::as_array)
@@ -1066,8 +1106,9 @@ async fn discover_stream_shards(
         if let Some(shard) = &exclusive_start {
             request["ExclusiveStartShardId"] = json!(shard);
         }
-        let description =
-            dispatch_json(registry, pipe, account, service, &target, request, region).await?;
+        let description = dispatch_json(registry, pipe, account, service, &target, request, region)
+            .await
+            .map_err(|_| ())?;
         let page = stream_shard_ids(&description)?;
         let next = if kinesis {
             if description
@@ -1133,7 +1174,8 @@ async fn create_stream_iterator(
         }
     }
     dispatch_json(registry, pipe, account, service, &target, request, region)
-        .await?
+        .await
+        .map_err(|_| ())?
         .get("ShardIterator")
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -1460,6 +1502,43 @@ fn find_number(value: &Value, key: &str) -> Option<u64> {
     find_value(value, key).and_then(Value::as_u64)
 }
 
+#[derive(Debug)]
+enum SourceDispatchFailure {
+    InvalidRequest,
+    AccessDenied,
+    KmsAccessDenied,
+    Unavailable,
+    Rejected(http::StatusCode),
+    InvalidResponse,
+}
+
+impl SourceDispatchFailure {
+    fn state_reason(&self) -> &'static str {
+        // https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-pipes-error-troubleshooting.html
+        match self {
+            Self::AccessDenied | Self::Rejected(http::StatusCode::FORBIDDEN) => {
+                "Pipes does not have required permissions to receive messages from the source queue"
+            }
+            Self::KmsAccessDenied => "Pipes could not decrypt messages from the source queue",
+            Self::InvalidRequest => "Pipes could not construct a request for the source queue",
+            Self::Unavailable => "Pipes could not reach the source queue",
+            Self::Rejected(_) => "The source queue rejected ReceiveMessage",
+            Self::InvalidResponse => "The source queue returned an invalid ReceiveMessage response",
+        }
+    }
+
+    fn status(&self) -> Option<http::StatusCode> {
+        match self {
+            Self::KmsAccessDenied => Some(http::StatusCode::BAD_REQUEST),
+            Self::Rejected(status) => Some(*status),
+            Self::InvalidRequest
+            | Self::AccessDenied
+            | Self::Unavailable
+            | Self::InvalidResponse => None,
+        }
+    }
+}
+
 async fn dispatch_json(
     registry: &ServiceRegistry,
     pipe: &Pipe,
@@ -1468,8 +1547,11 @@ async fn dispatch_json(
     target: &str,
     body: Value,
     region: &str,
-) -> Result<Value, ()> {
-    let action = target.rsplit('.').next().ok_or(())?;
+) -> Result<Value, SourceDispatchFailure> {
+    let action = target
+        .rsplit('.')
+        .next()
+        .ok_or(SourceDispatchFailure::InvalidRequest)?;
     let permission = format!("{service}:{action}");
     if !delivery::authorize_role_execution(
         registry,
@@ -1480,9 +1562,11 @@ async fn dispatch_json(
         &pipe.source,
         (account, region),
     ) {
-        return Err(());
+        return Err(SourceDispatchFailure::AccessDenied);
     }
-    let dispatcher = registry.internal_dispatcher().ok_or(())?;
+    let dispatcher = registry
+        .internal_dispatcher()
+        .ok_or(SourceDispatchFailure::Unavailable)?;
     let mut headers = HeaderMap::new();
     IdentityPropagator::attach(
         &mut headers,
@@ -1493,7 +1577,7 @@ async fn dispatch_json(
     );
     headers.insert(
         "x-amz-target",
-        HeaderValue::from_str(target).map_err(|_| ())?,
+        HeaderValue::from_str(target).map_err(|_| SourceDispatchFailure::InvalidRequest)?,
     );
     headers.insert(
         "content-type",
@@ -1508,9 +1592,11 @@ async fn dispatch_json(
         HeaderValue::from_str(&format!(
             "AWS4-HMAC-SHA256 Credential=locallycloud/19700101/{region}/{service}/aws4_request"
         ))
-        .map_err(|_| ())?,
+        .map_err(|_| SourceDispatchFailure::InvalidRequest)?,
     );
-    let uri: Uri = "/".parse().map_err(|_| ())?;
+    let uri: Uri = "/"
+        .parse()
+        .map_err(|_| SourceDispatchFailure::InvalidRequest)?;
     let response = dispatcher
         .dispatch_scoped_from(
             &Method::POST,
@@ -1523,16 +1609,32 @@ async fn dispatch_json(
             Some(&pipe.arn),
         )
         .await;
-    if !response.status().is_success() {
-        return Err(());
+    let status = response.status();
+    if !status.is_success() {
+        if target == RECEIVE_MESSAGE && status == http::StatusCode::BAD_REQUEST {
+            let encryption_denied = to_bytes(response.into_body(), MAX_SOURCE_ERROR_BYTES)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|body| {
+                    body["__type"]
+                        .as_str()
+                        .and_then(|code| code.rsplit('#').next())
+                        == Some("KMS.AccessDeniedException")
+                });
+            if encryption_denied {
+                return Err(SourceDispatchFailure::KmsAccessDenied);
+            }
+        }
+        return Err(SourceDispatchFailure::Rejected(status));
     }
     let bytes = to_bytes(response.into_body(), 15 * 1024 * 1024)
         .await
-        .map_err(|_| ())?;
+        .map_err(|_| SourceDispatchFailure::InvalidResponse)?;
     if bytes.is_empty() {
         Ok(Value::Null)
     } else {
-        serde_json::from_slice(&bytes).map_err(|_| ())
+        serde_json::from_slice(&bytes).map_err(|_| SourceDispatchFailure::InvalidResponse)
     }
 }
 
@@ -1650,6 +1752,7 @@ mod tests {
     struct SqsRecorder {
         message: Mutex<Option<Value>>,
         calls: Mutex<Vec<(String, Value)>>,
+        reject_receive: std::sync::atomic::AtomicBool,
     }
 
     impl SqsRecorder {
@@ -1657,6 +1760,7 @@ mod tests {
             Self {
                 message: Mutex::new(Some(message)),
                 calls: Mutex::new(Vec::new()),
+                reject_receive: Default::default(),
             }
         }
     }
@@ -1676,6 +1780,16 @@ mod tests {
                 .unwrap()
                 .push((target.clone(), body.clone()));
             match target.as_str() {
+                "AmazonSQS.ReceiveMessage"
+                    if self
+                        .reject_receive
+                        .load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    json_response(
+                        400,
+                        json!({"__type":"com.amazonaws.sqs#KMS.AccessDeniedException","message":"private detail"}),
+                    )
+                }
                 "AmazonSQS.ReceiveMessage" => {
                     let message = self.message.lock().unwrap().take();
                     json_response(
@@ -1870,9 +1984,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqs_source_is_deleted_only_after_target_delivery() {
+    async fn sqs_poll_reports_rejection_and_recovers_before_deleting_message() {
         let registry = ServiceRegistry::with_known_services();
         let sqs = Arc::new(SqsRecorder::with_message(json!({"kind":"ok"})));
+        sqs.reject_receive
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         registry.register_native(
             ServiceName::new("sqs"),
             ServiceMetadata::new(AwsProtocol::Json10, Some("AmazonSQS")),
@@ -1899,6 +2015,31 @@ mod tests {
             .await
             .unwrap();
 
+        let reason = "Pipes could not decrypt messages from the source queue";
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let description = service
+                    .describe(Some("sqs-delete"), "000000000000", "us-east-1")
+                    .await
+                    .unwrap();
+                if description.get("StateReason").is_some() {
+                    assert_eq!(description["StateReason"], reason);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("source polling reports the rejection");
+        let listed = service
+            .list("000000000000", "us-east-1", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listed["Pipes"][0]["StateReason"], reason);
+        assert!(sqs.message.lock().unwrap().is_some());
+        sqs.reject_receive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
         for _ in 0..100 {
             if sqs
                 .calls
@@ -1911,6 +2052,11 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let description = service
+            .describe(Some("sqs-delete"), "000000000000", "us-east-1")
+            .await
+            .unwrap();
+        assert!(description.get("StateReason").is_none());
         let calls = sqs.calls.lock().unwrap();
         let send = calls
             .iter()
@@ -2083,6 +2229,7 @@ mod tests {
             source_creation_timestamp: None,
             source_start_timestamp: crate::model::source_start_timestamp(),
             source_cursor: 0,
+            state_reason: None,
         };
         let output = invoke_sync_enrichment(
             &registry,
@@ -2239,6 +2386,7 @@ mod tests {
             source_creation_timestamp: None,
             source_start_timestamp: crate::model::source_start_timestamp(),
             source_cursor: 0,
+            state_reason: None,
         };
         assert!(record_matches(&pipe, &payload));
         pipe.source_parameters = json!({});

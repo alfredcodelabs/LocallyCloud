@@ -2459,6 +2459,7 @@ impl Provisioner {
             })?;
         let mut regions = std::collections::BTreeSet::new();
         for entry in entries {
+            validate_dynamodb_replica_encryption(logical_id, entry)?;
             dynamodb_known_object_fields(
                 logical_id,
                 "Replica",
@@ -7932,6 +7933,15 @@ fn dynamodb_known_object_fields(
     Ok(())
 }
 
+fn validate_dynamodb_replica_encryption(logical_id: &str, replica: &Value) -> Result<(), CfnError> {
+    if replica.get("SSESpecification").is_some() {
+        return Err(CfnError::Unsupported(format!(
+            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].SSESpecification"
+        )));
+    }
+    Ok(())
+}
+
 fn dynamodb_required_string<'a>(
     logical_id: &str,
     value: &'a Value,
@@ -11825,6 +11835,19 @@ mod tests {
             "Replicas": [{"Region": "us-east-1"}, {"Region": "us-west-2"}]
         });
         assert!(provisioner.global_table_properties("Orders", &base).is_ok());
+        let mut with_recovery = base.clone();
+        with_recovery["Replicas"][1]["PointInTimeRecoverySpecification"] =
+            json!({"PointInTimeRecoveryEnabled":true});
+        assert!(provisioner
+            .global_table_properties("Orders", &with_recovery)
+            .is_ok());
+        let mut with_replica_key = with_recovery.clone();
+        with_replica_key["Replicas"][1]["SSESpecification"] =
+            json!({"KMSMasterKeyId":"alias/replica-key"});
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &with_recovery, &with_replica_key),
+            Err(CfnError::Unsupported(message)) if message.contains("Replicas[].SSESpecification")
+        ));
         let mut wrong_region = base.clone();
         wrong_region["Replicas"] = json!([{"Region": "us-west-2"}]);
         assert!(provisioner

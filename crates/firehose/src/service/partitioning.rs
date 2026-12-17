@@ -46,7 +46,7 @@ impl Config {
         prefix: &str,
         error_prefix: Option<&str>,
         settings: Option<&Settings>,
-        processing: Option<&routing::ProcessingConfiguration>,
+        query: Option<String>,
     ) -> Result<Option<Self>, FirehoseError> {
         if settings
             .and_then(|settings| settings.retry_options.as_ref())
@@ -57,9 +57,11 @@ impl Config {
         if let Some(error_prefix) = error_prefix {
             parse_prefix(error_prefix, true)?;
         }
-        let query = routing::metadata_query(processing)?;
         match (settings.is_some_and(|settings| settings.enabled), query) {
-            (false, None) if !prefix.contains("!{") => Ok(None),
+            (false, None) => {
+                validate_static_prefix(prefix)?;
+                Ok(None)
+            }
             (true, Some(query)) if error_prefix.is_some() => {
                 validate_data_prefix(prefix)?;
                 Ok(Some(Self { query }))
@@ -69,10 +71,30 @@ impl Config {
                     .into(),
             )),
             (false, _) => Err(unsupported(
-                "MetadataExtraction and Prefix expressions require DynamicPartitioningConfiguration",
+                "MetadataExtraction requires DynamicPartitioningConfiguration",
             )),
         }
     }
+}
+
+pub(super) fn validate_static_prefix(prefix: &str) -> Result<(), FirehoseError> {
+    if parse_prefix(prefix, false)?
+        .iter()
+        .any(|part| matches!(part, Part::Key(_)))
+    {
+        return Err(unsupported(
+            "partitionKeyFromQuery requires DynamicPartitioningConfiguration",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn render_static_prefix(prefix: &str, timestamp_ms: u64) -> Option<String> {
+    let parts = parse_prefix(prefix, false).ok()?;
+    let arrival =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
+            .ok()?;
+    render_prefix(&parts, &[], arrival)
 }
 
 pub(super) fn validate_data_prefix(prefix: &str) -> Result<(), FirehoseError> {
@@ -155,6 +177,16 @@ fn render_prefix(
         }
     }
     safe_key(&prefix).then_some(prefix)
+}
+
+// https://docs.aws.amazon.com/firehose/latest/dev/s3-object-name.html
+fn object_key(prefix: &str, batch: &Batch, arrival: time::OffsetDateTime, token: Uuid) -> String {
+    let (year, month, day) = arrival.to_calendar_date();
+    let (hour, minute, second) = arrival.to_hms();
+    let month = month as u8;
+    let stream = &batch.key.name;
+    let version = batch.version;
+    format!("{prefix}{stream}-{version}-{year:04}-{month:02}-{day:02}-{hour:02}-{minute:02}-{second:02}-{token}")
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -267,7 +299,8 @@ impl Inner {
             .map(|(prefix, records)| Object {
                 key: object_key(
                     &prefix,
-                    &batch.key.name,
+                    batch,
+                    arrival,
                     routing::prefix_token(batch.token, &prefix),
                 ),
                 records,
@@ -279,7 +312,7 @@ impl Inner {
             failed.sort_unstable();
             // The error group uses a different token from successful records even if the prefixes coincide.
             objects.push(Object {
-                key: object_key(&error_prefix, &batch.key.name, batch.token),
+                key: object_key(&error_prefix, batch, arrival, batch.token),
                 records: failed,
                 failed: true,
                 acknowledged: false,
@@ -349,6 +382,9 @@ impl Inner {
                     body.push(b'\n');
                 } else {
                     body.extend(record);
+                    if batch.destination.s3_append_delimiter {
+                        body.push(b'\n');
+                    }
                 }
             }
             self.put_s3(batch, &object.key, Bytes::from(body)).await?;

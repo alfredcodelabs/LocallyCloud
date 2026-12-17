@@ -262,7 +262,11 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
                 let size = size
                     .as_str()
                     .filter(|size| size.len() <= MAX_LIFECYCLE_SIZE_DIGITS)
-                    .ok_or_else(invalid)?;
+                    .ok_or_else(|| {
+                        CfnError::Validation(format!(
+                            "AWS::S3::Bucket {logical} LifecycleConfiguration.Rules.{field} must be a string of at most {MAX_LIFECYCLE_SIZE_DIGITS} digits; quote the size in the template"
+                        ))
+                    })?;
                 filters.push_str(&element(field, size));
                 count += 1;
             }
@@ -449,11 +453,25 @@ mod tests {
             json!({"Rules":[{"Status":"Enabled","ExpirationInDays":1,"ExpiredObjectDeleteMarker":true}]}),
             json!({"Rules":[{"Status":"Enabled","Transitions":[{"StorageClass":"UNKNOWN","TransitionInDays":1}]}]}),
             json!({"Rules":[{"Status":"Enabled","ExpirationInDays":3,"ObjectSizeGreaterThan":"100","ObjectSizeLessThan":"100"}]}),
-            json!({"Rules":[{"Status":"Enabled","ExpirationInDays":3,"ObjectSizeLessThan":100}]}),
             json!({"Rules":[{"Status":"Enabled","NoncurrentVersionExpiration":{"NoncurrentDays":3},"NoncurrentVersionExpirationInDays":3}]}),
             json!({"Rules":[{"Status":"Enabled","Transition":{"StorageClass":"GLACIER","TransitionInDays":1},"Transitions":[{"StorageClass":"GLACIER","TransitionInDays":1}]}]}),
         ] {
             assert!(lifecycle("Bucket", &properties).is_err(), "{properties}");
+        }
+        // CloudFormation models both size filters as strings.
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-s3-bucket-rule.html
+        for field in ["ObjectSizeGreaterThan", "ObjectSizeLessThan"] {
+            let mut properties = json!({"Rules":[{"Status":"Enabled","ExpirationInDays":3}]});
+            properties["Rules"][0][field] = json!(100);
+            assert!(matches!(
+                lifecycle("Bucket", &properties),
+                Err(CfnError::Validation(message))
+                    if message.contains(field) && message.contains("quote the size")
+            ));
+            properties["Rules"][0][field] = json!("100");
+            assert!(lifecycle("Bucket", &properties)
+                .unwrap()
+                .contains(&format!("<{field}>100</{field}>")));
         }
         assert!(ownership(
             "Bucket",

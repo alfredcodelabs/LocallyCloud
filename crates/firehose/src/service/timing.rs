@@ -224,7 +224,9 @@ mod tests {
                 prefix: String::new(),
                 routing: None,
                 s3_partitioning: None,
+                s3_append_delimiter: false,
                 s3_error_output_prefix: None,
+                s3_kms_key: None,
                 s3_buffering_hints: None,
                 iceberg: Some(iceberg::Target {
                     database: "lake".into(),
@@ -424,7 +426,7 @@ mod tests {
         original.buffered_bytes = 0;
         original.destination.iceberg = None;
         original.destination.iceberg_delivery = None;
-        original.destination.prefix = "before/".into();
+        original.destination.prefix = "before/!{timestamp:yyyy-MM-dd}/".into();
         handler.inner.persist_create(&key, &original).unwrap();
         handler
             .inner
@@ -439,6 +441,9 @@ mod tests {
         let flush = now + Duration::from_secs(10);
         let batch = handler.inner.take_batches_at(flush).pop().unwrap();
         let token = batch.token;
+        let first_prefix = batch.destination.prefix.clone();
+        assert!(first_prefix.starts_with("before/"));
+        assert!(!first_prefix.contains("!{"));
         let update = |version: &str, prefix: &str| {
             decode::<UpdateDestinationRequest>(
                 &serde_json::to_vec(&json!({
@@ -452,7 +457,7 @@ mod tests {
             .unwrap()
         };
         handler
-            .update_destination(update("1", "after/"), &scope)
+            .update_destination(update("1", "after/!{timestamp:yyyy-MM-dd}/"), &scope)
             .unwrap();
         let connection = state.connection().unwrap();
         connection.execute_batch("CREATE TRIGGER fail_prefix_update BEFORE UPDATE ON firehose_streams BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
@@ -466,7 +471,7 @@ mod tests {
         {
             let mut streams = handler.inner.lock_streams().unwrap();
             let stream = streams.get_mut(&key).unwrap();
-            assert_eq!(stream.destination.prefix, "after/");
+            assert_eq!(stream.destination.prefix, "after/!{timestamp:yyyy-MM-dd}/");
             assert_eq!(stream.version, 2);
             handler
                 .inner
@@ -483,12 +488,13 @@ mod tests {
         assert_eq!(replay.records, [b"claimed".to_vec()]);
         assert_eq!(
             object_key(&replay.destination.prefix, &key.name, replay.token),
-            object_key("before/", &key.name, token)
+            object_key(&first_prefix, &key.name, token)
         );
         handler.inner.complete_batch_at(replay, true, flush);
         let next = handler.inner.take_batches_at(flush).pop().unwrap();
         assert_eq!(next.records, [b"queued".to_vec()]);
-        assert_eq!(next.destination.prefix, "after/");
+        assert!(next.destination.prefix.starts_with("after/"));
+        assert!(!next.destination.prefix.contains("!{"));
         assert_ne!(next.token, token);
         drop(handle);
         drop(handler);

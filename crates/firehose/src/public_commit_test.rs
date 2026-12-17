@@ -1914,6 +1914,8 @@ async fn http_iceberg_and_backup_propagate_separate_execution_roles() {
 }
 
 #[tokio::test]
+// https://docs.aws.amazon.com/firehose/latest/APIReference/API_Processor.html
+// https://docs.aws.amazon.com/firehose/latest/dev/s3-object-name.html
 async fn http_extended_s3_partitions_using_jq_and_isolates_invalid_records() {
     let fixture = Fixture::new().await;
     let wire = WireServer::start(fixture.registry.clone()).await;
@@ -1932,17 +1934,29 @@ async fn http_extended_s3_partitions_using_jq_and_isolates_invalid_records() {
                     {"ParameterName": "MetadataExtractionQuery", "ParameterValue": r#"{storage_date: (if .oversize then "x" * 2048 else .date end), unused: ("x" * 1750000)}"#},
                     {"ParameterName": "JsonParsingEngine", "ParameterValue": "JQ-1.6"}
                 ]
-            }]}
+            }, { "Type": "AppendDelimiterToRecord" }]}
         }
     });
     wire.call("Firehose_20150804.CreateDeliveryStream", config)
         .await;
+    let described = wire
+        .call(
+            "Firehose_20150804.DescribeDeliveryStream",
+            json!({"DeliveryStreamName":"partitioned-events"}),
+        )
+        .await;
+    assert_eq!(
+        described["DeliveryStreamDescription"]["Destinations"][0]
+            ["ExtendedS3DestinationDescription"]["ProcessingConfiguration"]["Processors"][1]
+            ["Type"],
+        "AppendDelimiterToRecord"
+    );
     let records = [
-        "{\"date\":\"2026-12-14\",\"index\":1}\n",
-        "{\"date\":\"2026-12-15\",\"index\":2}\n",
+        "{\"date\":\"2026-12-14\",\"index\":1}",
+        "{\"date\":\"2026-12-15\",\"index\":2}",
         "{broken",
-        "{\"date\":\"2026-12-14\",\"index\":3}\n",
-        "{\"oversize\":true,\"index\":4}\n",
+        "{\"date\":\"2026-12-14\",\"index\":3}",
+        "{\"oversize\":true,\"index\":4}",
     ];
     let put = wire.call("Firehose_20150804.PutRecordBatch", json!({
         "DeliveryStreamName": "partitioned-events",
@@ -1969,13 +1983,21 @@ async fn http_extended_s3_partitions_using_jq_and_isolates_invalid_records() {
     .unwrap();
     assert_eq!(keys.len(), 3);
     for (date, expected) in [
-        ("2026-12-14", format!("{}{}", records[0], records[3])),
-        ("2026-12-15", records[1].to_owned()),
+        ("2026-12-14", format!("{}\n{}\n", records[0], records[3])),
+        ("2026-12-15", format!("{}\n", records[1])),
     ] {
         let key = keys
             .iter()
             .find(|key| key.starts_with(&format!("raw/date={date}/")))
             .unwrap();
+        let name = key.rsplit('/').next().unwrap();
+        let suffix = name.strip_prefix("partitioned-events-1-").unwrap();
+        let (timestamp, token) = suffix.split_at(19);
+        assert_eq!(
+            timestamp.split('-').map(str::len).collect::<Vec<_>>(),
+            [4, 2, 2, 2, 2, 2]
+        );
+        uuid::Uuid::parse_str(token.strip_prefix('-').unwrap()).unwrap();
         let body = wire.get(&format!("s3://ack-loss-lake/{key}")).await;
         assert_eq!(&body[..], expected.as_bytes());
     }

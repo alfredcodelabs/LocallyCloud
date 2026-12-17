@@ -31,6 +31,9 @@ pub(super) enum FailureCode {
     GlueAccessDenied,
     #[serde(rename = "S3.AccessDenied")]
     S3AccessDenied,
+    S3KmsDisabled,
+    S3KmsInvalidState,
+    S3KmsNotFound,
 }
 
 impl FailureCode {
@@ -47,6 +50,9 @@ impl FailureCode {
             Self::NoSuchTable => "Iceberg.NoSuchTable",
             Self::GlueAccessDenied => "Glue.AccessDenied",
             Self::S3AccessDenied => "S3.AccessDenied",
+            Self::S3KmsDisabled => "S3.KMS.DisabledException",
+            Self::S3KmsInvalidState => "S3.KMS.KMSInvalidStateException",
+            Self::S3KmsNotFound => "S3.KMS.NotFoundException",
         }
     }
 
@@ -59,7 +65,11 @@ impl FailureCode {
             Self::S3NotAcknowledged => ("s3_write_not_acknowledged", 503),
             Self::KinesisAccessDenied => ("kinesis_access_denied", 403),
             Self::GlueAccessDenied | Self::S3AccessDenied => (self.code(), 403),
-            Self::MetadataExtractionFailed | Self::NoSuchTable => (self.code(), 400),
+            Self::MetadataExtractionFailed
+            | Self::NoSuchTable
+            | Self::S3KmsDisabled
+            | Self::S3KmsInvalidState
+            | Self::S3KmsNotFound => (self.code(), 400),
             Self::InternalError => ("delivery_internal_failure", 500),
         }
     }
@@ -81,6 +91,9 @@ impl FailureCode {
             Self::NoSuchTable => "The configured Iceberg destination table does not exist",
             Self::GlueAccessDenied => "Access to the configured Glue catalog was denied",
             Self::S3AccessDenied => "Access to the configured S3 destination was denied",
+            Self::S3KmsDisabled => "The configured S3 encryption key is disabled",
+            Self::S3KmsInvalidState => "The configured S3 encryption key cannot be used",
+            Self::S3KmsNotFound => "The configured S3 encryption key does not exist",
         }
     }
 }
@@ -291,9 +304,10 @@ impl Inner {
     pub(super) async fn log_delivery_error(&self, batch: &Batch, failure: FailureCode) {
         // FailedDataOnly routes both failure legs to DestinationDelivery.
         let options = batch.destination.logging.as_ref();
-        let message = match batch.phase {
-            DeliveryPhase::Primary => "Local Iceberg delivery failed; the batch remains owned until delivery or backup acknowledgement",
-            DeliveryPhase::Backup => "Local S3 error backup failed; the batch remains retained",
+        let message = match (batch.phase, batch.destination.iceberg.is_some()) {
+            (DeliveryPhase::Primary, true) => "Local Iceberg delivery failed; the batch remains owned until delivery or backup acknowledgement",
+            (DeliveryPhase::Primary, false) => "Local S3 delivery failed; the batch remains available for delivery retries",
+            (DeliveryPhase::Backup, _) => "Local S3 error backup failed; the batch remains retained",
         };
         let Some(options) = options.filter(|o| o.enabled) else {
             return;
@@ -323,7 +337,7 @@ impl Inner {
             return;
         };
         let message=json!({"deliveryStreamARN":batch.key.scope.stream_arn(&batch.key.name),
-            "deliveryStreamVersionId":1,"destination":batch.destination.bucket_arn,"errorCode":failure.code(),"message":message}).to_string();
+            "deliveryStreamVersionId":batch.version,"destination":batch.destination.bucket_arn,"errorCode":failure.code(),"message":message}).to_string();
         let context = ProducerContext {
             source_arn: None,
             source_service: "firehose".into(),

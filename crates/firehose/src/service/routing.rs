@@ -78,50 +78,79 @@ impl RoutingConfiguration {
 pub(super) fn metadata_query(
     processing: Option<&ProcessingConfiguration>,
 ) -> Result<Option<String>, FirehoseError> {
-    let query = match processing.filter(|config| config.enabled) {
-        None => None,
-        Some(config) => {
-            if config.processors.len() != 1 {
-                return Err(unsupported(
-                    "ProcessingConfiguration supports one MetadataExtraction processor",
-                ));
-            }
-            let processor = config.processors.first().ok_or(FirehoseError::Internal)?;
-            if processor.kind != "MetadataExtraction" {
-                return Err(unsupported(
-                    "ProcessingConfiguration currently supports MetadataExtraction",
-                ));
-            }
-            let mut parameters = BTreeMap::new();
-            for parameter in &processor.parameters {
-                if !matches!(
-                    parameter.parameter_name.as_str(),
-                    "MetadataExtractionQuery" | "JsonParsingEngine"
-                ) || parameters
-                    .insert(
-                        parameter.parameter_name.as_str(),
-                        parameter.parameter_value.as_str(),
-                    )
-                    .is_some()
-                {
-                    return Err(FirehoseError::InvalidArgument(
-                        "MetadataExtraction parameters must be unique and supported".into(),
-                    ));
-                }
-            }
-            if parameters.get("JsonParsingEngine") != Some(&"JQ-1.6") {
-                return Err(FirehoseError::InvalidArgument(
-                    "MetadataExtraction requires JsonParsingEngine=JQ-1.6".into(),
-                ));
-            }
-            let query = parameters.get("MetadataExtractionQuery").ok_or_else(|| {
-                FirehoseError::InvalidArgument("MetadataExtractionQuery is required".into())
-            })?;
-            validate_query(query)?;
-            Some((*query).to_owned())
-        }
+    if processing.is_some_and(|config| config.enabled && config.processors.len() != 1) {
+        return Err(unsupported(
+            "ProcessingConfiguration supports one MetadataExtraction processor",
+        ));
+    }
+    Ok(parse_processors(processing, false)?.query)
+}
+
+#[derive(Default)]
+pub(super) struct S3Processors {
+    pub query: Option<String>,
+    pub append_delimiter: bool,
+}
+
+pub(super) fn parse_processors(
+    processing: Option<&ProcessingConfiguration>,
+    allow_delimiter: bool,
+) -> Result<S3Processors, FirehoseError> {
+    let mut parsed = S3Processors::default();
+    let Some(config) = processing.filter(|config| config.enabled) else {
+        return Ok(parsed);
     };
-    Ok(query)
+    for processor in &config.processors {
+        match processor.kind.as_str() {
+            "MetadataExtraction" if parsed.query.is_none() => {
+                parsed.query = Some(parse_metadata_processor(processor)?);
+            }
+            "AppendDelimiterToRecord" if allow_delimiter && !parsed.append_delimiter => {
+                if !processor.parameters.is_empty() {
+                    return Err(unsupported("AppendDelimiterToRecord parameters"));
+                }
+                parsed.append_delimiter = true;
+            }
+            "MetadataExtraction" | "AppendDelimiterToRecord" if allow_delimiter => {
+                return Err(FirehoseError::InvalidArgument(format!(
+                    "ProcessingConfiguration repeats {}",
+                    processor.kind
+                )));
+            }
+            _ => return Err(unsupported("ProcessingConfiguration.Processors.Type")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_metadata_processor(processor: &Processor) -> Result<String, FirehoseError> {
+    let mut parameters = BTreeMap::new();
+    for parameter in &processor.parameters {
+        if !matches!(
+            parameter.parameter_name.as_str(),
+            "MetadataExtractionQuery" | "JsonParsingEngine"
+        ) || parameters
+            .insert(
+                parameter.parameter_name.as_str(),
+                parameter.parameter_value.as_str(),
+            )
+            .is_some()
+        {
+            return Err(FirehoseError::InvalidArgument(
+                "MetadataExtraction parameters must be unique and supported".into(),
+            ));
+        }
+    }
+    if parameters.get("JsonParsingEngine") != Some(&"JQ-1.6") {
+        return Err(FirehoseError::InvalidArgument(
+            "MetadataExtraction requires JsonParsingEngine=JQ-1.6".into(),
+        ));
+    }
+    let query = parameters.get("MetadataExtractionQuery").ok_or_else(|| {
+        FirehoseError::InvalidArgument("MetadataExtractionQuery is required".into())
+    })?;
+    validate_query(query)?;
+    Ok((*query).to_owned())
 }
 
 pub(super) fn processing_description(query: &str) -> ProcessingConfiguration {
@@ -141,6 +170,25 @@ pub(super) fn processing_description(query: &str) -> ProcessingConfiguration {
             ],
         }],
     }
+}
+
+pub(super) fn s3_processing_description(
+    query: Option<&str>,
+    append_delimiter: bool,
+) -> Option<ProcessingConfiguration> {
+    let mut config = query
+        .map(processing_description)
+        .unwrap_or(ProcessingConfiguration {
+            enabled: true,
+            processors: Vec::new(),
+        });
+    if append_delimiter {
+        config.processors.push(Processor {
+            kind: "AppendDelimiterToRecord".into(),
+            parameters: Vec::new(),
+        });
+    }
+    (!config.processors.is_empty()).then_some(config)
 }
 
 fn validate_query(query: &str) -> Result<(), FirehoseError> {
@@ -1056,7 +1104,9 @@ mod tests {
                 interval_in_seconds: Some(300),
             }),
             s3_error_output_prefix: None,
+            s3_kms_key: None,
             s3_partitioning: None,
+            s3_append_delimiter: false,
             iceberg_delivery: Some(IcebergDeliveryPolicy::default()),
             error_backup: Some(ErrorBackup {
                 prefix: "errors/present/".into(),
@@ -1093,8 +1143,10 @@ mod tests {
         let batch = Batch {
             phase: DeliveryPhase::Primary,
             primary_failure: FailureCode::InternalError,
+            first_attempt: true,
             key: key.clone(),
             generation: stream.generation,
+            version: stream.version,
             token: Uuid::new_v4(),
             destination: stream.destination.clone(),
             role_caller: None,

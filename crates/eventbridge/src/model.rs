@@ -187,6 +187,8 @@ pub struct Pipe {
     pub source_start_timestamp: f64,
     #[serde(default)]
     pub source_cursor: usize,
+    #[serde(skip)]
+    pub(crate) state_reason: Option<&'static str>,
 }
 
 pub(crate) fn source_start_timestamp() -> f64 {
