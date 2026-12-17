@@ -13,7 +13,6 @@ use locallycloud_iam_sts::sts::SessionStore;
 use locallycloud_state::StateDb;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -47,11 +46,10 @@ impl Fixture {
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             )
         });
-        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-state")
-            .join(format!("kms-authorization-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "locallycloud-kms-authorization-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = Arc::new(StateDb::open(directory.join("state.sqlite3")).unwrap());
         let registry = ServiceRegistry::with_known_services();
         let iam = Arc::new(IamStore::new());

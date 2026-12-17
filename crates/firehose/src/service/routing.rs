@@ -1121,14 +1121,8 @@ mod tests {
 
     #[tokio::test]
     async fn journal_survives_restart_and_backup_excludes_confirmed_table_groups() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../compatibility-tests/.work/firehose-routing")
-            .join(Uuid::new_v4().to_string());
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .await
-            .unwrap();
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-routing-{}", Uuid::new_v4()));
         let path = root.join("state.sqlite3");
         let state = Arc::new(StateDb::open(path.clone()).unwrap());
         let (handler, _) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();

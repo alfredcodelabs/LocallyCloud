@@ -264,9 +264,8 @@ mod tests {
 
     #[test]
     fn destination_update_is_durable_atomic_and_preserves_inflight_and_retry_state() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/firehose-update-tests")
-            .join(Uuid::new_v4().to_string());
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-update-{}", Uuid::new_v4()));
         let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
         let scope = Scope {
@@ -411,9 +410,8 @@ mod tests {
 
     #[test]
     fn extended_s3_prefix_update_keeps_the_object_key_of_a_replayed_batch() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/firehose-prefix-tests")
-            .join(Uuid::new_v4().to_string());
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-prefix-{}", Uuid::new_v4()));
         let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
         let scope = Scope {
@@ -601,9 +599,8 @@ mod tests {
     #[test]
     fn persistence_failures_preserve_payload_ownership_usage_and_replay_token() {
         for outcome in [0, 1, 2] {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.locallycloud-tmp/batch-apigw-firehose-ddb/firehose")
-                .join(format!("rollback-{}", Uuid::new_v4()));
+            let root = std::env::temp_dir()
+                .join(format!("locallycloud-firehose-rollback-{}", Uuid::new_v4()));
             let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
             let (handler, handle) =
                 FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
@@ -694,9 +691,8 @@ mod tests {
             .build()
             .unwrap();
         let _entered = runtime.enter();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.locallycloud-tmp/batch-apigw-firehose-ddb/firehose")
-            .join(format!("retry-{}", Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-retry-{}", Uuid::new_v4()));
         let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
         let scope = Scope {
@@ -803,9 +799,10 @@ mod tests {
         for source_page in [false, true] {
             let (root, state, handler, handle, key, generation, batch) =
                 tokio::task::spawn_blocking(move || {
-                    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../.locallycloud-tmp/batch-apigw-firehose-ddb/firehose")
-                        .join(format!("worker-writer-{}", Uuid::new_v4()));
+                    let root = std::env::temp_dir().join(format!(
+                        "locallycloud-firehose-worker-writer-{}",
+                        Uuid::new_v4()
+                    ));
                     let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
                     let (handler, handle) =
                         FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
@@ -1213,9 +1210,8 @@ mod tests {
                 .abs_diff(observed.unix_ms)
                 <= 2
         );
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/firehose-iceberg-tests")
-            .join(format!("clock-{}", Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-clock-{}", Uuid::new_v4()));
         let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
         let scope = Scope {
@@ -1332,9 +1328,8 @@ mod tests {
             FailureCode::GlueAccessDenied,
             FailureCode::S3AccessDenied,
         ] {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.kiro/localcloud-tmp/firehose-iceberg-tests")
-                .join(format!("backup-{}", Uuid::new_v4()));
+            let root = std::env::temp_dir()
+                .join(format!("locallycloud-firehose-backup-{}", Uuid::new_v4()));
             let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
             let (handler, handle) =
                 FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
