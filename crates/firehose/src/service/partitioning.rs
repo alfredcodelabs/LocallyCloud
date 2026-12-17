@@ -78,23 +78,34 @@ impl Config {
 }
 
 pub(super) fn validate_static_prefix(prefix: &str) -> Result<(), FirehoseError> {
-    if parse_prefix(prefix, false)?
-        .iter()
-        .any(|part| matches!(part, Part::Key(_)))
-    {
+    let parts = parse_prefix(prefix, false)?;
+    if parts.iter().any(|part| matches!(part, Part::Key(_))) {
         return Err(unsupported(
             "partitionKeyFromQuery requires DynamicPartitioningConfiguration",
         ));
     }
+    if render_prefix(&parts, &[], time::OffsetDateTime::UNIX_EPOCH).is_none() {
+        return Err(FirehoseError::InvalidArgument(format!(
+            "The evaluated S3 prefix must contain at most {MAX_EXTENDED_S3_PREFIX_BYTES} bytes and identify a safe object path"
+        )));
+    }
     Ok(())
 }
 
-pub(super) fn render_static_prefix(prefix: &str, timestamp_ms: u64) -> Option<String> {
+pub(super) fn render_static_destination(
+    prefix: &str,
+    stream: &str,
+    version: u64,
+    timestamp_ms: u64,
+    token: Uuid,
+) -> Option<(String, String)> {
     let parts = parse_prefix(prefix, false).ok()?;
     let arrival =
         time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
             .ok()?;
-    render_prefix(&parts, &[], arrival)
+    let prefix = render_prefix(&parts, &[], arrival)?;
+    let key = object_key(&prefix, stream, version, arrival, token);
+    Some((prefix, key))
 }
 
 pub(super) fn validate_data_prefix(prefix: &str) -> Result<(), FirehoseError> {
@@ -180,12 +191,16 @@ fn render_prefix(
 }
 
 // https://docs.aws.amazon.com/firehose/latest/dev/s3-object-name.html
-fn object_key(prefix: &str, batch: &Batch, arrival: time::OffsetDateTime, token: Uuid) -> String {
+pub(super) fn object_key(
+    prefix: &str,
+    stream: &str,
+    version: u64,
+    arrival: time::OffsetDateTime,
+    token: Uuid,
+) -> String {
     let (year, month, day) = arrival.to_calendar_date();
     let (hour, minute, second) = arrival.to_hms();
     let month = month as u8;
-    let stream = &batch.key.name;
-    let version = batch.version;
     format!("{prefix}{stream}-{version}-{year:04}-{month:02}-{day:02}-{hour:02}-{minute:02}-{second:02}-{token}")
 }
 
@@ -299,7 +314,8 @@ impl Inner {
             .map(|(prefix, records)| Object {
                 key: object_key(
                     &prefix,
-                    batch,
+                    &batch.key.name,
+                    batch.version,
                     arrival,
                     routing::prefix_token(batch.token, &prefix),
                 ),
@@ -312,7 +328,13 @@ impl Inner {
             failed.sort_unstable();
             // The error group uses a different token from successful records even if the prefixes coincide.
             objects.push(Object {
-                key: object_key(&error_prefix, batch, arrival, batch.token),
+                key: object_key(
+                    &error_prefix,
+                    &batch.key.name,
+                    batch.version,
+                    arrival,
+                    batch.token,
+                ),
                 records: failed,
                 failed: true,
                 acknowledged: false,

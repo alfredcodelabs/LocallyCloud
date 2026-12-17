@@ -247,6 +247,7 @@ mod tests {
             buffered_bytes: 1,
             retry_token: None,
             batch_s3_prefix: None,
+            batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
@@ -441,9 +442,11 @@ mod tests {
         let flush = now + Duration::from_secs(10);
         let batch = handler.inner.take_batches_at(flush).pop().unwrap();
         let token = batch.token;
-        let first_prefix = batch.destination.prefix.clone();
-        assert!(first_prefix.starts_with("before/"));
-        assert!(!first_prefix.contains("!{"));
+        let first_key = batch.s3_object_key().into_owned();
+        assert!(first_key.starts_with("before/"));
+        assert!(first_key.contains(&format!("/{}-1-", key.name)));
+        assert!(first_key.ends_with(&token.to_string()));
+        assert!(!first_key.contains("!{"));
         let update = |version: &str, prefix: &str| {
             decode::<UpdateDestinationRequest>(
                 &serde_json::to_vec(&json!({
@@ -486,15 +489,13 @@ mod tests {
         let replay = handler.inner.take_batches_at(flush).pop().unwrap();
         assert_eq!(replay.token, token);
         assert_eq!(replay.records, [b"claimed".to_vec()]);
-        assert_eq!(
-            object_key(&replay.destination.prefix, &key.name, replay.token),
-            object_key(&first_prefix, &key.name, token)
-        );
+        assert_eq!(replay.s3_object_key(), first_key);
         handler.inner.complete_batch_at(replay, true, flush);
         let next = handler.inner.take_batches_at(flush).pop().unwrap();
         assert_eq!(next.records, [b"queued".to_vec()]);
-        assert!(next.destination.prefix.starts_with("after/"));
-        assert!(!next.destination.prefix.contains("!{"));
+        assert!(next.s3_object_key().starts_with("after/"));
+        assert!(next.s3_object_key().contains(&format!("/{}-2-", key.name)));
+        assert!(!next.s3_object_key().contains("!{"));
         assert_ne!(next.token, token);
         drop(handle);
         drop(handler);

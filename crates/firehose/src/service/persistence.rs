@@ -24,6 +24,8 @@ struct SavedStream {
     retry_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch_s3_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_s3_key: Option<String>,
     delivery_attempts: u8,
     terminal_failure: bool,
     #[serde(default)]
@@ -61,6 +63,7 @@ impl SavedStream {
             }),
             retry_token: stream.retry_token.map(|token| token.to_string()),
             batch_s3_prefix: stream.batch_s3_prefix.clone(),
+            batch_s3_key: stream.batch_s3_key.clone(),
             delivery_attempts: stream.delivery_attempts,
             terminal_failure: stream.terminal_failure,
             phase: stream.phase,
@@ -138,6 +141,7 @@ impl SavedStream {
                 .map(|token| Uuid::parse_str(&token))
                 .transpose()?,
             batch_s3_prefix: self.batch_s3_prefix,
+            batch_s3_key: self.batch_s3_key,
             in_flight: None,
             delivery_attempts: self.delivery_attempts,
             retry_at: self.retry_due_ms.map(StartedAt::restore_deadline),

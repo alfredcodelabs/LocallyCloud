@@ -209,6 +209,7 @@ impl DeliveryStream {
         self.retry_at = None;
         self.retry_token = None;
         self.batch_s3_prefix = None;
+        self.batch_s3_key = None;
     }
 
     pub(super) fn exhaust_primary_at(&mut self, now: Instant, buffered_bytes: usize) {

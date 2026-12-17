@@ -162,6 +162,8 @@ struct DeliveryStream {
     retry_token: Option<Uuid>,
     /// S3 object prefix for the claimed batch, including retries after a lost ACK.
     batch_s3_prefix: Option<String>,
+    /// Complete key fixed before the first nonpartitioned S3 delivery.
+    batch_s3_key: Option<String>,
     in_flight: Option<InFlight>,
     delivery_attempts: u8,
     retry_at: Option<Instant>,
@@ -205,10 +207,20 @@ struct Batch {
     version: u64,
     token: Uuid,
     destination: DestinationConfig,
+    s3_key: Option<String>,
     role_caller: Option<RequestIdentity>,
     records: Vec<Vec<u8>>,
     legacy_kinesis_s3: bool,
     started_ms: Option<u64>,
+}
+
+impl Batch {
+    fn s3_object_key(&self) -> std::borrow::Cow<'_, str> {
+        match &self.s3_key {
+            Some(key) => std::borrow::Cow::Borrowed(key),
+            None => object_key(&self.destination.prefix, &self.key.name, self.token).into(),
+        }
+    }
 }
 
 struct Inner {
@@ -668,6 +680,7 @@ impl FirehoseHandler {
             buffered_bytes: 0,
             retry_token: None,
             batch_s3_prefix: None,
+            batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
@@ -1938,12 +1951,21 @@ impl Inner {
                 let pin_prefix =
                     stream.iceberg_policy().is_none() && stream.batch_s3_prefix.is_none();
                 if pin_prefix {
-                    if destination.s3_partitioning.is_none() && destination.prefix.contains("!{") {
+                    if destination.s3_partitioning.is_none()
+                        && queue == "pending"
+                        && stream.retry_token.is_none()
+                    {
                         let started = stream.pending_since.or_else(|| StartedAt::at(now).ok())?;
-                        destination.prefix = partitioning::render_static_prefix(
+                        if let Some((prefix, object)) = partitioning::render_static_destination(
                             &destination.prefix,
+                            &key.name,
+                            stream.version,
                             started.unix_ms,
-                        )?;
+                            token,
+                        ) {
+                            destination.prefix = prefix;
+                            stream.batch_s3_key = Some(object);
+                        }
                     }
                     stream.batch_s3_prefix = Some(destination.prefix.clone());
                 } else if let Some(prefix) = &stream.batch_s3_prefix {
@@ -1960,6 +1982,7 @@ impl Inner {
                     stream.retry_started = previous_retry_started;
                     if pin_prefix {
                         stream.batch_s3_prefix = None;
+                        stream.batch_s3_key = None;
                     }
                     stream.retry_at = Some(
                         Instant::now() + Duration::from_millis(self.config.source_poll_interval_ms),
@@ -1994,6 +2017,7 @@ impl Inner {
                     version: stream.version,
                     token,
                     destination,
+                    s3_key: stream.batch_s3_key.clone(),
                     role_caller: stream.role_caller.clone(),
                     records,
                     started_ms: stream.retry_started.map(|started| started.unix_ms),
@@ -2134,7 +2158,7 @@ impl Inner {
             .await
             .map_err(FailureCode::from);
         }
-        let key = object_key(&batch.destination.prefix, &batch.key.name, batch.token);
+        let key = batch.s3_object_key();
         let mut body = Vec::new();
         for record in &batch.records {
             body.extend(record);
@@ -3132,6 +3156,7 @@ mod tests {
             buffered_bytes: 0,
             retry_token: None,
             batch_s3_prefix: None,
+            batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
@@ -3172,6 +3197,11 @@ mod tests {
         let first = handler.inner.take_batches().pop().unwrap();
         assert_eq!(first.records, [b"record".to_vec()]);
         let token = first.token;
+        let first_key = first.s3_object_key();
+        assert_eq!(first_key.split('/').count(), 6);
+        assert!(first_key.starts_with("events/"));
+        assert!(first_key.contains("/events-1-"));
+        assert!(first_key.ends_with(&token.to_string()));
         {
             let mut streams = handler.inner.lock_streams().unwrap();
             let stream = streams.get_mut(&key).unwrap();
@@ -3182,6 +3212,15 @@ mod tests {
         let reclaimed = handler.inner.take_batches().pop().unwrap();
         assert_eq!(reclaimed.token, token);
         assert_eq!(reclaimed.records, first.records);
+        assert_eq!(reclaimed.s3_object_key(), first_key);
+        {
+            // Simulate the stored metadata of a batch claimed before full keys were journaled.
+            let mut streams = handler.inner.lock_streams().unwrap();
+            let stream = streams.get_mut(&key).unwrap();
+            stream.batch_s3_prefix = Some("events/".into());
+            stream.batch_s3_key = None;
+            handler.inner.persist_create(&key, stream).unwrap();
+        }
         drop(reclaimed);
         drop(first);
         drop(handler);
@@ -3191,10 +3230,7 @@ mod tests {
         let replay = handler.inner.take_batches().pop().unwrap();
         assert_eq!(replay.token, token);
         assert_eq!(replay.records, [b"record".to_vec()]);
-        assert_eq!(
-            object_key("events/", "events", replay.token),
-            object_key("events/", "events", token)
-        );
+        assert_eq!(replay.s3_object_key(), format!("events/events/{token}"));
         handler.inner.complete_batch(replay, true);
         drop(handler);
         drop(handle);
@@ -3403,6 +3439,7 @@ mod tests {
                 buffered_bytes: b"later".len() + b"failed".len(),
                 retry_token: None,
                 batch_s3_prefix: None,
+                batch_s3_key: None,
                 in_flight: None,
                 delivery_attempts: MAX_DELIVERY_ATTEMPTS,
                 retry_at: None,
@@ -3476,6 +3513,7 @@ mod tests {
                 buffered_bytes: b"first".len(),
                 retry_token: None,
                 batch_s3_prefix: None,
+                batch_s3_key: None,
                 in_flight: None,
                 delivery_attempts: 0,
                 retry_at: None,

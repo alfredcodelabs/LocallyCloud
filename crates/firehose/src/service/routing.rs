@@ -1072,6 +1072,7 @@ mod tests {
             buffered_bytes: 0,
             retry_token: None,
             batch_s3_prefix: None,
+            batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
@@ -1141,6 +1142,7 @@ mod tests {
         let stream = sample_stream(destination());
         handler.inner.persist_create(&key, &stream).unwrap();
         let batch = Batch {
+            s3_key: None,
             phase: DeliveryPhase::Primary,
             primary_failure: FailureCode::InternalError,
             first_attempt: true,
