@@ -1649,7 +1649,7 @@ fn identity_token(authorizer: &Value, headers: &HeaderMap) -> Option<String> {
         None,
         headers,
         &BTreeMap::new(),
-        None,
+        |_| None,
     )
     .into_iter()
     .next()
@@ -1774,13 +1774,25 @@ async fn lambda_authorize(
             .to_owned(),
         ApiKind::Rest => format!("{} {}", method, route_template),
     };
+    let rest_type = authorizer.get("type").and_then(Value::as_str);
+    let context_path =
+        (kind == ApiKind::Rest && rest_type == Some("REQUEST")).then(|| format!("/{stage}{path}"));
     let identities = identity_values(
         kind,
         authorizer,
         Some(&query),
         headers,
         path_params,
-        Some(&route_key),
+        |source| match (kind, rest_type, source) {
+            (ApiKind::Http, _, "$context.routeKey") => Some(route_key.as_str()),
+            (ApiKind::Rest, Some("REQUEST"), "context.httpMethod") => Some(method.as_str()),
+            (ApiKind::Rest, Some("REQUEST"), "context.path") => context_path.as_deref(),
+            (ApiKind::Rest, Some("REQUEST"), source) => source
+                .strip_prefix("stageVariables.")
+                .and_then(|name| stage_variables.get(name))
+                .map(String::as_str),
+            _ => None,
+        },
     );
     if (kind == ApiKind::Rest && identities.is_empty()) || identities.iter().any(String::is_empty) {
         return Err(401);
@@ -1817,9 +1829,7 @@ async fn lambda_authorize(
         .get("authorizerPayloadFormatVersion")
         .and_then(Value::as_str)
         .unwrap_or("2.0");
-    let event = if kind == ApiKind::Rest
-        && authorizer.get("type").and_then(Value::as_str) == Some("TOKEN")
-    {
+    let event = if kind == ApiKind::Rest && rest_type == Some("TOKEN") {
         json!({
             "type": "TOKEN",
             "authorizationToken": identities[0],
@@ -1992,13 +2002,13 @@ fn interpret_authorizer(
 
 /// REST API authorizers default to the `Authorization` header; on HTTP API a missing
 /// `identitySource` means the authorizer has no identity sources.
-fn identity_values(
+fn identity_values<'a>(
     kind: ApiKind,
     authorizer: &Value,
-    query: Option<&BTreeMap<String, String>>,
-    headers: &HeaderMap,
-    path: &BTreeMap<String, String>,
-    route_key: Option<&str>,
+    query: Option<&'a BTreeMap<String, String>>,
+    headers: &'a HeaderMap,
+    path: &'a BTreeMap<String, String>,
+    runtime_value: impl Fn(&str) -> Option<&'a str>,
 ) -> Vec<String> {
     let sources: Vec<&str> = match (authorizer.get("identitySource"), kind) {
         (Some(Value::Array(values)), _) => values.iter().filter_map(Value::as_str).collect(),
@@ -2009,28 +2019,28 @@ fn identity_values(
     sources
         .into_iter()
         .map(|source| {
-            if kind == ApiKind::Http && source == "$context.routeKey" {
-                return route_key.unwrap_or_default().to_owned();
-            }
             source
                 .strip_prefix("$request.header.")
                 .or_else(|| source.strip_prefix("method.request.header."))
                 .and_then(|name| headers.get(name))
                 .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
                 .or_else(|| {
                     source
                         .strip_prefix("$request.querystring.")
                         .or_else(|| source.strip_prefix("method.request.querystring."))
-                        .and_then(|name| query.and_then(|query| query.get(name)).cloned())
+                        .and_then(|name| query.and_then(|query| query.get(name)))
+                        .map(String::as_str)
                 })
                 .or_else(|| {
                     source
                         .strip_prefix("$request.path.")
                         .or_else(|| source.strip_prefix("method.request.path."))
-                        .and_then(|name| path.get(name).cloned())
+                        .and_then(|name| path.get(name))
+                        .map(String::as_str)
                 })
+                .or_else(|| runtime_value(source))
                 .unwrap_or_default()
+                .to_owned()
         })
         .collect()
 }

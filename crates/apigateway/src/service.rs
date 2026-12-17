@@ -4442,6 +4442,115 @@ mod aws_proxy_e2e {
     }
 
     #[tokio::test]
+    async fn rest_request_authorizer_resolves_context_and_stage_identity_sources() {
+        let reg = ServiceRegistry::with_known_services();
+        let lambda = Arc::new(RecordingLambda::default());
+        reg.register_native(
+            ServiceName::new("lambda"),
+            ServiceMetadata::new(AwsProtocol::RestJson, None),
+            lambda.clone(),
+        );
+        reg.set_internal_dispatcher(Arc::new(InternalDispatcher::new_shared(
+            &reg,
+            ProxyConfig {
+                backend_url: "http://127.0.0.1:1".into(),
+                upstream_timeout: Duration::from_secs(1),
+            },
+            LegacyHealth::new(true),
+            "us-east-1".into(),
+            "000000000000".into(),
+        )));
+        crate::register(&reg);
+        let gateway = reg.native_handler(&ServiceName::new("apigateway")).unwrap();
+        let api = call(
+            &gateway,
+            Method::POST,
+            "/restapis",
+            json!({"name":"identity"}),
+        )
+        .await;
+        let api_path = format!("/restapis/{}", api["id"].as_str().unwrap());
+        // https://docs.aws.amazon.com/apigateway/latest/developerguide/apigateway-use-lambda-authorizer.html
+        let authorizer = call(
+            &gateway,
+            Method::POST,
+            &format!("{api_path}/authorizers"),
+            json!({
+                "name":"request-identity",
+                "type":"REQUEST",
+                "authorizerUri":"arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/auth/invocations",
+                "identitySource":"method.request.header.Authorization, context.httpMethod, context.path, stageVariables.environment",
+                "authorizerResultTtlInSeconds":300
+            }),
+        ).await;
+        let resource = api["rootResourceId"].as_str().unwrap();
+        call(
+            &gateway,
+            Method::PUT,
+            &format!("{api_path}/resources/{resource}/methods/GET"),
+            json!({"authorizationType":"CUSTOM", "authorizerId":authorizer["id"]}),
+        )
+        .await;
+        call(
+            &gateway,
+            Method::PUT,
+            &format!("{api_path}/resources/{resource}/methods/GET/integration"),
+            json!({"type":"MOCK"}),
+        )
+        .await;
+        let deployment = call(
+            &gateway,
+            Method::POST,
+            &format!("{api_path}/deployments"),
+            json!({}),
+        )
+        .await;
+        for (stage, variables) in [
+            ("prod", json!({"environment":"production"})),
+            ("test", json!({})),
+        ] {
+            call(
+                &gateway,
+                Method::POST,
+                &format!("{api_path}/stages"),
+                json!({"stageName":stage, "deploymentId":deployment["id"], "variables":variables}),
+            )
+            .await;
+        }
+        for (stage, token, expected) in [
+            ("prod", None, 401),
+            ("test", Some("present"), 401),
+            // The recording Lambda receives the event and returns a proxy response,
+            // which is invalid as an authorizer policy.
+            ("prod", Some("present"), 500),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(token) = token {
+                headers.insert("authorization", HeaderValue::from_static(token));
+            }
+            let response = gateway
+                .handle(ServiceRequest {
+                    method: Method::GET,
+                    uri: format!("{api_path}/{stage}/_user_request_/")
+                        .parse()
+                        .unwrap(),
+                    headers,
+                    body: Bytes::new(),
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    request_id: "rid".into(),
+                })
+                .await;
+            assert_eq!(response.status(), expected, "{stage}");
+        }
+        let events = lambda.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "REQUEST");
+        assert_eq!(events[0]["httpMethod"], "GET");
+        assert_eq!(events[0]["stageVariables"]["environment"], "production");
+    }
+
+    #[tokio::test]
     async fn associated_waf_blocks_without_peer_and_hides_internal_header_from_lambda() {
         let reg = ServiceRegistry::with_known_services();
         let lambda = Arc::new(RecordingLambda::default());
