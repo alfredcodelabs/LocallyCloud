@@ -46,6 +46,8 @@ pub(crate) struct DecryptGrant {
     pub(crate) issued_by: String,
     pub(crate) name: Option<String>,
     pub(crate) constraint: Option<Constraint>,
+    #[serde(default)]
+    pub(crate) replication: bool,
 }
 
 fn row_context<'a>(
@@ -181,13 +183,19 @@ pub(crate) fn allows_decrypt(
     key_id: &str,
     principal_id: &str,
     context: &BTreeMap<String, String>,
+    replication_grant_id: Option<&str>,
 ) -> Result<bool, KmsError> {
     let mut allowed = false;
-    scoped_grants(conn, cipher, scope, key_id, principal_id, |_, grant| {
-        allowed = grant
-            .constraint
-            .as_ref()
-            .is_none_or(|constraint| constraint.matches(context));
+    scoped_grants(conn, cipher, scope, key_id, principal_id, |id, grant| {
+        let matches_scope = match replication_grant_id {
+            Some(expected) => grant.replication && id == expected,
+            None => !grant.replication,
+        };
+        allowed = matches_scope
+            && grant
+                .constraint
+                .as_ref()
+                .is_none_or(|constraint| constraint.matches(context));
         allowed
     })?;
     Ok(allowed)

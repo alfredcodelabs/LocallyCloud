@@ -985,13 +985,14 @@ pub async fn untag_resource(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbErro
 }
 
 pub async fn update_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
-    update_table_with_replication_role(ctx, req, std::future::ready(Ok(()))).await
+    update_table_with_replication_role(ctx, req, std::future::ready(Ok(())), None).await
 }
 
 pub(crate) async fn update_table_with_replication_role(
     ctx: &Ctx<'_>,
     req: &Value,
     ensure_role: impl Future<Output = Result<(), DdbError>>,
+    provisioner: Option<crate::native_encryption::ReplicaKeyProvisioner<'_>>,
 ) -> Result<Value, DdbError> {
     let name = req_str(req, "TableName")?;
     let table = get_table(ctx, name).await?;
@@ -1008,7 +1009,7 @@ pub(crate) async fn update_table_with_replication_role(
         ));
     }
     if req.get("ReplicaUpdates").is_some() {
-        return update_replicas(ctx, req, &table, ensure_role).await;
+        return update_replicas(ctx, req, &table, ensure_role, provisioner).await;
     }
     let _topology = ctx.store.replica_topology.lock().await;
     let mut guard = table.write().await;
@@ -1159,6 +1160,7 @@ async fn update_replicas(
     req: &Value,
     table: &Arc<crate::store::StoredTable>,
     ensure_role: impl Future<Output = Result<(), DdbError>>,
+    provisioner: Option<crate::native_encryption::ReplicaKeyProvisioner<'_>>,
 ) -> Result<Value, DdbError> {
     let updates = req
         .get("ReplicaUpdates")
@@ -1192,10 +1194,30 @@ async fn update_replicas(
         }
     };
     let target = req_str(spec, "RegionName")?;
-    if let Some(unknown) = spec
-        .as_object()
-        .and_then(|fields| fields.keys().find(|key| key.as_str() != "RegionName"))
-    {
+    let selected = match spec.get("KMSMasterKeyId") {
+        None => None,
+        Some(value) if create => Some(
+            value
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    DdbError::Validation(
+                        "ReplicaUpdates.Create.KMSMasterKeyId must be a nonempty key selector"
+                            .into(),
+                    )
+                })?,
+        ),
+        Some(_) => {
+            return Err(DdbError::UnsupportedOperation(
+                "KMSMasterKeyId is supported only when adding a replica".into(),
+            ))
+        }
+    };
+    if let Some(unknown) = spec.as_object().and_then(|fields| {
+        fields
+            .keys()
+            .find(|key| !matches!(key.as_str(), "RegionName" | "KMSMasterKeyId"))
+    }) {
         return Err(DdbError::UnsupportedOperation(format!(
             "ReplicaUpdates does not support {unknown}"
         )));
@@ -1207,13 +1229,23 @@ async fn update_replicas(
         ));
     }
     let name = req_str(req, "TableName")?;
+    let mut encryption = None;
     if create {
         if ctx.store.get(ctx.account, target, name).is_some() {
             return Err(DdbError::ResourceInUse(format!(
                 "Table already exists in {target}"
             )));
         }
-        ensure_role.await?;
+        let source_key = table.read().await.cmk.clone();
+        match (source_key, selected, provisioner) {
+            (None, None, _) => ensure_role.await?,
+            (Some(key), Some(selector), Some(provisioner)) => {
+                ensure_role.await?;
+                encryption = Some(provisioner.provision(table.clone(), key, target, selector).await?);
+            }
+            (Some(_), None, _) => return Err(DdbError::Validation("A customer-managed table requires a KMS key for each replica".into())),
+            _ => return Err(DdbError::UnsupportedOperation("ReplicaUpdates.Create.KMSMasterKeyId requires a native customer-managed source table".into())),
+        }
     }
     let _topology = ctx.store.replica_topology.lock().await;
     if !ctx
@@ -1261,8 +1293,15 @@ async fn update_replicas(
         replica
             .dirty_keys
             .extend(replica.replica_versions.keys().cloned());
+        let source_key = encryption.map(|(source_key, key)| {
+            key.install(&mut replica);
+            source_key
+        });
         // Existing items precede all future writes. Tombstones are copied as well.
         ctx.store.create(ctx.account, target, replica)?;
+        if let Some(source_key) = source_key {
+            source.cmk = Some(source_key);
+        }
         source.def.replicas = regions.clone();
         source.def.stream_spec = Some(stream_spec);
         for region in regions
@@ -1292,7 +1331,7 @@ async fn update_replicas(
             .ok_or_else(|| DdbError::ResourceNotFound(format!("Replica not found in {target}")))?;
         let replica_guard = replica.write().await;
         ensure_deletable(&replica_guard.def)?;
-        if !replica_guard.replica_pending.is_empty() {
+        if replica_guard.has_replica_pending() {
             return Err(DdbError::ResourceInUse(format!(
                 "Replica in {target} has pending writes; retry after replication"
             )));
@@ -1817,7 +1856,7 @@ pub async fn run_maintenance(store: &Arc<TableStore>, registry: &Weak<ServiceReg
     store.purge_expired_txn_tokens();
     sweep_expired(store).await;
     let mut changed = crate::global_tables::replicate_pending(store, registry).await;
-    changed |= replicate_pending(store).await;
+    changed |= replicate_pending_with_keys(store, Some((store, registry))).await;
     for (_, region, table) in store.all_tables() {
         if table.read().await.kinesis_pending.is_empty() {
             continue;
@@ -1853,54 +1892,87 @@ pub async fn run_maintenance(store: &Arc<TableStore>, registry: &Weak<ServiceReg
 /// A single delayed pass provides eventual propagation. Replicated writes emit streams but
 /// never enqueue another replica change, so there is no feedback loop.
 pub async fn replicate_pending(store: &TableStore) -> bool {
+    replicate_pending_with_keys(store, None).await
+}
+
+async fn replication_key_available(
+    table: &Arc<crate::store::StoredTable>,
+    keys: Option<(&Arc<TableStore>, &Weak<ServiceRegistry>)>,
+) -> bool {
+    let key = table.read().await.cmk.clone();
+    match (key, keys) {
+        (None, _) => true,
+        (Some(key), Some((store, registry))) => {
+            crate::native_encryption::authorize_replication(store, registry, table.clone(), &key)
+                .await
+                .is_ok()
+        }
+        (Some(_), None) => false,
+    }
+}
+
+async fn replicate_pending_with_keys(
+    store: &TableStore,
+    keys: Option<(&Arc<TableStore>, &Weak<ServiceRegistry>)>,
+) -> bool {
     let mut changed = false;
-    // ponytail: one topology lock serializes bootstrap and fan-out; shard it if
-    // multi-table replication throughput becomes a bottleneck.
     let _topology = store.replica_topology.lock().await;
     for (account, source_region, table) in store.all_tables() {
-        {
+        let (name, targets) = {
             let guard = table.read().await;
-            if guard.replica_pending.is_empty() || !guard.def.replica_members.is_empty() {
+            if !guard.has_replica_pending() || !guard.def.replica_members.is_empty() {
                 continue;
             }
-        }
-        let (name, targets, pending) = {
-            let mut guard = table.write().await;
-            (
-                guard.def.name.clone(),
-                guard.def.replicas.clone(),
-                std::mem::take(&mut guard.replica_pending),
-            )
+            (guard.def.name.clone(), guard.def.replicas.clone())
         };
-        changed |= !pending.is_empty();
-        for (key, item, version) in pending {
-            for region in targets.iter().filter(|region| *region != &source_region) {
-                let Some(replica) = store.get(&account, region, &name) else {
-                    continue;
-                };
-                let mut dest = replica.write().await;
-                if !dest
-                    .def
-                    .replicas
-                    .iter()
-                    .any(|member| member == &source_region)
-                    || dest
-                        .replica_versions
-                        .get(&key)
-                        .is_some_and(|old| old >= &version)
+        if !replication_key_available(&table, keys).await {
+            continue;
+        }
+        let mut destinations = Vec::new();
+        let mut deferred = false;
+        for region in targets.iter().filter(|region| *region != &source_region) {
+            let Some(replica) = store.get(&account, region, &name) else {
+                continue;
+            };
+            if !replica.read().await.def.replicas.contains(&source_region) {
+                continue;
+            }
+            if replication_key_available(&replica, keys).await {
+                destinations.push(replica);
+            } else {
+                deferred = true;
+            }
+        }
+        let pending = std::mem::take(&mut table.write().await.replica_pending);
+        for replica in destinations {
+            let mut dest = replica.write().await;
+            for (key, item, version) in &pending {
+                if dest
+                    .replica_versions
+                    .get(key)
+                    .is_some_and(|old| old >= version)
                 {
                     continue;
                 }
-                let old = dest.items.get(&key).cloned();
+                let old = dest.items.get(key).cloned();
                 dest.emit_replica_stream(old.as_ref(), item.as_ref());
-                if let Some(item) = &item {
-                    dest.items.insert(key.clone(), item.clone());
-                } else {
-                    dest.items.remove(&key);
+                match item {
+                    Some(item) => {
+                        dest.items.insert(key.clone(), item.clone());
+                    }
+                    None => {
+                        dest.items.remove(key);
+                    }
                 }
                 dest.replica_versions.insert(key.clone(), version.clone());
                 dest.dirty_keys.insert(key.clone());
+                changed = true;
             }
+        }
+        if deferred {
+            table.write().await.replica_pending = pending;
+        } else {
+            changed |= !pending.is_empty();
         }
     }
     changed
@@ -3365,9 +3437,12 @@ mod global_table_tests {
             "StreamSpecification":{"StreamEnabled":true,"StreamViewType":"NEW_IMAGE"}
         })).await.unwrap();
         let replica = json!({"TableName":"indexed-replica","ReplicaUpdates":[{"Create":{"RegionName":"us-west-2"}}]});
-        let denied = update_table_with_replication_role(&east, &replica, async {
-            Err(DdbError::AccessDenied("service-linked role denied".into()))
-        })
+        let denied = update_table_with_replication_role(
+            &east,
+            &replica,
+            async { Err(DdbError::AccessDenied("service-linked role denied".into())) },
+            None,
+        )
         .await;
         assert!(matches!(denied, Err(DdbError::AccessDenied(_))));
         assert!(store
@@ -3375,15 +3450,20 @@ mod global_table_tests {
             .is_none());
         let mut with_key = replica.clone();
         with_key["ReplicaUpdates"][0]["Create"]["KMSMasterKeyId"] = json!("alias/regional-key");
-        let unsupported = update_table_with_replication_role(&east, &with_key, async {
-            panic!("unsupported replica settings must fail before IAM provisioning");
-        })
+        let unsupported = update_table_with_replication_role(
+            &east,
+            &with_key,
+            async {
+                panic!("unsupported replica settings must fail before IAM provisioning");
+            },
+            None,
+        )
         .await;
         assert!(matches!(
             unsupported,
             Err(DdbError::UnsupportedOperation(_))
         ));
-        update_table_with_replication_role(&east, &replica, async { Ok(()) })
+        update_table_with_replication_role(&east, &replica, async { Ok(()) }, None)
             .await
             .unwrap();
         put_item(&east, &json!({"TableName":"indexed-replica","Item":{"pk":{"S":"one"},"status":{"S":"ready"}}})).await.unwrap();

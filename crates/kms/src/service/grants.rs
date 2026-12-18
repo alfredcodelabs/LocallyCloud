@@ -1,5 +1,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use locallycloud_core::integration::arn::Arn;
+use locallycloud_core::integration::dynamodb::{
+    replication_role_arn, REPLICATION_SERVICE_PRINCIPAL,
+};
+use locallycloud_core::integration::kms::KmsReplicationGrantRequest;
 use locallycloud_core::registry::ServiceName;
 use serde_json::{json, Map, Value};
 
@@ -82,9 +86,65 @@ impl KmsService {
                 issued_by,
                 name: name.map(str::to_owned),
                 constraint,
+                replication: false,
             },
         )?;
         Ok(json!({"GrantId": id, "GrantToken": STANDARD.encode(token)}))
+    }
+
+    pub(crate) fn create_replication_grant(
+        &self,
+        request: KmsReplicationGrantRequest,
+    ) -> Result<String, KmsError> {
+        let call = request.call;
+        super::validate_internal_call(&call)?;
+        if call.source_service != "dynamodb"
+            || request.storage_id.is_nil()
+            || !(3..=255).contains(&request.table_name.len())
+            || !request
+                .table_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return Err(KmsError::Validation);
+        }
+        let scope = self.internal_key_scope(&request.key_id, &call)?;
+        if scope.region != call.region || scope.account_id != call.account_id {
+            return Err(KmsError::AccessDenied);
+        }
+        let evaluator = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")))
+            .ok_or(KmsError::AccessDenied)?;
+        if evaluator.service_linked_role_exists(&scope.account_id, REPLICATION_SERVICE_PRINCIPAL)
+            != Ok(true)
+        {
+            return Err(KmsError::AccessDenied);
+        }
+        let grantee = replication_role_arn(&scope.account_id);
+        let principal_id = evaluator
+            .iam_principal_id(&grantee)
+            .ok_or(KmsError::AccessDenied)?;
+        let context = std::collections::BTreeMap::from([
+            ("aws:dynamodb:tableName".into(), request.table_name),
+            ("aws:dynamodb:subscriberId".into(), scope.account_id.clone()),
+        ]);
+        let id = self.resolve_key_selector(&request.key_id, &scope)?;
+        self.authorize_internal_key(&scope, &id, &call, "kms:CreateGrant", &context)?;
+        let (grant_id, _) = self.store.create_grant(
+            &scope,
+            &id,
+            &DecryptGrant {
+                grantee,
+                principal_id,
+                issued_by: REPLICATION_SERVICE_PRINCIPAL.into(),
+                name: Some(request.storage_id.to_string()),
+                constraint: Some(Constraint::Equals(context)),
+                replication: true,
+            },
+        )?;
+        Ok(grant_id)
     }
 
     pub(super) fn revoke_grant(
@@ -118,10 +178,11 @@ impl KmsService {
         key_id: &str,
         principal_id: Option<&str>,
         context: &std::collections::BTreeMap<String, String>,
+        replication_grant_id: Option<&str>,
     ) -> bool {
         principal_id.is_some_and(|id| {
             self.store
-                .grant_allows_decrypt(scope, key_id, id, context)
+                .grant_allows_decrypt(scope, key_id, id, context, replication_grant_id)
                 .unwrap_or(false)
         })
     }

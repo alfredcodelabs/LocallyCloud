@@ -298,6 +298,9 @@ impl KmsService {
         if matches!(operation, "Encrypt" | "Decrypt" | "GenerateDataKey") {
             context.extend(self.public_encryption_context(body)?);
         }
+        if operation == "CreateGrant" {
+            context.insert("kms:grantisforawsresource".into(), vec!["false".into()]);
+        }
         if operation == "EnableKeyRotation" {
             let period = match body.get("RotationPeriodInDays") {
                 Some(value) => value.as_u64().ok_or(KmsError::Validation)?,
@@ -357,7 +360,7 @@ impl KmsService {
                                 &authorization.request_identity,
                                 authorization.delegated_identity.as_ref(),
                             );
-                            self.decrypt_grant_allows(&owner, key_id, id.as_deref(), &context)
+                            self.decrypt_grant_allows(&owner, key_id, id.as_deref(), &context, None)
                         })
             },
         ) {
@@ -440,6 +443,16 @@ impl InternalFault {
 }
 
 impl KmsInternalApi for KmsHandler {
+    fn create_replication_grant(
+        &self,
+        request: locallycloud_core::integration::kms::KmsReplicationGrantRequest,
+    ) -> Result<String, KmsInternalError> {
+        self.before_internal_call()?;
+        self.service
+            .create_replication_grant(request)
+            .map_err(map_internal_error)
+    }
+
     fn resource_aliases(&self, key_arn: &str) -> Result<Vec<String>, KmsInternalError> {
         self.service
             .resource_aliases(key_arn)
@@ -973,6 +986,7 @@ mod tests {
             request_id: "fixture".into(),
             caller_arn: Some(format!("arn:aws:iam::{account}:root")),
             grant_principal_id: None,
+            replication_grant_id: None,
             source: None,
             iam_policy_allowed: false,
             iam_policy_denied: false,

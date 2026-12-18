@@ -31,6 +31,7 @@ fn caller() -> KmsCallContext {
         request_id: "table-key-test".into(),
         caller_arn: Some(format!("arn:aws:iam::{ACCOUNT}:root")),
         grant_principal_id: None,
+        replication_grant_id: None,
         source: None,
         iam_policy_allowed: false,
         iam_policy_denied: false,

@@ -149,6 +149,7 @@ impl KmsStore {
         key_id: &str,
         principal_id: &str,
         context: &std::collections::BTreeMap<String, String>,
+        replication_grant_id: Option<&str>,
     ) -> Result<bool, KmsError> {
         crate::grants::allows_decrypt(
             &self.persistence.connection()?,
@@ -157,6 +158,7 @@ impl KmsStore {
             key_id,
             principal_id,
             context,
+            replication_grant_id,
         )
     }
 

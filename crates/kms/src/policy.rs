@@ -100,6 +100,7 @@ impl KeyPolicy {
                             | "StringLikeIfExists"
                             | "ArnEqualsIfExists"
                             | "ArnLikeIfExists"
+                            | "Bool"
                             | "Null"
                     ) {
                         return Err(KmsError::Unsupported);
@@ -114,12 +115,16 @@ impl KeyPolicy {
                                 | "kms:viaservice"
                                 | "kms:calleraccount"
                                 | "kms:encryptioncontextkeys"
+                                | "kms:grantisforawsresource"
                         ) && !name.starts_with("kms:encryptioncontext:")
                         {
                             return Err(KmsError::Unsupported);
                         }
-                        let candidates = strings(value)?;
-                        if operator == "Null"
+                        let candidates = match (operator.as_str(), value.as_bool()) {
+                            ("Bool", Some(value)) => vec![value.to_string()],
+                            _ => strings(value)?,
+                        };
+                        if matches!(operator.as_str(), "Null" | "Bool")
                             && candidates
                                 .iter()
                                 .any(|value| value != "true" && value != "false")
@@ -279,7 +284,7 @@ fn condition_matches(
     };
     actual.iter().any(|value| {
         values.iter().any(|candidate| match base {
-            "StringEquals" => candidate == value,
+            "StringEquals" | "Bool" => candidate == value,
             "StringLike" | "ArnLike" | "ArnEquals" => wildcard(candidate, value),
             _ => false,
         })

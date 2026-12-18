@@ -25,6 +25,8 @@ pub(crate) struct NativeKey {
     pub scope: TableKeyScope,
     pub envelope: TableKeyEnvelope,
     pub arn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_grant: Option<String>,
 }
 
 pub(crate) struct NativeDataKey {
@@ -166,21 +168,16 @@ fn data_operation(operation: &str) -> bool {
     )
 }
 
-fn supported_integrations(operation: &str, body: &Value) -> Result<(), DdbError> {
+fn supported_integrations(operation: &str) -> Result<(), DdbError> {
     if matches!(
         operation,
         "ExportTableToPointInTime"
             | "EnableKinesisStreamingDestination"
             | "TransactWriteItems"
             | "ExecuteTransaction"
-    ) || body
-        .get("ReplicaUpdates")
-        .and_then(Value::as_array)
-        .is_some_and(|updates| !updates.is_empty())
-    {
+    ) {
         return Err(DdbError::Validation(
-            "Native customer-managed tables do not support replicas, exports or write transactions"
-                .into(),
+            "Native customer-managed tables do not support exports or write transactions".into(),
         ));
     }
     Ok(())
@@ -213,7 +210,7 @@ pub(crate) async fn prepare(
             account: &request.account_id,
         };
         let mut data = ops::prepare_create_table(&ctx, body)?;
-        supported_integrations(operation, body)?;
+        supported_integrations(operation)?;
         if store
             .get(&request.account_id, &request.region, &data.def.name)
             .is_some()
@@ -257,7 +254,7 @@ pub(crate) async fn prepare(
             (data.cmk.clone(), data.data_cipher.is_some())
         };
         let Some(cmk) = cmk else { continue };
-        supported_integrations(operation, body)?;
+        supported_integrations(operation)?;
         if operation == "UpdateContinuousBackups"
             && body
                 .pointer("/PointInTimeRecoverySpecification/PointInTimeRecoveryEnabled")
@@ -332,9 +329,154 @@ async fn generate_data_key(
             scope,
             envelope: material.envelope,
             arn: material.key_arn,
+            replication_grant: None,
         },
         cipher: Arc::new(StateCipher::with_key(bytes)),
     })
+}
+
+pub(crate) struct ReplicaKeyProvisioner<'a> {
+    pub store: &'a Arc<TableStore>,
+    pub registry: &'a Weak<ServiceRegistry>,
+    pub request: &'a ServiceRequest,
+}
+
+impl ReplicaKeyProvisioner<'_> {
+    pub(crate) async fn provision(
+        &self,
+        source: Arc<StoredTable>,
+        mut key: NativeKey,
+        region: &str,
+        selected: &str,
+    ) -> Result<(NativeKey, NativeDataKey), DdbError> {
+        self.authorize_destination(region, key.scope.table_name())?;
+        let keys = keys(self.store, self.registry)?;
+        let call = decryption_context(&keys, &key, self.request)?;
+        open_table(self.store.clone(), source, &keys, &key, call).await?;
+        let scope = TableKeyScope::new(
+            key.scope.account(),
+            region,
+            key.scope.table_name(),
+            uuid::Uuid::new_v4(),
+        )?;
+        let mut replica = generate_data_key(&keys, scope, selected, self.request).await?;
+        if key.replication_grant.is_none() {
+            key.replication_grant = Some(self.grant(&keys, &key).await?);
+        } else {
+            check_replication_key(&keys, &key).await?;
+        }
+        replica.key.replication_grant = Some(self.grant(&keys, &replica.key).await?);
+        Ok((key, replica))
+    }
+
+    fn authorize_destination(&self, region: &str, table: &str) -> Result<(), DdbError> {
+        let dispatcher = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.internal_dispatcher())
+            .ok_or_else(unavailable)?;
+        let mut context =
+            locallycloud_core::integration::request_context::verified_request_context(self.request);
+        context.insert("aws:requestedregion".into(), vec![region.into()]);
+        let resource = locallycloud_core::integration::arn::Arn::for_resource(
+            "dynamodb",
+            region,
+            &self.request.account_id,
+            &format!("table/{table}"),
+        )
+        .to_arn_string();
+        // https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/globaltables-security.html
+        for action in [
+            "CreateTable",
+            "CreateTableReplica",
+            "Query",
+            "Scan",
+            "UpdateItem",
+            "PutItem",
+            "GetItem",
+            "DeleteItem",
+            "BatchWriteItem",
+        ] {
+            dispatcher
+                .authorize_explained(
+                    locallycloud_core::integration::authorization::AuthorizationRequest {
+                        request_identity: identity(self.request),
+                        delegated_identity: locallycloud_core::integration::identity::trusted_role(
+                            self.request,
+                        ),
+                        source_service: "dynamodb".into(),
+                        action: format!("dynamodb:{action}"),
+                        resource: resource.clone(),
+                        context: context.clone(),
+                    },
+                )
+                .map_err(|error| DdbError::denied(action, error))?;
+        }
+        Ok(())
+    }
+
+    async fn grant(&self, keys: &TableKeys, key: &NativeKey) -> Result<String, DdbError> {
+        keys.create_replication_grant(
+            &key.scope,
+            &key.arn,
+            &self.request.request_id,
+            identity(self.request),
+            locallycloud_core::integration::identity::trusted_role(self.request),
+        )
+        .await
+        .map_err(kms_error)
+    }
+}
+
+async fn check_replication_key(keys: &TableKeys, key: &NativeKey) -> Result<(), DdbError> {
+    let grant = key.replication_grant.as_deref().ok_or_else(unavailable)?;
+    let call = keys
+        .replication_context(&key.scope, &key.arn, grant)
+        .map_err(kms_error)?;
+    keys.authorize(&key.scope, call, &key.envelope)
+        .await
+        .map_err(kms_error)
+}
+
+pub(crate) async fn authorize_replication(
+    store: &Arc<TableStore>,
+    registry: &Weak<ServiceRegistry>,
+    table: Arc<StoredTable>,
+    cmk: &NativeKey,
+) -> Result<(), DdbError> {
+    let keys = keys(store, registry)?;
+    let grant = cmk.replication_grant.as_deref().ok_or_else(unavailable)?;
+    let call = keys
+        .replication_context(&cmk.scope, &cmk.arn, grant)
+        .map_err(kms_error)?;
+    open_table(store.clone(), table, &keys, cmk, call).await
+}
+
+async fn open_table(
+    store: Arc<TableStore>,
+    table: Arc<StoredTable>,
+    keys: &TableKeys,
+    key: &NativeKey,
+    call: locallycloud_core::integration::kms::KmsCallContext,
+) -> Result<(), DdbError> {
+    if table.read().await.data_cipher.is_some() {
+        return keys
+            .authorize(&key.scope, call, &key.envelope)
+            .await
+            .map_err(kms_error);
+    }
+    let plaintext = keys
+        .open(&key.scope, call, &key.envelope)
+        .await
+        .map_err(kms_error)?;
+    let bytes = plaintext.as_slice().try_into().map_err(|_| unavailable())?;
+    load(
+        store,
+        table,
+        Arc::new(StateCipher::with_key(bytes)),
+        key.clone(),
+    )
+    .await
 }
 
 async fn prepare_restore(
@@ -523,6 +665,14 @@ async fn load(
                 &record,
             )?);
         }
+        if let Some(sealed) = data.sealed_replica_pending.as_deref() {
+            if !sealed.starts_with(crate::recovery::SEALED) {
+                return Err(unavailable());
+            }
+            let decoded = crate::recovery::decode(Some(&cipher), &["dynamodb-replica-outbox", account, region, name], sealed)?;
+            data.replica_pending = serde_json::from_str(&decoded).map_err(|_| unavailable())?;
+            data.sealed_replica_pending = None;
+        }
         data.items = items;
         data.stream_persisted = stream_records.len();
         data.stream_records = stream_records;
@@ -533,6 +683,7 @@ async fn load(
 
 pub(crate) async fn describe(
     store: &TableStore,
+    registry: &Weak<ServiceRegistry>,
     request: &ServiceRequest,
     operation: &str,
     value: &mut Value,
@@ -546,15 +697,38 @@ pub(crate) async fn describe(
         .get(field)
         .and_then(|table| table.get("TableName"))
         .and_then(Value::as_str)
+        .map(str::to_owned)
     else {
         return;
     };
-    let Some(table) = store.get(&request.account_id, &request.region, name) else {
+    let Some(table) = store.get(&request.account_id, &request.region, &name) else {
         return;
     };
-    let data = table.read().await;
-    if let Some(key) = &data.cmk {
-        value[field]["SSEDescription"] =
-            json!({"Status":"ENABLED","SSEType":"KMS","KMSMasterKeyArn":key.arn});
+    let Some(key) = table.read().await.cmk.clone() else {
+        return;
+    };
+    value[field]["SSEDescription"] =
+        json!({"Status":"ENABLED","SSEType":"KMS","KMSMasterKeyArn":key.arn});
+    let (Some(replicas), Ok(keys)) = (
+        value[field]["Replicas"].as_array_mut(),
+        keys(store, registry),
+    ) else {
+        return;
+    };
+    for replica in replicas {
+        let Some(region) = replica["RegionName"].as_str() else {
+            continue;
+        };
+        let Some(peer) = store.get(&request.account_id, region, &name) else {
+            continue;
+        };
+        let Some(key) = peer.read().await.cmk.clone() else {
+            continue;
+        };
+        let inaccessible = check_replication_key(&keys, &key).await.is_err();
+        replica["KMSMasterKeyId"] = json!(key.arn);
+        if inaccessible {
+            replica["ReplicaStatus"] = json!("INACCESSIBLE_ENCRYPTION_CREDENTIALS");
+        }
     }
 }

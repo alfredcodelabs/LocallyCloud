@@ -140,6 +140,11 @@ impl DynamoHandler {
                             ctx,
                             body,
                             self.ensure_replication_role(request),
+                            Some(crate::native_encryption::ReplicaKeyProvisioner {
+                                store: &self.store,
+                                registry: &self.registry,
+                                request,
+                            }),
                         )
                         .await
                     }
@@ -626,7 +631,8 @@ impl NativeHandler for DynamoHandler {
             }
         };
         if let Ok(value) = &mut result {
-            crate::native_encryption::describe(&self.store, &request, &op, value).await;
+            crate::native_encryption::describe(&self.store, &self.registry, &request, &op, value)
+                .await;
         }
         if !read_only || self.store.has_dirty_items().await {
             if let Err(err) = self.store.persist_locked(gate).await {

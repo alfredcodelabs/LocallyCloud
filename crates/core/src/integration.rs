@@ -433,6 +433,34 @@ impl InternalDispatcher {
         }
     }
 
+    /// Create or reuse a table-scoped grant on a bounded KMS worker.
+    pub async fn kms_create_replication_grant_bounded(
+        &self,
+        request: kms::KmsReplicationGrantRequest,
+        limit: Duration,
+    ) -> Result<String, kms::KmsInternalError> {
+        let registry = self
+            .registry
+            .upgrade()
+            .ok_or(kms::KmsInternalError::Unavailable)?;
+        let api = registry
+            .kms_api(&ServiceName::new("kms"))
+            .ok_or(kms::KmsInternalError::Unavailable)?;
+        let permit = self
+            .kms_blocking_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| kms::KmsInternalError::Unavailable)?;
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            api.create_replication_grant(request)
+        });
+        match tokio::time::timeout(limit, worker).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) | Err(_) => Err(kms::KmsInternalError::Internal),
+        }
+    }
+
     /// See [`Self::kms_encrypt_bounded`]; late plaintext is dropped by the detached worker.
     pub async fn kms_decrypt_bounded(
         &self,

@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use locallycloud_core::integration::dynamodb::REPLICATION_SERVICE_PRINCIPAL;
+use locallycloud_core::integration::dynamodb::{
+    REPLICATION_ROLE_NAME, REPLICATION_SERVICE_PRINCIPAL,
+};
 
 use crate::error::IamStsError;
 use crate::model::{now_iso8601, IamRole};
@@ -46,7 +48,7 @@ impl LinkedService {
     pub(crate) fn role_name(self) -> &'static str {
         match self {
             Self::Athena => crate::workload_identity::ATHENA_ROLE,
-            Self::DynamoDbReplication => "AWSServiceRoleForDynamoDBReplication",
+            Self::DynamoDbReplication => REPLICATION_ROLE_NAME,
             Self::Organizations => "AWSServiceRoleForOrganizations",
             Self::Ram => "AWSServiceRoleForResourceAccessManager",
         }

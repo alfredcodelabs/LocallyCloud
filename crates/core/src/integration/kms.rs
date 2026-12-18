@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Contract version understood by the registry and internal callers.
-pub const KMS_INTERNAL_API_VERSION: u16 = 8;
+pub const KMS_INTERNAL_API_VERSION: u16 = 9;
 
 #[derive(Clone, Copy)]
 pub enum KmsDataKeyAction {
@@ -39,6 +39,8 @@ pub struct KmsCallContext {
     pub caller_arn: Option<String>,
     /// Stable IAM identity derived from authenticated operator or delegated role scope.
     pub grant_principal_id: Option<String>,
+    /// An exact service-created grant bound to one DynamoDB table incarnation.
+    pub replication_grant_id: Option<String>,
     /// Resource identity of an attested AWS service producer, when supplied by that producer.
     pub source: Option<KmsServiceSource>,
     /// True only when the stored IAM identity policy explicitly permits this operation.
@@ -209,6 +211,13 @@ pub struct KmsValidateKeyOutput {
     pub key_arn: String,
 }
 
+pub struct KmsReplicationGrantRequest {
+    pub call: KmsCallContext,
+    pub key_id: String,
+    pub table_name: String,
+    pub storage_id: uuid::Uuid,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum KmsInternalError {
     #[error("KMS internal capability is unavailable")]
@@ -239,6 +248,12 @@ pub trait KmsInternalApi: Send + Sync {
         &self,
         _request: KmsAuthorizeCachedKeyRequest,
     ) -> Result<(), KmsInternalError> {
+        Err(KmsInternalError::Unavailable)
+    }
+    fn create_replication_grant(
+        &self,
+        _request: KmsReplicationGrantRequest,
+    ) -> Result<String, KmsInternalError> {
         Err(KmsInternalError::Unavailable)
     }
     fn version(&self) -> u16 {
@@ -349,6 +364,7 @@ impl super::InternalDispatcher {
             } else {
                 None
             },
+            replication_grant_id: None,
             source: service_principal
                 .and_then(|principal| KmsServiceSource::from_request(request, principal)),
             iam_policy_allowed: false,

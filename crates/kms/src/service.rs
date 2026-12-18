@@ -807,7 +807,8 @@ impl KmsService {
         {
             return false;
         }
-        if !key.explicit_policy
+        if call.replication_grant_id.is_none()
+            && !key.explicit_policy
             && (call.caller_arn.is_none()
                 || (key.manager == KeyManager::Aws
                     && matches!(call.source_service.as_str(), "ssm" | "secretsmanager")
@@ -835,6 +836,9 @@ impl KmsService {
             context.insert("aws:sourcearn".into(), vec![source.arn.clone()]);
             context.insert("aws:sourceaccount".into(), vec![source.account_id.clone()]);
         }
+        if action == "kms:CreateGrant" && call.source_service == "dynamodb" {
+            context.insert("kms:grantisforawsresource".into(), vec!["true".into()]);
+        }
         for (key, value) in encryption {
             context
                 .entry(format!(
@@ -844,22 +848,29 @@ impl KmsService {
                 .or_insert_with(Vec::new)
                 .push(value.clone());
         }
+        let replication_grant = call.replication_grant_id.as_deref();
+        let grant_allows = || {
+            action == "kms:Decrypt"
+                && &caller_account == owner_account
+                && self.decrypt_grant_allows(
+                    scope,
+                    &key.key_id,
+                    call.grant_principal_id.as_deref(),
+                    encryption,
+                    replication_grant,
+                )
+        };
+        let replication_allowed = replication_grant.is_some() && grant_allows();
+        if replication_grant.is_some() && !replication_allowed {
+            return false;
+        }
         key.policy.allows_with_grant(
             call.caller_arn.as_deref(),
             action,
             owner_account,
             call.iam_policy_allowed,
             &context,
-            || {
-                action == "kms:Decrypt"
-                    && &caller_account == owner_account
-                    && self.decrypt_grant_allows(
-                        scope,
-                        &key.key_id,
-                        call.grant_principal_id.as_deref(),
-                        encryption,
-                    )
-            },
+            || replication_allowed || (replication_grant.is_none() && grant_allows()),
         )
     }
 }

@@ -2146,13 +2146,13 @@ impl Provisioner {
         let mut created: Vec<String> = Vec::new();
         for region in replicas.iter().filter(|region| *region != &self.region) {
             if let Err(primary) = self
-                .dynamodb_replica_update(logical_id, &resolved.ref_value, region, true)
+                .dynamodb_replica_update(logical_id, &resolved.ref_value, region, Some(props))
                 .await
             {
                 let mut failure = primary;
                 for added in created.iter().rev() {
                     if let Err(cleanup) = self
-                        .dynamodb_replica_update(logical_id, &resolved.ref_value, added, false)
+                        .dynamodb_replica_update(logical_id, &resolved.ref_value, added, None)
                         .await
                     {
                         failure = with_cleanup_failure(failure, cleanup);
@@ -2203,11 +2203,11 @@ impl Provisioner {
             Err(error) => return Err(error),
             Ok(GlobalTableChange::ReplicaSettings) => {}
             Ok(GlobalTableChange::AddReplica(region)) => {
-                self.dynamodb_replica_update(logical_id, &current.ref_value, &region, true)
+                self.dynamodb_replica_update(logical_id, &current.ref_value, &region, Some(props))
                     .await?;
             }
             Ok(GlobalTableChange::RemoveReplica(region)) => {
-                self.dynamodb_replica_update(logical_id, &current.ref_value, &region, false)
+                self.dynamodb_replica_update(logical_id, &current.ref_value, &region, None)
                     .await?;
             }
             Ok(GlobalTableChange::Stream(specification)) => {
@@ -2236,6 +2236,13 @@ impl Provisioner {
     ) -> Result<GlobalTableChange, CfnError> {
         let (old_table, old_replicas) = self.global_table_properties(logical_id, previous)?;
         let (new_table, new_replicas) = self.global_table_properties(logical_id, next)?;
+        for region in old_replicas.intersection(&new_replicas) {
+            if dynamodb_replica_key(previous, region) != dynamodb_replica_key(next, region) {
+                return Err(CfnError::Unsupported(format!(
+                    "AWS::DynamoDB::GlobalTable {logical_id} cannot change the KMS key of an existing replica"
+                )));
+            }
+        }
         ensure_only_supported_changes(
             logical_id,
             "AWS::DynamoDB::GlobalTable",
@@ -2282,7 +2289,7 @@ impl Provisioner {
         }
         let replicas = self.global_table_replicas("delete", props)?;
         for region in replicas.iter().filter(|region| *region != &self.region) {
-            self.dynamodb_replica_update("delete", table_name, region, false)
+            self.dynamodb_replica_update("delete", table_name, region, None)
                 .await?;
         }
         self.delete_dynamodb_table(table_name).await
@@ -2372,10 +2379,14 @@ impl Provisioner {
         logical_id: &str,
         table_name: &str,
         region: &str,
-        create: bool,
+        create: Option<&Value>,
     ) -> Result<(), CfnError> {
-        let update = if create {
-            json!({"Create": {"RegionName": region}})
+        let update = if let Some(props) = create {
+            let mut replica = json!({"RegionName": region});
+            if let Some(key) = dynamodb_replica_key(props, region) {
+                replica["KMSMasterKeyId"] = key.clone();
+            }
+            json!({"Create": replica})
         } else {
             json!({"Delete": {"RegionName": region}})
         };
@@ -2444,7 +2455,16 @@ impl Provisioner {
         })?;
         table_fields.remove("Replicas");
         table_fields.remove("MultiRegionConsistency");
-        if let Some(key) = props.pointer("/Replicas/0/ReplicaSSESpecification/KMSMasterKeyId") {
+        let regional_key = dynamodb_replica_key(props, &self.region);
+        if replicas
+            .iter()
+            .any(|region| dynamodb_replica_key(props, region).is_some() != regional_key.is_some())
+        {
+            return Err(CfnError::Validation(format!(
+                "AWS::DynamoDB::GlobalTable {logical_id} requires a KMS key for every replica when using customer-managed keys"
+            )));
+        }
+        if let Some(key) = regional_key {
             let specification = table_fields
                 .get_mut("SSESpecification")
                 .and_then(Value::as_object_mut)
@@ -2474,7 +2494,7 @@ impl Provisioner {
             })?;
         let mut regions = std::collections::BTreeSet::new();
         for entry in entries {
-            validate_dynamodb_replica_encryption(logical_id, entry, entries.len() == 1)?;
+            validate_dynamodb_replica_encryption(logical_id, entry, true)?;
             dynamodb_known_object_fields(
                 logical_id,
                 "Replica",
@@ -7953,6 +7973,15 @@ fn dynamodb_known_object_fields(
     Ok(())
 }
 
+fn dynamodb_replica_key<'a>(props: &'a Value, region: &str) -> Option<&'a Value> {
+    props
+        .get("Replicas")?
+        .as_array()?
+        .iter()
+        .find(|replica| replica.get("Region").and_then(Value::as_str) == Some(region))?
+        .pointer("/ReplicaSSESpecification/KMSMasterKeyId")
+}
+
 fn validate_dynamodb_replica_encryption(
     logical_id: &str,
     replica: &Value,
@@ -7968,7 +7997,7 @@ fn validate_dynamodb_replica_encryption(
     };
     if !allow_regional_key {
         return Err(CfnError::Unsupported(format!(
-            "AWS::DynamoDB::GlobalTable {logical_id} supports Replicas[].ReplicaSSESpecification only for a single regional table"
+            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].ReplicaSSESpecification for multi-account replication"
         )));
     }
     let property = "Replicas[].ReplicaSSESpecification";
@@ -11888,14 +11917,25 @@ mod tests {
             json!({"KMSMasterKeyId":"alias/replica-key"});
         assert!(matches!(
             provisioner.global_table_properties("Orders", &with_replica_key),
-            Err(CfnError::Unsupported(message)) if message.contains("Replicas[].ReplicaSSESpecification")
+            Err(CfnError::Validation(message)) if message.contains("requires a KMS key for every replica")
         ));
+        with_replica_key["Replicas"][0]["ReplicaSSESpecification"] =
+            json!({"KMSMasterKeyId":"alias/stack-key"});
+        with_replica_key["SSESpecification"] = json!({"SSEEnabled":true,"SSEType":"KMS"});
+        let (encrypted, _) = provisioner
+            .global_table_properties("Orders", &with_replica_key)
+            .unwrap();
+        assert_eq!(
+            encrypted["SSESpecification"]["KMSMasterKeyId"],
+            "alias/stack-key"
+        );
         let mut regional = with_replica_key;
         regional["Replicas"] = json!([{
             "Region": "us-east-1",
             "ReplicaSSESpecification": {"KMSMasterKeyId": "alias/regional-table"},
             "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true}
         }]);
+        regional["SSESpecification"] = json!({"SSEEnabled": false});
         assert!(provisioner
             .global_table_properties("Orders", &regional)
             .is_err());

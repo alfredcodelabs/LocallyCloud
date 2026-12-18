@@ -326,6 +326,7 @@ fn synchronous_validation_leaves_due_rotation_to_crypto_for_customer_and_managed
         request_id: "sync-validation".into(),
         caller_arn: Some(format!("arn:aws:iam::{ACCOUNT}:root")),
         grant_principal_id: None,
+        replication_grant_id: None,
         source: None,
         iam_policy_allowed: true,
         iam_policy_denied: false,

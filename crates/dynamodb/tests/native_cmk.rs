@@ -9,11 +9,32 @@ use serde_json::{json, Value};
 
 const ACCOUNT: &str = "000000000000";
 const REGION: &str = "us-east-1";
+const REPLICA_REGION: &str = "us-west-2";
+
+fn initialize_master_key() {
+    static MASTER_KEY: std::sync::Once = std::sync::Once::new();
+    MASTER_KEY.call_once(|| {
+        std::env::set_var(
+            "LOCALLYCLOUD_KMS_MASTER_KEY",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        );
+    });
+}
 
 fn registry(state: Arc<StateDb>) -> Arc<ServiceRegistry> {
     let registry = ServiceRegistry::with_known_services();
     InternalDispatcher::ensure_standalone(&registry);
-    locallycloud_iam_sts::register(&registry);
+    let iam = locallycloud_iam_sts::IamConfig::default();
+    let credentials =
+        locallycloud_iam_sts::IamCredentials::from_lookup(ACCOUNT, iam, |_| None).unwrap();
+    locallycloud_iam_sts::register_with_state_and_inputs(
+        &registry,
+        ACCOUNT,
+        state.clone(),
+        iam,
+        credentials,
+    )
+    .unwrap();
     locallycloud_kms::register_with_state(&registry, state.clone()).unwrap();
     locallycloud_dynamodb::register_with_state(&registry, state).unwrap();
     registry
@@ -21,6 +42,16 @@ fn registry(state: Arc<StateDb>) -> Arc<ServiceRegistry> {
 
 async fn call(
     registry: &Arc<ServiceRegistry>,
+    service: &str,
+    op: &str,
+    body: Value,
+) -> (u16, Value) {
+    call_in(registry, REGION, service, op, body).await
+}
+
+async fn call_in(
+    registry: &Arc<ServiceRegistry>,
+    region: &str,
     service: &str,
     op: &str,
     body: Value,
@@ -36,12 +67,14 @@ async fn call(
     let response = registry
         .internal_dispatcher()
         .unwrap()
-        .dispatch(
+        .dispatch_scoped(
             &http::Method::POST,
             &"/".parse().unwrap(),
             &headers,
             Bytes::from(body.to_string()),
             "native-cmk-probe",
+            ACCOUNT,
+            region,
         )
         .await;
     let status = response.status().as_u16();
@@ -83,12 +116,194 @@ fn policy(deny: bool) -> Value {
 }
 
 #[tokio::test]
+async fn encrypted_global_table_retains_writes_when_replica_kms_key_is_unavailable() {
+    use base64::Engine;
+    initialize_master_key();
+    let dir =
+        std::env::temp_dir().join(format!("locallycloud-replica-cmk-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("state.sqlite3");
+    let state = Arc::new(
+        tokio::task::spawn_blocking(move || StateDb::open(path).unwrap())
+            .await
+            .unwrap(),
+    );
+    let region_key;
+    let replica_key;
+    let table_name = "regional-replica";
+    let item = json!({"pk":{"S":"queued"},"value":{"S":"encrypted-replica-outbox-canary"}});
+    let get = json!({"TableName":table_name,"Key":{"pk":{"S":"queued"}}});
+    {
+        let registry = registry(state.clone());
+        region_key =
+            ok(&registry, "kms", "CreateKey", json!({})).await["KeyMetadata"]["Arn"].clone();
+        let (status, key) = call_in(&registry, REPLICA_REGION, "kms", "CreateKey", json!({})).await;
+        assert_eq!(status, 200, "{key}");
+        replica_key = key["KeyMetadata"]["Arn"].clone();
+        ok(
+            &registry,
+            "dynamodb",
+            "CreateTable",
+            table(table_name, region_key.as_str()),
+        )
+        .await;
+        ok(&registry, "dynamodb", "UpdateTable", json!({
+            "TableName":table_name,"ReplicaUpdates":[{"Create":{"RegionName":REPLICA_REGION,"KMSMasterKeyId":replica_key}}]
+        })).await;
+        let (status, disabled) = call_in(
+            &registry,
+            REPLICA_REGION,
+            "kms",
+            "DisableKey",
+            json!({"KeyId":replica_key}),
+        )
+        .await;
+        assert_eq!(status, 200, "{disabled}");
+        ok(
+            &registry,
+            "dynamodb",
+            "PutItem",
+            json!({"TableName":table_name, "Item":item}),
+        )
+        .await;
+        let (status, denied) = call_in(
+            &registry,
+            REPLICA_REGION,
+            "dynamodb",
+            "GetItem",
+            get.clone(),
+        )
+        .await;
+        assert_eq!(status, 400, "{denied}");
+
+        let connection = state.connection().unwrap();
+        let encoded: String = connection
+            .query_row(
+                "SELECT metadata FROM dynamodb_tables WHERE region=?1 AND name=?2",
+                [REGION, table_name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let decode = |encoded: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.strip_prefix("dynamodb-sealed-v1:").unwrap())
+                .unwrap()
+        };
+        let master = StateCipher::with_key(&[0; 32]);
+        let metadata = master
+            .open(
+                &["dynamodb-metadata", ACCOUNT, REGION, table_name],
+                &decode(&encoded),
+            )
+            .unwrap();
+        let metadata: Value = serde_json::from_slice(&metadata).unwrap();
+        assert_eq!(metadata["replica_pending"], json!([]));
+        let outbox = decode(metadata["sealed_replica_pending"].as_str().unwrap());
+        assert!(master
+            .open(
+                &["dynamodb-replica-outbox", ACCOUNT, REGION, table_name],
+                &outbox
+            )
+            .is_err());
+    }
+    {
+        let registry = registry(state.clone());
+        let (status, enabled) = call_in(
+            &registry,
+            REPLICA_REGION,
+            "kms",
+            "EnableKey",
+            json!({"KeyId":replica_key}),
+        )
+        .await;
+        assert_eq!(status, 200, "{enabled}");
+        let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let (status, result) = call_in(
+                    &registry,
+                    REPLICA_REGION,
+                    "dynamodb",
+                    "GetItem",
+                    get.clone(),
+                )
+                .await;
+                assert_eq!(status, 200, "{result}");
+                if let Some(item) = result.get("Item") {
+                    break item.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("persisted replication outbox replayed after KMS recovery");
+        assert_eq!(received, item);
+        let (status, desc) = call_in(
+            &registry,
+            REPLICA_REGION,
+            "dynamodb",
+            "DescribeTable",
+            json!({"TableName":table_name}),
+        )
+        .await;
+        assert_eq!(status, 200, "{desc}");
+        assert_eq!(
+            desc["Table"]["SSEDescription"]["KMSMasterKeyArn"],
+            replica_key
+        );
+        let key_id = replica_key.as_str().unwrap().rsplit('/').next().unwrap();
+        let conn = state.connection().unwrap();
+        let grant_id: String = conn
+            .query_row(
+                "SELECT grant_id FROM kms_grants WHERE region=?1 AND key_id=?2",
+                [REPLICA_REGION, key_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let (status, revoked) = call_in(
+            &registry,
+            REPLICA_REGION,
+            "kms",
+            "RevokeGrant",
+            json!({"KeyId":replica_key, "GrantId":grant_id}),
+        )
+        .await;
+        assert_eq!(status, 200, "{revoked}");
+        let updated = json!({"pk":{"S":"queued"},"value":{"S":"revoked-grant-canary"}});
+        ok(
+            &registry,
+            "dynamodb",
+            "PutItem",
+            json!({"TableName":table_name, "Item":updated}),
+        )
+        .await;
+        let description = ok(
+            &registry,
+            "dynamodb",
+            "DescribeTable",
+            json!({"TableName":table_name}),
+        )
+        .await;
+        assert!(description["Table"]["Replicas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|replica| {
+                replica["RegionName"] == REPLICA_REGION
+                    && replica["ReplicaStatus"] == "INACCESSIBLE_ENCRYPTION_CREDENTIALS"
+            }));
+        let (status, current) =
+            call_in(&registry, REPLICA_REGION, "dynamodb", "GetItem", get).await;
+        assert_eq!(status, 200, "{current}");
+        assert_eq!(current["Item"], item);
+    }
+    drop(state);
+    tokio::fs::remove_dir_all(dir).await.unwrap();
+}
+
+#[tokio::test]
 async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
     // This integration binary owns its environment and always uses a private database.
-    std::env::set_var(
-        "LOCALLYCLOUD_KMS_MASTER_KEY",
-        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-    );
+    initialize_master_key();
     let directory =
         std::env::temp_dir().join(format!("locallycloud-native-cmk-{}", uuid::Uuid::new_v4()));
     let path = directory.join("state.sqlite3");
