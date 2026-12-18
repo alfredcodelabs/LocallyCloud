@@ -658,7 +658,11 @@ mod tests {
                     data,
                 ),
                 Item::Symlink(name, target) => {
-                    (header(tar::EntryType::Symlink, name, target, 0, 0o777), &[])
+                    let mut header = header(tar::EntryType::Symlink, name, "", 0, 0o777);
+                    builder
+                        .append_link(&mut header, name, target)
+                        .expect("append symlink");
+                    continue;
                 }
                 Item::HardLink(name, source) => {
                     (header(tar::EntryType::Link, name, source, 0, 0o644), &[])
@@ -787,8 +791,19 @@ mod tests {
 
     #[test]
     fn unsafe_paths_never_write_outside_the_root() {
-        let outside = tempfile::tempdir().expect("outside");
+        let outside = tempfile::Builder::new()
+            .prefix("outside-")
+            .rand_bytes(tar::Header::new_gnu().as_old().linkname.len())
+            .tempdir()
+            .expect("outside");
         let escape = outside.path().to_str().expect("utf8 path");
+        let outside_link = layer(&[Item::Symlink("link", escape)]);
+        let (root, result) = unpack(std::slice::from_ref(&outside_link));
+        result.expect("unpack outside symlink");
+        assert_eq!(
+            fs::read_link(root.path().join("link")).expect("outside symlink"),
+            outside.path()
+        );
         let cases = [
             vec![layer(&[Item::File("../escape", b"x", 0o644)])],
             vec![layer(&[Item::File("/etc/escape", b"x", 0o644)])],
@@ -796,7 +811,7 @@ mod tests {
             vec![layer(&[Item::File(".wh...", b"", 0o644)])],
             vec![layer(&[Item::Dir("a"), Item::File("a/.wh.", b"", 0o644)])],
             vec![
-                layer(&[Item::Symlink("link", escape)]),
+                outside_link,
                 layer(&[Item::File("link/escape", b"x", 0o644)]),
             ],
             vec![layer(&[
