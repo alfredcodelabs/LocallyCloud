@@ -49,6 +49,17 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.2.0 release
+
+Tag `v0.2.0`, packaging revision 1.
+
+- [DynamoDB Global Tables](../docs/SERVICES.md#resource-update-matrix) support regional customer-managed KMS keys and point-in-time recovery in native same-account MREC stacks.
+- [CloudWatch Logs](../docs/SERVICES.md#resource-update-matrix) delivers to same-Region cross-account destinations. [Firehose](../docs/SERVICES.md#firehose-destinations) adds destination KMS encryption and partition retries.
+- API Gateway REST authorizers distinguish configuration errors from authorizer failures. Secrets Manager supports sorting `ListSecrets` across pages.
+
+Follow the [state backup guidance](../docs/FAQ.md#will-my-resources-survive-a-restart)
+before upgrading.
+
 ## 0.1.9 release
 
 Proposed tag `v0.1.9`, packaging revision 1.

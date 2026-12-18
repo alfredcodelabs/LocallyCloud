@@ -191,7 +191,8 @@ region; filters do not discover foreign secrets. Supported metadata filters incl
 name, description, tag keys/values and `all`, with negation and pagination. Filtered
 batches also require `ListSecrets`. Native records have no owning-service or
 replication-region metadata, so positive `owning-service` and `primary-region`
-filters match nothing. Rotation and replication retain their separate limits;
+filters match nothing. `ListSecrets` does not support `SortBy=last-accessed-date`.
+Rotation and replication retain their separate limits;
 filter support does not implement those workflows.
 
 ### Shared Lambda layer versions
@@ -379,9 +380,10 @@ disable protection before deleting that table through its stack.
 `AWS::DynamoDB::GlobalTable` applies `TimeToLiveSpecification` to all replicas of
 a same-account MREC table. Disable TTL before changing an active TTL attribute.
 
-CloudFormation accepts `ReplicaSSESpecification` for a single regional
-`AWS::DynamoDB::GlobalTable`. The native engine supports point-in-time restores
-with the source table's customer-managed KMS key.
+The native engine supports same-account MREC `AWS::DynamoDB::GlobalTable` stacks
+with a customer-managed KMS key and PITR for each replica. Replication retains
+pending writes while a replica key is inaccessible. Changing a replica's KMS key
+and automatic disassociation after extended key loss are unsupported.
 
 `AWS::S3::Bucket` can enable Object Lock on creation and manage fixed default
 retention on locked buckets. Enabling Object Lock on a bucket that was created
@@ -440,9 +442,10 @@ multi-topic writes attempt to restore the policies already changed. Policy snaps
 are limited to 8 MiB per resource operation as a local memory safeguard.
 
 `AWS::Logs::SubscriptionFilter` supports direct Lambda, Kinesis, and Firehose
-destinations in the same account and Region. Stream destinations require a
-delivery role. Cross-account logical destinations and transformed logs are
-unsupported.
+destinations in the same account and Region. For cross-account delivery, create a
+logical destination in the same Region, give its delivery role access to a local
+Kinesis or Firehose stream, and grant the sender access in the destination policy.
+Transformed logs, destination tags, and organization policy migration are unsupported.
 
 For `AWS::Pipes::Pipe`, a name conflict fails creation or replacement while
 preserving the existing Pipe. A failed replacement also keeps the stack's
@@ -518,8 +521,11 @@ stack is changing fails validation; retry it.
 ### Firehose destinations
 
 Extended S3 supports dynamic partitioning for Direct PUT JSON records. Install
-[jq](SETUP.md#optional-runtime-dependencies) for metadata extraction. Dynamic
-partitioning retry options are unsupported.
+[jq](SETUP.md#optional-runtime-dependencies) for metadata extraction. Set the
+partition retry duration at creation. Partitions that exhaust it use the error prefix.
+
+Extended S3 accepts a destination KMS key and CloudWatch delivery logging at
+creation. Timestamp expressions in `Prefix` work with or without partitioning.
 
 CloudFormation and `UpdateDestination` support in-place changes to Iceberg
 `BufferingHints` and Extended S3 `Prefix`. Use an explicit, nonempty Extended
