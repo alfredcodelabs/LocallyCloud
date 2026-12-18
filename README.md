@@ -5,74 +5,38 @@
   <img src="packaging/assets/locallycloud-wordmark.svg" alt="LocallyCloud" width="358" height="62">
 </picture>
 
-**Local AWS workflows. One endpoint. No Docker daemon.**
+**Test your AWS workflows on your Linux workstation.**
 
-Develop and test serverless applications, event pipelines and data workflows on
-Linux using your AWS CLI or SDK clients, then [threat-model what you deployed](docs/THREAT_MODELING.md)
-from the dashboard.
+Run a serverless stack locally, send it an event, and inspect what happened from
+the dashboard. LocallyCloud gives your AWS tools one endpoint and runs Lambda in
+rootless OCI without a Docker daemon.
 
-[Quick start](#quick-start) · [Services](docs/SERVICES.md) · [Documentation](#documentation)
-
-> [!NOTE]
-> For local development and testing. Services implement subsets of AWS
-> operations; validate your application on AWS before deploying it.
+[Download](https://github.com/alfredcodelabs/LocallyCloud/releases) ·
+[Quick start](#quick-start) · [Service catalog](docs/SERVICES.md)
 
 ## Installation
 
-Download a package from [GitHub Releases](https://github.com/alfredcodelabs/LocallyCloud/releases)
-for your architecture, then install it with your package manager:
+| Platform | Install |
+| --- | --- |
+| Debian 13, Ubuntu 24.04 and 26.04, including WSL 2 | [Install the .deb](docs/SETUP.md#debian-and-ubuntu-package-deb) |
+| Arch Linux | [Install the Arch package](docs/SETUP.md#arch-linux-package) |
+| Other supported Linux hosts | [Run the AppImage](docs/SETUP.md#appimage-without-installation) or [build from source](docs/SETUP.md#from-source) |
 
-```sh
-# Debian 13 / Ubuntu 24.04 or 26.04 (example: amd64)
-sudo apt install ./locallycloud_VERSION-1_amd64.deb
-
-# Arch Linux (example: x86_64)
-sudo pacman -U ./locallycloud-VERSION-1-x86_64.pkg.tar.zst
-```
-
-Use the filename you downloaded. **Run LocallyCloud as your regular user, without
-`sudo`.** See [supported platforms](docs/PLATFORMS.md) and
-[installation options](docs/SETUP.md#installation), including user-only installation.
-
-Use an [AppImage](docs/SETUP.md#appimage-without-installation) to run without installation,
-or [build from source](docs/SETUP.md#from-source).
+Run LocallyCloud as your regular user. See [architectures and host requirements](docs/PLATFORMS.md).
 
 ## Quick start
 
-### 1. Configure a master key and start the server
-
-Generate a base64-encoded 32-byte KMS master key **once, before the first startup**:
+Generate a master key before the first startup. Save it and reuse it with the
+same state directory.
 
 ```sh
 export LOCALLYCLOUD_KMS_MASTER_KEY="$(openssl rand -base64 32)"
+locallycloud
 ```
 
-Keep this key securely and reuse it for the same state directory after restarting. An unencoded 32-character string is not valid; changing the key prevents reading data encrypted with the previous key.
-
-For a source build, run from the repository root:
-
-```sh
-./target/release/locallycloud
-```
-
-For an installed Debian, Arch, or user-only executable, run `locallycloud` instead. The state directory must be private to the user running the process.
-
-### 2. Check the server
-
-In another terminal:
-
-```sh
-curl -fsS http://127.0.0.1:4566/_locallycloud/health
-```
-
-Open the [dashboard](http://127.0.0.1:4566/_locallycloud/ui) or check registered
-services at `http://127.0.0.1:4566/_locallycloud/status`.
-
-For HTTPS, trust the generated local CA once. See [HTTPS setup](docs/SETUP.md#https-for-aws-clients).
-
-### 3. Configure the AWS profile once
-
-In that second terminal, save local test credentials, the region, and the endpoint in a named AWS CLI v2 profile:
+For a source build, run `./target/release/locallycloud`. With the server running,
+open the [dashboard](http://127.0.0.1:4566/_locallycloud/ui). To make AWS CLI v2
+calls, configure a local test profile in another terminal.
 
 ```sh
 aws configure set aws_access_key_id test --profile locallycloud
@@ -82,70 +46,38 @@ aws configure set endpoint_url http://127.0.0.1:4566 --profile locallycloud
 aws --profile locallycloud sts get-caller-identity
 ```
 
-AWS CLI reads the endpoint and port from the profile. Subsequent requests only need `--profile locallycloud`; you do not need to repeat `--endpoint-url`, credentials, or the region. See [Local AWS profile](docs/SETUP.md#local-aws-profile) for the equivalent config files and how to make this the default profile.
-
-### 4. Create a bucket and store an object
-
-Using the profile configured above:
+Store an object and read it back.
 
 ```sh
-printf 'hello\n' > /tmp/locallycloud-demo.txt
-aws --profile locallycloud s3api create-bucket \
-  --bucket locallycloud-demo
-aws --profile locallycloud s3api put-object \
-  --bucket locallycloud-demo --key greeting.txt --body /tmp/locallycloud-demo.txt
-aws --profile locallycloud s3api get-object \
-  --bucket locallycloud-demo --key greeting.txt /tmp/locallycloud-download.txt
-cat /tmp/locallycloud-download.txt
+bucket="locallycloud-demo-$(openssl rand -hex 6)"
+aws --profile locallycloud s3 mb "s3://$bucket"
+printf 'hello\n' | aws --profile locallycloud s3 cp - "s3://$bucket/greeting.txt"
+aws --profile locallycloud s3 cp "s3://$bucket/greeting.txt" -
 ```
 
-The downloaded file should contain `hello`.
+See [profile precedence](docs/SETUP.md#local-aws-profile) and [HTTPS setup](docs/SETUP.md#https-for-aws-clients)
+when connecting from an existing project.
 
 ## Available services
 
-One local endpoint for your AWS workflows.
+Try S3 → Lambda → SQS, EventBridge → Step Functions → DynamoDB, or Firehose → S3 → Athena.
+Use [strict IAM and separate local accounts](docs/SERVICES.md#multiple-accounts)
+to test permissions and cross-account delivery in supported flows.
 
-| ⚡ Compute | 📦 Storage & data | 🔀 Events & workflows |
-| --- | --- | --- |
-| Lambda · ECS/Fargate · EC2 | S3 · DynamoDB · RDS | SQS · SNS · SES · EventBridge |
-| ECR | Kinesis · Firehose · Glue · Athena | Step Functions |
-
-**[Explore all services and compatibility →](docs/SERVICES.md)**
-
-### Multiple accounts on one endpoint
-
-Use separate local credentials for each account while sharing one emulator and
-state database. Test supported cross-account roles, event delivery, layer sharing,
-parameter/secret reads and shared subnets with strict IAM. See
-[multi-account setup and service limits](docs/SERVICES.md#multiple-accounts).
-
-### Email with SES
-
-Test SES email workflows with encrypted local capture, or opt into delivery through
-Resend. Native SES supports basic identity management and Simple text/HTML sends
-through SES v2 and selected classic operations. See the [SES guide](docs/SES.md)
-for setup, verification simulation, supported integrations and limits.
-
-## Configuration
-
-Install compute runtimes only for the workflows you use. See [host requirements](docs/SETUP.md#optional-runtime-dependencies)
-and the [settings reference](docs/SETUP.md#configuration).
+LocallyCloud implements subsets of AWS APIs. Check the [service catalog](docs/SERVICES.md)
+for compatibility and validate your application on AWS before deployment.
 
 ## Documentation
 
-- [Setup and configuration](docs/SETUP.md): installation, AWS profiles, variables and uninstallation.
-- [Lambda runtimes](docs/LAMBDA.md): install, update, rollback and shared memory budget.
-- [Billing](docs/FINOPS.md) for cost estimates and forecasts.
-- [SES email](docs/SES.md): local capture, optional Resend delivery and supported AWS operations.
-- [Threat modeling](docs/THREAT_MODELING.md): OWASP threat models generated from your deployed stacks, with an agent companion.
-- [Available services](docs/SERVICES.md): compatibility, persistence and principal limits.
-- [FAQ](docs/FAQ.md): usage and troubleshooting.
-- [Supported platforms](docs/PLATFORMS.md): Linux distributions, architectures, WSL 2 and VMs.
-- [Throttling](docs/THROTTLING.md): workstation-scale load and backpressure tests.
+- [Setup](docs/SETUP.md) and [platform support](docs/PLATFORMS.md)
+- [Lambda runtime packs](docs/LAMBDA.md) and [SES email capture](docs/SES.md)
+- [Billing estimates](docs/FINOPS.md) and [threat modeling from deployed stacks](docs/THREAT_MODELING.md)
+- [Troubleshooting](docs/FAQ.md) and [backpressure tests](docs/THROTTLING.md)
+- [Release notes and packaging](packaging/VERSIONING.md#020-release)
 
 ## Development and releases
 
-Validate changes from the repository root, limiting parallel builds on a desktop:
+Run the checks from the repository root.
 
 ```sh
 cargo fmt --all --check
@@ -153,26 +85,12 @@ cargo clippy -j 4 --workspace --all-targets --locked -- -D warnings
 cargo test -j 4 --workspace --locked
 ```
 
-Local dev/test builds keep incremental compilation and line tables for backtraces.
-For full debugger variable inspection, set `CARGO_PROFILE_DEV_DEBUG=2` or
-`CARGO_PROFILE_TEST_DEBUG=2` for the command you are running.
-
-Work on one service with `cargo test -j 4 -p locallycloud-ssm --locked`. Test the
-HTTP transport and dashboard with `cargo test -j 4 -p locallycloud --no-default-features --lib --test dashboard_strict_iam --locked`.
-The default `services` feature builds the complete emulator. Scenarios that combine
-CloudFormation with Firehose or Step Functions with Analytics live in
-`crates/server/tests/` and run with the workspace suite.
-
-The HTTP front door, dashboard assets and compression build script live in
-`crates/server/`. Shared dispatch, service contracts, architecture read ports and
-TLS primitives used by guest callbacks stay in `crates/core/`.
-
-See [versioning and packages](packaging/VERSIONING.md) for releases and
-[brand assets](packaging/assets/README.md) for logo exports.
+See the [contributor guide](AGENTS.md), [release workflow](packaging/VERSIONING.md#publish-a-release)
+and [bug report checklist](docs/FAQ.md#where-do-i-report-a-bug-or-request-an-operation).
 
 ## Project and license
 
-LocallyCloud is a [Zento Studio Labs](https://zentostudio.com) project.
-Released under the [Apache License 2.0](LICENSE.md).
+LocallyCloud is a [Zento Studio Labs](https://zentostudio.com) project under the
+[Apache License 2.0](LICENSE.md).
 
 Copyright © 2026 Alfred Rodriguez G.

@@ -1,9 +1,8 @@
 # Billing
 
-Open **Billing** in the dashboard to estimate costs from local usage. Select
-an account, Region, and optionally a CloudFormation stack. Use **Start test**
-and **Finish test** to measure a workload, then enter the number of events and
-the target traffic to forecast monthly cost. Concurrent traffic in the same
+Estimate the monthly cost of a local workload in the dashboard. In **Billing**,
+choose an account, Region and optional stack. Start and finish a test, then enter
+the event count and target traffic. Concurrent traffic in the same
 scope is included. Finish the test before midnight UTC.
 
 Estimates use a subset of AWS rates. Unpriced calls stay visible, while storage,

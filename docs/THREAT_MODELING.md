@@ -1,20 +1,15 @@
 # Threat modeling
 
-[← README](../README.md) · [Setup](SETUP.md) · [Services](SERVICES.md) · [Lambda](LAMBDA.md) · [Platforms](PLATFORMS.md) · [Throttling](THROTTLING.md) · [FAQ](FAQ.md)
-
-Build a threat model from a deployed CloudFormation stack. Review configuration
-facts, unresolved flows and control gaps with OWASP/STRIDE prompts. Humans validate
-decisions; the MCP companion proposes them. OWASP Threat Dragon v2 import/export
-is supported.
-
-[Workflow](#workflow) · [Evidence](#what-the-view-reads) · [Catalog](#threat-catalog) · [Saving](#saving-and-refreshing) · [MCP](#agent-companion-mcp) · [Limits](#limits)
+Build a threat model from a deployed CloudFormation stack. The dashboard shows
+resources, data flows and configuration gaps for review. Export to OWASP Threat
+Dragon or use the [MCP companion](#agent-companion-mcp) to propose changes for
+human review.
 
 ## Workflow
 
 Open the dashboard at `http://127.0.0.1:4566/_locallycloud/ui`, choose
 **Threat modeling**, then a stack. The review follows the four
-[OWASP threat modeling](https://owasp.org/www-community/Threat_Modeling) questions;
-each step shows only what answers it, with a count of what is still pending.
+[OWASP threat modeling](https://owasp.org/www-community/Threat_Modeling) questions. Use the coverage panel to see what still needs review.
 
 | Step | What you do |
 | --- | --- |

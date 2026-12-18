@@ -1,11 +1,9 @@
 # Setup and configuration
 
-[← README](../README.md) · [Services](SERVICES.md) · [Lambda](LAMBDA.md) · [Threat modeling](THREAT_MODELING.md) · [Platforms](PLATFORMS.md) · [Throttling](THROTTLING.md) · [FAQ](FAQ.md)
+[Quick start](../README.md#quick-start) · [Platforms](PLATFORMS.md) · [Configuration](#configuration)
 
-Start with the [quick start](../README.md#quick-start). Use this reference for
-installation choices, host dependencies and settings.
-
-[🚀 Installation](#installation) · [⚙️ Runtime](#optional-runtime-dependencies) · [🔌 AWS profile](#local-aws-profile) · [🛠️ Configuration](#configuration) · [🧹 Uninstallation](#uninstallation)
+Install the server, configure your local AWS clients, and add the runtimes your
+workflows use.
 
 ## Installation
 
@@ -145,48 +143,16 @@ For session setup, see [WSL 2](PLATFORMS.md#wsl-2) and
 
 ## Local AWS profile
 
-The [quick start](../README.md#quick-start) configures a plaintext loopback
-endpoint. You can also write the profile by hand. For HTTPS, set the profile's
-`endpoint_url` to `https://127.0.0.1:4566` and add the `ca_bundle` path from
-[HTTPS setup](#https-for-aws-clients).
+Configure the `locallycloud` profile in the [quick start](../README.md#quick-start).
+Select it for one command with `--profile locallycloud` or for a terminal with
+`export AWS_PROFILE=locallycloud`.
 
-In `~/.aws/config`:
-
-```ini
-[profile locallycloud]
-region = us-east-1
-endpoint_url = http://127.0.0.1:4566
-```
-
-In `~/.aws/credentials`:
-
-```ini
-[locallycloud]
-aws_access_key_id = test
-aws_secret_access_key = test
-```
-
-The section names differ: `[profile locallycloud]` in `config`, `[locallycloud]`
-in `credentials`. These are local test credentials.
-
-Select the profile for a request:
-
-```sh
-aws --profile locallycloud sts get-caller-identity
-aws --profile locallycloud s3 ls
-```
-
-To select it for the current terminal:
-
-```sh
-export AWS_PROFILE=locallycloud
-```
-
-With `AWS_PROFILE` set, neither `--profile` nor `--endpoint-url` is needed. Alternatively, configure these same entries under `[default]` in both files to use them when no named profile is selected. This changes the default destination of AWS CLI requests in that configuration.
-
-The saved endpoint applies to all AWS CLI services unless a higher-priority endpoint override is configured. Existing `AWS_ENDPOINT_URL` or service-specific endpoint variables can override it; `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` disables configured endpoints. When using `AWS_PROFILE` without `--profile`, environment credentials can also take precedence over saved credentials. Use a dedicated terminal with those overrides cleared for profile-based local development.
-
-See the AWS documentation for [configured endpoints](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-endpoints.html) and [configuration and credentials files](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html).
+AWS endpoint overrides include `--endpoint-url`, `AWS_ENDPOINT_URL` and
+service-specific environment variables. `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true`
+disables the saved endpoint. Environment credentials can override profile
+credentials when using `AWS_PROFILE`; clear inherited overrides in a dedicated
+test terminal. See [AWS endpoint precedence](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-endpoints.html)
+and [profile files](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html).
 
 ### SDK host prefixes
 
@@ -517,62 +483,33 @@ For scaled concurrency and retry experiments, see the [throttling guide](THROTTL
 
 ### HTTPS for AWS clients
 
-HTTP and HTTPS share port 4566 by default. For HTTPS, use
-`https://127.0.0.1:4566` and trust the local CA. The server creates the CA and
-stores its private key encrypted in the state database.
-The public CA is exported alongside the database as `<state-db>.ca.pem`; startup
-logs print its path. The CA survives restarts with the same database and master key.
-No system trust store or `/etc/hosts` file is modified.
+HTTP and HTTPS share one port, 4566 by default. The server stores its CA key
+encrypted in SQLite and exports the public CA to `<state-db>.ca.pem`. The startup
+log prints its path. Reuse the database and master key to keep the same CA.
 
-Configure the endpoint and trust file once for your local SDK or CLI profile:
+Configure AWS CLI v2 for HTTPS after setting up your local profile.
 
 ```sh
-export AWS_ENDPOINT_URL=https://127.0.0.1:4566
-export AWS_CA_BUNDLE="${LOCALLYCLOUD_STATE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/state.sqlite3}.ca.pem"
-# Node.js uses its TLS trust setting:
-export NODE_EXTRA_CA_CERTS="$AWS_CA_BUNDLE"
+ca_path="${LOCALLYCLOUD_STATE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/state.sqlite3}.ca.pem"
+aws configure set endpoint_url https://127.0.0.1:4566 --profile locallycloud
+aws configure set ca_bundle "$ca_path" --profile locallycloud
 aws --profile locallycloud sts get-caller-identity
 ```
 
-Other clients must load that CA through their TLS trust configuration. Browsers
-need the CA imported into their own trust store before opening the HTTPS dashboard.
-Keep the default public trust anchors when adding it; never disable certificate
-verification. A custom `LOCALLYCLOUD_STATE_DB` changes the exported CA path.
+For Node.js, set `NODE_EXTRA_CA_CERTS` to that CA file. For the HTTPS dashboard,
+import the CA into your browser. Keep verification enabled and retain the public
+trust roots your client needs.
 
-The endpoint certificate covers `localhost`, `aws.localhost`, one subdomain label (for example
-`bucket.aws.localhost`) and `sync-aws.localhost`. These support normal SDK endpoint
-prefixes without service-specific endpoint overrides. Guests receive a private CA,
-the canonical endpoint and local DNS automatically. Their CA private key stays in
-the host process. VPC route, endpoint and security-group checks still apply.
-Guests reserve the canonical endpoint port; choose a different ECS application port.
+Use `https://127.0.0.1:4566` with path-style S3 if `aws.localhost` fails to resolve.
+To return IP-based URLs for resources such as SQS queues, start the server with
+`LOCALLYCLOUD_ENDPOINT_URL=https://127.0.0.1:4566`. A server-side
+`AWS_ENDPOINT_URL` takes precedence. For host-based S3 and API Gateway, configure
+local DNS and use the [served API aliases](SERVICES.md#api-gateway-endpoints-and-custom-domains).
+Guests receive a local CA and DNS settings automatically. Reserve the canonical
+endpoint port for guest callbacks when choosing an ECS application port.
 
-Clients that connect by IP address (for example `https://127.0.0.1:4566`) send no TLS
-server name and receive the same endpoint certificate, which also names `127.0.0.1` and
-`::1`. They verify it with the local CA, or skip verification as Docker does for
-loopback registries. Custom API Gateway domains still require the client to send their name.
-
-For API Gateway, use a served local alias such as
-`<api-id>.execute-api.<region>.amazonaws.localhost` and trust the local CA.
-The AWS name ending in `amazonaws.com` is not covered by the automatic local
-certificate. If a client derives TLS SNI from a custom `Host` header, use the
-local alias there too. Unsupported server names receive a TLS `unrecognized_name`
-alert. See [API endpoint formats](SERVICES.md#api-gateway-endpoints-and-custom-domains).
-
-On the host, check `getent hosts aws.localhost bucket.aws.localhost sync-aws.localhost`
-if DNS fails. Some Linux resolvers already map `.localhost` to loopback; others need
-local resolver configuration. `/etc/hosts` supports exact names, not wildcards, so
-it is unsuitable for arbitrary S3 bucket names. Guest DNS is handled internally.
-
-If `aws.localhost` fails to resolve, use the IP endpoint above. To advertise
-that same address in returned URLs such as SQS queue URLs, start the server with
-`LOCALLYCLOUD_ENDPOINT_URL=https://127.0.0.1:4566`. If the server process already
-has `AWS_ENDPOINT_URL` set, clear it or set it to the same address because it takes
-precedence. Use `http` in both places for plaintext development. Use path-style
-S3 with IP endpoints. Virtual-host S3 names and API Gateway aliases need local DNS.
-
-Set `LOCALLYCLOUD_ALLOW_HTTP=false` for HTTPS only; HTTP connections then close
-without redirection. Strict IAM still enforces policies denying
-`aws:SecureTransport=false` according to the actual transport.
+Set `LOCALLYCLOUD_ALLOW_HTTP=false` for HTTPS only. Plain HTTP connections close
+without a redirect. Strict IAM can enforce `aws:SecureTransport` on the actual transport.
 
 To provide your own identity, set `LOCALLYCLOUD_TLS_HOSTNAME`,
 `LOCALLYCLOUD_TLS_CERT_PATH` and `LOCALLYCLOUD_TLS_KEY_PATH` together. Use a PEM

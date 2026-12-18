@@ -1,11 +1,7 @@
 # Throttling
 
-[← README](../README.md) · [Setup](SETUP.md) · [Services](SERVICES.md) · [Lambda](LAMBDA.md) · [Threat modeling](THREAT_MODELING.md) · [Platforms](PLATFORMS.md) · [FAQ](FAQ.md)
-
-Compare burst handling at workstation scale. Each service has independent limits;
-there is no shared throttle across Lambda, DynamoDB and Kinesis.
-
-[📊 Coverage](#coverage) · [🛠️ Configuration](#configuration) · [🔎 Diagnosis](#diagnosis) · [🧪 Before/after](#beforeafter-validation) · [📚 References](#aws-references)
+Measure how a local workflow reacts to a burst. Lambda, DynamoDB and Kinesis
+each enforce their own limits.
 
 ## Coverage
 
@@ -14,7 +10,7 @@ there is no shared throttle across Lambda, DynamoDB and Kinesis.
 | Lambda | Account/region quota, function RC, unreserved pool and persistent reservations. All invocation paths share admission. | Scaling/request rates and the complete asynchronous retry window. |
 | Step Functions | Standard/Express metrics, active count, ASL Retry/Catch and Standard open-execution quota. | Transition/API token buckets and `ExecutionThrottled`. |
 | EventBridge classic | Async delivery, 185 retries/24-hour age, jittered backoff, time scaling and target DLQs. | Failures inside an accepted workflow are not retried. Restart may repeat the retry budget within the original age window. |
-| SQS → Lambda | Adaptive pollers, rejection backoff, concurrency caps, partial acknowledgements and redrive. | Exact AWS scaling ramp and provisioned polling mode. |
+| SQS → Lambda | Adaptive and provisioned pollers, concurrency caps, partial acknowledgements and redrive. | Exact AWS scaling ramp. |
 | DynamoDB | Optional one-second table write windows, batch unprocessed entries and transaction cancellation. Limits use provisioned capacity or modeled warm throughput. | Read/GSI enforcement, hot partitions, burst/adaptive capacity, account quotas and throttling metrics. |
 | Kinesis | Optional shard write windows and per-entry batch failures. | Read throttling, on-demand throughput and complete throttling observability. |
 
@@ -35,7 +31,6 @@ are independent; quotas below 100 require an explicit smaller minimum. Incompati
 reservations prevent startup without mutation. Inspect limits with `lambda get-account-settings`.
 
 Time scale `0.01` makes one retry second last 10 ms and reduces event age proportionally.
-See the [configuration reference](SETUP.md#configuration) for accepted ranges.
 
 > [!TIP]
 > Use disposable state and disk-backed caches; `/tmp` may be tmpfs. Keep host

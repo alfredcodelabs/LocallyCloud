@@ -1,13 +1,9 @@
 # Supported platforms
 
-[← README](../README.md) · [Setup](SETUP.md) · [Services](SERVICES.md) · [Lambda](LAMBDA.md) · [Threat modeling](THREAT_MODELING.md) · [Throttling](THROTTLING.md) · [FAQ](FAQ.md)
+[Installation](SETUP.md#installation) · [WSL 2](#wsl-2) · [Linux VM](#macos-and-windows-without-wsl)
 
-LocallyCloud runs on Linux and is developed on Arch. The packaging workflow builds
-Arch packages, `.deb` packages and AppImages; see [installation options](SETUP.md#installation).
-On macOS and on Windows without WSL, run it inside a Linux virtual machine and use it from the
-host through a forwarded port.
-
-[🐧 Support levels](#support-levels) · [⚙️ Requirements](#what-each-feature-needs) · [🪟 WSL 2](#wsl-2) · [💻 Virtual machines](#macos-and-windows-without-wsl)
+LocallyCloud is developed on Arch Linux. The Linux packages cover the
+distributions and architectures below.
 
 ## Support levels
 
@@ -23,15 +19,9 @@ host through a forwarded port.
 | Through a VM | macOS (Intel and Apple Silicon), Windows without WSL | — | [Linux VM with a forwarded port](#macos-and-windows-without-wsl) |
 | Not supported | Native Windows or macOS, glibc older than 2.39 (Ubuntu 22.04, Debian 12), 32-bit systems | — | — |
 
-- **Tier 1:** the development platform. Every change is built and tested here first; CI builds and
-  installs the package.
-- **Tier 2:** CI builds the `.deb` for each architecture and installs it with `apt` on Debian 13,
-  Ubuntu 24.04, and Ubuntu 26.04, then starts the server. Releases wait for those checks.
-- **Best effort:** expected to work and accepted bug reports, but not built or tested by CI.
-
-> [!NOTE]
-> The `.deb` and AppImage require glibc 2.39 or later. AppImage does not bundle glibc
-> or extend support to older distributions. On older releases, `apt` refuses the `.deb`.
+CI builds the x86_64 Arch package and installs both Debian architectures on
+Debian 13 and Ubuntu 24.04 and 26.04. The `.deb` and AppImage require glibc
+2.39 or later. OCI also needs the runtime setup below.
 
 ## What each feature needs
 
@@ -69,8 +59,7 @@ persisted resources. See [systemd on WSL](https://learn.microsoft.com/windows/ws
 Run LocallyCloud in a Linux virtual machine and use it from the host:
 
 1. Create a VM with a Tier 2 distribution, for example Ubuntu 24.04 or Debian 13. Use the arm64
-   image on Apple Silicon and the amd64 image on Intel. Any hypervisor works: QEMU, UTM,
-   VirtualBox, Parallels, VMware, or Hyper-V.
+   image on Apple Silicon and the amd64 image on Intel. Use a VM with loopback port forwarding, such as QEMU or UTM.
 2. Install the `.deb` in the VM with `apt` and start `locallycloud` as a regular user.
 3. Forward the VM's port 4566 to port 4566 on the host's loopback interface. With QEMU user
    networking:

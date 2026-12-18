@@ -24,8 +24,8 @@ The first batch was checked through signed AWS CLI/HTTP calls, state after resta
 rejected updates without side effects, real rootless OCI invocations and
 Lambda → EventBridge → SQS delivery. Node.js 26.14.0 loaded diagnostics_channel
 and read DynamoDB. Native FIFO tests cover group ordering, partial failures and
-payload limits. See [Lambda](LAMBDA.md#execution-and-event-sources) for local
-capacity and delivery boundaries. Background work starts lazily and remains bounded.
+payload limits. See [throttling and event-source limits](THROTTLING.md#coverage).
+Background work starts lazily and remains bounded.
 
 ## S3
 
@@ -44,7 +44,7 @@ capacity and delivery boundaries. Background work starts lazily and remains boun
 
 | Announcement | Date | Compatibility work to track |
 | --- | --- | --- |
-| [Multi-account Global Tables](https://aws.amazon.com/about-aws/whats-new/2026/02/dynamodb-gt-multi-account/) | Feb 3 | Implemented native owned-key MREC, table resource policies, durable replication/recovery and local CloudFormation ownership. Validated with three accounts. Each member requires a distinct account and Region; see [native boundaries](DYNAMODB_GLOBAL_TABLES.md#native-boundaries). |
+| [Multi-account Global Tables](https://aws.amazon.com/about-aws/whats-new/2026/02/dynamodb-gt-multi-account/) | Feb 3 | Native MREC with AWS-owned keys, table resource policies and durable replication. Validated with three accounts. See [multi-account requirements](SERVICES.md#multiple-accounts). |
 | [ExtendDB](https://aws.amazon.com/about-aws/whats-new/2026/05/aws-extenddb-dynamodb/) | May 20 | Existing optional adapter; keep native and adapter capabilities explicit. |
 | [Native vector search](https://aws.amazon.com/about-aws/whats-new/2026/08/amazon-dynamodb-vector-search/) | Aug 5 | Real vector indexes, query filtering and data synchronization. |
 | [ABAC for Streams](https://aws.amazon.com/about-aws/whats-new/2026/08/amazon-dynamodb-streams-abac/) | Aug 19 | Stream tags and authorization independent of parent-table tags. |

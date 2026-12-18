@@ -1,12 +1,11 @@
 # Available services
 
-[← README](../README.md) · [Setup](SETUP.md) · [Lambda](LAMBDA.md) · [SES](SES.md) · [Threat modeling](THREAT_MODELING.md) · [Platforms](PLATFORMS.md) · [Throttling](THROTTLING.md) · [FAQ](FAQ.md)
+[Setup](SETUP.md) · [AWS tools](#tool-compatibility) · [Multi-account](#multiple-accounts) · [Persistence](#persistence-and-limits)
 
-[📦 Service catalog](#available-services) · [🔌 Compatibility](#tool-compatibility) · [Multiple accounts](#multiple-accounts) · [⚡ Compute limits](#compute-and-networking-limits) · [💾 Persistence](#persistence-and-limits)
-
-> [!NOTE]
-> Services implement subsets of AWS operations. Check `/_locallycloud/status` for
-> native handlers and proxied services; proxied requests need an external backend.
+LocallyCloud serves these AWS APIs on one endpoint. Check
+`/_locallycloud/status` for native handlers and services that use the optional
+fallback backend. Without a healthy fallback, proxied services such as OAM
+return a protocol-shaped `UnsupportedOperation` error.
 
 | Area | Services and APIs |
 | --- | --- |
@@ -21,102 +20,38 @@
 | Cost estimates | [Billing](FINOPS.md), selected Cost Explorer and Pricing Calculator reads |
 | 🔄 Recovery | ARC configuration and routing controls, manual Region Switch |
 
-Services without a native handler use the optional fallback backend. If it cannot
-be reached or is marked unhealthy, requests return protocol-shaped
-`UnsupportedOperation` errors. A responding fallback still handles proxied requests;
-its presence does not imply native support, including for OAM.
-
-Example workflows include S3 → Lambda → SQS, EventBridge → Step Functions → DynamoDB, and Kinesis → Firehose → S3. DynamoDB Global Tables MREC supports eventual replication; ARC can manually change a local Route 53 DNS target.
-
 ## Tool compatibility
-
-Use LocallyCloud's endpoint with existing AWS tools. Compatibility is limited to tested workflows, not every feature of each tool.
 
 | Tool | Tested scope |
 | --- | --- |
-| AWS CLI and SDKs | AWS wire protocols for implemented operations. |
-| Terraform with the AWS provider | AWS provider 6.x: `apply`, `plan` with no changes, restart, and `destroy` for S3 buckets, SQS queues, SNS topics, DynamoDB tables, IAM roles, Lambda functions, KMS keys, SSM parameters, Secrets Manager secrets, CloudWatch log groups, EventBridge rules, HTTP APIs, Kinesis streams, and ECS clusters, plus specific integration workflows. |
-| Serverless Framework with `serverless-localstack` | Specific integration workflows pointing at the local endpoint. |
-| AWS SAM CLI 1.175.0 | ZIP deployments with HTTP API and SimpleTable; prebuilt ECR image deployments, code/configuration updates, no-change deploys, invocation, restart and cleanup. |
+| AWS CLI and SDKs | Native operations through standard AWS protocols. |
+| Terraform AWS provider 6.x | Apply, plan, restart and destroy for supported serverless, data and ECS workflows. |
+| Serverless Framework | Selected workflows through `serverless-localstack`. |
+| AWS SAM CLI 1.175.0 | ZIP and prebuilt ECR deployments, updates and cleanup. For image functions, see the [SAM setup](LAMBDA.md#container-image-functions). |
 
-CloudFormation also supports the bounded ECS service → internal HTTP ALB
-lifecycle, including desired-count updates and recovery after restart.
+SAM supports S3-packaged `CodeUri`, literal `PackageType: Image`, and supported
+`Globals.Function` defaults. Keep `Globals.HttpApi` empty or omit it. Compatibility
+includes selected `LOCALSTACK_*` aliases and `/_localstack/health`.
 
-The SAM workflow supports explicit/implicit roles, S3-packaged `CodeUri`, prebuilt
-ECR `ImageUri` with literal `PackageType: Image`, HttpApi events and supported
-`Globals.Function` defaults. Use an empty `Globals.HttpApi` section or omit it.
-See [image function setup](LAMBDA.md#container-image-functions).
+IAM defaults to permissive mode. Use [strict IAM credentials](SETUP.md#strict-iam-credentials)
+to test supported identity policies, resource policies, permissions boundaries, SCPs
+and service roles. Keep these boundaries in mind.
 
-Some `LOCALSTACK_*` configuration aliases and `/_localstack/health` are accepted. Other LocalStack plugins may require APIs that LocallyCloud does not implement.
-
-IAM defaults to permissive mode. To test permissions, enable `LOCALLYCLOUD_IAM_ENFORCEMENT=strict` with bootstrap credentials. Lambda receives a temporary session for its role. DynamoDB evaluates direct actions and each affected table in supported batch, transaction, and PartiQL operations. It supplies `dynamodb:LeadingKeys` (the partition key values) for item, Query, batch, transaction, and PartiQL requests, and none for Scan, as AWS does. The workflow with and without `dynamodb:PutItem` permission has been tested; this does not establish compatibility with all AWS policies.
-
-Strict IAM supports `ForAnyValue`/`ForAllValues` for supported operators and
-`kms:ResourceAliases` in native integrations. Unsupported operators are rejected.
-
-Strict-mode denials follow the AWS access-denied message format:
-`User: <caller ARN> is not authorized to perform: <action> on resource: <ARN> because no identity-based policy allows the <action> action`.
-The resource is left out when it is `*`. An explicit deny ends in
-`with an explicit deny in an identity-based policy`, and a
-KMS key policy that excludes the caller in `because no resource-based policy allows
-the <action> action`. Assumed roles show the session ARN. Calls that a service makes
-on its own behalf with a role keep the short generic message. S3 follows its own
-format. EC2 returns `UnauthorizedOperation` without AWS's encoded authorization
-message.
-
-KMS supports `CreateGrant` and `RevokeGrant` for `Decrypt` on customer-managed
-keys. Grants apply to IAM users and roles in the key's account and can require
-an exact encryption context or a subset.
-
-STS `AssumeRole` checks the role's trust policy, caller permissions and conditions,
-including `ExternalId`, before issuing credentials. Session duration respects the
-role limit and the one-hour role-chaining limit. Inline session policies, session
-tags, transitive tag inheritance and source identity persist across restarts.
-Tagging and source identity require their separate `sts:TagSession` and
-`sts:SetSourceIdentity` permissions. Managed session policy ARNs and MFA verification
-remain unsupported. OIDC/SAML assertions are not verified; strict mode denies
-their credential-issuing operations.
-
-Native Organizations supports management/member accounts, invitations, roots,
-organizational units and service control policies. In strict mode, SCPs restrict
-permissions at the root, parent OUs and member account; they do not grant access.
-The management account and verified service-linked roles are exempt. Unsupported
-policy types or syntax fail explicitly; membership alone does not grant resource
-access. This is a supported policy subset, not complete Organizations parity.
-
-MFA presence is absent for long-term keys and false for verified temporary sessions;
-unverified MFA assertions are rejected. Time conditions use the evaluation clock,
-including `aws:CurrentTime` and `aws:EpochTime`, rather than client-provided values.
-
-Native IAM operations authorize the target ARN, including its path. Supported
-conditions use the target's tags, requested tags, policy ARN and permissions
-boundary. Creating tagged users, roles, policies or instance profiles also requires
-the corresponding `Tag*` permission. Adding a role to an instance profile requires
-`iam:PassRole` to EC2. Boundaries supplied when creating users or roles persist and
-limit their permissions. Instance profile tags also persist across restarts.
-IAM tag listings support `MaxItems` and `Marker` and return existing tags as stored.
-Tag quota and character validation remain incomplete; Unicode tag-key case handling
-is not fully validated.
-
-Omitting `UserName` in `GetUser` or access-key operations requires verified,
-long-term IAM user credentials. Supply `UserName` when using an assumed role or
-delegated credentials. Root access-key administration is unsupported.
-
-SSM and Step Functions evaluate supported resource and request tag conditions,
-including `aws:TagKeys`. SSM also supports `ssm:resourceTag`; Step Functions execution
-authorization uses the current state-machine tags. Creating a tagged state machine
-or activity additionally requires `states:TagResource`.
-
-In strict mode, Lambda and SQS compose supported identity and resource policies;
-service-principal delivery requires a matching resource grant. KMS key policies must
-grant the caller or delegate to IAM. An identity policy alone does not override an
-explicit key policy that excludes the caller.
-Lambda resource policies are scoped to the function, version or alias ARN; existing
-unqualified policies are preserved. Deleting an individual version and unsupported
-permission restrictions return explicit errors.
-They do not fall back to the unqualified function or silently widen a grant.
-Tags apply to an unqualified function ARN. Qualified tag mutations return an
-invalid-parameter error; listing tags through a version or alias ARN is unsupported.
+- Native KMS supports scoped `Decrypt` grants for same-account IAM users and roles,
+  with exact or subset encryption-context constraints. Key policies still apply.
+- STS enforces role trust, supported conditions, session duration and role chaining.
+  Managed session-policy ARNs and MFA verification are unsupported. Strict mode
+  refuses credential-issuing operations that require verifying OIDC or SAML assertions.
+- SCPs restrict member-account access in strict mode. The management account and
+  verified service-linked roles are exempt.
+- DynamoDB supplies `dynamodb:LeadingKeys` where the operation has partition keys.
+  Supported SSM, Step Functions, IAM and KMS tag or alias conditions use the
+  resource's current metadata. Unsupported IAM operators are rejected.
+- Lambda resource-policy grants are scoped to the requested function, version or
+  alias. Apply tags to the unqualified function. Version deletion and qualified
+  tag operations have explicit limits.
+- Strict-mode denials explain the applicable policy when supported. EC2 returns
+  `UnauthorizedOperation` without the encoded AWS authorization message.
 
 ### Multiple accounts
 
@@ -350,173 +285,67 @@ list; omitting `Rules` clears it.
 
 ### CloudFormation
 
-Termination protection, stack policies, retention retries, scoped exports/imports,
-parameter constraints and lifecycle request tokens are persisted. Supported read
-operations paginate and validate their cursors. See the [limits](#cloudformation-limits)
-for what fails before any resource changes.
+Use CloudFormation to deploy supported native resources. Install the matching
+Lambda runtime before deploying a Lambda-backed custom resource. Inline Node.js
+or Python must use an `index.<export>` handler. The 4 MiB source and ZIP limit
+applies, and `cfn-response` must be included if used.
 
-CloudFormation supports [Amplify Hosting](#amplify-hosting) apps and branches
-and [Amplify Gen 3](#amplify-gen-3) frontend apps and environments. Repository
-builds and Gen 3 backend provisioning through CloudFormation are unsupported.
+A stack's `RoleARN` applies across its lifecycle. To assign it, grant
+`iam:PassRole` and trust `cloudformation.amazonaws.com`. Scope permissions on
+existing stacks because an operator can reuse the assigned role.
 
-Supports Lambda `Architectures`, [logging](LAMBDA.md#logging), Lambda-backed custom
-resources, rollback, live resource progress and paginated `ListChangeSets`.
-Install custom-resource runtimes before deployment; missing callbacks wait until
-`ServiceTimeout`.
+Rollback keeps previous resources until replacements succeed, and a Pipe name
+conflict preserves the existing Pipe. Use `ContinueUpdateRollback` after
+`UPDATE_ROLLBACK_FAILED`. Only failed rollback resources can be skipped.
 
-`AWS::SSM::Parameter` provisions Standard or Advanced `String` and `StringList`
-parameters through native SSM. `Ref` returns the name; `GetAtt` exposes `Arn`,
-`Type` and `Value`. Value/description/tag updates and promotion to Advanced are in
-place; changing `Name` replaces the parameter. Tags use a map. Failed tag/value
-updates compensate without attempting an unsupported Advanced-to-Standard
-downgrade. `SecureString`, nonempty `AllowedPattern`, parameter lifecycle policies,
-`Intelligent-Tiering` and non-`text` data types remain unsupported. Automatic
-`aws:cloudformation:*` tags are not added.
+#### DynamoDB Global Tables
 
-`AWS::DynamoDB::Table` forwards `DeletionProtectionEnabled` on creation and update.
-Stack deletion respects the native table's protection instead of bypassing it;
-disable protection before deleting that table through its stack.
+Native same-account MREC stacks support a customer-managed KMS key and PITR in
+each Region. Replication retains pending writes while a replica key is
+inaccessible. Replica key replacement and timed disassociation are unsupported.
 
-`AWS::DynamoDB::GlobalTable` applies `TimeToLiveSpecification` to all replicas of
-a same-account MREC table. Disable TTL before changing an active TTL attribute.
+Change stream settings while the table has one replica. Enable the stream before
+adding replicas; remove the other replicas before disabling it. Disable TTL
+before changing an active TTL attribute.
 
-The native engine supports same-account MREC `AWS::DynamoDB::GlobalTable` stacks
-with a customer-managed KMS key and PITR for each replica. Replication retains
-pending writes while a replica key is inaccessible. Changing a replica's KMS key
-and automatic disassociation after extended key loss are unsupported.
+#### CloudWatch Logs destinations
 
-`AWS::S3::Bucket` can enable Object Lock on creation and manage fixed default
-retention on locked buckets. Enabling Object Lock on a bucket that was created
-unlocked and setting `DefaultEventHold` are unsupported.
-
-IAM role creation forwards `PermissionsBoundary` and `Tags` in the same authorized
-`CreateRole` call. Updates change the boundary, tags, description and maximum
-session duration in place; a failed step reverts the steps already applied.
-
-Changing a create-only property (for example a queue name or a role path) replaces
-the resource. The previous resource is deleted only after the update succeeds, so a
-rollback keeps it and its data. A custom name that stays the same cannot be replaced.
-See the [resource update matrix](#resource-update-matrix).
-
-For in-place delivery stream changes, see [Firehose destinations](#firehose-destinations).
-
-`ContinueUpdateRollback` retries persisted resource compensation after
-`UPDATE_ROLLBACK_FAILED`, including after a restart. Legacy Iceberg buffer
-rollbacks can recover their prior configuration from the stack template and
-Firehose readback. `ResourcesToSkip` accepts only resources whose rollback failed.
-`RollbackStack` returns a stack that failed without rollback to its last stable
-template, or deletes the resources of a failed creation. `CancelUpdateStack` stops a
-running update at the next resource and rolls it back.
-
-Stack timeouts, notification ARNs and rollback triggers are rejected with
-`UnsupportedOperation` instead of being ignored.
-
-A stack's `RoleARN` is persisted and used for creation, updates and deletion.
-Assigning a role requires `iam:PassRole` and trust for `cloudformation.amazonaws.com`.
-An operator allowed to manage an existing stack can reuse its assigned role without
-PassRole; scope stack-management permissions accordingly. Change sets retain the
-validated role assignment. Legacy change sets require assignment validation before
-activating a role that earlier versions ignored.
-
-Image-based Lambda resources forward `Code.ImageUri` and `ImageConfig` to the native
-Lambda API. Changing `PackageType` replaces the resource; code and configuration
-updates retain its identity. SAM and Terraform image lifecycles were verified with
-real OCI execution; see [image functions](LAMBDA.md#container-image-functions).
-
-`Code.ZipFile` accepts Node.js/Python source in `index.js`/`index.py`, with an
-`index.<export>` handler. Source and ZIP are each limited to 4 MiB;
-`cfn-response` is not bundled. Lambda guests reach the local endpoint on port 443
-too, so helpers that post to the `ResponseURL` host without a port, as
-`cfn-response` does, complete the custom resource.
-
-`AWS::SNS::Topic.Subscription` creates, adds and removes the topic's subscriptions.
-`email` and `email-json` go through the [SES provider](SES.md). Protocols without a
-local delivery backend (`sms`, `firehose`, `application`) fail the resource and
-delete the topic it created.
-
-[`AWS::SNS::TopicPolicy`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-sns-topicpolicy.html)
-sets a policy on each ARN in `Topics` through native SNS. Updates preserve the
-resource ID and clear the policy from removed topics; deletion clears the policy
-without deleting the topics. `Fn::GetAtt Id` returns the resource ID. Failed
-multi-topic writes attempt to restore the policies already changed. Policy snapshots
-are limited to 8 MiB per resource operation as a local memory safeguard.
-
-`AWS::Logs::SubscriptionFilter` supports direct Lambda, Kinesis, and Firehose
-destinations in the same account and Region. For cross-account delivery, create a
-logical destination in the same Region, give its delivery role access to a local
-Kinesis or Firehose stream, and grant the sender access in the destination policy.
-Transformed logs, destination tags, and organization policy migration are unsupported.
-
-For `AWS::Pipes::Pipe`, a name conflict fails creation or replacement while
-preserving the existing Pipe. A failed replacement also keeps the stack's
-original Pipe.
-
-CloudFormation can enable, change, or disable `StreamSpecification` on a
-same-account MREC `AWS::DynamoDB::GlobalTable` while it has one replica. Use
-separate stack updates for stream settings and replica membership. Enable the
-stream before adding a second replica and remove other replicas before
-disabling it.
-
-A change set keeps its execution outcome after later updates. Executing one deletes
-the stack's other change sets, and a change set created before a later update is
-`OBSOLETE` and cannot run.
+Direct subscription filters support Lambda, Kinesis and Firehose in the same
+account and Region. For cross-account delivery, create a logical destination in
+the same Region with a delivery role for its Kinesis or Firehose stream, then
+grant the sender access through the destination policy. Transformed logs,
+destination tags and organization policy migration are unsupported.
 
 #### Resource update matrix
 
-Create-only properties come from the AWS resource schemas. Changing one replaces the
-resource; the previous one is deleted after the update succeeds, unless
-`UpdateReplacePolicy` is `Retain`. Types not listed update in place, or reject
-changes their handler does not support before any effect.
+Changing a create-only property replaces supported resources. Examples include
+queue names, IAM role paths and Pipe sources. Keep the old resource with
+`UpdateReplacePolicy: Retain`. A replacement with an unchanged explicit name
+can fail.
 
-| Type | Replaced when these change | Rejected changes |
-| --- | --- | --- |
-| `AWS::SQS::Queue` | `QueueName`, `FifoQueue` | — |
-| `AWS::SNS::Topic` | `TopicName`, `FifoTopic` | — |
-| `AWS::SNS::Subscription` | `TopicArn`, `Protocol`, `Endpoint`, `Region` | — |
-| `AWS::Events::Rule` | `Name`, `EventBusName` | — |
-| `AWS::Events::EventBus` | `Name`, `EventSourceName` | — |
-| `AWS::Pipes::Pipe` | `Name`, `Source` | — |
-| `AWS::Scheduler::Schedule` | `Name` | — |
-| `AWS::KMS::Alias` | `AliasName` | — |
-| `AWS::Glue::Database` | `CatalogId`, `DatabaseInput.Name` | — |
-| `AWS::Glue::Table` | `CatalogId`, `DatabaseName`, `TableInput.Name` | Iceberg metadata changes |
-| `AWS::IAM::Role` | `RoleName`, `Path` | — |
-| `AWS::Lambda::EventSourceMapping` | `EventSourceArn`, `StartingPosition`, `StartingPositionTimestamp` | `FunctionName` |
-| `AWS::CloudWatch::Alarm` | `AlarmName` | — |
-| `AWS::Logs::SubscriptionFilter` | `FilterName`, `LogGroupName` | — |
-| `AWS::ApiGateway::Authorizer` | `RestApiId` | — |
-| `AWS::EC2::SecurityGroupIngress` / `Egress` | every rule property except `Description` | `Description` |
-| `AWS::Kinesis::Stream` | `Name` | `ShardCount` (native Kinesis has no resharding) |
-| `AWS::S3::Bucket` | `BucketName` | — |
-| `AWS::SES::EmailIdentity` | `EmailIdentity` | — |
-| `AWS::Route53::HealthCheck` | — | any configuration change |
-| ECS and ELBv2 resources | — | replacement |
-
-CloudWatch and CloudFormation support anomaly alarms with a local historical
-band. Managed seasonal models and anomaly detector APIs are unsupported.
-
-`DeletionPolicy` and `UpdateReplacePolicy` `Snapshot` fall back to `Delete` for types
-without snapshots, as AWS documents. No snapshot-capable type is supported yet.
+| Resource | Update boundary |
+| --- | --- |
+| DynamoDB table | Disable deletion protection before deleting its stack. |
+| S3 bucket | Set Object Lock at creation. `DefaultEventHold` is unsupported. |
+| SSM parameter | Renaming replaces it. `SecureString`, nonempty `AllowedPattern`, parameter policies and non-`text` data types are unsupported. |
+| Firehose stream | See [in-place destination changes](#firehose-destinations). |
+| Glue table and Kinesis stream | Iceberg metadata changes and Kinesis resharding are unsupported. |
+| Route 53 health check, ECS and ELBv2 | Health check configuration changes and ECS or ELBv2 replacements are unsupported. |
 
 #### CloudFormation limits
 
-These fail with an actionable error before any resource changes:
-
-- Nested stacks, drift detection, resource imports, StackSets, registry and hooks,
-  and generated templates return `UnsupportedOperation`.
-- Template parameters support basic CloudFormation types and same-Region SSM
+- Nested stacks, drift detection, imports, StackSets, registry and Hooks, and
+  generated templates return `UnsupportedOperation`.
+- Stack timeouts, notification ARNs and rollback triggers are unsupported.
+  Lifecycle tokens prevent repetition of supported stack requests. Change-set
+  `ClientToken` is unsupported.
+- Inline create and update templates are limited to 51,200 bytes.
+  `GetTemplateSummary` accepts up to 251,904 bytes. Local nesting and condition
+  evaluation stop at depth 128.
+- Template parameter resolution supports basic types and same-Region SSM
   `String` values. Use the full ARN for a shared parameter.
-
-- Change-set `ClientToken` is rejected. Lifecycle request tokens prevent repeated
-  stack operations, but do not make downstream service changes crash-atomic.
-- Template nesting and cumulative condition evaluation stop at a depth of 128. This
-  is a local safeguard, not an AWS quota.
-- Inline templates for `CreateStack`/`UpdateStack` are limited to 51,200 bytes;
-  `GetTemplateSummary` accepts up to 251,904 bytes, as measured against AWS.
-
-Pagination reads the live inventory, so resources added before a cursor during
-paging may be missing from later pages. An import that arrives while its producer
-stack is changing fails validation; retry it.
+- CloudWatch anomaly alarms use a local historical band. Managed seasonal models
+  and anomaly detector APIs are unsupported.
 
 ### Firehose destinations
 
@@ -676,6 +505,10 @@ policies. Lambda events and mapping templates receive the authenticated IAM/STS
 identity, including the exact assumed-role session ARN. Cross-account REST IAM
 invocation requires both identity and API resource-policy grants. HTTP APIs use
 identity policies without REST resource policies.
+
+REST authorizer failures distinguish an invocation permission or configuration
+error (`AUTHORIZER_CONFIGURATION_ERROR`) from an execution failure
+(`AUTHORIZER_FAILURE`). Deploy the stage after changing its authorizer settings.
 HTTP `$default` routes use `api-id/stage/$default` for IAM; named routes use the
 actual HTTP method and request path. Lambda payload 2.0 receives the verified caller
 in `requestContext.authorizer.iam`; payload 1.0 uses `requestContext.identity`.
@@ -819,11 +652,5 @@ availability or durability guarantees.
 
 ## SES email
 
-SES has a partial native sending implementation with encrypted local capture and
-optional delivery through Resend's HTTPS API. It supports basic identity management
-and Simple text/HTML sends through SES v2 plus a small Query-compatible SES classic
-surface. Identities start pending; an explicit local test setting simulates verification
-completion without real AWS DNS/email checks.
-It does not implement raw MIME, attachments, templates, configuration sets, quotas
-or delivery-event parity. See [SES coverage and delivery semantics](SES.md) and
-[configuration](SETUP.md#ses-configuration).
+Capture test email locally or opt into Resend delivery. See the [SES guide](SES.md)
+for configuration, identity verification and sending limits.

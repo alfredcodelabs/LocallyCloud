@@ -51,11 +51,16 @@ Vulnerability findings block publication; review applicability before adding exc
 
 ## 0.2.0 release
 
-Tag `v0.2.0`, packaging revision 1.
+Tag `v0.2.0`. Package revision `1`.
 
-- [DynamoDB Global Tables](../docs/SERVICES.md#resource-update-matrix) support regional customer-managed KMS keys and point-in-time recovery in native same-account MREC stacks.
-- [CloudWatch Logs](../docs/SERVICES.md#resource-update-matrix) delivers to same-Region cross-account destinations. [Firehose](../docs/SERVICES.md#firehose-destinations) adds destination KMS encryption and partition retries.
-- API Gateway REST authorizers distinguish configuration errors from authorizer failures. Secrets Manager supports sorting `ListSecrets` across pages.
+- [DynamoDB Global Tables](../docs/SERVICES.md#dynamodb-global-tables) support a
+  customer-managed KMS key and point-in-time recovery in each Region for native
+  same-account MREC stacks.
+- [CloudWatch Logs](../docs/SERVICES.md#cloudwatch-logs-destinations) can deliver to
+  a logical destination in another account. [Firehose](../docs/SERVICES.md#firehose-destinations)
+  adds destination KMS encryption and partition retries.
+- API Gateway REST authorizers report distinct errors for configuration and
+  execution failures. Secrets Manager maintains `ListSecrets` sort order across pages.
 
 Follow the [state backup guidance](../docs/FAQ.md#will-my-resources-survive-a-restart)
 before upgrading.

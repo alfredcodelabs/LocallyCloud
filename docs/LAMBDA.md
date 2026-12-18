@@ -1,6 +1,8 @@
 # Lambda runtimes
 
-[← README](../README.md) · [Setup](SETUP.md) · [Services](SERVICES.md) · [Threat modeling](THREAT_MODELING.md) · [Platforms](PLATFORMS.md) · [Throttling](THROTTLING.md) · [FAQ](FAQ.md)
+[Host requirements](SETUP.md#optional-runtime-dependencies) · [Service limits](SERVICES.md)
+
+Run ZIP functions with verified AWS runtime packs or deploy an image from local ECR.
 
 ## Install only what you use
 
@@ -87,41 +89,18 @@ same-name local layer. Published layer metadata preserves `LicenseInfo`.
 
 ## Container image functions
 
-Functions with `PackageType=Image` run images pushed to the local ECR. Build them
-`FROM public.ecr.aws/lambda/<runtime>` or with the Lambda Runtime Interface Client.
-No runtime pack is needed, and nothing is downloaded at creation or invocation.
+Push a single-platform Lambda image to local ECR using your image tooling.
+Use an official Lambda base image or include the Lambda Runtime Interface Client
+and `/bin/bash`. The image must match the function and host architecture.
+Installed runtime packs are unnecessary for image functions.
 
-```sh
-aws ecr create-repository --repository-name app
-aws ecr get-login-password | docker login -u AWS --password-stdin 127.0.0.1:4566
-docker build --provenance=false -t 127.0.0.1:4566/app:v1 .
-docker push 127.0.0.1:4566/app:v1
-aws lambda create-function --function-name app --package-type Image \
-  --code ImageUri=000000000000.dkr.ecr.us-east-1.localhost:4566/app:v1 \
-  --role arn:aws:iam::000000000000:role/lambda
-```
+For SAM, reference the prebuilt `ImageUri` with literal `PackageType: Image`.
+Use `--image-repository` for a single image function. CloudFormation forwards
+`ImageConfig` overrides. Changing `PackageType` replaces the function, so choose
+a new name if the original one was explicit.
 
-- In permissive IAM mode any credentials work, including `test`/`test`. Docker reaches
-  `127.0.0.1` over HTTPS without installing the local CA.
-- Push a single-platform manifest (`--provenance=false`); an image index is rejected.
-- Supports `ImageConfig` (`EntryPoint`, `Command`, `WorkingDirectory`) and
-  `UpdateFunctionCode --image-uri`. The function is `Active` after creation; the first
-  cold start unpacks the image once and later starts reuse it.
-- The image architecture must match the function and the host CPU. The image needs
-  `/bin/bash`.
-- CloudFormation accepts `PackageType: Image`, `Code.ImageUri` and `ImageConfig`.
-  For SAM, build and push the image before deployment. Use its prebuilt
-  `ImageUri` and literal `PackageType: Image` in the template. Pass
-  `--image-repository` to `sam deploy` for a single image function.
-- Updating the URI updates the function code. Changing or removing `ImageConfig`
-  updates or resets the overrides. Changing `PackageType` requires replacement;
-  choose a new function name when replacing an explicitly named function.
-- Creation, code/configuration updates, invocation, restart and cleanup were tested
-  with SAM CLI 1.175.0 and Terraform AWS provider 6.12.0 on Linux x86_64. Image builds
-  through SAM and ARM execution were not part of that validation.
-
-See [ECR upload limits](SERVICES.md#ecr-authorization-and-upload-limits) for pending
-upload capacity and session expiry.
+Tests covered deployment, invocation, updates, restart and cleanup on
+Linux x86_64. See [ECR upload limits](SERVICES.md#ecr-authorization-and-upload-limits).
 
 ## Logging
 
@@ -132,10 +111,9 @@ Execution-role permissions and the log group's KMS configuration apply.
 
 ## Memory budget
 
-Each function keeps its own `MemorySize`. Independently,
-`LOCALLYCLOUD_COMPUTE_MEMORY_BUDGET_MB` defaults to **4096 MiB shared across all
-Lambda environments in the process**, including active and warm environments.
-It allocates no RAM at startup and does not give each function 4096 MiB.
+Each function keeps its own `MemorySize`. The process-wide
+`LOCALLYCLOUD_COMPUTE_MEMORY_BUDGET_MB` defaults to 4096 MiB shared across warm
+and active Lambda environments.
 
 Admission counts each environment's configured memory plus 32 MiB of estimated
 host overhead, rather than measured usage. Idle warm environments are evicted

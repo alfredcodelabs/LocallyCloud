@@ -1,16 +1,13 @@
 # Frequently asked questions
 
-[← README](../README.md) · [Setup](SETUP.md) · [Services](SERVICES.md) · [Lambda](LAMBDA.md) · [Threat modeling](THREAT_MODELING.md) · [Platforms](PLATFORMS.md) · [Throttling](THROTTLING.md)
-
-Practical answers for using LocallyCloud. Start with the [installation and quick-start guide](../README.md#installation) if this is your first visit.
-
-[🚀 Getting started](#getting-started) · [🔌 Profiles](#aws-profiles-and-connections) · [📦 Compatibility](#compatibility-and-services) · [🔧 Troubleshooting](#troubleshooting) · [💬 Feedback](#feedback-and-releases)
+[Quick start](../README.md#quick-start) · [Setup](SETUP.md) · [Service limits](SERVICES.md)
 
 ## Getting started
 
 ### What can I use LocallyCloud for?
 
-Develop and test AWS application workflows locally, including serverless functions, events, messaging, storage, and data integrations. For example, you can test S3 → Lambda → SQS or EventBridge → Step Functions → DynamoDB without creating those resources on AWS.
+Run [supported AWS workflows](../README.md#available-services) on your workstation
+with the CLI, SDKs or deployment tools you already use.
 
 ### Which operating systems are supported?
 
@@ -37,24 +34,23 @@ State, master keys and AWS profiles remain until you explicitly remove them.
 
 ### Where is the dashboard?
 
-Open [the dashboard](https://aws.localhost:4566/_locallycloud/ui) after starting the server.
-The application-menu launcher opens it but does not start the server.
-
-Select an account/profile and region to browse resources and logs. Resource status
-alone does not prove that an application workflow succeeded. In strict IAM mode,
-recent activity also needs `cloudtrail:LookupEvents` on `*`; denial of that view
-does not mean the server is offline.
+Open [the dashboard](http://127.0.0.1:4566/_locallycloud/ui) after starting the server.
+Select an account and Region to see resources and logs. Strict IAM requires
+`cloudtrail:LookupEvents` on `*` to show recent activity.
 
 ### Can I threat-model my stack?
 
-Yes. Open **Threat modeling** in the dashboard and choose a CloudFormation stack.
-The diagram, flows and missing controls come from its deployed configuration, and
-the review follows the four OWASP threat modeling questions. Decisions are saved as
-a local JSON file. See [Threat modeling](THREAT_MODELING.md).
+Choose **Threat modeling** in the dashboard and select a CloudFormation stack.
+Review its data flows and save decisions in a local JSON file. See the
+[review workflow](THREAT_MODELING.md).
 
 ### How do I encrypt objects created by an older version?
 
-New S3 object bodies and uploaded parts use encrypted storage. Older objects remain readable in permissive mode and are identified as `legacy-plaintext` in the `x-locallycloud-storage-format` response header until migrated. Stop the server, retain its original `LOCALLYCLOUD_KMS_MASTER_KEY`, and run `locallycloud migrate-s3-encryption` with the same state configuration. Restart after the command succeeds. Rerunning resumes remaining buckets; keep your original master key to reopen encrypted data. Customer KMS policies still apply to migration. Migrate legacy SSE-KMS objects before reading them with strict IAM or a delegated service role.
+Stop the server and run `locallycloud migrate-s3-encryption` with the same state
+configuration and master key. Restart after it succeeds. Rerun the command to
+resume remaining buckets. The `x-locallycloud-storage-format` response header
+identifies old objects as `legacy-plaintext`. Migrate legacy SSE-KMS objects before
+reading them with strict IAM or a delegated service role.
 
 ## AWS profiles and connections
 
@@ -108,13 +104,9 @@ for scope and versions; support is not complete for every tool feature.
 
 ### Are all AWS operations supported for listed services?
 
-No. Services implement subsets of AWS behavior. Review the [service overview](SERVICES.md) and verify the operations your application needs. Inspect registered services with:
-
-```sh
-curl --cacert "${LOCALLYCLOUD_STATE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/state.sqlite3}.ca.pem" -fsS https://127.0.0.1:4566/_locallycloud/status
-```
-
-The status distinguishes native handlers from proxied services. A proxied service depends on the configured external fallback backend; its name appearing in the registry does not mean LocallyCloud implements it natively.
+Each service implements a subset. Use the [service catalog](SERVICES.md) and
+`/_locallycloud/status` to check native coverage. Proxied services need the
+configured fallback backend.
 
 ### How do I sign up and sign in Cognito users locally?
 
@@ -193,66 +185,34 @@ RDS Data API uses the same runtime and databases.
 
 ### Will my resources survive a restart?
 
-Persistence varies by service and operation. Preserve the state directory and the KMS master key, and test restart behavior for your specific workflow. LocallyCloud is intended for test data.
+Keep the state directory and its original `LOCALLYCLOUD_KMS_MASTER_KEY`. Stop the
+emulator before backing up the directory. Include any RDS or ExtendDB data paths
+configured outside it. S3 objects and ECR layers can live beside the database in
+`<state-db>.s3-blobs-v2/` and `<state-db>.ecr-blobs-v1/`.
 
-These survive a restart with the same database and master key:
+Check the restart behavior for your workload.
 
-- S3 buckets, objects and Multi-Region Access Points, including routes and operation
-  records. DynamoDB tables and items, SQS queues and messages, SNS topics and subscriptions.
-- EventBridge buses, rules, global endpoints, Scheduler, Pipes, and Schemas.
-  Step Functions definitions and history.
-- Lambda code, configuration, versions, layers, and event source mappings.
-- IAM identities and valid STS sessions, KMS keys, SSM parameters, Secrets Manager secrets.
-- CloudWatch Logs, CloudWatch metric alarms, Kinesis streams, Firehose delivery streams.
-- API Gateway configuration and custom domains, imported ACM certificates and keys, and pending ACM certificate requests.
-- SES identities, captured messages and pending deliveries; see [delivery and restart behavior](SES.md#acceptance-retries-and-restart).
-- CloudTrail trail configuration and logging state. ARC topology and routing state,
-  Route 53 health checks, and Region Switch plans and saved executions.
-- CloudFormation stacks, change sets, and deleted-stack history.
-- RDS instances, clusters, and snapshots, stored with their PostgreSQL data directories.
-- Glue catalog databases and tables, and Athena workgroups and query history.
-  See [Athena query and result storage](SERVICES.md#athena-and-duckdb).
-- ECR repositories and stored images, EC2/VPC topology, ECS clusters/task definitions/services, and ALB configuration.
-- WAF v2 IP sets, web ACLs, and their API Gateway stage associations, so a protected stage stays protected.
+- Stack configuration and data for native storage, queues, EventBridge, Lambda,
+  IAM, Logs and the data services persist as described in the [service catalog](SERVICES.md).
+- Interrupted Step Functions executions become `ABORTED`. ECS services reconcile;
+  standalone tasks do not replay. Nonterminated EC2 instances return as stopped
+  and retain their configured primary ENI and private IP.
+- Cognito user pools, Route 53 hosted zones and DNS records, CloudFront, X-Ray,
+  and CloudTrail event history and pending events remain process-local.
 
-Interrupted Step Functions executions become `ABORTED`; they are not automatically replayed. ECS desired services reconcile with new processes and rebuilt network leases; interrupted standalone tasks are not replayed. EC2 instances that were not terminated restore as stopped, retaining their configured primary ENI and private IP. Use `StartInstances` with one instance ID per request to start them explicitly; `StopInstances` is not implemented. ALB listeners and target health are rebuilt.
-
-Cognito user pools, Route 53 hosted zones and DNS records, CloudFront, X-Ray,
-and CloudTrail event history and undelivered events remain process-local.
-Recreate resources or reconcile their dependents after restarting.
-
-S3 metadata from earlier versions is migrated automatically on startup. Earlier binaries cannot read the upgraded state. This metadata upgrade is separate from the explicit migration of legacy plaintext object bodies.
-
-Legacy EC2 security group records preserve their previous default self permission
-when loaded. Subsequent writes use the updated format so a revoked rule stays
-revoked after restart; older binaries cannot read these updated group records.
-
-Step Functions automatically migrates stored execution histories to individually
-encrypted events. New events and execution state commit together. Keep a backup
-before upgrading: older binaries cannot read the upgraded execution format.
-
-Updated ECR repository metadata also uses a new authenticated format. Legacy
-repositories restore automatically; older binaries cannot read records written
-by the updated emulator and cannot silently ignore their repository policies.
-
-S3 object files and ECR layers live beside the database in
-`<state-db>.s3-blobs-v2/` and `<state-db>.ecr-blobs-v1/`. For a consistent backup,
-stop the emulator and copy the state directory with the original master key.
-Include the RDS and ExtendDB data directories for the services you use, including
-any paths outside that directory.
-
-New ECR layers are encrypted files. Layers pushed by earlier versions stay in the
-database and remain readable; older binaries cannot read layers pushed by the
-updated emulator.
+Back up before upgrading. Storage-format migrations can prevent older binaries
+from reopening updated state. The S3 metadata upgrade is separate from
+[encrypting legacy object bodies](#how-do-i-encrypt-objects-created-by-an-older-version).
 
 ### How can I tell whether the server is reachable?
 
 ```sh
-curl --cacert "${LOCALLYCLOUD_STATE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/state.sqlite3}.ca.pem" -fsS https://aws.localhost:4566/_locallycloud/health
+curl -fsS http://127.0.0.1:4566/_locallycloud/health
 aws --profile locallycloud sts get-caller-identity
 ```
 
-If you configured a different address or port, update both the health-check URL and the AWS profile endpoint. A successful health check confirms HTTP reachability; the STS request also checks the client profile and AWS request path.
+The health check confirms reachability. STS also checks the client profile.
+Use the configured URL and [local CA](SETUP.md#https-for-aws-clients) for HTTPS-only mode.
 
 ### How is Lambda memory usage limited?
 
@@ -261,23 +221,18 @@ See [memory accounting](LAMBDA.md#memory-budget).
 
 ### Does deleting a stack remove its logs and runtime files?
 
-Managed log groups follow their `DeletionPolicy`; retained groups are preserved. As in AWS, deleting a Lambda does not automatically delete its independently created default log group. CloudFormation reports an existing associated group when it remains outside stack management. Deleted stack history is available by stack ID in the dashboard, including retained resources and cleanup reasons. Cleanup failures keep resource identity and expose `DELETE_FAILED` for retry. Managed log groups are removed after their producers finish cleanup. Step Functions deletion waits for active execution workers; a stack cleanup timeout remains visible for retry. Deleted-stack history is stored in the state database and survives a restart.
-
-Runtime cleanup confirms termination before releasing buffers, connections, root filesystems and bundles. Shared language/PostgreSQL runtime caches remain reusable; they are not stack-owned resources.
+Stack-owned log groups follow their `DeletionPolicy`. Independently created
+Lambda log groups and shared runtime caches remain. CloudFormation preserves
+failed cleanup as `DELETE_FAILED` for retry and keeps deleted-stack history.
 
 ## Feedback and releases
 
 ### Where do I report a bug or request an operation?
 
-Open an issue in this repository. Include:
-
-- The LocallyCloud release tag or source commit, your Linux distribution and version, and the architecture (`uname -m`), including whether it runs in WSL 2 or a virtual machine.
-- The CLI, SDK, or deployment-tool version you used.
-- The service and operation, plus a small reproducible command or example.
-- Expected behavior, actual behavior, and relevant error output.
-- Any required runtime, PostgreSQL, or configuration details.
-
-Use test data and remove credentials, tokens, signatures, master keys, and sensitive payloads from reports. For an unsupported operation, describe the workflow it would enable.
+Open an issue with the LocallyCloud version, OS and architecture, client version,
+and a minimal command or template. Include the expected result, what happened and
+relevant error output. Use synthetic data and remove credentials and payloads
+that should stay private.
 
 ### Where do packages come from, and how are versions named?
 
