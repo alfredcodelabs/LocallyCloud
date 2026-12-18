@@ -182,6 +182,7 @@ impl KeyPolicy {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn allows_in_context(
         &self,
         principal: Option<&str>,
@@ -189,6 +190,25 @@ impl KeyPolicy {
         owner_account: &str,
         iam_policy_allowed: bool,
         context: &BTreeMap<String, Vec<String>>,
+    ) -> bool {
+        self.allows_with_grant(
+            principal,
+            action,
+            owner_account,
+            iam_policy_allowed,
+            context,
+            || false,
+        )
+    }
+
+    pub(crate) fn allows_with_grant(
+        &self,
+        principal: Option<&str>,
+        action: &str,
+        owner_account: &str,
+        iam_policy_allowed: bool,
+        context: &BTreeMap<String, Vec<String>>,
+        grant: impl FnOnce() -> bool,
     ) -> bool {
         let principal_account = principal
             .and_then(|value| locallycloud_core::integration::arn::Arn::parse(value).ok())
@@ -235,7 +255,7 @@ impl KeyPolicy {
             }
             allowed = true;
         }
-        allowed
+        allowed || grant()
     }
 }
 

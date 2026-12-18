@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Contract version understood by the registry and internal callers.
-pub const KMS_INTERNAL_API_VERSION: u16 = 7;
+pub const KMS_INTERNAL_API_VERSION: u16 = 8;
 
 #[derive(Clone, Copy)]
 pub enum KmsDataKeyAction {
@@ -37,6 +37,8 @@ pub struct KmsCallContext {
     pub region: String,
     pub request_id: String,
     pub caller_arn: Option<String>,
+    /// Stable IAM identity derived from authenticated operator or delegated role scope.
+    pub grant_principal_id: Option<String>,
     /// Resource identity of an attested AWS service producer, when supplied by that producer.
     pub source: Option<KmsServiceSource>,
     /// True only when the stored IAM identity policy explicitly permits this operation.
@@ -259,6 +261,31 @@ pub trait KmsInternalApi: Send + Sync {
 }
 
 impl super::InternalDispatcher {
+    pub fn kms_grant_principal_id(
+        &self,
+        identity: &super::RequestIdentity,
+        delegated: Option<&super::identity::CallerIdentity>,
+    ) -> Option<String> {
+        let evaluator = self
+            .registry
+            .upgrade()?
+            .authorization_evaluator(&crate::registry::ServiceName::new("iam"))?;
+        match delegated {
+            Some(super::identity::CallerIdentity::AssumedRole { role_arn, .. }) => {
+                evaluator.iam_principal_id(role_arn)
+            }
+            Some(super::identity::CallerIdentity::ServicePrincipal { .. }) => None,
+            _ => {
+                let caller = evaluator.resolve_caller_metadata(identity).ok()??;
+                let (principal_id, _) = caller
+                    .user_id
+                    .split_once(':')
+                    .unwrap_or((&caller.user_id, ""));
+                Some(principal_id.to_owned())
+            }
+        }
+    }
+
     /// Resolve the concrete key and preserve the authenticated caller for a native KMS hop.
     /// Identity permission is evidence for key-policy delegation, never a substitute for it.
     pub async fn kms_call_context(
@@ -317,6 +344,11 @@ impl super::InternalDispatcher {
             region: request.region.clone(),
             request_id: request.request_id.clone(),
             caller_arn,
+            grant_principal_id: if action == "kms:Decrypt" && service_principal.is_none() {
+                self.kms_grant_principal_id(&identity, delegated_identity.as_ref())
+            } else {
+                None
+            },
             source: service_principal
                 .and_then(|principal| KmsServiceSource::from_request(request, principal)),
             iam_policy_allowed: false,

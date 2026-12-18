@@ -223,6 +223,7 @@ impl TableKeys {
             region: scope.region.clone(),
             request_id: request_id.into(),
             caller_arn: self.caller(scope, &identity, &delegated)?,
+            grant_principal_id: None,
             source: None,
             iam_policy_allowed: false,
             iam_policy_denied: false,
@@ -288,6 +289,12 @@ impl TableKeys {
         if let Some(caller) = &caller {
             context.insert("aws:principalarn".into(), vec![caller.clone()]);
         }
+        let grant_principal_id = if matches!(action, KmsDataKeyAction::Decrypt) {
+            self.dispatcher
+                .kms_grant_principal_id(&identity, delegated.as_ref())
+        } else {
+            None
+        };
         let authorization = AuthorizationRequest {
             request_identity: identity,
             delegated_identity: delegated,
@@ -306,6 +313,7 @@ impl TableKeys {
             region: scope.region.clone(),
             request_id: request_id.into(),
             caller_arn: caller,
+            grant_principal_id,
             source: None,
             iam_policy_allowed: self.dispatcher.identity_policy_allows(authorization),
             iam_policy_denied: denied,

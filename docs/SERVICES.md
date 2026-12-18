@@ -64,6 +64,10 @@ on its own behalf with a role keep the short generic message. S3 follows its own
 format. EC2 returns `UnauthorizedOperation` without AWS's encoded authorization
 message.
 
+KMS supports `CreateGrant` and `RevokeGrant` for `Decrypt` on customer-managed
+keys. Grants apply to IAM users and roles in the key's account and can require
+an exact encryption context or a subset.
+
 STS `AssumeRole` checks the role's trust policy, caller permissions and conditions,
 including `ExternalId`, before issuing credentials. Session duration respects the
 role limit and the one-hour role-chaining limit. Inline session policies, session

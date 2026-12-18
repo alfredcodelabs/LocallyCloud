@@ -12,8 +12,11 @@ pub(crate) enum KmsError {
     Validation,
     InvalidAliasName,
     InvalidMarker,
+    InvalidGrantToken,
     TagLimitExceeded,
     LimitExceeded,
+    GrantLimit,
+    GrantNotFound,
     Conflict,
     AlreadyExists,
     NotFound,
@@ -63,6 +66,11 @@ impl KmsError {
                 "The pagination marker is invalid",
                 400,
             ),
+            Self::InvalidGrantToken => (
+                "InvalidGrantTokenException",
+                "The grant token is invalid",
+                400,
+            ),
             Self::TagLimitExceeded => (
                 "LimitExceededException",
                 "A KMS key cannot have more than 50 tags",
@@ -86,6 +94,16 @@ impl KmsError {
             Self::LimitExceeded => (
                 "LimitExceededException",
                 "The alias name exceeds the maximum length",
+                400,
+            ),
+            Self::GrantLimit => (
+                "LimitExceededException",
+                "The key has reached the maximum number of grants",
+                400,
+            ),
+            Self::GrantNotFound => (
+                "NotFoundException",
+                "The requested grant was not found",
                 400,
             ),
             Self::AlreadyExists => (

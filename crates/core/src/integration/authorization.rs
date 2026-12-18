@@ -411,6 +411,12 @@ pub trait AuthorizationEvaluator: Send + Sync {
         Ok(None)
     }
 
+    /// Look up the immutable IAM identity behind an exact user or role ARN.
+    /// This is an identity lookup, independent of caller authentication.
+    fn iam_principal_id(&self, _arn: &str) -> Option<String> {
+        None
+    }
+
     /// Identify an account root from credential provenance, never a supplied ARN.
     /// Legacy sessions without an authenticated root issuer must return false.
     fn is_account_root(

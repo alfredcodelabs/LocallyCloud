@@ -1195,6 +1195,32 @@ impl AuthorizationEvaluator for IamStsState {
             .map(|user| user.arn))
     }
 
+    fn iam_principal_id(&self, principal: &str) -> Option<String> {
+        let arn = locallycloud_core::integration::arn::Arn::parse(principal).ok()?;
+        if arn.partition != "aws"
+            || arn.service != "iam"
+            || !arn.region.is_empty()
+            || !arn.has_valid_account()
+        {
+            return None;
+        }
+        let (kind, path) = arn.resource.split_once('/')?;
+        let name = path.rsplit('/').next()?;
+        match kind {
+            "user" => self
+                .store
+                .get_user(&arn.account_id, name)
+                .filter(|user| user.arn == principal)
+                .map(|user| user.user_id),
+            "role" => self
+                .store
+                .get_role(&arn.account_id, name)
+                .filter(|role| role.arn == principal)
+                .map(|role| role.role_id),
+            _ => None,
+        }
+    }
+
     fn explain_resource_policy_denial(&self, request: &AuthorizationRequest) -> Option<Denial> {
         if request.delegated_identity.is_some() || request.action.is_empty() {
             return None;
