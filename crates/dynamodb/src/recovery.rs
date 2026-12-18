@@ -7,10 +7,51 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 use crate::error::DdbError;
-use crate::store::{StoredKey, TableData};
+use crate::store::{StoredKey, StreamRecord, TableData};
 use crate::value::Item;
 
 pub(crate) const SEALED: &str = "dynamodb-sealed-v1:";
+
+pub(crate) fn encode_stream(
+    cipher: Option<&StateCipher>,
+    encrypted: bool,
+    [account, region, table]: &[&str; 3],
+    sequence: i64,
+    record: &StreamRecord,
+) -> Result<String, DdbError> {
+    encode(
+        cipher,
+        encrypted,
+        &[
+            "dynamodb-stream",
+            account,
+            region,
+            table,
+            &sequence.to_string(),
+        ],
+        &serde_json::to_string(record).map_err(error)?,
+    )
+}
+
+pub(crate) fn decode_stream(
+    cipher: Option<&StateCipher>,
+    [account, region, table]: &[&str; 3],
+    sequence: i64,
+    record: &str,
+) -> Result<StreamRecord, DdbError> {
+    let decoded = decode(
+        cipher,
+        &[
+            "dynamodb-stream",
+            account,
+            region,
+            table,
+            &sequence.to_string(),
+        ],
+        record,
+    )?;
+    serde_json::from_str(&decoded).map_err(error)
+}
 
 pub(crate) fn encode(
     cipher: Option<&StateCipher>,

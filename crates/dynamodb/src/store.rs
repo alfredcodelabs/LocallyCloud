@@ -317,7 +317,7 @@ pub struct TableData {
     pub replica_versions: BTreeMap<StoredKey, (u128, String)>,
     pub replica_pending: Vec<(StoredKey, Option<Item>, (u128, String))>,
     pub dirty_keys: std::collections::BTreeSet<StoredKey>,
-    stream_persisted: usize,
+    pub(crate) stream_persisted: usize,
 }
 
 impl TableData {
@@ -844,26 +844,25 @@ impl TableStore {
                 .map_err(persist_error)?;
             for row in rows {
                 let (account, region, name, record, sequence) = row.map_err(persist_error)?;
-                let record = crate::recovery::decode(
+                let Some(table) = store.get(&account, &region, &name) else {
+                    continue;
+                };
+                let mut guard = table
+                    .data
+                    .try_write()
+                    .expect("newly loaded table has no readers");
+                if guard.cmk.is_some() {
+                    // The same KMS authorization that opens table items opens the stream.
+                    continue;
+                }
+                let record = crate::recovery::decode_stream(
                     store.cipher.as_deref(),
-                    &[
-                        "dynamodb-stream",
-                        &account,
-                        &region,
-                        &name,
-                        &sequence.to_string(),
-                    ],
+                    &[&account, &region, &name],
+                    sequence,
                     &record,
                 )?;
-                let record = serde_json::from_str(&record).map_err(persist_error)?;
-                if let Some(table) = store.get(&account, &region, &name) {
-                    let mut guard = table
-                        .data
-                        .try_write()
-                        .expect("newly loaded table has no readers");
-                    guard.stream_records.push(record);
-                    guard.stream_persisted += 1;
-                }
+                guard.stream_records.push(record);
+                guard.stream_persisted += 1;
             }
         }
         {
@@ -1029,7 +1028,11 @@ impl TableStore {
             .map_err(persist_error)?;
         for (account, region, table) in &locked {
             let name = &table.def.name;
-            if table.cmk.is_some() && table.data_cipher.is_none() && !table.dirty_keys.is_empty() {
+            if table.cmk.is_some()
+                && table.data_cipher.is_none()
+                && (!table.dirty_keys.is_empty()
+                    || table.stream_records.len() > table.stream_persisted)
+            {
                 return Err(DdbError::Internal(
                     "Encrypted table key is not available".into(),
                 ));
@@ -1061,18 +1064,12 @@ impl TableStore {
                 .map_err(persist_error)?;
             for record in table.stream_records.iter().skip(table.stream_persisted) {
                 let sequence: i64 = record.sequence_number.parse().map_err(persist_error)?;
-                let encoded = serde_json::to_string(record).map_err(persist_error)?;
-                let encoded = crate::recovery::encode(
+                let encoded = crate::recovery::encode_stream(
                     data_cipher,
                     table.def.sse_type.is_some(),
-                    &[
-                        "dynamodb-stream",
-                        account,
-                        region,
-                        name,
-                        &sequence.to_string(),
-                    ],
-                    &encoded,
+                    &[account, region, name],
+                    sequence,
+                    record,
                 )?;
                 transaction.execute("INSERT INTO dynamodb_stream_records(account,region,name,sequence,record) VALUES(?1,?2,?3,?4,?5)",
                     params![account,region,name,sequence,encoded]).map_err(persist_error)?;

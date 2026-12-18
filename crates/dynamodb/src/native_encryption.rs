@@ -165,12 +165,8 @@ fn supported_integrations(operation: &str, body: &Value) -> Result<(), DdbError>
                 .pointer("/PointInTimeRecoverySpecification/PointInTimeRecoveryEnabled")
                 .and_then(Value::as_bool)
                 == Some(true))
-        || body
-            .pointer("/StreamSpecification/StreamEnabled")
-            .and_then(Value::as_bool)
-            == Some(true)
     {
-        return Err(DdbError::Validation("Native customer-managed tables do not support streams, replicas, PITR, exports or write transactions".into()));
+        return Err(DdbError::Validation("Native customer-managed tables do not support replicas, PITR, exports or write transactions".into()));
     }
     Ok(())
 }
@@ -290,36 +286,78 @@ pub(crate) async fn prepare(
         if !data_operation(operation) {
             continue;
         }
-        let keys = keys(store, registry)?;
-        let call = keys
-            .decryption_context(
-                &cmk.scope,
-                &cmk.envelope,
-                &request.request_id,
-                identity(request),
-                locallycloud_core::integration::identity::trusted_role(request),
-            )
-            .map_err(kms_error)?;
-        if loaded {
-            keys.authorize(&cmk.scope, call, &cmk.envelope)
-                .await
-                .map_err(kms_error)?;
-        } else {
-            let plaintext = keys
-                .open(&cmk.scope, call, &cmk.envelope)
-                .await
-                .map_err(kms_error)?;
-            let bytes = plaintext.as_slice().try_into().map_err(|_| unavailable())?;
-            load(
-                store.clone(),
-                table,
-                Arc::new(StateCipher::with_key(bytes)),
-                cmk,
-            )
-            .await?;
-        }
+        authorize_data_key(store, registry, request, table, cmk, loaded).await?;
     }
     Ok(prepared)
+}
+
+pub(crate) async fn prepare_stream(
+    store: &Arc<TableStore>,
+    registry: &Weak<ServiceRegistry>,
+    request: &ServiceRequest,
+    name: &str,
+    stream_arn: &str,
+) -> Result<(Prepared, bool), DdbError> {
+    let table = store.get(&request.account_id, &request.region, name);
+    let prepared = Prepared {
+        create: None,
+        targets: vec![(name.into(), table.clone())],
+    };
+    let Some(table) = table else {
+        return Ok((prepared, false));
+    };
+    let (cmk, loaded) = {
+        let data = table.read().await;
+        let Some(cmk) = data.cmk.clone() else {
+            return Ok((prepared, false));
+        };
+        if data.stream_arn().as_deref() != Some(stream_arn) {
+            return Err(DdbError::ResourceNotFound(format!(
+                "Stream not found: {stream_arn}"
+            )));
+        }
+        (cmk, data.data_cipher.is_some())
+    };
+    authorize_data_key(store, registry, request, table, cmk, loaded).await?;
+    Ok((prepared, true))
+}
+
+async fn authorize_data_key(
+    store: &Arc<TableStore>,
+    registry: &Weak<ServiceRegistry>,
+    request: &ServiceRequest,
+    table: Arc<StoredTable>,
+    cmk: NativeKey,
+    loaded: bool,
+) -> Result<(), DdbError> {
+    let keys = keys(store, registry)?;
+    let call = keys
+        .decryption_context(
+            &cmk.scope,
+            &cmk.envelope,
+            &request.request_id,
+            identity(request),
+            locallycloud_core::integration::identity::trusted_role(request),
+        )
+        .map_err(kms_error)?;
+    if loaded {
+        return keys
+            .authorize(&cmk.scope, call, &cmk.envelope)
+            .await
+            .map_err(kms_error);
+    }
+    let plaintext = keys
+        .open(&cmk.scope, call, &cmk.envelope)
+        .await
+        .map_err(kms_error)?;
+    let bytes = plaintext.as_slice().try_into().map_err(|_| unavailable())?;
+    load(
+        store.clone(),
+        table,
+        Arc::new(StateCipher::with_key(bytes)),
+        cmk,
+    )
+    .await
 }
 
 async fn load(
@@ -333,19 +371,40 @@ async fn load(
         if data.data_cipher.is_some() { return Ok(()); }
         let state = store.state.as_ref().ok_or_else(unavailable)?;
         let connection = state.connection().map_err(|_| unavailable())?;
+        let [account, region, name] = [key.scope.account(), key.scope.region(), key.scope.table_name()];
+        let scope = rusqlite::params![account, region, name];
         let mut query = connection.prepare("SELECT item_key,item FROM dynamodb_items WHERE account=?1 AND region=?2 AND name=?3 ORDER BY item_key")
             .map_err(|_| unavailable())?;
-        let mut rows = query.query(rusqlite::params![key.scope.account(), key.scope.region(), key.scope.table_name()]).map_err(|_| unavailable())?;
+        let mut rows = query.query(scope).map_err(|_| unavailable())?;
         // Publish only a complete authenticated load, so a corrupt row never exposes partial data.
         let mut items = std::collections::BTreeMap::new();
         while let Some(row) = rows.next().map_err(|_| unavailable())? {
             let encoded_key: String = row.get(0).map_err(|_| unavailable())?;
             let encoded_item: String = row.get(1).map_err(|_| unavailable())?;
-            let item = crate::recovery::decode_item(Some(&cipher), &[key.scope.account(), key.scope.region(), key.scope.table_name()], &encoded_key, &encoded_item)?;
+            let item = crate::recovery::decode_item(Some(&cipher), &[account, region, name], &encoded_key, &encoded_item)?;
             let item_key = serde_json::from_str(&encoded_key).map_err(|_| unavailable())?;
             items.insert(item_key, item);
         }
+        let mut query = connection.prepare("SELECT sequence,record FROM dynamodb_stream_records WHERE account=?1 AND region=?2 AND name=?3 ORDER BY sequence")
+            .map_err(|_| unavailable())?;
+        let mut rows = query.query(scope).map_err(|_| unavailable())?;
+        let mut stream_records = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| unavailable())? {
+            let sequence: i64 = row.get(0).map_err(|_| unavailable())?;
+            let record: String = row.get(1).map_err(|_| unavailable())?;
+            if !record.starts_with(crate::recovery::SEALED) {
+                return Err(unavailable());
+            }
+            stream_records.push(crate::recovery::decode_stream(
+                Some(&cipher),
+                &[account, region, name],
+                sequence,
+                &record,
+            )?);
+        }
         data.items = items;
+        data.stream_persisted = stream_records.len();
+        data.stream_records = stream_records;
         data.data_cipher = Some(cipher);
         Ok(())
     }).await.map_err(|_| unavailable())?

@@ -7939,9 +7939,12 @@ fn dynamodb_known_object_fields(
 }
 
 fn validate_dynamodb_replica_encryption(logical_id: &str, replica: &Value) -> Result<(), CfnError> {
-    if replica.get("SSESpecification").is_some() {
+    for property in ["ReplicaSSESpecification", "SSESpecification"] {
+        if replica.get(property).is_none() {
+            continue;
+        }
         return Err(CfnError::Unsupported(format!(
-            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].SSESpecification"
+            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].{property}"
         )));
     }
     Ok(())
@@ -11852,6 +11855,13 @@ mod tests {
         assert!(matches!(
             provisioner.global_table_change("Orders", &with_recovery, &with_replica_key),
             Err(CfnError::Unsupported(message)) if message.contains("Replicas[].SSESpecification")
+        ));
+        let mut with_replica_key = with_recovery.clone();
+        with_replica_key["Replicas"][1]["ReplicaSSESpecification"] =
+            json!({"KMSMasterKeyId":"alias/replica-key"});
+        assert!(matches!(
+            provisioner.global_table_properties("Orders", &with_replica_key),
+            Err(CfnError::Unsupported(message)) if message.contains("Replicas[].ReplicaSSESpecification")
         ));
         let mut wrong_region = base.clone();
         wrong_region["Replicas"] = json!([{"Region": "us-west-2"}]);

@@ -632,13 +632,17 @@ impl NativeHandler for StreamsHandler {
             }
             _ => body.clone(),
         };
-        if let Some(arn) = authorization_body.get("StreamArn").and_then(Value::as_str) {
-            if let Err(error) =
-                streams::validate_stream_scope(&request.account_id, &request.region, arn)
-            {
-                return error.into_response(&request.request_id, Some(op.as_str()));
+        let stream = match authorization_body.get("StreamArn").and_then(Value::as_str) {
+            Some(arn) => {
+                match streams::validate_stream_scope(&request.account_id, &request.region, arn) {
+                    Ok(name) => Some((name, arn)),
+                    Err(error) => {
+                        return error.into_response(&request.request_id, Some(op.as_str()))
+                    }
+                }
             }
-        }
+            None => None,
+        };
         if let Err(error) = authorize(
             &self.registry,
             self.store.as_ref(),
@@ -650,7 +654,31 @@ impl NativeHandler for StreamsHandler {
         {
             return error.into_response(&request.request_id, Some(op.as_str()));
         }
+        let prepared = if let Some((name, arn)) = stream {
+            match crate::native_encryption::prepare_stream(
+                &self.store,
+                &self.registry,
+                &request,
+                name,
+                arn,
+            )
+            .await
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error) => return error.into_response(&request.request_id, Some(op.as_str())),
+            }
+        } else {
+            None
+        };
         let gate = self.store.operation_gate.clone().lock_owned().await;
+        let recheck_permissions = if let Some((prepared, used_kms)) = prepared {
+            if let Err(error) = prepared.validate(&self.store, &request) {
+                return error.into_response(&request.request_id, Some(op.as_str()));
+            }
+            used_kms
+        } else {
+            false
+        };
         let gate = if self.store.has_uncommitted() {
             match self.store.persist_locked(gate).await {
                 Ok(gate) => gate,
@@ -660,6 +688,19 @@ impl NativeHandler for StreamsHandler {
             gate
         };
         let _gate = gate;
+        if recheck_permissions {
+            if let Err(error) = authorize(
+                &self.registry,
+                self.store.as_ref(),
+                &request,
+                &op,
+                &authorization_body,
+            )
+            .await
+            {
+                return error.into_response(&request.request_id, Some(op.as_str()));
+            }
+        }
         let ctx = context(&self.store, &request);
         let result = match op.as_str() {
             "ListStreams" => streams::list_streams(&ctx, &body).await,

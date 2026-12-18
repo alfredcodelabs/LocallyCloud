@@ -28,6 +28,7 @@ async fn call(
     let prefix = match service {
         "kms" => "TrentService",
         "dynamodb" => "DynamoDB_20120810",
+        "streams.dynamodb" => "DynamoDBStreams_20120810",
         _ => unreachable!(),
     };
     let mut headers = http::HeaderMap::new();
@@ -112,13 +113,12 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
         ("by-arn", key_arn),
         ("catalog", "alias/native-catalog"),
     ] {
-        let result = ok(
-            &registry,
-            "dynamodb",
-            "CreateTable",
-            table(name, Some(selector)),
-        )
-        .await;
+        let mut definition = table(name, Some(selector));
+        if name == "catalog" {
+            definition["StreamSpecification"] =
+                json!({"StreamEnabled":true,"StreamViewType":"NEW_AND_OLD_IMAGES"});
+        }
+        let result = ok(&registry, "dynamodb", "CreateTable", definition).await;
         assert_eq!(
             result["TableDescription"]["SSEDescription"]["KMSMasterKeyArn"],
             key_arn
@@ -132,6 +132,43 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
         ok(&registry, "dynamodb", "GetItem", get.clone()).await["Item"],
         put["Item"]
     );
+    let stream_arn = ok(
+        &registry,
+        "dynamodb",
+        "DescribeTable",
+        json!({"TableName":"catalog"}),
+    )
+    .await["Table"]["LatestStreamArn"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stream = ok(
+        &registry,
+        "streams.dynamodb",
+        "DescribeStream",
+        json!({"StreamArn":stream_arn}),
+    )
+    .await;
+    let iterator = ok(
+        &registry,
+        "streams.dynamodb",
+        "GetShardIterator",
+        json!({
+            "StreamArn":stream_arn,
+            "ShardId":stream["StreamDescription"]["Shards"][0]["ShardId"],
+            "ShardIteratorType":"TRIM_HORIZON"
+        }),
+    )
+    .await;
+    let get_records = json!({"ShardIterator":iterator["ShardIterator"]});
+    let records = ok(
+        &registry,
+        "streams.dynamodb",
+        "GetRecords",
+        get_records.clone(),
+    )
+    .await;
+    assert_eq!(records["Records"][0]["dynamodb"]["NewImage"], put["Item"]);
     {
         let connection = state.connection().unwrap();
         let (item_key, item): (String, String) = connection
@@ -155,6 +192,29 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
                 .is_err(),
             "Rows must use the KMS-generated table key, not the emulator master key"
         );
+        let (sequence, record): (i64, String) = connection
+            .query_row(
+                "SELECT sequence,record FROM dynamodb_stream_records WHERE name='catalog'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(!record.contains("secret-native-cmk-canary"));
+        let sealed = base64::engine::general_purpose::STANDARD
+            .decode(record.strip_prefix("dynamodb-sealed-v1:").unwrap())
+            .unwrap();
+        assert!(StateCipher::with_key(&[0; 32])
+            .open(
+                &[
+                    "dynamodb-stream",
+                    ACCOUNT,
+                    REGION,
+                    "catalog",
+                    &sequence.to_string()
+                ],
+                &sealed
+            )
+            .is_err());
     }
     ok(
         &registry,
@@ -163,6 +223,18 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
         json!({"KeyId":key_id,"PolicyName":"default","Policy":policy(true).to_string()}),
     )
     .await;
+    let (status, denied) = call(
+        &registry,
+        "streams.dynamodb",
+        "GetRecords",
+        get_records.clone(),
+    )
+    .await;
+    assert_eq!(status, 400, "{denied}");
+    assert!(denied["__type"]
+        .as_str()
+        .unwrap()
+        .ends_with("AccessDeniedException"));
     for (op, body) in [
         ("GetItem", get.clone()),
         (
@@ -216,6 +288,17 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
     drop(registry);
     registry = self::registry(state.clone());
     assert_eq!(
+        call(
+            &registry,
+            "streams.dynamodb",
+            "GetRecords",
+            get_records.clone()
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
         ok(
             &registry,
             "dynamodb",
@@ -244,6 +327,16 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
     )
     .await;
     assert_eq!(
+        ok(
+            &registry,
+            "streams.dynamodb",
+            "GetRecords",
+            get_records.clone()
+        )
+        .await["Records"],
+        records["Records"]
+    );
+    assert_eq!(
         ok(&registry, "dynamodb", "GetItem", get.clone()).await["Item"],
         put["Item"]
     );
@@ -257,6 +350,12 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
     .get("Item")
     .is_none());
     ok(&registry, "kms", "DisableKey", json!({"KeyId":key_id})).await;
+    assert_eq!(
+        call(&registry, "streams.dynamodb", "GetRecords", get_records)
+            .await
+            .0,
+        400
+    );
     assert_eq!(
         call(&registry, "dynamodb", "GetItem", get.clone()).await.0,
         400
