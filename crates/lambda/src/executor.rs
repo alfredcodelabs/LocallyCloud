@@ -5913,6 +5913,7 @@ mod tests {
         // The failed environment is discarded; the next invocation starts a new one.
         assert!(exec.owned_envs.is_empty());
         assert_eq!(broker.inflight_count(), 0);
+        flush_metrics(&exec);
         let again = exec
             .invoke_sync("000000000000", "us-east-1", &f, b"{}".to_vec())
             .await
@@ -5921,13 +5922,15 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 2);
 
         flush_metrics(&exec);
-        let observations = metrics.observations.lock().unwrap().clone();
+        let observations = metrics.observations.lock().unwrap();
+        let mut totals = BTreeMap::new();
+        for observation in observations.iter() {
+            let name = observation.metric_name.as_str();
+            *totals.entry(name).or_insert(0.0) += observation.value;
+        }
         assert_eq!(
-            metric_values(&observations),
-            vec![
-                ("Invocations".to_string(), 2.0),
-                ("Errors".to_string(), 2.0)
-            ]
+            totals,
+            BTreeMap::from([("Invocations", 2.0), ("Errors", 2.0)])
         );
     }
 

@@ -681,6 +681,102 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn disconnected_control_plane_requests_remain_durable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_directory, path, store) = tokio::task::spawn_blocking(|| {
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let path = directory.path().join("eventbridge.sqlite3");
+            let db = Arc::new(StateDb::open(path.clone()).unwrap());
+            let store = Arc::new(EbStore::with_state(db).unwrap());
+            (directory, path, store)
+        })
+        .await
+        .unwrap();
+        let registry = ServiceRegistry::with_known_services();
+        let services = Arc::new(Services::with_store(
+            Arc::downgrade(&registry),
+            Arc::new(SystemClock),
+            store.clone(),
+            Arc::new(CurlHttpClient::default()),
+        ));
+        register_services(&registry, services);
+        let cases = [
+            (
+                "events",
+                json_request(
+                    "AWSEvents",
+                    "CreateEventBus",
+                    json!({"Name":"disconnect-bus"}),
+                ),
+                json_request(
+                    "AWSEvents",
+                    "DescribeEventBus",
+                    json!({"Name":"disconnect-bus"}),
+                ),
+                "disconnect-bus",
+            ),
+            (
+                "scheduler",
+                request(Method::POST, "/schedule-groups/disconnect-group", json!({})),
+                request(Method::GET, "/schedule-groups/disconnect-group", json!({})),
+                "disconnect-group",
+            ),
+        ];
+        for (service, create, describe, name) in &cases {
+            let handler = registry
+                .native_handler(&ServiceName::new(*service))
+                .unwrap();
+            let scope = store.scope(&create.account_id, &create.region).await;
+            let blocker = scope.read().await;
+            let mut mutation = handler.handle(create.clone());
+            std::future::poll_fn(|cx| {
+                assert!(mutation.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            // A queued writer prevents new readers while the initial reader holds the scope.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while scope.try_read().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the request should reach the mutation lock");
+            drop(mutation);
+            drop(blocker);
+
+            let (status, value) = tokio::time::timeout(Duration::from_secs(5), async {
+                body(handler.handle(describe.clone()).await).await
+            })
+            .await
+            .expect("the read should see the accepted mutation");
+            assert_eq!(status, 200, "{service}: {value}");
+            assert_eq!(value["Name"], *name);
+        }
+        drop(registry);
+        drop(store);
+
+        let restored = ServiceRegistry::with_known_services();
+        let registry = restored.clone();
+        tokio::task::spawn_blocking(move || {
+            register_with_state(&registry, Arc::new(StateDb::open(path).unwrap())).unwrap();
+        })
+        .await
+        .unwrap();
+        for (service, _, describe, name) in cases {
+            let handler = restored.native_handler(&ServiceName::new(service)).unwrap();
+            let (status, value) = body(handler.handle(describe).await).await;
+            assert_eq!(status, 200, "{service}: {value}");
+            assert_eq!(value["Name"], name);
+        }
+    }
+
     #[tokio::test]
     async fn list_pipes_applies_wire_limit_filters_and_continuation() {
         // https://docs.aws.amazon.com/eventbridge/latest/pipes-reference/API_ListPipes.html
