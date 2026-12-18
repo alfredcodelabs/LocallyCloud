@@ -103,25 +103,65 @@ impl ApiGwError {
 pub(crate) enum AuthorizerFailure {
     Unauthorized,
     Denied,
+    ExplicitDeny,
     Configuration,
     Execution,
+}
+
+pub(crate) struct RestGatewayError<'a> {
+    pub(crate) response_type: &'a str,
+    pub(crate) status: u16,
+    pub(crate) message: &'a str,
+    pub(crate) message_key: &'static str,
+    pub(crate) error_type: Option<&'static str>,
+}
+
+impl<'a> RestGatewayError<'a> {
+    pub(crate) fn new(response_type: &'a str, status: u16, message: &'a str) -> Self {
+        Self {
+            response_type,
+            status,
+            message,
+            message_key: "message",
+            error_type: None,
+        }
+    }
 }
 
 impl AuthorizerFailure {
     pub(crate) fn status(self) -> u16 {
         match self {
             Self::Unauthorized => 401,
-            Self::Denied => 403,
+            Self::Denied | Self::ExplicitDeny => 403,
             Self::Configuration | Self::Execution => 500,
         }
     }
 
-    pub(crate) fn rest_response(self) -> (&'static str, &'static str) {
+    pub(crate) fn rest_response(self) -> RestGatewayError<'static> {
+        let status = self.status();
         match self {
-            Self::Unauthorized => ("UNAUTHORIZED", "Unauthorized"),
-            Self::Denied => ("ACCESS_DENIED", "Forbidden"),
-            Self::Configuration => ("AUTHORIZER_CONFIGURATION_ERROR", "Internal server error"),
-            Self::Execution => ("AUTHORIZER_FAILURE", "Internal server error"),
+            Self::Unauthorized => RestGatewayError {
+                error_type: Some("UnauthorizedException"),
+                ..RestGatewayError::new("UNAUTHORIZED", status, "Unauthorized")
+            },
+            Self::Denied => RestGatewayError::new("ACCESS_DENIED", status, "Forbidden"),
+            Self::ExplicitDeny => RestGatewayError {
+                message_key: "Message",
+                error_type: Some("AccessDeniedException"),
+                ..RestGatewayError::new(
+                    "ACCESS_DENIED",
+                    status,
+                    "User is not authorized to access this resource with an explicit deny",
+                )
+            },
+            Self::Configuration => RestGatewayError::new(
+                "AUTHORIZER_CONFIGURATION_ERROR",
+                status,
+                "Internal server error",
+            ),
+            Self::Execution => {
+                RestGatewayError::new("AUTHORIZER_FAILURE", status, "Internal server error")
+            }
         }
     }
 }

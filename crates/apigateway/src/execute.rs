@@ -21,7 +21,7 @@ use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_wafv2::{WafDecision, WafEvaluator, WafRequest};
 
-use crate::error::{AuthorizerFailure, InvokeFailure};
+use crate::error::{AuthorizerFailure, InvokeFailure, RestGatewayError};
 use crate::integration_timeout;
 
 use crate::auth::{
@@ -999,8 +999,7 @@ async fn invoke_rest_inner(
         match result {
             Ok(auth) => auth,
             Err(error) => {
-                let (response_type, message) = error.rest_response();
-                return rest_error(&gateway_responses, response_type, error.status(), message);
+                return render_rest_error(&gateway_responses, error.rest_response());
             }
         }
     } else {
@@ -1051,6 +1050,20 @@ fn rest_error(
     default_status: u16,
     default_message: &str,
 ) -> Response {
+    render_rest_error(
+        responses,
+        RestGatewayError::new(response_type, default_status, default_message),
+    )
+}
+
+fn render_rest_error(responses: &BTreeMap<String, Value>, error: RestGatewayError<'_>) -> Response {
+    let RestGatewayError {
+        response_type,
+        status: default_status,
+        message: default_message,
+        message_key,
+        error_type,
+    } = error;
     let configured = responses.get(response_type).or_else(|| {
         responses.get(if default_status >= 500 {
             "DEFAULT_5XX"
@@ -1081,7 +1094,7 @@ fn rest_error(
                 )
                 .replace("$context.error.message", default_message)
         })
-        .unwrap_or_else(|| json!({ "message": default_message }).to_string());
+        .unwrap_or_else(|| json!({ (message_key): default_message }).to_string());
     let mut builder = http::Response::builder()
         .status(status)
         .header("content-type", "application/json");
@@ -1097,6 +1110,14 @@ fn rest_error(
                 builder = builder.header(name, value);
             }
         }
+    }
+    const ERROR_TYPE_HEADER: &str = "x-amzn-errortype";
+    if let Some(error_type) = error_type.filter(|_| {
+        builder
+            .headers_ref()
+            .is_some_and(|headers| !headers.contains_key(ERROR_TYPE_HEADER))
+    }) {
+        builder = builder.header(ERROR_TYPE_HEADER, error_type);
     }
     safe_response(builder, Body::from(body))
 }
@@ -1971,8 +1992,10 @@ fn interpret_authorizer(
             return Err(AuthorizerFailure::Execution);
         }
         match (policy_decision(result, route_arn), resource_decision) {
-            (ResourcePolicyDecision::ExplicitDeny, _)
-            | (_, ResourcePolicyDecision::ExplicitDeny) => return Err(AuthorizerFailure::Denied),
+            (_, ResourcePolicyDecision::ExplicitDeny) => return Err(AuthorizerFailure::Denied),
+            (ResourcePolicyDecision::ExplicitDeny, _) => {
+                return Err(AuthorizerFailure::ExplicitDeny)
+            }
             (ResourcePolicyDecision::Allow, _) | (_, ResourcePolicyDecision::Allow) => {}
             (ResourcePolicyDecision::ImplicitDeny, ResourcePolicyDecision::ImplicitDeny) => {
                 return Err(AuthorizerFailure::Denied);

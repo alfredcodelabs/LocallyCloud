@@ -114,6 +114,73 @@ fn cached_authorizer_policy_is_recombined_with_the_current_resource_decision() {
     }
 }
 
+#[tokio::test]
+async fn explicit_rest_authorizer_deny_uses_the_observed_aws_wire_response() {
+    // https://repost.aws/knowledge-center/api-gateway-troubleshoot-403-forbidden
+    // https://loige.co/debugging-custom-apigateway-authorizers/
+    let error = interpret_authorizer(
+        ApiKind::Rest,
+        &json!({}),
+        &response(ResourcePolicyDecision::ExplicitDeny),
+        ROUTE,
+        ResourcePolicyDecision::ImplicitDeny,
+    )
+    .unwrap_err();
+    let default = render_rest_error(&BTreeMap::new(), error.rest_response());
+    assert_eq!(default.status(), 403);
+    assert_eq!(
+        default.headers()["x-amzn-errortype"],
+        "AccessDeniedException"
+    );
+    let body = axum::body::to_bytes(default.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        body.as_ref(),
+        br#"{"Message":"User is not authorized to access this resource with an explicit deny"}"#
+    );
+
+    let responses = BTreeMap::from([(
+        "ACCESS_DENIED".into(),
+        json!({
+            "responseTemplates": {"application/json": "{\"reason\":$context.error.messageString}"},
+            "responseParameters": {"gatewayresponse.header.X-Amzn-ErrorType": "'CustomDeny'"},
+        }),
+    )]);
+    let custom = render_rest_error(&responses, error.rest_response());
+    assert_eq!(custom.status(), 403);
+    let errors: Vec<_> = custom
+        .headers()
+        .get_all("x-amzn-errortype")
+        .iter()
+        .collect();
+    assert_eq!(errors, [&http::HeaderValue::from_static("CustomDeny")]);
+    let body = axum::body::to_bytes(custom.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        body.as_ref(),
+        br#"{"reason":"User is not authorized to access this resource with an explicit deny"}"#
+    );
+}
+
+#[tokio::test]
+async fn rest_authorizer_unauthorized_uses_the_observed_aws_error_type() {
+    let response = render_rest_error(
+        &BTreeMap::new(),
+        AuthorizerFailure::Unauthorized.rest_response(),
+    );
+    assert_eq!(response.status(), 401);
+    assert_eq!(
+        response.headers()["x-amzn-errortype"],
+        "UnauthorizedException"
+    );
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), br#"{"message":"Unauthorized"}"#);
+}
+
 #[test]
 fn rest_singleton_policies_work_without_changing_http_or_websocket_policy_shape() {
     let mut singleton = response(ResourcePolicyDecision::Allow);
