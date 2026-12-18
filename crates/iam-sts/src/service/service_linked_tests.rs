@@ -33,6 +33,69 @@ fn seed(store: &IamStore) {
 }
 
 #[test]
+fn dynamodb_replication_role_requires_the_scoped_permission_and_reuses_the_identity() {
+    let store = Arc::new(IamStore::new());
+    seed(&store);
+    let state = IamStsState::with_mode(
+        store.clone(),
+        Arc::new(SessionStore::new()),
+        EnforcementMode::Strict,
+    );
+    let service = LinkedService::DynamoDbReplication;
+    store.update_user(ACCOUNT, "locallycloud-bootstrap", |user| {
+        user.inline_policies.clear()
+    });
+    assert_eq!(
+        state.ensure_service_linked_role(caller(), service.principal()),
+        Err(AuthorizationError::Denied)
+    );
+    assert!(store.get_role(ACCOUNT, service.role_name()).is_none());
+
+    store.update_user(ACCOUNT, "locallycloud-bootstrap", |user| {
+        user.inline_policies.insert(
+            "replicas".into(),
+            serde_json::json!({
+                "Statement":{"Effect":"Allow","Action":"iam:CreateServiceLinkedRole",
+                    "Resource":service.arn(ACCOUNT),
+                    "Condition":{"StringEquals":{"iam:AWSServiceName":service.principal()}}}
+            })
+            .to_string(),
+        );
+    });
+    state
+        .ensure_service_linked_role(caller(), service.principal())
+        .unwrap();
+    let role = store.get_role(ACCOUNT, service.role_name()).unwrap();
+    let policy = service.policy_arn().unwrap();
+    assert!(service.valid_role(&role, ACCOUNT));
+    assert_eq!(role.attached_policies, [policy]);
+    assert!(store
+        .get_policy("aws", policy)
+        .unwrap()
+        .versions
+        .iter()
+        .any(|version| version.version_id == "v8"
+            && version.document.contains("dynamodb:GetRecords")));
+    assert!(!crate::service_linked::service_policy_attachment_allowed(
+        policy, None
+    ));
+
+    store.update_user(ACCOUNT, "locallycloud-bootstrap", |user| {
+        user.inline_policies.clear()
+    });
+    state
+        .ensure_service_linked_role(caller(), service.principal())
+        .unwrap();
+    assert_eq!(
+        store
+            .get_role(ACCOUNT, service.role_name())
+            .unwrap()
+            .role_id,
+        role.role_id
+    );
+}
+
+#[test]
 fn vpc_linked_roles_require_exact_caller_permission_and_real_managed_policy() {
     let store = Arc::new(IamStore::new());
     seed(&store);

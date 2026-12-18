@@ -1,6 +1,8 @@
-//! Service-owned roles needed by native Organizations and RAM integration.
+//! Service-owned roles used by native integrations.
 
 use std::collections::BTreeMap;
+
+use locallycloud_core::integration::dynamodb::REPLICATION_SERVICE_PRINCIPAL;
 
 use crate::error::IamStsError;
 use crate::model::{now_iso8601, IamRole};
@@ -10,25 +12,32 @@ use crate::transaction::ResourceScope;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkedService {
     Athena,
+    DynamoDbReplication,
     Organizations,
     Ram,
 }
 
 impl LinkedService {
+    const ALL: [Self; 4] = [
+        Self::Athena,
+        Self::DynamoDbReplication,
+        Self::Organizations,
+        Self::Ram,
+    ];
+
     pub(crate) fn parse(service: &str) -> Result<Self, IamStsError> {
-        match service {
-            crate::workload_identity::ATHENA_SERVICE => Ok(Self::Athena),
-            "organizations.amazonaws.com" => Ok(Self::Organizations),
-            "ram.amazonaws.com" => Ok(Self::Ram),
-            _ => Err(crate::workload_identity::unsupported(
-                "CreateServiceLinkedRole.AWSServiceName",
-            )),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.principal() == service)
+            .ok_or_else(|| {
+                crate::workload_identity::unsupported("CreateServiceLinkedRole.AWSServiceName")
+            })
     }
 
     pub(crate) fn principal(self) -> &'static str {
         match self {
             Self::Athena => crate::workload_identity::ATHENA_SERVICE,
+            Self::DynamoDbReplication => REPLICATION_SERVICE_PRINCIPAL,
             Self::Organizations => "organizations.amazonaws.com",
             Self::Ram => "ram.amazonaws.com",
         }
@@ -37,6 +46,7 @@ impl LinkedService {
     pub(crate) fn role_name(self) -> &'static str {
         match self {
             Self::Athena => crate::workload_identity::ATHENA_ROLE,
+            Self::DynamoDbReplication => "AWSServiceRoleForDynamoDBReplication",
             Self::Organizations => "AWSServiceRoleForOrganizations",
             Self::Ram => "AWSServiceRoleForResourceAccessManager",
         }
@@ -45,6 +55,7 @@ impl LinkedService {
     pub(crate) fn policy_arn(self) -> Option<&'static str> {
         match self {
             Self::Athena => None,
+            Self::DynamoDbReplication => Some("arn:aws:iam::aws:policy/aws-service-role/DynamoDBReplicationServiceRolePolicy"),
             Self::Organizations => Some("arn:aws:iam::aws:policy/aws-service-role/AWSOrganizationsServiceTrustPolicy"),
             Self::Ram => Some("arn:aws:iam::aws:policy/aws-service-role/AWSResourceAccessManagerServiceRolePolicy"),
         }
@@ -175,10 +186,30 @@ impl LinkedService {
     }
 }
 
-pub(crate) fn managed_policies() -> [(&'static str, &'static str, serde_json::Value); 2] {
+pub(crate) fn managed_policies() -> [(&'static str, &'static str, serde_json::Value); 3] {
     // AWS managed policy reference: AWSOrganizationsServiceTrustPolicy (v3) and
     // AWSResourceAccessManagerServiceRolePolicy (v1).
     [
+        (
+            "DynamoDBReplicationServiceRolePolicy",
+            "v8",
+            // https://docs.aws.amazon.com/aws-managed-policy/latest/reference/DynamoDBReplicationServiceRolePolicy.html
+            serde_json::json!({
+                "Version":"2012-10-17", "Statement":[
+                    {"Sid":"DynamoDBActionsNeededForSteadyStateReplication","Effect":"Allow","Resource":"*",
+                     "Action":["dynamodb:GetItem","dynamodb:PutItem","dynamodb:UpdateItem","dynamodb:DeleteItem",
+                         "dynamodb:DescribeTable","dynamodb:UpdateTable","dynamodb:Scan","dynamodb:DescribeStream",
+                         "dynamodb:GetRecords","dynamodb:GetShardIterator","dynamodb:DescribeTimeToLive",
+                         "dynamodb:UpdateTimeToLive","dynamodb:DescribeLimits","dynamodb:GetResourcePolicy",
+                         "application-autoscaling:RegisterScalableTarget","application-autoscaling:DescribeScalableTargets",
+                         "application-autoscaling:PutScalingPolicy","application-autoscaling:DescribeScalingPolicies",
+                         "account:ListRegions"]},
+                    {"Sid":"DynamoDBReplicationServiceRolePolicy","Effect":"Allow","Resource":"*",
+                     "Action":["iam:CreateServiceLinkedRole"],
+                     "Condition":{"StringEquals":{"iam:AWSServiceName":["dynamodb.application-autoscaling.amazonaws.com"]}}}
+                ]
+            }),
+        ),
         (
             "AWSOrganizationsServiceTrustPolicy",
             "v3",
@@ -215,7 +246,7 @@ pub(crate) fn service_policy_attachment_allowed(policy: &str, role: Option<&IamR
     if !policy.starts_with("arn:aws:iam::aws:policy/aws-service-role/") {
         return true;
     }
-    [LinkedService::Organizations, LinkedService::Ram]
+    LinkedService::ALL
         .into_iter()
         .find(|service| service.policy_arn() == Some(policy))
         .is_some_and(|service| {
@@ -227,13 +258,9 @@ pub(crate) fn service_policy_attachment_allowed(policy: &str, role: Option<&IamR
 
 /// Service-link exemptions require the stored role's canonical identity and protected policy shape.
 pub(crate) fn is_linked_role(role: &IamRole, account: &str) -> bool {
-    [
-        LinkedService::Athena,
-        LinkedService::Organizations,
-        LinkedService::Ram,
-    ]
-    .into_iter()
-    .any(|service| service.valid_role(role, account))
+    LinkedService::ALL
+        .into_iter()
+        .any(|service| service.valid_role(role, account))
 }
 
 /// Ordinary role creation cannot manufacture a protected service-linked identity.

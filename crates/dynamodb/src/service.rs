@@ -9,7 +9,8 @@ use axum::response::Response;
 use serde_json::Value;
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::authorization::{AuthorizationError, AuthorizationRequest};
+use locallycloud_core::integration::dynamodb::REPLICATION_SERVICE_PRINCIPAL;
 use locallycloud_core::integration::request_context::verified_request_context;
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
@@ -134,7 +135,14 @@ impl DynamoHandler {
             "UpdateTable" => {
                 match crate::global_tables::update(ctx, &self.registry, request, body).await? {
                     Some(response) => Ok(response),
-                    None => ops::update_table(ctx, body).await,
+                    None => {
+                        ops::update_table_with_replication_role(
+                            ctx,
+                            body,
+                            self.ensure_replication_role(request),
+                        )
+                        .await
+                    }
                 }
             }
             "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => {
@@ -178,6 +186,39 @@ impl DynamoHandler {
                 "unsupported operation {other}"
             ))),
         }
+    }
+
+    async fn ensure_replication_role(&self, request: &ServiceRequest) -> Result<(), DdbError> {
+        let Some(evaluator) = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")))
+        else {
+            return Ok(());
+        };
+        let caller = AuthorizationRequest {
+            request_identity: crate::resource_policy::caller(request),
+            delegated_identity: crate::resource_policy::delegated(request),
+            source_service: "dynamodb".into(),
+            action: "iam:CreateServiceLinkedRole".into(),
+            resource: "*".into(),
+            context: verified_request_context(request),
+        };
+        tokio::task::spawn_blocking(move || {
+            evaluator.ensure_service_linked_role(caller, REPLICATION_SERVICE_PRINCIPAL)
+        })
+        .await
+        .map_err(|_| DdbError::Internal("DynamoDB replication role is unavailable".into()))?
+        .map_err(|error| match error {
+            AuthorizationError::Denied => DdbError::AccessDenied(
+                "Not authorized to create the DynamoDB replication service-linked role".into(),
+            ),
+            AuthorizationError::Unavailable
+            | AuthorizationError::InvalidRequest
+            | AuthorizationError::Internal => {
+                DdbError::Internal("DynamoDB replication role is unavailable".into())
+            }
+        })
     }
 }
 

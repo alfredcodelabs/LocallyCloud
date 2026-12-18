@@ -2,6 +2,7 @@
 //! JSON 1.0 response body (or a `DdbError`). Table state is accessed through per-table locks.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::ops::Bound;
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -984,6 +985,14 @@ pub async fn untag_resource(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbErro
 }
 
 pub async fn update_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
+    update_table_with_replication_role(ctx, req, std::future::ready(Ok(()))).await
+}
+
+pub(crate) async fn update_table_with_replication_role(
+    ctx: &Ctx<'_>,
+    req: &Value,
+    ensure_role: impl Future<Output = Result<(), DdbError>>,
+) -> Result<Value, DdbError> {
     let name = req_str(req, "TableName")?;
     let table = get_table(ctx, name).await?;
     if !table.read().await.def.replica_members.is_empty() {
@@ -999,7 +1008,7 @@ pub async fn update_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError>
         ));
     }
     if req.get("ReplicaUpdates").is_some() {
-        return update_replicas(ctx, req, &table).await;
+        return update_replicas(ctx, req, &table, ensure_role).await;
     }
     let _topology = ctx.store.replica_topology.lock().await;
     let mut guard = table.write().await;
@@ -1149,37 +1158,63 @@ async fn update_replicas(
     ctx: &Ctx<'_>,
     req: &Value,
     table: &Arc<crate::store::StoredTable>,
+    ensure_role: impl Future<Output = Result<(), DdbError>>,
 ) -> Result<Value, DdbError> {
     let updates = req
         .get("ReplicaUpdates")
         .and_then(Value::as_array)
         .ok_or_else(|| DdbError::Validation("ReplicaUpdates must be an array".into()))?;
-    if updates.len() != 1
-        || req.as_object().is_some_and(|obj| {
-            obj.keys()
-                .any(|key| key != "TableName" && key != "ReplicaUpdates")
-        })
-    {
+    if req.as_object().is_some_and(|obj| {
+        obj.keys()
+            .any(|key| key != "TableName" && key != "ReplicaUpdates")
+    }) {
         return Err(DdbError::Validation(
             "Use one ReplicaUpdates operation per UpdateTable request".into(),
         ));
     }
-    let update = &updates[0];
-    let (create, target) = if let Some(create) = update.get("Create") {
-        (true, req_str(create, "RegionName")?)
-    } else if let Some(delete) = update.get("Delete") {
-        (false, req_str(delete, "RegionName")?)
-    } else {
+    let [update] = updates.as_slice() else {
         return Err(DdbError::Validation(
-            "ReplicaUpdates supports Create or Delete".into(),
+            "Use one ReplicaUpdates operation".into(),
         ));
     };
-    if target.is_empty() || target == ctx.region {
+    let action = update
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.iter().next())
+        .map(|(action, spec)| (action.as_str(), spec));
+    let (create, spec) = match action {
+        Some(("Create", spec)) => (true, spec),
+        Some(("Delete", spec)) => (false, spec),
+        _ => {
+            return Err(DdbError::Validation(
+                "ReplicaUpdates supports one Create or Delete action".into(),
+            ))
+        }
+    };
+    let target = req_str(spec, "RegionName")?;
+    if let Some(unknown) = spec
+        .as_object()
+        .and_then(|fields| fields.keys().find(|key| key.as_str() != "RegionName"))
+    {
+        return Err(DdbError::UnsupportedOperation(format!(
+            "ReplicaUpdates does not support {unknown}"
+        )));
+    }
+    crate::streams::validate_scope_values(ctx.account, target)?;
+    if target == ctx.region {
         return Err(DdbError::Validation(
             "Replica RegionName must differ from the request region".into(),
         ));
     }
     let name = req_str(req, "TableName")?;
+    if create {
+        if ctx.store.get(ctx.account, target, name).is_some() {
+            return Err(DdbError::ResourceInUse(format!(
+                "Table already exists in {target}"
+            )));
+        }
+        ensure_role.await?;
+    }
     let _topology = ctx.store.replica_topology.lock().await;
     if !ctx
         .store
@@ -3329,7 +3364,28 @@ mod global_table_tests {
             "GlobalSecondaryIndexes":[{"IndexName":"by-status","KeySchema":[{"AttributeName":"status","KeyType":"HASH"}],"Projection":{"ProjectionType":"ALL"}}],
             "StreamSpecification":{"StreamEnabled":true,"StreamViewType":"NEW_IMAGE"}
         })).await.unwrap();
-        update_table(&east, &json!({"TableName":"indexed-replica","ReplicaUpdates":[{"Create":{"RegionName":"us-west-2"}}]})).await.unwrap();
+        let replica = json!({"TableName":"indexed-replica","ReplicaUpdates":[{"Create":{"RegionName":"us-west-2"}}]});
+        let denied = update_table_with_replication_role(&east, &replica, async {
+            Err(DdbError::AccessDenied("service-linked role denied".into()))
+        })
+        .await;
+        assert!(matches!(denied, Err(DdbError::AccessDenied(_))));
+        assert!(store
+            .get(west.account, west.region, "indexed-replica")
+            .is_none());
+        let mut with_key = replica.clone();
+        with_key["ReplicaUpdates"][0]["Create"]["KMSMasterKeyId"] = json!("alias/regional-key");
+        let unsupported = update_table_with_replication_role(&east, &with_key, async {
+            panic!("unsupported replica settings must fail before IAM provisioning");
+        })
+        .await;
+        assert!(matches!(
+            unsupported,
+            Err(DdbError::UnsupportedOperation(_))
+        ));
+        update_table_with_replication_role(&east, &replica, async { Ok(()) })
+            .await
+            .unwrap();
         put_item(&east, &json!({"TableName":"indexed-replica","Item":{"pk":{"S":"one"},"status":{"S":"ready"}}})).await.unwrap();
         replicate_pending(&store).await;
         for ctx in [&east, &west] {
