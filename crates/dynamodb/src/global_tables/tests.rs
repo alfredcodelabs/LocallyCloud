@@ -542,7 +542,10 @@ async fn regional_pitr_restore_does_not_inherit_global_membership_or_replicate()
     join(&store, &registry, a, b).await.unwrap();
     join(&store, &registry, a, c).await.unwrap();
     store.persist().await.unwrap();
-    let restored=crate::ops::restore_table_to_point_in_time(&ctx(&store,a),&json!({"SourceTableName":a.name,"TargetTableName":"regional-restore","UseLatestRestorableTime":true})).await.unwrap();
+    let point = crate::ops::RestorePoint::parse(&json!({"SourceTableName":a.name,"TargetTableName":"regional-restore","UseLatestRestorableTime":true})).unwrap();
+    let restored = crate::ops::restore_table_to_point_in_time(&ctx(&store, a), point, None)
+        .await
+        .unwrap();
     assert!(restored["TableDescription"].get("Replicas").is_none());
     let regional = ReplicaIdentity {
         account: a.account.clone(),

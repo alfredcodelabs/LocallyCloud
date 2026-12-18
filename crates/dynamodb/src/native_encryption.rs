@@ -27,9 +27,27 @@ pub(crate) struct NativeKey {
     pub arn: String,
 }
 
+pub(crate) struct NativeDataKey {
+    key: NativeKey,
+    cipher: Arc<StateCipher>,
+}
+
+impl NativeDataKey {
+    pub fn install(self, data: &mut TableData) {
+        data.cmk = Some(self.key);
+        data.data_cipher = Some(self.cipher);
+    }
+}
+
+pub(crate) struct RestoreKeys {
+    pub source: Arc<StateCipher>,
+    pub target: NativeDataKey,
+}
+
 #[derive(Default)]
 pub(crate) struct Prepared {
     pub create: Option<TableData>,
+    pub restore: Option<(ops::RestorePoint, Option<RestoreKeys>)>,
     targets: Vec<(String, Option<Arc<StoredTable>>)>,
 }
 
@@ -151,8 +169,7 @@ fn data_operation(operation: &str) -> bool {
 fn supported_integrations(operation: &str, body: &Value) -> Result<(), DdbError> {
     if matches!(
         operation,
-        "RestoreTableToPointInTime"
-            | "ExportTableToPointInTime"
+        "ExportTableToPointInTime"
             | "EnableKinesisStreamingDestination"
             | "TransactWriteItems"
             | "ExecuteTransaction"
@@ -160,13 +177,11 @@ fn supported_integrations(operation: &str, body: &Value) -> Result<(), DdbError>
         .get("ReplicaUpdates")
         .and_then(Value::as_array)
         .is_some_and(|updates| !updates.is_empty())
-        || (operation == "UpdateContinuousBackups"
-            && body
-                .pointer("/PointInTimeRecoverySpecification/PointInTimeRecoveryEnabled")
-                .and_then(Value::as_bool)
-                == Some(true))
     {
-        return Err(DdbError::Validation("Native customer-managed tables do not support replicas, PITR, exports or write transactions".into()));
+        return Err(DdbError::Validation(
+            "Native customer-managed tables do not support replicas, exports or write transactions"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -212,33 +227,14 @@ pub(crate) async fn prepare(
             &data.def.name,
             uuid::Uuid::new_v4(),
         )?;
-        let (call, canonical) = keys
-            .generation_context(
-                &scope,
-                Some(&selected),
-                &request.request_id,
-                identity(request),
-                locallycloud_core::integration::identity::trusted_role(request),
-            )
-            .await
-            .map_err(kms_error)?;
-        let material = keys
-            .generate(&scope, call, Some(&canonical))
-            .await
-            .map_err(kms_error)?;
-        let bytes = material
-            .plaintext
-            .as_slice()
-            .try_into()
-            .map_err(|_| unavailable())?;
-        data.data_cipher = Some(Arc::new(StateCipher::with_key(bytes)));
-        data.cmk = Some(NativeKey {
-            scope,
-            envelope: material.envelope,
-            arn: material.key_arn,
-        });
+        generate_data_key(&keys, scope, &selected, request)
+            .await?
+            .install(&mut data);
         prepared.create = Some(data);
         return Ok(prepared);
+    }
+    if operation == "RestoreTableToPointInTime" {
+        return prepare_restore(store, registry, request, body).await;
     }
     for (_, target) in authorization_targets(operation, body)? {
         let prefix = format!(
@@ -262,6 +258,21 @@ pub(crate) async fn prepare(
         };
         let Some(cmk) = cmk else { continue };
         supported_integrations(operation, body)?;
+        if operation == "UpdateContinuousBackups"
+            && body
+                .pointer("/PointInTimeRecoverySpecification/PointInTimeRecoveryEnabled")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            let keys = keys(store, registry)?;
+            keys.authorize(
+                &cmk.scope,
+                decryption_context(&keys, &cmk, request)?,
+                &cmk.envelope,
+            )
+            .await
+            .map_err(kms_error)?;
+        }
         if operation == "UpdateTable" && body.get("SSESpecification").is_some() {
             let selected = selector(body)?.ok_or_else(|| {
                 DdbError::Validation("Changing a native table KMS key is not implemented".into())
@@ -291,6 +302,124 @@ pub(crate) async fn prepare(
     Ok(prepared)
 }
 
+async fn generate_data_key(
+    keys: &TableKeys,
+    scope: TableKeyScope,
+    selected: &str,
+    request: &ServiceRequest,
+) -> Result<NativeDataKey, DdbError> {
+    let (call, canonical) = keys
+        .generation_context(
+            &scope,
+            Some(selected),
+            &request.request_id,
+            identity(request),
+            locallycloud_core::integration::identity::trusted_role(request),
+        )
+        .await
+        .map_err(kms_error)?;
+    let material = keys
+        .generate(&scope, call, Some(&canonical))
+        .await
+        .map_err(kms_error)?;
+    let bytes = material
+        .plaintext
+        .as_slice()
+        .try_into()
+        .map_err(|_| unavailable())?;
+    Ok(NativeDataKey {
+        key: NativeKey {
+            scope,
+            envelope: material.envelope,
+            arn: material.key_arn,
+        },
+        cipher: Arc::new(StateCipher::with_key(bytes)),
+    })
+}
+
+async fn prepare_restore(
+    store: &TableStore,
+    registry: &Weak<ServiceRegistry>,
+    request: &ServiceRequest,
+    body: &Value,
+) -> Result<Prepared, DdbError> {
+    let restore = ops::RestorePoint::parse(body)?;
+    let ctx = ops::Ctx {
+        store,
+        account: &request.account_id,
+        region: &request.region,
+    };
+    let source = ops::get_table(&ctx, &restore.source).await?;
+    if store
+        .get(&request.account_id, &request.region, &restore.target)
+        .is_some()
+    {
+        return Err(DdbError::ResourceInUse(format!(
+            "Table already exists: {}",
+            restore.target
+        )));
+    }
+    let (cmk, cipher) = {
+        let data = source.read().await;
+        (data.cmk.clone(), data.data_cipher.clone())
+    };
+    let restore_keys = match cmk {
+        Some(cmk) => {
+            let keys = keys(store, registry)?;
+            let call = decryption_context(&keys, &cmk, request)?;
+            let source = match cipher {
+                Some(cipher) => {
+                    keys.authorize(&cmk.scope, call, &cmk.envelope)
+                        .await
+                        .map_err(kms_error)?;
+                    cipher
+                }
+                None => {
+                    let plaintext = keys
+                        .open(&cmk.scope, call, &cmk.envelope)
+                        .await
+                        .map_err(kms_error)?;
+                    let bytes = plaintext.as_slice().try_into().map_err(|_| unavailable())?;
+                    Arc::new(StateCipher::with_key(bytes))
+                }
+            };
+            let scope = TableKeyScope::new(
+                &request.account_id,
+                &request.region,
+                &restore.target,
+                uuid::Uuid::new_v4(),
+            )?;
+            let target = generate_data_key(&keys, scope, &cmk.arn, request).await?;
+            Some(RestoreKeys { source, target })
+        }
+        None => None,
+    };
+    let targets = vec![
+        (restore.source.clone(), Some(source)),
+        (restore.target.clone(), None),
+    ];
+    Ok(Prepared {
+        restore: Some((restore, restore_keys)),
+        targets,
+        ..Prepared::default()
+    })
+}
+
+fn decryption_context(
+    keys: &TableKeys,
+    cmk: &NativeKey,
+    request: &ServiceRequest,
+) -> Result<locallycloud_core::integration::kms::KmsCallContext, DdbError> {
+    keys.decryption_context(
+        &cmk.scope,
+        &cmk.envelope,
+        &request.request_id,
+        identity(request),
+        locallycloud_core::integration::identity::trusted_role(request),
+    )
+    .map_err(kms_error)
+}
+
 pub(crate) async fn prepare_stream(
     store: &Arc<TableStore>,
     registry: &Weak<ServiceRegistry>,
@@ -300,8 +429,8 @@ pub(crate) async fn prepare_stream(
 ) -> Result<(Prepared, bool), DdbError> {
     let table = store.get(&request.account_id, &request.region, name);
     let prepared = Prepared {
-        create: None,
         targets: vec![(name.into(), table.clone())],
+        ..Prepared::default()
     };
     let Some(table) = table else {
         return Ok((prepared, false));
@@ -331,15 +460,7 @@ async fn authorize_data_key(
     loaded: bool,
 ) -> Result<(), DdbError> {
     let keys = keys(store, registry)?;
-    let call = keys
-        .decryption_context(
-            &cmk.scope,
-            &cmk.envelope,
-            &request.request_id,
-            identity(request),
-            locallycloud_core::integration::identity::trusted_role(request),
-        )
-        .map_err(kms_error)?;
+    let call = decryption_context(&keys, &cmk, request)?;
     if loaded {
         return keys
             .authorize(&cmk.scope, call, &cmk.envelope)
@@ -418,7 +539,7 @@ pub(crate) async fn describe(
 ) {
     let field = match operation {
         "DescribeTable" => "Table",
-        "CreateTable" | "UpdateTable" => "TableDescription",
+        "CreateTable" | "UpdateTable" | "RestoreTableToPointInTime" => "TableDescription",
         _ => return,
     };
     let Some(name) = value

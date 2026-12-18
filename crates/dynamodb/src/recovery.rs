@@ -287,13 +287,18 @@ pub(crate) fn record(
     Ok(())
 }
 
+pub(crate) enum RestoreCipher<'a> {
+    Default(Option<&'a StateCipher>),
+    Customer(&'a StateCipher),
+}
+
 pub(crate) fn restore(
     db: &Connection,
     account: &str,
     region: &str,
     name: &str,
     requested: Option<f64>,
-    cipher: Option<&StateCipher>,
+    cipher: RestoreCipher<'_>,
 ) -> Result<BTreeMap<StoredKey, Item>, DdbError> {
     let window = window(db, account, region, name)?.ok_or_else(|| {
         DdbError::RecoveryUnavailable("Point-in-time recovery is not enabled for this table".into())
@@ -314,6 +319,13 @@ pub(crate) fn restore(
     while let Some(row) = rows.next().map_err(error)? {
         let key: String = row.get(0).map_err(error)?;
         let item: String = row.get(1).map_err(error)?;
+        let cipher = match cipher {
+            RestoreCipher::Default(cipher) => cipher,
+            RestoreCipher::Customer(cipher) if item.starts_with(SEALED) => Some(cipher),
+            RestoreCipher::Customer(_) => {
+                return Err(error("Unsealed customer-managed recovery row"))
+            }
+        };
         items.insert(
             serde_json::from_str(&key).map_err(error)?,
             decode_item(cipher, &[account, region, name], &key, &item)?,

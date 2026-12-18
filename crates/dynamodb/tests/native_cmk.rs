@@ -169,6 +169,27 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
     )
     .await;
     assert_eq!(records["Records"][0]["dynamodb"]["NewImage"], put["Item"]);
+    let historical = json!({"pk":{"S":"document"},"value":{"S":"encrypted-previous-revision"}});
+    let latest = json!({"pk":{"S":"document"},"value":{"S":"encrypted-current-revision"}});
+    ok(
+        &registry,
+        "dynamodb",
+        "PutItem",
+        json!({"TableName":"by-id","Item":historical}),
+    )
+    .await;
+    let backup = ok(&registry, "dynamodb", "UpdateContinuousBackups", json!({
+        "TableName":"by-id", "PointInTimeRecoverySpecification":{"PointInTimeRecoveryEnabled":true}
+    })).await;
+    let historical_time = &backup["ContinuousBackupsDescription"]["PointInTimeRecoveryDescription"]
+        ["LatestRestorableDateTime"];
+    ok(
+        &registry,
+        "dynamodb",
+        "PutItem",
+        json!({"TableName":"by-id","Item":latest}),
+    )
+    .await;
     {
         let connection = state.connection().unwrap();
         let (item_key, item): (String, String) = connection
@@ -215,6 +236,28 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
                 &sealed
             )
             .is_err());
+        let mut statement = connection
+            .prepare(
+                "SELECT item_key,item FROM dynamodb_recovery_items WHERE name='by-id' ORDER BY at",
+            )
+            .unwrap();
+        let versions: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(versions.len(), 2);
+        for (item_key, encoded) in versions {
+            let sealed = base64::engine::general_purpose::STANDARD
+                .decode(encoded.strip_prefix("dynamodb-sealed-v1:").unwrap())
+                .unwrap();
+            assert!(StateCipher::with_key(&[0; 32])
+                .open(
+                    &["dynamodb-item", ACCOUNT, REGION, "by-id", &item_key],
+                    &sealed
+                )
+                .is_err());
+        }
     }
     ok(
         &registry,
@@ -287,6 +330,25 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
     }
     drop(registry);
     registry = self::registry(state.clone());
+    let restore_history = json!({"SourceTableName":"by-id","TargetTableName":"pitr-history","RestoreDateTime":historical_time});
+    let (status, response) = call(
+        &registry,
+        "dynamodb",
+        "RestoreTableToPointInTime",
+        restore_history.clone(),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(response["__type"]
+        .as_str()
+        .unwrap()
+        .ends_with("AccessDeniedException"));
+    assert!(
+        !ok(&registry, "dynamodb", "ListTables", json!({})).await["TableNames"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("pitr-history"))
+    );
     assert_eq!(
         call(
             &registry,
@@ -326,6 +388,34 @@ async fn native_cmk_encrypts_persists_and_enforces_kms_before_data_effects() {
         json!({"KeyId":key_id,"PolicyName":"default","Policy":policy(false).to_string()}),
     )
     .await;
+    // Without an override, DynamoDB restores the source table's current encryption settings.
+    // https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_RestoreTableToPointInTime.html
+    let restore_latest = json!({"SourceTableName":"by-id","TargetTableName":"pitr-latest","UseLatestRestorableTime":true});
+    for (restore, expected) in [(restore_history, historical), (restore_latest, latest)] {
+        let restored = ok(
+            &registry,
+            "dynamodb",
+            "RestoreTableToPointInTime",
+            restore.clone(),
+        )
+        .await;
+        assert_eq!(
+            restored["TableDescription"]["SSEDescription"]["KMSMasterKeyArn"],
+            key_arn
+        );
+        assert_eq!(
+            ok(
+                &registry,
+                "dynamodb",
+                "GetItem",
+                json!({
+                    "TableName":restore["TargetTableName"],"Key":{"pk":{"S":"document"}}
+                })
+            )
+            .await["Item"],
+            expected
+        );
+    }
     assert_eq!(
         ok(
             &registry,

@@ -2444,6 +2444,16 @@ impl Provisioner {
         })?;
         table_fields.remove("Replicas");
         table_fields.remove("MultiRegionConsistency");
+        if let Some(key) = props.pointer("/Replicas/0/ReplicaSSESpecification/KMSMasterKeyId") {
+            let specification = table_fields
+                .get_mut("SSESpecification")
+                .and_then(Value::as_object_mut)
+                .filter(|spec| spec.get("SSEEnabled").and_then(Value::as_bool) == Some(true))
+                .ok_or_else(|| CfnError::Validation(format!(
+                    "AWS::DynamoDB::GlobalTable {logical_id} requires SSESpecification.SSEEnabled=true with a replica KMS key"
+                )))?;
+            specification.insert("KMSMasterKeyId".into(), key.clone());
+        }
         validate_dynamodb_table_properties(logical_id, &table)?;
         Ok((table, replicas))
     }
@@ -2464,12 +2474,17 @@ impl Provisioner {
             })?;
         let mut regions = std::collections::BTreeSet::new();
         for entry in entries {
-            validate_dynamodb_replica_encryption(logical_id, entry)?;
+            validate_dynamodb_replica_encryption(logical_id, entry, entries.len() == 1)?;
             dynamodb_known_object_fields(
                 logical_id,
                 "Replica",
                 entry,
-                &["Region", "Tags", "PointInTimeRecoverySpecification"],
+                &[
+                    "Region",
+                    "Tags",
+                    "PointInTimeRecoverySpecification",
+                    "ReplicaSSESpecification",
+                ],
             )?;
             dynamodb_tags(logical_id, entry)?;
             if let Some(specification) = entry.get("PointInTimeRecoverySpecification") {
@@ -7938,15 +7953,27 @@ fn dynamodb_known_object_fields(
     Ok(())
 }
 
-fn validate_dynamodb_replica_encryption(logical_id: &str, replica: &Value) -> Result<(), CfnError> {
-    for property in ["ReplicaSSESpecification", "SSESpecification"] {
-        if replica.get(property).is_none() {
-            continue;
-        }
+fn validate_dynamodb_replica_encryption(
+    logical_id: &str,
+    replica: &Value,
+    allow_regional_key: bool,
+) -> Result<(), CfnError> {
+    if replica.get("SSESpecification").is_some() {
         return Err(CfnError::Unsupported(format!(
-            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].{property}"
+            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].SSESpecification"
         )));
     }
+    let Some(specification) = replica.get("ReplicaSSESpecification") else {
+        return Ok(());
+    };
+    if !allow_regional_key {
+        return Err(CfnError::Unsupported(format!(
+            "AWS::DynamoDB::GlobalTable {logical_id} supports Replicas[].ReplicaSSESpecification only for a single regional table"
+        )));
+    }
+    let property = "Replicas[].ReplicaSSESpecification";
+    dynamodb_known_object_fields(logical_id, property, specification, &["KMSMasterKeyId"])?;
+    dynamodb_required_string(logical_id, specification, "KMSMasterKeyId", property)?;
     Ok(())
 }
 
@@ -11863,6 +11890,23 @@ mod tests {
             provisioner.global_table_properties("Orders", &with_replica_key),
             Err(CfnError::Unsupported(message)) if message.contains("Replicas[].ReplicaSSESpecification")
         ));
+        let mut regional = with_replica_key;
+        regional["Replicas"] = json!([{
+            "Region": "us-east-1",
+            "ReplicaSSESpecification": {"KMSMasterKeyId": "alias/regional-table"},
+            "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true}
+        }]);
+        assert!(provisioner
+            .global_table_properties("Orders", &regional)
+            .is_err());
+        regional["SSESpecification"] = json!({"SSEEnabled": true, "SSEType": "KMS"});
+        let (table, _) = provisioner
+            .global_table_properties("Orders", &regional)
+            .unwrap();
+        assert_eq!(
+            dynamodb_sse_specification("Orders", &table["SSESpecification"]).unwrap(),
+            json!({"Enabled":true,"SSEType":"KMS","KMSMasterKeyId":"alias/regional-table"})
+        );
         let mut wrong_region = base.clone();
         wrong_region["Replicas"] = json!([{"Region": "us-west-2"}]);
         assert!(provisioner

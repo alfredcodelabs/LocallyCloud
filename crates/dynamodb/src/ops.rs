@@ -71,7 +71,10 @@ fn now_epoch_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-async fn get_table(ctx: &Ctx<'_>, name: &str) -> Result<Arc<crate::store::StoredTable>, DdbError> {
+pub(crate) async fn get_table(
+    ctx: &Ctx<'_>,
+    name: &str,
+) -> Result<Arc<crate::store::StoredTable>, DdbError> {
     ctx.store.get(ctx.account, ctx.region, name).ok_or_else(|| {
         DdbError::ResourceNotFound(format!(
             "Requested resource not found: Table: {name} not found"
@@ -816,61 +819,100 @@ pub async fn update_continuous_backups(ctx: &Ctx<'_>, req: &Value) -> Result<Val
     .await
 }
 
-pub async fn restore_table_to_point_in_time(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
-    let object = req
-        .as_object()
-        .ok_or_else(|| DdbError::Validation("Expected an object".into()))?;
-    if object.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "SourceTableName" | "TargetTableName" | "UseLatestRestorableTime" | "RestoreDateTime"
-        )
-    }) {
-        return Err(DdbError::Validation("Restore supports same-region SourceTableName, TargetTableName and a restore time; overrides and SourceTableArn are not implemented".into()));
-    }
-    let name = req_str(req, "SourceTableName")?.to_owned();
-    let target = req_str(req, "TargetTableName")?;
-    crate::store::validate_table_name(target)?;
-    let latest = req
-        .get("UseLatestRestorableTime")
-        .map(|value| {
-            value.as_bool().ok_or_else(|| {
-                DdbError::Validation("UseLatestRestorableTime must be a boolean".into())
+pub(crate) struct RestorePoint {
+    pub source: String,
+    pub target: String,
+    requested: Option<f64>,
+}
+
+impl RestorePoint {
+    pub fn parse(req: &Value) -> Result<Self, DdbError> {
+        let object = req
+            .as_object()
+            .ok_or_else(|| DdbError::Validation("Expected an object".into()))?;
+        if object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "SourceTableName"
+                    | "TargetTableName"
+                    | "UseLatestRestorableTime"
+                    | "RestoreDateTime"
+            )
+        }) {
+            return Err(DdbError::Validation("Restore supports same-region SourceTableName, TargetTableName and a restore time; overrides and SourceTableArn are not implemented".into()));
+        }
+        let source = req_str(req, "SourceTableName")?.to_owned();
+        let target = req_str(req, "TargetTableName")?;
+        crate::store::validate_table_name(target)?;
+        let latest = req
+            .get("UseLatestRestorableTime")
+            .map(|value| {
+                value.as_bool().ok_or_else(|| {
+                    DdbError::Validation("UseLatestRestorableTime must be a boolean".into())
+                })
             })
-        })
-        .transpose()?
-        .unwrap_or(false);
-    let requested = req
-        .get("RestoreDateTime")
-        .map(|value| {
-            value.as_f64().ok_or_else(|| {
-                DdbError::Validation("RestoreDateTime must be an epoch timestamp".into())
+            .transpose()?
+            .unwrap_or(false);
+        let requested = req
+            .get("RestoreDateTime")
+            .map(|value| {
+                value.as_f64().ok_or_else(|| {
+                    DdbError::Validation("RestoreDateTime must be an epoch timestamp".into())
+                })
             })
+            .transpose()?;
+        if latest == requested.is_some() {
+            return Err(DdbError::Validation(
+                "Specify either UseLatestRestorableTime=true or RestoreDateTime".into(),
+            ));
+        }
+        Ok(Self {
+            source,
+            target: target.to_owned(),
+            requested,
         })
-        .transpose()?;
-    if latest == requested.is_some() {
-        return Err(DdbError::Validation(
-            "Specify either UseLatestRestorableTime=true or RestoreDateTime".into(),
-        ));
     }
-    let source = get_table(ctx, &name).await?;
-    let mut def = source.read().await.def.clone();
+}
+
+pub(crate) async fn restore_table_to_point_in_time(
+    ctx: &Ctx<'_>,
+    point: RestorePoint,
+    keys: Option<crate::native_encryption::RestoreKeys>,
+) -> Result<Value, DdbError> {
+    let RestorePoint {
+        source,
+        target,
+        requested,
+    } = point;
+    let table = get_table(ctx, &source).await?;
+    let mut def = {
+        let data = table.read().await;
+        if data.cmk.is_some() != keys.is_some() {
+            return Err(DdbError::AccessDenied("KMS key access denied".into()));
+        }
+        data.def.clone()
+    };
     def.deletion_protection_enabled = false;
-    if ctx.store.get(ctx.account, ctx.region, target).is_some() {
+    if ctx.store.get(ctx.account, ctx.region, &target).is_some() {
         return Err(DdbError::ResourceInUse(format!(
             "Table already exists: {target}"
         )));
     }
     let cipher = ctx.store.cipher.clone();
+    let source_key = keys.as_ref().map(|keys| keys.source.clone());
     let items = recovery_io(ctx, move |db, account, region| {
-        crate::recovery::restore(db, account, region, &name, requested, cipher.as_deref())
+        let cipher = match source_key.as_deref() {
+            Some(key) => crate::recovery::RestoreCipher::Customer(key),
+            None => crate::recovery::RestoreCipher::Default(cipher.as_deref()),
+        };
+        crate::recovery::restore(db, account, region, &source, requested, cipher)
     })
     .await?;
-    def.name = target.into();
     def.arn = format!(
         "arn:aws:dynamodb:{}:{}:table/{target}",
         ctx.region, ctx.account
     );
+    def.name = target;
     def.creation_date = now_epoch_secs().to_string();
     def.replicas.clear();
     def.replica_members.clear();
@@ -882,6 +924,9 @@ pub async fn restore_table_to_point_in_time(ctx: &Ctx<'_>, req: &Value) -> Resul
     def.stream_spec = None;
     let result = describe(&def, items.len());
     let mut restored = TableData::new(def, Default::default(), None, false);
+    if let Some(keys) = keys {
+        keys.target.install(&mut restored);
+    }
     restored.dirty_keys.extend(items.keys().cloned());
     restored.items = items;
     ctx.store.create(ctx.account, ctx.region, restored)?;

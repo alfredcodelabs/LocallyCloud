@@ -156,7 +156,6 @@ impl DynamoHandler {
             "UpdateTimeToLive" => ops::update_time_to_live(ctx, body).await,
             "DescribeContinuousBackups" => ops::describe_continuous_backups(ctx, body).await,
             "UpdateContinuousBackups" => ops::update_continuous_backups(ctx, body).await,
-            "RestoreTableToPointInTime" => ops::restore_table_to_point_in_time(ctx, body).await,
             "ListTagsOfResource" => ops::list_tags_of_resource(ctx, body).await,
             "TagResource" => ops::tag_resource(ctx, body).await,
             "UntagResource" => ops::untag_resource(ctx, body).await,
@@ -560,8 +559,8 @@ impl NativeHandler for DynamoHandler {
         if may_mutate {
             self.store.mark_uncommitted();
         }
-        let mut result = match prepared.create.take() {
-            Some(data) => {
+        let mut result = match (prepared.create.take(), prepared.restore.take()) {
+            (Some(data), _) => {
                 let name = data.def.name.clone();
                 match self
                     .store
@@ -576,7 +575,11 @@ impl NativeHandler for DynamoHandler {
                     Err(error) => Err(error),
                 }
             }
-            None => {
+            (None, Some((point, keys))) => {
+                ops::restore_table_to_point_in_time(&context(&self.store, &request), point, keys)
+                    .await
+            }
+            (None, None) => {
                 self.dispatch(&request, &op, &context(&self.store, &request), &body)
                     .await
             }

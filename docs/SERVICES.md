@@ -375,6 +375,10 @@ disable protection before deleting that table through its stack.
 `AWS::DynamoDB::GlobalTable` applies `TimeToLiveSpecification` to all replicas of
 a same-account MREC table. Disable TTL before changing an active TTL attribute.
 
+CloudFormation accepts `ReplicaSSESpecification` for a single regional
+`AWS::DynamoDB::GlobalTable`. The native engine supports point-in-time restores
+with the source table's customer-managed KMS key.
+
 `AWS::S3::Bucket` can enable Object Lock on creation and manage fixed default
 retention on locked buckets. Enabling Object Lock on a bucket that was created
 unlocked and setting `DefaultEventHold` are unsupported.
