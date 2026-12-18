@@ -78,8 +78,13 @@ impl SecretsManagerHandler {
                 let names = if input.next_token.is_some() {
                     Vec::new()
                 } else {
-                    self.store
-                        .list_filtered_names(scope, false, |record| filters.matches(record))
+                    self.store.list_filtered_names(
+                        scope,
+                        false,
+                        protocol::SortBy::Name,
+                        protocol::SortOrder::Ascending,
+                        |record| filters.matches(record),
+                    )
                 };
                 let page = self.store.paginate(
                     scope,
@@ -548,6 +553,74 @@ mod tests {
             );
             assert_eq!(result["Errors"], json!([]));
         }
+    }
+
+    #[tokio::test]
+    async fn list_secrets_sorts_before_pagination_and_binds_order_to_token() {
+        // AWS ListSecrets documents CreatedDate as the default sort attribute.
+        let (handler, _kms, _registry) = setup();
+        let scope = Scope::new("000000000000", "us-east-1");
+        for (name, created, changed) in [("c", 1.0, 4.0), ("a", 2.0, 5.0), ("b", 3.0, 3.0)] {
+            create(&handler, name, "000000000000").await;
+            let slot = handler.store.resolve(&scope, name).unwrap();
+            let mut guard = slot.lock().unwrap();
+            let secret = guard.as_mut().unwrap();
+            secret.created_date = created;
+            secret.last_changed_date = changed;
+        }
+        for (body, expected) in [
+            (json!({}), ["c", "a", "b"]),
+            (json!({"SortOrder":"desc"}), ["b", "a", "c"]),
+            (
+                json!({"SortBy":"last-changed-date","SortOrder":"asc"}),
+                ["b", "c", "a"],
+            ),
+            (json!({"SortBy":"name","SortOrder":"desc"}), ["c", "b", "a"]),
+        ] {
+            let mut first_request = body.clone();
+            first_request["MaxResults"] = json!(2);
+            let first = list(&handler, first_request).await;
+            let token = first["NextToken"].as_str().unwrap();
+            assert_eq!(first["SecretList"][0]["Name"], expected[0]);
+            assert_eq!(first["SecretList"][1]["Name"], expected[1]);
+
+            let mut continuation = body;
+            continuation["MaxResults"] = json!(2);
+            continuation["NextToken"] = json!(token);
+            let last = list(&handler, continuation.clone()).await;
+            assert_eq!(last["SecretList"][0]["Name"], expected[2]);
+            assert!(last.get("NextToken").is_none());
+
+            continuation["SortBy"] = json!("last-changed-date");
+            continuation["SortOrder"] = json!("desc");
+            let error = handler.process(&request("ListSecrets", continuation)).await;
+            assert!(matches!(error, Err(SecretsError::InvalidNextToken)));
+        }
+
+        for (body, code) in [
+            (json!({"SortBy":"updated-date"}), "ValidationException"),
+            (json!({"SortOrder":"descending"}), "ValidationException"),
+            (
+                json!({"SortBy":"last-accessed-date"}),
+                "UnsupportedOperationException",
+            ),
+        ] {
+            let error = handler
+                .process(&request("ListSecrets", body))
+                .await
+                .unwrap_err();
+            assert_eq!(AwsError::from(error).code, code);
+        }
+    }
+
+    async fn list(handler: &SecretsManagerHandler, body: Value) -> Value {
+        serde_json::from_slice(
+            &handler
+                .process(&request("ListSecrets", body))
+                .await
+                .unwrap(),
+        )
+        .unwrap()
     }
 
     #[tokio::test]

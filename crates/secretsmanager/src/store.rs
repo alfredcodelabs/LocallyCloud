@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::error::SecretsError;
 use crate::model::{Scope, SecretRecord};
+use crate::protocol::{SortBy, SortOrder};
 
 #[derive(Eq, Hash, PartialEq)]
 struct StoreKey {
@@ -298,23 +299,43 @@ impl SecretStore {
         &self,
         scope: &Scope,
         include_deleted: bool,
+        sort_by: SortBy,
+        order: SortOrder,
         matches: impl Fn(&SecretRecord) -> bool,
     ) -> Vec<String> {
-        let mut names = Vec::new();
+        let mut entries = Vec::new();
         for entry in self.secrets.iter() {
             if entry.key().scope != *scope {
                 continue;
             }
-            if let Ok(record) = entry.value().lock() {
-                if record.as_ref().is_some_and(|record| {
-                    (include_deleted || record.deleted_date.is_none()) && matches(record)
-                }) {
-                    names.push(entry.key().name.clone());
-                }
-            }
+            let Ok(record) = entry.value().lock() else {
+                continue;
+            };
+            let Some(record) = record.as_ref().filter(|record| {
+                (include_deleted || record.deleted_date.is_none()) && matches(record)
+            }) else {
+                continue;
+            };
+            let date = match sort_by {
+                SortBy::CreatedDate => Some(record.created_date),
+                SortBy::LastChangedDate => Some(record.last_changed_date),
+                SortBy::Name => None,
+            };
+            entries.push((date, entry.key().name.clone()));
         }
-        names.sort();
-        names
+        entries.sort_unstable_by(|(left_date, left_name), (right_date, right_name)| {
+            let ascending = left_date
+                .zip(*right_date)
+                .map_or(std::cmp::Ordering::Equal, |(left, right)| {
+                    left.total_cmp(&right)
+                })
+                .then_with(|| left_name.cmp(right_name));
+            match order {
+                SortOrder::Ascending => ascending,
+                SortOrder::Descending => ascending.reverse(),
+            }
+        });
+        entries.into_iter().map(|(_, name)| name).collect()
     }
 
     pub(crate) fn paginate(

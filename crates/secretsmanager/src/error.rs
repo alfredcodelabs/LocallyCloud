@@ -7,6 +7,8 @@ pub(crate) enum SecretsError {
     InvalidParameter,
     InvalidRequest,
     InvalidNextToken,
+    InvalidSortBy(String),
+    InvalidSortOrder(String),
     ResourceExists,
     ResourceNotFound,
     EncryptionFailure,
@@ -88,6 +90,16 @@ impl From<SecretsError> for AwsError {
                 "The pagination token is invalid for this request",
                 400,
             ),
+            SecretsError::InvalidSortBy(value) => {
+                return invalid_sort_value(
+                    "sortBy",
+                    &value,
+                    "last-accessed-date, name, created-date, last-changed-date",
+                );
+            }
+            SecretsError::InvalidSortOrder(value) => {
+                return invalid_sort_value("sortOrder", &value, "asc, desc");
+            }
             SecretsError::ResourceExists => (
                 "ResourceExistsException",
                 "The requested secret or version already exists",
@@ -142,4 +154,12 @@ impl From<SecretsError> for AwsError {
         };
         AwsError::new(code, message, status)
     }
+}
+
+fn invalid_sort_value(field: &str, value: &str, allowed: &str) -> AwsError {
+    AwsError::new(
+        "ValidationException",
+        format!("1 validation error detected: Value '{value}' at '{field}' failed to satisfy constraint: Member must satisfy enum value set: [{allowed}]"),
+        400,
+    )
 }

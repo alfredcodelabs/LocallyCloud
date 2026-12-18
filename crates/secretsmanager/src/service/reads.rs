@@ -151,9 +151,8 @@ impl SecretsManagerHandler {
         scope: &Scope,
         request: &ServiceRequest,
     ) -> Result<Vec<u8>, SecretsError> {
-        if input.sort_order.is_some() {
-            return Err(SecretsError::UnsupportedField("SortOrder"));
-        }
+        let sort_by = protocol::SortBy::parse(input.sort_by.as_deref())?;
+        let sort_order = protocol::SortOrder::parse(input.sort_order.as_deref())?;
         let filters = crate::filters::Filters::compile(input.filters.unwrap_or_default())?;
         let max = validate_max_results(input.max_results)?;
         let include_deleted = input.include_planned_deletion.unwrap_or(false);
@@ -166,13 +165,17 @@ impl SecretsManagerHandler {
                 .map(|identity| identity.principal()),
             include_deleted,
             &filters,
+            sort_by,
+            sort_order,
         ))?)
         .map_err(|_| SecretsError::Internal)?;
         let names = if input.next_token.is_some() {
             Vec::new()
         } else {
             self.store
-                .list_filtered_names(scope, include_deleted, |record| filters.matches(record))
+                .list_filtered_names(scope, include_deleted, sort_by, sort_order, |record| {
+                    filters.matches(record)
+                })
         };
         let page = self.store.paginate(
             scope,

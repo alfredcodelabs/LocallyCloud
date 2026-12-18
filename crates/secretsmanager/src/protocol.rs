@@ -162,7 +162,45 @@ pub(crate) struct ListSecretsRequest {
     pub(crate) filters: Option<Vec<crate::filters::FilterInput>>,
     pub(crate) max_results: Option<u32>,
     pub(crate) next_token: Option<String>,
+    pub(crate) sort_by: Option<String>,
     pub(crate) sort_order: Option<String>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(crate) enum SortBy {
+    CreatedDate,
+    LastChangedDate,
+    Name,
+}
+
+impl SortBy {
+    pub(crate) fn parse(value: Option<&str>) -> Result<Self, SecretsError> {
+        match value {
+            None | Some("created-date") => Ok(Self::CreatedDate),
+            Some("last-changed-date") => Ok(Self::LastChangedDate),
+            Some("name") => Ok(Self::Name),
+            Some("last-accessed-date") => {
+                Err(SecretsError::UnsupportedField("SortBy=last-accessed-date"))
+            }
+            Some(value) => Err(SecretsError::InvalidSortBy(value.to_owned())),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(crate) enum SortOrder {
+    Ascending,
+    Descending,
+}
+
+impl SortOrder {
+    pub(crate) fn parse(value: Option<&str>) -> Result<Self, SecretsError> {
+        match value {
+            None | Some("asc") => Ok(Self::Ascending),
+            Some("desc") => Ok(Self::Descending),
+            Some(value) => Err(SecretsError::InvalidSortOrder(value.to_owned())),
+        }
+    }
 }
 
 #[derive(Deserialize)]
