@@ -7,7 +7,9 @@
 resolver = "2"
 members = [
     "crates/server",
+    "crates/finops",
     "crates/core",
+    "crates/sdk",
     "crates/state",
     "crates/compute",
     "crates/lambda",
@@ -23,6 +25,8 @@ members = [
     "crates/ecr",
     "crates/ecs",
     "crates/ec2",
+    "crates/organizations",
+    "crates/ram",
     "crates/elbv2",
     "crates/kms",
     "crates/ssm",
@@ -44,11 +48,12 @@ members = [
     "crates/cognito",
     "crates/acm",
     "crates/cloudfront",
+    "crates/amplify",
     "crates/architecture",
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.9"
 edition = "2021"
 rust-version = "1.95.0"
 authors = ["Alfred Rodriguez G"]
@@ -62,18 +67,27 @@ async-trait = "0.1"
 
 # HTTP server / routing
 axum = { version = "=0.8.9", features = ["ws", "http2"] }
-tower-http = { version = "=0.6.11", features = ["trace", "cors"] }
 
 # Low-level HTTP client for the SigV4-preserving reverse proxy (host-header control)
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server-auto", "tokio"] }
 http = "1"
+http-body = "=1.0.1"
 http-body-util = "0.1"
 bytes = "1"
+sync_wrapper = "=1.0.2"
+
+# Optional in-process SDK test transport; not linked by the server.
+aws-smithy-runtime-api = { version = "=1.21.0", features = ["client", "http-1x"] }
+aws-smithy-types = { version = "=1.9.4", features = ["http-body-1-x"] }
+aws-credential-types = "=1.3.1"
+aws-sigv4 = { version = "=1.6.5", default-features = false, features = ["sigv4a", "sign-http", "http1"] }
+aws-sdk-sqs = { version = "=1.121.0", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-sdk-sts = { version = "=1.126.0", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 serde_yaml_ng = "0.10.0"
 
 # Concurrency
@@ -112,6 +126,7 @@ jsonwebtoken = "=11.1.0"
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json"] }
 
 # Internal crates
+locallycloud-finops = { path = "crates/finops" }
 locallycloud-core = { path = "crates/core" }
 locallycloud-state = { path = "crates/state" }
 locallycloud-compute = { path = "crates/compute" }
@@ -128,6 +143,8 @@ locallycloud-cloudformation = { path = "crates/cloudformation" }
 locallycloud-ecr = { path = "crates/ecr" }
 locallycloud-ecs = { path = "crates/ecs" }
 locallycloud-ec2 = { path = "crates/ec2" }
+locallycloud-organizations = { path = "crates/organizations" }
+locallycloud-ram = { path = "crates/ram" }
 locallycloud-elbv2 = { path = "crates/elbv2" }
 locallycloud-kms = { path = "crates/kms" }
 locallycloud-ssm = { path = "crates/ssm" }
@@ -149,6 +166,7 @@ locallycloud-wafv2 = { path = "crates/wafv2" }
 locallycloud-cognito = { path = "crates/cognito" }
 locallycloud-acm = { path = "crates/acm" }
 locallycloud-cloudfront = { path = "crates/cloudfront" }
+locallycloud-amplify = { path = "crates/amplify" }
 locallycloud-architecture = { path = "crates/architecture" }
 
 [profile.release]

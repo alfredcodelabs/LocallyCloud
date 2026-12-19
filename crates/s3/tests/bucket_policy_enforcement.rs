@@ -1286,3 +1286,163 @@ async fn strict_bucket_acl_read_checks_its_own_permission() {
     assert_eq!(denied.status(), 403);
     assert!(body(denied).await.contains("AccessDenied"));
 }
+
+#[tokio::test]
+async fn default_storage_class_requires_its_own_bucket_permissions() {
+    let f = Fixture::new().await;
+    let document = "<DefaultStorageClassConfiguration><DefaultStorageClass>INTELLIGENT_TIERING</DefaultStorageClass></DefaultStorageClassConfiguration>";
+    for method in [Method::GET, Method::PUT] {
+        assert_eq!(
+            f.s3.handle(request(
+                method,
+                "/policy-source?default-storage-class",
+                document,
+                OWNER,
+                Some(&f.reader)
+            ))
+            .await
+            .status(),
+            403
+        );
+    }
+    assert_eq!(
+        f.s3.handle(request(
+            Method::PUT,
+            "/policy-source?default-storage-class",
+            document,
+            OWNER,
+            Some(&f.admin)
+        ))
+        .await
+        .status(),
+        200
+    );
+    let response =
+        f.s3.handle(request(
+            Method::GET,
+            "/policy-source?default-storage-class",
+            "",
+            OWNER,
+            Some(&f.admin),
+        ))
+        .await;
+    assert_eq!(response.status(), 200);
+    assert!(body(response).await.contains("INTELLIGENT_TIERING"));
+    assert_eq!(
+        f.s3.handle(request(
+            Method::GET,
+            "/policy-source?default-storage-class",
+            "",
+            OTHER,
+            Some(&f.outsider)
+        ))
+        .await
+        .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn get_part_requires_incomplete_upload_permission_until_completion() {
+    let f = Fixture::new().await;
+    let started =
+        f.s3.handle(request(
+            Method::POST,
+            "/policy-source/multipart?uploads",
+            "",
+            OWNER,
+            Some(&f.admin),
+        ))
+        .await;
+    assert_eq!(started.status(), 200);
+    let id = xml(&body(started).await, "UploadId");
+    let part =
+        f.s3.handle(request(
+            Method::PUT,
+            &format!("/policy-source/multipart?uploadId={id}&partNumber=1"),
+            "part-data",
+            OWNER,
+            Some(&f.admin),
+        ))
+        .await;
+    assert_eq!(part.status(), 200);
+    let etag = part.headers()["etag"].to_str().unwrap().to_string();
+    let uri = format!("/policy-source/multipart?part&uploadId={id}&partNumber=1");
+    let grant = |actions: &str| {
+        format!(
+            r#"{{"Statement":[{{"Effect":"Allow","Action":{actions},"Resource":"arn:aws:s3:::policy-source/*"}}]}}"#
+        )
+    };
+    iam(
+        &f.registry,
+        OWNER,
+        "PutUserPolicy",
+        &[
+            ("UserName", "reader"),
+            ("PolicyName", "parts"),
+            ("PolicyDocument", &grant(r#"["s3:GetObject"]"#)),
+        ],
+    )
+    .await;
+    assert_eq!(
+        f.s3.handle(request(Method::GET, &uri, "", OWNER, Some(&f.reader)))
+            .await
+            .status(),
+        403
+    );
+    iam(
+        &f.registry,
+        OWNER,
+        "PutUserPolicy",
+        &[
+            ("UserName", "reader"),
+            ("PolicyName", "parts"),
+            (
+                "PolicyDocument",
+                &grant(r#"["s3:GetObject","s3:GetIncompleteUpload"]"#),
+            ),
+        ],
+    )
+    .await;
+    let response =
+        f.s3.handle(request(Method::GET, &uri, "", OWNER, Some(&f.reader)))
+            .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(body(response).await, "part-data");
+    let complete = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>");
+    assert_eq!(
+        f.s3.handle(request(
+            Method::POST,
+            &format!("/policy-source/multipart?uploadId={id}"),
+            &complete,
+            OWNER,
+            Some(&f.admin)
+        ))
+        .await
+        .status(),
+        200
+    );
+    iam(
+        &f.registry,
+        OWNER,
+        "PutUserPolicy",
+        &[
+            ("UserName", "reader"),
+            ("PolicyName", "parts"),
+            ("PolicyDocument", &grant(r#"["s3:GetObject"]"#)),
+        ],
+    )
+    .await;
+    assert_eq!(
+        f.s3.handle(request(Method::GET, &uri, "", OWNER, Some(&f.reader)))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        f.s3.handle(request(Method::GET, &uri, "", OTHER, Some(&f.outsider)))
+            .await
+            .status(),
+        403
+    );
+}

@@ -15,6 +15,7 @@ use crate::logging::{preflight, rest_stage_logging};
 use crate::store::{gen_id, ApiGwStore, RestApiRecord};
 
 pub struct Ctx<'a> {
+    pub(crate) invoke_endpoint: &'a crate::endpoint::InvokeEndpoint,
     pub store: &'a ApiGwStore,
     pub registry: &'a Weak<ServiceRegistry>,
     pub region: &'a str,
@@ -79,6 +80,13 @@ fn coerced_patch_value(value: &Value, current: Option<&Value>) -> Result<Value, 
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum PatchOperation {
+    Add,
+    Replace,
+    Remove,
+}
+
 fn apply_patch_operations<F>(target: &mut Value, body: &Value, allowed: F) -> Result<(), ApiGwError>
 where
     F: Fn(&str) -> bool,
@@ -88,17 +96,26 @@ where
         .and_then(Value::as_array)
         .ok_or_else(|| ApiGwError::BadRequest("patchOperations is required".into()))?;
     for operation in operations {
-        let op = req_str(operation, "op")?;
+        let operation_name = req_str(operation, "op")?;
         let path = req_str(operation, "path")?;
-        if !matches!(op, "add" | "replace" | "remove") {
-            return Err(ApiGwError::BadRequest(format!(
-                "Unsupported patch operation: {op}"
-            )));
-        }
+        let op = match operation_name {
+            "add" => PatchOperation::Add,
+            "replace" => PatchOperation::Replace,
+            "remove" => PatchOperation::Remove,
+            _ => {
+                return Err(ApiGwError::BadRequest(format!(
+                    "Unsupported patch operation: {operation_name}"
+                )))
+            }
+        };
+        let invalid_path = || ApiGwError::BadRequest(format!("Invalid patch path: {path}"));
+        let value = || {
+            operation.get("value").ok_or_else(|| {
+                ApiGwError::BadRequest(format!("value is required for patch {operation_name}"))
+            })
+        };
         if !allowed(path) {
-            return Err(ApiGwError::BadRequest(format!(
-                "Invalid patch path: {path}"
-            )));
+            return Err(invalid_path());
         }
         let segments = patch_segments(path)?;
         let (last, parents) = segments
@@ -114,35 +131,23 @@ where
                     .and_then(|index| items.get_mut(index)),
                 _ => None,
             }
-            .ok_or_else(|| ApiGwError::BadRequest(format!("Invalid patch path: {path}")))?;
+            .ok_or_else(invalid_path)?;
         }
         match parent {
             Value::Object(map) => {
-                if op == "remove" {
-                    if map.remove(last).is_none() {
-                        return Err(ApiGwError::BadRequest(format!(
-                            "Invalid patch path: {path}"
-                        )));
-                    }
+                if op == PatchOperation::Remove {
+                    map.remove(last).ok_or_else(invalid_path)?;
                 } else {
-                    if op == "replace" && !map.contains_key(last) {
-                        return Err(ApiGwError::BadRequest(format!(
-                            "Invalid patch path: {path}"
-                        )));
+                    let current = map.get(last);
+                    if op == PatchOperation::Replace && current.is_none() {
+                        return Err(invalid_path());
                     }
-                    let raw = operation.get("value").ok_or_else(|| {
-                        ApiGwError::BadRequest(format!("value is required for patch {op}"))
-                    })?;
-                    let value = coerced_patch_value(raw, map.get(last))?;
-                    map.insert(last.clone(), value);
+                    map.insert(last.clone(), coerced_patch_value(value()?, current)?);
                 }
             }
             Value::Array(items) => {
-                if last == "-" && op == "add" {
-                    let raw = operation.get("value").ok_or_else(|| {
-                        ApiGwError::BadRequest("value is required for patch add".into())
-                    })?;
-                    items.push(coerced_patch_value(raw, None)?);
+                if last == "-" && op == PatchOperation::Add {
+                    items.push(coerced_patch_value(value()?, None)?);
                     continue;
                 }
                 let index = last
@@ -153,34 +158,24 @@ where
                             .then(|| items.iter().position(|item| item.as_str() == Some(last)))
                             .flatten()
                     })
-                    .ok_or_else(|| ApiGwError::BadRequest(format!("Invalid patch path: {path}")))?;
-                if op == "remove" {
+                    .ok_or_else(invalid_path)?;
+                if op == PatchOperation::Remove {
                     if index >= items.len() {
-                        return Err(ApiGwError::BadRequest(format!(
-                            "Invalid patch path: {path}"
-                        )));
+                        return Err(invalid_path());
                     }
                     items.remove(index);
                 } else {
-                    let raw = operation.get("value").ok_or_else(|| {
-                        ApiGwError::BadRequest(format!("value is required for patch {op}"))
-                    })?;
-                    if op == "add" && index == items.len() {
+                    let raw = value()?;
+                    if op == PatchOperation::Add && index == items.len() {
                         items.push(coerced_patch_value(raw, None)?);
                     } else if index < items.len() {
                         items[index] = coerced_patch_value(raw, items.get(index))?;
                     } else {
-                        return Err(ApiGwError::BadRequest(format!(
-                            "Invalid patch path: {path}"
-                        )));
+                        return Err(invalid_path());
                     }
                 }
             }
-            _ => {
-                return Err(ApiGwError::BadRequest(format!(
-                    "Invalid patch path: {path}"
-                )));
-            }
+            _ => return Err(invalid_path()),
         }
     }
     Ok(())
@@ -884,9 +879,38 @@ fn validate_rest_deployment(api: &Value) -> Result<(), ApiGwError> {
     Ok(())
 }
 
+const STAGE_VARIABLE_VALUE_PUNCTUATION: &[u8] = b"-._~:/?#&=,";
+
+fn validate_deployment_stage_variables(variables: &Value) -> Result<(), ApiGwError> {
+    let variables = variables.as_object().ok_or_else(|| {
+        ApiGwError::BadRequest("variables must be an object with string values".into())
+    })?;
+    for (name, value) in variables {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(ApiGwError::BadRequest("Invalid stage variable name".into()));
+        }
+        let valid_value = value.as_str().is_some_and(|value| {
+            !value.is_empty()
+                && value.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || STAGE_VARIABLE_VALUE_PUNCTUATION.contains(&b)
+                })
+        });
+        if !valid_value {
+            return Err(ApiGwError::BadRequest(
+                "Invalid stage variable value".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_deployment(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
     let r = rest(ctx, api_id).await?;
     validate_rest_deployment(&r.read().await.api)?;
+    let variables = body.get("variables");
+    if let Some(variables) = variables {
+        validate_deployment_stage_variables(variables)?;
+    }
     let id = gen_id();
     let deployment = json!({
         "id": id,
@@ -901,15 +925,20 @@ pub async fn create_deployment(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out
                 .ok_or_else(|| {
                     ApiGwError::BadRequest("stageName must be a non-empty string".into())
                 })?;
-            let stage_description = match body.get("stageDescription") {
+            let mut stage_description = match body.get("stageDescription") {
+                Some(Value::String(text)) => json!({ "description": text }),
+                // CloudFormation dispatches normalized StageDescription properties together.
                 Some(value) if value.is_object() => value.clone(),
                 Some(_) => {
                     return Err(ApiGwError::BadRequest(
-                        "stageDescription must be an object".into(),
+                        "stageDescription must be a string".into(),
                     ))
                 }
                 None => json!({}),
             };
+            if let Some(variables) = variables {
+                stage_description["variables"] = variables.clone();
+            }
             let stage = stage_value(stage_name, &id, &stage_description)?;
             let logging = rest_stage_logging(&stage, ctx.account, ctx.region, api_id, stage_name)?;
             preflight(
@@ -2544,6 +2573,82 @@ pub async fn delete_base_path_mapping(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn create_deployment_publishes_stage_variables_and_validates_before_writes() {
+        let ctx = Ctx {
+            invoke_endpoint: &crate::endpoint::InvokeEndpoint::default(),
+            store: &ApiGwStore::new(),
+            registry: &Weak::new(),
+            region: "us-east-1",
+            account: "000000000000",
+            request_id: "request",
+            waf: None,
+            domains: &crate::domains::DomainBindings::default(),
+        };
+        let (_, api) = create_rest_api(&ctx, &json!({ "name": "deployment-variables" }))
+            .await
+            .unwrap();
+        let api_id = api["id"].as_str().unwrap();
+
+        // https://docs.aws.amazon.com/apigateway/latest/api/API_CreateDeployment.html
+        let variables = json!({ "backend_url": "https://backend.example/v1?a=1&b=2#fragment" });
+        let (status, deployment) = create_deployment(
+            &ctx,
+            api_id,
+            &json!({
+                "stageName": "test",
+                "stageDescription": "Public API stage",
+                "variables": variables,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 201);
+        let (_, stage) = get_stage(&ctx, api_id, "test").await.unwrap();
+        assert_eq!(stage["deploymentId"], deployment["id"]);
+        assert_eq!(stage["description"], "Public API stage");
+        assert_eq!(stage["variables"], variables);
+
+        create_deployment(
+            &ctx,
+            api_id,
+            &json!({
+                "stageName": "cfn",
+                "stageDescription": {
+                    "description": "CloudFormation stage",
+                    "variables": { "environment": "prod" },
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let (_, cfn_stage) = get_stage(&ctx, api_id, "cfn").await.unwrap();
+        assert_eq!(cfn_stage["description"], "CloudFormation stage");
+        assert_eq!(cfn_stage["variables"], json!({ "environment": "prod" }));
+
+        let before = get_deployments(&ctx, api_id).await.unwrap();
+        for variables in [
+            json!([]),
+            json!({ "wrong-name": "valid" }),
+            json!({ "name": "bad value" }),
+            json!({ "name": 123 }),
+            json!({ "name": "" }),
+        ] {
+            let result = create_deployment(
+                &ctx,
+                api_id,
+                &json!({ "stageName": "invalid", "variables": variables }),
+            )
+            .await;
+            assert!(matches!(result, Err(ApiGwError::BadRequest(_))));
+        }
+        assert_eq!(get_deployments(&ctx, api_id).await.unwrap(), before);
+        assert!(matches!(
+            get_stage(&ctx, api_id, "invalid").await,
+            Err(ApiGwError::NotFound(_))
+        ));
+    }
+
     #[test]
     fn stage_replace_initializes_optional_logging_fields() {
         let mut stage = stage_value("stubs", "deployment", &json!({})).unwrap();
@@ -2626,6 +2731,7 @@ mod tests {
         let store = ApiGwStore::new();
         let registry = Weak::new();
         let ctx = Ctx {
+            invoke_endpoint: &crate::endpoint::InvokeEndpoint::default(),
             store: &store,
             registry: &registry,
             region: "us-east-1",
@@ -2676,6 +2782,7 @@ mod tests {
         let store = ApiGwStore::new();
         let registry = Weak::new();
         let ctx = Ctx {
+            invoke_endpoint: &crate::endpoint::InvokeEndpoint::default(),
             store: &store,
             registry: &registry,
             region: "us-east-1",

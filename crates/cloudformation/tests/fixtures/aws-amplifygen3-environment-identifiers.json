@@ -1,0 +1,19 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-amplifygen3-environment.json",
+  "retrievedAt": "2026-12-15",
+  "schemaSha256": "d3f1829f5c91a97dc340e393a9c71616f451dec3b21ba787fb2315f5062b82ed",
+  "typeName": "AWS::AmplifyGen3::Environment",
+  "primaryIdentifier": [
+    "/properties/EnvironmentArn"
+  ],
+  "additionalIdentifiers": [
+    [
+      "/properties/AppName",
+      "/properties/EnvironmentName"
+    ]
+  ],
+  "createOnlyProperties": [
+    "/properties/AppName",
+    "/properties/EnvironmentName"
+  ]
+}

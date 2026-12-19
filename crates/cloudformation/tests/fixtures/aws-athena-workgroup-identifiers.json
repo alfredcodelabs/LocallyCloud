@@ -1,0 +1,6 @@
+{
+  "source": "https://raw.githubusercontent.com/aws-cloudformation/aws-cloudformation-resource-providers-athena/master/workgroup/aws-athena-workgroup.json",
+  "retrievedAt": "2026-12-06",
+  "typeName": "AWS::Athena::WorkGroup",
+  "primaryIdentifier": ["/properties/Name"]
+}

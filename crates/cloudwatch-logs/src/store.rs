@@ -17,7 +17,7 @@ use crate::model::{
     RejectedEventIndexes, ScopeKey, StoredEvent, SubscriptionDeliveryStatus, SubscriptionFilter,
 };
 use crate::protocol::PUT_LOG_EVENTS_MAX_SPAN_MS;
-use crate::subscriptions::deliveries_for_events;
+use crate::subscriptions::{deliveries_for_events, SubscriptionWrite};
 
 fn query_event_owned_bytes(event: &QuerySnapshotEvent) -> usize {
     event
@@ -67,6 +67,7 @@ pub(crate) struct NewQuery {
 
 #[derive(Default)]
 pub(crate) struct StoreState {
+    pub(crate) destinations: BTreeMap<(ScopeKey, String), crate::destinations::LogicalDestination>,
     pub(crate) resource_policies:
         BTreeMap<(ScopeKey, String, String), crate::resource_policies::ResourcePolicy>,
     pub(crate) revision: u64,
@@ -123,7 +124,11 @@ impl LogsStore {
         self.persistence.clone()
     }
 
-    fn commit(&self, state: &mut StoreState, mut changes: Vec<Change>) -> Result<(), LogsError> {
+    pub(crate) fn commit(
+        &self,
+        state: &mut StoreState,
+        mut changes: Vec<Change>,
+    ) -> Result<(), LogsError> {
         if changes.is_empty() {
             return Ok(());
         }
@@ -208,13 +213,16 @@ impl LogsStore {
     }
 
     pub(crate) fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
-        Ok(self
-            .read()
-            .map_err(|_| "log inventory unavailable")?
+        let state = self.read().map_err(|_| "log inventory unavailable")?;
+        Ok(state
             .groups
             .keys()
-            .filter(|k| k.scope.account_id == account)
-            .map(|k| k.scope.region.clone())
+            .map(|key| &key.scope)
+            .chain(state.destinations.keys().map(|(scope, _)| scope))
+            .filter(|scope| scope.account_id == account)
+            .map(|scope| scope.region.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect())
     }
 
@@ -712,20 +720,25 @@ impl LogsStore {
         Ok(())
     }
 
-    pub fn put_subscription_filter(
+    pub(crate) fn put_subscription_filter(
         &self,
         key: &GroupKey,
         mut filter: SubscriptionFilter,
         max_filters: usize,
         max_regex: usize,
+        mode: SubscriptionWrite,
     ) -> Result<(), LogsError> {
         let mut state = self.write()?;
         let group = state.groups.get(key).ok_or_else(|| {
             LogsError::ResourceNotFound(format!("log group '{}' does not exist", key.name))
         })?;
-        if !group.subscription_filters.contains_key(&filter.name)
-            && group.subscription_filters.len() >= max_filters
-        {
+        let existing = group.subscription_filters.get(&filter.name);
+        if existing.is_some() && mode == SubscriptionWrite::CreateOnly {
+            return Err(LogsError::ResourceAlreadyExists(
+                "subscription filter already exists in this log group".into(),
+            ));
+        }
+        if existing.is_none() && group.subscription_filters.len() >= max_filters {
             return Err(LogsError::LimitExceeded(format!(
                 "a log group cannot have more than {max_filters} subscription filters"
             )));
@@ -743,7 +756,7 @@ impl LogsStore {
             ));
         }
         let revision = next_revision(state.revision)?;
-        if let Some(existing) = group.subscription_filters.get(&filter.name) {
+        if let Some(existing) = existing {
             filter.creation_time_ms = existing.creation_time_ms;
         }
         filter.revision = revision;
@@ -1213,7 +1226,8 @@ impl LogsStore {
                     group_key: key.clone(),
                     filter_name: candidate.filter_name,
                     filter_revision: candidate.filter_revision,
-                    function_name: candidate.function_name,
+                    destination: candidate.destination,
+                    random_distribution: candidate.random_distribution,
                     log_stream_name: stream_name.to_owned(),
                     events: candidate.events,
                     status: SubscriptionDeliveryStatus::Pending,
@@ -1787,7 +1801,7 @@ impl LogsStore {
         Ok(())
     }
 
-    fn read(&self) -> Result<std::sync::RwLockReadGuard<'_, StoreState>, LogsError> {
+    pub(crate) fn read(&self) -> Result<std::sync::RwLockReadGuard<'_, StoreState>, LogsError> {
         if self.faulted.load(Ordering::Acquire) {
             return Err(unavailable());
         }
@@ -1798,7 +1812,7 @@ impl LogsStore {
         Ok(guard)
     }
 
-    fn write(&self) -> Result<std::sync::RwLockWriteGuard<'_, StoreState>, LogsError> {
+    pub(crate) fn write(&self) -> Result<std::sync::RwLockWriteGuard<'_, StoreState>, LogsError> {
         if self.faulted.load(Ordering::Acquire) {
             return Err(unavailable());
         }

@@ -17,7 +17,6 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-const QUEUE_LIMIT: usize = 1024;
 type Key = (String, String, String);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -158,6 +157,7 @@ enum Command {
 }
 #[derive(Default)]
 pub(super) struct Trails {
+    config: crate::CloudTrailConfig,
     registry: Weak<ServiceRegistry>,
     initial: Mutex<Option<Store>>,
     sender: OnceLock<mpsc::Sender<Command>>,
@@ -165,22 +165,38 @@ pub(super) struct Trails {
     active: Arc<AtomicBool>,
 }
 impl Trails {
-    pub fn with_state(registry: Weak<ServiceRegistry>, db: Arc<StateDb>) -> Result<Self, String> {
-        Self::with_cipher(
+    pub fn with_state(
+        registry: Weak<ServiceRegistry>,
+        db: Arc<StateDb>,
+        config: crate::CloudTrailConfig,
+    ) -> Result<Self, String> {
+        Self::with_cipher_and_config(
             registry,
             db,
             StateCipher::from_env().map_err(|e| e.to_string())?,
+            config,
         )
     }
+    #[cfg(test)]
     pub(super) fn with_cipher(
         registry: Weak<ServiceRegistry>,
         db: Arc<StateDb>,
         cipher: StateCipher,
     ) -> Result<Self, String> {
+        Self::with_cipher_and_config(registry, db, cipher, crate::CloudTrailConfig::default())
+    }
+
+    fn with_cipher_and_config(
+        registry: Weak<ServiceRegistry>,
+        db: Arc<StateDb>,
+        cipher: StateCipher,
+        config: crate::CloudTrailConfig,
+    ) -> Result<Self, String> {
         let persistence = Arc::new(Persistence::with_cipher(db, cipher)?);
         let trails = persistence.restore()?;
         let active = Arc::new(AtomicBool::new(trails.values().any(|trail| trail.logging)));
         Ok(Self {
+            config,
             registry,
             active,
             initial: Mutex::new(Some(Store {
@@ -198,7 +214,7 @@ impl Trails {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::internal())?;
         let mut initial = self.initial.lock().map_err(|_| Error::internal())?;
         Ok(self.sender.get_or_init(|| {
-            let (sender, receiver) = mpsc::channel(QUEUE_LIMIT);
+            let (sender, receiver) = mpsc::channel(self.config.queue_capacity);
             let store = initial.take().unwrap_or_default();
             let registry = self.registry.clone();
             let overflow = self.overflow.clone();
@@ -227,19 +243,14 @@ impl Trails {
         op: &str,
         resource: &str,
     ) -> Result<(), Error> {
-        locallycloud_core::integration::authorization::authorize_native_read(
+        locallycloud_core::integration::authorization::authorize_native_read_explained(
             &self.registry,
             request,
             "cloudtrail",
             &format!("cloudtrail:{op}"),
             resource,
         )
-        .map_err(|_| {
-            Error::new(
-                "AccessDeniedException",
-                "CloudTrail operation is not authorized",
-            )
-        })
+        .map_err(Error::from)
     }
     pub async fn execute(
         &self,
@@ -1010,5 +1021,27 @@ async fn run_actor(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queue_uses_resolved_capacity_at_first_use() {
+        let file = crate::CloudTrailConfig { queue_capacity: 0 };
+        assert!(file.validate().is_err());
+        let config = file
+            .resolve_with(&|name| {
+                (name == "LOCALLYCLOUD_CLOUDTRAIL_QUEUE_CAPACITY").then(|| "2".into())
+            })
+            .unwrap();
+        let trails = Trails {
+            config,
+            ..Trails::default()
+        };
+        assert!(trails.sender.get().is_none());
+        assert_eq!(trails.sender().unwrap().max_capacity(), 2);
     }
 }

@@ -3,6 +3,8 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
+use crate::model::ScheduleState;
+
 impl EbStore {
     pub fn with_state(state: Arc<StateDb>) -> Result<Self, String> {
         Self::with_state_and_crypto(state, ConnectionCrypto::from_env()?)
@@ -68,7 +70,9 @@ impl EbStore {
             );",
             )
             .map_err(|error| error.to_string())?;
+        let endpoints = crate::global_endpoints::Store::restore(state.clone(), &connection)?;
         let store = Self {
+            endpoints,
             persistence: Some(state),
             connection_crypto: crypto,
             ..Self::default()
@@ -333,7 +337,7 @@ impl EbStore {
         let cursors: Vec<_> = guard
             .schedules
             .values()
-            .filter(|item| item.state == "ENABLED")
+            .filter(|item| item.state == ScheduleState::Enabled)
             .map(|item| {
                 let initial = if item.expression.starts_with("at(") {
                     now - time::Duration::nanoseconds(1)
@@ -612,6 +616,7 @@ impl EbStore {
             .collect()
     }
 
+    #[cfg(test)]
     pub async fn persist_buses(&self, account: &str, region: &str) -> Result<(), String> {
         self.persist_buses_at(account, region, OffsetDateTime::now_utc())
             .await

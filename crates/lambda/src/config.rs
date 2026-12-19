@@ -12,6 +12,10 @@ pub(crate) const DEFAULT_MAX_WARM_TOTAL: usize = 16;
 pub(crate) const DEFAULT_MEMORY_BUDGET_MB: u64 = 4096;
 pub(crate) const DEFAULT_MAX_WARM_PER_KEY: usize = 10;
 pub(crate) const DEFAULT_WARM_IDLE_TIMEOUT_SECS: u64 = 300;
+pub(crate) const DEFAULT_STATE_EVENTS_RETRY_INTERVAL_MS: u64 = 1000;
+const MAX_STATE_EVENTS_RETRY_INTERVAL_MS: u64 = 60_000;
+pub(crate) const DEFAULT_STATE_EVENTS_DELIVERY_TIMEOUT_MS: u64 = 5000;
+const MAX_STATE_EVENTS_DELIVERY_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -20,6 +24,8 @@ pub struct LambdaExecutionConfig {
     pub memory_budget_mb: u64,
     pub max_warm_per_key: usize,
     pub warm_idle_timeout_secs: u64,
+    pub state_events_retry_interval_ms: u64,
+    pub state_events_delivery_timeout_ms: u64,
     #[serde(deserialize_with = "path_override")]
     pub work_dir: Option<PathBuf>,
     #[serde(deserialize_with = "path_override")]
@@ -33,6 +39,8 @@ impl Default for LambdaExecutionConfig {
             memory_budget_mb: DEFAULT_MEMORY_BUDGET_MB,
             max_warm_per_key: DEFAULT_MAX_WARM_PER_KEY,
             warm_idle_timeout_secs: DEFAULT_WARM_IDLE_TIMEOUT_SECS,
+            state_events_retry_interval_ms: DEFAULT_STATE_EVENTS_RETRY_INTERVAL_MS,
+            state_events_delivery_timeout_ms: DEFAULT_STATE_EVENTS_DELIVERY_TIMEOUT_MS,
             work_dir: None,
             runtime_packs_dir: None,
         }
@@ -45,6 +53,8 @@ pub struct ResolvedLambdaExecutionConfig {
     pub memory_budget_mb: u64,
     pub max_warm_per_key: usize,
     pub warm_idle_timeout_secs: u64,
+    pub state_events_retry_interval_ms: u64,
+    pub state_events_delivery_timeout_ms: u64,
     pub work_dir: PathBuf,
     pub runtime_packs_dir: PathBuf,
 }
@@ -56,6 +66,8 @@ impl ResolvedLambdaExecutionConfig {
             memory_budget_mb: self.memory_budget_mb,
             max_warm_per_key: self.max_warm_per_key,
             warm_idle_timeout_secs: self.warm_idle_timeout_secs,
+            state_events_retry_interval_ms: self.state_events_retry_interval_ms,
+            state_events_delivery_timeout_ms: self.state_events_delivery_timeout_ms,
             work_dir: None,
             runtime_packs_dir: None,
         }
@@ -69,6 +81,15 @@ impl ResolvedLambdaExecutionConfig {
 
 impl LambdaExecutionConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if !(1..=MAX_STATE_EVENTS_DELIVERY_TIMEOUT_MS)
+            .contains(&self.state_events_delivery_timeout_ms)
+        {
+            return Err(format!("lambda.state_events_delivery_timeout_ms must be between 1 and {MAX_STATE_EVENTS_DELIVERY_TIMEOUT_MS}"));
+        }
+        if !(1..=MAX_STATE_EVENTS_RETRY_INTERVAL_MS).contains(&self.state_events_retry_interval_ms)
+        {
+            return Err(format!("lambda.state_events_retry_interval_ms must be between 1 and {MAX_STATE_EVENTS_RETRY_INTERVAL_MS}"));
+        }
         if self.max_warm_total > 1024 {
             return Err("lambda.max_warm_total must be between 0 and 1024".into());
         }
@@ -100,6 +121,18 @@ impl LambdaExecutionConfig {
         get: &dyn Fn(&str) -> Option<OsString>,
         current_dir: &Path,
     ) -> Result<ResolvedLambdaExecutionConfig, String> {
+        if let Some(value) = get("LOCALLYCLOUD_LAMBDA_STATE_EVENTS_DELIVERY_TIMEOUT_MS") {
+            self.state_events_delivery_timeout_ms = value
+                .to_str()
+                .and_then(|raw| raw.parse().ok())
+                .ok_or("LOCALLYCLOUD_LAMBDA_STATE_EVENTS_DELIVERY_TIMEOUT_MS must be an integer")?;
+        }
+        if let Some(value) = get("LOCALLYCLOUD_LAMBDA_STATE_EVENTS_RETRY_INTERVAL_MS") {
+            self.state_events_retry_interval_ms =
+                value.to_str().and_then(|raw| raw.parse().ok()).ok_or(
+                    "LOCALLYCLOUD_LAMBDA_STATE_EVENTS_RETRY_INTERVAL_MS must be an integer",
+                )?;
+        }
         if let Some(value) = get("LOCALLYCLOUD_LAMBDA_MAX_WARM_TOTAL") {
             self.max_warm_total = value
                 .to_str()
@@ -182,6 +215,8 @@ impl LambdaExecutionConfig {
             memory_budget_mb: self.memory_budget_mb,
             max_warm_per_key: self.max_warm_per_key,
             warm_idle_timeout_secs: self.warm_idle_timeout_secs,
+            state_events_retry_interval_ms: self.state_events_retry_interval_ms,
+            state_events_delivery_timeout_ms: self.state_events_delivery_timeout_ms,
             work_dir,
             runtime_packs_dir,
         })
@@ -276,6 +311,47 @@ mod tests {
     }
 
     #[test]
+    fn state_event_retry_interval_is_configurable_and_bounded() {
+        for value in [1, 1_000, 60_000] {
+            let config: LambdaExecutionConfig = serde_json::from_value(serde_json::json!({
+                "state_events_retry_interval_ms": value
+            }))
+            .unwrap();
+            assert_eq!(
+                config
+                    .resolve_with(&|_| None, Path::new("/owned"))
+                    .unwrap()
+                    .state_events_retry_interval_ms,
+                value
+            );
+        }
+        for value in ["0", "60001", "-1", "oops", "1.5"] {
+            assert!(LambdaExecutionConfig::default()
+                .resolve_with(
+                    &|key| (key == "LOCALLYCLOUD_LAMBDA_STATE_EVENTS_RETRY_INTERVAL_MS")
+                        .then(|| value.into()),
+                    Path::new("/owned")
+                )
+                .is_err());
+        }
+        let config: LambdaExecutionConfig = serde_json::from_value(serde_json::json!({
+            "state_events_retry_interval_ms": 7
+        }))
+        .unwrap();
+        assert_eq!(
+            config
+                .resolve_with(
+                    &|key| (key == "LOCALLYCLOUD_LAMBDA_STATE_EVENTS_RETRY_INTERVAL_MS")
+                        .then(|| "9".into()),
+                    Path::new("/owned")
+                )
+                .unwrap()
+                .state_events_retry_interval_ms,
+            9
+        );
+    }
+
+    #[test]
     fn rejects_invalid_operational_settings() {
         for document in [
             r#"{"max_warm_total":null}"#,
@@ -285,10 +361,21 @@ mod tests {
             r#"{"typo":1}"#,
             r#"{"work_dir":null}"#,
             r#"{"runtime_packs_dir":null}"#,
+            r#"{"state_events_retry_interval_ms":null}"#,
+            r#"{"state_events_delivery_timeout_ms":null}"#,
         ] {
             assert!(serde_json::from_str::<LambdaExecutionConfig>(document).is_err());
         }
         for (name, value) in [
+            ("LOCALLYCLOUD_LAMBDA_STATE_EVENTS_DELIVERY_TIMEOUT_MS", "0"),
+            (
+                "LOCALLYCLOUD_LAMBDA_STATE_EVENTS_DELIVERY_TIMEOUT_MS",
+                "60001",
+            ),
+            (
+                "LOCALLYCLOUD_LAMBDA_STATE_EVENTS_DELIVERY_TIMEOUT_MS",
+                "oops",
+            ),
             ("LOCALLYCLOUD_LAMBDA_MAX_WARM_TOTAL", "1025"),
             ("LOCALLYCLOUD_COMPUTE_MEMORY_BUDGET_MB", "0"),
             ("LOCALLYCLOUD_LAMBDA_MAX_WARM_PER_KEY", "0"),

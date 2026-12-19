@@ -1,5 +1,10 @@
 use super::*;
 
+const CONFIRMATION_LIFETIME: i64 = 24 * 60 * 60;
+const MAX_CONFIRMATION_FAILURES: u8 = 5;
+const CONFIRMATION_CODE_DIGITS: usize = 6;
+const CONFIRMATION_CODE_RANGE: u32 = 10_u32.pow(CONFIRMATION_CODE_DIGITS as u32);
+
 impl CognitoHandler {
     pub(super) fn authorize_management(
         &self,
@@ -48,7 +53,7 @@ impl CognitoHandler {
             })
             .unwrap_or_else(|| "*".into());
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: RequestIdentity {
                     account_id: request.account_id.clone(),
                     access_key_id,
@@ -60,7 +65,7 @@ impl CognitoHandler {
                 resource,
                 context: BTreeMap::new(),
             })
-            .map_err(|_| CognitoError::AccessDenied)
+            .map_err(CognitoError::from)
     }
 
     fn client_pool(
@@ -160,16 +165,21 @@ impl CognitoHandler {
         if pool.users.contains_key(username) || pool.pending_signups.contains(username) {
             return Err(CognitoError::UsernameExists);
         }
-        let mut delivery = email::Delivery::None;
-        let confirmation = if pool.auto_verify_email {
+        let (confirmation, details, delivery) = if pool.auto_verify_email {
             let email = attributes
                 .get("email")
-                .filter(|v| v.contains('@') && !v.chars().any(char::is_whitespace))
+                .filter(|v| !v.chars().any(char::is_whitespace))
+                .ok_or(CognitoError::InvalidParameter)?;
+            let (local, domain) = email
+                .split_once('@')
                 .ok_or(CognitoError::InvalidParameter)?;
             use rand::Rng;
-            let code = format!("{:06}", rand::rngs::OsRng.gen_range(0..1_000_000u32));
-            let expires = now()? + 86400;
-            delivery = if let Some(settings) = &pool.email {
+            let code = format!(
+                "{:0CONFIRMATION_CODE_DIGITS$}",
+                rand::rngs::OsRng.gen_range(0..CONFIRMATION_CODE_RANGE)
+            );
+            let expires = now()? + CONFIRMATION_LIFETIME;
+            let delivery = if let Some(settings) = &pool.email {
                 email::Delivery::Ses {
                     settings: settings.clone(),
                     source: pool.arn.clone(),
@@ -183,20 +193,17 @@ impl CognitoHandler {
                     message: json!({"AccountId":request.account_id,"Region":request.region,"UserPoolId":pool.id,"ClientId":client_id,"Username":username,"Destination":email,"DeliveryMedium":"EMAIL","ConfirmationCode":code,"ExpiresAt":expires}),
                 }
             };
-            Some(ConfirmationCode {
+            let confirmation = ConfirmationCode {
                 client_id: client_id.into(),
                 hash: PasswordHash::new(&code),
                 expires,
                 failures: 0,
-            })
+            };
+            let details = json!({"AttributeName":"email","DeliveryMedium":"EMAIL","Destination":format!("{}***@{}",local.chars().next().unwrap_or('*'),domain)});
+            (Some(confirmation), Some(details), delivery)
         } else {
-            None
+            (None, None, email::Delivery::None)
         };
-        let details = confirmation.as_ref().map(|_| {
-            let email = attributes.get("email").expect("verified delivery attribute");
-            let (local, domain) = email.split_once('@').expect("validated email");
-            json!({"AttributeName":"email","DeliveryMedium":"EMAIL","Destination":format!("{}***@{}",local.chars().next().unwrap_or('*'),domain)})
-        });
         let sub = Uuid::new_v4().to_string();
         let user = User {
             username: username.to_owned(),
@@ -284,10 +291,10 @@ impl CognitoHandler {
         if confirmation.expires <= now()? {
             return Err(CognitoError::ExpiredCode);
         }
-        if confirmation.failures >= 5 {
+        if confirmation.failures >= MAX_CONFIRMATION_FAILURES {
             return Err(CognitoError::TooManyFailedAttempts);
         }
-        if code.len() != 6
+        if code.len() != CONFIRMATION_CODE_DIGITS
             || !code.bytes().all(|v| v.is_ascii_digit())
             || !confirmation.hash.verify(code)
         {

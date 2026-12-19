@@ -23,6 +23,7 @@ use locallycloud_core::registry::ServiceRegistry;
 
 use crate::auth::policy_allows;
 use crate::error::ApiGwError;
+use crate::execute::DEFAULT_AUTHORIZER_TTL_SECONDS;
 use crate::integration_timeout;
 use crate::proxy_event::percent_decode;
 use crate::store::{ApiGwStore, ApiV2DeploymentSnapshot};
@@ -339,6 +340,7 @@ async fn run_connection(mut socket: WebSocket, runtime: WebSocketRuntime, connec
         sender,
     );
 
+    let send_timeout = Duration::from_millis(runtime.store.config.websocket_send_timeout_ms as u64);
     loop {
         tokio::select! {
             incoming = socket.recv() => {
@@ -357,7 +359,7 @@ async fn run_connection(mut socket: WebSocket, runtime: WebSocketRuntime, connec
                     }
                     Some(Ok(Message::Ping(bytes))) => {
                         if !matches!(
-                            timeout(Duration::from_secs(1), socket.send(Message::Pong(bytes))).await,
+                            timeout(send_timeout, socket.send(Message::Pong(bytes))).await,
                             Ok(Ok(()))
                         ) {
                             break;
@@ -369,11 +371,11 @@ async fn run_connection(mut socket: WebSocket, runtime: WebSocketRuntime, connec
             }
             payload = outbound.recv() => {
                 let Some(payload) = payload else {
-                    let _ = timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+                    let _ = timeout(send_timeout, socket.send(Message::Close(None))).await;
                     break;
                 };
                 if !matches!(
-                    timeout(Duration::from_secs(1), socket.send(Message::Binary(payload.into()))).await,
+                    timeout(send_timeout, socket.send(Message::Binary(payload.into()))).await,
                     Ok(Ok(()))
                 ) {
                     break;
@@ -512,7 +514,7 @@ async fn authorize_connect(
     let ttl = authorizer
         .get("authorizerResultTtlInSeconds")
         .and_then(Value::as_u64)
-        .unwrap_or(300);
+        .unwrap_or(DEFAULT_AUTHORIZER_TTL_SECONDS);
     let cache_key = format!(
         "ws:{authorizer_id}:{route_arn}:{}",
         identities.join("\u{1f}")

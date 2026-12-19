@@ -5,16 +5,22 @@
 //! additionally serializes ordered `CancellationReasons`.
 
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::observability::log_service_error;
 use locallycloud_core::registry::AwsProtocol;
 
 const TYPE_PREFIX: &str = "com.amazonaws.dynamodb.v20120810#";
+pub(crate) const DELETION_PROTECTED_MESSAGE: &str = "Resource cannot be deleted as it is currently protected against deletion. Disable deletion protection first.";
 
 /// A DynamoDB API error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DdbError {
     #[error("{0}")]
     AccessDenied(String),
+    #[error("{0}")]
+    UnsupportedOperation(String),
+    #[error("{0}")]
+    PolicyNotFound(String),
     #[error("{0}")]
     ResourceNotFound(String),
     #[error("{0}")]
@@ -72,9 +78,19 @@ impl CancellationReason {
 }
 
 impl DdbError {
+    /// IAM refused `dynamodb:<action>`; delegated callers carry no AWS explanation.
+    pub(crate) fn denied(action: &str, refusal: Refusal) -> Self {
+        DdbError::AccessDenied(refusal.denial.map_or_else(
+            || format!("User is not authorized to perform: dynamodb:{action}"),
+            |denial| denial.message(),
+        ))
+    }
+
     fn exception(&self) -> &'static str {
         match self {
             DdbError::AccessDenied(_) => "AccessDeniedException",
+            DdbError::UnsupportedOperation(_) => "UnsupportedOperation",
+            DdbError::PolicyNotFound(_) => "PolicyNotFoundException",
             DdbError::ResourceNotFound(_) => "ResourceNotFoundException",
             DdbError::ResourceInUse(_) => "ResourceInUseException",
             DdbError::ConditionalCheckFailed(_) => "ConditionalCheckFailedException",
@@ -96,7 +112,9 @@ impl DdbError {
 
     pub fn http_status(&self) -> u16 {
         match self {
-            DdbError::ResourceNotFound(_)
+            DdbError::UnsupportedOperation(_)
+            | DdbError::PolicyNotFound(_)
+            | DdbError::ResourceNotFound(_)
             | DdbError::AccessDenied(_)
             | DdbError::ResourceInUse(_)
             | DdbError::ConditionalCheckFailed(_)
@@ -130,7 +148,9 @@ impl DdbError {
             DdbError::TransactionConflict(_) => "TransactionConflict",
             DdbError::IdempotentParameterMismatch(_) => "IdempotentParameterMismatch",
             DdbError::Internal(_) => "InternalServerError",
-            DdbError::ResourceInUse(_)
+            DdbError::UnsupportedOperation(_)
+            | DdbError::PolicyNotFound(_)
+            | DdbError::ResourceInUse(_)
             | DdbError::Validation(_)
             | DdbError::ExpiredIterator(_)
             | DdbError::LimitExceeded(_)

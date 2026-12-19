@@ -33,6 +33,9 @@ use crate::store::{
 const MAX_BATCH: usize = 10;
 const MAX_BATCH_PAYLOAD: usize = DEFAULT_MAX_MESSAGE_SIZE as usize;
 const MAX_TAGS: usize = 50;
+const MAX_REDRIVE_RECEIVE_COUNT: u32 = 1000;
+const MAX_REDRIVE_SOURCE_QUEUES: usize = 10;
+const MAX_MOVE_MESSAGES_PER_SECOND: i64 = 500;
 const RECEIVE_ATTEMPT_WINDOW: Duration = Duration::from_secs(300);
 
 pub struct Ctx<'a> {
@@ -407,32 +410,39 @@ fn parse_redrive_policy_raw(raw: &str) -> Result<(QueueArn, u32), SqsError> {
             Value::Number(value) => value.as_u64().and_then(|v| u32::try_from(v).ok()),
             _ => None,
         })
-        .filter(|value| *value >= 1 && *value <= 1_000)
+        .filter(|value| (1..=MAX_REDRIVE_RECEIVE_COUNT).contains(value))
         .ok_or_else(|| {
-            SqsError::InvalidAttributeValue(
-                "RedrivePolicy.maxReceiveCount must be between 1 and 1000".into(),
-            )
+            SqsError::InvalidAttributeValue(format!(
+                "RedrivePolicy.maxReceiveCount must be between 1 and {MAX_REDRIVE_RECEIVE_COUNT}"
+            ))
         })?;
     Ok((arn, max))
 }
 
-fn parse_redrive_allow_policy(raw: &str) -> Result<(String, Vec<QueueArn>), SqsError> {
+#[derive(PartialEq, Eq)]
+enum RedrivePermission {
+    AllowAll,
+    DenyAll,
+    ByQueue,
+}
+
+fn parse_redrive_allow_policy(raw: &str) -> Result<(RedrivePermission, Vec<QueueArn>), SqsError> {
     let parsed: Value = serde_json::from_str(raw).map_err(|_| {
         SqsError::InvalidAttributeValue("RedriveAllowPolicy must be valid JSON".into())
     })?;
     let object = parsed.as_object().ok_or_else(|| {
         SqsError::InvalidAttributeValue("RedriveAllowPolicy must be a JSON object".into())
     })?;
-    let permission = object
-        .get("redrivePermission")
-        .and_then(Value::as_str)
-        .filter(|value| matches!(*value, "allowAll" | "denyAll" | "byQueue"))
-        .ok_or_else(|| {
-            SqsError::InvalidAttributeValue(
+    let permission = match object.get("redrivePermission").and_then(Value::as_str) {
+        Some("allowAll") => RedrivePermission::AllowAll,
+        Some("denyAll") => RedrivePermission::DenyAll,
+        Some("byQueue") => RedrivePermission::ByQueue,
+        _ => {
+            return Err(SqsError::InvalidAttributeValue(
                 "RedriveAllowPolicy.redrivePermission is invalid".into(),
-            )
-        })?
-        .to_string();
+            ))
+        }
+    };
     let sources = match object.get("sourceQueueArns") {
         Some(Value::Array(values)) => values
             .iter()
@@ -451,12 +461,14 @@ fn parse_redrive_allow_policy(raw: &str) -> Result<(String, Vec<QueueArn>), SqsE
         }
         None => Vec::new(),
     };
-    if permission == "byQueue" && (sources.is_empty() || sources.len() > 10) {
-        return Err(SqsError::InvalidAttributeValue(
-            "byQueue requires between 1 and 10 sourceQueueArns".into(),
-        ));
+    if permission == RedrivePermission::ByQueue
+        && !(1..=MAX_REDRIVE_SOURCE_QUEUES).contains(&sources.len())
+    {
+        return Err(SqsError::InvalidAttributeValue(format!(
+            "byQueue requires between 1 and {MAX_REDRIVE_SOURCE_QUEUES} sourceQueueArns"
+        )));
     }
-    if permission != "byQueue" && !sources.is_empty() {
+    if permission != RedrivePermission::ByQueue && !sources.is_empty() {
         return Err(SqsError::InvalidAttributeValue(
             "sourceQueueArns is only valid with byQueue".into(),
         ));
@@ -469,11 +481,10 @@ fn redrive_allowed(source: &QueueArn, dlq_state: &QueueState) -> Result<bool, Sq
         return Ok(true);
     };
     let (permission, sources) = parse_redrive_allow_policy(raw)?;
-    Ok(match permission.as_str() {
-        "allowAll" => true,
-        "denyAll" => false,
-        "byQueue" => sources.iter().any(|arn| arn == source),
-        _ => false,
+    Ok(match permission {
+        RedrivePermission::AllowAll => true,
+        RedrivePermission::DenyAll => false,
+        RedrivePermission::ByQueue => sources.contains(source),
     })
 }
 
@@ -1234,13 +1245,8 @@ fn queue_key_id(state: &QueueState) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
-const KMS_WAIT_LIMIT: Duration = Duration::from_secs(2);
-
 /// Operation name logged by the background message-move task.
 const MOVE_TASK_OPERATION: &str = "MoveMessages";
-/// Backoff of a message-move task while the destination is temporarily unavailable.
-const MOVE_RETRY_INITIAL: Duration = Duration::from_millis(100);
-const MOVE_RETRY_MAXIMUM: Duration = Duration::from_secs(2);
 
 fn kms_context(arn: &str) -> BTreeMap<String, String> {
     BTreeMap::from([("aws:sqs:queuearn".into(), arn.into())])
@@ -1261,7 +1267,7 @@ async fn kms_call(
             action,
             key_id,
             &kms_context(arn),
-            KMS_WAIT_LIMIT,
+            ctx.store.runtime.kms_timeout(),
         )
         .await
         .map_err(move_kms_failure)
@@ -1316,7 +1322,7 @@ async fn encrypt_body_classified(
                 number_of_bytes: 32,
                 encryption_context: kms_context(arn),
             },
-            KMS_WAIT_LIMIT,
+            ctx.store.runtime.kms_timeout(),
         )
         .await
         .map_err(move_kms_failure)?;
@@ -1358,7 +1364,7 @@ async fn decrypt_body_classified(
                 ciphertext: SensitiveBytes::new(encrypted.encrypted_data_key.clone()),
                 encryption_context: kms_context(arn),
             },
-            KMS_WAIT_LIMIT,
+            ctx.store.runtime.kms_timeout(),
         )
         .await
         .map_err(move_kms_failure)?;
@@ -2688,7 +2694,13 @@ pub async fn start_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value, 
             "SourceArn must be in the request region and account".into(),
         ));
     }
-    let rate = bounded_i64(v, "MaxNumberOfMessagesPerSecond", 500, 1, 500)? as u64;
+    let rate = bounded_i64(
+        v,
+        "MaxNumberOfMessagesPerSecond",
+        MAX_MOVE_MESSAGES_PER_SECOND,
+        1,
+        MAX_MOVE_MESSAGES_PER_SECOND,
+    )? as u64;
     let lifecycle = Arc::new(ctx.store.lifecycle_read().await);
     let source = ctx.store.get(&source_key).ok_or_else(|| {
         SqsError::ResourceNotFound(format!("source queue {source_arn} does not exist"))
@@ -2802,7 +2814,7 @@ pub async fn start_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value, 
                 trace_header: None,
             };
             let interval = Duration::from_secs_f64(1.0 / rate as f64);
-            let mut retry_delay = MOVE_RETRY_INITIAL;
+            let mut retry_delay = worker_ctx.store.runtime.move_retry_initial();
             loop {
                 if store.move_task_status(&task_handle).as_deref() != Some("RUNNING") {
                     return;
@@ -2810,7 +2822,7 @@ pub async fn start_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value, 
                 match move_one_message(&worker_ctx, lifecycle.clone(), &source, &destination).await
                 {
                     MoveOneResult::Moved => {
-                        retry_delay = MOVE_RETRY_INITIAL;
+                        retry_delay = worker_ctx.store.runtime.move_retry_initial();
                         match store.record_message_moved(&task_handle).await {
                             Ok(true) => {}
                             Ok(false) => return,
@@ -2823,7 +2835,9 @@ pub async fn start_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value, 
                     }
                     MoveOneResult::Retryable => {
                         tokio::time::sleep(retry_delay).await;
-                        retry_delay = retry_delay.saturating_mul(2).min(MOVE_RETRY_MAXIMUM);
+                        retry_delay = retry_delay
+                            .saturating_mul(2)
+                            .min(worker_ctx.store.runtime.move_retry_max());
                     }
                     MoveOneResult::Blocked => {
                         if let Err(error) = store.finish_move_task(&task_handle, "FAILED").await {
@@ -2832,7 +2846,10 @@ pub async fn start_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value, 
                         return;
                     }
                     MoveOneResult::Waiting => {
-                        tokio::time::sleep(interval.max(MOVE_RETRY_INITIAL)).await;
+                        tokio::time::sleep(
+                            interval.max(worker_ctx.store.runtime.move_retry_initial()),
+                        )
+                        .await;
                     }
                     MoveOneResult::Empty => {
                         if let Err(error) = store.finish_move_task(&task_handle, "COMPLETED").await

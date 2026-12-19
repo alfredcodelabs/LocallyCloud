@@ -31,5 +31,6 @@ mod property_tests;
 pub use config::ApiGatewayConfig;
 pub use service::{
     register, register_with_acm, register_with_config, register_with_state,
-    register_with_state_and_config, register_with_state_and_network,
+    register_with_state_and_config, register_with_state_and_endpoint,
+    register_with_state_and_network,
 };

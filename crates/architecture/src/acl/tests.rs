@@ -73,7 +73,7 @@ impl FakeAws {
                  </member></Parameters></member></Stacks>",
                 self.stack_id
             ),
-            "DescribeStackResources" => {
+            "ListStackResources" => {
                 let members: String = self
                     .resources
                     .iter()
@@ -87,7 +87,7 @@ impl FakeAws {
                         )
                     })
                     .collect();
-                format!("<StackResources>{members}</StackResources>")
+                format!("<StackResourceSummaries>{members}</StackResourceSummaries>")
             }
             "GetTemplate" => format!(
                 "<TemplateBody>{}</TemplateBody>",
@@ -704,4 +704,44 @@ async fn catch_send_message_is_a_dead_letter_target_with_deployed_evidence() {
             assert!(!model.to_string().contains("must-not-export-error-payload"));
         }
     }
+}
+
+fn resource_page(id: &str, token: &str) -> Option<Reply> {
+    let member = if id.is_empty() {
+        String::new()
+    } else {
+        format!("<member><LogicalResourceId>{id}</LogicalResourceId><PhysicalResourceId>id-{id}</PhysicalResourceId><ResourceType>AWS::SQS::Queue</ResourceType><ResourceStatus>CREATE_COMPLETE</ResourceStatus></member>")
+    };
+    Some(Ok((200, format!("<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries>{member}</StackResourceSummaries>{token}</ListStackResourcesResult></ListStackResourcesResponse>"))))
+}
+
+#[tokio::test]
+async fn inventory_follows_next_token_and_includes_later_resources() {
+    let fake = FakeAws::new(json!({}), &[]).with(|seen| {
+        if seen.op != "ListStackResources" {
+            return None;
+        }
+        if let Some(token) = seen.json.get("NextToken") {
+            assert_eq!(token, "page2");
+            return resource_page("Second", "");
+        }
+        resource_page("First", "<NextToken>page2</NextToken>")
+    });
+    let model = topology(&fake).await.unwrap();
+    assert_eq!(node(&model, "First")["status"], "CREATE_COMPLETE");
+    assert_eq!(node(&model, "Second")["physicalId"], "id-Second");
+}
+
+#[tokio::test]
+async fn inventory_rejects_repeated_tokens_instead_of_returning_a_partial_stack() {
+    let fake = FakeAws::new(json!({}), &[]).with(|seen| {
+        if seen.op != "ListStackResources" {
+            return None;
+        }
+        resource_page("", "<NextToken>again</NextToken>")
+    });
+    assert!(matches!(
+        topology(&fake).await,
+        Err(TopologyError::Unprocessable(_))
+    ));
 }

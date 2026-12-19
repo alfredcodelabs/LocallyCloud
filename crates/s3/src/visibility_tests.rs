@@ -262,3 +262,92 @@ async fn sqlite_busy_failure_recovers_only_committed_state_and_failed_restore_st
         404
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnected_mrap_control_keeps_namespace_admission_until_commit() {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-state");
+    tokio::fs::create_dir_all(&base).await.unwrap();
+    let (root, state, handler) = tokio::task::spawn_blocking(move || {
+        let root = tempfile::tempdir_in(base).unwrap();
+        let state = Arc::new(StateDb::open(root.path().join("private/state.sqlite3")).unwrap());
+        let handler = Arc::new(
+            S3Handler::with_storage_keys(
+                Weak::new(),
+                state.clone(),
+                crate::encryption::StorageKeys::ephemeral().unwrap(),
+            )
+            .unwrap(),
+        );
+        (root, state, handler)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        handler
+            .handle(request(Method::PUT, "/mrap-member", ""))
+            .await
+            .status(),
+        200
+    );
+    let database = state.clone();
+    let (held, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let mut connection = database.connection().unwrap();
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        held.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        transaction.rollback().unwrap();
+    });
+    ready.await.unwrap();
+    let control_handler = handler.clone();
+    let control = tokio::spawn(async move {
+        let mut req=request(Method::POST,"/v20180820/async-requests/mrap/create","<CreateMultiRegionAccessPointRequest><ClientToken>cancel-test</ClientToken><Details><Name>cancel-point</Name><Regions><Region><Bucket>mrap-member</Bucket></Region></Regions></Details></CreateMultiRegionAccessPointRequest>");
+        req.headers
+            .insert("x-amz-account-id", "000000000000".parse().unwrap());
+        control_handler.handle(req).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if handler.namespace_gate.try_read().is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    control.abort();
+    let _ = control.await;
+    let namespace = handler.namespace_gate.clone();
+    let mut admitted = tokio::spawn(async move { namespace.write_owned().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut admitted)
+            .await
+            .is_err(),
+        "Disconnected request released namespace before its durable commit"
+    );
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    let guard = tokio::time::timeout(Duration::from_secs(5), admitted)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(guard);
+    let mut req = request(Method::GET, "/v20180820/mrap/instances/cancel-point", "");
+    req.headers
+        .insert("x-amz-account-id", "000000000000".parse().unwrap());
+    assert_eq!(handler.handle(req).await.status(), 200);
+    assert_eq!(
+        handler
+            .handle(request(Method::DELETE, "/mrap-member", ""))
+            .await
+            .status(),
+        400
+    );
+    drop(handler);
+    drop(state);
+    drop(root);
+}

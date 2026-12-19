@@ -46,6 +46,7 @@ impl Drop for SecretString {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum ParameterValue {
     Plain(SecretString),
+    StringList(SecretString),
     Encrypted {
         ciphertext: Vec<u8>,
         key_arn: String,
@@ -57,30 +58,74 @@ impl ParameterValue {
     pub(crate) fn parameter_type(&self) -> &'static str {
         match self {
             Self::Plain(_) => "String",
+            Self::StringList(_) => "StringList",
             Self::Encrypted { .. } => "SecureString",
         }
     }
 
     pub(crate) fn key_id(&self) -> Option<&str> {
         match self {
-            Self::Plain(_) => None,
+            Self::Plain(_) | Self::StringList(_) => None,
             Self::Encrypted { key_id, .. } => Some(key_id),
         }
     }
 }
 
+pub(crate) const RESOURCE_POLICY_BYTES: usize = 1024;
+// Native safety ceiling, not an AWS resource-policy quota. Includes opaque IDs and hashes.
+pub(crate) const MAX_NATIVE_RESOURCE_POLICY_BYTES: usize = 64 * 1024;
+pub(crate) const STANDARD_PARAMETER_BYTES: usize = 4 * 1024;
+pub(crate) const ADVANCED_PARAMETER_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ParameterTier {
+    #[default]
+    Standard,
+    Advanced,
+}
+
+impl ParameterTier {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Advanced => "Advanced",
+        }
+    }
+    pub(crate) fn value_limit(self) -> usize {
+        match self {
+            Self::Standard => STANDARD_PARAMETER_BYTES,
+            Self::Advanced => ADVANCED_PARAMETER_BYTES,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct ResourcePolicy {
+    pub(crate) policy_id: String,
+    pub(crate) policy_hash: String,
+    pub(crate) policy: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ParameterRecord {
+    #[serde(default)]
+    pub(crate) generation: String,
     pub(crate) name: String,
     pub(crate) description: Option<String>,
     pub(crate) value: ParameterValue,
     pub(crate) version: u64,
     pub(crate) last_modified_date: f64,
     pub(crate) tags: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) tier: ParameterTier,
+    #[serde(default)]
+    pub(crate) resource_policies: std::collections::BTreeMap<String, ResourcePolicy>,
 }
 
 pub(crate) enum ParameterValueSnapshot {
     Plain(String),
+    StringList(String),
     Encrypted {
         ciphertext: Vec<u8>,
         key_arn: String,
@@ -88,6 +133,10 @@ pub(crate) enum ParameterValueSnapshot {
 }
 
 pub(crate) struct ParameterSnapshot {
+    pub(crate) generation: String,
+    pub(crate) tier: ParameterTier,
+    pub(crate) resource_policies: Vec<ResourcePolicy>,
+    pub(crate) tags: std::collections::BTreeMap<String, String>,
     pub(crate) name: String,
     pub(crate) value: ParameterValueSnapshot,
     pub(crate) version: u64,
@@ -95,6 +144,8 @@ pub(crate) struct ParameterSnapshot {
 }
 
 pub(crate) struct ParameterMetadataSnapshot {
+    pub(crate) generation: String,
+    pub(crate) tier: ParameterTier,
     pub(crate) name: String,
     pub(crate) description: Option<String>,
     pub(crate) parameter_type: &'static str,

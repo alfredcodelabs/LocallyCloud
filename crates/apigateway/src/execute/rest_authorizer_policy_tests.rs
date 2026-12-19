@@ -41,7 +41,7 @@ fn rest_authorizer_and_resource_policies_follow_table_a() {
             assert_eq!(context["principalId"], "subject");
             assert_eq!(context["team"], "core");
         } else {
-            assert_eq!(result.unwrap_err(), 403);
+            assert_eq!(result.unwrap_err().status(), 403);
         }
     }
 }
@@ -79,7 +79,8 @@ fn resource_allow_does_not_rescue_malformed_or_unsupported_authorizer_responses(
                 ROUTE,
                 ResourcePolicyDecision::Allow
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .status(),
             500
         );
     }
@@ -105,10 +106,79 @@ fn cached_authorizer_policy_is_recombined_with_the_current_resource_decision() {
         ResourcePolicyDecision::ImplicitDeny,
     ] {
         assert_eq!(
-            interpret_authorizer(ApiKind::Rest, &json!({}), &cached, ROUTE, resource).unwrap_err(),
+            interpret_authorizer(ApiKind::Rest, &json!({}), &cached, ROUTE, resource)
+                .unwrap_err()
+                .status(),
             403
         );
     }
+}
+
+#[tokio::test]
+async fn explicit_rest_authorizer_deny_uses_the_observed_aws_wire_response() {
+    // https://repost.aws/knowledge-center/api-gateway-troubleshoot-403-forbidden
+    // https://loige.co/debugging-custom-apigateway-authorizers/
+    let error = interpret_authorizer(
+        ApiKind::Rest,
+        &json!({}),
+        &response(ResourcePolicyDecision::ExplicitDeny),
+        ROUTE,
+        ResourcePolicyDecision::ImplicitDeny,
+    )
+    .unwrap_err();
+    let default = render_rest_error(&BTreeMap::new(), error.rest_response());
+    assert_eq!(default.status(), 403);
+    assert_eq!(
+        default.headers()["x-amzn-errortype"],
+        "AccessDeniedException"
+    );
+    let body = axum::body::to_bytes(default.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        body.as_ref(),
+        br#"{"Message":"User is not authorized to access this resource with an explicit deny"}"#
+    );
+
+    let responses = BTreeMap::from([(
+        "ACCESS_DENIED".into(),
+        json!({
+            "responseTemplates": {"application/json": "{\"reason\":$context.error.messageString}"},
+            "responseParameters": {"gatewayresponse.header.X-Amzn-ErrorType": "'CustomDeny'"},
+        }),
+    )]);
+    let custom = render_rest_error(&responses, error.rest_response());
+    assert_eq!(custom.status(), 403);
+    let errors: Vec<_> = custom
+        .headers()
+        .get_all("x-amzn-errortype")
+        .iter()
+        .collect();
+    assert_eq!(errors, [&http::HeaderValue::from_static("CustomDeny")]);
+    let body = axum::body::to_bytes(custom.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        body.as_ref(),
+        br#"{"reason":"User is not authorized to access this resource with an explicit deny"}"#
+    );
+}
+
+#[tokio::test]
+async fn rest_authorizer_unauthorized_uses_the_observed_aws_error_type() {
+    let response = render_rest_error(
+        &BTreeMap::new(),
+        AuthorizerFailure::Unauthorized.rest_response(),
+    );
+    assert_eq!(response.status(), 401);
+    assert_eq!(
+        response.headers()["x-amzn-errortype"],
+        "UnauthorizedException"
+    );
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), br#"{"message":"Unauthorized"}"#);
 }
 
 #[test]
@@ -132,7 +202,8 @@ fn rest_singleton_policies_work_without_changing_http_or_websocket_policy_shape(
             ROUTE,
             ResourcePolicyDecision::Allow
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
     assert_eq!(
@@ -143,7 +214,8 @@ fn rest_singleton_policies_work_without_changing_http_or_websocket_policy_shape(
             ROUTE,
             ResourcePolicyDecision::Allow
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
     assert!(interpret_authorizer(
@@ -162,7 +234,8 @@ fn rest_singleton_policies_work_without_changing_http_or_websocket_policy_shape(
             ROUTE,
             ResourcePolicyDecision::Allow
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
 }
@@ -178,7 +251,8 @@ fn resource_allow_cannot_override_authorizer_deny_with_question_mark_wildcards()
             ROUTE,
             ResourcePolicyDecision::Allow
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
     let allow = json!({"principalId":"subject","policyDocument":{"Statement":[{"Effect":"Allow","Action":"EXECUTE-API:INVOKE","Resource":ROUTE}]}});
@@ -198,7 +272,8 @@ fn resource_allow_cannot_override_authorizer_deny_with_question_mark_wildcards()
             &ROUTE.replace("items", "ITEMS"),
             ResourcePolicyDecision::ImplicitDeny
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .status(),
         403
     );
 }
@@ -217,7 +292,10 @@ fn lambda_unauthorized_errors_are_distinct_from_authorizer_failures() {
                 function_error: true,
                 body: Bytes::from(json!({"errorType":"Error","errorMessage":message}).to_string()),
             };
-            assert_eq!(authorizer_result(kind, &output).unwrap_err(), expected);
+            assert_eq!(
+                authorizer_result(kind, &output).unwrap_err().status(),
+                expected
+            );
         }
     }
     let output = LambdaOutput {
@@ -226,6 +304,11 @@ fn lambda_unauthorized_errors_are_distinct_from_authorizer_failures() {
         function_error: false,
         body: Bytes::from_static(br#"{"errorMessage":"Unauthorized"}"#),
     };
-    assert_eq!(authorizer_result(ApiKind::Http, &output).unwrap_err(), 401);
+    assert_eq!(
+        authorizer_result(ApiKind::Http, &output)
+            .unwrap_err()
+            .status(),
+        401
+    );
     assert!(authorizer_result(ApiKind::Rest, &output).is_ok());
 }

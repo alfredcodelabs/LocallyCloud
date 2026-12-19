@@ -4,6 +4,7 @@ use locallycloud_core::{
     router,
 };
 
+mod amplify_dashboard;
 mod dashboard_context;
 pub mod server;
 mod status;

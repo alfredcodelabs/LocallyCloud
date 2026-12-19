@@ -30,10 +30,44 @@ struct Recorded {
     source: String,
     principal: String,
     status: u16,
+    event: Value,
+    request_account: String,
 }
 struct RecordLambda {
     inner: Arc<dyn NativeHandler>,
     records: Arc<Mutex<Vec<Recorded>>>,
+}
+
+/// Emulate the runtime result after the real Lambda boundary authorizes the call.
+struct AuthorizerResult {
+    inner: Arc<dyn NativeHandler>,
+    source: String,
+    result: Result<Value, Value>,
+}
+#[async_trait::async_trait]
+impl NativeHandler for AuthorizerResult {
+    async fn handle(&self, request: ServiceRequest) -> Response {
+        let authorizer = request
+            .headers
+            .get("x-locallycloud-source-arn")
+            .and_then(|value| value.to_str().ok())
+            == Some(self.source.as_str());
+        let response = self.inner.handle(request).await;
+        if authorizer && response.status().as_u16() == 501 {
+            let response = Response::builder().status(200);
+            let (response, payload) = match &self.result {
+                Ok(payload) => (response, payload),
+                Err(payload) => (
+                    response.header("x-amz-function-error", "Unhandled"),
+                    payload,
+                ),
+            };
+            return response
+                .body(axum::body::Body::from(payload.to_string()))
+                .unwrap();
+        }
+        response
+    }
 }
 #[async_trait::async_trait]
 impl NativeHandler for RecordLambda {
@@ -50,11 +84,15 @@ impl NativeHandler for RecordLambda {
             .to_str()
             .unwrap()
             .to_owned();
+        let event = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        let request_account = request.account_id.clone();
         let response = self.inner.handle(request).await;
         self.records.lock().unwrap().push(Recorded {
             source,
             principal,
             status: response.status().as_u16(),
+            event,
+            request_account,
         });
         response
     }
@@ -115,6 +153,14 @@ async fn role_assignment_keeps_verified_transport_for_pass_role_conditions() {
     }
 }
 fn request(method: Method, path: &str, body: Value) -> ServiceRequest {
+    request_as(ACCOUNT, KEY, method, path, body)
+}
+fn request_as(account: &str, key: &str, method: Method, path: &str, body: Value) -> ServiceRequest {
+    let service = if path.starts_with("/2015-03-31/functions") {
+        "lambda"
+    } else {
+        "apigateway"
+    };
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-locallycloud-verified-external-sigv4",
@@ -122,7 +168,7 @@ fn request(method: Method, path: &str, body: Value) -> ServiceRequest {
     );
     headers.insert(
         http::header::AUTHORIZATION,
-        format!("AWS4-HMAC-SHA256 Credential={KEY}/20261116/us-east-1/apigateway/aws4_request")
+        format!("AWS4-HMAC-SHA256 Credential={key}/20261116/us-east-1/{service}/aws4_request")
             .parse()
             .unwrap(),
     );
@@ -132,7 +178,7 @@ fn request(method: Method, path: &str, body: Value) -> ServiceRequest {
         headers,
         body: Bytes::from(body.to_string()),
         region: "us-east-1".into(),
-        account_id: ACCOUNT.into(),
+        account_id: account.into(),
         request_id: "strict-integration".into(),
     }
 }
@@ -242,6 +288,14 @@ impl Fixture {
         }
     }
     async fn api(&self, rest: bool, credentials: Option<&str>) -> String {
+        self.api_for_function(rest, credentials, FUNCTION).await
+    }
+    async fn api_for_function(
+        &self,
+        rest: bool,
+        credentials: Option<&str>,
+        function: &str,
+    ) -> String {
         if rest {
             let api = ok(
                 &self.gateway,
@@ -267,7 +321,7 @@ impl Fixture {
                 json!({"authorizationType":"NONE"}),
             )
             .await;
-            ok(&self.gateway, Method::PUT, &format!("{method}/integration"), json!({"type":"AWS_PROXY","httpMethod":"POST","uri":format!("arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/{FUNCTION}/invocations"),"credentials":credentials})).await;
+            ok(&self.gateway, Method::PUT, &format!("{method}/integration"), json!({"type":"AWS_PROXY","httpMethod":"POST","uri":format!("arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/{function}/invocations"),"credentials":credentials})).await;
             ok(
                 &self.gateway,
                 Method::POST,
@@ -285,7 +339,7 @@ impl Fixture {
             )
             .await;
             let id = api["apiId"].as_str().unwrap();
-            let mut integration = json!({"integrationType":"AWS_PROXY","integrationUri":FUNCTION,"payloadFormatVersion":"2.0"});
+            let mut integration = json!({"integrationType":"AWS_PROXY","integrationUri":function,"payloadFormatVersion":"2.0"});
             if let Some(credentials) = credentials {
                 integration["credentialsArn"] = json!(credentials);
             }
@@ -332,6 +386,57 @@ impl Fixture {
         );
         self.gateway.handle(request).await
     }
+    /// An HTTP API call that carries no `Authorization` header.
+    async fn invoke_anonymous(&self, api: &str) -> u16 {
+        self.invoke_anonymous_path(api, "/").await
+    }
+    async fn invoke_anonymous_path(&self, api: &str, path: &str) -> u16 {
+        self.invoke_anonymous_method(api, path, Method::GET).await
+    }
+    async fn invoke_anonymous_method(&self, api: &str, path: &str, method: Method) -> u16 {
+        let mut request = request(
+            method,
+            &format!("/execute-api/{api}/prod{path}"),
+            Value::Null,
+        );
+        request.headers.remove(http::header::AUTHORIZATION);
+        request.headers.insert(
+            http::header::HOST,
+            "fixture.execute-api.localhost".parse().unwrap(),
+        );
+        request.headers.insert("x-probe", "1".parse().unwrap());
+        self.gateway.handle(request).await.status().as_u16()
+    }
+    fn calls_from(&self, source: &str) -> Vec<Value> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.source == source)
+            .map(|record| record.event.clone())
+            .collect()
+    }
+    fn successful_authorizer(&self, source: &str) {
+        self.authorizer_result(
+            source,
+            Ok(json!({"isAuthorized":true,"context":{"control":"authorized"}})),
+        );
+    }
+    fn authorizer_result(&self, source: &str, result: Result<Value, Value>) {
+        let inner = self
+            ._registry
+            .native_handler(&ServiceName::new("lambda"))
+            .unwrap();
+        self._registry.register_native(
+            ServiceName::new("lambda"),
+            ServiceMetadata::new(AwsProtocol::RestJson, None),
+            Arc::new(AuthorizerResult {
+                inner,
+                source: source.into(),
+                result,
+            }),
+        );
+    }
     fn last(&self, source: &str, status: u16, principal: &str) {
         let records = self.records.lock().unwrap();
         let record = records.last().expect("Lambda boundary was reached");
@@ -363,6 +468,76 @@ async fn rest_and_http_invocations_require_matching_lambda_permission() {
         fixture.permission(&source).await;
         fixture.invoke(&api, rest).await;
         fixture.last(&source, 501, "apigateway.amazonaws.com");
+    }
+}
+
+#[tokio::test]
+async fn rest_and_http_foreign_functions_require_owner_grants_with_api_source_account() {
+    const OWNER: &str = "222222222222";
+    const OWNER_KEY: &str = "AKIAAPIOWNER000000001";
+    for rest in [true, false] {
+        let fixture = Fixture::new().await;
+        let mut owner = fixture.iam.get_user(ACCOUNT, "admin").unwrap();
+        owner.arn = format!("arn:aws:iam::{OWNER}:user/admin");
+        owner.access_keys[0].access_key_id = OWNER_KEY.into();
+        fixture.iam.create_user(OWNER, owner);
+        let mut execution = role("execution", "lambda.amazonaws.com", BTreeMap::new());
+        execution.arn = format!("arn:aws:iam::{OWNER}:role/execution");
+        fixture.iam.create_role(OWNER, execution);
+        let function = format!("arn:aws:lambda:us-east-1:{OWNER}:function:api-function");
+        let created = fixture
+            .lambda
+            .handle(request_as(
+                OWNER,
+                OWNER_KEY,
+                Method::POST,
+                "/2015-03-31/functions",
+                json!({"FunctionName":"api-function",
+            "Role":format!("arn:aws:iam::{OWNER}:role/execution"),"Runtime":"nodejs22.x",
+            "Handler":"index.handler","Code":{"ZipFile":ZIP}}),
+            ))
+            .await;
+        assert_eq!(created.status().as_u16(), 201);
+        let api = fixture.api_for_function(rest, None, &function).await;
+        let source = format!("arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/prod/GET/");
+        // Granting the caller's same-name decoy function cannot authorize the owner.
+        fixture.permission(&source).await;
+        fixture.invoke(&api, rest).await;
+        fixture.last(&source, 403, "apigateway.amazonaws.com");
+        for (source_account, expected) in [(OWNER, 403), (ACCOUNT, 501)] {
+            let response = fixture
+                .lambda
+                .handle(request_as(
+                    OWNER,
+                    OWNER_KEY,
+                    Method::POST,
+                    "/2015-03-31/functions/api-function/policy",
+                    json!({"StatementId":"foreign-api",
+                "Action":"lambda:InvokeFunction","Principal":"apigateway.amazonaws.com",
+                "SourceArn":source,"SourceAccount":source_account}),
+                ))
+                .await;
+            assert_eq!(response.status().as_u16(), 201);
+            fixture.invoke(&api, rest).await;
+            fixture.last(&source, expected, "apigateway.amazonaws.com");
+            {
+                let records = fixture.records.lock().unwrap();
+                assert_eq!(records.last().unwrap().request_account, ACCOUNT);
+            }
+            let response = fixture
+                .lambda
+                .handle(request_as(
+                    OWNER,
+                    OWNER_KEY,
+                    Method::DELETE,
+                    "/2015-03-31/functions/api-function/policy/foreign-api",
+                    Value::Null,
+                ))
+                .await;
+            assert_eq!(response.status().as_u16(), 204);
+        }
+        fixture.invoke(&api, rest).await;
+        fixture.last(&source, 403, "apigateway.amazonaws.com");
     }
 }
 #[tokio::test]
@@ -451,6 +626,17 @@ async fn rest_and_http_authorizers_use_the_authorizer_source_arn() {
             .as_str()
             .unwrap();
         if rest {
+            // https://docs.aws.amazon.com/apigateway/latest/developerguide/supported-gateway-response-types.html
+            for kind in ["AUTHORIZER_CONFIGURATION_ERROR", "AUTHORIZER_FAILURE"] {
+                let template = json!({"kind":kind}).to_string();
+                ok(
+                    &fixture.gateway,
+                    Method::PUT,
+                    &format!("/restapis/{api}/gatewayresponses/{kind}"),
+                    json!({"responseTemplates":{"application/json":template}}),
+                )
+                .await;
+            }
             let resources = ok(
                 &fixture.gateway,
                 Method::GET,
@@ -495,8 +681,18 @@ async fn rest_and_http_authorizers_use_the_authorizer_source_arn() {
         }
         let source =
             format!("arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/authorizers/{authorizer_id}");
-        fixture.invoke(&api, rest).await;
+        let denied = fixture.invoke(&api, rest).await;
         fixture.last(&source, 403, "apigateway.amazonaws.com");
+        assert_eq!(denied.status(), 500);
+        if rest {
+            let bytes = axum::body::to_bytes(denied.into_body(), 65536)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"kind":"AUTHORIZER_CONFIGURATION_ERROR"})
+            );
+        }
         fixture
             .permission(&format!(
                 "arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/prod/GET/"
@@ -506,9 +702,230 @@ async fn rest_and_http_authorizers_use_the_authorizer_source_arn() {
         fixture.last(&source, 403, "apigateway.amazonaws.com");
         fixture.remove_permission().await;
         fixture.permission(&source).await;
-        fixture.invoke(&api, rest).await;
+        fixture.authorizer_result(&source, Err(json!({"errorMessage":"Internal detail"})));
+        let failed = fixture.invoke(&api, rest).await;
         fixture.last(&source, 501, "apigateway.amazonaws.com");
+        assert_eq!(failed.status(), 500);
+        if rest {
+            let bytes = axum::body::to_bytes(failed.into_body(), 65536)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"kind":"AUTHORIZER_FAILURE"})
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn http_request_authorizer_without_identity_sources_runs_on_every_request() {
+    // AWS measured both omitted TTL and explicit zero with absent/empty sources.
+    for ttl in [None, Some(0)] {
+        for sources in [Some(json!([])), None] {
+            authorizer_without_identity_sources(sources, ttl).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_authorizer_caches_across_routes_until_route_identity_is_requested() {
+    // https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-lambda-authorizer.html
+    let fixture = Fixture::new().await;
+    let api = fixture.api(false, None).await;
+    let routes = ok(
+        &fixture.gateway,
+        Method::GET,
+        &format!("/v2/apis/{api}/routes"),
+        Value::Null,
+    )
+    .await;
+    let first = routes["items"][0]["routeId"].as_str().unwrap();
+    let second = ok(
+        &fixture.gateway,
+        Method::POST,
+        &format!("/v2/apis/{api}/routes"),
+        json!({"routeKey":"GET /other","target":routes["items"][0]["target"]}),
+    )
+    .await;
+    let authorizer = ok(
+        &fixture.gateway,
+        Method::POST,
+        &format!("/v2/apis/{api}/authorizers"),
+        json!({"name":"cached","authorizerType":"REQUEST","authorizerUri":FUNCTION,
+        "authorizerPayloadFormatVersion":"2.0","enableSimpleResponses":true,
+        "authorizerResultTtlInSeconds":60,"identitySource":["$request.header.x-probe"]}),
+    )
+    .await;
+    let id = authorizer["authorizerId"].as_str().unwrap();
+    for route in [first, second["routeId"].as_str().unwrap()] {
+        ok(
+            &fixture.gateway,
+            Method::PATCH,
+            &format!("/v2/apis/{api}/routes/{route}"),
+            json!({"authorizationType":"CUSTOM","authorizerId":id}),
+        )
+        .await;
+    }
+    let source = format!("arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/authorizers/{id}");
+    fixture.permission(&source).await;
+    fixture.successful_authorizer(&source);
+    for path in ["/", "/other"] {
+        assert_ne!(fixture.invoke_anonymous_path(&api, path).await, 401);
+        let backend = fixture.calls_from(&format!(
+            "arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/prod/GET{path}"
+        ));
+        assert_eq!(backend.len(), 1);
+        assert_eq!(
+            backend[0]["requestContext"]["authorizer"]["lambda"]["control"],
+            "authorized"
+        );
+    }
+    assert_eq!(
+        fixture.calls_from(&source).len(),
+        1,
+        "HTTP authorizer cache is shared across routes"
+    );
+    ok(
+        &fixture.gateway,
+        Method::PATCH,
+        &format!("/v2/apis/{api}/authorizers/{id}"),
+        json!({"identitySource":["$request.header.x-probe","$context.routeKey"]}),
+    )
+    .await;
+    for path in ["/", "/other"] {
+        assert_ne!(fixture.invoke_anonymous_path(&api, path).await, 401);
+    }
+    let events = fixture.calls_from(&source);
+    assert_eq!(
+        events.len(),
+        3,
+        "explicit route identity separates the two cache entries"
+    );
+    assert_eq!(events[1]["identitySource"], json!(["1", "GET /"]));
+    assert_eq!(events[2]["identitySource"], json!(["1", "GET /other"]));
+    ok(
+        &fixture.gateway,
+        Method::POST,
+        &format!("/v2/apis/{api}/routes"),
+        json!({
+            "routeKey":"ANY /any/{id}","target":routes["items"][0]["target"],
+            "authorizationType":"CUSTOM","authorizerId":id
+        }),
+    )
+    .await;
+    for method in [Method::GET, Method::POST] {
+        assert_ne!(
+            fixture
+                .invoke_anonymous_method(&api, "/any/one", method)
+                .await,
+            401
+        );
+    }
+    let events = fixture.calls_from(&source);
+    assert_eq!(
+        events.len(),
+        4,
+        "ANY route identity is independent of the request method"
+    );
+    assert_eq!(events[3]["identitySource"], json!(["1", "ANY /any/{id}"]));
+    assert_eq!(events[3]["routeKey"], "ANY /any/{id}");
+    ok(
+        &fixture.gateway,
+        Method::PATCH,
+        &format!("/v2/apis/{api}/authorizers/{id}"),
+        json!({"identitySource":["$request.querystring.first","$request.querystring.second"]}),
+    )
+    .await;
+    for path in ["/?first=x%1Fy&second=z", "/?first=x&second=y%1Fz"] {
+        assert_ne!(fixture.invoke_anonymous_path(&api, path).await, 401);
+    }
+    assert_eq!(
+        fixture.calls_from(&source).len(),
+        6,
+        "distinct identity vectors cannot share a cache entry"
+    );
+}
+
+async fn authorizer_without_identity_sources(sources: Option<Value>, ttl: Option<u64>) {
+    let fixture = Fixture::new().await;
+    let api = fixture.api(false, None).await;
+    let uri = format!(
+        "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/{FUNCTION}/invocations"
+    );
+    let mut body = json!({
+        "name":"open","authorizerType":"REQUEST","authorizerUri":uri,
+        "authorizerPayloadFormatVersion":"2.0","enableSimpleResponses":true
+    });
+    if let Some(ttl) = ttl {
+        body["authorizerResultTtlInSeconds"] = json!(ttl);
+    }
+    if let Some(sources) = sources {
+        body["identitySource"] = sources;
+    }
+    let authorizer = ok(
+        &fixture.gateway,
+        Method::POST,
+        &format!("/v2/apis/{api}/authorizers"),
+        body,
+    )
+    .await;
+    let authorizer_id = authorizer["authorizerId"].as_str().unwrap();
+    let routes = ok(
+        &fixture.gateway,
+        Method::GET,
+        &format!("/v2/apis/{api}/routes"),
+        Value::Null,
+    )
+    .await;
+    let route = routes["items"][0]["routeId"].as_str().unwrap();
+    ok(
+        &fixture.gateway,
+        Method::PATCH,
+        &format!("/v2/apis/{api}/routes/{route}"),
+        json!({"authorizationType":"CUSTOM","authorizerId":authorizer_id}),
+    )
+    .await;
+    let source =
+        format!("arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/authorizers/{authorizer_id}");
+
+    fixture.permission(&source).await;
+    fixture.successful_authorizer(&source);
+
+    // A successful authorizer result must not be cached when TTL is omitted or zero.
+    assert_ne!(fixture.invoke_anonymous(&api).await, 401);
+    assert_ne!(fixture.invoke_anonymous(&api).await, 401);
+    let events = fixture.calls_from(&source);
+    assert_eq!(events.len(), 2, "no identity sources means no cache");
+    assert_eq!(events[0].get("identitySource"), Some(&Value::Null));
+    assert_eq!(events[0]["headers"]["x-probe"], "1");
+    let backend_source = format!("arn:aws:execute-api:us-east-1:{ACCOUNT}:{api}/prod/GET/");
+    let backend = fixture.calls_from(&backend_source);
+    assert_eq!(
+        backend.len(),
+        2,
+        "successful authorization reaches the integration"
+    );
+    for event in backend {
+        assert_eq!(
+            event["requestContext"]["authorizer"]["lambda"]["control"],
+            "authorized"
+        );
+    }
+
+    ok(
+        &fixture.gateway,
+        Method::PATCH,
+        &format!("/v2/apis/{api}/authorizers/{authorizer_id}"),
+        json!({"identitySource":["$request.header.Authorization"]}),
+    )
+    .await;
+    assert_eq!(fixture.invoke_anonymous(&api).await, 401);
+    assert_eq!(
+        fixture.calls_from(&source).len(),
+        2,
+        "a missing identity source answers 401 without invoking the authorizer"
+    );
 }
 
 #[tokio::test]

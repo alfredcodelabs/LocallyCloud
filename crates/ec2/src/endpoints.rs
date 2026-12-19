@@ -82,20 +82,13 @@ pub(super) fn endpoint_enis(
                 "An interface endpoint supports one subnet per Availability Zone",
             ));
         }
-        let ip = first_available_private_ip(
-            subnet.cidr,
-            scope
-                .network_interfaces
-                .values()
-                .filter(|eni| eni.vpc_id == vpc_id)
-                .map(|eni| eni.private_ip),
-        )
-        .ok_or_else(|| {
-            Ec2Error::new(
-                "InsufficientFreeAddressesInSubnet",
-                "Endpoint subnet has no available private addresses",
-            )
-        })?;
+        let ip = first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))
+            .ok_or_else(|| {
+                Ec2Error::new(
+                    "InsufficientFreeAddressesInSubnet",
+                    "Endpoint subnet has no available private addresses",
+                )
+            })?;
         enis.push(NetworkInterface {
             id: resource_id("eni"),
             subnet_id: subnet.id.clone(),
@@ -414,7 +407,9 @@ impl Ec2Handler {
             _ => {}
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state
+            .get_mut(&key)
+            .ok_or_else(|| Ec2Error::new("InvalidVpcID.NotFound", "The VPC does not exist"))?;
         if let Some(token) = token {
             if let Some((previous, id)) = scope.vpc_endpoint_tokens.get(token) {
                 if previous != &signature {
@@ -498,7 +493,7 @@ impl Ec2Handler {
             scope
                 .security_groups
                 .get(id)
-                .is_none_or(|group| group.vpc_id != vpc_id)
+                .is_none_or(|group| group.vpc_id != vpc_id || group.owner != key.0)
         }) {
             return Err(Ec2Error::new(
                 "InvalidGroup.NotFound",
@@ -693,7 +688,7 @@ impl Ec2Handler {
                     scope
                         .security_groups
                         .get(id)
-                        .is_none_or(|group| group.vpc_id != endpoint.vpc_id)
+                        .is_none_or(|group| group.vpc_id != endpoint.vpc_id || group.owner != key.0)
                 }) {
                     return Err(Ec2Error::new(
                         "InvalidGroup.NotFound",
@@ -908,7 +903,12 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidVpcEndpointId.NotFound",
+                "The VPC endpoint does not exist",
+            )
+        })?;
         if ids.iter().any(|id| !scope.vpc_endpoints.contains_key(id)) {
             return Err(Ec2Error::new(
                 "InvalidVpcEndpointId.NotFound",
@@ -1157,7 +1157,16 @@ impl Ec2Handler {
         let Ok(state) = self.scopes.lock() else {
             return false;
         };
-        let Some(scope) = state.get(&(account.to_owned(), region.to_owned())) else {
+        let Some(key) = self.owned_resource_key(
+            &state,
+            account,
+            region,
+            ResourceKind::NetworkInterface,
+            eni_id,
+        ) else {
+            return false;
+        };
+        let Some(scope) = state.get(&key) else {
             return false;
         };
         let Some(eni) = scope.network_interfaces.get(eni_id) else {
@@ -1207,7 +1216,9 @@ impl Ec2Handler {
             }
         };
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state
+            .get_mut(&key)
+            .ok_or_else(|| Ec2Error::new("InvalidVpcID.NotFound", "The VPC does not exist"))?;
         let mut dns = *scope
             .vpc_dns
             .get(vpc)

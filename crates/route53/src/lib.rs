@@ -2,6 +2,8 @@
 //! Unsupported Route 53 operations fail with an XML error.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+mod persistence;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -16,6 +18,12 @@ use quick_xml::Reader;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+const DEFAULT_HEALTH_CHECK_PAGE_SIZE: usize = 100;
+const MAX_HEALTH_CHECK_PAGE_SIZE: usize = 1000;
+const MAX_HEALTH_CHECK_MARKER_BYTES: usize = 64;
+
+mod config;
+pub use config::Route53Config;
 pub mod dns;
 pub use dns::DnsServer;
 
@@ -193,7 +201,7 @@ struct AliasTarget {
     evaluate_target_health: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct HealthCheck {
     id: String,
     caller_reference: String,
@@ -233,18 +241,23 @@ pub type AliasTargetResolver =
 
 pub type RoutingControlResolver = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 
+#[derive(Clone)]
 pub struct Route53Service {
-    accounts: Mutex<BTreeMap<String, Account>>,
-    routing_control: Mutex<Option<RoutingControlResolver>>,
-    alias_target: Mutex<Option<AliasTargetResolver>>,
+    accounts: Arc<Mutex<BTreeMap<String, Account>>>,
+    routing_control: Arc<Mutex<Option<RoutingControlResolver>>>,
+    alias_target: Arc<Mutex<Option<AliasTargetResolver>>>,
+    health_gate: Arc<Mutex<()>>,
+    database: Option<Arc<locallycloud_state::StateDb>>,
 }
 
 impl Default for Route53Service {
     fn default() -> Self {
         Self {
-            accounts: Mutex::new(BTreeMap::new()),
-            routing_control: Mutex::new(None),
-            alias_target: Mutex::new(None),
+            accounts: Arc::new(Mutex::new(BTreeMap::new())),
+            routing_control: Arc::new(Mutex::new(None)),
+            alias_target: Arc::new(Mutex::new(None)),
+            health_gate: Arc::new(Mutex::new(())),
+            database: None,
         }
     }
 }
@@ -293,6 +306,10 @@ impl Route53Service {
         let Some(check) = account.health_checks.get(id) else {
             return false;
         };
+        self.check_healthy(check)
+    }
+
+    fn check_healthy(&self, check: &HealthCheck) -> bool {
         self.routing_control
             .lock()
             .ok()
@@ -326,9 +343,8 @@ impl Route53Service {
         records.first().map(|r| (*r).clone())
     }
 
-    /// Read-only DNS evidence for ACM and other in-process consumers.
-    /// Only committed simple records are exposed; the ordinary AWS region is irrelevant.
-    pub fn resolve_records(&self, account_id: &str, name: &str, record_type: &str) -> Vec<String> {
+    #[cfg(test)]
+    fn resolve_records(&self, account_id: &str, name: &str, record_type: &str) -> Vec<String> {
         let Ok(name) = canonical_name(name) else {
             return Vec::new();
         };
@@ -382,7 +398,12 @@ impl Route53Service {
             ("POST", ["2013-04-01", "healthcheck"]) => {
                 self.create_health_check(account_id, &request.body)
             }
-            ("GET", ["2013-04-01", "healthcheck"]) => self.list_health_checks(account_id),
+            ("GET", ["2013-04-01", "healthcheck"]) => {
+                self.list_health_checks(account_id, request.uri.query())
+            }
+            ("GET", ["2013-04-01", "healthcheck", id, "status"]) => {
+                self.health_check_status(account_id, id)
+            }
             ("GET", ["2013-04-01", "healthcheck", id]) => self.get_health_check(account_id, id),
             ("DELETE", ["2013-04-01", "healthcheck", id]) => {
                 self.delete_health_check(account_id, id)
@@ -396,6 +417,7 @@ impl Route53Service {
     }
 
     fn create_health_check(&self, account_id: &str, body: &[u8]) -> Result<Output, Error> {
+        let _commit = self.health_gate.lock().map_err(|_| Error::internal())?;
         let root = parse_xml(body, "CreateHealthCheckRequest")?;
         root.only(&["CallerReference", "HealthCheckConfig"])?;
         let caller = root.required_value("CallerReference")?;
@@ -447,31 +469,97 @@ impl Route53Service {
                 "CallerReference already exists",
             ));
         }
-        account.next_health_check += 1;
-        let id = format!(
-            "{:08x}-0000-4000-8000-{:012x}",
-            account.next_health_check, account.next_health_check
-        );
+        let next = account
+            .next_health_check
+            .checked_add(1)
+            .ok_or_else(Error::internal)?;
+        let id = format!("{:08x}-0000-4000-8000-{:012x}", next, next);
         let check = HealthCheck {
             id: id.clone(),
             caller_reference: caller.to_owned(),
             routing_control_arn: arn.to_owned(),
         };
         let xml = format!("<HealthCheck>{}</HealthCheck>", health_check_fields(&check));
+        drop(accounts);
+        if let Some(database) = &self.database {
+            persistence::create(database, account_id, next, &check)?;
+        }
+        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let account = accounts.entry(account_id.to_owned()).or_default();
+        account.next_health_check = next;
         account.health_checks.insert(id.clone(), check);
         Ok(Output::new(201, "CreateHealthCheckResponse", xml)
             .header("Location", format!("{ROOT}/healthcheck/{id}")))
     }
 
-    fn list_health_checks(&self, account_id: &str) -> Result<Output, Error> {
+    fn list_health_checks(&self, account_id: &str, query: Option<&str>) -> Result<Output, Error> {
+        let params = query_params(query)?;
+        if params
+            .keys()
+            .any(|key| !matches!(key.as_str(), "marker" | "maxitems"))
+        {
+            return Err(Error::invalid("Unsupported ListHealthChecks filter"));
+        }
+        let max_items = params
+            .get("maxitems")
+            .map_or(Some(DEFAULT_HEALTH_CHECK_PAGE_SIZE), |value| {
+                value.parse::<usize>().ok().filter(|value| *value > 0)
+            })
+            .ok_or_else(|| Error::invalid("Invalid MaxItems"))?;
+        let limit = max_items.min(MAX_HEALTH_CHECK_PAGE_SIZE);
+        let marker = params.get("marker").map(String::as_str);
+        if marker.is_some_and(|value| value.len() > MAX_HEALTH_CHECK_MARKER_BYTES) {
+            return Err(Error::invalid("Invalid Marker"));
+        }
         let accounts = self.accounts.lock().map_err(|_| Error::internal())?;
-        let checks = accounts.get(account_id).map(|a| &a.health_checks);
-        let xml = checks
-            .into_iter()
-            .flat_map(|checks| checks.values())
+        let mut checks = accounts.get(account_id).into_iter().flat_map(|account| {
+            account
+                .health_checks
+                .range::<str, _>((
+                    marker.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included),
+                    std::ops::Bound::Unbounded,
+                ))
+                .map(|(_, check)| check)
+        });
+        let listed = checks
+            .by_ref()
+            .take(limit)
             .map(|check| format!("<HealthCheck>{}</HealthCheck>", health_check_fields(check)))
             .collect::<String>();
-        Ok(Output::new(200, "ListHealthChecksResponse", format!("<HealthChecks>{xml}</HealthChecks><IsTruncated>false</IsTruncated><MaxItems>100</MaxItems>")))
+        let next = checks.next().map(|check| check.id.as_str());
+        let mut xml = format!(
+            "<HealthChecks>{listed}</HealthChecks><IsTruncated>{}</IsTruncated>",
+            next.is_some()
+        );
+        if let Some(marker) = marker {
+            xml.push_str(&format!("<Marker>{}</Marker>", escape(marker)));
+        }
+        xml.push_str(&format!("<MaxItems>{max_items}</MaxItems>"));
+        if let Some(next) = next {
+            xml.push_str(&format!("<NextMarker>{}</NextMarker>", escape(next)));
+        }
+        Ok(Output::new(200, "ListHealthChecksResponse", xml))
+    }
+
+    fn health_check_status(&self, account_id: &str, id: &str) -> Result<Output, Error> {
+        let accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let account = accounts
+            .get(account_id)
+            .ok_or_else(Error::no_health_check)?;
+        let check = account
+            .health_checks
+            .get(id)
+            .ok_or_else(Error::no_health_check)?;
+        let healthy = self.check_healthy(check);
+        let status = if healthy {
+            "Success: routing control is ON"
+        } else {
+            "Failure: routing control is OFF or unavailable"
+        };
+        let checked = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| Error::internal())?;
+        Ok(Output::new(200, "GetHealthCheckStatusResponse", format!("<HealthCheckObservations><HealthCheckObservation><StatusReport><Status>{status}</Status><CheckedTime>{checked}</CheckedTime></StatusReport></HealthCheckObservation></HealthCheckObservations>")))
     }
 
     fn get_health_check(&self, account_id: &str, id: &str) -> Result<Output, Error> {
@@ -488,6 +576,7 @@ impl Route53Service {
     }
 
     fn delete_health_check(&self, account_id: &str, id: &str) -> Result<Output, Error> {
+        let _commit = self.health_gate.lock().map_err(|_| Error::internal())?;
         let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
         let account = accounts
             .get_mut(account_id)
@@ -507,7 +596,16 @@ impl Route53Service {
                 "Health check is referenced by a record",
             ));
         }
-        account.health_checks.remove(id);
+        drop(accounts);
+        if let Some(database) = &self.database {
+            persistence::delete(database, account_id, id)?;
+        }
+        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        accounts
+            .entry(account_id.to_owned())
+            .or_default()
+            .health_checks
+            .remove(id);
         Ok(Output::new(200, "DeleteHealthCheckResponse", String::new()))
     }
 
@@ -641,6 +739,7 @@ impl Route53Service {
     }
 
     fn change_records(&self, account_id: &str, id: &str, body: &[u8]) -> Result<Output, Error> {
+        let _commit = self.health_gate.lock().map_err(|_| Error::internal())?;
         let root = parse_xml(body, "ChangeResourceRecordSetsRequest")?;
         root.only(&["ChangeBatch"])?;
         let batch = root.required("ChangeBatch")?;
@@ -812,15 +911,40 @@ impl NativeHandler for Route53Service {
     }
 
     async fn handle(&self, request: ServiceRequest) -> Response {
-        match self.dispatch(&request) {
+        let service = self.clone();
+        let request_id = request.request_id.clone();
+        tokio::task::spawn_blocking(move || match service.dispatch(&request) {
             Ok(output) => output.into_response(&request.request_id),
             Err(error) => error.into_response(&request.request_id),
-        }
+        })
+        .await
+        .unwrap_or_else(|_| Error::internal().into_response(&request_id))
     }
 }
 
 pub fn register(registry: &Arc<ServiceRegistry>) -> Arc<Route53Service> {
-    let service = Arc::new(Route53Service::new());
+    register_service(registry, Arc::new(Route53Service::new()))
+}
+
+pub fn register_with_state(
+    registry: &Arc<ServiceRegistry>,
+    database: Arc<locallycloud_state::StateDb>,
+) -> Result<Arc<Route53Service>, String> {
+    let accounts = persistence::restore(&database)?;
+    Ok(register_service(
+        registry,
+        Arc::new(Route53Service {
+            accounts: Arc::new(Mutex::new(accounts)),
+            database: Some(database),
+            ..Route53Service::default()
+        }),
+    ))
+}
+
+fn register_service(
+    registry: &Arc<ServiceRegistry>,
+    service: Arc<Route53Service>,
+) -> Arc<Route53Service> {
     registry.register_native(
         ServiceName::new("route53"),
         ServiceMetadata::new(AwsProtocol::RestXml, None),
@@ -1306,6 +1430,7 @@ impl Output {
     }
 }
 
+#[derive(Debug)]
 struct Error {
     code: &'static str,
     status: u16,
@@ -1393,6 +1518,130 @@ mod tests {
 
     fn item(action: &str, name: &str, kind: &str, value: &str) -> String {
         format!("<Change><Action>{action}</Action><ResourceRecordSet><Name>{name}</Name><Type>{kind}</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>{value}</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change>")
+    }
+
+    #[tokio::test]
+    async fn health_check_page_marker_includes_the_first_unreturned_check() {
+        // https://docs.aws.amazon.com/Route53/latest/APIReference/API_ListHealthChecks.html
+        let service = Route53Service::new();
+        service.set_routing_control_resolver(Arc::new(|_| Some(true)));
+        let account = "123456789012";
+        for caller in ["first", "second"] {
+            let body = format!("<CreateHealthCheckRequest xmlns=\"{XMLNS}\"><CallerReference>{caller}</CallerReference><HealthCheckConfig><Type>RECOVERY_CONTROL</Type><RoutingControlArn>arn:aws:route53-recovery-control::{account}:controlpanel/p/routingcontrol/c</RoutingControlArn></HealthCheckConfig></CreateHealthCheckRequest>");
+            let create = request(
+                Method::POST,
+                "/2013-04-01/healthcheck",
+                account,
+                "us-east-1",
+                &body,
+            );
+            assert_eq!(call(&service, create).await.0, StatusCode::CREATED);
+        }
+        let first = request(
+            Method::GET,
+            "/2013-04-01/healthcheck?maxitems=1",
+            account,
+            "us-east-1",
+            "",
+        );
+        let (status, page) = call(&service, first).await;
+        assert_eq!(status, StatusCode::OK);
+        let xml = parse_xml(page.as_bytes(), "ListHealthChecksResponse").unwrap();
+        let marker = xml.required_value("NextMarker").unwrap();
+        assert!(page.contains("<CallerReference>first</CallerReference>"));
+        assert!(!page.contains("<CallerReference>second</CallerReference>"));
+        assert!(page.contains("<IsTruncated>true</IsTruncated>"));
+        let next = format!("/2013-04-01/healthcheck?maxitems=1&marker={marker}");
+        let (status, page) = call(
+            &service,
+            request(Method::GET, &next, account, "us-east-1", ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!page.contains("<CallerReference>first</CallerReference>"));
+        assert!(page.contains("<CallerReference>second</CallerReference>"));
+        assert!(page.contains("<IsTruncated>false</IsTruncated>"));
+        assert!(!page.contains("<NextMarker>"));
+    }
+
+    #[test]
+    fn health_metadata_restores_counters_and_never_publishes_failed_writes() {
+        let root = std::env::temp_dir()
+            .join(format!("lc-route53-health-{}", std::process::id()))
+            .join(
+                time::OffsetDateTime::now_utc()
+                    .unix_timestamp_nanos()
+                    .to_string(),
+            );
+        let database =
+            Arc::new(locallycloud_state::StateDb::open(root.join("state.sqlite3")).unwrap());
+        let registry = Arc::new(ServiceRegistry::new());
+        let service = register_with_state(&registry, database.clone()).unwrap();
+        service.set_routing_control_resolver(Arc::new(|_| Some(true)));
+        let body = |caller: &str| {
+            format!("<CreateHealthCheckRequest xmlns=\"{XMLNS}\"><CallerReference>{caller}</CallerReference><HealthCheckConfig><Type>RECOVERY_CONTROL</Type><RoutingControlArn>arn:aws:route53-recovery-control::123456789012:controlpanel/p/routingcontrol/c</RoutingControlArn></HealthCheckConfig></CreateHealthCheckRequest>")
+        };
+        service
+            .create_health_check("123456789012", body("first").as_bytes())
+            .unwrap();
+        let first = service.accounts.lock().unwrap()["123456789012"]
+            .health_checks
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        database.connection().unwrap().execute_batch("CREATE TRIGGER reject_counter BEFORE UPDATE ON route53_health_counters BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
+        assert!(service
+            .create_health_check("123456789012", body("failed").as_bytes())
+            .is_err());
+        assert_eq!(
+            service.accounts.lock().unwrap()["123456789012"]
+                .health_checks
+                .len(),
+            1
+        );
+        assert_eq!(
+            service.accounts.lock().unwrap()["123456789012"].next_health_check,
+            1
+        );
+        database.connection().unwrap().execute_batch("DROP TRIGGER reject_counter; CREATE TRIGGER reject_health_delete BEFORE DELETE ON route53_health_checks BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
+        assert!(service.delete_health_check("123456789012", &first).is_err());
+        assert!(service.get_health_check("123456789012", &first).is_ok());
+        let restored =
+            register_with_state(&Arc::new(ServiceRegistry::new()), database.clone()).unwrap();
+        assert!(restored.get_health_check("123456789012", &first).is_ok());
+        assert!(restored.get_health_check("000000000000", &first).is_err());
+        database
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_health_delete")
+            .unwrap();
+        restored
+            .delete_health_check("123456789012", &first)
+            .unwrap();
+        let again =
+            register_with_state(&Arc::new(ServiceRegistry::new()), database.clone()).unwrap();
+        again.set_routing_control_resolver(Arc::new(|_| Some(true)));
+        assert!(again.get_health_check("123456789012", &first).is_err());
+        again
+            .create_health_check("123456789012", body("second").as_bytes())
+            .unwrap();
+        let last = again.accounts.lock().unwrap()["123456789012"]
+            .health_checks
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        assert_ne!(
+            first, last,
+            "deleting all health checks must not reset the durable ID counter"
+        );
+        drop(again);
+        drop(restored);
+        drop(service);
+        drop(registry);
+        drop(database);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

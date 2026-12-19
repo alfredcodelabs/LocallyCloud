@@ -79,9 +79,8 @@ async fn worker_restart_case(expire: bool) {
         "000000000000".into(),
     ));
     registry.set_internal_dispatcher(dispatcher.clone());
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.kiro/localcloud-tmp/firehose-tests")
-        .join(Uuid::new_v4().to_string());
+    let root =
+        std::env::temp_dir().join(format!("locallycloud-firehose-recovery-{}", Uuid::new_v4()));
     let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
     let (handler, handle) =
         FirehoseHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
@@ -169,6 +168,9 @@ async fn worker_restart_case(expire: bool) {
             crate::iceberg::append(
                 crate::iceberg::Context {
                     dispatcher: &dispatcher,
+                    dispatch_timeout: std::time::Duration::from_secs(
+                        crate::FirehoseConfig::default().s3_dispatch_timeout_secs,
+                    ),
                     account: "000000000000",
                     region: "us-east-1",
                     bucket: "ack-loss-lake",

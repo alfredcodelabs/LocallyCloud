@@ -61,46 +61,90 @@
       <a href="/dashboard/" id="nav-overview" data-i18n="overview"></a>
       <a href="/dashboard/billing/" id="nav-billing" data-i18n="billing"></a>
       <a href="/dashboard/architecture/" id="nav-architecture" data-i18n="architecture"></a>
+      <button type="button" id="quick-open" aria-haspopup="dialog"><span data-i18n="quickFind"></span> <kbd>Ctrl K</kbd></button>
     </nav>
+    <nav id="svc-shortcuts" data-i18n-label="svcFavorites" hidden></nav>
+    <dialog id="quick-services" aria-labelledby="quick-title">
+      <div><h2 id="quick-title" data-i18n="quickFind"></h2><button type="button" id="quick-close" data-i18n="quickClose"></button>
+      <input type="search" id="quick-search" data-i18n-placeholder="quickFind" aria-labelledby="quick-title" autocomplete="off"></div>
+      <div id="quick-results"></div>
+    </dialog>
     <nav class="crumbs" id="crumbs" data-i18n-label="crumbs" hidden><ol></ol></nav>
     <p id="notice" class="notice" role="alert" hidden></p>
 
     <div id="app" tabindex="-1">
     <main id="ov">
-    <h2 class="title" data-i18n="services"></h2>
-    <p class="meta" id="service-count" role="status" aria-live="polite"></p>
+    <div class="svc-layout">
+    <aside class="svc-sidebar">
+      <h2 class="title" data-i18n="services"></h2>
+      <div id="svc-filters" role="group" data-i18n-label="services">
+        <button type="button" data-filter="visited"><b>–</b><span data-i18n="svcVisited"></span></button>
+        <button type="button" data-filter="favorites"><b>–</b><span data-i18n="svcFavorites"></span></button>
+        <button type="button" data-filter="all"><b>–</b><span data-i18n="svcAll"></span></button>
+        <button type="button" data-filter="resources" id="hideIdle"><b>–</b><span data-i18n="svcResources"></span></button>
+        <button type="button" data-filter="traffic"><b>–</b><span data-i18n="svcTraffic"></span></button>
+        <button type="button" data-filter="errors"><b>–</b><span data-i18n="svcErrors"></span></button>
+      </div>
+      <div id="svc-groups" role="group" data-i18n-label="svcCategories">
+        <h3 data-i18n="svcCategories"></h3>
+      </div>
+    </aside>
+    <section class="svc-results" aria-labelledby="svc-heading">
+    <div class="svc-heading">
+      <h2 id="svc-heading"></h2>
+      <div id="svc-mode" role="group" data-i18n-label="svcView">
+        <button type="button" data-mode="catalog" data-i18n="svcCatalog"></button>
+        <button type="button" data-mode="diagnostics" data-i18n="svcDiagnostics"></button>
+      </div>
+    </div>
     <div class="toolbar">
-      <label class="sr" for="search" data-i18n="search"></label>
-      <input id="search" type="search" autocomplete="off" data-i18n-placeholder="search" />
-      <label class="check"><input id="hideIdle" type="checkbox" /> <span data-i18n="hideIdle"></span></label>
-      <label class="check" for="sort"><span data-i18n="sortBy"></span>
+      <label class="sr" for="search" data-i18n="svcSearch"></label>
+      <input id="search" type="search" autocomplete="off" data-i18n-placeholder="svcSearch" />
+      <span class="select-control"><select id="svc-category" data-i18n-label="svcCategory">
+        <option value="" data-i18n="svcCategory"></option>
+      </select></span>
+      <label class="check svc-diagnostic" for="sort"><span data-i18n="sortBy"></span>
         <span class="select-control"><select id="sort">
+          <option value="priority" data-i18n="svcPriority"></option>
+          <option value="errors" data-i18n="errors"></option>
           <option value="requests" data-i18n="sortRequests"></option>
           <option value="name" data-i18n="sortName"></option>
         </select></span>
       </label>
+      <details id="service-columns"><summary data-i18n="chooseColumns"></summary><div></div></details>
     </div>
 
+    <div class="svc-meta">
+      <span id="service-count" role="status"></span>
+      <button type="button" class="link" id="svc-reset" data-i18n="svcReset" hidden></button>
+      <span id="svc-sample"></span>
+    </div>
     <div class="table">
       <table>
         <thead>
           <tr>
             <th scope="col" data-i18n="service"></th>
-            <th scope="col" data-i18n="status"></th>
+            <th scope="col" data-i18n="resources"></th>
+            <th scope="col" data-i18n="svcRecent"></th>
             <th scope="col" class="num" data-i18n="requests"></th>
-            <th scope="col" class="num" data-i18n="apiErrors"></th>
+            <th scope="col" class="num" data-i18n="errors"></th>
           </tr>
         </thead>
         <tbody id="rows"></tbody>
-        <tbody><tr id="more" hidden><td colspan="4" class="more"></td></tr></tbody>
+        <tbody><tr id="more" hidden><td colspan="5" class="more"></td></tr></tbody>
       </table>
+    </div>
+    </section>
     </div>
     </main>
     <main id="billing" hidden>
       <h2 class="title" data-i18n="billing"></h2>
+      <div id="cost-report"></div>
+      <details id="session-cost"><summary data-i18n="costSession"></summary>
       <p class="dim" data-i18n="costNote"></p>
       <section class="stats"><div class="stat"><b id="cost">–</b><span data-i18n="estCost"></span></div></section>
       <div id="billing-services"></div>
+      </details>
     </main>
     <main id="architecture" hidden></main>
     <main id="detail" hidden></main>

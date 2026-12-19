@@ -20,19 +20,25 @@ use crate::audit::DispatchOutcome;
 use crate::error_mapping::{AwsError, RenderedError};
 use crate::handler::{PrivateApiIngress, ServiceRequest};
 use crate::observability::log_routing_decision;
-use crate::proxy::{forward_to_legacy, LegacyHealth, ProxyConfig};
+use crate::proxy::{forward_to_legacy, LegacyHealth, ProxyConfig, ProxyError};
 use crate::registry::{AwsProtocol, ServiceName, ServiceRegistry};
 use crate::router::{
     cognito_public_region, extract_region_from_credential_scope, resolve_with_endpoint,
     RouteDisposition, RouteInput,
 };
 
+/// Standalone registrations have no fallback backend; this address refuses connections.
+const STANDALONE_BACKEND_URL: &str = "http://127.0.0.1:1";
+const STANDALONE_UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub mod amplifygen3;
 pub mod arn;
 pub mod authorization;
 pub mod correlation;
 pub mod delivery;
 pub mod dynamodb;
 pub mod ecr;
+pub mod email;
 pub mod guest;
 pub mod iam;
 pub mod identity;
@@ -43,6 +49,7 @@ pub mod metrics;
 pub mod pattern;
 pub mod request_context;
 pub mod s3;
+pub mod sharing;
 pub mod sigv4;
 
 pub struct InternalDispatcher {
@@ -128,6 +135,24 @@ impl InternalDispatcher {
         }
     }
 
+    /// Install a dispatcher with the documented defaults when a service is registered
+    /// without the server; the server replaces it with the resolved configuration.
+    pub fn ensure_standalone(registry: &Arc<ServiceRegistry>) {
+        if registry.internal_dispatcher().is_some() {
+            return;
+        }
+        registry.set_internal_dispatcher(Arc::new(Self::new_shared(
+            registry,
+            ProxyConfig {
+                backend_url: STANDALONE_BACKEND_URL.into(),
+                upstream_timeout: STANDALONE_UPSTREAM_TIMEOUT,
+            },
+            LegacyHealth::new(false),
+            crate::config::DEFAULT_REGION.into(),
+            crate::config::DEFAULT_ACCOUNT_ID.into(),
+        )));
+    }
+
     /// Configure the advertised endpoint host used by native wire-protocol addressing.
     pub fn with_endpoint_host(mut self, hostname: String) -> Self {
         self.endpoint_host = Some(hostname.to_ascii_lowercase());
@@ -146,6 +171,15 @@ impl InternalDispatcher {
         &self,
         request: authorization::AuthorizationRequest,
     ) -> Result<(), authorization::AuthorizationError> {
+        self.authorize_explained(request)
+            .map_err(|refusal| refusal.error)
+    }
+
+    /// `authorize`, explaining an IAM denial the way AWS reports it.
+    pub fn authorize_explained(
+        &self,
+        request: authorization::AuthorizationRequest,
+    ) -> Result<(), authorization::Refusal> {
         let registry = self
             .registry
             .upgrade()
@@ -153,7 +187,7 @@ impl InternalDispatcher {
         let evaluator = registry
             .authorization_evaluator(&ServiceName::new("iam"))
             .ok_or(authorization::AuthorizationError::Unavailable)?;
-        evaluator.authorize(self.kms_identity_context(request)?)
+        evaluator.authorize_explained(self.kms_identity_context(request)?)
     }
 
     /// Validate a service role through the registered IAM capability.
@@ -233,6 +267,18 @@ impl InternalDispatcher {
             .upgrade()
             .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")))
             .is_none_or(|evaluator| evaluator.identity_policy_denies(request))
+    }
+
+    /// Explain a KMS key-policy denial the way AWS reports it, when the caller may see it.
+    pub fn explain_resource_policy_denial(
+        &self,
+        request: authorization::AuthorizationRequest,
+    ) -> Option<authorization::Denial> {
+        let request = self.kms_identity_context(request).ok()?;
+        self.registry
+            .upgrade()?
+            .authorization_evaluator(&ServiceName::new("iam"))?
+            .explain_resource_policy_denial(&request)
     }
 
     pub fn identity_policy_allows(&self, request: authorization::AuthorizationRequest) -> bool {
@@ -387,6 +433,34 @@ impl InternalDispatcher {
         }
     }
 
+    /// Create or reuse a table-scoped grant on a bounded KMS worker.
+    pub async fn kms_create_replication_grant_bounded(
+        &self,
+        request: kms::KmsReplicationGrantRequest,
+        limit: Duration,
+    ) -> Result<String, kms::KmsInternalError> {
+        let registry = self
+            .registry
+            .upgrade()
+            .ok_or(kms::KmsInternalError::Unavailable)?;
+        let api = registry
+            .kms_api(&ServiceName::new("kms"))
+            .ok_or(kms::KmsInternalError::Unavailable)?;
+        let permit = self
+            .kms_blocking_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| kms::KmsInternalError::Unavailable)?;
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            api.create_replication_grant(request)
+        });
+        match tokio::time::timeout(limit, worker).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) | Err(_) => Err(kms::KmsInternalError::Internal),
+        }
+    }
+
     /// See [`Self::kms_encrypt_bounded`]; late plaintext is dropped by the detached worker.
     pub async fn kms_decrypt_bounded(
         &self,
@@ -489,7 +563,8 @@ impl InternalDispatcher {
             legacy_health: self.legacy_health.clone(),
             default_region: region.to_owned(),
             account_id: self.account_id.clone(),
-            meter: self.meter.clone(),
+            // Dashboard reads still go through IAM and audit, but are not workload usage.
+            meter: None,
             kms_blocking_slots: self.kms_blocking_slots.clone(),
         };
         regional
@@ -588,13 +663,32 @@ impl InternalDispatcher {
         account_id: &str,
         region: &str,
     ) -> Response {
+        self.dispatch_scoped_from(
+            method, uri, headers, body, request_id, account_id, region, None,
+        )
+        .await
+    }
+
+    /// The optional caller is local usage metadata only. It never changes authorization.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_scoped_from(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: Bytes,
+        request_id: &str,
+        account_id: &str,
+        region: &str,
+        source_arn: Option<&str>,
+    ) -> Response {
         self.dispatch_in_scope(
             method,
             uri,
             headers,
             body.into(),
             request_id,
-            Some((account_id, region)),
+            Some((account_id, region, source_arn)),
             false,
             None,
             None,
@@ -621,7 +715,7 @@ impl InternalDispatcher {
             headers,
             body.into(),
             request_id,
-            Some((account_id, region)),
+            Some((account_id, region, None)),
             true,
             None,
             None,
@@ -652,6 +746,7 @@ impl InternalDispatcher {
             x_amz_target: x_amz_target.as_deref(),
             host: host.as_deref(),
             path: uri.path(),
+            query: uri.query(),
             body: &[],
         };
         resolve_with_endpoint(&registry, &input, self.endpoint_host.as_deref())
@@ -698,26 +793,27 @@ impl InternalDispatcher {
         headers: &HeaderMap,
         body: RequestBody,
         request_id: &str,
-        scope: Option<(&str, &str)>,
+        scope: Option<(&str, &str, Option<&str>)>,
         suppressed: bool,
         peer_ip: Option<(IpAddr, bool)>,
         dashboard_service: Option<&str>,
         private_ingress: Option<PrivateApiIngress>,
     ) -> Response {
-        let response = self
-            .dispatch_in_scope_inner(
-                method,
-                uri,
-                headers,
-                body,
-                request_id,
-                scope,
-                suppressed,
-                peer_ip,
-                dashboard_service,
-                private_ingress,
-            )
-            .await;
+        let source = scope.and_then(|(_, _, source)| source);
+        let request = self.dispatch_in_scope_inner(
+            method,
+            uri,
+            headers,
+            body,
+            request_id,
+            scope.map(|(account, region, _)| (account, region)),
+            suppressed,
+            peer_ip,
+            dashboard_service,
+            private_ingress,
+        );
+        // Nested service dispatches must not embed another full handler future in every caller.
+        let response = crate::metering::scoped_usage(source, Box::pin(request)).await;
         if crate::error_mapping::cloudwatch_cbor_request(uri, headers) {
             crate::error_mapping::cloudwatch_cbor_error(response).await
         } else {
@@ -772,6 +868,7 @@ impl InternalDispatcher {
             x_amz_target: x_amz_target.as_deref(),
             host: host.as_deref(),
             path: &path,
+            query: uri.query(),
             body: &body,
         };
         let Some(registry) = self.registry.upgrade() else {
@@ -850,11 +947,11 @@ impl InternalDispatcher {
             .filter(|_| public_invoke)
             .unwrap_or(scope_region);
         log_routing_decision(&decision, request_id);
+        let bytes_in = match stream.as_ref() {
+            Some(_) => declared_content_length(headers),
+            None => body.len() as u64,
+        };
         if let Some(meter) = &self.meter {
-            let bytes_in = match stream.as_ref() {
-                Some(_) => declared_content_length(headers),
-                None => body.len() as u64,
-            };
             meter.record(decision.service_name.as_str(), bytes_in);
         }
         let protocol = registry
@@ -980,7 +1077,8 @@ impl InternalDispatcher {
                             "legacy backend known unhealthy; fast-failing proxied request"
                         );
                         render(
-                            AwsError::new("BadGateway", "legacy backend is unhealthy", 502)
+                            ProxyError::Unhealthy
+                                .aws_error()
                                 .with_request_id(request_id.to_string())
                                 .render(protocol),
                         )
@@ -993,13 +1091,10 @@ impl InternalDispatcher {
                                 tracing::warn!(request_id, service = decision.service_name.as_str(), cause = %error,
                                 "legacy backend forwarding failed");
                                 render(
-                                    AwsError::new(
-                                        error.code(),
-                                        error.to_string(),
-                                        error.http_status(),
-                                    )
-                                    .with_request_id(request_id.to_string())
-                                    .render(protocol),
+                                    error
+                                        .aws_error()
+                                        .with_request_id(request_id.to_string())
+                                        .render(protocol),
                                 )
                             }
                         }
@@ -1039,6 +1134,7 @@ impl InternalDispatcher {
                                 native_headers.remove(identity::SESSION_NAME_HEADER);
                                 native_headers.remove("x-locallycloud-source-arn");
                                 native_headers.remove("x-locallycloud-source-account");
+                                native_headers.remove("x-locallycloud-eventbridge-forwarding");
                             }
                             if scope.is_some() {
                                 native_headers.insert(
@@ -1134,6 +1230,20 @@ impl InternalDispatcher {
                 http_status: response.status().as_u16(),
                 error_code,
             };
+            if dashboard_service.is_none() {
+                if let Some(observer) = registry.usage.get() {
+                    let resolved = response
+                        .extensions()
+                        .get::<crate::metering::UsageResource>()
+                        .map(|id| id.0.as_str())
+                        .or(resource.as_deref());
+                    let usage_operation = response
+                        .extensions()
+                        .get::<crate::metering::UsageOperation>()
+                        .map_or(outcome.operation.as_str(), |op| op.0);
+                    observer.record(&outcome, usage_operation, resolved, bytes_in);
+                }
+            }
             if !dashboard_read {
                 registry.activity.record(&outcome, resource);
             }
@@ -1168,6 +1278,7 @@ impl InternalDispatcher {
             x_amz_target: x_amz_target.as_deref(),
             host: host.as_deref(),
             path: &path,
+            query: uri.query(),
             body: &body,
         };
 
@@ -1281,6 +1392,7 @@ impl InternalDispatcher {
                                     identity::SESSION_NAME_HEADER,
                                     "x-locallycloud-source-arn",
                                     "x-locallycloud-source-account",
+                                    "x-locallycloud-eventbridge-forwarding",
                                     "x-locallycloud-verified-internal-scope",
                                     "x-locallycloud-verified-external-sigv4",
                                     "x-locallycloud-verified-secure-transport",
@@ -1463,6 +1575,7 @@ fn unsigned_public_request(
     host: Option<&str>,
 ) -> bool {
     match service {
+        "lambda" => *method == Method::GET && lambda::is_layer_download_path(uri.path()),
         "s3" => *method == Method::OPTIONS,
         "cognito-idp" => {
             (cognito_public_region(uri.path()).is_some()
@@ -1653,6 +1766,39 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn only_layer_content_get_uses_capability_authorization() {
+        let headers = HeaderMap::new();
+        let download = "/2018-10-31/layers/shared/versions/1/content?token=opaque"
+            .parse()
+            .unwrap();
+        assert!(unsigned_public_request(
+            "lambda",
+            &Method::GET,
+            &download,
+            &headers,
+            None
+        ));
+        for method in [Method::HEAD, Method::POST, Method::DELETE] {
+            assert!(!unsigned_public_request(
+                "lambda", &method, &download, &headers, None
+            ));
+        }
+        for path in [
+            "/2018-10-31/layers/shared/versions/1",
+            "/2018-10-31/layers/shared/versions/1/policy",
+            "/2015-03-31/functions/shared/code",
+        ] {
+            assert!(!unsigned_public_request(
+                "lambda",
+                &Method::GET,
+                &path.parse().unwrap(),
+                &headers,
+                None
+            ));
+        }
+    }
+
+    #[test]
     fn cognito_get_user_uses_token_authentication_only_at_the_public_root() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1841,6 +1987,9 @@ mod tests {
                 assert!(!request.headers.contains_key("x-locallycloud-source-arn"));
                 assert!(!request
                     .headers
+                    .contains_key("x-locallycloud-eventbridge-forwarding"));
+                assert!(!request
+                    .headers
                     .contains_key("x-locallycloud-source-account"));
                 assert!(!request
                     .headers
@@ -1857,6 +2006,10 @@ mod tests {
         let path = "/execute-api/west/dev/orders".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(identity::PRINCIPAL_HEADER, "forged".parse().unwrap());
+        headers.insert(
+            "x-locallycloud-eventbridge-forwarding",
+            HeaderValue::from_static("1"),
+        );
         headers.insert(
             "x-locallycloud-source-arn",
             "arn:aws:sns:us-east-1:000000000000:forged".parse().unwrap(),
@@ -2084,7 +2237,8 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_region_keeps_strict_external_verification() {
-        let dispatcher = strict_dispatcher(false);
+        let meter = Arc::new(crate::metering::Meter::new());
+        let dispatcher = strict_dispatcher(false).with_meter(meter.clone());
         let mut headers = HeaderMap::new();
         headers.insert("x-amz-target", "AmazonSQS.ListQueues".parse().unwrap());
         headers.insert("x-locallycloud-dashboard", "1".parse().unwrap());
@@ -2099,6 +2253,17 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), 403);
+        assert!(meter.snapshot().is_empty());
+        dispatcher
+            .dispatch(
+                &Method::POST,
+                &"/".parse().unwrap(),
+                &headers,
+                Bytes::from_static(b"{}"),
+                "external",
+            )
+            .await;
+        assert_eq!(meter.snapshot()[0].requests, 1);
         headers.remove("x-amz-target");
         let response = dispatcher
             .dispatch_dashboard(
@@ -2338,7 +2503,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxied_service_to_dead_backend_returns_502() {
+    async fn proxied_service_to_dead_backend_returns_aws_unsupported_operation() {
         let d = dispatcher("http://127.0.0.1:1");
         let mut headers = HeaderMap::new();
         headers.insert("authorization", auth("sns").parse().unwrap());
@@ -2351,7 +2516,7 @@ mod tests {
                 "rid",
             )
             .await;
-        assert_eq!(resp.status(), 502);
+        assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]
@@ -2379,11 +2544,11 @@ mod tests {
             let d = d.clone();
             handles.push(tokio::spawn(async move {
                 let (headers, expected): (HeaderMap, u16) = match i % 3 {
-                    // proxied to a dead backend -> 502
+                    // unavailable optional fallback -> AWS UnsupportedOperation
                     0 => {
                         let mut h = HeaderMap::new();
                         h.insert("authorization", auth("sns").parse().unwrap());
-                        (h, 502)
+                        (h, 400)
                     }
                     // native handler -> 200
                     1 => {
@@ -2418,7 +2583,7 @@ mod tests {
 
     #[tokio::test]
     async fn unhealthy_backend_fast_fails_without_forwarding() {
-        // Backend is live and would return 200, but health is marked unhealthy → 502.
+        // An unhealthy fallback exposes the native boundary without forwarding.
         let backend = spawn_ok_backend().await;
         let d = dispatcher_with_health(&backend, false);
         let mut headers = HeaderMap::new();
@@ -2434,9 +2599,39 @@ mod tests {
             .await;
         assert_eq!(
             resp.status(),
-            502,
+            400,
             "fast-fail should not forward to the live backend"
         );
+    }
+
+    #[tokio::test]
+    async fn oam_without_available_fallback_has_an_aws_rest_json_error() {
+        let d = dispatcher_with_health("http://127.0.0.1:1", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", auth("oam").parse().unwrap());
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        let response = d
+            .dispatch(
+                &Method::POST,
+                &"/ListLinks".parse().unwrap(),
+                &headers,
+                Bytes::from_static(b"{}"),
+                "oam-repro",
+            )
+            .await;
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.headers()["x-amzn-errortype"],
+            "UnsupportedOperation"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("optional fallback backend is unavailable"));
     }
 
     #[tokio::test]

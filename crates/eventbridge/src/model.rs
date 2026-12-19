@@ -75,6 +75,8 @@ pub struct EventBus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchivedEvent {
+    #[serde(default)]
+    pub forwarded: Option<bool>,
     pub event: Value,
     pub time: OffsetDateTime,
 }
@@ -130,6 +132,13 @@ pub struct ScheduleGroup {
     pub tags: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ScheduleState {
+    Enabled,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Schedule {
     pub name: String,
@@ -142,7 +151,7 @@ pub struct Schedule {
     pub flexible_window: Value,
     pub start_date: Option<OffsetDateTime>,
     pub end_date: Option<OffsetDateTime>,
-    pub state: String,
+    pub state: ScheduleState,
     pub action_after_completion: String,
     pub kms_key_arn: Option<String>,
     pub target: Value,
@@ -178,6 +187,8 @@ pub struct Pipe {
     pub source_start_timestamp: f64,
     #[serde(default)]
     pub source_cursor: usize,
+    #[serde(skip)]
+    pub(crate) state_reason: Option<&'static str>,
 }
 
 pub(crate) fn source_start_timestamp() -> f64 {

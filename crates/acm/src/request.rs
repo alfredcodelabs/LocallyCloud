@@ -1,6 +1,8 @@
 //! Public certificate requests remain pending until ownership is validated.
 use super::*;
 
+const CERTIFICATE_REQUEST_TOKEN_SECONDS: i64 = 60 * 60;
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct PendingRequest {
     pub token: Option<String>,
@@ -140,7 +142,7 @@ impl AcmHandler {
         let certs = state.certs.entry(scope.clone()).or_default();
         if let Some(token) = token {
             if let Some(existing) = certs.values().find(|cert| {
-                current.saturating_sub(cert.imported_at) < 3600
+                current.saturating_sub(cert.imported_at) < CERTIFICATE_REQUEST_TOKEN_SECONDS
                     && cert
                         .request
                         .as_ref()

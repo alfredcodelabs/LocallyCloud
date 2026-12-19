@@ -1,0 +1,9 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-events-endpoint.json",
+  "retrievedAt": "2026-12-12",
+  "schemaSha256": "069a07e8f408545389b2c3172c8084f38db9fcdb3bf47674e3d952c64d605289",
+  "typeName": "AWS::Events::Endpoint",
+  "primaryIdentifier": [
+    "/properties/Name"
+  ]
+}

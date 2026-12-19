@@ -7,7 +7,7 @@ use http::{HeaderMap, Method, Uri};
 use super::identity::CallerIdentity;
 use super::RequestIdentity;
 
-pub const AUTHORIZATION_EVALUATOR_VERSION: u16 = 1;
+pub const AUTHORIZATION_EVALUATOR_VERSION: u16 = 2;
 
 /// Secret material is returned only to Core's request verifier, never to a service handler.
 #[derive(Clone)]
@@ -74,6 +74,10 @@ pub struct ResourcePolicyEvaluationRequest {
 /// Authorization for a service to use one IAM role for one concrete operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRoleAuthorizationRequest {
+    /// Region of the downstream AWS request, supplied by the native adapter.
+    /// None is reserved for trust-only checks without a downstream request.
+    /// Never inherit the operator's region from caller_context.
+    pub execution_region: Option<String>,
     /// Only Core-attested delegation may identify an operator without signing credentials.
     pub delegated_caller: Option<CallerIdentity>,
     /// Verified operator context used for PassRole, never inherited by service execution.
@@ -100,6 +104,104 @@ pub enum AuthorizationError {
     Internal,
 }
 
+/// The policy that decided an IAM denial, named as AWS access-denied messages name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialReason {
+    NoIdentityAllow,
+    IdentityExplicitDeny,
+    NoBoundaryAllow,
+    BoundaryExplicitDeny,
+    NoSessionAllow,
+    SessionExplicitDeny,
+    NoResourceAllow,
+    ResourceExplicitDeny,
+}
+
+const ANY_RESOURCE: &str = "*";
+
+/// An authenticated, same-account denial that AWS explains to the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denial {
+    pub principal_arn: String,
+    pub action: String,
+    pub resource: String,
+    pub reason: DenialReason,
+}
+
+impl Denial {
+    /// The IAM access-denied message most services return.
+    pub fn message(&self) -> String {
+        self.render(|resource| format!(" on resource: {resource}"))
+    }
+
+    /// Amazon S3 quotes the resource in its access-denied message.
+    pub fn s3_message(&self) -> String {
+        self.render(|resource| format!(" on resource: \"{resource}\""))
+    }
+
+    /// AWS names the resource only when the action targets one.
+    fn render(&self, on_resource: impl Fn(&str) -> String) -> String {
+        let resource = match self.resource.as_str() {
+            ANY_RESOURCE => String::new(),
+            resource => on_resource(resource),
+        };
+        format!(
+            "User: {} is not authorized to perform: {}{resource} {}",
+            self.principal_arn,
+            self.action,
+            self.clause()
+        )
+    }
+
+    fn clause(&self) -> String {
+        let implicit =
+            |policy: &str| format!("because no {policy} allows the {} action", self.action);
+        let explicit = |policy: &str| format!("with an explicit deny in {policy}");
+        match self.reason {
+            DenialReason::NoIdentityAllow => implicit("identity-based policy"),
+            DenialReason::IdentityExplicitDeny => explicit("an identity-based policy"),
+            DenialReason::NoBoundaryAllow => implicit("permissions boundary"),
+            DenialReason::BoundaryExplicitDeny => explicit("a permissions boundary"),
+            DenialReason::NoSessionAllow => implicit("session policy"),
+            DenialReason::SessionExplicitDeny => explicit("a session policy"),
+            DenialReason::NoResourceAllow => implicit("resource-based policy"),
+            DenialReason::ResourceExplicitDeny => explicit("a resource-based policy"),
+        }
+    }
+}
+
+/// An authorization failure, with the AWS explanation when the caller may receive one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub error: AuthorizationError,
+    pub denial: Option<Box<Denial>>,
+}
+
+impl From<AuthorizationError> for Refusal {
+    fn from(error: AuthorizationError) -> Self {
+        Self {
+            error,
+            denial: None,
+        }
+    }
+}
+
+impl Refusal {
+    /// The AWS access-denied message, or the service's generic text when unexplained.
+    pub fn message_or(&self, unexplained: &str) -> String {
+        self.denial
+            .as_ref()
+            .map_or_else(|| unexplained.into(), |denial| denial.message())
+    }
+
+    pub fn denied(denial: Denial) -> Self {
+        Self {
+            error: AuthorizationError::Denied,
+            denial: Some(Box::new(denial)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResourcePolicyError {
     #[error("malformed resource policy: {0}")]
@@ -116,6 +218,25 @@ pub enum CredentialFailure {
 }
 
 pub trait AuthorizationEvaluator: Send + Sync {
+    /// Provision only a supported service's linked role after evaluating the
+    /// original caller's IAM permission. May perform blocking state I/O.
+    fn ensure_service_linked_role(
+        &self,
+        _caller: AuthorizationRequest,
+        _service_principal: &str,
+    ) -> Result<(), AuthorizationError> {
+        Err(AuthorizationError::Unavailable)
+    }
+
+    /// Trusted in-process lookup only; it never bypasses caller authorization to create a role.
+    fn service_linked_role_exists(
+        &self,
+        _account: &str,
+        _service_principal: &str,
+    ) -> Result<bool, AuthorizationError> {
+        Err(AuthorizationError::Unavailable)
+    }
+
     /// Filter access through this endpoint document alone, independent of identity grants.
     fn evaluate_endpoint_policy(
         &self,
@@ -141,9 +262,22 @@ pub trait AuthorizationEvaluator: Send + Sync {
 
     fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError>;
 
+    /// `authorize`, explaining an IAM denial the way AWS reports it to the caller.
+    fn authorize_explained(&self, request: AuthorizationRequest) -> Result<(), Refusal> {
+        self.authorize(request).map_err(Refusal::from)
+    }
+
     fn validate_resource_policy(&self, _document: &str) -> Result<(), ResourcePolicyError> {
         Err(ResourcePolicyError::Unsupported(
             "resource policies unavailable".into(),
+        ))
+    }
+
+    /// Parse SCP syntax with the same engine that will enforce the document.
+    /// Organizations calls this before committing policy content.
+    fn validate_service_control_policy(&self, _document: &str) -> Result<(), ResourcePolicyError> {
+        Err(ResourcePolicyError::Unsupported(
+            "service control policies unavailable".into(),
         ))
     }
 
@@ -169,6 +303,18 @@ pub trait AuthorizationEvaluator: Send + Sync {
         _owner_account: &str,
     ) -> Result<(), AuthorizationError> {
         Err(AuthorizationError::Denied)
+    }
+
+    /// `authorize_resource_policy`, explaining a same-account denial as AWS does.
+    /// Cross-account denials carry no explanation.
+    fn authorize_resource_policy_explained(
+        &self,
+        request: AuthorizationRequest,
+        document: Option<&str>,
+        owner_account: &str,
+    ) -> Result<(), Refusal> {
+        self.authorize_resource_policy(request, document, owner_account)
+            .map_err(Refusal::from)
     }
 
     /// Check caller PassRole, role trust, and the role's action/resource policy.
@@ -265,6 +411,12 @@ pub trait AuthorizationEvaluator: Send + Sync {
         Ok(None)
     }
 
+    /// Look up the immutable IAM identity behind an exact user or role ARN.
+    /// This is an identity lookup, independent of caller authentication.
+    fn iam_principal_id(&self, _arn: &str) -> Option<String> {
+        None
+    }
+
     /// Identify an account root from credential provenance, never a supplied ARN.
     /// Legacy sessions without an authenticated root issuer must return false.
     fn is_account_root(
@@ -272,6 +424,12 @@ pub trait AuthorizationEvaluator: Send + Sync {
         _request_identity: &RequestIdentity,
     ) -> Result<bool, AuthorizationError> {
         Ok(false)
+    }
+
+    /// Explain a denial decided by a service-owned resource policy, such as a KMS key
+    /// policy. Delegated and cross-account callers receive no explanation.
+    fn explain_resource_policy_denial(&self, _request: &AuthorizationRequest) -> Option<Denial> {
+        None
     }
 
     /// Key-policy direct grants cannot override explicit IAM Deny, boundaries or session limits.
@@ -423,6 +581,18 @@ pub fn authorize_native_read(
     action: &str,
     resource: &str,
 ) -> Result<(), AuthorizationError> {
+    authorize_native_read_explained(registry, request, service, action, resource)
+        .map_err(|refusal| refusal.error)
+}
+
+/// `authorize_native_read`, explaining an IAM denial the way AWS reports it.
+pub fn authorize_native_read_explained(
+    registry: &std::sync::Weak<crate::registry::ServiceRegistry>,
+    request: &crate::handler::ServiceRequest,
+    service: &str,
+    action: &str,
+    resource: &str,
+) -> Result<(), Refusal> {
     // Standalone native handlers can run without IAM; Core rejects a missing registry
     // before external dispatch, so this does not bypass configured ingress enforcement.
     let Some(registry) = registry.upgrade() else {
@@ -437,7 +607,7 @@ pub fn authorize_native_read(
         return Ok(());
     }
     let (request_identity, delegated_identity) = verified_caller(evaluator.as_ref(), request)?;
-    evaluator.authorize(AuthorizationRequest {
+    evaluator.authorize_explained(AuthorizationRequest {
         request_identity,
         delegated_identity,
         source_service: service.into(),
@@ -466,6 +636,22 @@ mod caller_tests {
                 .then(|| "arn:aws:iam::000000000000:user/operator".into()))
         }
     }
+    #[test]
+    fn refusals_use_the_aws_message_only_when_explained() {
+        let unexplained = Refusal::from(AuthorizationError::Denied);
+        assert_eq!(unexplained.message_or("generic"), "generic");
+        let explained = Refusal::denied(Denial {
+            principal_arn: "arn:aws:iam::000000000000:user/reader".into(),
+            action: "kms:ListKeys".into(),
+            resource: "*".into(),
+            reason: DenialReason::SessionExplicitDeny,
+        });
+        assert_eq!(
+            explained.message_or("generic"),
+            "User: arn:aws:iam::000000000000:user/reader is not authorized to perform: kms:ListKeys with an explicit deny in a session policy"
+        );
+    }
+
     #[test]
     fn attested_invocation_still_requires_execute_api_signing_scope() {
         let mut request = ServiceRequest {

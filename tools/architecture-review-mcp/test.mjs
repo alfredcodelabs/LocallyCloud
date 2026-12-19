@@ -83,6 +83,17 @@ try {
   assert(!model.nodes.some(n => n.name === 'External bank'));
   assert((await call('propose_model_change', { baseDigest: context.baseDigest, change: { type: 'delete-node', id: 'worker' } })).isError);
   assert.equal(await readFile(canonical, 'utf8'), before);
+  const boundary = { context: 'Internal, low volume', stage: 'Phase 1', crossing: 'Queue to worker', actor: 'Consumer', data: 'Event', owner: 'Team', control: 'Check identity', source: 'adr.md', flowIds: ['demo-3'] };
+  const change = { type: 'add-boundaries', views: [{ id: 'L1', name: 'Ingress', nodeIds: ['queue', 'worker'], boundary }] };
+  const plan = await call('propose_model_change', { baseDigest: context.baseDigest, change });
+  assert(!plan.isError, plan.content[0].text);
+  const mapped = await R.checkProposal(model, JSON.parse(plan.content[0].text).proposal);
+  assert.equal(await readFile(canonical, 'utf8'), before);
+  await writeFile(canonical, JSON.stringify(mapped));
+  const scoped = JSON.parse((await call('read_review_context', { view: 'L1' })).content[0].text);
+  assert.deepEqual(scoped.boundary, boundary);
+  assert.equal(scoped.filteredEdgeCount, 1);
+  await writeFile(canonical, before);
   model.review.revision++;
   await writeFile(canonical, JSON.stringify(model));
   assert((await call('propose_answer', valid)).isError, 'Reject stale context');
@@ -100,7 +111,7 @@ try {
   const evidence = await call('read_evidence', { target: 'system' });
   assert(!evidence.isError);
   assert(!evidence.content[0].text.includes('root:'));
-  assert.equal((await readdir(path.join(dir, 'proposals'))).length, 2);
+  assert.equal((await readdir(path.join(dir, 'proposals'))).length, 3);
   assert.equal(stderr, '');
 } catch (error) { console.error("MCP stderr:", stderr); throw error; } finally { await client.close(); }
 // Exercise modern-era negotiation and an oversized raw message over real stdio.

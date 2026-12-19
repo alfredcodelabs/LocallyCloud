@@ -1,0 +1,9 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-s3-multiregionaccesspointpolicy.json",
+  "retrievedAt": "2026-12-12",
+  "schemaSha256": "ee715f0d6678c0775be2855e3ec0e6a33011f8e528f40131159b3a8c08c62ce9",
+  "typeName": "AWS::S3::MultiRegionAccessPointPolicy",
+  "primaryIdentifier": [
+    "/properties/MrapName"
+  ]
+}

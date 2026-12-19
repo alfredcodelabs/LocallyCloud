@@ -5,6 +5,10 @@ mod durability;
 #[cfg(test)]
 mod event_invoke_tests;
 mod event_sources;
+pub(crate) mod function_state_events;
+mod layer_download;
+#[cfg(test)]
+mod layer_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -45,9 +49,10 @@ use crate::control_plane::{
 };
 use crate::error::LambdaError;
 use crate::esm::{
-    create_mapping, parse_batching_window, parse_scaling_config, run_workers,
-    update_response_types, validate_batch_configuration, validate_batch_size, BatchSource,
-    DynamoDbBatchSource, EsmStore, KinesisBatchSource, SourceType, SqsBatchSource,
+    create_mapping, parse_batching_window, parse_provisioned_poller_config, parse_scaling_config,
+    run_workers, update_response_types, validate_batch_configuration, validate_batch_size,
+    validate_polling_configuration, BatchSource, DynamoDbBatchSource, EsmStore, KinesisBatchSource,
+    SourceType, SqsBatchSource,
 };
 use crate::executor::{DestinationRouter, Executor};
 use crate::model::{function_arn, resolve_function_name, FunctionStore, LayerStore, VpcConfig};
@@ -72,6 +77,8 @@ pub struct LambdaHandler {
     esm_gate: Arc<tokio::sync::Mutex<()>>,
     persistence: Mutex<Option<Arc<crate::persistence::LambdaPersistence>>>,
     metadata_gate: Arc<tokio::sync::Mutex<()>>,
+    state_events: Arc<function_state_events::StateEventWorker>,
+    layer_download: layer_download::LayerDownloads,
 }
 
 struct EsmWorker {
@@ -94,7 +101,8 @@ impl LambdaHandler {
         Self::with_config_parts(registry, executor, LambdaConcurrencyConfig::default())
     }
 
-    pub fn with_concurrency_config(config: LambdaConcurrencyConfig) -> Self {
+    #[cfg(test)]
+    fn with_concurrency_config(config: LambdaConcurrencyConfig) -> Self {
         Self::with_config_parts(Weak::new(), None, config)
     }
 
@@ -134,6 +142,8 @@ impl LambdaHandler {
             esm_gate: Arc::new(tokio::sync::Mutex::new(())),
             persistence: Mutex::new(None),
             metadata_gate: Arc::new(tokio::sync::Mutex::new(())),
+            state_events: Arc::new(function_state_events::StateEventWorker::default()),
+            layer_download: layer_download::LayerDownloads::default(),
         }
     }
 
@@ -162,6 +172,10 @@ impl LambdaHandler {
 
     /// Resume configured workers only after sibling handlers have been registered.
     pub fn resume_event_sources(&self) {
+        self.state_events.kick(
+            self.persistence.lock().unwrap().clone(),
+            self.registry.clone(),
+        );
         let controller = self.esm_controller();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -184,6 +198,14 @@ impl LambdaHandler {
                 );
             }
         });
+    }
+
+    pub fn set_state_events_delivery_timeout(&self, timeout: Duration) {
+        self.state_events.set_delivery_timeout(timeout);
+    }
+
+    pub fn set_state_events_retry_interval(&self, interval: Duration) {
+        self.state_events.set_retry_interval(interval);
     }
 
     /// Inject the EC2 control plane used to validate Lambda VPC selections.
@@ -275,7 +297,7 @@ impl LambdaHandler {
             .network_selection_lease(account, region, &subnet_ids, &security_group_ids)
             .ok_or_else(|| {
                 LambdaError::InvalidParameterValue(
-                    "VPC subnets and security groups must exist in one VPC in this account and region"
+                    "VPC subnets must be accessible and security groups must belong to this account in one VPC and region"
                         .into(),
                 )
             })?;
@@ -289,43 +311,19 @@ impl LambdaHandler {
     }
 
     /// Build a handler with the data plane wired to `executor`.
-    pub fn with_executor(executor: Arc<Executor>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_executor(executor: Arc<Executor>) -> Self {
         Self::with_parts(Weak::new(), Some(executor))
     }
 
     fn validate_layer_references(
         &self,
-        region: &str,
-        account: &str,
+        req: &ServiceRequest,
         input: &Value,
     ) -> Result<(), LambdaError> {
-        if input.get("Layers").is_none() {
-            return Ok(());
-        }
         for arn in parse_layers(input)? {
-            let parts: Vec<&str> = arn.split(':').collect();
-            if parts.len() != 8
-                || parts[..4] != ["arn", "aws", "lambda", region]
-                || parts[4] != account
-                || parts[5] != "layer"
-                || parts[6].is_empty()
-            {
-                return Err(LambdaError::InvalidParameterValue(format!(
-                    "invalid layer version ARN: {arn}"
-                )));
-            }
-            let version = parts[7].parse::<u64>().map_err(|_| {
-                LambdaError::InvalidParameterValue(format!("invalid layer version ARN: {arn}"))
-            })?;
-            if self
-                .layers
-                .get_version(account, region, parts[6], version)
-                .is_none()
-            {
-                return Err(LambdaError::ResourceNotFound(format!(
-                    "Layer version not found: {arn}"
-                )));
-            }
+            let reference = crate::layer_policy::LayerReference::parse(&arn, &req.region)?;
+            authorization::check_layer_access(self, req, &reference)?;
         }
         Ok(())
     }
@@ -617,7 +615,7 @@ impl LambdaHandler {
                 Method::POST => {
                     let input = parse_json(&req.body)?;
                     let input = self.materialize_s3_zip(req, &input, Some("Code")).await?;
-                    self.validate_layer_references(region, account, &input)?;
+                    self.validate_layer_references(req, &input)?;
                     let vpc = self.validate_vpc_config(account, region, &input)?;
                     let image = self
                         .resolve_function_image(req, &input, Some("Code"))
@@ -642,7 +640,13 @@ impl LambdaHandler {
                     }
                     Ok(result)
                 }
-                Method::GET => list_functions(&self.store, region, account),
+                Method::GET => list_functions(
+                    &self.store,
+                    region,
+                    account,
+                    query_value(req.uri.query().unwrap_or(""), "Marker").as_deref(),
+                    query_value(req.uri.query().unwrap_or(""), "MaxItems").as_deref(),
+                ),
                 _ => Err(unsupported()),
             },
             ["2015-03-31", "functions", name] => match req.method {
@@ -693,7 +697,7 @@ impl LambdaHandler {
                 Method::GET => get_function_configuration(&self.store, region, account, name),
                 Method::PUT => {
                     let input = parse_json(&req.body)?;
-                    self.validate_layer_references(region, account, &input)?;
+                    self.validate_layer_references(req, &input)?;
                     let vpc = self.validate_vpc_config(account, region, &input)?;
                     let result = update_function_configuration(
                         &self.store,
@@ -721,7 +725,9 @@ impl LambdaHandler {
                         &input,
                         image,
                     )?;
-                    self.invalidate_warm(region, account, name).await;
+                    if !crate::control_plane::dry_run(&input)? {
+                        self.invalidate_warm(region, account, name).await;
+                    }
                     Ok(result)
                 }
                 _ => Err(unsupported()),
@@ -824,27 +830,106 @@ impl LambdaHandler {
                 _ => Err(unsupported()),
             },
             ["2018-10-31", "layers"] => match req.method {
+                Method::GET
+                    if query_value(req.uri.query().unwrap_or(""), "find").as_deref()
+                        == Some("LayerVersion") =>
+                {
+                    let reference = layer_version_by_arn(req)?;
+                    authorization::check_layer_access(self, req, &reference)?;
+                    get_layer_version(
+                        &self.layers,
+                        region,
+                        &reference.owner,
+                        &reference.name,
+                        &reference.version.to_string(),
+                    )
+                }
                 Method::GET => list_layers(&self.layers, region, account),
                 _ => Err(unsupported()),
             },
             ["2018-10-31", "layers", name, "versions"] => match req.method {
                 Method::POST => {
+                    let reference =
+                        crate::layer_policy::LayerReference::from_path(name, "1", region, account)?;
+                    reference.require_owner(account)?;
                     let input = parse_json(&req.body)?;
                     let input = self
                         .materialize_s3_zip(req, &input, Some("Content"))
                         .await?;
-                    publish_layer_version(&self.layers, region, account, name, &input)
+                    publish_layer_version(&self.layers, region, account, &reference.name, &input)
                 }
-                Method::GET => list_layer_versions(&self.layers, region, account, name),
-                _ => Err(unsupported()),
-            },
-            ["2018-10-31", "layers", name, "versions", version] => match req.method {
-                Method::GET => get_layer_version(&self.layers, region, account, name, version),
-                Method::DELETE => {
-                    delete_layer_version(&self.layers, region, account, name, version)
+                Method::GET => {
+                    let reference =
+                        crate::layer_policy::LayerReference::from_path(name, "1", region, account)?;
+                    reference.require_owner(account)?;
+                    list_layer_versions(&self.layers, region, account, &reference.name)
                 }
                 _ => Err(unsupported()),
             },
+            ["2018-10-31", "layers", name, "versions", version] => {
+                let reference =
+                    crate::layer_policy::LayerReference::from_path(name, version, region, account)?;
+                match req.method {
+                    Method::GET => {
+                        authorization::check_layer_access(self, req, &reference)?;
+                        get_layer_version(
+                            &self.layers,
+                            region,
+                            &reference.owner,
+                            &reference.name,
+                            version,
+                        )
+                    }
+                    Method::DELETE => {
+                        reference.require_owner(account)?;
+                        delete_layer_version(
+                            &self.layers,
+                            region,
+                            account,
+                            &reference.name,
+                            version,
+                        )
+                    }
+                    _ => Err(unsupported()),
+                }
+            }
+            ["2018-10-31", "layers", name, "versions", version, "policy"] => {
+                let reference =
+                    crate::layer_policy::LayerReference::from_path(name, version, region, account)?;
+                reference.require_owner(account)?;
+                match req.method {
+                    Method::POST => Ok((
+                        201,
+                        Some(self.layers.add_layer_permission(
+                            &reference,
+                            region,
+                            &parse_json(&req.body)?,
+                            query_value(req.uri.query().unwrap_or(""), "RevisionId").as_deref(),
+                        )?),
+                    )),
+                    Method::GET => {
+                        Ok((200, Some(self.layers.get_layer_policy(&reference, region)?)))
+                    }
+                    _ => Err(unsupported()),
+                }
+            }
+            ["2018-10-31", "layers", name, "versions", version, "policy", id] => {
+                let reference =
+                    crate::layer_policy::LayerReference::from_path(name, version, region, account)?;
+                reference.require_owner(account)?;
+                match req.method {
+                    Method::DELETE => {
+                        self.layers.remove_layer_permission(
+                            &reference,
+                            region,
+                            &percent_decode_path(id),
+                            query_value(req.uri.query().unwrap_or(""), "RevisionId").as_deref(),
+                        )?;
+                        Ok((204, None))
+                    }
+                    _ => Err(unsupported()),
+                }
+            }
             ["2019-09-30", "functions", name, "provisioned-concurrency"] => {
                 let query = req.uri.query().unwrap_or("");
                 match req.method {
@@ -958,25 +1043,15 @@ impl LambdaHandler {
                 }
                 Method::GET => {
                     let query = req.uri.query().unwrap_or("");
-                    let function_filter = query_value(query, "FunctionName")
-                        .and_then(|n| resolve_function_name(&n, region).ok())
-                        .map(|n| function_arn(region, account, &n));
-                    let source_filter = query_value(query, "EventSourceArn");
-                    let list: Vec<Value> = self
-                        .esm
-                        .list(function_filter.as_deref(), source_filter.as_deref())
-                        .iter()
-                        .filter(|mapping| {
-                            mapping.function_arn.starts_with(&format!(
-                                "arn:aws:lambda:{region}:{account}:function:"
-                            ))
-                        })
-                        .map(|e| e.to_json())
-                        .collect();
-                    Ok((
-                        200,
-                        Some(serde_json::json!({ "EventSourceMappings": list })),
-                    ))
+                    let page = self.esm.list_page(
+                        account,
+                        region,
+                        query_value(query, "FunctionName").as_deref(),
+                        query_value(query, "EventSourceArn").as_deref(),
+                        query_value(query, "Marker").as_deref(),
+                        query_value(query, "MaxItems").as_deref(),
+                    )?;
+                    Ok((200, Some(page)))
                 }
                 _ => Err(unsupported()),
             },
@@ -1034,16 +1109,33 @@ impl LambdaHandler {
                                     &input,
                                     existing.maximum_batching_window_in_seconds,
                                 )?;
+                                let provisioned_update =
+                                    parse_provisioned_poller_config(&input, source_type)?;
+                                let provisioned = provisioned_update
+                                    .unwrap_or(existing.provisioned_poller_config);
+                                let maximum_concurrency =
+                                    parse_scaling_config(&input, source_type)?;
+                                let effective_maximum =
+                                    maximum_concurrency.unwrap_or(existing.maximum_concurrency);
+                                validate_polling_configuration(effective_maximum, provisioned)?;
                                 validate_batch_configuration(
                                     source_type,
                                     &existing.event_source_arn,
                                     batch_size.unwrap_or(existing.batch_size),
                                     window,
+                                    provisioned.is_some(),
                                 )?;
-                                let maximum_concurrency =
-                                    parse_scaling_config(&input, source_type)?;
                                 let function_response_types = update_response_types(&input)?;
-                                let enabled = input.get("Enabled").and_then(Value::as_bool);
+                                let enabled = input
+                                    .get("Enabled")
+                                    .map(|value| {
+                                        value.as_bool().ok_or_else(|| {
+                                            LambdaError::InvalidParameterValue(
+                                                "Enabled must be a boolean".into(),
+                                            )
+                                        })
+                                    })
+                                    .transpose()?;
                                 let updated = controller
                                     .esm
                                     .update(&uuid, |e| {
@@ -1053,6 +1145,9 @@ impl LambdaHandler {
                                         e.maximum_batching_window_in_seconds = window;
                                         if let Some(maximum) = maximum_concurrency {
                                             e.maximum_concurrency = maximum;
+                                        }
+                                        if let Some(provisioned) = provisioned_update {
+                                            e.provisioned_poller_config = provisioned;
                                         }
                                         if let Some(types) = function_response_types {
                                             e.function_response_types = types;
@@ -1178,6 +1273,7 @@ impl LambdaHandler {
 impl LambdaHandler {
     /// Stop background polling before draining all execution environments.
     pub async fn shutdown(&self) {
+        self.state_events.shutdown().await;
         let workers = self
             .esm_workers
             .lock()
@@ -1228,6 +1324,9 @@ impl NativeHandler for LambdaHandler {
     }
 
     async fn handle(&self, request: ServiceRequest) -> Response {
+        if locallycloud_core::integration::lambda::is_layer_download_path(request.uri.path()) {
+            return self.download_layer(&request);
+        }
         let segments: Vec<&str> = request.uri.path().trim_matches('/').split('/').collect();
         let route = authorization::route_action(
             &segments,
@@ -1235,7 +1334,7 @@ impl NativeHandler for LambdaHandler {
             request.uri.query().unwrap_or(""),
         );
         let operation = route.as_ref().map(authorization::RouteAction::operation);
-        if let Err(error) = validate_function_path(&request) {
+        if let Err(error) = validate_function_path(&request, operation == Some(INVOKE_OPERATION)) {
             return error.into_response(&request.request_id, operation);
         }
         if let Err(error) = authorization::check(self, &request) {
@@ -1246,13 +1345,16 @@ impl NativeHandler for LambdaHandler {
             return self.invoke(&request).await;
         }
         match self.route_durable(&request).await {
-            Ok((status, body)) => json_response(status, body),
+            Ok((status, mut body)) => match self.layer_download_location(&request, &mut body) {
+                Ok(()) => json_response(status, body),
+                Err(error) => error.into_response(&request.request_id, operation),
+            },
             Err(err) => err.into_response(&request.request_id, operation),
         }
     }
 }
 
-fn validate_function_path(request: &ServiceRequest) -> Result<(), LambdaError> {
+fn validate_function_path(request: &ServiceRequest, invocation: bool) -> Result<(), LambdaError> {
     let mut segments = request.uri.path().trim_matches('/').split('/');
     segments.next();
     if segments.next() != Some("functions") {
@@ -1261,6 +1363,14 @@ fn validate_function_path(request: &ServiceRequest) -> Result<(), LambdaError> {
     let Some(reference) = segments.next() else {
         return Ok(());
     };
+    if invocation {
+        return crate::model::invocation_account(
+            &percent_decode_path(reference),
+            &request.region,
+            &request.account_id,
+        )
+        .map(|_| ());
+    }
     crate::model::validate_function_scope(
         &percent_decode_path(reference),
         &request.region,
@@ -1313,7 +1423,12 @@ impl LambdaHandler {
             }
         };
 
-        let (region, account) = (req.region.as_str(), req.account_id.as_str());
+        let owner = match crate::model::invocation_account(&name_ref, &req.region, &req.account_id)
+        {
+            Ok(owner) => owner,
+            Err(error) => return error.into_response(&req.request_id, Some(INVOKE_OPERATION)),
+        };
+        let (region, account) = (req.region.as_str(), owner.as_str());
         let name = match resolve_function_name(&name_ref, region) {
             Ok(n) => n,
             Err(e) => return e.into_response(&req.request_id, Some(INVOKE_OPERATION)),
@@ -1596,7 +1711,9 @@ fn esm_trace_header(event: &Value) -> Option<String> {
 fn map_internal_lambda_error(error: LambdaError) -> LambdaInternalError {
     match error {
         LambdaError::ResourceNotFound(_) => LambdaInternalError::NotFound,
-        LambdaError::ResourceConflict(_) => LambdaInternalError::InvalidState,
+        LambdaError::ResourceConflict(_) | LambdaError::PreconditionFailed(_) => {
+            LambdaInternalError::InvalidState
+        }
         LambdaError::TooManyRequests(_) => LambdaInternalError::Throttled,
         LambdaError::LocalCapacityExceeded(_) => LambdaInternalError::LocalCapacityExceeded,
         LambdaError::InvalidParameterValue(_)
@@ -1606,7 +1723,8 @@ fn map_internal_lambda_error(error: LambdaError) -> LambdaInternalError {
         | LambdaError::CodeStorageExceeded(_)
         | LambdaError::PolicyLengthExceeded(_)
         | LambdaError::InternalError(_)
-        | LambdaError::NotImplemented(_) => LambdaInternalError::Internal,
+        | LambdaError::NotImplemented(_)
+        | LambdaError::UnsupportedOperation(_) => LambdaInternalError::Internal,
     }
 }
 
@@ -1623,8 +1741,17 @@ fn validate_async_payload(payload: &[u8]) -> Result<(), LambdaError> {
     Ok(())
 }
 
+/// The SDK's GetLayerVersionByArn route carries its version ARN in the query.
+fn layer_version_by_arn(
+    req: &ServiceRequest,
+) -> Result<crate::layer_policy::LayerReference, LambdaError> {
+    let arn = query_value(req.uri.query().unwrap_or(""), "Arn")
+        .ok_or_else(|| LambdaError::InvalidParameterValue("Arn is required".into()))?;
+    crate::layer_policy::LayerReference::from_api_arn(&arn, &req.region)
+}
+
 /// Extract a single query parameter value.
-fn percent_decode_path(value: &str) -> String {
+pub(crate) fn percent_decode_path(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -1824,6 +1951,7 @@ impl DestinationRouter for RegistryDestinationRouter {
             .as_ref()
             .is_some_and(|evaluator| evaluator.strict_sigv4_required());
         let role_request = ServiceRoleAuthorizationRequest {
+            execution_region: Some((*region).into()),
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: None,
@@ -1968,6 +2096,7 @@ pub async fn register_with_execution_config(
     config: LambdaConcurrencyConfig,
     sqs_esm_max_pollers: u32,
 ) -> Option<Arc<LambdaHandler>> {
+    let download_endpoint = layer_download_registration_endpoint(aws_endpoint_url)?;
     let settings = match std::env::current_dir()
         .map_err(|_| "could not resolve current directory".to_owned())
         .and_then(|current| {
@@ -1981,7 +2110,9 @@ pub async fn register_with_execution_config(
                 cause_code = "invalid_execution_configuration",
                 "Lambda invocation disabled"
             );
-            return Some(register_with_config(registry, config));
+            let handler = register_with_config(registry, config);
+            handler.layer_download.set_endpoint(download_endpoint);
+            return Some(handler);
         }
     };
     register_with_execution_settings(
@@ -1996,6 +2127,40 @@ pub async fn register_with_execution_config(
 
 /// Register with startup-resolved operational settings and no execution environment reads.
 pub async fn register_with_execution_settings(
+    registry: &Arc<ServiceRegistry>,
+    aws_endpoint_url: &str,
+    config: LambdaConcurrencyConfig,
+    sqs_esm_max_pollers: u32,
+    settings: crate::config::ResolvedLambdaExecutionConfig,
+) -> Option<Arc<LambdaHandler>> {
+    let download_endpoint = layer_download_registration_endpoint(aws_endpoint_url)?;
+    let handler = register_with_execution_settings_inner(
+        registry,
+        aws_endpoint_url,
+        config,
+        sqs_esm_max_pollers,
+        settings,
+    )
+    .await?;
+    handler.layer_download.set_endpoint(download_endpoint);
+    Some(handler)
+}
+
+fn layer_download_registration_endpoint(endpoint: &str) -> Option<String> {
+    match layer_download::validate_endpoint(endpoint) {
+        Ok(endpoint) => Some(endpoint),
+        Err(_) => {
+            tracing::error!(
+                service = "lambda",
+                cause_code = "invalid_download_endpoint",
+                "Lambda layer downloads require an HTTP origin endpoint"
+            );
+            None
+        }
+    }
+}
+
+async fn register_with_execution_settings_inner(
     registry: &Arc<ServiceRegistry>,
     aws_endpoint_url: &str,
     config: LambdaConcurrencyConfig,
@@ -3166,6 +3331,15 @@ mod tests {
         let large_json: serde_json::Value = serde_json::from_slice(&large_body).unwrap();
         assert_eq!(large_json["BatchSize"], 15);
         assert_eq!(large_json["MaximumBatchingWindowInSeconds"], 1);
+        let malformed = handler
+            .handle(request(
+                Method::PUT,
+                &format!("/2015-03-31/event-source-mappings/{uuid}"),
+                r#"{"BatchSize":20,"Enabled":"false"}"#,
+            ))
+            .await;
+        assert_eq!(malformed.status(), 400);
+        assert_eq!(handler.esm.get(&uuid).unwrap().batch_size, 15);
         let upd = handler
             .handle(request(
                 Method::PUT,

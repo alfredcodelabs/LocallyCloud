@@ -12,6 +12,48 @@ pub const MAX_SYNC_PAYLOAD_BYTES: usize = 6 * 1024 * 1024;
 /// AWS maximum payload of an asynchronous (`Event`) invocation.
 pub const MAX_ASYNC_PAYLOAD_BYTES: usize = 1024 * 1024;
 
+/// Layer archive downloads carry their own short-lived authorization capability.
+/// Keep the anonymous front-door exception narrower than the layer management API.
+pub fn is_layer_download_path(path: &str) -> bool {
+    let mut segments = path.split('/');
+    matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some(""), Some("2018-10-31"), Some("layers"))
+    ) && segments.next().is_some_and(|name| !name.is_empty())
+        && segments.next() == Some("versions")
+        && segments.next().is_some_and(|version| {
+            !version.starts_with('0')
+                && !version.is_empty()
+                && version.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        && segments.next() == Some("content")
+        && segments.next().is_none()
+}
+
+#[cfg(test)]
+mod download_path_tests {
+    use super::is_layer_download_path;
+
+    #[test]
+    fn layer_download_exception_requires_exact_path_and_positive_version() {
+        assert!(is_layer_download_path(
+            "/2018-10-31/layers/arn%3Aaws%3Alambda%3Aus-west-2%3A123456789012%3Alayer%3Ashared/versions/1/content"
+        ));
+        for path in [
+            "/2018-10-31/layers/shared/versions/1",
+            "/2018-10-31/layers//versions/1/content",
+            "/2018-10-31/layers/shared/versions/0/content",
+            "/2018-10-31/layers/shared/versions/01/content",
+            "/2018-10-31/layers/shared/versions/-1/content",
+            "/2018-10-31/layers/shared/versions/1/content/",
+            "/2018-10-31/layers/shared/versions/1/content/policy",
+            "/2015-03-31/layers/shared/versions/1/content",
+        ] {
+            assert!(!is_layer_download_path(path), "{path}");
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LambdaCallContext {
     pub source_service: String,

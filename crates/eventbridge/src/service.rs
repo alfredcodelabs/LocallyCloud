@@ -1,4 +1,5 @@
 use std::sync::{Arc, Weak};
+#[cfg(test)]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,13 +10,12 @@ use serde_json::{Map, Value};
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::InternalDispatcher;
-use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
 use crate::error::{EventsError, PipesError, SchedulerError};
 use crate::events::{EventsService, RequestContext};
 use crate::http_client::{CurlHttpClient, HttpClient};
-use crate::pipes::PipesService;
+use crate::pipes::{PipesService, PIPE_LIST_LIMIT};
 use crate::schedule::{Clock, SystemClock};
 use crate::scheduler::SchedulerService;
 use crate::store::EbStore;
@@ -72,6 +72,11 @@ struct PipesHandler(Arc<Services>);
 
 #[async_trait]
 impl NativeHandler for EventsHandler {
+    async fn global_endpoint_region(&self, host: &str) -> Option<String> {
+        let hostname = host.to_ascii_lowercase();
+        let id = hostname.strip_suffix(".endpoint.events.amazonaws.com")?;
+        self.0.events.store.endpoints.home_for_id(id).ok().flatten()
+    }
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
         self.0
             .events
@@ -80,7 +85,7 @@ impl NativeHandler for EventsHandler {
             .await
     }
 
-    async fn handle(&self, request: ServiceRequest) -> Response {
+    async fn handle(&self, mut request: ServiceRequest) -> Response {
         let operation = match request
             .headers
             .get("x-amz-target")
@@ -89,31 +94,44 @@ impl NativeHandler for EventsHandler {
             .and_then(|rest| rest.strip_prefix('.'))
             .filter(|operation| !operation.is_empty() && !operation.contains('.'))
         {
-            Some(operation) => operation,
+            Some(operation) => operation.to_string(),
             None => {
                 return EventsError::UnknownOperation("missing or invalid X-Amz-Target".into())
                     .into_response(&request.request_id, None)
             }
         };
-        let body = match parse_body(&request) {
+        let mut body = match parse_body(&request) {
             Ok(body) => body,
             Err(message) => {
                 return EventsError::Validation(message)
-                    .into_response(&request.request_id, Some(operation))
+                    .into_response(&request.request_id, Some(&operation))
             }
         };
-        let producer = match classic_authorization::check(
+        let endpoint = match crate::global_endpoints::prepare(
+            &self.0.events.store,
+            &self.0.registry,
+            &mut request,
+            &operation,
+            &mut body,
+        )
+        .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(error) => return error.into_response(&request.request_id, Some(&operation)),
+        };
+        let mut authorization = match classic_authorization::check(
             &self.0.events.store,
             &self.0.registry,
             &request,
-            operation,
+            &operation,
             &body,
         )
         .await
         {
-            Ok(producer) => producer,
-            Err(error) => return error.into_response(&request.request_id, Some(operation)),
+            Ok(authorization) => authorization,
+            Err(error) => return error.into_response(&request.request_id, Some(&operation)),
         };
+        authorization.endpoint = endpoint;
         // Complete the state commit even if the client disconnects mid-request.
         let services = self.0.clone();
         let owned_operation = operation.to_string();
@@ -128,15 +146,15 @@ impl NativeHandler for EventsHandler {
             };
             services
                 .events
-                .dispatch_with_producer(&owned_operation, &context, &body, producer)
+                .dispatch_with_producer(&owned_operation, &context, &body, authorization)
                 .await
         })
         .await;
         match result {
             Ok(Ok(value)) => json_response(value, "application/x-amz-json-1.1"),
-            Ok(Err(error)) => error.into_response(&request.request_id, Some(operation)),
+            Ok(Err(error)) => error.into_response(&request.request_id, Some(&operation)),
             Err(_) => EventsError::Internal("EventBridge operation failed".into())
-                .into_response(&request.request_id, Some(operation)),
+                .into_response(&request.request_id, Some(&operation)),
         }
     }
 }
@@ -165,21 +183,16 @@ impl NativeHandler for SchedulerHandler {
                 return SchedulerError::Validation(message).into_response(&request.request_id, None)
             }
         };
-        merge_query(&mut body, request.uri.query());
-        if rest_authorization::check(
+        merge_query(&mut body, request.uri.query(), RestQuery::Scheduler);
+        if let Err(refusal) = rest_authorization::check(
             &self.0.registry,
             &request,
             "scheduler",
             operation,
             path_value.as_deref(),
             &body,
-        )
-        .is_err()
-        {
-            return SchedulerError::AccessDenied(
-                "User is not authorized to perform this Scheduler operation".into(),
-            )
-            .into_response(&request.request_id, None);
+        ) {
+            return SchedulerError::from(refusal).into_response(&request.request_id, None);
         }
         // A disconnected client must not cancel an in-flight SQLite commit.
         let services = self.0.clone();
@@ -221,21 +234,21 @@ impl NativeHandler for PipesHandler {
                 return PipesError::Validation(message).into_response(&request.request_id, None)
             }
         };
-        merge_query(&mut body, request.uri.query());
-        if rest_authorization::check(
+        let query = if operation == "ListPipes" {
+            RestQuery::ListPipes
+        } else {
+            RestQuery::Default
+        };
+        merge_query(&mut body, request.uri.query(), query);
+        if let Err(refusal) = rest_authorization::check(
             &self.0.registry,
             &request,
             "pipes",
             operation,
             path_value.as_deref(),
             &body,
-        )
-        .is_err()
-        {
-            return PipesError::AccessDenied(
-                "User is not authorized to perform this Pipes operation".into(),
-            )
-            .into_response(&request.request_id, None);
+        ) {
+            return PipesError::from(refusal).into_response(&request.request_id, None);
         }
         match self
             .0
@@ -346,7 +359,14 @@ fn pipes_route(method: &Method, path: &str) -> Option<(&'static str, Option<Stri
     None
 }
 
-fn merge_query(body: &mut Value, query: Option<&str>) {
+#[derive(Clone, Copy)]
+enum RestQuery {
+    Scheduler,
+    ListPipes,
+    Default,
+}
+
+fn merge_query(body: &mut Value, query: Option<&str>, protocol: RestQuery) {
     let Some(map) = body.as_object_mut() else {
         return;
     };
@@ -357,10 +377,26 @@ fn merge_query(body: &mut Value, query: Option<&str>) {
     {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode_query(key);
-        let Some(member) = query_member_name(&key) else {
+        let member = match (protocol, key.as_str()) {
+            (RestQuery::Scheduler, "MaxResults" | "NamePrefix" | "NextToken" | "State")
+            | (
+                RestQuery::ListPipes,
+                PIPE_LIST_LIMIT | "NamePrefix" | "NextToken" | "CurrentState" | "DesiredState"
+                | "SourcePrefix" | "TargetPrefix",
+            ) => Some(key.clone()),
+            (RestQuery::Scheduler, "ScheduleGroup") => Some("GroupName".into()),
+            _ => query_member_name(&key),
+        };
+        let Some(member) = member else {
             continue;
         };
-        let value = Value::String(percent_decode_query(value));
+        let value = percent_decode_query(value);
+        let value = match (protocol, member.as_str()) {
+            (RestQuery::Scheduler, "MaxResults") | (RestQuery::ListPipes, PIPE_LIST_LIMIT) => value
+                .parse::<u64>()
+                .map_or_else(|_| Value::String(value), Value::from),
+            _ => Value::String(value),
+        };
         if key == "tagKeys" {
             match map
                 .entry(member)
@@ -446,6 +482,7 @@ mod query_tests {
         merge_query(
             &mut body,
             Some("nextToken=a+b&maxResults=10&tagKeys=one&tagKeys=two&NextToken=ignored"),
+            RestQuery::Default,
         );
         assert_eq!(body["NextToken"], "a b");
         assert_eq!(body["MaxResults"], "10");
@@ -453,25 +490,27 @@ mod query_tests {
     }
 
     #[test]
+    fn scheduler_lists_decode_aws_query_names_and_preserve_invalid_limits() {
+        // https://docs.aws.amazon.com/scheduler/latest/APIReference/API_ListSchedules.html
+        let mut body = json!({});
+        merge_query(
+            &mut body,
+            Some("MaxResults=1&NamePrefix=job&NextToken=2&ScheduleGroup=work&State=DISABLED"),
+            RestQuery::Scheduler,
+        );
+        assert_eq!(
+            body,
+            json!({"MaxResults": 1, "NamePrefix": "job", "NextToken": "2", "GroupName": "work", "State": "DISABLED"})
+        );
+        let mut body = json!({});
+        merge_query(&mut body, Some("maxResults=invalid"), RestQuery::Scheduler);
+        assert_eq!(body, json!({"MaxResults": "invalid"}));
+    }
+
+    #[test]
     fn path_decoding_preserves_plus_while_decoding_percent_escapes() {
         let (_, name) = scheduler_route(&Method::GET, "/schedules/a+b%2Bc").unwrap();
         assert_eq!(name.as_deref(), Some("a+b+c"));
-    }
-}
-
-fn ensure_dispatcher(registry: &Arc<ServiceRegistry>) {
-    if registry.internal_dispatcher().is_none() {
-        let dispatcher = Arc::new(InternalDispatcher::new_shared(
-            registry,
-            ProxyConfig {
-                backend_url: "http://127.0.0.1:1".into(),
-                upstream_timeout: Duration::from_secs(2),
-            },
-            LegacyHealth::new(false),
-            "us-east-1".into(),
-            "000000000000".into(),
-        ));
-        registry.set_internal_dispatcher(dispatcher);
     }
 }
 
@@ -497,7 +536,7 @@ pub fn register(registry: &Arc<ServiceRegistry>) {
     register_with_clock(registry, Arc::new(SystemClock));
 }
 pub fn register_with_clock(registry: &Arc<ServiceRegistry>, clock: Arc<dyn Clock>) {
-    ensure_dispatcher(registry);
+    InternalDispatcher::ensure_standalone(registry);
     let services = Arc::new(Services::new(Arc::downgrade(registry), clock));
     register_services(registry, services);
 }
@@ -507,7 +546,7 @@ pub fn register_with_config(
 ) -> Result<(), String> {
     config.validate()?;
     let http = Arc::new(CurlHttpClient::with_config(&config, &[])?);
-    ensure_dispatcher(registry);
+    InternalDispatcher::ensure_standalone(registry);
     let mut store = EbStore::new();
     store.retry_second = Some(config.retry_second());
     store.config = config;
@@ -526,21 +565,6 @@ pub fn register_with_state(
     state: Arc<StateDb>,
 ) -> Result<(), String> {
     register_with_state_and_config(registry, state, crate::EventBridgeConfig::default())
-}
-
-pub fn register_with_state_and_retry_timing(
-    registry: &Arc<ServiceRegistry>,
-    state: Arc<StateDb>,
-    retry_second: Duration,
-) -> Result<(), String> {
-    register_with_state_and_config(
-        registry,
-        state,
-        crate::EventBridgeConfig {
-            retry_time_scale: retry_second.as_secs_f64(),
-            ..Default::default()
-        },
-    )
 }
 
 pub fn register_with_state_and_config(
@@ -569,7 +593,7 @@ pub fn register_with_state_config_and_network(
 ) -> Result<(), String> {
     config.validate()?;
     let http = Arc::new(CurlHttpClient::with_config(&config, listeners)?);
-    ensure_dispatcher(registry);
+    InternalDispatcher::ensure_standalone(registry);
     let mut store = EbStore::with_state(state)?;
     store.retry_second = Some(config.retry_second());
     store.config = config;
@@ -604,7 +628,7 @@ pub fn register_with_state_config_and_network(
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use http::{HeaderMap, HeaderValue};
+    use http::{HeaderMap, HeaderValue, StatusCode};
     use locallycloud_core::registry::Disposition;
     use serde_json::json;
     fn request(method: Method, path: &str, body: Value) -> ServiceRequest {
@@ -657,6 +681,56 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn list_pipes_applies_wire_limit_filters_and_continuation() {
+        // https://docs.aws.amazon.com/eventbridge/latest/pipes-reference/API_ListPipes.html
+        let registry = ServiceRegistry::with_known_services();
+        register(&registry);
+        let pipes = registry.native_handler(&ServiceName::new("pipes")).unwrap();
+        for name in ["audit-first", "audit-second", "outside"] {
+            let create = request(
+                Method::POST,
+                &format!("/v1/pipes/{name}"),
+                json!({
+                    "Source": "arn:aws:sqs:us-east-1:000000000000:source",
+                    "Target": "arn:aws:sqs:us-east-1:000000000000:target",
+                    "RoleArn": "arn:aws:iam::000000000000:role/pipe",
+                    "DesiredState": "STOPPED"
+                }),
+            );
+            assert_eq!(pipes.handle(create).await.status(), StatusCode::OK);
+        }
+
+        let list = request(
+            Method::GET,
+            "/v1/pipes?Limit=1&NamePrefix=audit-",
+            json!({}),
+        );
+        let (status, first) = body(pipes.handle(list).await).await;
+        assert_eq!(status, 200);
+        assert_eq!(first["Pipes"].as_array().unwrap().len(), 1);
+        assert_eq!(first["Pipes"][0]["Name"], "audit-first");
+        let token = first["NextToken"].as_str().unwrap();
+
+        let next = format!("/v1/pipes?Limit=1&NamePrefix=audit-&NextToken={token}");
+        let (status, last) = body(pipes.handle(request(Method::GET, &next, json!({}))).await).await;
+        assert_eq!(status, 200);
+        assert_eq!(last["Pipes"].as_array().unwrap().len(), 1);
+        assert_eq!(last["Pipes"][0]["Name"], "audit-second");
+        assert!(last.get("NextToken").is_none());
+
+        for invalid in ["0", "101", "bad"] {
+            let path = format!("/v1/pipes?Limit={invalid}");
+            assert_eq!(
+                pipes
+                    .handle(request(Method::GET, &path, json!({})))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
     #[tokio::test]
     async fn scheduler_and_pipes_rest_routes_round_trip() {
         let registry = ServiceRegistry::with_known_services();
@@ -722,6 +796,51 @@ mod tests {
         assert_eq!(stopped["DesiredState"], "STOPPED");
         assert_eq!(stopped["CurrentState"], "STOPPED");
     }
+    #[tokio::test]
+    async fn put_targets_requires_same_region_standard_sqs_rule_dead_letter_queue() {
+        // https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-rule-dlq.html
+        let registry = ServiceRegistry::with_known_services();
+        register(&registry);
+        let eventbridge = registry
+            .native_handler(&ServiceName::new("events"))
+            .unwrap();
+        events(
+            &eventbridge,
+            "PutRule",
+            json!({"Name":"orders","EventPattern":"{\"source\":[\"app.orders\"]}"}),
+        )
+        .await;
+        let put_target = |config: Value| {
+            json!({"Rule":"orders","Targets":[{
+                "Id":"queue",
+                "Arn":"arn:aws:sqs:us-east-1:000000000000:target",
+                "DeadLetterConfig": config,
+            }]})
+        };
+        for config in [
+            json!({"Arn":"arn:aws:sns:us-east-1:000000000000:failures"}),
+            json!({"Arn":"arn:aws:sqs:us-east-1:000000000000:failures.fifo"}),
+            json!({"Arn":"arn:aws:sqs:us-west-2:000000000000:failures"}),
+            json!({"Arn":false}),
+        ] {
+            let (status, error) = body(
+                eventbridge
+                    .handle(json_request("AWSEvents", "PutTargets", put_target(config)))
+                    .await,
+            )
+            .await;
+            assert_eq!(status, 400, "{error}");
+            assert_eq!(error["__type"], "ValidationException");
+        }
+        let listed = events(&eventbridge, "ListTargetsByRule", json!({"Rule":"orders"})).await;
+        assert_eq!(listed["Targets"], json!([]));
+        let dlq = json!({"Arn":"arn:aws:sqs:us-east-1:111111111111:failures"});
+        let result = events(&eventbridge, "PutTargets", put_target(dlq.clone())).await;
+        assert_eq!(result["FailedEntryCount"], 0);
+        let listed = events(&eventbridge, "ListTargetsByRule", json!({"Rule":"orders"})).await;
+        assert_eq!(listed["Targets"][0]["DeadLetterConfig"], dlq);
+    }
+
     #[tokio::test]
     async fn matching_event_reaches_real_sqs_through_internal_dispatcher() {
         let registry = ServiceRegistry::with_known_services();

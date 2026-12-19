@@ -44,6 +44,8 @@ const INTEGRATION_FIELDS: &[&str] = &[
 ];
 const INTERNAL_MAPPINGS: &str = "__apiMappings";
 const INTERNAL_BASE_PATH_MAPPINGS: &str = "__basePathMappings";
+const DEFAULT_HTTP_AUTHORIZER_TTL_SECONDS: u64 = 0;
+const MAX_AUTHORIZER_TTL_SECONDS: u64 = 3600;
 
 fn now_iso() -> String {
     OffsetDateTime::now_utc()
@@ -250,18 +252,13 @@ pub async fn create_api(ctx: &Ctx<'_>, body: &Value) -> Out {
         _ => "$request.method $request.path".to_string(),
     };
     let id = gen_id();
-    let scheme = if protocol_type == "WEBSOCKET" {
-        "wss"
-    } else {
-        "https"
-    };
     let mut api = json!({
         "apiId": id,
         "name": name,
         "protocolType": protocol_type,
         "routeSelectionExpression": route_selection,
         "apiKeySelectionExpression": body.get("apiKeySelectionExpression").and_then(Value::as_str).unwrap_or("$request.header.x-api-key"),
-        "apiEndpoint": format!("{scheme}://{id}.execute-api.{}.amazonaws.com", ctx.region),
+        "apiEndpoint": ctx.invoke_endpoint.url(&id, ctx.region, protocol_type == "WEBSOCKET"),
         "description": body.get("description").cloned().unwrap_or(Value::Null),
         "version": body.get("version").cloned().unwrap_or(Value::Null),
         "createdDate": now_iso(),
@@ -283,7 +280,7 @@ pub async fn create_api(ctx: &Ctx<'_>, body: &Value) -> Out {
 pub async fn get_apis(ctx: &Ctx<'_>) -> Out {
     let mut items = Vec::new();
     for record in ctx.store.list_v2(ctx.account, ctx.region) {
-        items.push(record.read().await.api.clone());
+        items.push(api_response(ctx, record.read().await.api.clone()));
     }
     Ok((200, json!({ "items": items })))
 }
@@ -291,7 +288,7 @@ pub async fn get_apis(ctx: &Ctx<'_>) -> Out {
 pub async fn get_api(ctx: &Ctx<'_>, api_id: &str) -> Out {
     let record = api(ctx, api_id).await?;
     let value = record.read().await.api.clone();
-    Ok((200, value))
+    Ok((200, api_response(ctx, value)))
 }
 
 pub async fn update_api(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
@@ -301,7 +298,19 @@ pub async fn update_api(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
     copy_fields(&mut guard.api, body, API_MUTABLE_FIELDS);
     let result = guard.api.clone();
     auto_deploy(&mut guard);
-    Ok((200, result))
+    Ok((200, api_response(ctx, result)))
+}
+
+fn api_response(ctx: &Ctx<'_>, mut value: Value) -> Value {
+    if let Some(id) = value.get("apiId").and_then(Value::as_str) {
+        let endpoint = ctx.invoke_endpoint.url(
+            id,
+            ctx.region,
+            value.get("protocolType").and_then(Value::as_str) == Some("WEBSOCKET"),
+        );
+        value["apiEndpoint"] = json!(endpoint);
+    }
+    value
 }
 
 pub async fn delete_api(ctx: &Ctx<'_>, api_id: &str) -> Out {
@@ -366,10 +375,26 @@ fn validate_route_authorization(
     Ok(())
 }
 
+fn validate_route_scopes(body: &Value) -> Result<(), ApiGwError> {
+    if let Some(scopes) = body.get("authorizationScopes") {
+        if !scopes.as_array().is_some_and(|values| {
+            values
+                .iter()
+                .all(|value| value.as_str().is_some_and(|s| !s.is_empty()))
+        }) {
+            return Err(ApiGwError::BadRequest(
+                "authorizationScopes must be a list of non-empty strings".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_route(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
     let route_key = req_str(body, "routeKey")?.to_string();
     let record = api(ctx, api_id).await?;
     let mut guard = record.write().await;
+    validate_route_scopes(body)?;
     if guard
         .routes
         .values()
@@ -445,6 +470,7 @@ pub async fn get_route(ctx: &Ctx<'_>, api_id: &str, route_id: &str) -> Out {
 pub async fn update_route(ctx: &Ctx<'_>, api_id: &str, route_id: &str, body: &Value) -> Out {
     let record = api(ctx, api_id).await?;
     let mut guard = record.write().await;
+    validate_route_scopes(body)?;
     if let Some(target) = body.get("target") {
         validate_route_target(&guard, target)?;
     }
@@ -974,7 +1000,22 @@ pub async fn delete_stage(ctx: &Ctx<'_>, api_id: &str, stage_name: &str) -> Out 
 
 // ============================ Authorizers ======================================
 
-fn validate_authorizer(value: &Value) -> Result<(), ApiGwError> {
+/// HTTP API Lambda authorizers without caching may omit identity sources and then run on
+/// every request; with caching the sources are the cache key, so they are required.
+pub(crate) fn http_authorizer_ttl(value: &Value) -> u64 {
+    value
+        .get("authorizerResultTtlInSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_HTTP_AUTHORIZER_TTL_SECONDS)
+}
+
+fn identity_source_required(value: &Value, protocol: &str) -> bool {
+    let uncached_request = value.get("authorizerType").and_then(Value::as_str) == Some("REQUEST")
+        && http_authorizer_ttl(value) == DEFAULT_HTTP_AUTHORIZER_TTL_SECONDS;
+    protocol == "WEBSOCKET" || !uncached_request
+}
+
+fn validate_authorizer(value: &Value, protocol: &str) -> Result<(), ApiGwError> {
     let authorizer_type = req_str(value, "authorizerType")?;
     if !matches!(authorizer_type, "JWT" | "REQUEST") {
         return Err(ApiGwError::BadRequest(format!(
@@ -982,17 +1023,24 @@ fn validate_authorizer(value: &Value) -> Result<(), ApiGwError> {
         )));
     }
     req_str(value, "name")?;
-    let identity_source = value
-        .get("identitySource")
-        .ok_or_else(|| ApiGwError::BadRequest("identitySource must be a non-empty list".into()))?;
-    if !identity_source
-        .as_array()
-        .map(|values| !values.is_empty() && values.iter().all(Value::is_string))
-        .unwrap_or(false)
-    {
-        return Err(ApiGwError::BadRequest(
-            "identitySource must be a non-empty list of strings".into(),
-        ));
+    let required = identity_source_required(value, protocol);
+    match value.get("identitySource") {
+        None if !required => {}
+        Some(Value::Array(values))
+            if values.iter().all(Value::is_string) && !(required && values.is_empty()) => {}
+        _ if required => {
+            let message = match (protocol, authorizer_type) {
+                ("HTTP", "JWT") => "Identity source is required for JWT Authorizer",
+                ("HTTP", "REQUEST") => "Identity source must be set if authorizer caching is enabled (TTL is greater than 0)",
+                _ => "identitySource must be a non-empty list of strings",
+            };
+            return Err(ApiGwError::BadRequest(message.into()));
+        }
+        _ => {
+            return Err(ApiGwError::BadRequest(
+                "identitySource must be a list of strings".into(),
+            ))
+        }
     }
     if authorizer_type == "JWT" {
         let config = value.get("jwtConfiguration").ok_or_else(|| {
@@ -1038,10 +1086,10 @@ fn validate_authorizer(value: &Value) -> Result<(), ApiGwError> {
         let ttl = ttl.as_u64().ok_or_else(|| {
             ApiGwError::BadRequest("authorizerResultTtlInSeconds must be an integer".into())
         })?;
-        if ttl > 3600 {
-            return Err(ApiGwError::BadRequest(
-                "authorizerResultTtlInSeconds must be between 0 and 3600".into(),
-            ));
+        if ttl > MAX_AUTHORIZER_TTL_SECONDS {
+            return Err(ApiGwError::BadRequest(format!(
+                "authorizerResultTtlInSeconds must be between 0 and {MAX_AUTHORIZER_TTL_SECONDS}"
+            )));
         }
     }
     Ok(())
@@ -1052,12 +1100,12 @@ fn authorizer_value(body: &Value, id: String) -> Value {
         "authorizerId": id,
         "name": body.get("name").cloned().unwrap_or(Value::Null),
         "authorizerType": body.get("authorizerType").cloned().unwrap_or(Value::Null),
-        "identitySource": body.get("identitySource").cloned().unwrap_or(json!(["$request.header.Authorization"])),
     });
     copy_fields(
         &mut authorizer,
         body,
         &[
+            "identitySource",
             "authorizerCredentialsArn",
             "authorizerPayloadFormatVersion",
             "authorizerResultTtlInSeconds",
@@ -1070,14 +1118,29 @@ fn authorizer_value(body: &Value, id: String) -> Value {
     authorizer
 }
 
-pub async fn create_authorizer(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
-    let mut candidate = body.clone();
-    if candidate.get("identitySource").is_none() {
-        candidate["identitySource"] = json!(["$request.header.Authorization"]);
+fn omit_empty_identity_sources(value: &mut Value) {
+    if value
+        .get("identitySource")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("identitySource");
+        }
     }
-    validate_authorizer(&candidate)?;
+}
+
+pub async fn create_authorizer(ctx: &Ctx<'_>, api_id: &str, body: &Value) -> Out {
     let record = api(ctx, api_id).await?;
     let mut guard = record.write().await;
+    let mut candidate = body.clone();
+    if candidate.get("identitySource").is_none()
+        && identity_source_required(&candidate, protocol(&guard))
+    {
+        candidate["identitySource"] = json!(["$request.header.Authorization"]);
+    }
+    validate_authorizer(&candidate, protocol(&guard))?;
+    omit_empty_identity_sources(&mut candidate);
     if protocol(&guard) == "WEBSOCKET"
         && candidate.get("authorizerType").and_then(Value::as_str) != Some("REQUEST")
     {
@@ -1143,7 +1206,8 @@ pub async fn update_authorizer(
             "name",
         ],
     );
-    validate_authorizer(&candidate)?;
+    validate_authorizer(&candidate, protocol(&guard))?;
+    omit_empty_identity_sources(&mut candidate);
     if protocol(&guard) == "WEBSOCKET"
         && candidate.get("authorizerType").and_then(Value::as_str) != Some("REQUEST")
     {

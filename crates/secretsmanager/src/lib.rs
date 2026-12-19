@@ -1,4 +1,8 @@
+mod config;
+pub use config::SecretsManagerConfig;
+
 mod error;
+mod filters;
 mod model;
 mod protocol;
 mod service;
@@ -27,9 +31,19 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     state: Arc<locallycloud_state::StateDb>,
 ) -> Result<(), String> {
+    register_with_state_and_config(registry, state, SecretsManagerConfig::default())
+}
+
+pub fn register_with_state_and_config(
+    registry: &Arc<ServiceRegistry>,
+    state: Arc<locallycloud_state::StateDb>,
+    config: SecretsManagerConfig,
+) -> Result<(), String> {
+    config.validate()?;
     let handler: Arc<dyn NativeHandler> = Arc::new(
         SecretsManagerHandler::with_state(Arc::downgrade(registry), state)
-            .map_err(|error| format!("Secrets Manager state: {error:?}"))?,
+            .map_err(|error| format!("Secrets Manager state: {error:?}"))?
+            .with_config(config),
     );
     registry.register_native(
         ServiceName::new("secretsmanager"),

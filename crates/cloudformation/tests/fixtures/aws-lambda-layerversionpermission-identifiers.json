@@ -1,0 +1,7 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-lambda-layerversionpermission.json",
+  "retrievedAt": "2026-12-10",
+  "schemaSha256": "e1c7fe6cbbb4d9f4b387f533c781de012bc2e10c1cc0c141a9b2d1eb29d49f22",
+  "typeName": "AWS::Lambda::LayerVersionPermission",
+  "primaryIdentifier": ["/properties/Id"]
+}

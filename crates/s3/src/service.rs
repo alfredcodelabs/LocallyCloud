@@ -39,6 +39,19 @@ use crate::select;
 use crate::store::AccountStore;
 use crate::{S3Config, S3CredentialSources};
 
+mod replication;
+
+mod lifecycle;
+
+const OBJECT_TAGGING_QUERY: &str = "tagging";
+const GET_OBJECT_TAGGING: &str = "s3:GetObjectTagging";
+const GET_OBJECT_VERSION_TAGGING: &str = "s3:GetObjectVersionTagging";
+
+const OBJECT_LOCK_QUERY: &str = "object-lock";
+const GET_BUCKET_OBJECT_LOCK: &str = "s3:GetBucketObjectLockConfiguration";
+const PUT_BUCKET_OBJECT_LOCK: &str = "s3:PutBucketObjectLockConfiguration";
+const PUT_BUCKET_VERSIONING: &str = "s3:PutBucketVersioning";
+
 #[derive(Clone, Copy)]
 enum BucketRead {
     Location,
@@ -50,7 +63,6 @@ enum BucketRead {
     Cors,
     Tagging,
     Lifecycle,
-    Replication,
     Encryption,
     Website,
     RequestPayment,
@@ -68,14 +80,16 @@ pub struct S3Handler {
     config: S3Config,
     credential_sources: Arc<S3CredentialSources>,
     store: Arc<AccountStore>,
+    mrap: Arc<crate::mrap::Store>,
     registry: Weak<ServiceRegistry>,
     notification_tx: mpsc::Sender<NotificationJob>,
     notification_rx: Mutex<Option<mpsc::Receiver<NotificationJob>>>,
     persistence: Option<S3Persistence>,
-    mutation_lock: tokio::sync::Mutex<()>,
-    namespace_gate: tokio::sync::RwLock<()>,
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
+    namespace_gate: Arc<tokio::sync::RwLock<()>>,
     persisted_in_route: AtomicBool,
     poisoned: AtomicBool,
+    lifecycle_worker: lifecycle::Worker,
 }
 
 // A bounded queue wakes the worker. Persistent handlers replay committed outbox rows.
@@ -181,11 +195,14 @@ async fn deliver_notification(
         },
         pattern: None,
     };
+    let source = delivery
+        .headers
+        .get("x-locallycloud-source-arn")
+        .and_then(|arn| arn.to_str().ok());
+    let engine = DeliveryEngine::new(dispatcher).with_source_arn(source);
     if target == DeliveryTarget::EventBridge {
         for attempt in 0..3 {
-            let response = DeliveryEngine::new(dispatcher.clone())
-                .deliver_sync(call())
-                .await;
+            let response = engine.deliver_sync(call()).await;
             let status = response.status().as_u16();
             if (200..300).contains(&status) {
                 if let Ok(body) = axum::body::to_bytes(response.into_body(), 1024 * 1024).await {
@@ -222,10 +239,16 @@ async fn deliver_notification(
         max_attempts: 3,
         on_failure: None,
     };
-    match DeliveryEngine::new(dispatcher)
-        .deliver_async(call(), &policy)
-        .await
-    {
+    if target == DeliveryTarget::Replication {
+        let result = engine.deliver_async(call(), &policy).await;
+        return match result {
+            Ok(()) => true,
+            Err(ref error) => {
+                error.class == locallycloud_core::integration::delivery::FailureClass::Terminal
+            }
+        };
+    }
+    match engine.deliver_async(call(), &policy).await {
         Ok(_) => true,
         Err(_) => {
             log_service_error(
@@ -334,14 +357,16 @@ impl S3Handler {
             config,
             credential_sources,
             store: Arc::new(AccountStore::new()),
+            mrap: Arc::new(crate::mrap::Store::default()),
             registry,
             notification_tx,
             notification_rx: Mutex::new(Some(notification_rx)),
             persistence: None,
-            mutation_lock: tokio::sync::Mutex::new(()),
-            namespace_gate: tokio::sync::RwLock::new(()),
+            mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            namespace_gate: Arc::new(tokio::sync::RwLock::new(())),
             persisted_in_route: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
+            lifecycle_worker: lifecycle::Worker::default(),
         })
     }
 
@@ -409,9 +434,11 @@ impl S3Handler {
         config: S3Config,
         credential_sources: Arc<S3CredentialSources>,
     ) -> Result<Self, String> {
+        let mrap = Arc::new(crate::mrap::Store::with_state(state.clone())?);
         let persistence = S3Persistence::new(state)?;
         let mut handler =
             Self::with_registry_config_and_sources(registry, config, credential_sources)?;
+        handler.mrap = mrap;
         Arc::get_mut(&mut handler.store)
             .expect("new S3 store")
             .storage_keys = Arc::new(storage_keys);
@@ -465,6 +492,7 @@ impl S3Handler {
                 dispatcher,
                 delegated_identity: None,
                 strict_external: false,
+                kms_call_timeout: self.config.kms_call_timeout(),
                 identity: Some(RequestIdentity {
                     account_id: request.account_id.clone(),
                     access_key_id: request
@@ -543,6 +571,19 @@ impl S3Handler {
         Ok(migrated)
     }
 
+    fn request_shape(&self, request: &ServiceRequest) -> Result<Shape, S3Error> {
+        let host = request
+            .headers
+            .get("host")
+            .and_then(|value| value.to_str().ok());
+        Ok(
+            match crate::mrap::data::resolve(&self.mrap, host, request.uri.path())? {
+                Some((_, shape, _)) => shape,
+                None => resolve_with_endpoint(host, request.uri.path(), &self.endpoint_hostname),
+            },
+        )
+    }
+
     fn persist_request(
         &self,
         req: &ServiceRequest,
@@ -553,7 +594,7 @@ impl S3Handler {
         if is_s3_control(req, host) {
             return self.persist_bucket(&control_account(req, host), None, notifications);
         }
-        match resolve_with_endpoint(host, req.uri.path(), &self.endpoint_hostname) {
+        match self.request_shape(req)? {
             Shape::Bucket(name) | Shape::Object(name, _) => {
                 self.persist_bucket(storage_account, Some(&name), notifications)
             }
@@ -576,15 +617,28 @@ impl S3Handler {
         bucket: Option<&str>,
         notifications: Vec<StoredDelivery>,
     ) -> Result<(), S3Error> {
+        self.persist_buckets(account, &[bucket], notifications)
+    }
+
+    fn persist_buckets(
+        &self,
+        account: &str,
+        buckets: &[Option<&str>],
+        notifications: Vec<StoredDelivery>,
+    ) -> Result<(), S3Error> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
         // No yield after mutation: cancellation cannot release mutation_lock while a
         // transaction is still running and let a later request overwrite it.
         let commit = || {
-            let rows = self
-                .store
-                .durable_delta(account, bucket, &persistence.blobs)?;
+            let mut rows = Vec::new();
+            for bucket in buckets {
+                rows.extend(
+                    self.store
+                        .durable_delta(account, *bucket, &persistence.blobs)?,
+                );
+            }
             persistence
                 .save_delta(&rows, &notifications, self.store.durable_next_id())
                 .map_err(|_| S3Error::InternalError)
@@ -760,22 +814,17 @@ impl S3Handler {
         req: &ServiceRequest,
         storage_account: &str,
     ) -> Result<i64, S3Error> {
-        let host = req
-            .headers
-            .get("host")
-            .and_then(|value| value.to_str().ok());
-        let (bucket_name, event_count) =
-            match resolve_with_endpoint(host, req.uri.path(), &self.endpoint_hostname) {
-                Shape::Object(bucket, _) => (bucket, 1_usize),
-                Shape::Bucket(bucket)
-                    if req.method == Method::POST
-                        && QueryParams::parse(req.uri.query()).has("delete") =>
-                {
-                    let (objects, _) = ops::parse_delete_request(&req.body)?;
-                    (bucket, objects.len().min(1000))
-                }
-                _ => return Ok(0),
-            };
+        let (bucket_name, event_count) = match self.request_shape(req)? {
+            Shape::Object(bucket, _) => (bucket, 1_usize),
+            Shape::Bucket(bucket)
+                if req.method == Method::POST
+                    && QueryParams::parse(req.uri.query()).has("delete") =>
+            {
+                let (objects, _) = ops::parse_delete_request(&req.body)?;
+                (bucket, objects.len().min(1000))
+            }
+            _ => return Ok(0),
+        };
         let Some(bucket) = self.store.get(storage_account, &bucket_name) else {
             return Ok(0);
         };
@@ -783,13 +832,22 @@ impl S3Handler {
         let configuration = &guard.notification_configuration;
         let destinations =
             configuration.queues.len() + configuration.topics.len() + configuration.lambdas.len();
+        let replication_count = guard
+            .replication
+            .as_ref()
+            .map_or(0, |replication| replication.rules.len());
         let direct = destinations.saturating_mul(event_count);
         let event_bridge = if configuration.event_bridge {
             event_count.div_ceil(10)
         } else {
             0
         };
-        Ok(i64::try_from(direct.saturating_add(event_bridge)).unwrap_or(i64::MAX))
+        Ok(i64::try_from(
+            direct
+                .saturating_add(event_bridge)
+                .saturating_add(replication_count.saturating_mul(event_count)),
+        )
+        .unwrap_or(i64::MAX))
     }
 
     async fn run_mutation<F>(
@@ -823,7 +881,15 @@ impl S3Handler {
             }
         }
         let result = mutation.await?;
-        let deliveries = Self::prepare_deliveries(req, storage_account, &result.events);
+        let mut deliveries = Self::prepare_deliveries(req, storage_account, &result.events);
+        let replication = self
+            .queue_replication(storage_account, &result.events)
+            .inspect_err(|_| {
+                if self.persistence.is_some() {
+                    self.poisoned.store(true, Ordering::Release);
+                }
+            })?;
+        deliveries.extend(replication);
         let stored = deliveries
             .iter()
             .map(|delivery| StoredDelivery::from_request(req, storage_account, delivery))
@@ -938,15 +1004,39 @@ impl S3Handler {
                 }
             })
         });
-        let bucket = resource
-            .strip_prefix("arn:aws:s3:::")
-            .map(|value| value.split('/').next().unwrap_or(value));
+        let (bucket, key) = match resource.strip_prefix("arn:aws:s3:::") {
+            Some(value) => match value.split_once('/') {
+                Some((bucket, key)) => (Some(bucket), Some(key)),
+                None => (Some(value), None),
+            },
+            None => (None, None),
+        };
+        let mut context =
+            BTreeMap::from([("aws:requestedregion".into(), vec![req.region.clone()])]);
+        let tagging_query = (req.method == Method::GET
+            && matches!(action, GET_OBJECT_TAGGING | GET_OBJECT_VERSION_TAGGING))
+        .then(|| QueryParams::parse(req.uri.query()));
+        let tagging_version = tagging_query
+            .as_ref()
+            .and_then(|query| query.get("versionId"));
+        if let Some(version) = tagging_version {
+            context.insert("s3:versionid".into(), vec![version.into()]);
+        }
+        let tagging_key = key.filter(|_| tagging_query.is_some());
         let (owner, policy) = if action == "s3:CreateBucket" {
             (req.account_id.clone(), None)
         } else if let Some(bucket) = bucket {
             if let Some((owner, state)) = self.store.resource_bucket(bucket) {
-                let policy = state.read().await.policy.clone();
-                (owner, policy)
+                let state = state.read().await;
+                // Evaluate IAM before returning a missing object or version error.
+                if let Some((object, _)) = tagging_key
+                    .and_then(|key| ops::selected_object(&state, key, tagging_version).ok())
+                {
+                    context.extend(object.tags.iter().map(|(key, value)| {
+                        (format!("s3:existingobjecttag/{key}"), vec![value.clone()])
+                    }));
+                }
+                (owner, state.policy.clone())
             } else {
                 (req.account_id.clone(), None)
             }
@@ -965,8 +1055,6 @@ impl S3Handler {
         {
             return Ok(());
         }
-        let mut context =
-            BTreeMap::from([("aws:requestedregion".into(), vec![req.region.clone()])]);
         if let Some(value) = req
             .headers
             .get("x-amz-content-sha256")
@@ -1045,8 +1133,50 @@ impl S3Handler {
                 }
             }
         }
+        let host = req
+            .headers
+            .get("host")
+            .and_then(|value| value.to_str().ok());
+        if let Some((point, shape, _)) =
+            crate::mrap::data::resolve(&self.mrap, host, req.uri.path())?
+        {
+            let point_resource = match shape {
+                Shape::Object(_, key) => format!("{}/object/{key}", point.arn()),
+                Shape::Bucket(_) => point.arn(),
+                Shape::Service => return Err(S3Error::AccessDenied),
+            };
+            context.insert("s3:dataaccesspointarn".into(), vec![point.arn()]);
+            context.insert(
+                "s3:dataaccesspointaccount".into(),
+                vec![point.account.clone()],
+            );
+            if (point.public_access_block.restrict_public_buckets
+                || self
+                    .store
+                    .account_public_access_block(&point.account)
+                    .is_some_and(|block| block.restrict_public_buckets))
+                && crate::mrap::control::policy_public(point.policy.as_deref())?
+                && req.account_id != point.account
+            {
+                return Err(S3Error::AccessDenied);
+            }
+            evaluator
+                .authorize_resource_policy_explained(
+                    AuthorizationRequest {
+                        request_identity: identity.clone(),
+                        delegated_identity: delegated.clone(),
+                        source_service: "s3".into(),
+                        action: action.into(),
+                        resource: point_resource,
+                        context: context.clone(),
+                    },
+                    point.policy.as_deref(),
+                    &point.account,
+                )
+                .map_err(S3Error::from)?;
+        }
         evaluator
-            .authorize_resource_policy(
+            .authorize_resource_policy_explained(
                 AuthorizationRequest {
                     request_identity: identity,
                     delegated_identity: delegated,
@@ -1058,7 +1188,7 @@ impl S3Handler {
                 policy.as_deref(),
                 &owner,
             )
-            .map_err(|_| S3Error::AccessDenied)?;
+            .map_err(S3Error::from)?;
         if owner != req.account_id
             && matches!(
                 action,
@@ -1161,6 +1291,9 @@ impl S3Handler {
         match (&req.method, shape) {
             (&Method::GET, Shape::Service) => q.only_keys(&[]),
             (&Method::OPTIONS, Shape::Bucket(_) | Shape::Object(_, _)) => true,
+            (&Method::GET | &Method::PUT, Shape::Bucket(_)) if q.has(OBJECT_LOCK_QUERY) => {
+                q.only_keys(&[OBJECT_LOCK_QUERY])
+            }
             (&Method::PUT, Shape::Bucket(_)) => {
                 q.only_keys(&[])
                     || (q.only_keys(&["notification"]) && q.has("notification"))
@@ -1218,7 +1351,7 @@ impl S3Handler {
             }
             (&Method::PUT, Shape::Object(_, _)) => q.only_keys(&["uploadId", "partNumber"]),
             (&Method::GET, Shape::Object(_, _)) => {
-                q.only_keys(&["versionId"])
+                q.only_keys(&["versionId", OBJECT_TAGGING_QUERY])
                     || (q.has("uploadId")
                         && q.only_keys(&["uploadId", "part-number-marker", "max-parts"]))
             }
@@ -1312,6 +1445,7 @@ impl S3Handler {
                 DeliveryTarget::Queue => "sqs",
                 DeliveryTarget::Topic => "sns",
                 DeliveryTarget::EventBridge => "events",
+                DeliveryTarget::Replication => "s3",
             };
             if let Ok(value) = HeaderValue::from_str(&format!(
                 "AWS4-HMAC-SHA256 Credential={}/19700101/{}/{}/aws4_request",
@@ -1366,6 +1500,11 @@ impl S3Handler {
             name.as_str().contains("server-side-encryption-customer")
                 || name == "x-amz-server-side-encryption-context"
         }) {
+            if req.method == Method::GET && QueryParams::parse(req.uri.query()).has("part") {
+                return Err(S3Error::InvalidRequest(
+                    "Encryption request headers are not supported for GetPart".into(),
+                ));
+            }
             return Err(S3Error::NotImplemented(
                 "SSE-C and additional KMS encryption context are not implemented".into(),
             ));
@@ -1396,6 +1535,7 @@ impl S3Handler {
             dispatcher,
             delegated_identity: locallycloud_core::integration::identity::trusted_role(req),
             strict_external: Self::strict_external(req),
+            kms_call_timeout: self.config.kms_call_timeout(),
             identity: Some(RequestIdentity {
                 account_id: req.account_id.clone(),
                 access_key_id: req
@@ -1441,11 +1581,11 @@ impl S3Handler {
                 return Err(S3Error::AccessDenied);
             }
             if !Self::strict_external(req) {
-                presign::validate_url_with_sources(req, &self.credential_sources).await?;
+                presign::validate_url(req, &self.credential_sources).await?;
             }
         }
 
-        let shape = resolve_with_endpoint(host, req.uri.path(), &self.endpoint_hostname);
+        let shape = self.request_shape(req)?;
         if let Shape::Bucket(bucket) | Shape::Object(bucket, _) = &shape {
             self.check_expected_owner(req, bucket, "x-amz-expected-bucket-owner")?;
             if req.method == Method::PUT && q.has("acl") {
@@ -1470,6 +1610,87 @@ impl S3Handler {
                         "strict object ACL grants and ownership modes are not implemented".into(),
                     ));
                 }
+            }
+        }
+        if let Shape::Bucket(name) = &shape {
+            if q.has("default-storage-class") {
+                if !q.only_keys(&["default-storage-class"]) {
+                    return Err(S3Error::InvalidArgument(
+                        "Conflicting bucket subresources".into(),
+                    ));
+                }
+                let action = match req.method {
+                    Method::GET => "s3:GetBucketDefaultStorageClass",
+                    Method::PUT => "s3:PutBucketDefaultStorageClass",
+                    _ => return Err(S3Error::MethodNotAllowed),
+                };
+                self.authorize_action(req, action, &format!("arn:aws:s3:::{name}"))
+                    .await?;
+                return match req.method {
+                    Method::GET => ops::default_storage_class::get(&ctx, name).await,
+                    Method::PUT => {
+                        ops::default_storage_class::put(&ctx, name, &req.headers, req.body.clone())
+                            .await
+                    }
+                    _ => Err(S3Error::MethodNotAllowed),
+                };
+            }
+        }
+        if let Shape::Object(bucket, key) = &shape {
+            if q.has("part") {
+                if req.method != Method::GET || !q.only_keys(&["part", "partNumber", "uploadId"]) {
+                    return Err(S3Error::InvalidArgument("Invalid GetPart request".into()));
+                }
+                let upload_id = q
+                    .get("uploadId")
+                    .ok_or_else(|| S3Error::InvalidArgument("uploadId is required".into()))?;
+                let (action, incomplete) =
+                    ops::multipart_read::authorize_scope(&ctx, bucket, key, upload_id).await;
+                let resource = format!("arn:aws:s3:::{bucket}/{key}");
+                self.authorize_action(req, action, &resource).await?;
+                if incomplete {
+                    self.authorize_action(req, "s3:GetIncompleteUpload", &resource)
+                        .await?;
+                }
+                let part = ops::multipart_read::prepare(
+                    &ctx,
+                    bucket,
+                    key,
+                    upload_id,
+                    q.get("partNumber"),
+                    &req.headers,
+                )
+                .await?;
+                return ops::multipart_read::read(&ctx, bucket, key, part, &req.headers).await;
+            }
+        }
+        if let Shape::Bucket(name) = &shape {
+            use crate::replication::{ACTION_GET, ACTION_PUT, JOB_QUERY, QUERY};
+            if q.has(JOB_QUERY) {
+                if !q.only_keys(&[JOB_QUERY]) {
+                    return Err(S3Error::AccessDenied);
+                }
+                return self.receive_replication(req, &ctx, name).await;
+            }
+            if q.has(QUERY) {
+                if !q.only_keys(&[QUERY]) {
+                    return Err(S3Error::InvalidArgument(
+                        "Conflicting bucket subresources".into(),
+                    ));
+                }
+                let action = match req.method {
+                    Method::GET => ACTION_GET,
+                    Method::PUT | Method::DELETE => ACTION_PUT,
+                    _ => return Err(S3Error::MethodNotAllowed),
+                };
+                self.authorize_action(req, action, &format!("arn:aws:s3:::{name}"))
+                    .await?;
+                return match req.method {
+                    Method::GET => ops::get_bucket_replication(&ctx, name).await,
+                    Method::PUT => self.put_replication(req, storage_account, name).await,
+                    Method::DELETE => ops::delete_bucket_replication(&ctx, name).await,
+                    _ => Err(S3Error::MethodNotAllowed),
+                };
             }
         }
         if self.strict_request(req) && !Self::known_strict_operation(req, &shape, &q) {
@@ -1555,7 +1776,7 @@ impl S3Handler {
                 ops::put_bucket_notification(&ctx, b, &req.body).await
             }
             (&Method::PUT, Shape::Bucket(b)) if q.has("versioning") => {
-                self.authorize_action(req, "s3:PutBucketVersioning", &format!("arn:aws:s3:::{b}"))
+                self.authorize_action(req, PUT_BUCKET_VERSIONING, &format!("arn:aws:s3:::{b}"))
                     .await?;
                 ops::put_bucket_versioning(&ctx, b, &req.body).await
             }
@@ -1576,7 +1797,9 @@ impl S3Handler {
             (&Method::PUT, Shape::Bucket(b)) if q.has("website") => {
                 ops::put_bucket_website(&ctx, b, &req.body).await
             }
-            (&Method::PUT, Shape::Bucket(b)) if q.has("object-lock") => {
+            (&Method::PUT, Shape::Bucket(b)) if q.has(OBJECT_LOCK_QUERY) => {
+                self.authorize_action(req, PUT_BUCKET_OBJECT_LOCK, &format!("arn:aws:s3:::{b}"))
+                    .await?;
                 ops::put_bucket_object_lock(&ctx, b, &req.body).await
             }
             (&Method::PUT, Shape::Bucket(b)) if q.has("publicAccessBlock") => {
@@ -1589,9 +1812,21 @@ impl S3Handler {
                 ops::put_bucket_public_access_block(&ctx, b, &req.body).await
             }
             (&Method::PUT, Shape::Bucket(b)) => {
-                self.authorize_action(req, "s3:CreateBucket", &format!("arn:aws:s3:::{b}"))
+                let resource = format!("arn:aws:s3:::{b}");
+                self.authorize_action(req, "s3:CreateBucket", &resource)
                     .await?;
-                ops::create_bucket(&ctx, b, &req.headers).await
+                if req
+                    .headers
+                    .get("x-amz-bucket-object-lock-enabled")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+                {
+                    self.authorize_action(req, PUT_BUCKET_OBJECT_LOCK, &resource)
+                        .await?;
+                    self.authorize_action(req, PUT_BUCKET_VERSIONING, &resource)
+                        .await?;
+                }
+                ops::create_bucket(&ctx, b, &req.headers, &req.body).await
             }
             (&Method::DELETE, Shape::Bucket(b)) if q.has("encryption") => {
                 self.authorize_action(
@@ -1634,6 +1869,9 @@ impl S3Handler {
             (&Method::DELETE, Shape::Bucket(b)) => {
                 self.authorize_action(req, "s3:DeleteBucket", &format!("arn:aws:s3:::{b}"))
                     .await?;
+                if self.mrap.attached(storage_account, b)? {
+                    return Err(S3Error::BucketHasAccessPointsAttached);
+                }
                 ops::delete_bucket(&ctx, b).await
             }
             (&Method::HEAD, Shape::Bucket(b)) => {
@@ -1652,14 +1890,13 @@ impl S3Handler {
                     ("cors", BucketRead::Cors),
                     ("tagging", BucketRead::Tagging),
                     ("lifecycle", BucketRead::Lifecycle),
-                    ("replication", BucketRead::Replication),
                     ("encryption", BucketRead::Encryption),
                     ("website", BucketRead::Website),
                     ("requestPayment", BucketRead::RequestPayment),
                     ("accelerate", BucketRead::Accelerate),
                     ("logging", BucketRead::Logging),
                     ("notification", BucketRead::Notification),
-                    ("object-lock", BucketRead::ObjectLock),
+                    (OBJECT_LOCK_QUERY, BucketRead::ObjectLock),
                     ("ownershipControls", BucketRead::OwnershipControls),
                     ("publicAccessBlock", BucketRead::PublicAccessBlock),
                 ];
@@ -1721,7 +1958,6 @@ impl S3Handler {
                         ops::get_bucket_tagging(&ctx, b).await
                     }
                     Some(BucketRead::Lifecycle) => ops::get_bucket_lifecycle(&ctx, b).await,
-                    Some(BucketRead::Replication) => ops::get_bucket_replication(&ctx, b).await,
                     Some(BucketRead::Encryption) => {
                         self.authorize_action(
                             req,
@@ -1746,7 +1982,15 @@ impl S3Handler {
                         .await?;
                         ops::get_bucket_notification(&ctx, b).await
                     }
-                    Some(BucketRead::ObjectLock) => ops::get_bucket_object_lock(&ctx, b).await,
+                    Some(BucketRead::ObjectLock) => {
+                        self.authorize_action(
+                            req,
+                            GET_BUCKET_OBJECT_LOCK,
+                            &format!("arn:aws:s3:::{b}"),
+                        )
+                        .await?;
+                        ops::get_bucket_object_lock(&ctx, b).await
+                    }
                     Some(BucketRead::OwnershipControls) => {
                         ops::get_bucket_ownership_controls(&ctx, b).await
                     }
@@ -1798,8 +2042,7 @@ impl S3Handler {
                         })
                     }) =>
             {
-                let upload =
-                    presign::parse_post_with_sources(req, b, &self.credential_sources).await?;
+                let upload = presign::parse_post(req, b, &self.credential_sources).await?;
                 self.authorize_object_write(req, b, &upload.key).await?;
                 self.run_mutation(req, storage_account, async {
                     let mut result = ops::put_object_with_event(
@@ -1855,17 +2098,32 @@ impl S3Handler {
                 let upload_id = q.get("uploadId").expect("guarded upload id");
                 if req.headers.contains_key("x-amz-copy-source") {
                     self.authorize_copy_source(req).await?;
-                    ops::upload_part_copy(&ctx, b, k, upload_id, q.get("partNumber"), &req.headers)
-                        .await
+                    self.run_mutation(
+                        req,
+                        storage_account,
+                        ops::upload_part_copy(
+                            &ctx,
+                            b,
+                            k,
+                            upload_id,
+                            q.get("partNumber"),
+                            &req.headers,
+                        ),
+                    )
+                    .await
                 } else {
-                    ops::upload_part(
-                        &ctx,
-                        b,
-                        k,
-                        upload_id,
-                        q.get("partNumber"),
-                        &req.headers,
-                        req.body.clone(),
+                    self.run_mutation(
+                        req,
+                        storage_account,
+                        ops::upload_part(
+                            &ctx,
+                            b,
+                            k,
+                            upload_id,
+                            q.get("partNumber"),
+                            &req.headers,
+                            req.body.clone(),
+                        ),
                     )
                     .await
                 }
@@ -1892,8 +2150,15 @@ impl S3Handler {
                 })
                 .await
             }
-            (&Method::GET, Shape::Object(b, k)) if q.has("tagging") => {
-                ops::get_object_tagging(&ctx, b, k, q.get("versionId")).await
+            (&Method::GET, Shape::Object(b, k)) if q.has(OBJECT_TAGGING_QUERY) => {
+                let version = q.get("versionId");
+                let action = match version {
+                    Some(_) => GET_OBJECT_VERSION_TAGGING,
+                    None => GET_OBJECT_TAGGING,
+                };
+                self.authorize_action(req, action, &format!("arn:aws:s3:::{b}/{k}"))
+                    .await?;
+                ops::get_object_tagging(&ctx, b, k, version).await
             }
             (&Method::GET, Shape::Object(b, k)) if q.has("retention") => {
                 ops::get_object_retention(&ctx, b, k, q.get("versionId")).await
@@ -1950,11 +2215,15 @@ impl S3Handler {
                     &format!("arn:aws:s3:::{b}/{k}"),
                 )
                 .await?;
-                ops::abort_multipart_upload(
-                    &ctx,
-                    b,
-                    k,
-                    q.get("uploadId").expect("guarded upload id"),
+                self.run_mutation(
+                    req,
+                    storage_account,
+                    ops::abort_multipart_upload(
+                        &ctx,
+                        b,
+                        k,
+                        q.get("uploadId").expect("guarded upload id"),
+                    ),
                 )
                 .await
             }
@@ -1984,6 +2253,27 @@ impl S3Handler {
 
 #[async_trait]
 impl NativeHandler for S3Handler {
+    async fn global_endpoint_region(&self, host: &str) -> Option<String> {
+        let hostname = host.to_ascii_lowercase();
+        let Some(alias) = crate::mrap::data::alias(Some(&hostname)) else {
+            return crate::endpoint::global_region(&hostname, &self.store).await;
+        };
+        self.mrap
+            .alias(&alias)
+            .ok()?
+            .members
+            .iter()
+            .filter(|member| member.active)
+            .min_by(|a, b| a.region.cmp(&b.region))
+            .map(|member| member.region.clone())
+    }
+    async fn has_global_resources(&self, account: &str) -> Result<bool, &'static str> {
+        self.mrap
+            .list(account)
+            .map(|points| !points.is_empty())
+            .map_err(|_| "MRAP inventory unavailable")
+    }
+
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
         let _admission = self.mutation_lock.lock().await;
         if self.poisoned.load(Ordering::Acquire) {
@@ -1994,9 +2284,59 @@ impl NativeHandler for S3Handler {
         self.store.resource_regions(account).await
     }
 
-    async fn handle(&self, request: ServiceRequest) -> Response {
+    async fn handle(&self, mut request: ServiceRequest) -> Response {
         let host = request.headers.get("host").and_then(|v| v.to_str().ok());
-        let shape = resolve_with_endpoint(host, request.uri.path(), &self.endpoint_hostname);
+        if is_s3_control(&request, host) {
+            if let Some((operation, selector)) =
+                crate::mrap::operation(&request.method, request.uri.path())
+            {
+                if self.poisoned.load(Ordering::Acquire) {
+                    return S3Error::InternalError
+                        .into_response(request.uri.path(), &request.request_id);
+                }
+                if locallycloud_core::integration::sigv4::is_asymmetric(&request.headers) {
+                    return S3Error::UnsupportedSignature
+                        .into_response(request.uri.path(), &request.request_id);
+                }
+                let (store, buckets, registry) =
+                    (self.mrap.clone(), self.store.clone(), self.registry.clone());
+                let (mutation, namespace) =
+                    (self.mutation_lock.clone(), self.namespace_gate.clone());
+                let resource = request.uri.path().to_string();
+                let request_id = request.request_id.clone();
+                // Admission and commit survive a disconnected client together. In
+                // particular, member buckets cannot be deleted during a detached commit.
+                let result = tokio::spawn(async move {
+                    let _writer = if operation.mutating() {
+                        Some(mutation.lock_owned().await)
+                    } else {
+                        None
+                    };
+                    let _write = if operation.mutating() {
+                        Some(namespace.clone().write_owned().await)
+                    } else {
+                        None
+                    };
+                    let _read = if !operation.mutating() {
+                        Some(namespace.read_owned().await)
+                    } else {
+                        None
+                    };
+                    crate::mrap::handle(&store, &buckets, &registry, &request, operation, &selector)
+                        .await
+                })
+                .await;
+                return match result {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => error.into_response(&resource, &request_id),
+                    Err(_) => S3Error::InternalError.into_response(&resource, &request_id),
+                };
+            }
+        }
+        let shape = match self.request_shape(&request) {
+            Ok(shape) => shape,
+            Err(error) => return error.into_response(request.uri.path(), &request.request_id),
+        };
         let q = QueryParams::parse(request.uri.query());
         let unsigned_trailer = request
             .headers
@@ -2016,8 +2356,10 @@ impl NativeHandler for S3Handler {
             )
             .into_response(request.uri.path(), &request.request_id);
         }
-        let mutating = matches!(request.method, Method::PUT | Method::POST | Method::DELETE)
-            && !(request.method == Method::POST && q.has("select"));
+        let mutating = matches!(
+            request.method,
+            Method::PUT | Method::POST | Method::PATCH | Method::DELETE
+        ) && !(request.method == Method::POST && q.has("select"));
         // Immutable gate lookup does not read bucket metadata. Independent bucket
         // readers never wait on a different bucket's durable SQL mutation.
         let recovering = self.poisoned.load(Ordering::Acquire);
@@ -2041,6 +2383,46 @@ impl NativeHandler for S3Handler {
         };
         if recovering && self.recover_committed_state().is_err() {
             return S3Error::InternalError.into_response(request.uri.path(), &request.request_id);
+        }
+        let shape = match self.request_shape(&request) {
+            Ok(shape) => shape,
+            Err(error) => return error.into_response(request.uri.path(), &request.request_id),
+        };
+        let mrap = match crate::mrap::data::resolve(&self.mrap, host, request.uri.path()) {
+            Ok(point) => point,
+            Err(error) => return error.into_response(request.uri.path(), &request.request_id),
+        };
+        let asymmetric = locallycloud_core::integration::sigv4::is_asymmetric(&request.headers);
+        if asymmetric != mrap.is_some() {
+            return S3Error::UnsupportedSignature
+                .into_response(request.uri.path(), &request.request_id);
+        }
+        if let Some((point, _, region)) = mrap {
+            if let Err(error) = crate::mrap::data::validate_operation(&request.method, &shape, &q) {
+                return error.into_response(request.uri.path(), &request.request_id);
+            }
+            if (point.public_access_block.block_public_acls
+                || self
+                    .store
+                    .account_public_access_block(&point.account)
+                    .is_some_and(|block| block.block_public_acls))
+                && request
+                    .headers
+                    .get("x-amz-acl")
+                    .is_some_and(|value| value != "private" && value != "bucket-owner-full-control")
+            {
+                return S3Error::AccessDenied
+                    .into_response(request.uri.path(), &request.request_id);
+            }
+            if !locallycloud_core::integration::sigv4::region_permitted(&request.headers, &region) {
+                return S3Error::AccessDenied
+                    .into_response(request.uri.path(), &request.request_id);
+            }
+            if request.headers.contains_key("x-amz-copy-source") {
+                return S3Error::NotImplemented("MRAP CopyObject is not implemented".into())
+                    .into_response(request.uri.path(), &request.request_id);
+            }
+            request.region = region;
         }
         let storage_account = self.storage_account(&request, &shape);
         let gate = match &shape {
@@ -2066,10 +2448,31 @@ impl NativeHandler for S3Handler {
             None
         };
         let resource = request.uri.path().to_string();
+        let bucket_region = match &shape {
+            Shape::Bucket(name) | Shape::Object(name, _) if !is_s3_control(&request, host) => {
+                match self.store.resource_bucket(name) {
+                    Some((_, bucket)) => Some(bucket.read().await.region.clone()),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let creating_bucket = request.method == Method::PUT
+            && matches!(shape, Shape::Bucket(_))
+            && request.uri.query().is_none();
+        let redirect = if creating_bucket || crate::mrap::data::alias(host).is_some() {
+            None
+        } else {
+            bucket_region
+                .as_deref()
+                .and_then(|region| crate::endpoint::redirect(host, &shape, region))
+        };
         if mutating {
             self.persisted_in_route.store(false, Ordering::Release);
         }
-        let result = if self.poisoned.load(Ordering::Acquire) {
+        let result = if let Some(error) = redirect {
+            Err(error)
+        } else if self.poisoned.load(Ordering::Acquire) {
             Err(S3Error::InternalError)
         } else {
             self.route(&request, &storage_account).await
@@ -2085,21 +2488,82 @@ impl NativeHandler for S3Handler {
             }
             other => other,
         };
+        if request.method == Method::PUT
+            && matches!(shape, Shape::Bucket(_))
+            && q.only_keys(&["lifecycle"])
+            && q.has("lifecycle")
+            && result
+                .as_ref()
+                .is_ok_and(|response| response.status().is_success())
+        {
+            self.lifecycle_worker.changed();
+        }
         let mut response = match result {
             Ok(response) => response,
             Err(err) => err.into_response(&resource, &request.request_id),
         };
+        if let Some(region) = bucket_region {
+            if let Ok(value) = HeaderValue::from_str(&region) {
+                response.headers_mut().insert("x-amz-bucket-region", value);
+            }
+        }
+        if request.method == Method::HEAD && matches!(shape, Shape::Bucket(_)) {
+            *response.body_mut() = Body::empty();
+        }
         let host = request
             .headers
             .get("host")
             .and_then(|value| value.to_str().ok());
         if request.method != Method::OPTIONS && !is_s3_control(&request, host) {
-            let shape = resolve_with_endpoint(host, request.uri.path(), &self.endpoint_hostname);
             let bucket = match &shape {
                 Shape::Bucket(bucket) | Shape::Object(bucket, _) => Some(bucket.as_str()),
                 Shape::Service => None,
             };
+            let usage_operation = match (&request.method, &shape) {
+                (&Method::GET, Shape::Service) => "ListBuckets",
+                (&Method::PUT, Shape::Bucket(_)) if q.only_keys(&[]) => "CreateBucket",
+                (&Method::DELETE, Shape::Bucket(_)) if q.only_keys(&[]) => "DeleteBucket",
+                (&Method::HEAD, Shape::Bucket(_)) => "HeadBucket",
+                (&Method::GET, Shape::Bucket(_))
+                    if q.only_keys(&[
+                        "list-type",
+                        "prefix",
+                        "delimiter",
+                        "marker",
+                        "max-keys",
+                        "start-after",
+                        "encoding-type",
+                        "continuation-token",
+                        "fetch-owner",
+                    ]) =>
+                {
+                    if q.get("list-type") == Some("2") {
+                        "ListObjectsV2"
+                    } else {
+                        "ListObjects"
+                    }
+                }
+                (&Method::GET, Shape::Object(_, _))
+                    if q.only_keys(&["versionId", "partNumber"]) =>
+                {
+                    "GetObject"
+                }
+                (&Method::PUT, Shape::Object(_, _)) if q.only_keys(&[]) => "PutObject",
+                (&Method::HEAD, Shape::Object(_, _)) => "HeadObject",
+                (&Method::DELETE, Shape::Object(_, _)) if q.only_keys(&["versionId"]) => {
+                    "DeleteObject"
+                }
+                _ => "Unknown",
+            };
+            response
+                .extensions_mut()
+                .insert(locallycloud_core::metering::UsageOperation(usage_operation));
             if let Some(bucket) = bucket {
+                response
+                    .extensions_mut()
+                    .insert(locallycloud_core::metering::UsageResource(
+                        bucket.to_owned(),
+                    ));
                 let ctx = Ctx {
                     store: &self.store,
                     account: &request.account_id,
@@ -2111,6 +2575,7 @@ impl NativeHandler for S3Handler {
                     identity: None,
                     delegated_identity: None,
                     strict_external: false,
+                    kms_call_timeout: self.config.kms_call_timeout(),
                 };
                 ops::apply_cors_headers(
                     &ctx,
@@ -2191,7 +2656,7 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     state: Arc<StateDb>,
 ) -> Result<Arc<S3Handler>, String> {
-    register_with_state_and_endpoint(registry, state, "https://aws.localhost:4566")
+    register_with_state_and_endpoint(registry, state, crate::config::DEFAULT_ENDPOINT)
 }
 
 pub fn register_with_state_and_endpoint(
@@ -2208,9 +2673,7 @@ pub fn register_with_state_endpoint_and_config(
     endpoint: &str,
     config: S3Config,
 ) -> Result<Arc<S3Handler>, String> {
-    let sources = Arc::new(S3CredentialSources::from_lookup(&|name| {
-        std::env::var_os(name)
-    })?);
+    let sources = Arc::new(S3CredentialSources::default());
     register_with_state_endpoint_config_and_sources(registry, state, endpoint, config, sources)
 }
 
@@ -2235,6 +2698,7 @@ pub fn register_with_state_endpoint_config_and_sources(
     )?;
     handler.endpoint_hostname = hostname;
     let handler = Arc::new(handler);
+    handler.lifecycle_worker.attach(&handler);
     registry.register_native_with_s3_delivery_api(
         ServiceName::new("s3"),
         ServiceMetadata::new(AwsProtocol::RestXml, None),
@@ -2246,6 +2710,7 @@ pub fn register_with_state_endpoint_config_and_sources(
 
 pub fn register(registry: &Arc<ServiceRegistry>) {
     let handler = Arc::new(S3Handler::with_registry(Arc::downgrade(registry)));
+    handler.lifecycle_worker.attach(&handler);
     registry.register_native_with_s3_delivery_api(
         ServiceName::new("s3"),
         ServiceMetadata::new(AwsProtocol::RestXml, None),
@@ -2629,6 +3094,7 @@ mod tests {
             S3Config {
                 notification_queue_capacity: 2,
                 notification_retry_interval_ms: 2000,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2767,6 +3233,108 @@ mod tests {
         ("x-locallycloud-verified-external-sigv4", "1"),
         ("authorization", "AWS4-HMAC-SHA256 Credential=AKIATEST/20260925/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000"),
     ];
+
+    // https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectTagging.html
+    #[tokio::test]
+    async fn strict_get_object_tagging_authorizes_the_selected_version() {
+        let (handler, _registry, policy) = write_policy_handler();
+        for (path, body) in [
+            ("/tagged", ""),
+            (
+                "/tagged?versioning",
+                "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+            ),
+        ] {
+            assert_eq!(
+                handler
+                    .handle(req(Method::PUT, path, body, &[]))
+                    .await
+                    .status(),
+                200
+            );
+        }
+        let first = handler
+            .handle(req(
+                Method::PUT,
+                "/tagged/key",
+                "old",
+                &[("x-amz-tagging", "stage=old")],
+            ))
+            .await;
+        let version = first.headers()["x-amz-version-id"].to_str().unwrap();
+        assert_eq!(
+            handler
+                .handle(req(
+                    Method::PUT,
+                    "/tagged/key",
+                    "new",
+                    &[("x-amz-tagging", "stage=new")]
+                ))
+                .await
+                .status(),
+            200,
+        );
+        let version_path = format!("/tagged/key?tagging&versionId={version}");
+        for (path, action, tag, expected_version) in [
+            (
+                "/tagged/key?tagging&x-id=GetObjectTagging",
+                "s3:GetObjectTagging",
+                "new",
+                None,
+            ),
+            (
+                version_path.as_str(),
+                "s3:GetObjectVersionTagging",
+                "old",
+                Some(version),
+            ),
+        ] {
+            policy.allow.store(false, Ordering::SeqCst);
+            let (status, body) = body_string(
+                handler
+                    .handle(req(Method::GET, path, "", VERIFIED_WRITE_HEADERS))
+                    .await,
+            )
+            .await;
+            assert_eq!(status, 403);
+            assert!(body.contains("<Code>AccessDenied</Code>"));
+            policy.allow.store(true, Ordering::SeqCst);
+            let response = handler
+                .handle(req(Method::GET, path, "", VERIFIED_WRITE_HEADERS))
+                .await;
+            if let Some(version) = expected_version {
+                assert_eq!(response.headers()["x-amz-version-id"], version);
+            }
+            let (status, body) = body_string(response).await;
+            assert_eq!(status, 200);
+            assert!(body.contains(&format!("<Value>{tag}</Value>")));
+            let seen = policy.requests.lock().unwrap();
+            for request in seen.iter().rev().take(2) {
+                assert_eq!(request.action, action);
+                assert_eq!(request.resource, "arn:aws:s3:::tagged/key");
+                assert_eq!(request.context["s3:existingobjecttag/stage"], [tag]);
+                assert_eq!(
+                    request
+                        .context
+                        .get("s3:versionid")
+                        .map(|values| values[0].as_str()),
+                    expected_version,
+                );
+            }
+        }
+        assert_eq!(
+            handler
+                .handle(req(
+                    Method::GET,
+                    "/tagged/key?tagging&uploadId=other",
+                    "",
+                    VERIFIED_WRITE_HEADERS
+                ))
+                .await
+                .status(),
+            501,
+        );
+    }
 
     #[tokio::test]
     async fn sdk_v3_x_id_preserves_strict_action_authorization_and_unknown_rejection() {
@@ -3554,6 +4122,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_bucket_object_lock_authorizes_create_and_configuration() {
+        let (handler, registry, _kms) = kms_handler();
+        let policy = Arc::new(WritePolicyStub {
+            allow: std::sync::atomic::AtomicBool::new(true),
+            requests: Mutex::new(Vec::new()),
+        });
+        registry.register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            Arc::new(KmsHttpStub),
+            policy.clone(),
+        );
+        let mut create_headers = VERIFIED_WRITE_HEADERS.to_vec();
+        create_headers.push(("x-amz-bucket-object-lock-enabled", "TRUE"));
+        assert_eq!(
+            handler
+                .handle(req(Method::PUT, "/locked", "", &create_headers))
+                .await
+                .status(),
+            200
+        );
+        {
+            let mut requests = policy.requests.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| request.action.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "s3:CreateBucket",
+                    PUT_BUCKET_OBJECT_LOCK,
+                    PUT_BUCKET_VERSIONING
+                ]
+            );
+            requests.clear();
+        }
+
+        policy
+            .allow
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        for method in [Method::GET, Method::PUT] {
+            let response = handler
+                .handle(req(
+                    method,
+                    "/locked?object-lock",
+                    "",
+                    VERIFIED_WRITE_HEADERS,
+                ))
+                .await;
+            assert_eq!(response.status(), 403);
+        }
+        let requests = policy.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.action.as_str())
+                .collect::<Vec<_>>(),
+            [GET_BUCKET_OBJECT_LOCK, PUT_BUCKET_OBJECT_LOCK]
+        );
+        assert!(requests
+            .iter()
+            .all(|request| request.resource == "arn:aws:s3:::locked"));
+    }
+
+    #[tokio::test]
     async fn strict_bucket_encryption_authorizes_each_action_before_mutation() {
         let (handler, registry, _kms) = kms_handler();
         assert_eq!(
@@ -4330,6 +4963,248 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replication_replays_after_restart_without_replicating_existing_versions() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = Arc::new(StateDb::open(root.path().join("state.sqlite3")).unwrap());
+        let registry = ServiceRegistry::with_known_services();
+        let first = test_state_handler(Arc::downgrade(&registry), state.clone()).unwrap();
+        for bucket in ["replication-source", "replication-destination"] {
+            assert_eq!(
+                first
+                    .handle(req(Method::PUT, &format!("/{bucket}"), "", &[]))
+                    .await
+                    .status(),
+                200
+            );
+            assert_eq!(first.handle(req(Method::PUT, &format!("/{bucket}?versioning"), "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>", &[])).await.status(), 200);
+        }
+        assert_eq!(
+            first
+                .handle(req(
+                    Method::PUT,
+                    "/replication-source/archive/existing",
+                    "old",
+                    &[]
+                ))
+                .await
+                .status(),
+            200
+        );
+        let xml = concat!(
+            "<ReplicationConfiguration><Role>arn:aws:iam::000000000000:role/replicator</Role>",
+            "<Rule><ID>archive</ID><Status>Enabled</Status><Priority>10</Priority>",
+            "<Filter><Prefix>archive/</Prefix></Filter>",
+            "<DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>",
+            "<Destination><Bucket>arn:aws:s3:::replication-destination</Bucket></Destination></Rule>",
+            "</ReplicationConfiguration>"
+        );
+        assert_eq!(
+            first
+                .handle(req(
+                    Method::PUT,
+                    "/replication-source?replication",
+                    xml,
+                    &[]
+                ))
+                .await
+                .status(),
+            200
+        );
+        assert_eq!(
+            first
+                .handle(req(
+                    Method::PUT,
+                    "/replication-source?versioning",
+                    "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+                    &[]
+                ))
+                .await
+                .status(),
+            400
+        );
+        let uploaded = first
+            .handle(req(
+                Method::PUT,
+                "/replication-source/archive/new",
+                "replicate",
+                &[],
+            ))
+            .await;
+        assert_eq!(uploaded.status(), 200);
+        let version = uploaded.headers()["x-amz-version-id"].clone();
+        let pending = first
+            .handle(req(
+                Method::HEAD,
+                "/replication-source/archive/new",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(pending.headers()["x-amz-replication-status"], "PENDING");
+        let forged = first
+            .handle(req(
+                Method::POST,
+                "/replication-destination?locallycloud-replication",
+                "{}",
+                &[],
+            ))
+            .await;
+        assert_eq!(forged.status(), 403);
+        drop(first);
+
+        registry.set_internal_dispatcher(Arc::new(InternalDispatcher::new_shared(
+            &registry,
+            ProxyConfig {
+                backend_url: "http://127.0.0.1:1".into(),
+                upstream_timeout: Duration::from_secs(1),
+            },
+            LegacyHealth::new(false),
+            "us-east-1".into(),
+            "000000000000".into(),
+        )));
+        let reopened =
+            Arc::new(test_state_handler(Arc::downgrade(&registry), state.clone()).unwrap());
+        registry.register_native(
+            ServiceName::new("s3"),
+            ServiceMetadata::new(AwsProtocol::RestXml, None),
+            reopened.clone(),
+        );
+        let config = reopened
+            .handle(req(Method::GET, "/replication-source?replication", "", &[]))
+            .await;
+        assert_eq!(
+            axum::body::to_bytes(config.into_body(), 2048)
+                .await
+                .unwrap(),
+            xml
+        );
+        let replica = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = reopened
+                    .handle(req(
+                        Method::GET,
+                        "/replication-destination/archive/new",
+                        "",
+                        &[],
+                    ))
+                    .await;
+                if response.status() == 200 {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(replica.headers()["x-amz-version-id"], version);
+        assert_eq!(replica.headers()["x-amz-replication-status"], "REPLICA");
+        assert_eq!(
+            axum::body::to_bytes(replica.into_body(), 64).await.unwrap(),
+            "replicate"
+        );
+        let source = reopened
+            .handle(req(
+                Method::HEAD,
+                "/replication-source/archive/new",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(source.headers()["x-amz-replication-status"], "COMPLETED");
+        assert_eq!(
+            reopened
+                .handle(req(
+                    Method::GET,
+                    "/replication-destination/archive/existing",
+                    "",
+                    &[]
+                ))
+                .await
+                .status(),
+            404
+        );
+        let marker = reopened
+            .handle(req(
+                Method::DELETE,
+                "/replication-source/archive/new",
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(marker.status(), 204);
+        let marker_version = marker.headers()["x-amz-version-id"].clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = reopened
+                    .handle(req(
+                        Method::GET,
+                        "/replication-destination/archive/new",
+                        "",
+                        &[],
+                    ))
+                    .await;
+                if response.status() == 404 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let versions = reopened
+            .handle(req(
+                Method::GET,
+                "/replication-destination?versions",
+                "",
+                &[],
+            ))
+            .await;
+        let body = axum::body::to_bytes(versions.into_body(), 4096)
+            .await
+            .unwrap();
+        let xml = std::str::from_utf8(&body).unwrap();
+        let marker_version = marker_version.to_str().unwrap();
+        assert!(xml.contains(&format!(
+            "<DeleteMarker><Key>archive/new</Key><VersionId>{marker_version}</VersionId>"
+        )));
+        let persisted = test_state_handler(Arc::downgrade(&registry), state).unwrap();
+        let source = persisted
+            .store
+            .get("000000000000", "replication-source")
+            .unwrap();
+        let guard = source.read().await;
+        let source_marker = &guard.versions["archive/new"][0];
+        assert_eq!(source_marker.id, marker_version);
+        assert!(matches!(
+            source_marker.marker_replication,
+            Some(crate::replication::MarkerReplication::Tracked(
+                crate::replication::Status::Completed
+            ))
+        ));
+        drop(guard);
+        assert_eq!(
+            reopened
+                .handle(req(
+                    Method::DELETE,
+                    "/replication-source?replication",
+                    "",
+                    &[]
+                ))
+                .await
+                .status(),
+            204
+        );
+        assert_eq!(
+            reopened
+                .handle(req(Method::GET, "/replication-source?replication", "", &[]))
+                .await
+                .status(),
+            404
+        );
+    }
+
+    #[tokio::test]
     async fn committed_notification_replays_after_restart() {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4607,11 +5482,15 @@ mod tests {
     #[tokio::test]
     async fn bucket_and_object_lifecycle() {
         let h = S3Handler::new();
+        let created = h.handle(req(Method::PUT, "/my-bucket", "", &[])).await;
+        assert_eq!(created.status(), 200);
         assert_eq!(
-            h.handle(req(Method::PUT, "/my-bucket", "", &[]))
-                .await
-                .status(),
-            200
+            created
+                .extensions()
+                .get::<locallycloud_core::metering::UsageOperation>()
+                .unwrap()
+                .0,
+            "CreateBucket"
         );
 
         let put = h
@@ -5656,6 +6535,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multipart_listing_encodes_keys_and_excludes_prefixes_at_the_marker() {
+        let h = S3Handler::new();
+        h.handle(req(Method::PUT, "/buck", "", &[])).await;
+        for key in ["photos/a", "reading%20space.txt", "videos/a"] {
+            let path = format!("/buck/{key}?uploads");
+            assert_eq!(
+                h.handle(req(Method::POST, &path, "", &[])).await.status(),
+                200
+            );
+        }
+        let response = h
+            .handle(req(
+                Method::GET,
+                "/buck?uploads&key-marker=photos%2F&delimiter=%2F&encoding-type=url",
+                "",
+                &[],
+            ))
+            .await;
+        let (status, body) = body_string(response).await;
+        assert_eq!(status, 200);
+        assert_eq!(xml_value(&body, "Delimiter"), "/");
+        assert_eq!(xml_value(&body, "EncodingType"), "url");
+        assert_eq!(xml_value(&body, "Key"), "reading%20space.txt");
+        assert!(!body.contains("<CommonPrefixes><Prefix>photos/</Prefix>"));
+        assert!(body.contains("<CommonPrefixes><Prefix>videos/</Prefix>"));
+    }
+
+    #[tokio::test]
     async fn upload_part_checksums_replacement_abort_and_upload_listing() {
         let h = S3Handler::new();
         h.handle(req(Method::PUT, "/buck", "", &[])).await;
@@ -6075,21 +6982,11 @@ mod tests {
             .status(),
             200
         );
+        // A write over a locked object adds a version; the locked version stays.
         assert_eq!(
             h.handle(req(Method::PUT, "/locked/governed", "two", &[]))
                 .await
                 .status(),
-            403
-        );
-        assert_eq!(
-            h.handle(req(
-                Method::PUT,
-                "/locked/governed",
-                "two",
-                &[("x-amz-bypass-governance-retention", "true")],
-            ))
-            .await
-            .status(),
             200
         );
         h.handle(req(
@@ -6099,10 +6996,17 @@ mod tests {
             &[],
         ))
         .await;
+        let held = h
+            .handle(req(Method::HEAD, "/locked/governed", "", &[]))
+            .await;
+        let held_version = held.headers()["x-amz-version-id"]
+            .to_str()
+            .unwrap()
+            .to_string();
         assert_eq!(
             h.handle(req(
                 Method::DELETE,
-                "/locked/governed",
+                &format!("/locked/governed?versionId={held_version}"),
                 "",
                 &[("x-amz-bypass-governance-retention", "true")],
             ))
@@ -6111,19 +7015,24 @@ mod tests {
             403
         );
 
-        h.handle(req(
-            Method::PUT,
-            "/locked/compliant",
-            "one",
-            &[
-                ("x-amz-object-lock-mode", "COMPLIANCE"),
-                (
-                    "x-amz-object-lock-retain-until-date",
-                    "2999-01-01T00:00:00Z",
-                ),
-            ],
-        ))
-        .await;
+        let compliant = h
+            .handle(req(
+                Method::PUT,
+                "/locked/compliant",
+                "one",
+                &[
+                    ("x-amz-object-lock-mode", "COMPLIANCE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        "2999-01-01T00:00:00Z",
+                    ),
+                ],
+            ))
+            .await;
+        let compliant_version = compliant.headers()["x-amz-version-id"]
+            .to_str()
+            .unwrap()
+            .to_string();
         let weaker_compliance = concat!(
             "<Retention><Mode>GOVERNANCE</Mode>",
             "<RetainUntilDate>3000-01-01T00:00:00Z</RetainUntilDate></Retention>"
@@ -6142,7 +7051,7 @@ mod tests {
         assert_eq!(
             h.handle(req(
                 Method::DELETE,
-                "/locked/compliant",
+                &format!("/locked/compliant?versionId={compliant_version}"),
                 "",
                 &[("x-amz-bypass-governance-retention", "true")],
             ))
@@ -6150,10 +7059,31 @@ mod tests {
             .status(),
             403
         );
+        // A simple delete adds a delete marker and keeps the locked version.
+        assert_eq!(
+            h.handle(req(Method::DELETE, "/locked/compliant", "", &[]))
+                .await
+                .status(),
+            204
+        );
+        assert_eq!(
+            body_string(
+                h.handle(req(
+                    Method::GET,
+                    &format!("/locked/compliant?versionId={compliant_version}"),
+                    "",
+                    &[],
+                ))
+                .await
+            )
+            .await
+            .1,
+            "one"
+        );
     }
 
     #[tokio::test]
-    async fn copy_object_enforces_governance_bypass() {
+    async fn copy_object_over_locked_object_adds_a_version() {
         let h = S3Handler::new();
         h.handle(req(
             Method::PUT,
@@ -6164,46 +7094,14 @@ mod tests {
         .await;
         h.handle(req(Method::PUT, "/locked/source", "source", &[]))
             .await;
-        h.handle(req(
-            Method::PUT,
-            "/locked/target",
-            "protected",
-            &[
-                ("x-amz-object-lock-mode", "GOVERNANCE"),
-                (
-                    "x-amz-object-lock-retain-until-date",
-                    "2999-01-01T00:00:00Z",
-                ),
-            ],
-        ))
-        .await;
+        let protected_version = locked_put(&h, "/locked/target", "protected").await;
 
-        assert_eq!(
-            h.handle(req(
-                Method::PUT,
-                "/locked/target",
-                "",
-                &[("x-amz-copy-source", "/locked/source")],
-            ))
-            .await
-            .status(),
-            403
-        );
-        assert_eq!(
-            body_string(h.handle(req(Method::GET, "/locked/target", "", &[])).await)
-                .await
-                .1,
-            "protected"
-        );
         let copied = h
             .handle(req(
                 Method::PUT,
                 "/locked/target",
                 "",
-                &[
-                    ("x-amz-copy-source", "/locked/source"),
-                    ("x-amz-bypass-governance-retention", "true"),
-                ],
+                &[("x-amz-copy-source", "/locked/source")],
             ))
             .await;
         assert_eq!(copied.status(), 200);
@@ -6214,10 +7112,45 @@ mod tests {
                 .1,
             "source"
         );
+        assert_version_body(&h, "/locked/target", &protected_version, "protected").await;
+    }
+
+    /// PUT an object under a far-future GOVERNANCE retention and return its version ID.
+    async fn locked_put(h: &S3Handler, path: &str, body: &str) -> String {
+        let put = h
+            .handle(req(
+                Method::PUT,
+                path,
+                body,
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        "2999-01-01T00:00:00Z",
+                    ),
+                ],
+            ))
+            .await;
+        put.headers()["x-amz-version-id"]
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn assert_version_body(h: &S3Handler, path: &str, version: &str, expected: &str) {
+        let read = h
+            .handle(req(
+                Method::GET,
+                &format!("{path}?versionId={version}"),
+                "",
+                &[],
+            ))
+            .await;
+        assert_eq!(body_string(read).await.1, expected);
     }
 
     #[tokio::test]
-    async fn complete_multipart_enforces_governance_and_preserves_failed_upload() {
+    async fn complete_multipart_over_locked_object_adds_a_version() {
         let h = S3Handler::new();
         h.handle(req(
             Method::PUT,
@@ -6226,19 +7159,7 @@ mod tests {
             &[("x-amz-bucket-object-lock-enabled", "true")],
         ))
         .await;
-        h.handle(req(
-            Method::PUT,
-            "/locked/target",
-            "protected",
-            &[
-                ("x-amz-object-lock-mode", "GOVERNANCE"),
-                (
-                    "x-amz-object-lock-retain-until-date",
-                    "2999-01-01T00:00:00Z",
-                ),
-            ],
-        ))
-        .await;
+        let protected_version = locked_put(&h, "/locked/target", "protected").await;
         let initiated = h
             .handle(req(Method::POST, "/locked/target?uploads", "", &[]))
             .await;
@@ -6256,43 +7177,12 @@ mod tests {
             "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
         );
 
-        assert_eq!(
-            h.handle(req(
-                Method::POST,
-                &format!("/locked/target?uploadId={upload_id}"),
-                &complete,
-                &[],
-            ))
-            .await
-            .status(),
-            403
-        );
-        let listed = h
-            .handle(req(
-                Method::GET,
-                &format!("/locked/target?uploadId={upload_id}"),
-                "",
-                &[],
-            ))
-            .await;
-        assert_eq!(listed.status(), 200);
-        assert!(body_string(listed)
-            .await
-            .1
-            .contains("<PartNumber>1</PartNumber>"));
-        assert_eq!(
-            body_string(h.handle(req(Method::GET, "/locked/target", "", &[])).await)
-                .await
-                .1,
-            "protected"
-        );
-
         let completed = h
             .handle(req(
                 Method::POST,
                 &format!("/locked/target?uploadId={upload_id}"),
                 &complete,
-                &[("x-amz-bypass-governance-retention", "true")],
+                &[],
             ))
             .await;
         assert_eq!(completed.status(), 200);
@@ -6306,6 +7196,7 @@ mod tests {
                 .1,
             "replacement"
         );
+        assert_version_body(&h, "/locked/target", &protected_version, "protected").await;
         assert_eq!(
             h.handle(req(
                 Method::GET,
@@ -6319,6 +7210,73 @@ mod tests {
         );
     }
 
+    /// Contract: API_CompleteMultipartUpload If-Match / If-None-Match return 412 when the
+    /// condition does not hold against the current object.
+    #[tokio::test]
+    async fn complete_multipart_enforces_conditional_write_headers() {
+        let h = S3Handler::new();
+        h.handle(req(Method::PUT, "/cond", "", &[])).await;
+        let existing = h
+            .handle(req(Method::PUT, "/cond/target", "original", &[]))
+            .await;
+        let existing_etag = existing.headers()["etag"].to_str().unwrap().to_string();
+        let initiated = h
+            .handle(req(Method::POST, "/cond/target?uploads", "", &[]))
+            .await;
+        let upload_id = xml_value(&body_string(initiated).await.1, "UploadId");
+        let part = h
+            .handle(req(
+                Method::PUT,
+                &format!("/cond/target?uploadId={upload_id}&partNumber=1"),
+                "replacement",
+                &[],
+            ))
+            .await;
+        let part_etag = part.headers()["etag"].to_str().unwrap().to_string();
+        let complete = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
+        );
+        let path = format!("/cond/target?uploadId={upload_id}");
+
+        for condition in [("if-match", "\"not-the-etag\""), ("if-none-match", "*")] {
+            let rejected = h
+                .handle(req(Method::POST, &path, &complete, &[condition]))
+                .await;
+            assert_eq!(rejected.status(), 412, "{condition:?}");
+            assert!(body_string(rejected)
+                .await
+                .1
+                .contains("<Code>PreconditionFailed</Code>"));
+            assert_eq!(
+                body_string(h.handle(req(Method::GET, "/cond/target", "", &[])).await)
+                    .await
+                    .1,
+                "original"
+            );
+            assert_eq!(
+                h.handle(req(Method::GET, &path, "", &[])).await.status(),
+                200,
+                "a failed precondition keeps the upload"
+            );
+        }
+
+        let completed = h
+            .handle(req(
+                Method::POST,
+                &path,
+                &complete,
+                &[("if-match", &existing_etag)],
+            ))
+            .await;
+        assert_eq!(completed.status(), 200);
+        assert_eq!(
+            body_string(h.handle(req(Method::GET, "/cond/target", "", &[])).await)
+                .await
+                .1,
+            "replacement"
+        );
+    }
+
     #[tokio::test]
     async fn delete_objects_enforces_governance_bypass_before_batch_mutation() {
         let h = S3Handler::new();
@@ -6329,22 +7287,13 @@ mod tests {
             &[("x-amz-bucket-object-lock-enabled", "true")],
         ))
         .await;
-        h.handle(req(
-            Method::PUT,
-            "/locked/protected",
-            "protected",
-            &[
-                ("x-amz-object-lock-mode", "GOVERNANCE"),
-                (
-                    "x-amz-object-lock-retain-until-date",
-                    "2999-01-01T00:00:00Z",
-                ),
-            ],
-        ))
-        .await;
+        let protected_version = locked_put(&h, "/locked/protected", "protected").await;
         h.handle(req(Method::PUT, "/locked/free", "free", &[]))
             .await;
-        let delete = "<Delete><Object><Key>free</Key></Object><Object><Key>protected</Key></Object></Delete>";
+        let delete = format!(
+            "<Delete><Object><Key>free</Key></Object><Object><Key>protected</Key><VersionId>{protected_version}</VersionId></Object></Delete>"
+        );
+        let delete = delete.as_str();
 
         assert_eq!(
             h.handle(req(Method::POST, "/locked?delete", delete, &[]))
@@ -6391,6 +7340,44 @@ mod tests {
                 .status(),
             404
         );
+    }
+
+    #[tokio::test]
+    async fn simple_deletes_of_locked_objects_add_delete_markers() {
+        let h = S3Handler::new();
+        h.handle(req(
+            Method::PUT,
+            "/locked",
+            "",
+            &[("x-amz-bucket-object-lock-enabled", "true")],
+        ))
+        .await;
+        let single = locked_put(&h, "/locked/single", "single").await;
+        let batched = locked_put(&h, "/locked/batched", "batched").await;
+
+        assert_eq!(
+            h.handle(req(Method::DELETE, "/locked/single", "", &[]))
+                .await
+                .status(),
+            204
+        );
+        let batch = "<Delete><Object><Key>batched</Key></Object></Delete>";
+        assert_eq!(
+            h.handle(req(Method::POST, "/locked?delete", batch, &[]))
+                .await
+                .status(),
+            200
+        );
+        for (path, version, body) in [
+            ("/locked/single", &single, "single"),
+            ("/locked/batched", &batched, "batched"),
+        ] {
+            assert_eq!(
+                h.handle(req(Method::GET, path, "", &[])).await.status(),
+                404
+            );
+            assert_version_body(&h, path, version, body).await;
+        }
     }
 
     #[tokio::test]
@@ -6885,6 +7872,7 @@ mod restart_persistence_tests {
             id: "null".into(),
             last_modified: serde_json::from_value(legacy["last_modified"].clone()).unwrap(),
             value: VersionValue::Object(Box::new(object)),
+            marker_replication: None,
         };
         let mut chain = serde_json::to_value(vec![version]).unwrap();
         chain[0]["value"]["Object"] = legacy.clone();
@@ -7005,8 +7993,13 @@ mod restart_persistence_tests {
         let state = Arc::new(StateDb::open(root.path().join("state.sqlite3")).unwrap());
         let handler = super::tests::test_state_handler(Weak::new(), state.clone()).unwrap();
         for path in ["/first", "/second", "/first/untouched", "/second/untouched"] {
+            let body = if path.ends_with("/untouched") {
+                Bytes::from_static(b"old")
+            } else {
+                Bytes::new()
+            };
             assert!(handler
-                .handle(request(Method::PUT, path, Bytes::from_static(b"old")))
+                .handle(request(Method::PUT, path, body))
                 .await
                 .status()
                 .is_success());
@@ -7350,3 +8343,7 @@ mod visibility_tests;
 
 #[cfg(test)]
 mod bucket_configuration_tests;
+
+#[cfg(test)]
+#[path = "reinvent_tests.rs"]
+mod reinvent_tests;

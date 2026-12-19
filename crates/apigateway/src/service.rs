@@ -28,6 +28,7 @@ use crate::v1::Ctx;
 use crate::{v1, v2, websocket};
 
 pub(crate) struct ApiGwHandler {
+    invoke_endpoint: crate::endpoint::InvokeEndpoint,
     store: Arc<ApiGwStore>,
     validator: JwtValidator,
     http: crate::http_integration::HttpIntegrationClient,
@@ -266,6 +267,7 @@ impl ApiGwHandler {
             }
             if segments == ["account"] {
                 evaluator.authorize_service_role_assignment(locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest {
+ execution_region: Some(request.region.clone()),
 delegated_caller: locallycloud_core::integration::identity::trusted_role(request),
 caller_context: locallycloud_core::integration::request_context::verified_request_context(request),
                     caller: caller.clone(), role_arn: role.into(), service_principal: "apigateway.amazonaws.com".into(),
@@ -274,7 +276,7 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
                 continue;
             }
             evaluator
-                .authorize(
+                .authorize_explained(
                     locallycloud_core::integration::authorization::AuthorizationRequest {
                         request_identity: caller.clone(),
                         delegated_identity: locallycloud_core::integration::identity::trusted_role(
@@ -290,8 +292,8 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
                         },
                     },
                 )
-                .map_err(|_| {
-                    ApiGwError::Forbidden("Not authorized to assign the API Gateway role".into())
+                .map_err(|refusal| {
+                    ApiGwError::refused(refusal, crate::error::UNEXPLAINED_ROLE_DENIAL)
                 })?;
         }
         Ok(())
@@ -313,6 +315,7 @@ caller_context: locallycloud_core::integration::request_context::verified_reques
             persistence: None,
             configuration_gate: tokio::sync::RwLock::new(()),
             trace_sampler: crate::xray::Sampler::default(),
+            invoke_endpoint: crate::endpoint::InvokeEndpoint::default(),
         }
     }
 
@@ -955,7 +958,7 @@ pub(crate) async fn custom_domain_target(
     Some((rewritten_host, rewritten_uri))
 }
 
-fn management_target<'a>(host: &str, path: &'a str) -> Option<(&'a str, &'a str, String)> {
+fn management_target<'a>(host: &'a str, path: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
     let api_id = host
         .split(':')
         .next()
@@ -967,10 +970,8 @@ fn management_target<'a>(host: &str, path: &'a str) -> Option<(&'a str, &'a str,
     }
     let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     match segments.as_slice() {
-        ["@connections", connection_id] => Some(("$default", *connection_id, api_id.to_string())),
-        [stage, "@connections", connection_id] => {
-            Some((*stage, *connection_id, api_id.to_string()))
-        }
+        ["@connections", connection_id] => Some(("$default", *connection_id, api_id)),
+        [stage, "@connections", connection_id] => Some((*stage, *connection_id, api_id)),
         _ => None,
     }
 }
@@ -991,11 +992,11 @@ fn authorize_connection_management(
     if !evaluator.strict_sigv4_required() {
         return Ok(());
     }
-    let denied = || ApiGwError::Forbidden("Not authorized to manage this connection".into());
+    let denied = || ApiGwError::Forbidden(crate::error::UNEXPLAINED_CONNECTION_DENIAL.into());
     let (request_identity, delegated_identity) =
         verified_caller(evaluator.as_ref(), request).map_err(|_| denied())?;
     evaluator
-        .authorize(AuthorizationRequest {
+        .authorize_explained(AuthorizationRequest {
             request_identity,
             delegated_identity,
             source_service: "execute-api".into(),
@@ -1003,7 +1004,9 @@ fn authorize_connection_management(
             resource,
             context: context.clone(),
         })
-        .map_err(|_| denied())
+        .map_err(|refusal| {
+            ApiGwError::refused(refusal, crate::error::UNEXPLAINED_CONNECTION_DENIAL)
+        })
 }
 
 async fn connection_belongs_to_endpoint(
@@ -1187,11 +1190,11 @@ impl ApiGwHandler {
             return ApiGwError::Forbidden("Forbidden".into())
                 .into_response(&request.request_id, None);
         }
-        if private_ingress.is_some() && management_target(host, request.uri.path()).is_some() {
-            return ApiGwError::Forbidden("Forbidden".into())
-                .into_response(&request.request_id, None);
-        }
         if let Some((stage, connection_id, api_id)) = management_target(host, request.uri.path()) {
+            if private_ingress.is_some() {
+                return ApiGwError::Forbidden("Forbidden".into())
+                    .into_response(&request.request_id, None);
+            }
             let decoded_id = crate::proxy_event::percent_decode(connection_id);
             if decoded_id.is_empty()
                 || decoded_id.chars().any(|character| {
@@ -1217,7 +1220,7 @@ impl ApiGwHandler {
                 &self.store,
                 &request.account_id,
                 &request.region,
-                &api_id,
+                api_id,
                 stage,
                 connection_id,
             )
@@ -1367,19 +1370,17 @@ impl ApiGwHandler {
         }
         {
             let resource = format!("arn:aws:apigateway:{}::{}", request.region, path);
-            if locallycloud_core::integration::authorization::authorize_native_read(
-                &self.registry,
-                &request,
-                "apigateway",
-                &format!("apigateway:{}", request.method),
-                &resource,
-            )
-            .is_err()
-            {
-                return ApiGwError::Forbidden(
-                    "Not authorized to access API Gateway resources".into(),
+            if let Err(refusal) =
+                locallycloud_core::integration::authorization::authorize_native_read_explained(
+                    &self.registry,
+                    &request,
+                    "apigateway",
+                    &format!("apigateway:{}", request.method),
+                    &resource,
                 )
-                .into_response(&request.request_id, None);
+            {
+                return ApiGwError::refused(refusal, crate::error::UNEXPLAINED_RESOURCE_DENIAL)
+                    .into_response(&request.request_id, None);
             }
         }
         let changes_policy = request.method == Method::PATCH
@@ -1393,18 +1394,19 @@ impl ApiGwHandler {
                         .iter()
                         .any(|patch| patch.get("path").and_then(Value::as_str) == Some("/policy"))
                 });
-        if changes_policy
-            && locallycloud_core::integration::authorization::authorize_native_read(
-                &self.registry,
-                &request,
-                "apigateway",
-                "apigateway:UpdateRestApiPolicy",
-                &format!("arn:aws:apigateway:{}::{}", request.region, path),
-            )
-            .is_err()
-        {
-            return ApiGwError::Forbidden("Not authorized to update REST API policy".into())
-                .into_response(&request.request_id, None);
+        if changes_policy {
+            if let Err(refusal) =
+                locallycloud_core::integration::authorization::authorize_native_read_explained(
+                    &self.registry,
+                    &request,
+                    "apigateway",
+                    "apigateway:UpdateRestApiPolicy",
+                    &format!("arn:aws:apigateway:{}::{}", request.region, path),
+                )
+            {
+                return ApiGwError::refused(refusal, crate::error::UNEXPLAINED_POLICY_DENIAL)
+                    .into_response(&request.request_id, None);
+            }
         }
         let write = !matches!(request.method, Method::GET | Method::HEAD | Method::OPTIONS);
         let _write = if write {
@@ -1440,6 +1442,7 @@ impl ApiGwHandler {
             None
         };
         let ctx = Ctx {
+            invoke_endpoint: &self.invoke_endpoint,
             store: staged.as_ref().unwrap_or(&self.store),
             registry: &self.registry,
             region: &request.region,
@@ -1572,9 +1575,36 @@ pub async fn register_with_state_and_network(
     config: crate::ApiGatewayConfig,
     listeners: &[std::net::SocketAddr],
 ) -> Result<ApiGatewayWafBinding, String> {
+    let listen = listeners.first().copied().unwrap_or_else(|| {
+        locallycloud_core::config::LocallyCloudConfig::resolve(&|_| None)
+            .expect("core defaults are valid")
+            .listen_addr
+    });
+    let endpoint = locallycloud_core::endpoint::EndpointResolver::resolve(None, listen);
+    register_with_state_and_endpoint(
+        registry,
+        state,
+        acm,
+        config,
+        listeners,
+        endpoint.guest_endpoint(),
+    )
+    .await
+}
+
+/// Advertise invocation URLs using the composition root's resolved protocol and port.
+pub async fn register_with_state_and_endpoint(
+    registry: &Arc<ServiceRegistry>,
+    state: Arc<locallycloud_state::StateDb>,
+    acm: Arc<dyn locallycloud_acm::AcmAssociationApi>,
+    config: crate::ApiGatewayConfig,
+    listeners: &[std::net::SocketAddr],
+    endpoint: &str,
+) -> Result<ApiGatewayWafBinding, String> {
     config.validate()?;
     let http = crate::http_integration::HttpIntegrationClient::with_config(&config, listeners)?;
     let mut handler = ApiGwHandler::new(Arc::downgrade(registry));
+    handler.invoke_endpoint = crate::endpoint::InvokeEndpoint::parse(endpoint)?;
     handler.store = Arc::new(ApiGwStore::with_config(config)?);
     handler.http = http;
     handler.domains = DomainBindings::with_acm(acm);
@@ -2803,7 +2833,7 @@ mod tests {
             api["routeSelectionExpression"],
             "$request.method $request.path"
         );
-        assert!(api["apiEndpoint"].as_str().unwrap().starts_with("https://"));
+        assert!(api["apiEndpoint"].as_str().unwrap().starts_with("http://"));
         let api_id = api["apiId"].as_str().unwrap().to_string();
 
         // Integration (default payload format 2.0).
@@ -2861,7 +2891,7 @@ mod tests {
         assert_eq!(s, 201);
         assert_eq!(api["protocolType"], "WEBSOCKET");
         assert_eq!(api["routeSelectionExpression"], "$request.body.action");
-        assert!(api["apiEndpoint"].as_str().unwrap().starts_with("wss://"));
+        assert!(api["apiEndpoint"].as_str().unwrap().starts_with("ws://"));
         let api_id = api["apiId"].as_str().unwrap().to_string();
 
         for key in ["$connect", "$disconnect", "$default", "sendMessage"] {
@@ -3713,6 +3743,173 @@ mod tests {
         assert_eq!(s, 404);
     }
 
+    #[tokio::test]
+    async fn api_endpoint_reads_follow_the_current_listener_after_restart_or_reconfiguration() {
+        let mut h = test_handler(std::sync::Weak::new());
+        h.invoke_endpoint =
+            crate::endpoint::InvokeEndpoint::parse("https://aws.localhost:14566").unwrap();
+        let (status, api) = call(
+            &h,
+            Method::POST,
+            "/v2/apis",
+            json!({"name":"local","protocolType":"HTTP"}),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let id = api["apiId"].as_str().unwrap();
+        assert_eq!(
+            api["apiEndpoint"],
+            format!("https://{id}.execute-api.us-east-1.amazonaws.localhost:14566")
+        );
+        h.invoke_endpoint =
+            crate::endpoint::InvokeEndpoint::parse("http://127.0.0.1:24566").unwrap();
+        let expected = format!("http://{id}.execute-api.us-east-1.amazonaws.localhost:24566");
+        let (_, found) = call(&h, Method::GET, &format!("/v2/apis/{id}"), Value::Null).await;
+        assert_eq!(found["apiEndpoint"], expected);
+        let (_, listed) = call(&h, Method::GET, "/v2/apis", Value::Null).await;
+        assert_eq!(listed["items"][0]["apiEndpoint"], expected);
+        let (_, updated) = call(
+            &h,
+            Method::PATCH,
+            &format!("/v2/apis/{id}"),
+            json!({"name":"renamed"}),
+        )
+        .await;
+        assert_eq!(updated["apiEndpoint"], expected);
+    }
+
+    #[tokio::test]
+    async fn route_scope_shape_is_validated_before_creation_or_update() {
+        let h = test_handler(std::sync::Weak::new());
+        let (_, api) = call(
+            &h,
+            Method::POST,
+            "/v2/apis",
+            json!({"name":"scopes","protocolType":"HTTP"}),
+        )
+        .await;
+        let path = format!("/v2/apis/{}/routes", api["apiId"].as_str().unwrap());
+        for invalid in [
+            json!("read"),
+            json!({"read":true}),
+            json!([true]),
+            json!([""]),
+        ] {
+            let (status, _) = call(
+                &h,
+                Method::POST,
+                &path,
+                json!({"routeKey":"GET /health","authorizationScopes":invalid}),
+            )
+            .await;
+            assert_eq!(status, 400);
+        }
+        let (_, routes) = call(&h, Method::GET, &path, Value::Null).await;
+        assert_eq!(routes["items"], json!([]));
+        let (_, route) = call(
+            &h,
+            Method::POST,
+            &path,
+            json!({"routeKey":"GET /health","authorizationScopes":[]}),
+        )
+        .await;
+        let route_path = format!("{path}/{}", route["routeId"].as_str().unwrap());
+        let (status, _) = call(
+            &h,
+            Method::PATCH,
+            &route_path,
+            json!({"authorizationScopes":"read"}),
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (_, observed) = call(&h, Method::GET, &route_path, Value::Null).await;
+        assert_eq!(observed["authorizationScopes"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn http_identity_sources_are_optional_only_for_uncached_request_authorizers() {
+        let h = test_handler(std::sync::Weak::new());
+        let (_, api) = call(
+            &h,
+            Method::POST,
+            "/v2/apis",
+            json!({"name":"sources","protocolType":"HTTP"}),
+        )
+        .await;
+        let path = format!("/v2/apis/{}/authorizers", api["apiId"].as_str().unwrap());
+        let request = |ttl: Option<u64>, sources: Option<Value>| {
+            let mut body = json!({"name":"auth","authorizerType":"REQUEST",
+                "authorizerUri":"arn:aws:lambda:us-east-1:000000000000:function:auth",
+                "authorizerPayloadFormatVersion":"2.0","enableSimpleResponses":true});
+            if let Some(ttl) = ttl {
+                body["authorizerResultTtlInSeconds"] = json!(ttl);
+            }
+            if let Some(sources) = sources {
+                body["identitySource"] = sources;
+            }
+            body
+        };
+        let jwt = json!({"name":"jwt","authorizerType":"JWT","identitySource":[],
+            "jwtConfiguration":{"issuer":"https://issuer","audience":["aud"]}});
+        for (body, expected) in [
+            (request(Some(0), Some(json!([]))), 201),
+            (request(Some(0), None), 201),
+            (
+                request(Some(0), Some(json!("$request.header.Authorization"))),
+                400,
+            ),
+            (request(Some(0), Some(json!([1]))), 400),
+            (request(Some(300), Some(json!([]))), 400),
+            (request(None, Some(json!([]))), 201),
+            (jwt, 400),
+        ] {
+            let (status, created) = call(&h, Method::POST, &path, body.clone()).await;
+            assert_eq!(status, expected, "{body}: {created}");
+        }
+        let (_, created) = call(&h, Method::POST, &path, request(Some(0), None)).await;
+        assert!(created.get("identitySource").is_none(), "{created}");
+        let (_, omitted) = call(&h, Method::POST, &path, request(None, None)).await;
+        assert!(omitted.get("identitySource").is_none(), "{omitted}");
+        assert!(
+            omitted.get("authorizerResultTtlInSeconds").is_none(),
+            "{omitted}"
+        );
+        let (_, cached) = call(
+            &h,
+            Method::POST,
+            &path,
+            request(Some(60), Some(json!(["$request.header.Authorization"]))),
+        )
+        .await;
+
+        let id = cached["authorizerId"].as_str().unwrap();
+        let item = format!("{path}/{id}");
+        let (status, _) = call(&h, Method::PATCH, &item, json!({"identitySource":[]})).await;
+        assert_eq!(
+            status, 400,
+            "a cached authorizer keeps its identity sources"
+        );
+        let (status, _) = call(
+            &h,
+            Method::PATCH,
+            &item,
+            json!({"authorizerResultTtlInSeconds":0}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, updated) = call(&h, Method::PATCH, &item, json!({"identitySource":[]})).await;
+        assert_eq!(status, 200);
+        assert!(updated.get("identitySource").is_none(), "{updated}");
+        let (status, _) = call(
+            &h,
+            Method::PATCH,
+            &item,
+            json!({"authorizerResultTtlInSeconds":60}),
+        )
+        .await;
+        assert_eq!(status, 400, "caching needs identity sources as its key");
+    }
+
     mod websocket_management_tests {
         include!("service/websocket_management_tests.rs");
     }
@@ -4242,6 +4439,115 @@ mod aws_proxy_e2e {
             headers: &HeaderMap::new(),
         });
         assert_eq!(no_acl, Ok(locallycloud_wafv2::WafDecision::Unassociated));
+    }
+
+    #[tokio::test]
+    async fn rest_request_authorizer_resolves_context_and_stage_identity_sources() {
+        let reg = ServiceRegistry::with_known_services();
+        let lambda = Arc::new(RecordingLambda::default());
+        reg.register_native(
+            ServiceName::new("lambda"),
+            ServiceMetadata::new(AwsProtocol::RestJson, None),
+            lambda.clone(),
+        );
+        reg.set_internal_dispatcher(Arc::new(InternalDispatcher::new_shared(
+            &reg,
+            ProxyConfig {
+                backend_url: "http://127.0.0.1:1".into(),
+                upstream_timeout: Duration::from_secs(1),
+            },
+            LegacyHealth::new(true),
+            "us-east-1".into(),
+            "000000000000".into(),
+        )));
+        crate::register(&reg);
+        let gateway = reg.native_handler(&ServiceName::new("apigateway")).unwrap();
+        let api = call(
+            &gateway,
+            Method::POST,
+            "/restapis",
+            json!({"name":"identity"}),
+        )
+        .await;
+        let api_path = format!("/restapis/{}", api["id"].as_str().unwrap());
+        // https://docs.aws.amazon.com/apigateway/latest/developerguide/apigateway-use-lambda-authorizer.html
+        let authorizer = call(
+            &gateway,
+            Method::POST,
+            &format!("{api_path}/authorizers"),
+            json!({
+                "name":"request-identity",
+                "type":"REQUEST",
+                "authorizerUri":"arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/auth/invocations",
+                "identitySource":"method.request.header.Authorization, context.httpMethod, context.path, stageVariables.environment",
+                "authorizerResultTtlInSeconds":300
+            }),
+        ).await;
+        let resource = api["rootResourceId"].as_str().unwrap();
+        call(
+            &gateway,
+            Method::PUT,
+            &format!("{api_path}/resources/{resource}/methods/GET"),
+            json!({"authorizationType":"CUSTOM", "authorizerId":authorizer["id"]}),
+        )
+        .await;
+        call(
+            &gateway,
+            Method::PUT,
+            &format!("{api_path}/resources/{resource}/methods/GET/integration"),
+            json!({"type":"MOCK"}),
+        )
+        .await;
+        let deployment = call(
+            &gateway,
+            Method::POST,
+            &format!("{api_path}/deployments"),
+            json!({}),
+        )
+        .await;
+        for (stage, variables) in [
+            ("prod", json!({"environment":"production"})),
+            ("test", json!({})),
+        ] {
+            call(
+                &gateway,
+                Method::POST,
+                &format!("{api_path}/stages"),
+                json!({"stageName":stage, "deploymentId":deployment["id"], "variables":variables}),
+            )
+            .await;
+        }
+        for (stage, token, expected) in [
+            ("prod", None, 401),
+            ("test", Some("present"), 401),
+            // The recording Lambda receives the event and returns a proxy response,
+            // which is invalid as an authorizer policy.
+            ("prod", Some("present"), 500),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(token) = token {
+                headers.insert("authorization", HeaderValue::from_static(token));
+            }
+            let response = gateway
+                .handle(ServiceRequest {
+                    method: Method::GET,
+                    uri: format!("{api_path}/{stage}/_user_request_/")
+                        .parse()
+                        .unwrap(),
+                    headers,
+                    body: Bytes::new(),
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    request_id: "rid".into(),
+                })
+                .await;
+            assert_eq!(response.status(), expected, "{stage}");
+        }
+        let events = lambda.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "REQUEST");
+        assert_eq!(events[0]["httpMethod"], "GET");
+        assert_eq!(events[0]["stageVariables"]["environment"], "production");
     }
 
     #[tokio::test]

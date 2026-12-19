@@ -48,6 +48,9 @@ async fn history_pages_preserve_order_tokens_details_and_scope() {
             json!({"name":"state","output":{"id":id}}),
         );
     }
+    for event in Arc::make_mut(&mut execution.history) {
+        Arc::make_mut(event).timestamp = "1970-01-01T00:00:01.125Z".into();
+    }
     let arn = execution.arn.clone();
     store.insert_execution(execution);
     let ctx = Ctx {
@@ -68,9 +71,11 @@ async fn history_pages_preserve_order_tokens_details_and_scope() {
                 }
                 let response = get_execution_history(&ctx, &request).await.unwrap();
                 for event in response["events"].as_array().unwrap() {
+                    // https://docs.aws.amazon.com/step-functions/latest/apireference/API_HistoryEvent.html
+                    assert_eq!(event["timestamp"].as_f64(), Some(1.125));
                     let id = event["id"].as_u64().unwrap();
                     ids.push(id);
-                    let details = &event["passStateExitedEventDetails"];
+                    let details = &event["stateExitedEventDetails"];
                     assert_eq!(details["name"], "state");
                     if include {
                         assert_eq!(details["output"], json!({"id":id}).to_string());

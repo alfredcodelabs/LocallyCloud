@@ -299,6 +299,9 @@ mod commit_tests {
     fn context(dispatcher: &locallycloud_core::integration::InternalDispatcher) -> Context<'_> {
         Context {
             dispatcher,
+            dispatch_timeout: std::time::Duration::from_secs(
+                crate::FirehoseConfig::default().s3_dispatch_timeout_secs,
+            ),
             account: "000000000000",
             region: "us-east-1",
             bucket: "ack-loss-lake",

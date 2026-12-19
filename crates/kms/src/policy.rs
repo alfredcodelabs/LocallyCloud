@@ -100,6 +100,7 @@ impl KeyPolicy {
                             | "StringLikeIfExists"
                             | "ArnEqualsIfExists"
                             | "ArnLikeIfExists"
+                            | "Bool"
                             | "Null"
                     ) {
                         return Err(KmsError::Unsupported);
@@ -114,12 +115,16 @@ impl KeyPolicy {
                                 | "kms:viaservice"
                                 | "kms:calleraccount"
                                 | "kms:encryptioncontextkeys"
+                                | "kms:grantisforawsresource"
                         ) && !name.starts_with("kms:encryptioncontext:")
                         {
                             return Err(KmsError::Unsupported);
                         }
-                        let candidates = strings(value)?;
-                        if operator == "Null"
+                        let candidates = match (operator.as_str(), value.as_bool()) {
+                            ("Bool", Some(value)) => vec![value.to_string()],
+                            _ => strings(value)?,
+                        };
+                        if matches!(operator.as_str(), "Null" | "Bool")
                             && candidates
                                 .iter()
                                 .any(|value| value != "true" && value != "false")
@@ -182,19 +187,48 @@ impl KeyPolicy {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn allows_in_context(
         &self,
         principal: Option<&str>,
         action: &str,
-        source_account: &str,
+        owner_account: &str,
         iam_policy_allowed: bool,
         context: &BTreeMap<String, Vec<String>>,
     ) -> bool {
-        let root = format!("arn:aws:iam::{source_account}:root");
-        let same_account = principal.is_some_and(|arn| {
-            arn.starts_with(&format!("arn:aws:iam::{source_account}:"))
-                || arn.starts_with(&format!("arn:aws:sts::{source_account}:"))
-        });
+        self.allows_with_grant(
+            principal,
+            action,
+            owner_account,
+            iam_policy_allowed,
+            context,
+            || false,
+        )
+    }
+
+    pub(crate) fn allows_with_grant(
+        &self,
+        principal: Option<&str>,
+        action: &str,
+        owner_account: &str,
+        iam_policy_allowed: bool,
+        context: &BTreeMap<String, Vec<String>>,
+        grant: impl FnOnce() -> bool,
+    ) -> bool {
+        let principal_account = principal
+            .and_then(|value| locallycloud_core::integration::arn::Arn::parse(value).ok())
+            .filter(|arn| matches!(arn.service.as_str(), "iam" | "sts"))
+            .map(|arn| arn.account_id);
+        if principal_account
+            .as_deref()
+            .is_some_and(|account| account != owner_account)
+            && !iam_policy_allowed
+        {
+            return false;
+        }
+        let account_root = principal_account
+            .as_ref()
+            .map(|account| format!("arn:aws:iam::{account}:root"));
         let action = action.to_ascii_lowercase();
         let mut allowed = false;
         for statement in self.statements.iter() {
@@ -202,7 +236,12 @@ impl KeyPolicy {
                 .principals
                 .iter()
                 .any(|p| p == "*" || Some(p.as_str()) == principal);
-            let account = same_account && statement.principals.iter().any(|p| p == &root);
+            let account = account_root.as_ref().is_some_and(|root| {
+                statement
+                    .principals
+                    .iter()
+                    .any(|p| p == root || Some(p) == principal_account.as_ref())
+            });
             if !(direct || (account && (statement.deny || iam_policy_allowed)))
                 || !statement
                     .actions
@@ -221,7 +260,7 @@ impl KeyPolicy {
             }
             allowed = true;
         }
-        allowed
+        allowed || grant()
     }
 }
 
@@ -245,7 +284,7 @@ fn condition_matches(
     };
     actual.iter().any(|value| {
         values.iter().any(|candidate| match base {
-            "StringEquals" => candidate == value,
+            "StringEquals" | "Bool" => candidate == value,
             "StringLike" | "ArnLike" | "ArnEquals" => wildcard(candidate, value),
             _ => false,
         })

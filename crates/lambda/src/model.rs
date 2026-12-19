@@ -15,9 +15,11 @@ use crate::error::LambdaError;
 /// AWS-supported runtime identifiers (see the Lambda spec resolution table). `go1.x` and
 /// other deprecated/unknown runtimes are intentionally absent.
 pub const SUPPORTED_RUNTIMES: &[&str] = &[
+    "nodejs26.x",
     "nodejs24.x",
     "nodejs22.x",
     "nodejs20.x",
+    "python3.15",
     "python3.14",
     "python3.13",
     "python3.12",
@@ -40,7 +42,7 @@ pub const DEFAULT_EPHEMERAL_MB: u32 = 512;
 pub const MIN_MEMORY_MB: u32 = 128;
 pub const MAX_MEMORY_MB: u32 = 10240;
 pub const MIN_TIMEOUT_SECS: u32 = 1;
-pub const MAX_TIMEOUT_SECS: u32 = 900;
+pub const MAX_TIMEOUT_SECS: u32 = 1800;
 pub const MIN_EPHEMERAL_MB: u32 = 512;
 pub const MAX_EPHEMERAL_MB: u32 = 10240;
 
@@ -351,6 +353,29 @@ fn valid_account(account: &str) -> bool {
     account.len() == 12 && account.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Resolve invocation ownership while retaining the request's authenticated identity.
+pub(crate) fn invocation_account(
+    reference: &str,
+    region: &str,
+    default: &str,
+) -> Result<String, LambdaError> {
+    resolve_function_name(reference, region)?;
+    let owner = if reference.starts_with("arn:") {
+        reference.split(':').nth(4)
+    } else if reference.contains(":function:") {
+        reference.split(':').next()
+    } else {
+        None
+    };
+    match owner {
+        Some(owner) if valid_account(owner) => Ok(owner.to_owned()),
+        Some(_) => Err(LambdaError::InvalidParameterValue(
+            "Invalid function account".into(),
+        )),
+        None => Ok(default.to_owned()),
+    }
+}
+
 /// Cross-account Lambda dispatch must not reinterpret an ARN as a local short name.
 pub(crate) fn validate_function_scope(
     reference: &str,
@@ -575,7 +600,7 @@ impl FunctionStore {
             for function in std::iter::once(&mut record.latest).chain(record.versions.values_mut())
             {
                 if let Some(config) = &mut function.vpc_config {
-                    config.lease = ec2.network_selection_lease(
+                    config.lease = ec2.existing_network_selection_lease(
                         &key.account_id,
                         &key.region,
                         &config.subnet_ids,
@@ -1270,6 +1295,8 @@ impl FunctionStore {
     }
 }
 
+pub(crate) const MAX_LAYER_LICENSE_CHARACTERS: usize = 512;
+
 /// A published layer version snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerVersion {
@@ -1283,6 +1310,8 @@ pub struct LayerVersion {
     pub code_zip: Vec<u8>,
     pub compatible_runtimes: Vec<String>,
     pub compatible_architectures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_info: Option<String>,
 }
 
 /// Build a layer ARN: `arn:aws:lambda:<region>:<account>:layer:<name>`.
@@ -1298,33 +1327,30 @@ impl LayerVersion {
 
     /// The version detail shape (no `Content`) used by list responses and as a sub-object.
     pub fn detail_json(&self, region: &str, account_id: &str, name: &str) -> serde_json::Value {
-        serde_json::json!({
+        let mut detail = serde_json::json!({
             "LayerVersionArn": self.version_arn(region, account_id, name),
             "Version": self.version,
             "Description": self.description,
             "CreatedDate": self.created_date,
             "CompatibleRuntimes": self.compatible_runtimes,
             "CompatibleArchitectures": self.compatible_architectures,
-        })
+        });
+        if let Some(license) = &self.license_info {
+            detail["LicenseInfo"] = serde_json::Value::String(license.clone());
+        }
+        detail
     }
 
     /// The full layer-version response (`PublishLayerVersion`/`GetLayerVersion`) including
     /// the `Content` block and `LayerArn`.
     pub fn to_json(&self, region: &str, account_id: &str, name: &str) -> serde_json::Value {
-        serde_json::json!({
-            "Content": {
-                "CodeSha256": self.code_sha256,
-                "CodeSize": self.code_size,
-                "Location": format!("{}/code", self.version_arn(region, account_id, name)),
-            },
-            "LayerArn": layer_arn(region, account_id, name),
-            "LayerVersionArn": self.version_arn(region, account_id, name),
-            "Description": self.description,
-            "CreatedDate": self.created_date,
-            "Version": self.version,
-            "CompatibleRuntimes": self.compatible_runtimes,
-            "CompatibleArchitectures": self.compatible_architectures,
-        })
+        let mut full = self.detail_json(region, account_id, name);
+        full["Content"] = serde_json::json!({
+            "CodeSha256": self.code_sha256,
+            "CodeSize": self.code_size,
+        });
+        full["LayerArn"] = serde_json::Value::String(layer_arn(region, account_id, name));
+        full
     }
 }
 
@@ -1340,7 +1366,9 @@ pub(crate) struct LayerKey {
 pub(crate) struct LayerRecord {
     next_version: u64,
     /// Versions visible through the Lambda control plane.
-    versions: BTreeMap<u64, LayerVersion>,
+    pub(crate) versions: BTreeMap<u64, LayerVersion>,
+    #[serde(default)]
+    pub(crate) policies: BTreeMap<u64, crate::layer_policy::LayerPolicy>,
     /// Deleted versions retained for functions already configured with their ARNs.
     retained_versions: BTreeMap<u64, LayerVersion>,
 }
@@ -1380,7 +1408,7 @@ impl LayerStore {
         }
     }
 
-    fn key(account_id: &str, region: &str, name: &str) -> LayerKey {
+    pub(crate) fn key(account_id: &str, region: &str, name: &str) -> LayerKey {
         LayerKey {
             account_id: account_id.into(),
             region: region.into(),
@@ -1403,6 +1431,7 @@ impl LayerStore {
             .or_insert_with(|| LayerRecord {
                 next_version: 1,
                 versions: BTreeMap::new(),
+                policies: BTreeMap::new(),
                 retained_versions: BTreeMap::new(),
             });
         let version = record.next_version;
@@ -1489,6 +1518,43 @@ impl LayerStore {
 }
 
 #[cfg(test)]
+mod cross_account_tests {
+    use super::*;
+
+    #[test]
+    fn invocation_arns_preserve_owner_and_control_plane_scope_stays_local() {
+        let source = "111111111111";
+        let target = "222222222222";
+        for reference in [
+            format!("arn:aws:lambda:us-east-1:{target}:function:handler:live"),
+            format!("{target}:function:handler:live"),
+        ] {
+            assert_eq!(
+                invocation_account(&reference, "us-east-1", source).unwrap(),
+                target
+            );
+            assert!(validate_function_scope(&reference, "us-east-1", source).is_err());
+        }
+        assert_eq!(
+            invocation_account("handler", "us-east-1", source).unwrap(),
+            source
+        );
+        assert!(invocation_account(
+            "arn:aws:lambda:us-west-2:222222222222:function:handler",
+            "us-east-1",
+            source
+        )
+        .is_err());
+        assert!(invocation_account(
+            "arn:aws:lambda:us-east-1:bad:function:handler",
+            "us-east-1",
+            source
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
@@ -1521,8 +1587,10 @@ mod tests {
 
     #[test]
     fn supported_runtime_set_excludes_go1x() {
+        assert!(is_supported_runtime("nodejs26.x"));
         assert!(is_supported_runtime("nodejs24.x"));
         assert!(is_supported_runtime("nodejs22.x"));
+        assert!(is_supported_runtime("python3.15"));
         assert!(is_supported_runtime("python3.14"));
         assert!(is_supported_runtime("provided.al2023"));
         assert!(!is_supported_runtime("go1.x"));

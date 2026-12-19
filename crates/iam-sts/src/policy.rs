@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use serde_json::Value;
 
 use crate::error::IamStsError;
+use locallycloud_core::integration::authorization::DenialReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -456,6 +457,10 @@ pub(crate) fn supports_condition_operator(operator: &str) -> bool {
     condition_operator(operator).is_some()
 }
 
+pub(crate) fn condition_operator_base(operator: &str) -> Option<&str> {
+    condition_operator(operator).map(|(_, base, _)| base)
+}
+
 fn condition_operator(operator: &str) -> Option<(ConditionSet, &str, bool)> {
     let (set, operator) = match operator.split_once(':') {
         Some(("ForAnyValue", base)) => (ConditionSet::Any, base),
@@ -688,6 +693,34 @@ pub fn evaluate(
         Decision::Allowed
     } else {
         Decision::ImplicitDeny
+    }
+}
+
+/// The policy type AWS names when `evaluate` denies; `None` when the request is allowed.
+pub(crate) fn denial_reason(
+    identity: &[PolicyDocument],
+    boundary: Option<&[PolicyDocument]>,
+    session: Option<&[PolicyDocument]>,
+    req: &EvalRequest,
+) -> Option<DenialReason> {
+    let denies =
+        |docs: &[PolicyDocument]| docs.iter().any(|doc| has_matching(doc, Effect::Deny, req));
+    let allows =
+        |docs: &[PolicyDocument]| docs.iter().any(|doc| has_matching(doc, Effect::Allow, req));
+    if denies(identity) {
+        Some(DenialReason::IdentityExplicitDeny)
+    } else if boundary.is_some_and(denies) {
+        Some(DenialReason::BoundaryExplicitDeny)
+    } else if session.is_some_and(denies) {
+        Some(DenialReason::SessionExplicitDeny)
+    } else if !allows(identity) {
+        Some(DenialReason::NoIdentityAllow)
+    } else if boundary.is_some_and(|docs| !allows(docs)) {
+        Some(DenialReason::NoBoundaryAllow)
+    } else if session.is_some_and(|docs| !allows(docs)) {
+        Some(DenialReason::NoSessionAllow)
+    } else {
+        None
     }
 }
 

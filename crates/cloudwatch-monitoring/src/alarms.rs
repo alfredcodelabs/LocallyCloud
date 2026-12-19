@@ -53,8 +53,11 @@ struct Config {
     evaluation_periods: u64,
     #[serde(default)]
     datapoints_to_alarm: Option<u64>,
-    threshold: f64,
-    comparison_operator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    threshold_metric_id: Option<String>,
+    comparison_operator: Comparison,
     #[serde(default = "missing")]
     treat_missing_data: String,
     #[serde(default = "enabled")]
@@ -65,6 +68,40 @@ struct Config {
     ok_actions: Vec<String>,
     #[serde(default)]
     insufficient_data_actions: Vec<String>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Comparison {
+    #[serde(rename = "GreaterThanThreshold")]
+    Greater,
+    #[serde(rename = "GreaterThanOrEqualToThreshold")]
+    AtLeast,
+    #[serde(rename = "LessThanThreshold")]
+    Less,
+    #[serde(rename = "LessThanOrEqualToThreshold")]
+    AtMost,
+    #[serde(rename = "LessThanLowerOrGreaterThanUpperThreshold")]
+    OutsideBand,
+    #[serde(rename = "LessThanLowerThreshold")]
+    BelowBand,
+    #[serde(rename = "GreaterThanUpperThreshold")]
+    AboveBand,
+}
+
+impl Comparison {
+    fn anomaly(self) -> bool {
+        matches!(self, Self::OutsideBand | Self::BelowBand | Self::AboveBand)
+    }
+
+    fn breaches(self, value: f64, lower: f64, upper: f64) -> bool {
+        match self {
+            Self::Greater | Self::AboveBand => value > upper,
+            Self::AtLeast => value >= upper,
+            Self::Less | Self::BelowBand => value < lower,
+            Self::AtMost => value <= lower,
+            Self::OutsideBand => value < lower || value > upper,
+        }
+    }
 }
 fn missing() -> String {
     "missing".into()
@@ -202,7 +239,12 @@ impl Alarms {
                     invalid("Invalid metric alarm configuration or unsupported properties")
                 })?;
                 if body.get("Metrics").is_some() {
-                    config.period = math::Plan::parse(&config.metrics, scope)?.period;
+                    config.period = math::Plan::parse(
+                        &config.metrics,
+                        config.threshold_metric_id.as_deref(),
+                        scope,
+                    )?
+                    .period;
                 }
                 if config.namespace == "AWS/DynamoDB" && body.get("TreatMissingData").is_none() {
                     config.treat_missing_data = "ignore".into();
@@ -555,7 +597,7 @@ impl Alarms {
         }
     }
 
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.state
             .lock()
             .is_ok_and(|s| !s.records.is_empty() || !s.pending.is_empty())
@@ -625,9 +667,26 @@ fn validate(config: &Config, scope: &ScopeKey) -> Result<(), MonitoringError> {
         || config.namespace.len() > 255
         || (config.metrics.is_empty() && config.metric_name.is_empty())
         || config.metric_name.len() > 255
-        || !config.threshold.is_finite()
     {
-        return Err(invalid("Invalid alarm name/metric/threshold"));
+        return Err(invalid("Invalid alarm name or metric"));
+    }
+    if config.comparison_operator.anomaly() {
+        if config.threshold.is_some()
+            || config.threshold_metric_id.is_none()
+            || config.metrics.is_empty()
+        {
+            return Err(invalid(
+                "Anomaly alarms require Metrics and ThresholdMetricId without Threshold",
+            ));
+        }
+    } else if config.threshold_metric_id.is_some()
+        || config
+            .threshold
+            .is_none_or(|threshold| !threshold.is_finite())
+    {
+        return Err(invalid(
+            "Static alarms require a finite Threshold without ThresholdMetricId",
+        ));
     }
     if !matches!(config.period, 10 | 20 | 30)
         && (config.period < 60 || !config.period.is_multiple_of(60))
@@ -652,13 +711,6 @@ fn validate(config: &Config, scope: &ScopeKey) -> Result<(), MonitoringError> {
             config.statistic.as_str(),
             "Average" | "Sum" | "Minimum" | "Maximum" | "SampleCount"
         ))
-        || !matches!(
-            config.comparison_operator.as_str(),
-            "GreaterThanThreshold"
-                | "GreaterThanOrEqualToThreshold"
-                | "LessThanThreshold"
-                | "LessThanOrEqualToThreshold"
-        )
         || !matches!(
             config.treat_missing_data.as_str(),
             "missing" | "ignore" | "breaching" | "notBreaching"
@@ -708,14 +760,6 @@ fn validate(config: &Config, scope: &ScopeKey) -> Result<(), MonitoringError> {
     }
     Ok(())
 }
-fn breaches(c: &Config, v: f64) -> bool {
-    match c.comparison_operator.as_str() {
-        "GreaterThanThreshold" => v > c.threshold,
-        "GreaterThanOrEqualToThreshold" => v >= c.threshold,
-        "LessThanThreshold" => v < c.threshold,
-        _ => v <= c.threshold,
-    }
-}
 fn statistic(name: &str, values: &[f64]) -> f64 {
     match name {
         "Sum" => values.iter().sum(),
@@ -742,9 +786,9 @@ fn transition(
     r.reason = reason.into();
     r.changed = now;
     r.reason_data = None;
-    r.history.retain(|h| {
-        h["Timestamp"].as_f64().unwrap_or(0.0) > ((now - 30 * 86400 * 1000) as f64 / 1000.0)
-    });
+    let cutoff_seconds = (now - HISTORY_RETENTION_MS) as f64 / 1000.0;
+    r.history
+        .retain(|entry| entry["Timestamp"].as_f64().unwrap_or(0.0) > cutoff_seconds);
     r.history.push(history(
         &r.config.alarm_name,
         "StateUpdate",
@@ -767,6 +811,10 @@ fn transition(
                 trigger.remove(field);
             }
             trigger.insert("Metrics".into(), json!(r.config.metrics));
+            if let Some(id) = &r.config.threshold_metric_id {
+                trigger.remove("Threshold");
+                trigger.insert("ThresholdMetricId".into(), json!(id));
+            }
         }
     }
     let message = message.to_string();

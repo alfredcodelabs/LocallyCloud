@@ -2,6 +2,7 @@
 //! execution errors (`AslError`, the `States.*` catalog).
 
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::observability::log_service_error;
 use locallycloud_core::registry::AwsProtocol;
 
@@ -12,6 +13,9 @@ pub enum SfnError {
     Internal(String),
     #[error("Access denied")]
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    #[error("{0}")]
+    AccessDeniedExplained(String),
     #[error("{0}")]
     StateMachineDoesNotExist(String),
     #[error("{0}")]
@@ -64,11 +68,21 @@ pub enum SfnError {
     UnknownOperation(String),
 }
 
+/// AWS explains same-account IAM denials; other refusals stay the generic message.
+impl From<Refusal> for SfnError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => SfnError::AccessDeniedExplained(denial.message()),
+            None => SfnError::AccessDenied,
+        }
+    }
+}
+
 impl SfnError {
     pub fn code(&self) -> &'static str {
         match self {
             SfnError::Internal(_) => "InternalFailure",
-            SfnError::AccessDenied => "AccessDeniedException",
+            SfnError::AccessDenied | SfnError::AccessDeniedExplained(_) => "AccessDeniedException",
             SfnError::StateMachineDoesNotExist(_) => "StateMachineDoesNotExist",
             SfnError::StateMachineAlreadyExists(_) => "StateMachineAlreadyExists",
             SfnError::StateMachineDeleting(_) => "StateMachineDeleting",
@@ -100,7 +114,7 @@ impl SfnError {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Internal(_) => 500,
-            Self::AccessDenied => 403,
+            Self::AccessDenied | Self::AccessDeniedExplained(_) => 403,
             Self::StateMachineDoesNotExist(_)
             | Self::StateMachineAlreadyExists(_)
             | Self::StateMachineDeleting(_)

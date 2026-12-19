@@ -7,6 +7,79 @@ pub(super) struct Plan {
     queries: BTreeMap<String, Query>,
     output: String,
     order: Vec<String>,
+    band: Option<Band>,
+}
+
+const DEFAULT_BAND_DEVIATIONS: f64 = 2.0;
+const MAX_EXPRESSION_BYTES: usize = 1024;
+const MODEL_LOOKBACK_SECONDS: u64 = 14 * 24 * 60 * 60;
+const MAX_LOCAL_BASELINE_PERIODS: u64 = 512;
+const MAX_LOCAL_BASELINE_POINTS_PER_METRIC: usize = 8192;
+const MIN_LOCAL_BASELINE_SAMPLES: u64 = 2;
+
+struct Band {
+    series: String,
+    deviations: f64,
+}
+
+impl Band {
+    fn parse(value: &Value) -> Result<Self, MonitoringError> {
+        let bad_band = || {
+            invalid("ThresholdMetricId must select ANOMALY_DETECTION_BAND(series[, deviations])")
+        };
+        let text = value
+            .get("Expression")
+            .and_then(Value::as_str)
+            .ok_or_else(bad_band)?;
+        if value.get("MetricStat").is_some()
+            || text.len() > MAX_EXPRESSION_BYTES
+            || !text.is_ascii()
+        {
+            return Err(bad_band());
+        }
+        let (function, arguments) = text.trim().split_once('(').ok_or_else(bad_band)?;
+        if function.trim_end() != "ANOMALY_DETECTION_BAND" {
+            return Err(bad_band());
+        }
+        let arguments = arguments.strip_suffix(')').ok_or_else(bad_band)?;
+        let (series, deviations) = match arguments.split_once(',') {
+            Some((series, width)) => {
+                let width = width
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .ok_or_else(bad_band)?;
+                (series.trim(), width)
+            }
+            None => (arguments.trim(), DEFAULT_BAND_DEVIATIONS),
+        };
+        if !valid_id(series) {
+            return Err(bad_band());
+        }
+        Ok(Self {
+            series: series.to_owned(),
+            deviations,
+        })
+    }
+
+    fn bounds(&self, history: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
+        let (count, mean, variance_sum) = history.filter(|value| value.is_finite()).fold(
+            (0_u64, 0.0_f64, 0.0_f64),
+            |(count, mean, variance_sum), value| {
+                let count = count + 1;
+                let difference = value - mean;
+                let mean = mean + difference / count as f64;
+                (count, mean, variance_sum + difference * (value - mean))
+            },
+        );
+        if count < MIN_LOCAL_BASELINE_SAMPLES || !variance_sum.is_finite() {
+            return None;
+        }
+        let width = self.deviations * (variance_sum / count as f64).max(0.0).sqrt();
+        let bounds = (mean - width, mean + width);
+        (bounds.0.is_finite() && bounds.1.is_finite()).then_some(bounds)
+    }
 }
 enum Query {
     Metric(crate::metric_data::MetricStatQuery),
@@ -119,8 +192,10 @@ struct Parser {
 }
 impl Parser {
     fn parse(text: &str) -> Result<Expr, MonitoringError> {
-        if text.is_empty() || text.len() > 1024 || !text.is_ascii() {
-            return Err(invalid("Expression must contain 1..1024 ASCII characters"));
+        if text.is_empty() || text.len() > MAX_EXPRESSION_BYTES || !text.is_ascii() {
+            return Err(invalid(&format!(
+                "Expression must contain 1..{MAX_EXPRESSION_BYTES} ASCII characters"
+            )));
         }
         let mut chars = text.chars().peekable();
         let mut tokens = Vec::new();
@@ -258,7 +333,11 @@ fn valid_id(id: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 impl Plan {
-    pub(super) fn parse(values: &[Value], scope: &ScopeKey) -> Result<Self, MonitoringError> {
+    pub(super) fn parse(
+        values: &[Value],
+        threshold_metric_id: Option<&str>,
+        scope: &ScopeKey,
+    ) -> Result<Self, MonitoringError> {
         if values.is_empty() || values.len() > 20 {
             return Err(invalid("Metrics must contain 1..20 queries"));
         }
@@ -267,6 +346,7 @@ impl Plan {
         let mut period = None;
         let mut metrics = 0;
         let mut expressions = 0;
+        let mut band = None;
         for value in values {
             allowed(
                 value,
@@ -306,6 +386,14 @@ impl Plan {
                 Some(Value::Bool(flag)) => *flag,
                 _ => return Err(invalid("ReturnData must be boolean")),
             };
+            if threshold_metric_id == Some(id) {
+                if band.is_some() {
+                    return Err(invalid("Metrics query Ids must be unique"));
+                }
+                band = Some(Band::parse(value)?);
+                expressions += 1;
+                continue;
+            }
             if returns && output.replace(id.to_owned()).is_some() {
                 return Err(invalid(
                     "Exactly one Metrics query must have ReturnData true",
@@ -352,6 +440,16 @@ impl Plan {
                 return Err(invalid("Metrics query Ids must be unique"));
             }
         }
+        if let Some(id) = threshold_metric_id {
+            let band = band
+                .as_ref()
+                .ok_or_else(|| invalid("ThresholdMetricId must identify a Metrics query"))?;
+            if !queries.contains_key(&band.series) || band.series == id {
+                return Err(invalid(
+                    "ANOMALY_DETECTION_BAND requires an input time series",
+                ));
+            }
+        }
         if metrics > 10 || expressions > 10 {
             return Err(invalid(
                 "Metrics supports at most 10 metric and 10 expression queries",
@@ -363,6 +461,7 @@ impl Plan {
             output: output
                 .ok_or_else(|| invalid("Exactly one Metrics query must have ReturnData true"))?,
             order: Vec::new(),
+            band,
         };
         let mut done = BTreeSet::new();
         let mut order = Vec::new();
@@ -417,25 +516,58 @@ impl Plan {
         end: i64,
         count: u64,
     ) -> Result<Vec<Option<f64>>, MonitoringError> {
+        self.series_buckets(&self.output, domain, scope, end, count, usize::MAX)
+    }
+
+    pub(super) fn anomaly_bounds(
+        &self,
+        domain: &MonitoringDomain,
+        scope: &ScopeKey,
+        history_end: i64,
+    ) -> Result<Option<(f64, f64)>, MonitoringError> {
+        let Some(band) = &self.band else {
+            return Ok(None);
+        };
+        let periods = MAX_LOCAL_BASELINE_PERIODS.min(MODEL_LOOKBACK_SECONDS / self.period);
+        let history = self.series_buckets(
+            &band.series,
+            domain,
+            scope,
+            history_end,
+            periods,
+            MAX_LOCAL_BASELINE_POINTS_PER_METRIC,
+        )?;
+        Ok(band.bounds(history.into_iter().flatten()))
+    }
+
+    fn series_buckets(
+        &self,
+        output: &str,
+        domain: &MonitoringDomain,
+        scope: &ScopeKey,
+        end: i64,
+        count: u64,
+        point_limit: usize,
+    ) -> Result<Vec<Option<f64>>, MonitoringError> {
         let period = self.period as i64 * 1000;
         let mut series = BTreeMap::new();
         for (id, query) in &self.queries {
             if let Query::Metric(stat) = query {
-                let points = domain.points(
+                let points = domain.points_bounded(
                     scope,
                     &stat.key,
                     end - count as i64 * period,
                     end,
                     stat.unit.map(MetricUnit::as_str),
+                    point_limit,
                 )?;
                 let values = (0..count)
                     .map(|index| {
                         let upper = end - index as i64 * period;
-                        let samples: Vec<_> = points
-                            .iter()
-                            .filter(|p| p.timestamp_ms >= upper - period && p.timestamp_ms < upper)
-                            .map(|p| p.value)
-                            .collect();
+                        let first =
+                            points.partition_point(|point| point.timestamp_ms < upper - period);
+                        let last = points.partition_point(|point| point.timestamp_ms < upper);
+                        let samples: Vec<_> = points[first..last].iter().map(|p| p.value).collect();
                         stat.stat.compute(&samples)
                     })
                     .collect::<Vec<_>>();
@@ -457,7 +589,7 @@ impl Plan {
                     };
                     values.insert(id.clone(), value);
                 }
-                values.get(&self.output).copied().flatten()
+                values.get(output).copied().flatten()
             })
             .collect())
     }

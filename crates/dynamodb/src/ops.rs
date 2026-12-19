@@ -2,6 +2,7 @@
 //! JSON 1.0 response body (or a `DdbError`). Table state is accessed through per-table locks.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::ops::Bound;
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,9 +14,10 @@ use http::{HeaderMap, HeaderValue, Method, Uri};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use locallycloud_core::integration::dynamodb::TTL_ATTRIBUTE_NAME_MAX_BYTES;
 use locallycloud_core::registry::ServiceRegistry;
 
-use crate::error::{CancellationReason, DdbError};
+use crate::error::{CancellationReason, DdbError, DELETION_PROTECTED_MESSAGE};
 use crate::expression::{ConditionExpression, ProjectionExpression, UpdateExpression};
 use crate::store::{
     AttributeDefinition, KeySchemaElement, KeyType, KinesisDestination, Projection, ProjectionType,
@@ -70,7 +72,10 @@ fn now_epoch_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-async fn get_table(ctx: &Ctx<'_>, name: &str) -> Result<Arc<crate::store::StoredTable>, DdbError> {
+pub(crate) async fn get_table(
+    ctx: &Ctx<'_>,
+    name: &str,
+) -> Result<Arc<crate::store::StoredTable>, DdbError> {
     ctx.store.get(ctx.account, ctx.region, name).ok_or_else(|| {
         DdbError::ResourceNotFound(format!(
             "Requested resource not found: Table: {name} not found"
@@ -199,6 +204,18 @@ fn parse_indexes(req: &Value, field: &str, global: bool) -> Result<Vec<Secondary
 }
 
 pub async fn create_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
+    if req.get("GlobalTableSourceArn").is_some() {
+        return Err(DdbError::UnsupportedOperation(
+            "GlobalTableSourceArn requires native scoped replication authorization".into(),
+        ));
+    }
+    let data = prepare_create_table(ctx, req)?;
+    let description = describe(&data.def, 0);
+    ctx.store.create(ctx.account, ctx.region, data)?;
+    Ok(json!({"TableDescription": description}))
+}
+
+pub(crate) fn prepare_create_table(ctx: &Ctx<'_>, req: &Value) -> Result<TableData, DdbError> {
     let name = req_str(req, "TableName")?.to_string();
     crate::store::validate_table_name(&name)?;
     let key_schema = parse_key_schema(
@@ -331,6 +348,7 @@ pub async fn create_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError>
         .transpose()?;
     let sse_type = parse_sse(ctx, req.get("SSESpecification"))?;
     let def = TableDefinition {
+        deletion_protection_enabled: deletion_protection(req)?.unwrap_or(false),
         sse_type,
         name: name.clone(),
         arn: format!(
@@ -351,18 +369,40 @@ pub async fn create_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError>
         creation_date: now_epoch_secs().to_string(),
         status: "ACTIVE".to_string(),
         replicas: Vec::new(),
+        replica_members: Vec::new(),
+        replication_unauthorized: Vec::new(),
+        settings_replication_mode: crate::global_tables::parse_mode(req)?,
+        global_table_source_arn: None,
+        disassociation_protection_enabled: true,
+        last_replica_source_time: 0.0,
     };
     let tags = parse_tag_list(req.get("Tags"))?;
-    let data = TableData::new(def.clone(), tags, None, false);
-    ctx.store.create(ctx.account, ctx.region, data)?;
-    Ok(json!({ "TableDescription": describe(&def, 0) }))
+    let mut data = TableData::new(def, tags, None, false);
+    if let Some(policy) = req.get("ResourcePolicy") {
+        let document = policy
+            .as_str()
+            .ok_or_else(|| DdbError::Validation("ResourcePolicy must be a string".into()))?;
+        data.resource_policy = Some(document.into());
+        data.policy_revision = Some(crate::resource_policy::revision());
+    }
+    Ok(data)
+}
+
+fn deletion_protection(req: &Value) -> Result<Option<bool>, DdbError> {
+    req.get("DeletionProtectionEnabled")
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                DdbError::Validation("DeletionProtectionEnabled must be a boolean".into())
+            })
+        })
+        .transpose()
 }
 
 fn describe_warm(warm: WarmThroughput) -> Value {
     json!({ "ReadUnitsPerSecond": warm.read, "WriteUnitsPerSecond": warm.write, "Status": "ACTIVE" })
 }
 
-fn parse_warm_throughput(
+pub(crate) fn parse_warm_throughput(
     value: Option<&Value>,
     current: WarmThroughput,
 ) -> Result<WarmThroughput, DdbError> {
@@ -435,7 +475,7 @@ fn parse_stream_spec(value: &Value) -> Result<StreamSpecification, DdbError> {
     })
 }
 
-fn parse_tag_list(
+pub(crate) fn parse_tag_list(
     value: Option<&Value>,
 ) -> Result<std::collections::BTreeMap<String, String>, DdbError> {
     let Some(value) = value else {
@@ -487,7 +527,7 @@ fn parse_sse(ctx: &Ctx<'_>, specification: Option<&Value>) -> Result<Option<Stri
 }
 
 /// Build the table description JSON.
-fn describe(def: &TableDefinition, item_count: usize) -> Value {
+pub(crate) fn describe(def: &TableDefinition, item_count: usize) -> Value {
     let key_schema: Vec<Value> = def
         .key_schema
         .iter()
@@ -508,6 +548,7 @@ fn describe(def: &TableDefinition, item_count: usize) -> Value {
         "TableArn": def.arn,
         "TableId": def.arn,
         "TableStatus": def.status,
+        "DeletionProtectionEnabled": def.deletion_protection_enabled,
         "WarmThroughput": describe_warm(def.warm_throughput.unwrap_or_else(|| WarmThroughput::baseline(def.read_capacity, def.write_capacity))),
         "KeySchema": key_schema,
         "AttributeDefinitions": attr_defs,
@@ -559,6 +600,7 @@ fn describe(def: &TableDefinition, item_count: usize) -> Value {
             .map(|region| { json!({ "RegionName": region, "ReplicaStatus": "ACTIVE" }) })
             .collect::<Vec<_>>());
     }
+    crate::global_tables::describe(def, &mut out);
     out
 }
 
@@ -636,22 +678,60 @@ pub async fn update_time_to_live(ctx: &Ctx<'_>, req: &Value) -> Result<Value, Dd
             DdbError::Validation("TimeToLiveSpecification.Enabled is required".into())
         })?;
     let attribute = spec.get("AttributeName").and_then(Value::as_str);
-    if enabled && attribute.is_none() {
-        return Err(DdbError::Validation(
-            "AttributeName is required when Enabled is true".into(),
-        ));
-    }
+    let next = if enabled {
+        let attribute = attribute.ok_or_else(|| {
+            DdbError::Validation("AttributeName is required when Enabled is true".into())
+        })?;
+        if attribute.is_empty() || attribute.len() > TTL_ATTRIBUTE_NAME_MAX_BYTES {
+            return Err(DdbError::Validation(format!(
+                "AttributeName must contain between 1 and {TTL_ATTRIBUTE_NAME_MAX_BYTES} bytes"
+            )));
+        }
+        Some(attribute)
+    } else {
+        None
+    };
     let table = get_table(ctx, name).await?;
-    let mut guard = table.write().await;
-    guard.ttl_attribute = match (enabled, &guard.ttl_attribute) {
-        (true, Some(existing)) if existing != attribute.unwrap() => {
+    let peers = {
+        let guard = table.read().await;
+        if !guard.def.replica_members.is_empty() {
+            return Err(DdbError::UnsupportedOperation(
+                "UpdateTimeToLive for multi-account global tables is not supported".into(),
+            ));
+        }
+        guard
+            .def
+            .replicas
+            .iter()
+            .filter(|region| region.as_str() != ctx.region)
+            .map(|region| {
+                ctx.store.get(ctx.account, region, name).ok_or_else(|| {
+                    DdbError::Internal("A configured global table replica is unavailable".into())
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    // The handler serializes topology, maintenance and persistence through the operation gate.
+    // Acquire every replica before updating so errors or cancellation cannot split the group.
+    let mut replicas = std::iter::once(&table)
+        .chain(peers.iter())
+        .map(|table| table.try_write())
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(attribute) = next {
+        if replicas.iter().any(|replica| {
+            replica
+                .ttl_attribute
+                .as_deref()
+                .is_some_and(|existing| existing != attribute)
+        }) {
             return Err(DdbError::Validation(
                 "TimeToLive is already enabled with a different attribute name".into(),
-            ))
+            ));
         }
-        (true, _) => Some(attribute.unwrap().to_string()),
-        (false, _) => None,
-    };
+    }
+    for replica in &mut replicas {
+        replica.ttl_attribute = next.map(str::to_owned);
+    }
     Ok(json!({
         "TimeToLiveSpecification": {
             "Enabled": enabled,
@@ -740,65 +820,114 @@ pub async fn update_continuous_backups(ctx: &Ctx<'_>, req: &Value) -> Result<Val
     .await
 }
 
-pub async fn restore_table_to_point_in_time(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
-    let object = req
-        .as_object()
-        .ok_or_else(|| DdbError::Validation("Expected an object".into()))?;
-    if object.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "SourceTableName" | "TargetTableName" | "UseLatestRestorableTime" | "RestoreDateTime"
-        )
-    }) {
-        return Err(DdbError::Validation("Restore supports same-region SourceTableName, TargetTableName and a restore time; overrides and SourceTableArn are not implemented".into()));
-    }
-    let name = req_str(req, "SourceTableName")?.to_owned();
-    let target = req_str(req, "TargetTableName")?;
-    crate::store::validate_table_name(target)?;
-    let latest = req
-        .get("UseLatestRestorableTime")
-        .map(|value| {
-            value.as_bool().ok_or_else(|| {
-                DdbError::Validation("UseLatestRestorableTime must be a boolean".into())
+pub(crate) struct RestorePoint {
+    pub source: String,
+    pub target: String,
+    requested: Option<f64>,
+}
+
+impl RestorePoint {
+    pub fn parse(req: &Value) -> Result<Self, DdbError> {
+        let object = req
+            .as_object()
+            .ok_or_else(|| DdbError::Validation("Expected an object".into()))?;
+        if object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "SourceTableName"
+                    | "TargetTableName"
+                    | "UseLatestRestorableTime"
+                    | "RestoreDateTime"
+            )
+        }) {
+            return Err(DdbError::Validation("Restore supports same-region SourceTableName, TargetTableName and a restore time; overrides and SourceTableArn are not implemented".into()));
+        }
+        let source = req_str(req, "SourceTableName")?.to_owned();
+        let target = req_str(req, "TargetTableName")?;
+        crate::store::validate_table_name(target)?;
+        let latest = req
+            .get("UseLatestRestorableTime")
+            .map(|value| {
+                value.as_bool().ok_or_else(|| {
+                    DdbError::Validation("UseLatestRestorableTime must be a boolean".into())
+                })
             })
-        })
-        .transpose()?
-        .unwrap_or(false);
-    let requested = req
-        .get("RestoreDateTime")
-        .map(|value| {
-            value.as_f64().ok_or_else(|| {
-                DdbError::Validation("RestoreDateTime must be an epoch timestamp".into())
+            .transpose()?
+            .unwrap_or(false);
+        let requested = req
+            .get("RestoreDateTime")
+            .map(|value| {
+                value.as_f64().ok_or_else(|| {
+                    DdbError::Validation("RestoreDateTime must be an epoch timestamp".into())
+                })
             })
+            .transpose()?;
+        if latest == requested.is_some() {
+            return Err(DdbError::Validation(
+                "Specify either UseLatestRestorableTime=true or RestoreDateTime".into(),
+            ));
+        }
+        Ok(Self {
+            source,
+            target: target.to_owned(),
+            requested,
         })
-        .transpose()?;
-    if latest == requested.is_some() {
-        return Err(DdbError::Validation(
-            "Specify either UseLatestRestorableTime=true or RestoreDateTime".into(),
-        ));
     }
-    let source = get_table(ctx, &name).await?;
-    let mut def = source.read().await.def.clone();
-    if ctx.store.get(ctx.account, ctx.region, target).is_some() {
+}
+
+pub(crate) async fn restore_table_to_point_in_time(
+    ctx: &Ctx<'_>,
+    point: RestorePoint,
+    keys: Option<crate::native_encryption::RestoreKeys>,
+) -> Result<Value, DdbError> {
+    let RestorePoint {
+        source,
+        target,
+        requested,
+    } = point;
+    let table = get_table(ctx, &source).await?;
+    let mut def = {
+        let data = table.read().await;
+        if data.cmk.is_some() != keys.is_some() {
+            return Err(DdbError::AccessDenied("KMS key access denied".into()));
+        }
+        data.def.clone()
+    };
+    def.deletion_protection_enabled = false;
+    if ctx.store.get(ctx.account, ctx.region, &target).is_some() {
         return Err(DdbError::ResourceInUse(format!(
             "Table already exists: {target}"
         )));
     }
     let cipher = ctx.store.cipher.clone();
+    let source_key = keys.as_ref().map(|keys| keys.source.clone());
     let items = recovery_io(ctx, move |db, account, region| {
-        crate::recovery::restore(db, account, region, &name, requested, cipher.as_deref())
+        let cipher = match source_key.as_deref() {
+            Some(key) => crate::recovery::RestoreCipher::Customer(key),
+            None => crate::recovery::RestoreCipher::Default(cipher.as_deref()),
+        };
+        crate::recovery::restore(db, account, region, &source, requested, cipher)
     })
     .await?;
-    def.name = target.into();
     def.arn = format!(
         "arn:aws:dynamodb:{}:{}:table/{target}",
         ctx.region, ctx.account
     );
+    def.name = target;
     def.creation_date = now_epoch_secs().to_string();
     def.replicas.clear();
+    def.replica_members.clear();
+    def.replication_unauthorized.clear();
+    def.settings_replication_mode = None;
+    def.global_table_source_arn = None;
+    def.last_replica_source_time = 0.0;
+    def.disassociation_protection_enabled = true;
     def.stream_spec = None;
     let result = describe(&def, items.len());
     let mut restored = TableData::new(def, Default::default(), None, false);
+    if let Some(keys) = keys {
+        keys.target.install(&mut restored);
+    }
     restored.dirty_keys.extend(items.keys().cloned());
     restored.items = items;
     ctx.store.create(ctx.account, ctx.region, restored)?;
@@ -856,8 +985,22 @@ pub async fn untag_resource(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbErro
 }
 
 pub async fn update_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
+    update_table_with_replication_role(ctx, req, std::future::ready(Ok(())), None).await
+}
+
+pub(crate) async fn update_table_with_replication_role(
+    ctx: &Ctx<'_>,
+    req: &Value,
+    ensure_role: impl Future<Output = Result<(), DdbError>>,
+    provisioner: Option<crate::native_encryption::ReplicaKeyProvisioner<'_>>,
+) -> Result<Value, DdbError> {
     let name = req_str(req, "TableName")?;
     let table = get_table(ctx, name).await?;
+    if !table.read().await.def.replica_members.is_empty() {
+        return Err(DdbError::UnsupportedOperation(
+            "Multi-account settings updates require native scoped replication authorization".into(),
+        ));
+    }
     if req.get("SSESpecification").is_some()
         && parse_sse(ctx, req.get("SSESpecification"))? != table.read().await.def.sse_type
     {
@@ -866,23 +1009,30 @@ pub async fn update_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError>
         ));
     }
     if req.get("ReplicaUpdates").is_some() {
-        return update_replicas(ctx, req, &table).await;
+        return update_replicas(ctx, req, &table, ensure_role, provisioner).await;
     }
     let _topology = ctx.store.replica_topology.lock().await;
     let mut guard = table.write().await;
-    let warm_only = req.get("WarmThroughput").is_some()
-        && req.as_object().is_some_and(|object| {
-            object
-                .keys()
-                .all(|key| key == "TableName" || key == "WarmThroughput")
-        });
-    if !guard.def.replicas.is_empty() && !warm_only {
+    let local_settings_only = req.as_object().is_some_and(|object| {
+        object.len() > 1
+            && object.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "TableName" | "WarmThroughput" | "DeletionProtectionEnabled"
+                )
+            })
+    });
+    let warm_update = req.get("WarmThroughput").is_some() && local_settings_only;
+    if !guard.def.replicas.is_empty() && !local_settings_only {
         return Err(DdbError::Validation(
             "Schema and billing updates on MREC tables are not supported".into(),
         ));
     }
 
     let mut updated = guard.def.clone();
+    if let Some(enabled) = deletion_protection(req)? {
+        updated.deletion_protection_enabled = enabled;
+    }
 
     // Merge any new attribute definitions (needed for new GSI key attributes).
     if let Some(arr) = req.get("AttributeDefinitions").and_then(Value::as_array) {
@@ -990,7 +1140,7 @@ pub async fn update_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError>
         req.get("WarmThroughput"),
         previous.raised(updated.read_capacity, updated.write_capacity),
     )?);
-    if warm_only {
+    if warm_update {
         for region in &updated.replicas {
             if region != ctx.region {
                 if let Some(peer) = ctx.store.get(ctx.account, region, name) {
@@ -1009,37 +1159,94 @@ async fn update_replicas(
     ctx: &Ctx<'_>,
     req: &Value,
     table: &Arc<crate::store::StoredTable>,
+    ensure_role: impl Future<Output = Result<(), DdbError>>,
+    provisioner: Option<crate::native_encryption::ReplicaKeyProvisioner<'_>>,
 ) -> Result<Value, DdbError> {
     let updates = req
         .get("ReplicaUpdates")
         .and_then(Value::as_array)
         .ok_or_else(|| DdbError::Validation("ReplicaUpdates must be an array".into()))?;
-    if updates.len() != 1
-        || req.as_object().is_some_and(|obj| {
-            obj.keys()
-                .any(|key| key != "TableName" && key != "ReplicaUpdates")
-        })
-    {
+    if req.as_object().is_some_and(|obj| {
+        obj.keys()
+            .any(|key| key != "TableName" && key != "ReplicaUpdates")
+    }) {
         return Err(DdbError::Validation(
             "Use one ReplicaUpdates operation per UpdateTable request".into(),
         ));
     }
-    let update = &updates[0];
-    let (create, target) = if let Some(create) = update.get("Create") {
-        (true, req_str(create, "RegionName")?)
-    } else if let Some(delete) = update.get("Delete") {
-        (false, req_str(delete, "RegionName")?)
-    } else {
+    let [update] = updates.as_slice() else {
         return Err(DdbError::Validation(
-            "ReplicaUpdates supports Create or Delete".into(),
+            "Use one ReplicaUpdates operation".into(),
         ));
     };
-    if target.is_empty() || target == ctx.region {
+    let action = update
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.iter().next())
+        .map(|(action, spec)| (action.as_str(), spec));
+    let (create, spec) = match action {
+        Some(("Create", spec)) => (true, spec),
+        Some(("Delete", spec)) => (false, spec),
+        _ => {
+            return Err(DdbError::Validation(
+                "ReplicaUpdates supports one Create or Delete action".into(),
+            ))
+        }
+    };
+    let target = req_str(spec, "RegionName")?;
+    let selected = match spec.get("KMSMasterKeyId") {
+        None => None,
+        Some(value) if create => Some(
+            value
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    DdbError::Validation(
+                        "ReplicaUpdates.Create.KMSMasterKeyId must be a nonempty key selector"
+                            .into(),
+                    )
+                })?,
+        ),
+        Some(_) => {
+            return Err(DdbError::UnsupportedOperation(
+                "KMSMasterKeyId is supported only when adding a replica".into(),
+            ))
+        }
+    };
+    if let Some(unknown) = spec.as_object().and_then(|fields| {
+        fields
+            .keys()
+            .find(|key| !matches!(key.as_str(), "RegionName" | "KMSMasterKeyId"))
+    }) {
+        return Err(DdbError::UnsupportedOperation(format!(
+            "ReplicaUpdates does not support {unknown}"
+        )));
+    }
+    crate::streams::validate_scope_values(ctx.account, target)?;
+    if target == ctx.region {
         return Err(DdbError::Validation(
             "Replica RegionName must differ from the request region".into(),
         ));
     }
     let name = req_str(req, "TableName")?;
+    let mut encryption = None;
+    if create {
+        if ctx.store.get(ctx.account, target, name).is_some() {
+            return Err(DdbError::ResourceInUse(format!(
+                "Table already exists in {target}"
+            )));
+        }
+        let source_key = table.read().await.cmk.clone();
+        match (source_key, selected, provisioner) {
+            (None, None, _) => ensure_role.await?,
+            (Some(key), Some(selector), Some(provisioner)) => {
+                ensure_role.await?;
+                encryption = Some(provisioner.provision(table.clone(), key, target, selector).await?);
+            }
+            (Some(_), None, _) => return Err(DdbError::Validation("A customer-managed table requires a KMS key for each replica".into())),
+            _ => return Err(DdbError::UnsupportedOperation("ReplicaUpdates.Create.KMSMasterKeyId requires a native customer-managed source table".into())),
+        }
+    }
     let _topology = ctx.store.replica_topology.lock().await;
     if !ctx
         .store
@@ -1065,6 +1272,7 @@ async fn update_replicas(
         regions.push(target.to_string());
         regions.sort();
         let mut def = source.def.clone();
+        def.deletion_protection_enabled = false;
         def.arn = format!("arn:aws:dynamodb:{target}:{}:table/{name}", ctx.account);
         def.replicas = regions.clone();
         let stream_spec = source
@@ -1085,8 +1293,15 @@ async fn update_replicas(
         replica
             .dirty_keys
             .extend(replica.replica_versions.keys().cloned());
+        let source_key = encryption.map(|(source_key, key)| {
+            key.install(&mut replica);
+            source_key
+        });
         // Existing items precede all future writes. Tombstones are copied as well.
         ctx.store.create(ctx.account, target, replica)?;
+        if let Some(source_key) = source_key {
+            source.cmk = Some(source_key);
+        }
         source.def.replicas = regions.clone();
         source.def.stream_spec = Some(stream_spec);
         for region in regions
@@ -1115,7 +1330,8 @@ async fn update_replicas(
             .get(ctx.account, target, &name)
             .ok_or_else(|| DdbError::ResourceNotFound(format!("Replica not found in {target}")))?;
         let replica_guard = replica.write().await;
-        if !replica_guard.replica_pending.is_empty() {
+        ensure_deletable(&replica_guard.def)?;
+        if replica_guard.has_replica_pending() {
             return Err(DdbError::ResourceInUse(format!(
                 "Replica in {target} has pending writes; retry after replication"
             )));
@@ -1259,14 +1475,29 @@ fn apply_gsi_update(def: &mut TableDefinition, update: &Value) -> Result<(), Ddb
     Ok(())
 }
 
+fn ensure_deletable(definition: &TableDefinition) -> Result<(), DdbError> {
+    if definition.deletion_protection_enabled {
+        return Err(DdbError::Validation(DELETION_PROTECTED_MESSAGE.into()));
+    }
+    Ok(())
+}
+
 pub async fn delete_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
     let name = req_str(req, "TableName")?;
     let _topology = ctx.store.replica_topology.lock().await;
     let existing = get_table(ctx, name).await?;
-    if !existing.read().await.def.replicas.is_empty() {
-        return Err(DdbError::ResourceInUse(
-            "Remove replicas with UpdateTable before deleting a global table".into(),
-        ));
+    let multi_account = {
+        let guard = existing.read().await;
+        ensure_deletable(&guard.def)?;
+        if !guard.def.replicas.is_empty() {
+            return Err(DdbError::ResourceInUse(
+                "Remove replicas with UpdateTable before deleting a global table".into(),
+            ));
+        }
+        !guard.def.replica_members.is_empty()
+    };
+    if multi_account {
+        crate::global_tables::remove_member(ctx, &existing).await?;
     }
     let table = ctx
         .store
@@ -1503,6 +1734,16 @@ fn maybe_project(
     }
 }
 
+/// Global secondary indexes only support eventually consistent reads.
+fn ensure_read_consistency_supported(req: &Value, global_index: bool) -> Result<(), DdbError> {
+    if global_index && req.get("ConsistentRead").and_then(Value::as_bool) == Some(true) {
+        return Err(DdbError::Validation(
+            "Consistent reads are not supported on global secondary indexes".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn return_values(req: &Value) -> &str {
     req.get("ReturnValues")
         .and_then(Value::as_str)
@@ -1525,6 +1766,7 @@ pub async fn put_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
     let key = guard.key_of(&item)?;
     let existing = guard.items.get(&key).cloned();
     evaluate_write_conditions(ctx, req, &mut guard, existing.as_ref())?;
+    guard.validate_replica_changes([(&key, Some(&item))])?;
     ctx.store
         .capacity
         .admit(&mut guard, existing.as_ref(), Some(&item))?;
@@ -1555,9 +1797,9 @@ pub async fn get_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
 
 /// Delete items whose numeric TTL attribute is at or before `now_secs`, emitting REMOVE
 /// stream records for each committed expiry.
-fn reap_expired(data: &mut TableData, now_secs: f64) {
+fn reap_expired(data: &mut TableData, now_secs: f64) -> bool {
     let Some(attr) = data.ttl_attribute.clone() else {
-        return;
+        return false;
     };
     let expired: Vec<StoredKey> = data
         .items
@@ -1565,11 +1807,17 @@ fn reap_expired(data: &mut TableData, now_secs: f64) {
         .filter(|(_, item)| crate::store::ttl_of(item, &attr).is_some_and(|t| t <= now_secs))
         .map(|(k, _)| k.clone())
         .collect();
+    let mut deferred = false;
     for key in expired {
+        if data.validate_replica_changes([(&key, None)]).is_err() {
+            deferred = true;
+            continue;
+        }
         if let Some(item) = data.items.remove(&key) {
             data.emit_stream(Some(&item), None);
         }
     }
+    deferred
 }
 
 /// TTL sweep of the tables whose earliest expiry is due, across every account/region scope.
@@ -1579,8 +1827,11 @@ pub async fn sweep_expired(store: &TableStore) {
     let now = now_epoch_secs();
     for (key, table) in store.due_ttl_tables(now) {
         let mut guard = table.write().await;
-        reap_expired(&mut guard, now);
+        let deferred = reap_expired(&mut guard, now);
         store.reset_ttl_deadline(&key, &guard);
+        if deferred {
+            store.defer_ttl_retry(&key, now);
+        }
     }
 }
 
@@ -1604,7 +1855,8 @@ pub async fn run_maintenance(store: &Arc<TableStore>, registry: &Weak<ServiceReg
     store.mark_uncommitted();
     store.purge_expired_txn_tokens();
     sweep_expired(store).await;
-    let mut changed = replicate_pending(store).await;
+    let mut changed = crate::global_tables::replicate_pending(store, registry).await;
+    changed |= replicate_pending_with_keys(store, Some((store, registry))).await;
     for (_, region, table) in store.all_tables() {
         if table.read().await.kinesis_pending.is_empty() {
             continue;
@@ -1640,51 +1892,87 @@ pub async fn run_maintenance(store: &Arc<TableStore>, registry: &Weak<ServiceReg
 /// A single delayed pass provides eventual propagation. Replicated writes emit streams but
 /// never enqueue another replica change, so there is no feedback loop.
 pub async fn replicate_pending(store: &TableStore) -> bool {
+    replicate_pending_with_keys(store, None).await
+}
+
+async fn replication_key_available(
+    table: &Arc<crate::store::StoredTable>,
+    keys: Option<(&Arc<TableStore>, &Weak<ServiceRegistry>)>,
+) -> bool {
+    let key = table.read().await.cmk.clone();
+    match (key, keys) {
+        (None, _) => true,
+        (Some(key), Some((store, registry))) => {
+            crate::native_encryption::authorize_replication(store, registry, table.clone(), &key)
+                .await
+                .is_ok()
+        }
+        (Some(_), None) => false,
+    }
+}
+
+async fn replicate_pending_with_keys(
+    store: &TableStore,
+    keys: Option<(&Arc<TableStore>, &Weak<ServiceRegistry>)>,
+) -> bool {
     let mut changed = false;
-    // ponytail: one topology lock serializes bootstrap and fan-out; shard it if
-    // multi-table replication throughput becomes a bottleneck.
     let _topology = store.replica_topology.lock().await;
     for (account, source_region, table) in store.all_tables() {
-        if table.read().await.replica_pending.is_empty() {
+        let (name, targets) = {
+            let guard = table.read().await;
+            if !guard.has_replica_pending() || !guard.def.replica_members.is_empty() {
+                continue;
+            }
+            (guard.def.name.clone(), guard.def.replicas.clone())
+        };
+        if !replication_key_available(&table, keys).await {
             continue;
         }
-        let (name, targets, pending) = {
-            let mut guard = table.write().await;
-            (
-                guard.def.name.clone(),
-                guard.def.replicas.clone(),
-                std::mem::take(&mut guard.replica_pending),
-            )
-        };
-        changed |= !pending.is_empty();
-        for (key, item, version) in pending {
-            for region in targets.iter().filter(|region| *region != &source_region) {
-                let Some(replica) = store.get(&account, region, &name) else {
-                    continue;
-                };
-                let mut dest = replica.write().await;
-                if !dest
-                    .def
-                    .replicas
-                    .iter()
-                    .any(|member| member == &source_region)
-                    || dest
-                        .replica_versions
-                        .get(&key)
-                        .is_some_and(|old| old >= &version)
+        let mut destinations = Vec::new();
+        let mut deferred = false;
+        for region in targets.iter().filter(|region| *region != &source_region) {
+            let Some(replica) = store.get(&account, region, &name) else {
+                continue;
+            };
+            if !replica.read().await.def.replicas.contains(&source_region) {
+                continue;
+            }
+            if replication_key_available(&replica, keys).await {
+                destinations.push(replica);
+            } else {
+                deferred = true;
+            }
+        }
+        let pending = std::mem::take(&mut table.write().await.replica_pending);
+        for replica in destinations {
+            let mut dest = replica.write().await;
+            for (key, item, version) in &pending {
+                if dest
+                    .replica_versions
+                    .get(key)
+                    .is_some_and(|old| old >= version)
                 {
                     continue;
                 }
-                let old = dest.items.get(&key).cloned();
+                let old = dest.items.get(key).cloned();
                 dest.emit_replica_stream(old.as_ref(), item.as_ref());
-                if let Some(item) = &item {
-                    dest.items.insert(key.clone(), item.clone());
-                } else {
-                    dest.items.remove(&key);
+                match item {
+                    Some(item) => {
+                        dest.items.insert(key.clone(), item.clone());
+                    }
+                    None => {
+                        dest.items.remove(key);
+                    }
                 }
                 dest.replica_versions.insert(key.clone(), version.clone());
                 dest.dirty_keys.insert(key.clone());
+                changed = true;
             }
+        }
+        if deferred {
+            table.write().await.replica_pending = pending;
+        } else {
+            changed |= !pending.is_empty();
         }
     }
     changed
@@ -1755,6 +2043,7 @@ pub async fn delete_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
     let key = guard.key_of(&key_item)?;
     let existing = guard.items.get(&key).cloned();
     evaluate_write_conditions(ctx, req, &mut guard, existing.as_ref())?;
+    guard.validate_replica_changes([(&key, None)])?;
     ctx.store
         .capacity
         .admit(&mut guard, existing.as_ref(), None)?;
@@ -1784,10 +2073,16 @@ pub async fn update_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
     // Start from the existing item, or from the key when creating.
     let mut item = existing.clone().unwrap_or_else(|| key_item.clone());
     let names = parse_names(req)?;
+    let mut updated = Vec::new();
     if let Some(expr) = req.get("UpdateExpression").and_then(Value::as_str) {
         let values = parse_values(req)?;
         let update = UpdateExpression::parse(expr, &names, &values)?;
         update.apply(&mut item)?;
+        updated = update
+            .updated_attributes()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
     }
     if guard.key_of(&item)? != key {
         return Err(DdbError::Validation(
@@ -1800,23 +2095,30 @@ pub async fn update_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
         ));
     }
     evaluate_write_conditions(ctx, req, &mut guard, existing.as_ref())?;
+    guard.validate_replica_changes([(&key, Some(&item))])?;
     ctx.store
         .capacity
         .admit(&mut guard, existing.as_ref(), Some(&item))?;
     guard.emit_stream(existing.as_ref(), Some(&item));
     guard.items.insert(key, item.clone());
 
+    let only_updated = |source: &Item| -> Item {
+        source
+            .iter()
+            .filter(|(name, _)| updated.contains(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    };
+    let attributes = match return_values(req) {
+        "ALL_OLD" => existing,
+        "UPDATED_OLD" => existing.as_ref().map(only_updated),
+        "ALL_NEW" => Some(item),
+        "UPDATED_NEW" => Some(only_updated(&item)),
+        _ => None,
+    };
     let mut out = Map::new();
-    match return_values(req) {
-        "ALL_OLD" | "UPDATED_OLD" => {
-            if let Some(old) = existing {
-                out.insert("Attributes".into(), item_to_json(&old));
-            }
-        }
-        "ALL_NEW" | "UPDATED_NEW" => {
-            out.insert("Attributes".into(), item_to_json(&item));
-        }
-        _ => {}
+    if let Some(attributes) = attributes.filter(|attributes| !attributes.is_empty()) {
+        out.insert("Attributes".into(), item_to_json(&attributes));
     }
     Ok(Value::Object(out))
 }
@@ -1952,7 +2254,24 @@ fn empty_read_bounds(lower: &Bound<StoredKey>, upper: &Bound<StoredKey>) -> bool
     }
 }
 
+/// Whether Query enforces the AWS key-condition shape. Range tests evaluate an unrestricted
+/// condition through the same read path as an oracle for the bounded seek.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyConditionShape {
+    Enforced,
+    #[cfg(test)]
+    Unrestricted,
+}
+
 pub async fn query(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
+    query_with(ctx, req, KeyConditionShape::Enforced).await
+}
+
+async fn query_with(
+    ctx: &Ctx<'_>,
+    req: &Value,
+    shape: KeyConditionShape,
+) -> Result<Value, DdbError> {
     let name = req_str(req, "TableName")?;
     let table = get_table(ctx, name).await?;
     // Expired items stay readable until the TTL reaper deletes them, as in AWS.
@@ -1991,24 +2310,19 @@ pub async fn query(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
             None,
         ),
     };
-    if index_name.is_some() && req.get("ConsistentRead").and_then(Value::as_bool) == Some(true) {
-        // GSIs only support eventually consistent reads.
-        if guard
-            .def
-            .index(index_name.as_deref().unwrap())
-            .map(|i| i.global)
-            .unwrap_or(false)
-        {
-            return Err(DdbError::Validation(
-                "Consistent reads are not supported on global secondary indexes".into(),
-            ));
-        }
-    }
+    let global_index = index_name
+        .as_deref()
+        .and_then(|index| guard.def.index(index))
+        .is_some_and(|index| index.global);
+    ensure_read_consistency_supported(req, global_index)?;
 
     let key_expr = req_str(req, "KeyConditionExpression")?;
     let names = parse_names(req)?;
     let values = parse_values(req)?;
     let key_cond = ConditionExpression::parse(key_expr, &names, &values)?;
+    if shape == KeyConditionShape::Enforced {
+        key_cond.validate_key_condition(&hash, range.as_deref())?;
+    }
 
     let forward = req
         .get("ScanIndexForward")
@@ -2107,6 +2421,7 @@ pub async fn scan(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
                 .def
                 .index(idx_name)
                 .ok_or_else(|| DdbError::Validation(format!("index {idx_name} does not exist")))?;
+            ensure_read_consistency_supported(req, idx.global)?;
             let h = idx
                 .key_schema
                 .iter()
@@ -2391,8 +2706,61 @@ pub(crate) fn transact_items<'a>(req: &'a Value, member: &str) -> Result<&'a Vec
     Ok(actions)
 }
 
+async fn validate_batch_replication(
+    ctx: &Ctx<'_>,
+    requests: &Map<String, Value>,
+) -> Result<(), DdbError> {
+    for (name, operations) in requests {
+        let table = get_table(ctx, name).await?;
+        let guard = table.read().await;
+        if guard.def.replica_members.is_empty() {
+            continue;
+        }
+        let operations = operations
+            .as_array()
+            .ok_or_else(|| DdbError::Validation("RequestItems entry must be an array".into()))?;
+        let mut changes = Vec::with_capacity(operations.len());
+        for operation in operations {
+            let (key, item) = match (operation.get("PutRequest"), operation.get("DeleteRequest")) {
+                (Some(put), None) => {
+                    let item =
+                        item_from_json(put.get("Item").ok_or_else(|| {
+                            DdbError::Validation("PutRequest.Item required".into())
+                        })?)?;
+                    if item_size(&item) > MAX_ITEM_SIZE {
+                        return Err(DdbError::Validation(
+                            "Item size has exceeded the maximum allowed size".into(),
+                        ));
+                    }
+                    (guard.key_of(&item)?, Some(item))
+                }
+                (None, Some(delete)) => {
+                    let key = item_from_json(delete.get("Key").ok_or_else(|| {
+                        DdbError::Validation("DeleteRequest.Key required".into())
+                    })?)?;
+                    (guard.key_of(&key)?, None)
+                }
+                _ => {
+                    return Err(DdbError::Validation(
+                        "One PutRequest or DeleteRequest is required".into(),
+                    ))
+                }
+            };
+            if changes.iter().any(|(existing, _)| existing == &key) {
+                return Err(DdbError::Validation(
+                    "Provided list of item keys contains duplicates".into(),
+                ));
+            }
+            changes.push((key, item));
+        }
+        guard.validate_replica_changes(changes.iter().map(|(key, item)| (key, item.as_ref())))?;
+    }
+    Ok(())
+}
+
 pub async fn batch_write_item(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
     let (request_items, total) = batch_write_requests(req)?;
+    validate_batch_replication(ctx, request_items).await?;
     let mut unprocessed = Map::new();
     let mut first_throttle = None;
     for (table_name, ops) in request_items {
@@ -2598,6 +2966,9 @@ pub async fn transact_write_items(ctx: &Ctx<'_>, req: &Value) -> Result<Value, D
             *outcome = None;
         }
         let result = transact_write_items_once(ctx, req).await;
+        if matches!(&result, Err(DdbError::UnsupportedOperation(_))) {
+            return result;
+        }
         if matches!(&result, Err(DdbError::TransactionCanceled(reasons)) if reasons.iter().any(|reason| matches!(reason.code.as_str(), "ProvisionedThroughputExceeded" | "ThrottlingError")))
         {
             return result;
@@ -2730,6 +3101,17 @@ async fn transact_write_items_once(ctx: &Ctx<'_>, req: &Value) -> Result<Value, 
             Err(error) => return Err(error),
         }
         staged.push(stage);
+    }
+
+    for (name, guard) in &guards {
+        let changes = staged.iter().filter_map(|stage| match stage {
+            StagedWrite::Put {
+                table, key, new, ..
+            } if table == name => Some((key, Some(new))),
+            StagedWrite::Delete { table, key, .. } if table == name => Some((key, None)),
+            StagedWrite::Put { .. } | StagedWrite::Delete { .. } | StagedWrite::Check => None,
+        });
+        guard.validate_replica_changes(changes)?;
     }
 
     // Canceled transactions still consume admitted attempted write capacity.
@@ -3054,7 +3436,36 @@ mod global_table_tests {
             "GlobalSecondaryIndexes":[{"IndexName":"by-status","KeySchema":[{"AttributeName":"status","KeyType":"HASH"}],"Projection":{"ProjectionType":"ALL"}}],
             "StreamSpecification":{"StreamEnabled":true,"StreamViewType":"NEW_IMAGE"}
         })).await.unwrap();
-        update_table(&east, &json!({"TableName":"indexed-replica","ReplicaUpdates":[{"Create":{"RegionName":"us-west-2"}}]})).await.unwrap();
+        let replica = json!({"TableName":"indexed-replica","ReplicaUpdates":[{"Create":{"RegionName":"us-west-2"}}]});
+        let denied = update_table_with_replication_role(
+            &east,
+            &replica,
+            async { Err(DdbError::AccessDenied("service-linked role denied".into())) },
+            None,
+        )
+        .await;
+        assert!(matches!(denied, Err(DdbError::AccessDenied(_))));
+        assert!(store
+            .get(west.account, west.region, "indexed-replica")
+            .is_none());
+        let mut with_key = replica.clone();
+        with_key["ReplicaUpdates"][0]["Create"]["KMSMasterKeyId"] = json!("alias/regional-key");
+        let unsupported = update_table_with_replication_role(
+            &east,
+            &with_key,
+            async {
+                panic!("unsupported replica settings must fail before IAM provisioning");
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(
+            unsupported,
+            Err(DdbError::UnsupportedOperation(_))
+        ));
+        update_table_with_replication_role(&east, &replica, async { Ok(()) }, None)
+            .await
+            .unwrap();
         put_item(&east, &json!({"TableName":"indexed-replica","Item":{"pk":{"S":"one"},"status":{"S":"ready"}}})).await.unwrap();
         replicate_pending(&store).await;
         for ctx in [&east, &west] {
@@ -3412,7 +3823,10 @@ mod query_range_tests {
                         .await
                         .query_entries_visited
                         .store(0, Ordering::Relaxed);
-                    let actual = query(&ctx, &request).await.unwrap();
+                    // Intersecting several sort bounds exercises the seek beyond AWS's shape.
+                    let actual = query_with(&ctx, &request, KeyConditionShape::Unrestricted)
+                        .await
+                        .unwrap();
                     assert_eq!(actual["Count"], 0);
                     assert_eq!(actual["ScannedCount"], scanned);
                     assert!(actual.get("Items").is_none());
@@ -3429,7 +3843,9 @@ mod query_range_tests {
                         json!(format!("({condition}) OR ({condition})"));
                     assert_eq!(
                         actual,
-                        query(&ctx, &request).await.unwrap(),
+                        query_with(&ctx, &request, KeyConditionShape::Unrestricted)
+                            .await
+                            .unwrap(),
                         "{kind} {request}"
                     );
                 }
@@ -3482,23 +3898,33 @@ mod query_range_tests {
                     }
                     request["KeyConditionExpression"] =
                         json!(format!("({condition}) OR ({condition})"));
-                    assert_eq!(actual, query(&ctx, &request).await.unwrap(), "{request}");
+                    let oracle = query_with(&ctx, &request, KeyConditionShape::Unrestricted)
+                        .await
+                        .unwrap();
+                    assert_eq!(actual, oracle, "{request}");
                 }
             }
         }
-        for expression in [
-            "pk = :p AND NOT (sk < :lo)",
-            "pk = :p AND begins_with(payload, :prefix)",
-            "pk = :p OR sk < :lo",
-            "pk = :p AND sk <= :wrong",
-            "pk = :p AND sk BETWEEN :lo AND :wrong",
+        for (expression, valid) in [
+            ("pk = :p AND NOT (sk < :lo)", false),
+            ("pk = :p AND begins_with(payload, :prefix)", false),
+            ("pk = :p OR sk < :lo", false),
+            ("pk = :p AND sk < :lo AND sk > :p", false),
+            ("pk < :p", false),
+            ("sk < :lo", false),
+            ("pk = :p AND sk <= :wrong", true),
+            ("pk = :p AND sk BETWEEN :lo AND :wrong", true),
         ] {
             let request = json!({"TableName":"range-pages","KeyConditionExpression":expression,
                 "ExpressionAttributeValues":{":p":{"N":"1"},":lo":{"N":"900"},":prefix":{"S":"val"},":wrong":{"S":"wrong sort type"}},"ScanIndexForward":false,"Limit":2});
-            let actual = query(&ctx, &request).await.unwrap();
-            let mut previous = request.clone();
-            previous["KeyConditionExpression"] = json!(format!("({expression}) OR ({expression})"));
-            assert_eq!(actual, query(&ctx, &previous).await.unwrap());
+            let result = query(&ctx, &request).await;
+            assert_eq!(result.is_ok(), valid, "{expression}: {:?}", result.err());
+            if !valid {
+                assert!(matches!(
+                    query(&ctx, &request).await,
+                    Err(DdbError::Validation(_))
+                ));
+            }
         }
     }
 
@@ -3673,7 +4099,9 @@ mod query_range_tests {
                 let actual = query(&ctx, &request).await.unwrap();
                 request["KeyConditionExpression"] =
                     json!("(#p = :p AND sk >= :first) OR (#p = :p AND sk >= :first)");
-                let previous_path = query(&ctx, &request).await.unwrap();
+                let previous_path = query_with(&ctx, &request, KeyConditionShape::Unrestricted)
+                    .await
+                    .unwrap();
                 assert_eq!(actual, previous_path, "{kind}: {request}");
             }
             let invalid = json!({"TableName":"range-pages","KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":queried},"ExclusiveStartKey":{"pk":stored}});

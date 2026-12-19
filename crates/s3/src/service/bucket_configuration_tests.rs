@@ -33,7 +33,16 @@ async fn call(
         .unwrap();
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
-const LIFECYCLE: &str = "<LifecycleConfiguration><Rule><ID>archive &amp; expire</ID><Filter><And><Prefix>ledger/</Prefix><Tag><Key>archive</Key><Value>true</Value></Tag></And></Filter><Status>Enabled</Status><Expiration><Days>365</Days></Expiration><Transition><Days>60</Days><StorageClass>GLACIER</StorageClass></Transition><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration><NoncurrentVersionTransition><NoncurrentDays>60</NoncurrentDays><StorageClass>GLACIER_IR</StorageClass></NoncurrentVersionTransition></Rule></LifecycleConfiguration>";
+const LIFECYCLE: &str = concat!(
+    "<LifecycleConfiguration><Rule><ID>archive &amp; expire</ID><Filter><And>",
+    "<Prefix>ledger/</Prefix><Tag><Key>archive</Key><Value>true</Value></Tag>",
+    "<ObjectSizeGreaterThan>0</ObjectSizeGreaterThan><ObjectSizeLessThan>65536</ObjectSizeLessThan>",
+    "</And></Filter><Status>Enabled</Status><Expiration><Days>365</Days></Expiration>",
+    "<Transition><Days>60</Days><StorageClass>GLACIER</StorageClass></Transition>",
+    "<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>",
+    "<NoncurrentVersionTransition><NoncurrentDays>60</NoncurrentDays><StorageClass>GLACIER_IR</StorageClass></NoncurrentVersionTransition>",
+    "</Rule></LifecycleConfiguration>",
+);
 const OWNERSHIP: &str = "<OwnershipControls><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>";
 const LOGGING: &str = "<BucketLoggingStatus><LoggingEnabled><TargetBucket>config-logs</TargetBucket><TargetPrefix>access/</TargetPrefix></LoggingEnabled></BucketLoggingStatus>";
 #[tokio::test]
@@ -94,6 +103,11 @@ async fn configuration_roundtrip_restart_updates_and_removals() {
         .await;
         assert_eq!(result.0, 200);
         assert!(result.1.contains(needle));
+        if query == "lifecycle" {
+            assert!(result
+                .1
+                .contains("<ObjectSizeLessThan>65536</ObjectSizeLessThan>"));
+        }
     }
     let updated = LIFECYCLE.replace("<Days>365</Days>", "<Days>7</Days>");
     assert_eq!(
@@ -269,6 +283,12 @@ async fn malformed_configuration_is_bounded_and_does_not_overwrite() {
         ),
         LIFECYCLE.replace("<Status>", "<Status ignored=\"yes\">"),
         LIFECYCLE.replace("<ID>", "<Unknown>"),
+        LIFECYCLE.replace("<ObjectSizeLessThan>65536", "<ObjectSizeLessThan>0"),
+        LIFECYCLE.replace(
+            "<ObjectSizeLessThan>65536",
+            "<ObjectSizeLessThan>9223372036854775808",
+        ),
+        LIFECYCLE.replace("<ObjectSizeGreaterThan>0", "<ObjectSizeGreaterThan>+1"),
         format!("{}{}", "<x>".repeat(33), "</x>".repeat(33)),
         format!("<x>{}</x>", "<y/>".repeat(20_001)),
         " ".repeat(1_048_577),
@@ -315,5 +335,78 @@ async fn malformed_configuration_is_bounded_and_does_not_overwrite() {
         .await
         .0,
         400
+    );
+}
+
+#[tokio::test]
+async fn restored_lifecycle_rules_expire_only_matching_objects_and_persist_the_result() {
+    let root = tempfile::tempdir().unwrap();
+    let state = Arc::new(StateDb::open(root.path().join("private/state.sqlite3")).unwrap());
+    let handler = super::tests::test_state_handler(Weak::new(), state.clone()).unwrap();
+    for (path, body) in [
+        ("/lifecycle-test", ""),
+        ("/lifecycle-test/expired/one", "old payload"),
+        ("/lifecycle-test/retain/two", "retained payload"),
+        (
+            "/lifecycle-test?lifecycle",
+            concat!(
+                "<LifecycleConfiguration><Rule><ID>expired</ID><Filter><Prefix>expired/</Prefix>",
+                "</Filter><Status>Enabled</Status><Expiration><Date>2020-01-01T00:00:00Z</Date>",
+                "</Expiration></Rule></LifecycleConfiguration>",
+            ),
+        ),
+    ] {
+        assert_eq!(call(&handler, Method::PUT, path, body, &[]).await.0, 200);
+    }
+    assert_eq!(
+        call(
+            &handler,
+            Method::GET,
+            "/lifecycle-test/expired/one",
+            "",
+            &[]
+        )
+        .await
+        .0,
+        200
+    );
+    drop(handler);
+
+    let handler = Arc::new(super::tests::test_state_handler(Weak::new(), state.clone()).unwrap());
+    handler.lifecycle_worker.attach(&handler);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while call(
+            &handler,
+            Method::GET,
+            "/lifecycle-test/expired/one",
+            "",
+            &[],
+        )
+        .await
+        .0 != 404
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(handler);
+
+    let handler = super::tests::test_state_handler(Weak::new(), state).unwrap();
+    assert_eq!(
+        call(
+            &handler,
+            Method::GET,
+            "/lifecycle-test/expired/one",
+            "",
+            &[]
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        call(&handler, Method::GET, "/lifecycle-test/retain/two", "", &[]).await,
+        (200, "retained payload".into())
     );
 }

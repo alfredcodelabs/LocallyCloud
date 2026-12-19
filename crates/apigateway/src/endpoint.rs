@@ -3,6 +3,51 @@ use serde_json::Value;
 
 use crate::error::ApiGwError;
 
+pub(crate) use locallycloud_core::endpoint::ApiGatewayEndpoint as InvokeEndpoint;
+
+#[cfg(test)]
+mod invocation_tests {
+    use super::*;
+
+    #[test]
+    fn invocation_urls_preserve_protocol_port_and_aws_paths() {
+        for (origin, http, websocket) in [
+            ("https://aws.localhost:14566", "https", "wss"),
+            ("http://127.0.0.1:4566", "http", "ws"),
+            ("https://[::1]:14566", "https", "wss"),
+        ] {
+            let endpoint = InvokeEndpoint::parse(origin).unwrap();
+            let port = if origin.ends_with(":4566") {
+                4566
+            } else {
+                14566
+            };
+            assert_eq!(
+                endpoint.url("api123", "us-east-1", false),
+                format!("{http}://api123.execute-api.us-east-1.amazonaws.localhost:{port}")
+            );
+            assert_eq!(
+                endpoint.url("api123", "us-east-1", true),
+                format!("{websocket}://api123.execute-api.us-east-1.amazonaws.localhost:{port}")
+            );
+        }
+        assert!(InvokeEndpoint::parse("file:///tmp/socket").is_err());
+        for invalid in [
+            "https://aws.localhost:65536",
+            "https://aws.localhost:0",
+            "https://user:secret@aws.localhost:4566",
+        ] {
+            assert!(InvokeEndpoint::parse(invalid).is_err());
+        }
+        assert_eq!(
+            InvokeEndpoint::parse("https://dev.example.test:14566")
+                .unwrap()
+                .url("api123", "us-west-2", false),
+            "https://api123.execute-api.us-west-2.dev.example.test:14566"
+        );
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EndpointType {
     Edge,

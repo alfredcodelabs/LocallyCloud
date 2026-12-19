@@ -1,4 +1,5 @@
 use crate::persistence::KmsPersistence;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use locallycloud_state::StateDb;
@@ -60,6 +61,107 @@ pub(crate) struct KmsStore {
 }
 
 impl KmsStore {
+    pub(crate) fn validate_grant_tokens(
+        &self,
+        scope: &Scope,
+        key_id: &str,
+        tokens: &[serde_json::Value],
+    ) -> Result<(), KmsError> {
+        const MAX_TOKENS: usize = 10;
+        const MAX_TOKEN_BYTES: usize = 8192;
+        if tokens.len() > MAX_TOKENS {
+            return Err(KmsError::Validation);
+        }
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let cipher = self.persistence.grant_cipher();
+        let conn = self.persistence.connection()?;
+        for token in tokens {
+            let token = token
+                .as_str()
+                .filter(|token| !token.is_empty() && token.len() <= MAX_TOKEN_BYTES)
+                .ok_or(KmsError::Validation)?;
+            let token = STANDARD
+                .decode(token)
+                .map_err(|_| KmsError::InvalidGrantToken)?;
+            let id = cipher
+                .open(
+                    &["kms-grant-token", &scope.account_id, &scope.region, key_id],
+                    &token,
+                )
+                .map_err(|_| KmsError::InvalidGrantToken)?;
+            let id = std::str::from_utf8(&id).map_err(|_| KmsError::InvalidGrantToken)?;
+            let found: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM kms_grants WHERE account=?1 AND region=?2 AND key_id=?3 AND grant_id=?4)",
+                rusqlite::params![scope.account_id, scope.region, key_id, id], |row| row.get(0)
+            ).map_err(|_| KmsError::Internal)?;
+            if !found {
+                return Err(KmsError::InvalidGrantToken);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn create_grant(
+        &self,
+        scope: &Scope,
+        key_id: &str,
+        grant: &crate::grants::DecryptGrant,
+    ) -> Result<(String, Vec<u8>), KmsError> {
+        let cipher = self.persistence.grant_cipher();
+        self.with_key(scope, key_id, |key| {
+            if key.manager != crate::model::KeyManager::Customer || !key.is_enabled() {
+                return Err(KmsError::InvalidState);
+            }
+            let id = crate::grants::create(
+                &mut self.persistence.connection()?,
+                &cipher,
+                scope,
+                key_id,
+                grant,
+            )?;
+            let token = cipher
+                .seal(
+                    &["kms-grant-token", &scope.account_id, &scope.region, key_id],
+                    id.as_bytes(),
+                )
+                .map_err(|_| KmsError::Internal)?;
+            Ok((id, token))
+        })
+        .ok_or(KmsError::NotFound)?
+    }
+
+    pub(crate) fn revoke_grant(
+        &self,
+        scope: &Scope,
+        key_id: &str,
+        grant_id: &str,
+    ) -> Result<(), KmsError> {
+        self.with_key(scope, key_id, |_| {
+            crate::grants::revoke(&self.persistence.connection()?, scope, key_id, grant_id)
+        })
+        .ok_or(KmsError::NotFound)?
+    }
+
+    pub(crate) fn grant_allows_decrypt(
+        &self,
+        scope: &Scope,
+        key_id: &str,
+        principal_id: &str,
+        context: &std::collections::BTreeMap<String, String>,
+        replication_grant_id: Option<&str>,
+    ) -> Result<bool, KmsError> {
+        crate::grants::allows_decrypt(
+            &self.persistence.connection()?,
+            &self.persistence.grant_cipher(),
+            scope,
+            key_id,
+            principal_id,
+            context,
+            replication_grant_id,
+        )
+    }
+
     pub(crate) fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
         Ok(self
             .keys

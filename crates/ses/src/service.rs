@@ -8,6 +8,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use axum::{body::Body, response::Response};
+use locallycloud_core::integration::email::{EmailError, InternalEmailSender, ServiceEmail};
 use locallycloud_core::{
     handler::{NativeHandler, ServiceRequest},
     registry::{ServiceName, ServiceRegistry},
@@ -116,14 +117,22 @@ impl Handler {
                 }
                 Ok(None) => match self.store.run(|s| s.has_pending()).await {
                     Ok(false) => return,
-                    Ok(true) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+                    Ok(true) => {
+                        tokio::time::sleep(std::time::Duration::from_secs(
+                            self.config.delivery_poll_interval_secs,
+                        ))
+                        .await
+                    }
                     Err(_) => {
                         tracing::error!(
                             service = "ses",
                             cause_code = "state_unavailable",
                             "SES delivery state unavailable"
                         );
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(
+                            self.config.state_error_retry_secs,
+                        ))
+                        .await;
                     }
                 },
                 Err(_) => {
@@ -132,7 +141,10 @@ impl Handler {
                         cause_code = "state_unavailable",
                         "SES delivery state unavailable"
                     );
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        self.config.state_error_retry_secs,
+                    ))
+                    .await;
                 }
             }
         }
@@ -193,7 +205,7 @@ impl Handler {
             }
         }
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity,
                 delegated_identity,
                 source_service: "ses".into(),
@@ -201,7 +213,7 @@ impl Handler {
                 resource: resource.into(),
                 context,
             })
-            .map_err(|_| Error::AccessDenied)
+            .map_err(Error::from)
     }
     async fn execute(
         self: &Arc<Self>,
@@ -285,7 +297,7 @@ impl Handler {
                 let handler=self.clone();
                 // Notification belongs to the owned commit: cancelling the HTTP future cannot strand a job.
                 self.store.run(move|s| {
-                    let id=s.accept(&account,&region,mail,&config,&binding,&identity_name)?;
+                    let id=s.accept(&account,&region,mail,&config,&binding,crate::store::Sender::Identity(&identity_name))?;
                     if config.provider==Provider::Resend {
                         handler.start();
                     }
@@ -356,5 +368,68 @@ impl Handler {
             registry,
             running: AtomicBool::new(false),
         })
+    }
+}
+
+/// SES's delivery provider offered to other native services (`core::integration::email`).
+pub(crate) struct EmailSender(pub Arc<Handler>);
+
+impl EmailSender {
+    fn mail(email: &ServiceEmail) -> Result<crate::model::Mail, Error> {
+        if email.subject.contains(['\r', '\n']) || email.subject.len() + email.text.len() > MAX_BODY
+        {
+            return Err(Error::BadRequest("Invalid service email"));
+        }
+        Ok(crate::model::Mail {
+            sender: crate::model::address(&email.from)?,
+            from: email.from.clone(),
+            to: vec![crate::model::address(&email.to)?],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            subject: email.subject.clone(),
+            text: Some(email.text.clone()),
+            html: None,
+        })
+    }
+}
+
+#[async_trait]
+impl InternalEmailSender for EmailSender {
+    async fn send(&self, email: ServiceEmail) -> Result<String, EmailError> {
+        let mail = Self::mail(&email).map_err(|_| EmailError::InvalidMessage)?;
+        let handler = self.0.clone();
+        let config = handler.config.clone();
+        let binding = handler.delivery.binding.clone();
+        let (account, region) = (email.account_id, email.region);
+        let resend = config.provider == Provider::Resend;
+        let id = handler
+            .store
+            .run(move |s| {
+                s.accept(
+                    &account,
+                    &region,
+                    mail,
+                    &config,
+                    &binding,
+                    crate::store::Sender::ServiceOwned,
+                )
+            })
+            .await
+            .map_err(|error| match error {
+                Error::BadRequest(_) => EmailError::InvalidMessage,
+                Error::Capacity => EmailError::Capacity,
+                Error::Rejected(_)
+                | Error::Missing
+                | Error::Exists
+                | Error::AccessDenied
+                | Error::AccessDeniedExplained(_)
+                | Error::Storage
+                | Error::Unsupported => EmailError::Unavailable,
+            })?;
+        if resend {
+            handler.start();
+        }
+        Ok(id)
     }
 }

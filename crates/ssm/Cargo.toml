@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Partial native AWS SSM Parameter Store service for Standard String and SecureString parameters"
+description = "Partial native AWS SSM Parameter Store service for Standard String, StringList and SecureString parameters"
 
 [dependencies]
 locallycloud-core.workspace = true

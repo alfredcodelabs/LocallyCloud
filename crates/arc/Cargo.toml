@@ -14,3 +14,8 @@ axum.workspace = true
 http.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+serde.workspace = true
+locallycloud-state.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true

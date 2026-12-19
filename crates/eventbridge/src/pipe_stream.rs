@@ -2,6 +2,9 @@ use super::*;
 use std::collections::{BTreeSet, VecDeque};
 use tokio::task::JoinSet;
 
+// https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-pipes-batching-concurrency.html
+const MAX_PIPE_EXECUTION_TIME: Duration = Duration::from_secs(300);
+
 #[derive(Clone, Copy)]
 struct Parameters {
     batch: usize,
@@ -169,7 +172,9 @@ pub(super) async fn run_round(
                     return;
                 };
                 current.source_cursor = index;
-                if let Ok(batch) = poll_source(&registry, &current, &region, &account).await {
+                if let Ok(batch) =
+                    poll_source(&registry, &current, &region, &account, &store.config).await
+                {
                     if !save_source_identity(
                         &store,
                         &current,
@@ -192,7 +197,7 @@ pub(super) async fn run_round(
                     )
                     .await;
                 }
-                tokio::time::sleep(SOURCE_POLL_INTERVAL).await;
+                tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
             }
         });
     }
@@ -570,7 +575,7 @@ async fn process_batch(
             continue;
         }
         let result = tokio::time::timeout(
-            Duration::from_secs(300),
+            MAX_PIPE_EXECUTION_TIME,
             invoke_batch(registry, store, http, pipe, &batch, region, account),
         )
         .await
@@ -611,7 +616,7 @@ async fn process_batch(
                 } else {
                     // Completion markers preserve successful items while retries traverse the source positions in order.
                     work.push_front(batch);
-                    tokio::time::sleep(SOURCE_POLL_INTERVAL).await;
+                    tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
                 }
             }
             Err(failure)
@@ -649,11 +654,11 @@ async fn process_batch(
                     return completed;
                 }
                 work.push_front(batch);
-                tokio::time::sleep(SOURCE_POLL_INTERVAL).await;
+                tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
             }
             Err(_) => {
                 work.push_front(batch);
-                tokio::time::sleep(SOURCE_POLL_INTERVAL).await;
+                tokio::time::sleep(store.config.pipe_source_poll_interval()).await;
             }
         }
     }
@@ -845,7 +850,7 @@ async fn invoke_batch(
         == "REQUEST_RESPONSE";
     let output = if synchronous {
         tokio::time::timeout(
-            Duration::from_secs(300),
+            MAX_PIPE_EXECUTION_TIME,
             delivery::deliver_sync(registry, &request, region, account),
         )
         .await

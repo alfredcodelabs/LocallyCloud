@@ -15,9 +15,11 @@ developing and testing applications with the AWS CLI, AWS SDKs, Terraform and
 AWS SAM. It runs as a regular user and does not need Docker.
 .PP
 Without a command, it starts the server on
-.I https://aws.localhost:4566
+.I http://localhost:4566
 and keeps running until it receives SIGINT or SIGTERM. The dashboard is at
-.IR https://aws.localhost:4566/_locallycloud/ui .
+.IR http://localhost:4566/_locallycloud/ui .
+HTTP and HTTPS share the same port. HTTPS is also available at
+.IR https://aws.localhost:4566 .
 The server generates a local CA and exports its public certificate beside the
 state database as state.sqlite3.ca.pem. Configure your SDK's CA bundle or import
 this CA into your browser. The private key stays encrypted in the state database.
@@ -57,7 +59,7 @@ Set to
 to evaluate IAM policies. Default: permissive.
 .TP
 .B LOCALLYCLOUD_ALLOW_HTTP
-Set to true to also accept plaintext HTTP for compatibility. Default: false.
+Accept HTTP alongside HTTPS (default: true). Set to false for HTTPS only.
 .TP
 .B LOCALLYCLOUD_WORK_DIR
 Lambda work files. Default:

@@ -244,6 +244,16 @@ fn validate_scope(
             return Err(DdbError::Validation("invalid TargetTableName".into()));
         }
     }
+    if let Some(updates) = body.get("ReplicaUpdates").and_then(Value::as_array) {
+        for update in updates {
+            if update.get("Disassociate").is_some() {
+                return Err(DdbError::UnsupportedOperation(
+                    "ReplicaUpdates.Disassociate is not supported by the optional DynamoDB engine"
+                        .into(),
+                ));
+            }
+        }
+    }
     if matches!(op, "CreateTable" | "UpdateTable") {
         if body.get("ReplicaUpdates").is_some() && (!supports_mrec || op != "UpdateTable") {
             return Err(DdbError::Validation(
@@ -264,12 +274,14 @@ fn validate_scope(
             "GlobalTableWitnesses",
             "GlobalTableWitnessUpdates",
             "ResourcePolicy",
+            "GlobalTableSourceArn",
+            "DisassociationProtectionEnabled",
         ];
         if let Some(field) = UNSUPPORTED_FIELDS
             .iter()
             .find(|field| body.get(**field).is_some())
         {
-            return Err(DdbError::Validation(format!(
+            return Err(DdbError::UnsupportedOperation(format!(
                 "{field} is not supported by the optional DynamoDB engine"
             )));
         }
@@ -566,6 +578,18 @@ impl NativeHandler for EngineHandler {
 
     async fn handle(&self, request: ServiceRequest) -> Response {
         let op = match service::operation(&request, self.prefix) {
+            Some(op)
+                if self.prefix == TARGET_PREFIX
+                    && matches!(
+                        op.as_str(),
+                        "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy"
+                    ) =>
+            {
+                return DdbError::UnsupportedOperation(format!(
+                    "{op} is not supported by the optional DynamoDB engine"
+                ))
+                .into_response(&request.request_id, Some(&op));
+            }
             Some(op) if supported(self.prefix, &op) => op,
             _ => {
                 return DdbError::UnknownOperation(
@@ -1603,5 +1627,58 @@ mod tests {
                 assert!(engine.calls.lock().unwrap().is_empty(), "{denied}");
             }
         }
+    }
+    #[tokio::test]
+    async fn new_resource_policy_and_multiaccount_members_never_reach_optional_engine() {
+        let registry = Arc::new(ServiceRegistry::new());
+        let engine = Arc::new(Engine::default());
+        for operation in [
+            "PutResourcePolicy",
+            "GetResourcePolicy",
+            "DeleteResourcePolicy",
+        ] {
+            let response = handler(&registry, &engine)
+                .handle(request(
+                    TARGET_PREFIX,
+                    operation,
+                    r#"{"ResourceArn":"arn:aws:dynamodb:us-east-1:000000000000:table/source"}"#,
+                ))
+                .await;
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert!(body["__type"]
+                .as_str()
+                .unwrap()
+                .ends_with("#UnsupportedOperation"));
+            assert!(body["message"].as_str().unwrap().contains(operation));
+        }
+        for (field, value) in [
+            ("ResourcePolicy", json!("{}")),
+            (
+                "GlobalTableSourceArn",
+                json!("arn:aws:dynamodb:eu-west-1:111111111111:table/source"),
+            ),
+            ("GlobalTableSettingsReplicationMode", json!("ENABLED")),
+            ("DisassociationProtectionEnabled", json!(false)),
+        ] {
+            let mut body = json!({"TableName":"source"});
+            body[field] = value;
+            let response = handler(&registry, &engine)
+                .handle(request(TARGET_PREFIX, "CreateTable", &body.to_string()))
+                .await;
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert!(
+                body["__type"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("#UnsupportedOperation"),
+                "{body}"
+            );
+            assert!(body["message"].as_str().unwrap().contains(field));
+        }
+        assert!(engine.calls.lock().unwrap().is_empty());
     }
 }

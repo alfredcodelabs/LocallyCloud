@@ -75,10 +75,16 @@ impl Ec2Handler {
         }
         let action = input.required("Action")?;
         let arn = |kind: &str, id: &str| {
-            format!(
-                "arn:aws:ec2:{}:{}:{kind}/{id}",
-                request.region, request.account_id
-            )
+            let owner = ResourceKind::from_arn_kind(kind)
+                .and_then(|kind| {
+                    self.resource_index
+                        .lock()
+                        .ok()?
+                        .resource_owner(&request.region, kind, id)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| request.account_id.clone());
+            format!("arn:aws:ec2:{}:{}:{kind}/{id}", request.region, owner)
         };
         let mut context = BTreeMap::from([("ec2:Region".into(), vec![request.region.clone()])]);
         let tags = match action {
@@ -93,7 +99,7 @@ impl Ec2Handler {
                 context.insert(format!("aws:RequestTag/{key}"), vec![value.clone()]);
             }
         }
-        let key = (request.account_id.clone(), request.region.clone());
+        let key = self.operation_key(request, input)?;
         let state = self.scopes.lock().map_err(|_| {
             Ec2Error::new("InternalError", "EC2 authorization topology unavailable")
         })?;
@@ -290,11 +296,21 @@ impl Ec2Handler {
                     .and_then(|(kind, id)| {
                         let scope = scope?;
                         match kind {
-                            "vpc" => scope.vpcs.get(id).map(|value| &value.tags),
-                            "subnet" => scope.subnets.get(id).map(|value| &value.tags),
-                            "security-group" => {
-                                scope.security_groups.get(id).map(|value| &value.tags)
-                            }
+                            "vpc" => scope
+                                .vpcs
+                                .get(id)
+                                .filter(|value| value.owner == request.account_id)
+                                .map(|value| &value.tags),
+                            "subnet" => scope
+                                .subnets
+                                .get(id)
+                                .filter(|value| value.owner == request.account_id)
+                                .map(|value| &value.tags),
+                            "security-group" => scope
+                                .security_groups
+                                .get(id)
+                                .filter(|value| value.owner == request.account_id)
+                                .map(|value| &value.tags),
                             _ => None,
                         }
                     });

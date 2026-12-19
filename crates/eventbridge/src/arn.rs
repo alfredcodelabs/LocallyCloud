@@ -2,6 +2,9 @@ use std::fmt;
 
 use crate::error::EventsError;
 
+const MAX_EVENT_BUS_SELECTOR_LENGTH: usize = 1600;
+const AWS_ACCOUNT_ID_LENGTH: usize = 12;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EbArn {
     EventBus {
@@ -49,6 +52,53 @@ pub enum EbArn {
 }
 
 impl EbArn {
+    pub(crate) fn event_bus(value: &str, account: &str, region: &str) -> Result<Self, EventsError> {
+        let invalid = || EventsError::Validation("EventBusName must identify an event bus".into());
+        if value.is_empty() || value.len() > MAX_EVENT_BUS_SELECTOR_LENGTH {
+            return Err(invalid());
+        }
+        let bus = if value.starts_with("arn:") {
+            match Self::parse(value)? {
+                bus @ Self::EventBus { .. }
+                    if bus.account().len() == AWS_ACCOUNT_ID_LENGTH
+                        && bus.account().bytes().all(|byte| byte.is_ascii_digit())
+                        && bus
+                            .region()
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') =>
+                {
+                    bus
+                }
+                _ => return Err(invalid()),
+            }
+        } else {
+            Self::EventBus {
+                region: region.into(),
+                account: account.into(),
+                name: value.into(),
+            }
+        };
+        let Self::EventBus { name, .. } = &bus else {
+            return Err(invalid());
+        };
+        let valid_segment = |segment: &str| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        };
+        let valid_name = match name.strip_prefix("aws.partner/") {
+            Some(partner) => {
+                partner.split('/').count() >= 2 && partner.split('/').all(valid_segment)
+            }
+            None => valid_segment(name),
+        };
+        if !valid_name {
+            return Err(invalid());
+        }
+        Ok(bus)
+    }
+
     pub fn region(&self) -> &str {
         match self {
             Self::EventBus { region, .. }
@@ -213,6 +263,70 @@ impl fmt::Display for EbArn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // PutEventsRequestEntry.EventBusName and CreateEventBus.Name / EventSourceName:
+    // https://docs.aws.amazon.com/eventbridge/latest/APIReference/API_PutEventsRequestEntry.html
+    // https://docs.aws.amazon.com/eventbridge/latest/APIReference/API_CreateEventBus.html
+    #[test]
+    fn event_bus_selector_validates_resource_boundaries_and_preserves_partner_names() {
+        let account = "111111111111";
+        let region = "us-east-1";
+        for name in [
+            "default",
+            "shared.bus-1_v2",
+            "aws.partner/vendor.example/customer",
+            "aws.partner/vendor/customer/subscription",
+        ] {
+            let arn = format!("arn:aws:events:{region}:{account}:event-bus/{name}");
+            for selector in [name, arn.as_str()] {
+                assert_eq!(
+                    EbArn::event_bus(selector, account, region)
+                        .unwrap()
+                        .to_string(),
+                    arn
+                );
+            }
+        }
+        for selector in [
+            "",
+            "shared/name",
+            "shared name",
+            "aws.partner/vendor",
+            "aws.partner/vendor/",
+            "aws.partner//customer",
+            "arn:aws:events:us-east-1:111111111111:event-bus/",
+            "arn:aws:events:us-east-1:123:event-bus/shared",
+            "arn:aws:events:us-east-1:11111111111x:event-bus/shared",
+            "arn:aws:events:us-east-1:1111111111111:event-bus/shared",
+            "arn:aws:sns:us-east-1:111111111111:event-bus/shared",
+            "arn:other:events:us-east-1:111111111111:event-bus/shared",
+            "arn:aws:events:us-east-1:111111111111:rule/shared",
+            "arn:aws:events:us/east-1:111111111111:event-bus/shared",
+            "arn:aws:events:us east-1:111111111111:event-bus/shared",
+            "arn:aws:events:us:east-1:111111111111:event-bus/shared",
+        ] {
+            assert!(
+                EbArn::event_bus(selector, account, region).is_err(),
+                "{selector}"
+            );
+        }
+        let future = "arn:aws:events:future-region-99:111111111111:event-bus/shared";
+        assert_eq!(
+            EbArn::event_bus(future, account, region)
+                .unwrap()
+                .to_string(),
+            future
+        );
+        assert!(
+            EbArn::event_bus(&"a".repeat(MAX_EVENT_BUS_SELECTOR_LENGTH), account, region).is_ok()
+        );
+        assert!(EbArn::event_bus(
+            &"a".repeat(MAX_EVENT_BUS_SELECTOR_LENGTH + 1),
+            account,
+            region
+        )
+        .is_err());
+    }
 
     #[test]
     fn round_trips_all_public_arn_shapes() {

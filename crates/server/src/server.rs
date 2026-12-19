@@ -39,6 +39,10 @@ pub enum ServerError {
     },
     #[error("server error: {0}")]
     Serve(#[source] std::io::Error),
+    #[error("server task failed: {0}")]
+    ServeTask(#[from] tokio::task::JoinError),
+    #[error("server stopped before a shutdown request")]
+    UnexpectedShutdown,
     #[error("invalid configured control-plane TLS identity: {0}")]
     Tls(#[source] std::io::Error),
 }
@@ -53,6 +57,12 @@ struct AppState {
     dashboard: Arc<DashboardContext>,
     control_plane_tls_hostname: Option<String>,
     ui_enabled: bool,
+    #[cfg(feature = "services")]
+    amplify: Option<Arc<locallycloud_amplify::Handler>>,
+    #[cfg(feature = "services")]
+    amplify_gen3: Option<Arc<locallycloud_amplify::gen3::Handler>>,
+    #[cfg(feature = "services")]
+    ledger: Option<Arc<locallycloud_finops::Ledger>>,
     architecture: Option<Arc<dyn crate::views::architecture::ArchitectureSource>>,
 }
 
@@ -63,6 +73,12 @@ pub struct LocallyCloudServer {
     tls_resolver: Option<Arc<dyn crate::tls::TlsIdentityResolver>>,
     #[cfg(feature = "services")]
     tls_state: Option<Arc<locallycloud_state::StateDb>>,
+    #[cfg(feature = "services")]
+    amplify: Option<Arc<locallycloud_amplify::Handler>>,
+    #[cfg(feature = "services")]
+    amplify_gen3: Option<Arc<locallycloud_amplify::gen3::Handler>>,
+    #[cfg(feature = "services")]
+    ledger: Option<Arc<locallycloud_finops::Ledger>>,
     architecture: Option<Arc<dyn crate::views::architecture::ArchitectureSource>>,
 }
 
@@ -75,14 +91,38 @@ impl LocallyCloudServer {
             tls_resolver: None,
             #[cfg(feature = "services")]
             tls_state: None,
+            #[cfg(feature = "services")]
+            amplify: None,
+            #[cfg(feature = "services")]
+            amplify_gen3: None,
+            #[cfg(feature = "services")]
+            ledger: None,
             architecture: None,
         }
+    }
+
+    #[cfg(feature = "services")]
+    pub fn with_finops(mut self, ledger: Arc<locallycloud_finops::Ledger>) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     /// Inject the owned database for automatic TLS without opening implicit user state.
     #[cfg(feature = "services")]
     pub fn with_tls_state(mut self, state: Arc<locallycloud_state::StateDb>) -> Self {
         self.tls_state = Some(state);
+        self
+    }
+
+    #[cfg(feature = "services")]
+    pub fn with_amplify(mut self, handler: Arc<locallycloud_amplify::Handler>) -> Self {
+        self.amplify = Some(handler);
+        self
+    }
+
+    #[cfg(feature = "services")]
+    pub fn with_amplify_gen3(mut self, handler: Arc<locallycloud_amplify::gen3::Handler>) -> Self {
+        self.amplify_gen3 = Some(handler);
         self
     }
 
@@ -133,18 +173,26 @@ impl LocallyCloudServer {
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
         startup: impl FnOnce() + Send,
     ) -> Result<(), ServerError> {
+        #[cfg(feature = "services")]
+        let global_scopes: Vec<_> = ["s3", "events"]
+            .iter()
+            .filter_map(|service| {
+                self.registry
+                    .native_handler(&crate::registry::ServiceName::new(*service))
+            })
+            .collect();
         let (tls_resolver, control_plane_tls_hostname): (
             Option<Arc<dyn crate::tls::TlsIdentityResolver>>,
             Option<String>,
         ) = match &self.config.tls {
-            Some(config) => (
-                Some(Arc::new(
-                    crate::tls::ControlPlaneResolver::load(config, self.tls_resolver)
-                        .await
-                        .map_err(ServerError::Tls)?,
-                )),
-                Some(config.hostname.clone()),
-            ),
+            Some(config) => {
+                let resolver = crate::tls::ControlPlaneResolver::load(config, self.tls_resolver)
+                    .await
+                    .map_err(ServerError::Tls)?;
+                #[cfg(feature = "services")]
+                let resolver = resolver.with_global_scopes(global_scopes.clone());
+                (Some(Arc::new(resolver)), Some(config.hostname.clone()))
+            }
             None => {
                 #[cfg(feature = "services")]
                 {
@@ -153,11 +201,19 @@ impl LocallyCloudServer {
                             let (resolver, ca_path) = crate::tls::ControlPlaneResolver::automatic(
                                 state,
                                 self.tls_resolver,
+                                self.registry
+                                    .native_handler(&crate::registry::ServiceName::new(
+                                        "execute-api",
+                                    ))
+                                    .map(|handler| (handler, self.config.account_id.clone())),
                             )
                             .await
                             .map_err(ServerError::Tls)?;
                             tracing::info!(path = %ca_path.display(), "local SDK CA bundle");
-                            (Some(Arc::new(resolver)), Some("aws.localhost".into()))
+                            (
+                                Some(Arc::new(resolver.with_global_scopes(global_scopes))),
+                                Some("aws.localhost".into()),
+                            )
                         }
                         None if self.config.allow_http => (self.tls_resolver, None),
                         None => {
@@ -219,6 +275,12 @@ impl LocallyCloudServer {
             max_request_body_bytes: self.config.max_request_body_bytes,
             control_plane_tls_hostname,
             ui_enabled: self.config.ui_enabled,
+            #[cfg(feature = "services")]
+            amplify: self.amplify,
+            #[cfg(feature = "services")]
+            amplify_gen3: self.amplify_gen3,
+            #[cfg(feature = "services")]
+            ledger: self.ledger,
             architecture: self.architecture,
             dashboard: Arc::new(if self.config.ui_enabled {
                 DashboardContext::load(
@@ -264,24 +326,32 @@ impl LocallyCloudServer {
             shutdown.await;
             let _ = signal_tx.send(());
         });
-        let serve_task = tokio::spawn(async move { serve.await });
+        let mut serve_task = tokio::spawn(async move { serve.await });
 
         // Wait for the signal, then bound the drain by the grace period (Req 3.1–3.4).
-        let _ = signal_rx.await;
-        tracing::info!(
-            ?grace,
-            "shutdown signal received; draining in-flight requests"
-        );
-        match tokio::time::timeout(grace, serve_task).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(e))) => return Err(ServerError::Serve(e)),
-            Ok(Err(join_err)) => tracing::error!(error = %join_err, "serve task join error"),
-            Err(_elapsed) => {
-                tracing::warn!(
-                    ?grace,
-                    "grace period exceeded; cancelling remaining requests"
-                );
+        let shutdown_requested = tokio::select! {
+            biased;
+            result = signal_rx => result.is_ok(),
+            result = &mut serve_task => {
+                result?.map_err(ServerError::Serve)?;
+                return Err(ServerError::UnexpectedShutdown);
             }
+        };
+        if shutdown_requested {
+            tracing::info!(
+                ?grace,
+                "shutdown signal received; draining in-flight requests"
+            );
+        }
+        match tokio::time::timeout(grace, &mut serve_task).await {
+            Ok(result) => result?.map_err(ServerError::Serve)?,
+            Err(_elapsed) => {
+                serve_task.abort();
+                tracing::warn!(?grace, "shutdown grace period exceeded");
+            }
+        }
+        if !shutdown_requested {
+            return Err(ServerError::UnexpectedShutdown);
         }
         tracing::info!("shutdown complete");
         Ok(())
@@ -299,6 +369,10 @@ fn dashboard_routes(app: Router<AppState>) -> Router<AppState> {
                 crate::views::assets::serve(asset, &headers)
             }),
             Endpoint::Context => get(context_handler),
+            #[cfg(feature = "services")]
+            Endpoint::Costs => post(cost_handler),
+            #[cfg(not(feature = "services"))]
+            Endpoint::Costs => post(|| async { StatusCode::NOT_FOUND }),
             Endpoint::Activity => post(activity_handler),
             Endpoint::ExploreRegions => post(explorer_regions_handler),
             Endpoint::ExploreRead => post(explorer_read_handler),
@@ -585,7 +659,27 @@ async fn explorer_read_handler(
                 bytes::Bytes::from(body),
             )
         }
-        "apigateway" | "scheduler" | "pipes" => {
+        "amplify" | "amplifygen3" => {
+            let Some((view, uri)) = crate::amplify_dashboard::View::parse(
+                &read.service,
+                read.path.as_deref().unwrap_or(""),
+            ) else {
+                return dashboard_error("unsupported Amplify read", 400);
+            };
+            headers.insert("host", http::HeaderValue::from_static("localhost"));
+            let response = dashboard_read(
+                &state,
+                &read.context,
+                &http::Method::GET,
+                &uri,
+                headers,
+                bytes::Bytes::new(),
+                &read.service,
+            )
+            .await;
+            return view.response(response).await;
+        }
+        "apigateway" | "scheduler" | "pipes" | "schemas" => {
             let uri = match rest_read(&read.service, read.path.as_deref().unwrap_or("")) {
                 Ok(uri) => uri,
                 Err(message) => return dashboard_error(message, 400),
@@ -801,48 +895,145 @@ async fn architecture_topology_handler(
     incoming: http::HeaderMap,
     Json(query): Json<TopologyQuery>,
 ) -> Response {
-    use crate::views::architecture::{Scope, TopologyError};
     if !local_dashboard_headers(&incoming) {
         return dashboard_error("dashboard reads require the local origin", 403);
     }
-    let Some(source) = state.architecture.clone() else {
+    if state.architecture.is_none() {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    if query.stack.is_empty()
-        || query.stack.len() > 1024
-        || query.stack.chars().any(char::is_control)
-    {
-        return dashboard_error("invalid stack name", 400);
     }
     let verified = match dashboard_account(&state, &query.context).await {
-        Ok(verified) => verified,
-        Err(error) => return *error,
+        Ok(v) => v,
+        Err(e) => return *e,
     };
+    match stack_model(&state, &verified, &query.context, &query.stack).await {
+        Ok(model) => Json(model).into_response(),
+        Err(e) => *e,
+    }
+}
+
+async fn stack_model(
+    state: &AppState,
+    verified: &DashboardAccount,
+    context: &BrowseContext,
+    stack: &str,
+) -> Result<serde_json::Value, Box<Response>> {
+    use crate::views::architecture::{Scope, TopologyError};
+    let Some(source) = state.architecture.clone() else {
+        return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
+    };
+    if stack.is_empty() || stack.len() > 1024 || stack.chars().any(char::is_control) {
+        return Err(Box::new(dashboard_error("invalid stack name", 400)));
+    }
     let reader = DashboardReader {
         state: state.clone(),
         dashboard: state.dashboard.refreshed().await,
-        profile: query
-            .context
-            .profile
-            .clone()
-            .unwrap_or_else(|| "instance".into()),
+        profile: context.profile.clone().unwrap_or_else(|| "instance".into()),
         region: verified.region.clone(),
     };
     let scope = Scope {
-        account: verified.account,
-        region: verified.region,
+        account: verified.account.clone(),
+        region: verified.region.clone(),
     };
-    let (code, status, message) = match source.topology(&reader, &scope, &query.stack).await {
-        Ok(model) => return Json(model).into_response(),
+    let (code, status, message) = match source.topology(&reader, &scope, stack).await {
+        Ok(model) => return Ok(model),
         Err(TopologyError::NotFound(m)) => ("ResourceNotFoundException", 404, m),
         Err(TopologyError::AccessDenied(m)) => ("AccessDeniedException", 403, m),
         Err(TopologyError::Unprocessable(m)) => ("InvalidRequest", 422, m),
     };
-    render(AwsError::new(code, message, status).render(AwsProtocol::RestJson))
+    Err(Box::new(render(
+        AwsError::new(code, message, status).render(AwsProtocol::RestJson),
+    )))
 }
 
 fn dashboard_error(message: &str, status: u16) -> Response {
     render(AwsError::new("InvalidRequest", message, status).render(AwsProtocol::RestJson))
+}
+
+fn authorize_usage(
+    state: &AppState,
+    verified: &DashboardAccount,
+    action: &str,
+) -> Result<(), Box<Response>> {
+    if state
+        .dispatcher
+        .authorize(crate::integration::authorization::AuthorizationRequest {
+            request_identity: crate::integration::RequestIdentity {
+                account_id: verified.account.clone(),
+                access_key_id: verified.access_key.clone(),
+                arn: None,
+            },
+            delegated_identity: None,
+            source_service: "dashboard".into(),
+            action: action.into(),
+            resource: "*".into(),
+            context: std::collections::BTreeMap::from([(
+                "aws:requestedregion".into(),
+                vec![verified.region.clone()],
+            )]),
+        })
+        .is_err()
+    {
+        return Err(Box::new(render(
+            AwsError::new(
+                "AccessDeniedException",
+                "not authorized to inspect activity",
+                403,
+            )
+            .render(AwsProtocol::RestJson),
+        )));
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "services")]
+#[derive(serde::Deserialize)]
+struct CostQuery {
+    #[serde(flatten)]
+    context: BrowseContext,
+    days: u16,
+    stack: Option<String>,
+}
+
+#[cfg(feature = "services")]
+async fn cost_handler(
+    State(state): State<AppState>,
+    incoming: http::HeaderMap,
+    Json(query): Json<CostQuery>,
+) -> Response {
+    if !local_dashboard_headers(&incoming) {
+        return dashboard_error("dashboard reads require the local origin", 403);
+    }
+    let Some(ledger) = &state.ledger else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let verified = match dashboard_account(&state, &query.context).await {
+        Ok(v) => v,
+        Err(e) => return *e,
+    };
+    for action in ["ce:GetCostAndUsage", "cloudtrail:LookupEvents"] {
+        if let Err(e) = authorize_usage(&state, &verified, action) {
+            return *e;
+        }
+    }
+    let model = if let Some(stack) = query.stack {
+        match stack_model(&state, &verified, &query.context, &stack).await {
+            Ok(v) => Some(v),
+            Err(e) => return *e,
+        }
+    } else {
+        None
+    };
+    match ledger
+        .report(verified.account, verified.region, query.days, model)
+        .await
+    {
+        Ok(data) => Json(data).into_response(),
+        Err(_) => dashboard_error(
+            "Cost report unavailable. Check the period or try fewer days.",
+            422,
+        ),
+    }
 }
 
 async fn activity_handler(
@@ -857,33 +1048,8 @@ async fn activity_handler(
         Ok(verified) => verified,
         Err(error) => return *error,
     };
-    if state
-        .dispatcher
-        .authorize(crate::integration::authorization::AuthorizationRequest {
-            request_identity: crate::integration::RequestIdentity {
-                account_id: verified.account.clone(),
-                access_key_id: verified.access_key,
-                arn: None,
-            },
-            delegated_identity: None,
-            source_service: "dashboard".into(),
-            action: "cloudtrail:LookupEvents".into(),
-            resource: "*".into(),
-            context: std::collections::BTreeMap::from([(
-                "aws:requestedregion".into(),
-                vec![verified.region.clone()],
-            )]),
-        })
-        .is_err()
-    {
-        return render(
-            AwsError::new(
-                "AccessDeniedException",
-                "not authorized to inspect activity",
-                403,
-            )
-            .render(AwsProtocol::RestJson),
-        );
+    if let Err(error) = authorize_usage(&state, &verified, "cloudtrail:LookupEvents") {
+        return *error;
     }
     Json(
         state
@@ -922,11 +1088,85 @@ async fn tls_domain_handler(
     if let Err(status) = crate::tls::normalize_http2_authority(&mut req) {
         return status.into_response();
     }
+    let dashboard_path = req.uri().path().starts_with("/_locallycloud")
+        || req.uri().path().starts_with("/_localstack");
+    let host = req.headers().get(http::header::HOST);
+    let host = match (req.version(), req.uri().authority(), host) {
+        (http::Version::HTTP_2, Some(authority), Some(host))
+            if !host
+                .as_bytes()
+                .eq_ignore_ascii_case(authority.as_str().as_bytes()) =>
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        (http::Version::HTTP_2, Some(authority), _) => authority.as_str(),
+        (_, _, Some(host)) => match host.to_str() {
+            Ok(host) => host,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        },
+        (_, _, None) => "",
+    };
+    let authority = match host.parse::<http::uri::Authority>() {
+        Ok(authority) => {
+            let raw = authority.as_str();
+            if raw.contains('@')
+                || (raw.contains(':') && !raw.ends_with(']') && authority.port_u16().is_none())
+            {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            Some(authority)
+        }
+        Err(_) if host.is_empty() => None,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    #[cfg(feature = "services")]
+    if let Some(host) = authority
+        .as_ref()
+        .map(|authority| authority.host().to_ascii_lowercase())
+    {
+        if let Some(origin) = locallycloud_amplify::public_origin(&host) {
+            let verified = req
+                .extensions()
+                .get::<ConnectInfo<crate::tls::ConnectionInfo>>()
+                .is_some_and(|info| {
+                    info.0.secure_transport
+                        && info
+                            .0
+                            .server_name
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&host))
+                });
+            if !verified {
+                return StatusCode::MISDIRECTED_REQUEST.into_response();
+            }
+            use locallycloud_amplify::PublicOrigin::{
+                Gen3Backend, Gen3Site, Gen3Upload, Site, Upload,
+            };
+            return match origin {
+                Upload | Site(_) => match state.amplify {
+                    Some(amplify) => amplify.serve_public(origin, req).await,
+                    None => StatusCode::NOT_FOUND.into_response(),
+                },
+                Gen3Upload | Gen3Site(_) | Gen3Backend(_) => match state.amplify_gen3 {
+                    Some(amplify) => amplify.serve_public(origin, req).await,
+                    None => StatusCode::NOT_FOUND.into_response(),
+                },
+            };
+        }
+    }
+    if dashboard_path
+        && authority.as_ref().is_some_and(|authority| {
+            locallycloud_core::endpoint::is_local_api_hostname(
+                &authority.host().to_ascii_lowercase(),
+            )
+        })
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let connection = req
         .extensions()
         .get::<ConnectInfo<crate::tls::ConnectionInfo>>();
-    if (req.uri().path().starts_with("/_locallycloud")
-        || req.uri().path().starts_with("/_localstack"))
+    if dashboard_path
         && !dashboard_origin_matches_transport(
             req.headers(),
             connection.is_some_and(|info| info.0.secure_transport),
@@ -941,12 +1181,6 @@ async fn tls_domain_handler(
     let Some(server_name) = server_name else {
         return next.run(req).await;
     };
-    let host = req
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let authority = host.parse::<http::uri::Authority>().ok();
     if !authority
         .as_ref()
         .is_some_and(|authority| authority.host().eq_ignore_ascii_case(server_name))
@@ -964,9 +1198,7 @@ async fn tls_domain_handler(
             return next.run(req).await;
         }
         // Endpoint subdomains serve AWS protocols without exposing dashboard capabilities.
-        if req.uri().path().starts_with("/_locallycloud")
-            || req.uri().path().starts_with("/_localstack")
-        {
+        if dashboard_path {
             return StatusCode::NOT_FOUND.into_response();
         }
         return dispatch_handler(State(state), req).await;
@@ -979,6 +1211,17 @@ async fn tls_domain_handler(
         .headers()
         .get(http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
+    if let Some(service) =
+        crate::router::extract_service_from_credential_scope(authorization, credential.as_deref())
+    {
+        if matches!(service.as_str(), "s3" | "events") && !dashboard_path {
+            if let Some(handler) = state.registry.native_handler(&service) {
+                if handler.global_endpoint_region(server_name).await.is_some() {
+                    return dispatch_handler(State(state), req).await;
+                }
+            }
+        }
+    }
     if crate::integration::claims_sigv4_identity(authorization, credential.as_deref())
         && crate::router::extract_service_from_credential_scope(
             authorization,
@@ -1115,7 +1358,11 @@ async fn dispatch_handler(State(state): State<AppState>, req: Request) -> Respon
 /// Resolve when an OS termination signal (SIGINT or, on unix, SIGTERM) is received.
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, signal = "SIGINT", "cannot listen for shutdown signal");
+            std::future::pending::<()>().await;
+        }
+        "SIGINT"
     };
 
     #[cfg(unix)]
@@ -1123,17 +1370,51 @@ async fn shutdown_signal() {
         use tokio::signal::unix::{signal, SignalKind};
         match signal(SignalKind::terminate()) {
             Ok(mut s) => {
-                s.recv().await;
+                if s.recv().await.is_none() {
+                    tracing::warn!(signal = "SIGTERM", "shutdown signal listener closed");
+                    std::future::pending::<()>().await;
+                }
+                "SIGTERM"
             }
-            Err(_) => std::future::pending::<()>().await,
+            Err(error) => {
+                tracing::warn!(%error, signal = "SIGTERM", "cannot listen for shutdown signal");
+                std::future::pending().await
+            }
         }
     };
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    let terminate = std::future::pending();
 
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
+    let signal = tokio::select! {
+        signal = ctrl_c => signal,
+        signal = terminate => signal,
+    };
+    tracing::info!(signal, "received OS termination signal");
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn reports_failed_shutdown_watcher_instead_of_success() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = LocallyCloudConfig::resolve(&|_| None).unwrap();
+        config.allow_http = true;
+        config.ui_enabled = false;
+        let server = LocallyCloudServer::new(config, Arc::new(ServiceRegistry::new()));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.run_on_listener(
+                listener,
+                async { panic!("simulated shutdown watcher failure") },
+                || {},
+            ),
+        )
+        .await
+        .expect("server should observe the watcher failure");
+        assert!(matches!(result, Err(ServerError::UnexpectedShutdown)));
     }
 }
 

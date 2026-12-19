@@ -6,7 +6,6 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use locallycloud_compute::runtime::{
@@ -23,10 +22,11 @@ use super::{Instance, PostgresRuntime};
 
 use crate::version::EngineVersion;
 const MEMORY_MB: u32 = 512;
+const MAX_PROXY_CONNECTIONS: usize = 128;
 
 #[derive(Clone)]
 pub(super) enum Runtime {
-    Host(PostgresRuntime),
+    Host(PostgresRuntime, crate::RdsRuntimeConfig),
     Oci(Arc<Engine>),
 }
 impl Runtime {
@@ -40,13 +40,13 @@ impl Runtime {
     }
     pub async fn quiesce(&self, directory: &Path) -> Result<(), String> {
         match self {
-            Self::Host(_) => Ok(()),
+            Self::Host(..) => Ok(()),
             Self::Oci(engine) => engine.recover(Some(directory)).await,
         }
     }
     pub async fn prepare(&self, requested: EngineVersion) -> Result<EngineVersion, String> {
         match self {
-            Self::Host(runtime) => {
+            Self::Host(runtime, _) => {
                 let actual: EngineVersion = runtime.version.parse()?;
                 check_version(requested, actual)?;
                 Ok(actual)
@@ -81,7 +81,7 @@ impl Command {
     }
     pub async fn output(self) -> Result<Output, String> {
         match self.runtime {
-            Runtime::Host(runtime) => {
+            Runtime::Host(runtime, config) => {
                 let binary = runtime
                     .tool(&self.tool)
                     .ok_or("unsupported PostgreSQL tool")?;
@@ -90,7 +90,7 @@ impl Command {
                 if let Some(password) = self.password {
                     command.env("PGPASSWORD", password);
                 }
-                tokio::time::timeout(Duration::from_secs(60), command.output())
+                tokio::time::timeout(config.command_timeout(), command.output())
                     .await
                     .map_err(|_| "PostgreSQL command timed out".to_owned())?
                     .map_err(|e| e.to_string())
@@ -115,6 +115,7 @@ struct Slot {
 }
 pub(super) struct Engine {
     root: PathBuf,
+    config: crate::RdsRuntimeConfig,
     root_lease: Arc<std::fs::File>,
     recovered: tokio::sync::OnceCell<()>,
     packs: Arc<RuntimePacks>,
@@ -122,19 +123,15 @@ pub(super) struct Engine {
     slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
 }
 impl Engine {
-    pub fn new(root: PathBuf, root_lease: Arc<std::fs::File>) -> Self {
-        let directory = std::env::var_os("LOCALLYCLOUD_RUNTIME_PACKS_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("LOCALLYCLOUD_WORK_DIR")
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| locallycloud_compute::private_dir::work_dir("lambda"))
-                    .join("runtime-packs")
-            });
+    pub fn new(
+        root: PathBuf,
+        root_lease: Arc<std::fs::File>,
+        directory: PathBuf,
+        config: crate::RdsRuntimeConfig,
+    ) -> Self {
         Self {
             root,
+            config,
             root_lease,
             recovered: tokio::sync::OnceCell::new(),
             packs: Arc::new(RuntimePacks::new(directory)),
@@ -507,10 +504,10 @@ impl Engine {
                 .start_task_isolated(&id, &spec)
                 .await
                 .map_err(|e| e.to_string())?;
-            tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::time::timeout(self.config.command_timeout(), async {
                 loop {
                     match runtime.task_state(&id).await.map_err(|e| e.to_string())? {
-                        TaskState::Running => tokio::time::sleep(Duration::from_millis(25)).await,
+                        TaskState::Running => tokio::time::sleep(self.config.poll_interval()).await,
                         TaskState::Completed => return Ok(true),
                         _ => return Ok(false),
                     }
@@ -531,7 +528,7 @@ impl Engine {
         password: Option<&str>,
     ) -> Result<Output, String> {
         match tool {
-            "psql" => Self::query(args, password).await.map(|s| output(0, s)),
+            "psql" => self.query(args, password).await.map(|s| output(0, s)),
             "initdb" => {
                 let directory = self.directory(required(args, "-D")?).await?;
                 let slot = self.slot(&directory)?;
@@ -625,9 +622,12 @@ impl Engine {
                             "-d".into(),
                             "postgres".into(),
                             "-c".into(),
-                            "SELECT pg_promote(true, 30)".into(),
+                            format!(
+                                "SELECT pg_promote(true, {})",
+                                self.config.startup_timeout_secs
+                            ),
                         ];
-                        Self::query(&query, None).await.map(|s| output(0, s))
+                        self.query(&query, None).await.map(|s| output(0, s))
                     }
                     _ => Err("unsupported PostgreSQL lifecycle operation".into()),
                 }
@@ -636,7 +636,7 @@ impl Engine {
             _ => Err("unsupported PostgreSQL OCI tool".into()),
         }
     }
-    async fn query(args: &[String], password: Option<&str>) -> Result<String, String> {
+    async fn query(&self, args: &[String], password: Option<&str>) -> Result<String, String> {
         let mut config = tokio_postgres::Config::new();
         config
             .host(required(args, "-h")?)
@@ -647,7 +647,7 @@ impl Engine {
             )
             .user(required(args, "-U")?)
             .dbname(required(args, "-d")?)
-            .connect_timeout(Duration::from_secs(5));
+            .connect_timeout(self.config.connect_timeout());
         if let Some(password) = password {
             config.password(password);
         }
@@ -657,7 +657,7 @@ impl Engine {
             .map_err(|e| format!("PostgreSQL connection failed: {e}"))?;
         let connection = tokio::spawn(connection);
         let result = tokio::time::timeout(
-            Duration::from_secs(60),
+            self.config.command_timeout(),
             client.simple_query(required(args, "-c")?),
         )
         .await
@@ -749,7 +749,7 @@ impl Engine {
         let mut lease = self.intent(&id, directory, image.clone()).await?;
         let result = async {
             runtime
-                .start_isolated_service(&id, &spec, instance.port, Duration::from_secs(30))
+                .start_isolated_service(&id, &spec, instance.port, self.config.startup_timeout())
                 .await
                 .map_err(|e| e.to_string())?;
             let mut config = tokio_postgres::Config::new();
@@ -758,7 +758,7 @@ impl Engine {
                 .port(instance.port)
                 .user(&instance.username)
                 .dbname("postgres");
-            tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::time::timeout(self.config.startup_timeout(), async {
                 loop {
                     match config.connect(NoTls).await {
                         Ok((client, connection)) => {
@@ -786,7 +786,7 @@ impl Engine {
                                         )
                                     }) =>
                         {
-                            tokio::time::sleep(Duration::from_millis(25)).await
+                            tokio::time::sleep(self.config.poll_interval()).await
                         }
                         Err(error) => return Err(format!("RDS SQL readiness failed: {error}")),
                     }
@@ -800,15 +800,16 @@ impl Engine {
             lease.finish().await?;
             return Err(error);
         }
+        let connect_timeout = self.config.connect_timeout();
         let forward_runtime = runtime.clone();
         let forward_id = id.clone();
         let port = instance.port;
         let proxy = tokio::spawn(async move {
-            let admission = Arc::new(Semaphore::new(128));
+            let admission = Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS));
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
-                    accepted=listener.accept()=>match accepted{Ok((mut client,_))=>{let Ok(permit)=admission.clone().try_acquire_owned() else {continue;};let runtime=forward_runtime.clone();let id=forward_id.clone();connections.spawn(async move{let _permit=permit;if let Ok(mut backend)=runtime.connect_isolated_tcp(&id,port,Duration::from_secs(5)).await{let _=tokio::io::copy_bidirectional(&mut client,&mut backend).await;}});},Err(_)=>break},
+                    accepted=listener.accept()=>match accepted{Ok((mut client,_))=>{let Ok(permit)=admission.clone().try_acquire_owned() else {continue;};let runtime=forward_runtime.clone();let id=forward_id.clone();connections.spawn(async move{let _permit=permit;if let Ok(mut backend)=runtime.connect_isolated_tcp(&id,port,connect_timeout).await{let _=tokio::io::copy_bidirectional(&mut client,&mut backend).await;}});},Err(_)=>break},
                     _=connections.join_next(),if !connections.is_empty()=>{}
                 }
             }
@@ -846,9 +847,9 @@ impl Engine {
             .interrupt_task(&id)
             .await
             .map_err(|e| e.to_string())?;
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(self.config.shutdown_timeout(), async {
             while runtime.task_state(&id).await.map_err(|e| e.to_string())? == TaskState::Running {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(self.config.poll_interval()).await;
             }
             Ok::<_, String>(())
         })

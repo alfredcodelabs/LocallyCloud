@@ -60,13 +60,19 @@ impl KmsPersistence {
              CREATE TABLE IF NOT EXISTS kms_aliases (account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, target TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, PRIMARY KEY(account,region,name));
              CREATE TABLE IF NOT EXISTS kms_defaults (account TEXT NOT NULL, region TEXT NOT NULL, service TEXT NOT NULL, key_id TEXT NOT NULL, PRIMARY KEY(account,region,service));"
         ).map_err(|_| KmsError::Internal)?;
+        conn.execute_batch(crate::grants::SCHEMA)
+            .map_err(|_| KmsError::Internal)?;
         migrate_aliases(&mut conn)?;
         // Decrypt all existing keys at startup so a wrong master key fails before requests are served.
         store.load_keys()?;
         Ok(store)
     }
 
-    fn connection(&self) -> Result<Connection, KmsError> {
+    pub(crate) fn grant_cipher(&self) -> locallycloud_state::StateCipher {
+        locallycloud_state::StateCipher::with_key(self.master.expose())
+    }
+
+    pub(crate) fn connection(&self) -> Result<Connection, KmsError> {
         self.db.connection().map_err(|_| KmsError::Internal)
     }
 

@@ -73,20 +73,6 @@ fn leaf_identity(names: Vec<String>, ca: &CaMaterial) -> io::Result<TlsIdentity>
     Ok(identity)
 }
 
-fn valid_region(region: &str) -> bool {
-    region.len() <= 32
-        && region.rsplit_once('-').is_some_and(|(area, number)| {
-            (1..=2).contains(&number.len())
-                && !number.starts_with('0')
-                && number.bytes().all(|byte| byte.is_ascii_digit())
-                && (2..=4).contains(&area.split('-').count())
-                && area.split('-').all(|label| {
-                    (1..=12).contains(&label.len())
-                        && label.bytes().all(|byte| byte.is_ascii_lowercase())
-                })
-        })
-}
-
 fn valid_label(label: &str) -> bool {
     (1..=63).contains(&label.len())
         && !label.starts_with('-')
@@ -102,7 +88,9 @@ impl TlsIdentityResolver for ExecuteApiTls {
         let server_name = server_name.to_ascii_lowercase();
         let ordinary = format!(".execute-api.{}.amazonaws.com", self.region);
         let endpoint = format!(".execute-api.{}.vpce.amazonaws.com", self.region);
+        let local = format!(".execute-api.{}.amazonaws.localhost", self.region);
         let allowed = server_name.strip_suffix(&ordinary).is_some_and(valid_label)
+            || server_name.strip_suffix(&local).is_some_and(valid_label)
             || server_name
                 .strip_suffix(&endpoint)
                 .is_some_and(|label| label.starts_with("vpce-") && valid_label(label));
@@ -162,7 +150,12 @@ impl GuestCallbackTls {
             params: ca_params,
             private_key: Zeroizing::new(ca_private_key.secret_der().to_vec()),
         });
-        let mut names = vec!["localhost".into(), "127.0.0.1".into(), hostname.clone()];
+        let mut names = vec![
+            "localhost".into(),
+            "127.0.0.1".into(),
+            "*.execute-api.localhost".into(),
+            hostname.clone(),
+        ];
         if hostname.parse::<std::net::IpAddr>().is_err() {
             names.extend([format!("*.{hostname}"), format!("sync-{hostname}")]);
         }
@@ -182,7 +175,7 @@ impl GuestCallbackTls {
         &self,
         region: &str,
     ) -> io::Result<Arc<dyn TlsIdentityResolver>> {
-        if !valid_region(region) {
+        if !crate::endpoint::valid_api_region(region) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid execute-api TLS region",
@@ -222,6 +215,7 @@ impl GuestCallbackTls {
                         vec![
                             format!("*.execute-api.{region}.amazonaws.com"),
                             format!("*.execute-api.{region}.vpce.amazonaws.com"),
+                            format!("*.execute-api.{region}.amazonaws.localhost"),
                         ],
                         &ca,
                     )?;
@@ -299,7 +293,17 @@ impl GuestCallbackTls {
 #[async_trait::async_trait]
 impl TlsIdentityResolver for GuestCallbackTls {
     async fn resolve(&self, server_name: &str) -> Option<TlsIdentity> {
+        let normalized = server_name.to_ascii_lowercase();
+        if let Some(region) = crate::endpoint::local_api_region(&normalized) {
+            return self
+                .for_execute_api_region(region)
+                .await
+                .ok()?
+                .resolve(&normalized)
+                .await;
+        }
         (super::endpoint_hostname_matches(server_name, &self.hostname)
+            || crate::endpoint::is_local_api_hostname(&server_name.to_ascii_lowercase())
             || matches!(server_name, "localhost" | "127.0.0.1"))
         .then(|| TlsIdentity {
             certificate_der: self.identity.certificate_der.clone(),
@@ -319,14 +323,22 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_wildcard_and_prefix_require_its_guest_ca() {
+        for hostname in ["aws.localhost", "localhost"] {
+            assert_endpoint_identity(hostname).await;
+        }
+    }
+
+    async fn assert_endpoint_identity(hostname: &str) {
         let tls = Arc::new(
-            GuestCallbackTls::for_hostname("aws.localhost".into())
+            GuestCallbackTls::for_hostname(hostname.into())
                 .await
                 .unwrap(),
         );
         assert!(tls.resolve("s3.amazonaws.com").await.is_none());
-        assert!(tls.resolve("aws.localhost").await.is_some());
-        assert!(tls.resolve("bucket.aws.localhost").await.is_some());
+        assert!(tls.resolve("api123.execute-api.localhost").await.is_some());
+        assert!(tls.resolve("a.b.execute-api.localhost").await.is_none());
+        assert!(tls.resolve(hostname).await.is_some());
+        assert!(tls.resolve(&format!("bucket.{hostname}")).await.is_some());
         assert!(tls.resolve("nested.bucket.aws.localhost").await.is_none());
         assert!(!tls.ca_pem().contains("PRIVATE KEY"));
         // DER OID 2.5.29.35 identifies the issuer key for strict X.509 clients.
@@ -346,15 +358,20 @@ mod tests {
         let trusted = reqwest::Client::builder()
             .no_proxy()
             .resolve(
-                "aws.localhost",
+                "api123.execute-api.us-east-1.amazonaws.localhost",
                 (std::net::Ipv4Addr::LOCALHOST, port).into(),
             )
             .resolve(
-                "bucket.aws.localhost",
+                "api123.execute-api.localhost",
+                (std::net::Ipv4Addr::LOCALHOST, port).into(),
+            )
+            .resolve(hostname, (std::net::Ipv4Addr::LOCALHOST, port).into())
+            .resolve(
+                &format!("bucket.{hostname}"),
                 (std::net::Ipv4Addr::LOCALHOST, port).into(),
             )
             .resolve(
-                "sync-aws.localhost",
+                &format!("sync-{hostname}"),
                 (std::net::Ipv4Addr::LOCALHOST, port).into(),
             )
             .resolve(
@@ -365,10 +382,10 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let url = format!("https://aws.localhost:{port}/");
+        let url = format!("https://{hostname}:{port}/");
         assert_eq!(
             trusted
-                .get(format!("https://sync-aws.localhost:{port}/"))
+                .get(format!("https://sync-{hostname}:{port}/"))
                 .send()
                 .await
                 .unwrap()
@@ -386,9 +403,32 @@ mod tests {
                 .unwrap(),
             "callback"
         );
+        // TLS wildcards require at least two suffix labels; *.localhost is not valid.
+        if hostname.contains('.') {
+            assert_eq!(
+                trusted
+                    .get(format!("https://bucket.{hostname}:{port}/"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+        }
         assert_eq!(
             trusted
-                .get(format!("https://bucket.aws.localhost:{port}/"))
+                .get(format!("https://api123.execute-api.localhost:{port}/"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            trusted
+                .get(format!(
+                    "https://api123.execute-api.us-east-1.amazonaws.localhost:{port}/"
+                ))
                 .send()
                 .await
                 .unwrap()
@@ -447,6 +487,7 @@ mod execute_api_tests {
             "abc123-vpce-123.execute-api.us-east-1.amazonaws.com",
             "vpce-123-abc.execute-api.us-east-1.vpce.amazonaws.com",
             "ABC123.EXECUTE-API.US-EAST-1.AMAZONAWS.COM",
+            "abc123.execute-api.us-east-1.amazonaws.localhost",
         ] {
             assert!(resolver.resolve(name).await.is_some(), "{name}");
         }
@@ -456,6 +497,7 @@ mod execute_api_tests {
             "aws.localhost",
             "s3.amazonaws.com",
             "abc.execute-api.us-west-2.amazonaws.com",
+            "abc.execute-api.us-west-2.amazonaws.localhost",
             "nested.abc.execute-api.us-east-1.amazonaws.com",
             "execute-api.us-east-1.amazonaws.com",
             "abc.execute-api.us-east-1.vpce.amazonaws.com",
@@ -503,17 +545,19 @@ mod execute_api_tests {
         });
         let api = "abc123.execute-api.us-east-1.amazonaws.com";
         let vpce = "vpce-123-abc.execute-api.us-east-1.vpce.amazonaws.com";
+        let local = "abc123.execute-api.us-east-1.amazonaws.localhost";
         let outside = "abc.execute-api.us-west-2.amazonaws.com";
         let client = reqwest::Client::builder()
             .no_proxy()
             .add_root_certificate(reqwest::Certificate::from_pem(tls.ca_pem().as_bytes()).unwrap())
             .resolve(api, address)
             .resolve(vpce, address)
+            .resolve(local, address)
             .resolve(outside, address)
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        for name in [api, vpce] {
+        for name in [api, vpce, local] {
             let response = client
                 .get(format!("https://{name}:{}/", address.port()))
                 .header("x-locallycloud-verified-secure-transport", "false")

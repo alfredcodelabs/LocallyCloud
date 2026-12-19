@@ -219,7 +219,49 @@ function designCommand(model, input, origin) {
   next.threats.forEach(t => { if (affected.has(t.target)) { t.needsReview = true; } });
   return next;
 }
-const commands = new Map([['answer', answerCommand], ['add-node', designCommand], ['add-flow', designCommand]]);
+/** Documented crossings are review context, never proof of controls or observed traffic. */
+export function boundary(value) {
+  const keys = ['stage', 'crossing', 'actor', 'data', 'control', 'owner', 'source'];
+  object(value, [...keys, 'flowIds', 'context']);
+  const fields = Object.fromEntries(keys.map(k => [k, string(value[k], 512, true)]));
+  if (value.context !== undefined) { fields.context = string(value.context, 1024); }
+  if (!Array.isArray(value.flowIds) || value.flowIds.length > 64) { fail('Invalid boundary flows'); }
+  return { ...fields, flowIds: [...new Set(value.flowIds.map(id => string(id, 256, true)))] };
+}
+
+function boundaryCommand(model, input) {
+  object(input, ['type', 'views']);
+  if (!Array.isArray(input.views) || !input.views.length || model.views.length + input.views.length > 32) {
+    fail('Invalid boundary view count');
+  }
+  const ids = new Set(model.views.map(v => v.id));
+  const nodes = new Set(model.nodes.map(n => n.id));
+  const flows = new Map(model.edges.filter(e => e.kind !== 'dependency').map(e => [e.id, e]));
+  const views = input.views.map(v => {
+    object(v, ['id', 'name', 'nodeIds', 'boundary']);
+    const id = string(v.id, 64, true), name = string(v.name, 160, true);
+    if (ids.has(id) || !Array.isArray(v.nodeIds) || !v.nodeIds.length || v.nodeIds.length > 512) {
+      fail('Duplicate boundary or invalid resource selection');
+    }
+    ids.add(id);
+    const members = new Set(v.nodeIds);
+    for (const key of members) {
+      if (!nodes.has(key)) { fail('Unknown boundary resource'); }
+    }
+    const context = boundary(v.boundary);
+    for (const key of context.flowIds) {
+      const flow = flows.get(key);
+      if (!flow || !members.has(flow.from) || !members.has(flow.to)) { fail('Invalid boundary flow'); }
+    }
+    const nodeIds = [...members];
+    const layout = nodeIds.map((key, i) => ({ id: key, x: 50 + (i % 4) * 255, y: 70 + Math.floor(i / 4) * 165 }));
+    return { id, name, nodeIds, layout, boundary: context };
+  });
+  const next = invalidate(model, new Set());
+  next.views.push(...views);
+  return next;
+}
+const commands = new Map([['add-boundaries', boundaryCommand], ['answer', answerCommand], ['add-node', designCommand], ['add-flow', designCommand]]);
 export function command(model, input, origin = 'human') {
   if (!input || !commands.has(input.type) || !['human', 'agent-reviewed'].includes(origin)) { fail('Unsupported review command or authority'); }
   return commands.get(input.type)(model, input, origin);

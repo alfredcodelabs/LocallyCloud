@@ -9,6 +9,9 @@ use serde::Deserialize;
 pub struct EventBridgeConfig {
     pub retry_time_scale: f64,
     pub pending_retry_poll_interval_ms: u64,
+    pub pending_delivery_retry_interval_ms: u64,
+    pub pipe_source_poll_interval_ms: u64,
+    pub pipe_batch_poll_interval_ms: u64,
     pub http_connect_timeout_secs: u64,
     pub http_request_timeout_secs: u64,
     pub http_response_body_limit_bytes: usize,
@@ -22,6 +25,9 @@ impl Default for EventBridgeConfig {
         Self {
             retry_time_scale: 1.0,
             pending_retry_poll_interval_ms: 25,
+            pending_delivery_retry_interval_ms: 1000,
+            pipe_source_poll_interval_ms: 250,
+            pipe_batch_poll_interval_ms: 100,
             http_connect_timeout_secs: 5,
             http_request_timeout_secs: 30,
             http_response_body_limit_bytes: 10 * 1024 * 1024,
@@ -47,6 +53,21 @@ impl EventBridgeConfig {
         locallycloud_core::egress::validate_local_origins(&self.http_local_origins)
             .map_err(|error| format!("eventbridge.http_local_origins: {error}"))?;
         for (name, value, maximum) in [
+            (
+                "pending_delivery_retry_interval_ms",
+                self.pending_delivery_retry_interval_ms,
+                60000,
+            ),
+            (
+                "pipe_source_poll_interval_ms",
+                self.pipe_source_poll_interval_ms,
+                10000,
+            ),
+            (
+                "pipe_batch_poll_interval_ms",
+                self.pipe_batch_poll_interval_ms,
+                10000,
+            ),
             (
                 "http_client_cache_capacity",
                 self.http_client_cache_capacity as u64,
@@ -84,6 +105,18 @@ impl EventBridgeConfig {
             )?;
         }
         for (name, target) in [
+            (
+                "LOCALLYCLOUD_EVENTBRIDGE_PENDING_DELIVERY_RETRY_INTERVAL_MS",
+                &mut self.pending_delivery_retry_interval_ms,
+            ),
+            (
+                "LOCALLYCLOUD_EVENTBRIDGE_PIPE_SOURCE_POLL_INTERVAL_MS",
+                &mut self.pipe_source_poll_interval_ms,
+            ),
+            (
+                "LOCALLYCLOUD_EVENTBRIDGE_PIPE_BATCH_POLL_INTERVAL_MS",
+                &mut self.pipe_batch_poll_interval_ms,
+            ),
             (
                 "LOCALLYCLOUD_EVENTBRIDGE_PENDING_RETRY_POLL_INTERVAL_MS",
                 &mut self.pending_retry_poll_interval_ms,
@@ -128,6 +161,16 @@ impl EventBridgeConfig {
         Ok(self)
     }
 
+    pub(crate) fn pending_delivery_retry_interval(&self) -> Duration {
+        Duration::from_millis(self.pending_delivery_retry_interval_ms)
+    }
+    pub(crate) fn pipe_source_poll_interval(&self) -> Duration {
+        Duration::from_millis(self.pipe_source_poll_interval_ms)
+    }
+    pub(crate) fn pipe_batch_poll_interval(&self) -> Duration {
+        Duration::from_millis(self.pipe_batch_poll_interval_ms)
+    }
+
     pub fn retry_second(&self) -> Duration {
         Duration::from_secs_f64(self.retry_time_scale)
     }
@@ -135,6 +178,48 @@ impl EventBridgeConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_worker_intervals_are_resolved_and_bounded() {
+        let file: EventBridgeConfig = serde_json::from_str(
+            r#"{"pipe_batch_poll_interval_ms":75,"pending_delivery_retry_interval_ms":900}"#,
+        )
+        .unwrap();
+        let config = file
+            .resolve_with(&|key| {
+                (key == "LOCALLYCLOUD_EVENTBRIDGE_PIPE_SOURCE_POLL_INTERVAL_MS")
+                    .then(|| "50".into())
+            })
+            .unwrap();
+        assert_eq!(
+            config.pipe_source_poll_interval(),
+            Duration::from_millis(50)
+        );
+        assert_eq!(config.pipe_batch_poll_interval(), Duration::from_millis(75));
+        assert_eq!(
+            config.pending_delivery_retry_interval(),
+            Duration::from_millis(900)
+        );
+        for field in [
+            "pipe_source_poll_interval_ms",
+            "pipe_batch_poll_interval_ms",
+            "pending_delivery_retry_interval_ms",
+        ] {
+            for value in [0, 60001] {
+                let document = serde_json::json!({field: value});
+                assert!(serde_json::from_value::<EventBridgeConfig>(document)
+                    .unwrap()
+                    .validate()
+                    .is_err());
+            }
+        }
+        assert!(EventBridgeConfig::default()
+            .resolve_with(
+                &|key| (key == "LOCALLYCLOUD_EVENTBRIDGE_PIPE_SOURCE_POLL_INTERVAL_MS")
+                    .then(|| "invalid".into())
+            )
+            .is_err());
+    }
+
     use super::*;
     use std::os::unix::ffi::OsStringExt;
 

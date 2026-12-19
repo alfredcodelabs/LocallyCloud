@@ -24,7 +24,9 @@ const PREFIX: &str = "AWSWAF_20190729.";
 const MAX_BODY: usize = 256 * 1024;
 const MAX_RESOURCES: usize = 1000;
 const MAX_RULES: usize = 100;
+const MAX_LIST_RESULTS: u64 = 100;
 const MAX_ADDRESSES: usize = 10_000;
+const MAX_BYTE_MATCH_SEARCH_BYTES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WafDecision {
@@ -178,21 +180,19 @@ pub struct WafHandler {
 
 impl WafHandler {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Arc::new(Mutex::new(State::default())),
-            published: Arc::default(),
-            persistence: None,
-            stage_resolver: None,
-            registry: Weak::new(),
-        })
+        Self::in_memory(None)
     }
 
     pub fn new_with_stage_resolver(resolver: Arc<dyn StageResolver>) -> Arc<Self> {
+        Self::in_memory(Some(resolver))
+    }
+
+    fn in_memory(stage_resolver: Option<Arc<dyn StageResolver>>) -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(Mutex::new(State::default())),
             published: Arc::default(),
             persistence: None,
-            stage_resolver: Some(resolver),
+            stage_resolver,
             registry: Weak::new(),
         })
     }
@@ -846,16 +846,16 @@ impl NativeHandler for WafHandler {
         let Some(resource) = authorization_resource(operation, &request, body) else {
             return WafError::unsupported().render(&request.request_id);
         };
-        if locallycloud_core::integration::authorization::authorize_native_read(
-            &self.registry,
-            &request,
-            "wafv2",
-            &format!("wafv2:{operation}"),
-            &resource,
-        )
-        .is_err()
+        if let Err(refusal) =
+            locallycloud_core::integration::authorization::authorize_native_read_explained(
+                &self.registry,
+                &request,
+                "wafv2",
+                &format!("wafv2:{operation}"),
+                &resource,
+            )
         {
-            return WafError::access_denied().render(&request.request_id);
+            return WafError::from(refusal).render(&request.request_id);
         }
         let handler = self.clone();
         let operation = operation.to_owned();
@@ -1105,12 +1105,12 @@ fn parse_rules(value: Option<&Value>) -> Result<Vec<Rule>, WafError> {
                 "VisibilityConfig",
             ],
         )?;
-        let name = name(rule)?.to_string();
+        let name = name(rule)?;
         let priority = rule
             .get("Priority")
             .and_then(Value::as_u64)
             .ok_or_else(WafError::invalid)?;
-        if !names.insert(name.clone()) || !priorities.insert(priority) {
+        if !names.insert(name) || !priorities.insert(priority) {
             return Err(WafError::invalid());
         }
         let action = action(rule.get("Action"))?;
@@ -1153,7 +1153,7 @@ fn parse_statement(value: Option<&Value>) -> Result<Statement, WafError> {
         let search = base64::engine::general_purpose::STANDARD
             .decode(search)
             .map_err(|_| WafError::invalid())?;
-        if search.is_empty() || search.len() > 200 {
+        if search.is_empty() || search.len() > MAX_BYTE_MATCH_SEARCH_BYTES {
             return Err(WafError::invalid());
         }
         let field = spec
@@ -1188,7 +1188,11 @@ fn parse_statement(value: Option<&Value>) -> Result<Statement, WafError> {
             .get("TextTransformations")
             .and_then(Value::as_array)
             .ok_or_else(WafError::invalid)?;
-        if transforms.len() != 1 || transforms[0] != json!({"Priority":0,"Type":"NONE"}) {
+        if !matches!(transforms.as_slice(), [transform] if
+            transform.as_object().is_some_and(|fields| fields.len() == 2)
+            && transform.get("Priority").and_then(Value::as_u64) == Some(0)
+            && transform.get("Type").and_then(Value::as_str) == Some("NONE"))
+        {
             return Err(WafError::unsupported());
         }
         let position = match string(spec, "PositionalConstraint")? {
@@ -1278,10 +1282,10 @@ fn stage_arn(req: &ServiceRequest, arn: &str) -> Result<(), WafError> {
 }
 fn list_limit(body: &Map<String, Value>) -> Result<usize, WafError> {
     match body.get("Limit") {
-        None => Ok(100),
+        None => Ok(MAX_LIST_RESULTS as usize),
         Some(value) => value
             .as_u64()
-            .filter(|limit| (1..=100).contains(limit))
+            .filter(|limit| (1..=MAX_LIST_RESULTS).contains(limit))
             .map(|limit| limit as usize)
             .ok_or_else(WafError::invalid),
     }
@@ -1289,14 +1293,29 @@ fn list_limit(body: &Map<String, Value>) -> Result<usize, WafError> {
 #[derive(Debug)]
 struct WafError {
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
     status: u16,
+}
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "Not authorized for this WAFV2 operation";
+/// WAFV2 reports AccessDeniedException with HTTP 400.
+const ACCESS_DENIED_STATUS: u16 = 400;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<locallycloud_core::integration::authorization::Refusal> for WafError {
+    fn from(refusal: locallycloud_core::integration::authorization::Refusal) -> Self {
+        Self {
+            code: ACCESS_DENIED,
+            message: refusal.message_or(UNEXPLAINED_DENIAL).into(),
+            status: ACCESS_DENIED_STATUS,
+        }
+    }
 }
 impl WafError {
     fn new(code: &'static str, message: &'static str, status: u16) -> Self {
         Self {
             code,
-            message,
+            message: message.into(),
             status,
         }
     }
@@ -1346,13 +1365,6 @@ impl WafError {
     }
     fn internal() -> Self {
         Self::new("WAFInternalErrorException", "WAF state is unavailable", 500)
-    }
-    fn access_denied() -> Self {
-        Self::new(
-            "AccessDeniedException",
-            "Not authorized for this WAFV2 operation",
-            400,
-        )
     }
     fn render(self, request_id: &str) -> Response {
         AwsError::new(self.code, self.message, self.status)

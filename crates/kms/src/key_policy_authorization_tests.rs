@@ -129,6 +129,101 @@ fn key_policy(principal: &str, actions: Value) -> Value {
 }
 
 #[tokio::test]
+async fn decrypt_grant_is_bound_to_context_and_immutable_principal() {
+    let fixture = Fixture::new(EnforcementMode::Strict);
+    let (status, created) = fixture.call(ACCESS_KEY, "CreateKey", json!({})).await;
+    assert_eq!(status, 200, "{created}");
+    let key = &created["KeyMetadata"]["Arn"];
+    let table_context =
+        json!({"aws:dynamodb:tableName":"orders","aws:dynamodb:subscriberId":ACCOUNT});
+    let (_, encrypted) = fixture
+        .call(
+            ACCESS_KEY,
+            "Encrypt",
+            json!({
+                "KeyId":key,"Plaintext":"dGVzdA==","EncryptionContext":table_context
+            }),
+        )
+        .await;
+    let (_, other) = fixture.call(ACCESS_KEY, "Encrypt", json!({
+        "KeyId":key,"Plaintext":"dGVzdA==","EncryptionContext":{"aws:dynamodb:tableName":"other"}
+    })).await;
+    let grant_request = json!({
+        "KeyId":key, "GranteePrincipal":format!("arn:aws:iam::{ACCOUNT}:user/{USER}"),
+        "Operations":["Decrypt"], "Name":"orders-replication",
+        "Constraints":{"EncryptionContextEquals":table_context}
+    });
+    let (status, grant) = fixture
+        .call(ACCESS_KEY, "CreateGrant", grant_request.clone())
+        .await;
+    assert_eq!(status, 200, "{grant}");
+    let (status, retry) = fixture.call(ACCESS_KEY, "CreateGrant", grant_request).await;
+    assert_eq!(status, 200);
+    assert_eq!(grant["GrantId"], retry["GrantId"]);
+    assert_ne!(grant["GrantToken"], retry["GrantToken"]);
+    fixture
+        .store
+        .update_user(ACCOUNT, USER, |user| user.inline_policies.clear());
+
+    let mut decrypt = json!({
+        "CiphertextBlob":encrypted["CiphertextBlob"],
+        "EncryptionContext":table_context, "GrantTokens":[grant["GrantToken"]]
+    });
+    let (status, result) = fixture.call(ACCESS_KEY, "Decrypt", decrypt.clone()).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["Plaintext"], "dGVzdA==");
+    assert_eq!(fixture.call(ACCESS_KEY, "Decrypt", json!({
+        "CiphertextBlob":other["CiphertextBlob"],"EncryptionContext":{"aws:dynamodb:tableName":"other"}
+    })).await.0, 400);
+
+    fixture.store.update_user(ACCOUNT, USER, |user| {
+        user.inline_policies.insert(
+            "deny".into(),
+            json!({
+                "Statement":{"Effect":"Deny","Action":"kms:Decrypt","Resource":key}
+            })
+            .to_string(),
+        );
+    });
+    assert_eq!(
+        fixture.call(ACCESS_KEY, "Decrypt", decrypt.clone()).await.0,
+        400
+    );
+    fixture.store.update_user(ACCOUNT, USER, |user| {
+        user.inline_policies.clear();
+        user.user_id = "AIDAREPLACEMENT".into();
+    });
+    assert_eq!(
+        fixture.call(ACCESS_KEY, "Decrypt", decrypt.clone()).await.0,
+        400
+    );
+
+    fixture.store.update_user(ACCOUNT, USER, |user| {
+        user.user_id = "AIDAPOLICYADMIN".into();
+        user.inline_policies.insert(
+            "revoke".into(),
+            json!({
+                "Statement":{"Effect":"Allow","Action":"kms:RevokeGrant","Resource":key}
+            })
+            .to_string(),
+        );
+    });
+    assert_eq!(
+        fixture
+            .call(
+                ACCESS_KEY,
+                "RevokeGrant",
+                json!({"KeyId":key,"GrantId":grant["GrantId"]})
+            )
+            .await
+            .0,
+        200
+    );
+    decrypt.as_object_mut().unwrap().remove("GrantTokens");
+    assert_eq!(fixture.call(ACCESS_KEY, "Decrypt", decrypt).await.0, 400);
+}
+
+#[tokio::test]
 async fn account_policy_delegates_key_administration_to_the_actual_iam_caller() {
     for mode in [EnforcementMode::Strict, EnforcementMode::Permissive] {
         let fixture = Fixture::new(mode);

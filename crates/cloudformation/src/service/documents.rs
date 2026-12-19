@@ -154,8 +154,7 @@ impl CfnHandler {
                 document_size(url.as_bytes(), DOCUMENT_URL_BYTES, url_key)?;
                 let (bucket, key) = parse_s3_url(url)
                     .ok_or_else(|| CfnError::Validation(format!("Unsupported {url_key}")))?;
-                let mut headers = http::HeaderMap::new();
-                headers.insert("host", http::HeaderValue::from_static("localhost:4566"));
+                let mut headers = crate::provision::path_host();
                 headers.insert(
                     "range",
                     http::HeaderValue::from_str(&format!("bytes=0-{url_limit}"))

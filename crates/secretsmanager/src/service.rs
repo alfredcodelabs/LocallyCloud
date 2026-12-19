@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use locallycloud_state::StateDb;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -30,21 +32,18 @@ use crate::model::{
     RotationStep, Scope, SecretRecord, SecretVersion, SensitiveBytes, ValueKind, VersionOperation,
 };
 use crate::protocol::{
-    self, CreateSecretRequest, DeleteSecretRequest, GetSecretValueRequest,
-    ListSecretVersionIdsRequest, ListSecretsRequest, PutResourcePolicyRequest,
-    PutSecretValueRequest, RotateSecretRequest, SecretIdRequest, Tag, TagResourceRequest,
-    UntagResourceRequest, UpdateSecretRequest, UpdateSecretVersionStageRequest,
+    self, BatchGetSecretValueRequest, CreateSecretRequest, DeleteSecretRequest,
+    GetSecretValueRequest, ListSecretVersionIdsRequest, ListSecretsRequest,
+    PutResourcePolicyRequest, PutSecretValueRequest, RotateSecretRequest, SecretIdRequest, Tag,
+    TagResourceRequest, UntagResourceRequest, UpdateSecretRequest, UpdateSecretVersionStageRequest,
 };
 use crate::store::SecretStore;
 
 const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_SECRET_BYTES: usize = 65_536;
-#[cfg(not(test))]
-const KMS_WAIT_LIMIT: Duration = Duration::from_secs(2);
-#[cfg(test)]
-const KMS_WAIT_LIMIT: Duration = Duration::from_millis(100);
 
 pub(crate) struct SecretsManagerHandler {
+    config: crate::SecretsManagerConfig,
     registry: Weak<ServiceRegistry>,
     store: Arc<SecretStore>,
     persistence_failed: AtomicBool,
@@ -53,6 +52,7 @@ pub(crate) struct SecretsManagerHandler {
 impl SecretsManagerHandler {
     pub(crate) fn new(registry: Weak<ServiceRegistry>) -> Self {
         Self {
+            config: crate::SecretsManagerConfig::default(),
             registry,
             persistence_failed: AtomicBool::new(false),
             store: Arc::new(SecretStore::new()),
@@ -64,10 +64,16 @@ impl SecretsManagerHandler {
         state: Arc<StateDb>,
     ) -> Result<Self, SecretsError> {
         Ok(Self {
+            config: crate::SecretsManagerConfig::default(),
             registry,
             persistence_failed: AtomicBool::new(false),
             store: Arc::new(SecretStore::with_state(state)?),
         })
+    }
+
+    pub(crate) fn with_config(mut self, config: crate::SecretsManagerConfig) -> Self {
+        self.config = config;
+        self
     }
 
     async fn process(&self, request: &ServiceRequest) -> Result<Vec<u8>, SecretsError> {
@@ -81,71 +87,120 @@ impl SecretsManagerHandler {
         if request.body.len() > protocol::MAX_REQUEST_BODY {
             return Err(SecretsError::InvalidParameter);
         }
-        let operation = protocol::operation(&request.headers)?;
-        let scope = Scope::new(&request.account_id, &request.region);
+        let operation = protocol::parsed_operation(&request.headers)?;
+        let scope = Self::resource_scope(request, operation)?;
         match operation {
-            "CreateSecret" => {
+            protocol::Operation::CreateSecret => {
                 self.create_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "PutSecretValue" => {
+            protocol::Operation::PutSecretValue => {
                 self.put_secret_value(decode(&request.body)?, &scope, request)
                     .await
             }
-            "GetSecretValue" => {
+            protocol::Operation::GetSecretValue => {
                 self.get_secret_value(decode(&request.body)?, &scope, request)
                     .await
             }
-            "UpdateSecret" => {
+            protocol::Operation::BatchGetSecretValue => {
+                self.batch_get_secret_value(decode(&request.body)?, &scope, request)
+                    .await
+            }
+            protocol::Operation::UpdateSecret => {
                 self.update_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "UpdateSecretVersionStage" => {
+            protocol::Operation::UpdateSecretVersionStage => {
                 self.update_secret_version_stage(decode(&request.body)?, &scope, request)
                     .await
             }
-            "ListSecretVersionIds" => {
+            protocol::Operation::ListSecretVersionIds => {
                 self.list_secret_version_ids(decode(&request.body)?, &scope, request)
             }
-            "DeleteSecret" => {
+            protocol::Operation::DeleteSecret => {
                 self.delete_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "RestoreSecret" => {
+            protocol::Operation::RestoreSecret => {
                 self.restore_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "DescribeSecret" => self.describe_secret(decode(&request.body)?, &scope, request),
-            "ListSecrets" => self.list_secrets(decode(&request.body)?, &scope, request),
-            "TagResource" => {
+            protocol::Operation::DescribeSecret => {
+                self.describe_secret(decode(&request.body)?, &scope, request)
+            }
+            protocol::Operation::ListSecrets => {
+                self.list_secrets(decode(&request.body)?, &scope, request)
+            }
+            protocol::Operation::TagResource => {
                 self.tag_resource(decode(&request.body)?, &scope, request)
                     .await
             }
-            "UntagResource" => {
+            protocol::Operation::UntagResource => {
                 self.untag_resource(decode(&request.body)?, &scope, request)
                     .await
             }
-            "GetResourcePolicy" => {
+            protocol::Operation::GetResourcePolicy => {
                 self.get_resource_policy(decode(&request.body)?, &scope, request)
             }
-            "PutResourcePolicy" => {
+            protocol::Operation::PutResourcePolicy => {
                 self.put_resource_policy(decode(&request.body)?, &scope, request)
                     .await
             }
-            "DeleteResourcePolicy" => {
+            protocol::Operation::DeleteResourcePolicy => {
                 self.delete_resource_policy(decode(&request.body)?, &scope, request)
                     .await
             }
-            "RotateSecret" => {
+            protocol::Operation::RotateSecret => {
                 self.rotate_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            "CancelRotateSecret" => {
+            protocol::Operation::CancelRotateSecret => {
                 self.cancel_rotate_secret(decode(&request.body)?, &scope, request)
                     .await
             }
-            _ => Err(SecretsError::UnknownOperation),
         }
+    }
+
+    fn resource_scope(
+        request: &ServiceRequest,
+        operation: protocol::Operation,
+    ) -> Result<Scope, SecretsError> {
+        let scope = Scope::new(&request.account_id, &request.region);
+        if matches!(
+            operation,
+            protocol::Operation::CreateSecret
+                | protocol::Operation::ListSecrets
+                | protocol::Operation::BatchGetSecretValue
+        ) {
+            return Ok(scope);
+        }
+        let body: serde_json::Value = decode(&request.body)?;
+        let Some(id) = body
+            .get("SecretId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| id.starts_with("arn:"))
+        else {
+            return Ok(scope);
+        };
+        Self::selector_scope(request, id)
+    }
+
+    fn selector_scope(request: &ServiceRequest, id: &str) -> Result<Scope, SecretsError> {
+        if !id.starts_with("arn:") {
+            return Ok(Scope::new(&request.account_id, &request.region));
+        }
+        let arn = locallycloud_core::integration::arn::Arn::parse(id)
+            .map_err(|_| SecretsError::InvalidParameter)?;
+        if arn.partition != "aws"
+            || arn.service != "secretsmanager"
+            || !arn.resource.starts_with("secret:")
+        {
+            return Err(SecretsError::InvalidParameter);
+        }
+        if arn.region != request.region || !arn.has_valid_account() {
+            return Err(SecretsError::ResourceNotFound);
+        }
+        Ok(Scope::new(&arn.account_id, &arn.region))
     }
 
     fn resolve_and_authorize(
@@ -160,7 +215,7 @@ impl SecretsManagerHandler {
             .as_ref()
             .map(|record| (record.arn.clone(), record.resource_policy.clone()))
             .ok_or(SecretsError::ResourceNotFound)?;
-        if let Some(policy) = policy {
+        if policy.is_some() || scope.account_id != request.account_id {
             let evaluator = self
                 .registry
                 .upgrade()
@@ -169,7 +224,7 @@ impl SecretsManagerHandler {
             evaluator
                 .authorize_resource_policy(
                     Self::authorization_request(request, operation, &arn),
-                    Some(&policy),
+                    policy.as_deref(),
                     &scope.account_id,
                 )
                 .map_err(SecretsError::from_authorization)?;
@@ -186,8 +241,8 @@ impl SecretsManagerHandler {
         resource: &str,
     ) -> Result<(), SecretsError> {
         self.dispatcher()?
-            .authorize(Self::authorization_request(request, operation, resource))
-            .map_err(SecretsError::from_authorization)
+            .authorize_explained(Self::authorization_request(request, operation, resource))
+            .map_err(SecretsError::from_refusal)
     }
 
     fn authorization_request(
@@ -203,7 +258,9 @@ impl SecretsManagerHandler {
             locallycloud_core::integration::request_context::verified_request_context(request);
         context.insert(
             "aws:ResourceAccount".to_owned(),
-            vec![request.account_id.clone()],
+            vec![locallycloud_core::integration::arn::Arn::parse(resource)
+                .map(|arn| arn.account_id)
+                .unwrap_or_else(|_| request.account_id.clone())],
         );
         AuthorizationRequest {
             request_identity: RequestIdentity {
@@ -224,7 +281,6 @@ impl SecretsManagerHandler {
     async fn encrypt_version(
         &self,
         request: &ServiceRequest,
-        _scope: &Scope,
         arn: &str,
         version_id: &str,
         value: PlainValue,
@@ -248,7 +304,7 @@ impl SecretsManagerHandler {
                 "kms:Encrypt",
                 kms_key_id.unwrap_or("alias/aws/secretsmanager"),
                 &context,
-                KMS_WAIT_LIMIT,
+                self.config.kms_timeout(),
             )
             .await
             .map_err(SecretsError::from_encrypt)?;
@@ -260,7 +316,7 @@ impl SecretsManagerHandler {
                     plaintext: KmsSensitiveBytes::new(bytes.into_vec()),
                     encryption_context: context,
                 },
-                KMS_WAIT_LIMIT,
+                self.config.kms_timeout(),
             )
             .await
             .map_err(SecretsError::from_encrypt)?;
@@ -280,7 +336,6 @@ impl SecretsManagerHandler {
     async fn decrypt_value(
         &self,
         request: &ServiceRequest,
-        _scope: &Scope,
         arn: &str,
         version_id: &str,
         key_arn: &str,
@@ -295,7 +350,7 @@ impl SecretsManagerHandler {
                 "kms:Decrypt",
                 key_arn,
                 &context,
-                KMS_WAIT_LIMIT,
+                self.config.kms_timeout(),
             )
             .await
             .map_err(SecretsError::from_decrypt)?;
@@ -307,7 +362,7 @@ impl SecretsManagerHandler {
                     ciphertext: KmsSensitiveBytes::new(ciphertext.into_vec()),
                     encryption_context: context,
                 },
-                KMS_WAIT_LIMIT,
+                self.config.kms_timeout(),
             )
             .await
             .map_err(SecretsError::from_decrypt)?;
@@ -401,6 +456,7 @@ where
     }
 }
 
+mod batch;
 mod helpers;
 mod mutations;
 mod reads;
@@ -532,9 +588,10 @@ mod kms_boundary_tests {
 
     // 0 = healthy, 1 = unavailable, 2 = completes only after caller timeout.
     #[derive(Default)]
-    struct FaultKms {
+    pub(super) struct FaultKms {
         encrypt_mode: AtomicU8,
-        decrypt_mode: AtomicU8,
+        pub(super) decrypt_mode: AtomicU8,
+        pub(super) decrypt_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl FaultKms {
@@ -576,6 +633,7 @@ mod kms_boundary_tests {
             &self,
             request: KmsDecryptRequest,
         ) -> Result<KmsDecryptOutput, KmsInternalError> {
+            self.decrypt_calls.fetch_add(1, Ordering::SeqCst);
             Self::fail(self.decrypt_mode.load(Ordering::SeqCst))?;
             Ok(KmsDecryptOutput {
                 plaintext: KmsSensitiveBytes::new(
@@ -607,7 +665,7 @@ mod kms_boundary_tests {
         }
     }
 
-    fn request(operation: &str, body: serde_json::Value) -> ServiceRequest {
+    pub(super) fn request(operation: &str, body: serde_json::Value) -> ServiceRequest {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             "content-type",
@@ -628,7 +686,24 @@ mod kms_boundary_tests {
         }
     }
 
-    fn setup() -> (SecretsManagerHandler, Arc<FaultKms>, Arc<ServiceRegistry>) {
+    #[tokio::test]
+    async fn unknown_operation_precedes_body_and_owner_resolution() {
+        let (handler, _, _registry) = setup();
+        let mut unknown = request("NotAnOperation", json!({}));
+        unknown.body = Bytes::from_static(b"{");
+        assert!(matches!(
+            handler.process(&unknown).await,
+            Err(SecretsError::UnknownOperation)
+        ));
+        let mut known = request("GetSecretValue", json!({}));
+        known.body = unknown.body;
+        assert!(matches!(
+            handler.process(&known).await,
+            Err(SecretsError::InvalidParameter)
+        ));
+    }
+
+    pub(super) fn setup() -> (SecretsManagerHandler, Arc<FaultKms>, Arc<ServiceRegistry>) {
         let registry = ServiceRegistry::with_known_services();
         registry.register_native_with_authorization_evaluator(
             ServiceName::new("iam"),
@@ -654,7 +729,11 @@ mod kms_boundary_tests {
             "000000000000".into(),
         )));
         (
-            SecretsManagerHandler::new(Arc::downgrade(&registry)),
+            SecretsManagerHandler::new(Arc::downgrade(&registry)).with_config(
+                crate::SecretsManagerConfig {
+                    kms_timeout_ms: 100,
+                },
+            ),
             kms,
             registry,
         )

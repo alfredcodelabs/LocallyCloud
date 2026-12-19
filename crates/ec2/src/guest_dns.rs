@@ -126,13 +126,14 @@ impl Scope {
         if question.class != 1 {
             return None;
         }
-        let local = self.local_hostname.as_deref().is_some_and(|hostname| {
-            question.name == hostname
-                || question
-                    .name
-                    .strip_suffix(hostname)
-                    .is_some_and(|prefix| prefix.ends_with('.') || prefix == "sync-")
-        });
+        let local = locallycloud_core::endpoint::is_local_api_hostname(&question.name)
+            || self.local_hostname.as_deref().is_some_and(|hostname| {
+                question.name == hostname
+                    || question
+                        .name
+                        .strip_suffix(hostname)
+                        .is_some_and(|prefix| prefix.ends_with('.') || prefix == "sync-")
+            });
         let addresses = if local {
             vec![Ipv4Addr::LOCALHOST]
         } else {
@@ -495,6 +496,8 @@ mod tests {
                 hostname.to_owned(),
                 format!("bucket.{hostname}"),
                 format!("sync-{hostname}"),
+                "api123.execute-api.localhost".into(),
+                "api123.execute-api.us-east-1.amazonaws.localhost".into(),
             ] {
                 let request = query(&name, 1);
                 client.send(&request).await.unwrap();
@@ -519,6 +522,10 @@ mod tests {
                 format!("fake{hostname}"),
                 format!("{hostname}.evil.test"),
                 "public.example.test".into(),
+                "api123.execute-api.localhost.evil.test".into(),
+                "a.b.execute-api.localhost".into(),
+                "api123.execute-api.us-east-1.amazonaws.localhost.evil.test".into(),
+                "a.b.execute-api.us-east-1.amazonaws.localhost".into(),
             ] {
                 let request = query(&name, 1);
                 client.send(&request).await.unwrap();
@@ -536,6 +543,21 @@ mod tests {
             }
             stop(tasks).await;
         }
+    }
+
+    #[test]
+    fn api_alias_resolves_without_a_configured_endpoint_hostname() {
+        let scope = Scope {
+            vpc: None,
+            local_hostname: None,
+        };
+        let reply = scope
+            .managed_reply(&query("api123.execute-api.localhost", 1))
+            .unwrap();
+        assert_eq!(&reply[reply.len() - 4..], &[127, 0, 0, 1]);
+        assert!(scope
+            .managed_reply(&query("api123.execute-api.localhost.evil", 1))
+            .is_none());
     }
 
     #[tokio::test]

@@ -476,7 +476,8 @@ impl InvocationBroker {
     }
 
     /// Number of currently in-flight invocations (test/observability aid).
-    pub fn inflight_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn inflight_count(&self) -> usize {
         self.inflight.len()
     }
 }
@@ -651,9 +652,18 @@ pub enum ExtensionError {
     Failed,
 }
 
+const MAX_EXTENSIONS_PER_ENVIRONMENT: usize = 10;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ExtensionEventKind {
+    Invoke,
+    Shutdown,
+}
+
 struct ExtensionRegistration {
     name: String,
-    events: HashSet<String>,
+    events: HashSet<ExtensionEventKind>,
     pending: VecDeque<ExtensionEvent>,
     delivered_request: Option<String>,
     ready: bool,
@@ -699,7 +709,9 @@ impl InvocationBroker {
         function_version: &str,
         handler: &str,
     ) -> Result<(), ExtensionError> {
-        if names.len() > 10 || names.iter().any(|n| !valid_extension_name(n)) {
+        if names.len() > MAX_EXTENSIONS_PER_ENVIRONMENT
+            || names.iter().any(|n| !valid_extension_name(n))
+        {
             return Err(ExtensionError::BadRequest);
         }
         let count = names.len();
@@ -746,17 +758,23 @@ impl InvocationBroker {
         if !phase.expected.contains(name) || phase.registrations.values().any(|r| r.name == name) {
             return Err(ExtensionError::Forbidden);
         }
-        if events.iter().any(|e| e != "INVOKE" && e != "SHUTDOWN")
-            || events.len() != events.iter().collect::<HashSet<_>>().len()
-        {
-            return Err(ExtensionError::BadRequest);
+        let mut subscriptions = HashSet::new();
+        for event in events {
+            let kind = match event.as_str() {
+                "INVOKE" => ExtensionEventKind::Invoke,
+                "SHUTDOWN" => ExtensionEventKind::Shutdown,
+                _ => return Err(ExtensionError::BadRequest),
+            };
+            if !subscriptions.insert(kind) {
+                return Err(ExtensionError::BadRequest);
+            }
         }
         let id = Uuid::new_v4().to_string();
         phase.registrations.insert(
             id.clone(),
             ExtensionRegistration {
                 name: name.to_owned(),
-                events: events.into_iter().collect(),
+                events: subscriptions,
                 pending: VecDeque::new(),
                 delivered_request: None,
                 ready: false,
@@ -937,10 +955,11 @@ impl InvocationBroker {
             let mut phase = env.phase.lock().unwrap();
             phase.shutdown = true;
             for r in phase.registrations.values_mut() {
-                if r.events.contains("SHUTDOWN") && !r.exited {
+                let kind = ExtensionEventKind::Shutdown;
+                if r.events.contains(&kind) && !r.exited {
                     r.pending.push_back(ExtensionEvent {
                         id: Uuid::new_v4().to_string(),
-                        payload: serde_json::json!({"eventType":"SHUTDOWN","shutdownReason":reason,"deadlineMs":deadline_ms}),
+                        payload: serde_json::json!({"eventType":kind,"shutdownReason":reason,"deadlineMs":deadline_ms}),
                     });
                 }
             }
@@ -948,7 +967,8 @@ impl InvocationBroker {
         }
     }
 
-    pub fn extension_exited(&self, key: &str, name: &str, _success: bool) {
+    #[cfg(test)]
+    pub(crate) fn extension_exited(&self, key: &str, name: &str) {
         if let Some(env) = self.extensions.get(key) {
             let mut phase = env.phase.lock().unwrap();
             if let Some(r) = phase.registrations.values_mut().find(|r| r.name == name) {
@@ -1025,11 +1045,12 @@ impl InvocationBroker {
         if let Some(env) = self.extensions.get(key) {
             let mut phase = env.phase.lock().unwrap();
             for r in phase.registrations.values_mut() {
-                if r.events.contains("INVOKE") && !r.exited {
+                let kind = ExtensionEventKind::Invoke;
+                if r.events.contains(&kind) && !r.exited {
                     r.pending.push_back(ExtensionEvent {
                         id: Uuid::new_v4().to_string(),
                         payload: serde_json::json!({
-                            "eventType":"INVOKE", "deadlineMs":invocation.deadline_ms,
+                            "eventType":kind, "deadlineMs":invocation.deadline_ms,
                             "requestId":invocation.request_id,
                             "invokedFunctionArn":invocation.invoked_function_arn,
                             "tracing":{"type":"X-Amzn-Trace-Id","value":invocation.trace_id},

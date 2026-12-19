@@ -44,6 +44,7 @@ pub struct AccountState {
 
 #[derive(Default)]
 pub struct EbStore {
+    pub(crate) endpoints: crate::global_endpoints::Store,
     pub(crate) config: crate::EventBridgeConfig,
     pub(crate) retry_second: Option<std::time::Duration>,
     pub(crate) memory_fanouts: std::sync::Mutex<BTreeMap<String, PendingFanout>>,
@@ -71,7 +72,11 @@ impl EbStore {
             .filter(|e| e.key().0 == account)
             .map(|e| (e.key().1.clone(), e.value().clone()))
             .collect();
-        let mut regions = Vec::new();
+        let mut regions = if service == "events" {
+            self.endpoints.regions(account)?
+        } else {
+            Vec::new()
+        };
         for (region, scope) in scopes {
             let s = scope.read().await;
             let bus = s.buses.values().any(|b| {
@@ -104,6 +109,8 @@ impl EbStore {
                 regions.push(region);
             }
         }
+        regions.sort();
+        regions.dedup();
         Ok(regions)
     }
 
@@ -177,6 +184,8 @@ impl EbStore {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PendingFanout {
+    #[serde(default)]
+    pub forwarded: Option<bool>,
     #[serde(default)]
     pub accepted_at: Option<time::OffsetDateTime>,
     pub id: String,

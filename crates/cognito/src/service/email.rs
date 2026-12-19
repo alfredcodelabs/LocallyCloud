@@ -173,6 +173,7 @@ impl PreparedSignup {
                         .ok_or(CognitoError::CodeDeliveryFailure)?;
                     evaluator
                         .authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+                            execution_region: Some(region.clone()),
                             delegated_caller: None,
                             caller_context: Default::default(),
                             source_arn: Some(source.clone()),

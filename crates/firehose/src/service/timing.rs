@@ -1,5 +1,8 @@
-//! Per-stream Iceberg buffering and retry clocks; legacy S3 keeps its bounded policy.
+//! Per-stream buffering and retry clocks.
 use super::*;
+
+// https://docs.aws.amazon.com/firehose/latest/dev/retry.html
+const DIRECT_S3_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct IcebergDeliveryPolicy {
@@ -10,9 +13,10 @@ pub(super) struct IcebergDeliveryPolicy {
 
 impl Default for IcebergDeliveryPolicy {
     fn default() -> Self {
+        let (size_mib, interval_seconds) = BufferingHints::DEFAULT;
         Self {
-            size_mib: 5,
-            interval_seconds: 300,
+            size_mib,
+            interval_seconds,
             retry_seconds: 300,
         }
     }
@@ -23,27 +27,12 @@ impl IcebergDeliveryPolicy {
         hints: Option<&BufferingHints>,
         retry: Option<&RetryOptions>,
     ) -> Result<Self, FirehoseError> {
-        let mut policy = Self::default();
-        match hints.map(|h| (h.size_in_m_bs, h.interval_in_seconds)) {
-            None | Some((None, None)) => {}
-            Some((Some(size), Some(interval)))
-                if (1..=128).contains(&size) && (0..=900).contains(&interval) =>
-            {
-                policy.size_mib = size as u32;
-                policy.interval_seconds = interval as u32;
-            }
-            Some((Some(_), Some(_))) => {
-                return Err(FirehoseError::InvalidArgument(
-                    "Iceberg BufferingHints requires SizeInMBs=1-128 and IntervalInSeconds=0-900"
-                        .into(),
-                ))
-            }
-            _ => {
-                return Err(FirehoseError::InvalidArgument(
-                    "BufferingHints requires both SizeInMBs and IntervalInSeconds".into(),
-                ))
-            }
-        }
+        let (size_mib, interval_seconds) = BufferingHints::policy(hints)?;
+        let mut policy = Self {
+            size_mib,
+            interval_seconds,
+            ..Self::default()
+        };
         if let Some(seconds) = retry.and_then(|r| r.duration_in_seconds) {
             if !(0..=7200).contains(&seconds) {
                 return Err(FirehoseError::InvalidArgument(
@@ -53,6 +42,34 @@ impl IcebergDeliveryPolicy {
             policy.retry_seconds = seconds as u32;
         }
         Ok(policy)
+    }
+}
+
+impl BufferingHints {
+    const DEFAULT: (u32, u32) = (5, 300);
+    const SIZE_MIB: std::ops::RangeInclusive<i64> = 1..=128;
+    const INTERVAL_SECONDS: std::ops::RangeInclusive<i64> = 0..=900;
+
+    // https://docs.aws.amazon.com/firehose/latest/APIReference/API_BufferingHints.html
+    pub(super) fn policy(hints: Option<&Self>) -> Result<(u32, u32), FirehoseError> {
+        match hints.map(|hints| (hints.size_in_m_bs, hints.interval_in_seconds)) {
+            None | Some((None, None)) => Ok(Self::DEFAULT),
+            Some((Some(size), Some(interval)))
+                if Self::SIZE_MIB.contains(&size) && Self::INTERVAL_SECONDS.contains(&interval) =>
+            {
+                Ok((size as u32, interval as u32))
+            }
+            Some((Some(_), Some(_))) => Err(FirehoseError::InvalidArgument(format!(
+                "BufferingHints requires SizeInMBs={}-{} and IntervalInSeconds={}-{}",
+                Self::SIZE_MIB.start(),
+                Self::SIZE_MIB.end(),
+                Self::INTERVAL_SECONDS.start(),
+                Self::INTERVAL_SECONDS.end(),
+            ))),
+            _ => Err(FirehoseError::InvalidArgument(
+                "BufferingHints requires both SizeInMBs and IntervalInSeconds".into(),
+            )),
+        }
     }
 }
 
@@ -111,7 +128,7 @@ impl StartedAt {
         // Only the longest supported retry window matters; bound corrupt/ancient timestamps.
         let elapsed = current_ms
             .saturating_sub(u128::from(unix_ms))
-            .min(7_201_000) as u64;
+            .min(DIRECT_S3_RETENTION.as_millis()) as u64;
         Self {
             unix_ms,
             monotonic: now - Duration::from_millis(elapsed),
@@ -120,6 +137,10 @@ impl StartedAt {
 }
 
 impl DeliveryStream {
+    pub(super) fn is_direct_s3(&self) -> bool {
+        self.source.is_none() && self.destination.iceberg.is_none()
+    }
+
     pub(super) fn iceberg_policy(&self) -> Option<IcebergDeliveryPolicy> {
         self.destination
             .iceberg
@@ -127,7 +148,11 @@ impl DeliveryStream {
             .map(|_| self.destination.iceberg_delivery.unwrap_or_default())
     }
 
-    pub(super) fn delivery_delay(&self, now: Instant) -> Option<Duration> {
+    pub(super) fn delivery_delay(
+        &self,
+        now: Instant,
+        coalesce_delay: Duration,
+    ) -> Option<Duration> {
         if self.terminal_failure
             || self.in_flight.is_some()
             || (self.pending.is_empty() && self.retained.is_empty())
@@ -141,27 +166,39 @@ impl DeliveryStream {
             return Some(Duration::ZERO);
         }
         let policy = self.iceberg_policy();
-        let size = policy.map_or(COALESCE_SIZE_BYTES, |p| p.size_mib as usize * 1024 * 1024);
+        let (size, interval) = if let Some(policy) = policy {
+            (
+                policy.size_mib as usize * 1024 * 1024,
+                Duration::from_secs(u64::from(policy.interval_seconds)),
+            )
+        } else {
+            let (size_mib, interval_seconds) = self.destination.extended_s3_hints();
+            (
+                (size_mib as usize * 1024 * 1024).min(MAX_BUFFERED_BYTES),
+                Duration::from_secs(u64::from(interval_seconds)).min(coalesce_delay),
+            )
+        };
         if self.buffered_bytes >= size
             || (policy.is_none()
                 && (self.source.is_some() || self.pending.len() >= MAX_BUFFERED_RECORDS))
         {
             return Some(Duration::ZERO);
         }
-        let interval = policy.map_or(LOCAL_COALESCE_DELAY, |p| {
-            Duration::from_secs(u64::from(p.interval_seconds))
-        });
         Some(self.pending_since.map_or(Duration::ZERO, |first| {
             (first.monotonic + interval).saturating_duration_since(now)
         }))
     }
 
     pub(super) fn retry_remaining(&self, now: Instant) -> Option<Duration> {
-        let policy = self.iceberg_policy()?;
+        let retention = if self.is_direct_s3() || self.destination.s3_partitioning.is_some() {
+            DIRECT_S3_RETENTION
+        } else {
+            Duration::from_secs(u64::from(self.iceberg_policy()?.retry_seconds))
+        };
         let elapsed = self.retry_started.map_or(Duration::ZERO, |start| {
             now.saturating_duration_since(start.monotonic)
         });
-        Some(Duration::from_secs(u64::from(policy.retry_seconds)).saturating_sub(elapsed))
+        Some(retention.saturating_sub(elapsed))
     }
 
     pub(super) fn retry_expired(&self, now: Instant) -> bool {
@@ -186,6 +223,10 @@ mod tests {
                 bucket: "lake".into(),
                 prefix: String::new(),
                 routing: None,
+                s3_partitioning: None,
+                s3_append_delimiter: false,
+                s3_error_output_prefix: None,
+                s3_kms_key: None,
                 s3_buffering_hints: None,
                 iceberg: Some(iceberg::Target {
                     database: "lake".into(),
@@ -205,6 +246,8 @@ mod tests {
             retained: VecDeque::new(),
             buffered_bytes: 1,
             retry_token: None,
+            batch_s3_prefix: None,
+            batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
@@ -221,9 +264,8 @@ mod tests {
 
     #[test]
     fn destination_update_is_durable_atomic_and_preserves_inflight_and_retry_state() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/firehose-update-tests")
-            .join(Uuid::new_v4().to_string());
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-update-{}", Uuid::new_v4()));
         let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
         let scope = Scope {
@@ -279,12 +321,13 @@ mod tests {
             delivery_stream_name: "update".into(),
             current_delivery_stream_version_id: version.into(),
             destination_id: DESTINATION_ID.into(),
-            iceberg_destination_update: IcebergBufferingUpdate {
+            iceberg_destination_update: Some(IcebergBufferingUpdate {
                 buffering_hints: Some(BufferingHints {
                     size_in_m_bs: Some(128),
                     interval_in_seconds: Some(120),
                 }),
-            },
+            }),
+            extended_s3_destination_update: None,
         };
         handler.update_destination(update("1"), &scope).unwrap();
         assert_eq!(records(), before_records);
@@ -310,6 +353,8 @@ mod tests {
                     let mut request = update("2");
                     request
                         .iceberg_destination_update
+                        .as_mut()
+                        .unwrap()
                         .buffering_hints
                         .as_mut()
                         .unwrap()
@@ -357,6 +402,99 @@ mod tests {
             .unwrap();
         drop(connection);
         assert_eq!(persistence::load(&state).unwrap()[&key].version, 1);
+        drop(handle);
+        drop(handler);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_s3_prefix_update_keeps_the_object_key_of_a_replayed_batch() {
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-prefix-{}", Uuid::new_v4()));
+        let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+        let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        let scope = Scope {
+            account_id: "000000000000".into(),
+            region: "us-east-1".into(),
+        };
+        let key = StreamKey::new(&scope, "update");
+        let now = Instant::now();
+        let mut original = stream(now);
+        original.pending.clear();
+        original.buffered_bytes = 0;
+        original.destination.iceberg = None;
+        original.destination.iceberg_delivery = None;
+        original.destination.prefix = "before/!{timestamp:yyyy-MM-dd}/".into();
+        handler.inner.persist_create(&key, &original).unwrap();
+        handler
+            .inner
+            .append_pending(&key, &mut original, vec![b"claimed".to_vec()])
+            .unwrap();
+        handler
+            .inner
+            .lock_streams()
+            .unwrap()
+            .insert(key.clone(), original);
+
+        let flush = now + Duration::from_secs(10);
+        let batch = handler.inner.take_batches_at(flush).pop().unwrap();
+        let token = batch.token;
+        let first_key = batch.s3_object_key().into_owned();
+        assert!(first_key.starts_with("before/"));
+        assert!(first_key.contains(&format!("/{}-1-", key.name)));
+        assert!(first_key.ends_with(&token.to_string()));
+        assert!(!first_key.contains("!{"));
+        let update = |version: &str, prefix: &str| {
+            decode::<UpdateDestinationRequest>(
+                &serde_json::to_vec(&json!({
+                    "DeliveryStreamName":key.name,
+                    "DestinationId":DESTINATION_ID,
+                    "CurrentDeliveryStreamVersionId":version,
+                    "ExtendedS3DestinationUpdate":{"Prefix":prefix}
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        handler
+            .update_destination(update("1", "after/!{timestamp:yyyy-MM-dd}/"), &scope)
+            .unwrap();
+        let connection = state.connection().unwrap();
+        connection.execute_batch("CREATE TRIGGER fail_prefix_update BEFORE UPDATE ON firehose_streams BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        assert!(matches!(
+            handler.update_destination(update("2", "uncommitted/"), &scope),
+            Err(FirehoseError::Persistence)
+        ));
+        connection
+            .execute_batch("DROP TRIGGER fail_prefix_update;")
+            .unwrap();
+        {
+            let mut streams = handler.inner.lock_streams().unwrap();
+            let stream = streams.get_mut(&key).unwrap();
+            assert_eq!(stream.destination.prefix, "after/!{timestamp:yyyy-MM-dd}/");
+            assert_eq!(stream.version, 2);
+            handler
+                .inner
+                .append_pending(&key, stream, vec![b"queued".to_vec()])
+                .unwrap();
+        }
+        drop(connection);
+        drop(handle);
+        drop(handler);
+
+        let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        let replay = handler.inner.take_batches_at(flush).pop().unwrap();
+        assert_eq!(replay.token, token);
+        assert_eq!(replay.records, [b"claimed".to_vec()]);
+        assert_eq!(replay.s3_object_key(), first_key);
+        handler.inner.complete_batch_at(replay, true, flush);
+        let next = handler.inner.take_batches_at(flush).pop().unwrap();
+        assert_eq!(next.records, [b"queued".to_vec()]);
+        assert!(next.s3_object_key().starts_with("after/"));
+        assert!(next.s3_object_key().contains(&format!("/{}-2-", key.name)));
+        assert!(!next.s3_object_key().contains("!{"));
+        assert_ne!(next.token, token);
         drop(handle);
         drop(handler);
         drop(state);
@@ -461,9 +599,8 @@ mod tests {
     #[test]
     fn persistence_failures_preserve_payload_ownership_usage_and_replay_token() {
         for outcome in [0, 1, 2] {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.locallycloud-tmp/batch-apigw-firehose-ddb/firehose")
-                .join(format!("rollback-{}", Uuid::new_v4()));
+            let root = std::env::temp_dir()
+                .join(format!("locallycloud-firehose-rollback-{}", Uuid::new_v4()));
             let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
             let (handler, handle) =
                 FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
@@ -554,9 +691,8 @@ mod tests {
             .build()
             .unwrap();
         let _entered = runtime.enter();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.locallycloud-tmp/batch-apigw-firehose-ddb/firehose")
-            .join(format!("retry-{}", Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-retry-{}", Uuid::new_v4()));
         let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
         let scope = Scope {
@@ -663,9 +799,10 @@ mod tests {
         for source_page in [false, true] {
             let (root, state, handler, handle, key, generation, batch) =
                 tokio::task::spawn_blocking(move || {
-                    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../.locallycloud-tmp/batch-apigw-firehose-ddb/firehose")
-                        .join(format!("worker-writer-{}", Uuid::new_v4()));
+                    let root = std::env::temp_dir().join(format!(
+                        "locallycloud-firehose-worker-writer-{}",
+                        Uuid::new_v4()
+                    ));
                     let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
                     let (handler, handle) =
                         FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
@@ -980,12 +1117,27 @@ mod tests {
         let mut sized = stream(now);
         sized.pending = VecDeque::from([vec![1; 1024 * 1024 - 1]]);
         sized.buffered_bytes = 1024 * 1024 - 1;
-        assert_eq!(sized.delivery_delay(now), Some(Duration::from_secs(60)));
+        assert_eq!(
+            sized.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::from_secs(60))
+        );
         sized.pending.push_back(vec![2]);
         sized.buffered_bytes += 1;
-        assert_eq!(sized.delivery_delay(now), Some(Duration::ZERO));
         assert_eq!(
-            sized.delivery_delay(now + Duration::from_secs(60)),
+            sized.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            sized.delivery_delay(
+                now + Duration::from_secs(60),
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
             Some(Duration::ZERO)
         );
     }
@@ -1058,9 +1210,8 @@ mod tests {
                 .abs_diff(observed.unix_ms)
                 <= 2
         );
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/firehose-iceberg-tests")
-            .join(format!("clock-{}", Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-clock-{}", Uuid::new_v4()));
         let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         let (handler, handle) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
         let scope = Scope {
@@ -1103,7 +1254,10 @@ mod tests {
         assert_eq!(buffered_usage(&loaded), (1, b"row".len()));
         assert_eq!(loaded.iceberg_policy().unwrap().interval_seconds, 60);
         assert_eq!(
-            loaded.delivery_delay(loaded.pending_since.unwrap().monotonic),
+            loaded.delivery_delay(
+                loaded.pending_since.unwrap().monotonic,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
             Some(Duration::from_secs(60))
         );
         handler
@@ -1174,9 +1328,8 @@ mod tests {
             FailureCode::GlueAccessDenied,
             FailureCode::S3AccessDenied,
         ] {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.kiro/localcloud-tmp/firehose-iceberg-tests")
-                .join(format!("backup-{}", Uuid::new_v4()));
+            let root = std::env::temp_dir()
+                .join(format!("locallycloud-firehose-backup-{}", Uuid::new_v4()));
             let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
             let (handler, handle) =
                 FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();

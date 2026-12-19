@@ -298,3 +298,121 @@ fn urlencode(s: &str) -> String {
     }
     out
 }
+
+// Public IAM preview API examples: CreateWorkloadIdentityProvider/CreateWorkloadIdentityTemplate.
+#[tokio::test]
+async fn workload_identity_management_is_account_scoped_and_cannot_issue_assertions() {
+    let reg = registry();
+    let iam = handler(&reg, "iam");
+    let (status, body) = status_body(
+        iam.handle(query_req(
+            "iam",
+            "Action=CreateWorkloadIdentityProvider&ProviderName=payments&Scheme=NONE",
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("<Scheme>NONE</Scheme>"));
+    assert!(!body.contains("OutboundSigners"));
+    let provider = between(&body, "Arn").unwrap();
+    let request=format!("Action=CreateWorkloadIdentityTemplate&Name=checkout&WorkloadIdentityProviderArn={provider}&PathPrefix=payments&PathPattern=eks/{{aws:WorkloadAttestation/aws/eks/Namespace}}");
+    let (status, body) = status_body(iam.handle(query_req("iam", &request)).await).await;
+    assert_eq!(status, 200, "{body}");
+    let template = between(&body, "Arn").unwrap();
+    let request =
+        format!("Action=GetWorkloadIdentityTemplate&WorkloadIdentityTemplateArn={template}");
+    let mut foreign = query_req("iam", &request);
+    foreign.account_id = "444455556666".into();
+    let (status, body) = status_body(iam.handle(foreign).await).await;
+    assert_eq!(status, 404, "{body}");
+    assert!(!body.contains("<PathPrefix>"));
+    let (status, body) = status_body(
+        iam.handle(query_req(
+            "iam",
+            &format!(
+                "Action=DeleteWorkloadIdentityProvider&WorkloadIdentityProviderArn={provider}"
+            ),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    for action in [
+        "IssueWorkloadIdentityContext",
+        "GetWebIdentityToken",
+        "GetCertificate",
+    ] {
+        let (status, body) = status_body(
+            handler(&reg, "sts")
+                .handle(query_req("sts", &format!("Action={action}")))
+                .await,
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("<Code>UnsupportedOperation</Code>"));
+        assert!(!body.contains("<Credentials>"));
+    }
+    let (status, body) = status_body(
+        handler(&reg, "sts")
+            .handle(query_req(
+                "sts",
+                "Action=AssumeRole&ProvidedContexts.member.1.ContextAssertion=untrusted",
+            ))
+            .await,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("ProvidedContexts"));
+}
+
+#[tokio::test]
+async fn athena_service_linked_role_cannot_be_forged_or_mutated() {
+    let reg = registry();
+    let iam = handler(&reg, "iam");
+    let evaluator = reg
+        .authorization_evaluator(&ServiceName::new("iam"))
+        .unwrap();
+    assert!(!evaluator
+        .service_linked_role_exists("000000000000", "ops.athena.amazonaws.com")
+        .unwrap());
+    let trust = urlencode(
+        r#"{"Statement":{"Effect":"Allow","Action":"sts:AssumeRole","Principal":{"Service":"ops.athena.amazonaws.com"}}}"#,
+    );
+    let create=format!("Action=CreateRole&RoleName=AWSServiceRoleForAmazonAthena&Path=/aws-service-role/ops.athena.amazonaws.com/&AssumeRolePolicyDocument={trust}");
+    let (status, body) = status_body(iam.handle(query_req("iam", &create)).await).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = status_body(
+        iam.handle(query_req(
+            "iam",
+            "Action=CreateServiceLinkedRole&AWSServiceName=ops.athena.amazonaws.com",
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body
+        .contains("role/aws-service-role/ops.athena.amazonaws.com/AWSServiceRoleForAmazonAthena"));
+    assert!(evaluator
+        .service_linked_role_exists("000000000000", "ops.athena.amazonaws.com")
+        .unwrap());
+    assert!(!evaluator
+        .service_linked_role_exists("444455556666", "ops.athena.amazonaws.com")
+        .unwrap());
+    assert!(evaluator
+        .service_linked_role_exists("000000000000", "unknown.amazonaws.com")
+        .is_err());
+    for mutation in [
+        "Action=DeleteRole",
+        "Action=UpdateAssumeRolePolicy&PolicyDocument=%7B%7D",
+        "Action=PutRolePolicy&PolicyName=admin&PolicyDocument=%7B%7D",
+        "Action=AttachRolePolicy&PolicyArn=arn:aws:iam::aws:policy/AdministratorAccess",
+    ] {
+        let request = format!("{mutation}&RoleName=AWSServiceRoleForAmazonAthena");
+        let (status, body) = status_body(iam.handle(query_req("iam", &request)).await).await;
+        assert_eq!(status, 403, "{body}");
+    }
+    assert!(evaluator
+        .service_linked_role_exists("000000000000", "ops.athena.amazonaws.com")
+        .unwrap());
+}

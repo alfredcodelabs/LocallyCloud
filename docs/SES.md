@@ -8,7 +8,7 @@ capture or delivery through Resend's HTTPS API. No SMTP server is required.
 
 | API | Implemented operations |
 | --- | --- |
-| SES v2, REST JSON | `CreateEmailIdentity`, `GetEmailIdentity`, `DeleteEmailIdentity`, `ListEmailIdentities`, `SendEmail` with Simple content |
+| SES v2, REST JSON | `CreateEmailIdentity`, `GetEmailIdentity`, `DeleteEmailIdentity`, `ListEmailIdentities`, `TagResource` and `UntagResource` for identities, `SendEmail` with Simple content |
 | SES classic, Query XML | `VerifyEmailIdentity`, `VerifyEmailAddress`, `DeleteIdentity`, `ListIdentities`, `SendEmail` |
 
 Simple sending preserves the requested From, To, Cc, Bcc, Reply-To, subject and
@@ -81,7 +81,8 @@ the send command requests a real email; creating an identity alone does not.
 
 ## CloudFormation and Cognito
 
-CloudFormation supports `AWS::SES::EmailIdentity` with `EmailIdentity` and `Tags`.
+CloudFormation supports `AWS::SES::EmailIdentity` with `EmailIdentity` and `Tags`;
+tag changes update the identity in place and a new `EmailIdentity` replaces it.
 `Ref` returns the identity name; domain identities expose the three DKIM token
 name/value attribute pairs. These records do not perform DNS verification.
 
@@ -123,6 +124,10 @@ jobs instead of delivering them through another account. New messages use the ne
 configuration. Blocked-job administration is pending; do not rotate a provider key
 with outstanding jobs expecting automatic rebinding. Previously captured messages
 never become real deliveries when switching to Resend.
+
+SNS `email` and `email-json` subscriptions use the same provider. Their messages
+are sent from `sns.email_sender` as service-owned mail: they need no SES identity,
+and otherwise follow the same capture, encryption, capacity and retry rules.
 
 Provider tests use local HTTP fixtures and synthetic credentials. Real Resend
 sending requires user-supplied credentials and an explicitly requested recipient;

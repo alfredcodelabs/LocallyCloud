@@ -1,13 +1,18 @@
 use super::*;
 
+const MAX_ACTION_ERROR_BODY: usize = 64 * 1024;
+
 pub(crate) fn start_worker(
     registry: &Arc<ServiceRegistry>,
     domain: Arc<MonitoringDomain>,
     alarms: Arc<Alarms>,
+    config: crate::MonitoringConfig,
 ) -> tokio::task::JoinHandle<()> {
     let registry = Arc::downgrade(registry);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(
+            config.alarm_poll_interval_ms,
+        ));
         loop {
             if !alarms.active() {
                 alarms.wake.notified().await;
@@ -60,7 +65,7 @@ pub(crate) fn start_worker(
                     pattern: None,
                 };
                 let response = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    std::time::Duration::from_millis(config.action_timeout_ms),
                     engine.deliver_sync(call),
                 )
                 .await;
@@ -73,7 +78,7 @@ pub(crate) fn start_worker(
                         400 => {
                             // SNS may report throttling with HTTP 400. Only confirmed client
                             // errors are terminal; an unknown response remains retryable.
-                            axum::body::to_bytes(response.into_body(), 65536)
+                            axum::body::to_bytes(response.into_body(), MAX_ACTION_ERROR_BODY)
                                 .await
                                 .ok()
                                 .is_some_and(|body| {

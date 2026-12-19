@@ -3,6 +3,7 @@
 //! Wires observability, configuration, endpoint resolution, compute-runtime selection, the
 //! service registry, and the Axum server together, then runs until a shutdown signal.
 
+mod accounts;
 mod cli;
 mod component_catalog;
 mod component_manager;
@@ -14,6 +15,7 @@ mod ec2_runtime;
 mod ecs_guest;
 mod ecs_network;
 mod ecs_runtime;
+mod finops_cli;
 mod migration;
 mod runtime_manager;
 mod startup_config;
@@ -107,6 +109,7 @@ impl locallycloud_region_switch::ExecutionRoleAuthorizer for IamExecutionRoleAut
             "route53-recovery-cluster:UpdateRoutingControlStates",
         ] {
             let auth = ServiceRoleAuthorizationRequest {
+                execution_region: Some(request.region.clone()),
                 delegated_caller: match phase {
                     locallycloud_region_switch::RoleAuthorizationPhase::PlanCreation => {
                         locallycloud_core::integration::identity::trusted_role(request)
@@ -152,6 +155,16 @@ impl locallycloud_elbv2::VpcPreflight for Ec2VpcPreflight {
             .vpc_lease(account, region, vpc_id)
             .map(|lease| Arc::new(lease) as Arc<dyn Send + Sync>)
     }
+    fn restore_vpc_lease(
+        &self,
+        account: &str,
+        region: &str,
+        vpc_id: &str,
+    ) -> Option<Arc<dyn Send + Sync>> {
+        self.0
+            .existing_vpc_lease(account, region, vpc_id)
+            .map(|lease| Arc::new(lease) as Arc<dyn Send + Sync>)
+    }
 }
 
 struct OwnedAlbLease {
@@ -168,6 +181,33 @@ struct Ec2AlbNetworkPreflight {
 }
 
 impl Ec2AlbNetworkPreflight {
+    fn retain_network(
+        &self,
+        account: &str,
+        region: &str,
+        lease: locallycloud_ec2::AlbNetworkLease,
+    ) -> Option<locallycloud_elbv2::AlbNetworkLease> {
+        let lease = Arc::new(lease);
+        let network_id = uuid::Uuid::new_v4().to_string();
+        let mut leases = self.leases.lock().ok()?;
+        leases.retain(|_, owned| owned.lease.strong_count() > 0);
+        leases.insert(
+            network_id.clone(),
+            OwnedAlbLease {
+                account: account.to_owned(),
+                region: region.to_owned(),
+                lease: Arc::downgrade(&lease),
+            },
+        );
+        Some(locallycloud_elbv2::AlbNetworkLease {
+            network_id,
+            vpc_id: lease.vpc_id.clone(),
+            subnets: lease.subnets.clone(),
+            security_groups: lease.security_group_ids.clone(),
+            guard: lease,
+        })
+    }
+
     fn owned_lease(
         &self,
         connection: &locallycloud_elbv2::AlbTargetConnection<'_>,
@@ -201,28 +241,27 @@ impl locallycloud_elbv2::AlbNetworkPreflight for Ec2AlbNetworkPreflight {
         subnet_ids: &[String],
         group_ids: &[String],
     ) -> Option<locallycloud_elbv2::AlbNetworkLease> {
-        let lease = Arc::new(
+        self.retain_network(
+            account,
+            region,
             self.ec2
                 .alb_network_lease(account, region, subnet_ids, group_ids)?,
-        );
-        let network_id = uuid::Uuid::new_v4().to_string();
-        let mut leases = self.leases.lock().ok()?;
-        leases.retain(|_, owned| owned.lease.strong_count() > 0);
-        leases.insert(
-            network_id.clone(),
-            OwnedAlbLease {
-                account: account.to_owned(),
-                region: region.to_owned(),
-                lease: Arc::downgrade(&lease),
-            },
-        );
-        Some(locallycloud_elbv2::AlbNetworkLease {
-            network_id,
-            vpc_id: lease.vpc_id.clone(),
-            subnets: lease.subnets.clone(),
-            security_groups: lease.security_group_ids.clone(),
-            guard: lease,
-        })
+        )
+    }
+
+    fn restore(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        group_ids: &[String],
+    ) -> Option<locallycloud_elbv2::AlbNetworkLease> {
+        self.retain_network(
+            account,
+            region,
+            self.ec2
+                .existing_alb_network_lease(account, region, subnet_ids, group_ids)?,
+        )
     }
 
     fn allows_ingress(
@@ -286,7 +325,7 @@ impl locallycloud_elbv2::AlbNetworkPreflight for Ec2AlbNetworkPreflight {
         let owner = self
             .ec2
             .private_target_owner(
-                connection.account,
+                lease.network_owner_account_id(),
                 connection.region,
                 connection.vpc_id,
                 connection.target_ip,
@@ -326,7 +365,9 @@ impl locallycloud_elbv2::TargetEndpointResolver for Ec2TargetResolver {
         ip: Ipv4Addr,
         port: u16,
     ) -> Option<SocketAddr> {
-        self.0.resolve_target(account, region, vpc_id, ip, port)
+        let network = self.0.existing_vpc_lease(account, region, vpc_id)?;
+        self.0
+            .resolve_target(network.network_owner_account_id(), region, vpc_id, ip, port)
     }
 }
 
@@ -383,7 +424,9 @@ async fn main() {
             }
             return;
         }
-        cli::Command::Serve
+        cli::Command::FinOps(_)
+        | cli::Command::AccountBootstrap
+        | cli::Command::Serve
         | cli::Command::MigrateS3Encryption
         | cli::Command::ApplyDynamoDbMigration(_)
         | cli::Command::InspectDynamoDbMigration => {}
@@ -409,6 +452,20 @@ async fn main() {
         std::process::exit(2);
     }
     match command {
+        cli::Command::FinOps(options) => {
+            if let Err(error) = finops_cli::execute(options, &startup).await {
+                eprintln!("locallycloud: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        cli::Command::AccountBootstrap => {
+            if let Err(error) = accounts::bootstrap(startup).await {
+                tracing::error!(%error, "Account bootstrap failed");
+                std::process::exit(5);
+            }
+            return;
+        }
         cli::Command::ApplyDynamoDbMigration(policy) => {
             if let Err(error) = dynamodb_migration::apply(policy, startup.state.path).await {
                 tracing::error!(%error, "DynamoDB migration failed");
@@ -468,6 +525,7 @@ async fn main() {
             .tls
             .as_ref()
             .map_or("aws.localhost", |tls| tls.hostname.as_str());
+        // The services binary always configures explicit or automatic TLS.
         config.external_endpoint =
             Some(format!("https://{hostname}:{}", config.listen_addr.port()));
     }
@@ -500,6 +558,14 @@ async fn main() {
         }
     };
     let registry = ServiceRegistry::with_known_services();
+    let ledger = {
+        let registry = registry.clone();
+        let db = state.clone();
+        initialize_persistent_service("finops", move || {
+            locallycloud_finops::register(&registry, db)
+        })
+        .await
+    };
     let iam_initialization = {
         let registry = registry.clone();
         let account = config.account_id.clone();
@@ -523,6 +589,12 @@ async fn main() {
         );
         std::process::exit(2);
     }
+    let state_events_delivery_timeout =
+        std::time::Duration::from_millis(startup.lambda.state_events_delivery_timeout_ms);
+    let state_events_retry_interval =
+        std::time::Duration::from_millis(startup.lambda.state_events_retry_interval_ms);
+    let rds_packs = startup.lambda.runtime_packs_dir.clone();
+    let amplify_packs = rds_packs.clone();
     let lambda_handler = locallycloud_lambda::service::register_with_execution_settings(
         &registry,
         endpoint.guest_endpoint(),
@@ -531,7 +603,12 @@ async fn main() {
         startup.lambda,
     )
     .await;
+    if lambda_handler.is_none() {
+        std::process::exit(2);
+    }
     if let Some(lambda) = &lambda_handler {
+        lambda.set_state_events_retry_interval(state_events_retry_interval);
+        lambda.set_state_events_delivery_timeout(state_events_delivery_timeout);
         let lambda = lambda.clone();
         let state = state.clone();
         let initialization = tokio::task::spawn_blocking(move || lambda.attach_state(state)).await;
@@ -623,7 +700,12 @@ async fn main() {
         let registry = registry.clone();
         let state = state.clone();
         initialize_persistent_service("sqs", move || {
-            locallycloud_sqs::register_with_state_and_queue_urls(&registry, state, queue_urls)
+            locallycloud_sqs::register_with_state_and_runtime_config(
+                &registry,
+                state,
+                queue_urls,
+                startup.sqs.runtime,
+            )
         })
         .await;
     }
@@ -682,12 +764,13 @@ async fn main() {
             std::process::exit(4);
         }
     };
-    let gateway_waf = match locallycloud_apigateway::register_with_state_and_network(
+    let gateway_waf = match locallycloud_apigateway::register_with_state_and_endpoint(
         &registry,
         state.clone(),
         acm.clone(),
         startup.apigateway,
         &[config.listen_addr],
+        endpoint.guest_endpoint(),
     )
     .await
     {
@@ -720,10 +803,11 @@ async fn main() {
         );
         std::process::exit(4);
     }
-    let ecr = match locallycloud_ecr::register_with_state_and_endpoint(
+    let ecr = match locallycloud_ecr::register_with_state_and_config(
         &registry,
         state.clone(),
-        endpoint.guest_endpoint(),
+        Some(endpoint.guest_endpoint().to_owned()),
+        startup.ecr,
     )
     .await
     {
@@ -747,6 +831,22 @@ async fn main() {
             std::process::exit(4);
         }
     };
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        initialize_persistent_service("organizations", move || {
+            locallycloud_organizations::register_with_state(&registry, state).map(|_| ())
+        })
+        .await;
+    }
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        initialize_persistent_service("ram", move || {
+            locallycloud_ram::register_with_state(&registry, state)
+        })
+        .await;
+    }
     if let Some(handler) = &lambda_handler {
         handler.attach_ec2(ec2.clone());
     }
@@ -793,7 +893,9 @@ async fn main() {
         tracing::error!(%error, "failed to restore durable ALB state");
         std::process::exit(4);
     }
-    if let Err(error) = locallycloud_kms::register_with_state(&registry, state.clone()) {
+    if let Err(error) =
+        locallycloud_kms::register_with_state_and_config(&registry, state.clone(), startup.kms)
+    {
         tracing::error!(%error, "failed to register KMS");
         std::process::exit(4);
     }
@@ -814,11 +916,17 @@ async fn main() {
         })
         .await;
     }
-    if let Err(error) = locallycloud_ssm::register_with_state(&registry, state.clone()) {
+    if let Err(error) =
+        locallycloud_ssm::register_with_state_and_config(&registry, state.clone(), startup.ssm)
+    {
         tracing::error!(%error, "failed to register SSM");
         std::process::exit(4);
     }
-    if let Err(error) = locallycloud_secretsmanager::register_with_state(&registry, state.clone()) {
+    if let Err(error) = locallycloud_secretsmanager::register_with_state_and_config(
+        &registry,
+        state.clone(),
+        startup.secretsmanager,
+    ) {
         tracing::error!(%error, "failed to register Secrets Manager");
         std::process::exit(4);
     }
@@ -873,14 +981,21 @@ async fn main() {
         })
         .await
     };
-    if let Err(error) =
-        locallycloud_cloudwatch_monitoring::register_with_state(&registry, state.clone())
-    {
+    if let Err(error) = locallycloud_cloudwatch_monitoring::register_with_state_and_config(
+        &registry,
+        state.clone(),
+        startup.monitoring,
+    ) {
         tracing::error!(%error, "failed to initialize durable CloudWatch Monitoring");
         std::process::exit(4);
     }
     locallycloud_xray::register(&registry);
-    let arc = locallycloud_arc::register(&registry);
+    let arc_registry = registry.clone();
+    let arc_state = state.clone();
+    let arc = initialize_persistent_service("route53-recovery-control", move || {
+        locallycloud_arc::register_with_state(&arc_registry, arc_state)
+    })
+    .await;
     {
         let registry = registry.clone();
         let state = state.clone();
@@ -900,7 +1015,12 @@ async fn main() {
         })
         .await;
     }
-    let route53 = locallycloud_route53::register(&registry);
+    let route53_registry = registry.clone();
+    let route53_state = state.clone();
+    let route53 = initialize_persistent_service("route53", move || {
+        locallycloud_route53::register_with_state(&route53_registry, route53_state)
+    })
+    .await;
     route53.set_routing_control_resolver(Arc::new(move |arn| arc.is_on(arn)));
     let alias_gateway = gateway_waf.clone();
     let alias_address = if config.listen_addr.ip().is_unspecified() {
@@ -913,33 +1033,26 @@ async fn main() {
             .regional_alias_registered(account, target, zone)
             .then(|| vec![alias_address])
     }));
-    let dns = match std::env::var("LOCALLYCLOUD_ROUTE53_DNS_BIND") {
-        Ok(value) => {
-            let bind: SocketAddr = match value.parse() {
-                Ok(bind) => bind,
-                Err(error) => {
-                    tracing::error!(%error, "invalid LOCALLYCLOUD_ROUTE53_DNS_BIND");
-                    std::process::exit(6);
-                }
-            };
-            match locallycloud_route53::DnsServer::start(route53, config.account_id.clone(), bind)
-                .await
-            {
-                Ok(dns) => {
-                    tracing::info!(addr = %dns.local_addr(), "Route 53 DNS listening");
-                    Some(dns)
-                }
-                Err(error) => {
-                    tracing::error!(%error, "Route 53 DNS failed to bind");
-                    std::process::exit(6);
-                }
+    let dns = if let Some(bind) = startup.route53.dns_bind {
+        match locallycloud_route53::DnsServer::start(
+            route53,
+            config.account_id.clone(),
+            bind,
+            &startup.route53,
+        )
+        .await
+        {
+            Ok(dns) => {
+                tracing::info!(addr = %dns.local_addr(), "Route 53 DNS listening");
+                Some(dns)
+            }
+            Err(error) => {
+                tracing::error!(%error, "Route 53 DNS failed to bind");
+                std::process::exit(6);
             }
         }
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => {
-            tracing::error!(%error, "invalid LOCALLYCLOUD_ROUTE53_DNS_BIND");
-            std::process::exit(6);
-        }
+    } else {
+        None
     };
     let cognito = {
         let registry = registry.clone();
@@ -950,6 +1063,51 @@ async fn main() {
     };
     gateway_waf.set_cognito_jwks(cognito);
     locallycloud_cloudfront::register(&registry);
+    let amplify_port = if config.tls.is_none() {
+        std::num::NonZeroU16::new(config.listen_addr.port())
+    } else {
+        None
+    };
+    let amplify = {
+        let registry = registry.clone();
+        let state = state.clone();
+        initialize_persistent_service("amplify", move || {
+            locallycloud_amplify::register_with_state(&registry, state, amplify_port)
+        })
+        .await
+    };
+    let mut amplify_work = state.path().as_os_str().to_owned();
+    amplify_work.push(".amplify-gen3-ssr");
+    let amplify_ssr = Arc::new(locallycloud_amplify::gen3::SsrRuntime::new(
+        amplify_packs.clone(),
+        amplify_work.into(),
+    ));
+    let (amplify_gen3, amplify_backend) = {
+        let registry = registry.clone();
+        let state = state.clone();
+        let ssr = amplify_ssr.clone();
+        initialize_persistent_service("amplifygen3", move || {
+            let mut work = state.path().as_os_str().to_owned();
+            work.push(".amplify-gen3-backend");
+            let cipher = locallycloud_state::StateCipher::from_env()
+                .map_err(|_| "Amplify Gen 3 backend state key is unavailable")?;
+            let packs = locallycloud_compute::runtime_pack::RuntimePacks::new(amplify_packs);
+            let backend = Arc::new(locallycloud_amplify::gen3::BackendRuntime::new(
+                Arc::new(packs),
+                work.into(),
+                Arc::new(cipher),
+            ));
+            let handler = locallycloud_amplify::gen3::register_with_state(
+                &registry,
+                state,
+                amplify_port,
+                ssr,
+                backend.clone(),
+            )?;
+            Ok::<_, &'static str>((handler, backend))
+        })
+        .await
+    };
     let waf = {
         let state = state.clone();
         let resolver = Arc::new(gateway_waf.clone());
@@ -969,7 +1127,11 @@ async fn main() {
         let registry = Arc::downgrade(&registry);
         let state = state.clone();
         match tokio::task::spawn_blocking(move || {
-            locallycloud_cloudtrail::CloudTrailService::with_state(registry, state)
+            locallycloud_cloudtrail::CloudTrailService::with_state_and_config(
+                registry,
+                state,
+                startup.cloudtrail,
+            )
         })
         .await
         {
@@ -1005,18 +1167,28 @@ async fn main() {
         .await;
     }
     let rds_registry = registry.clone();
-    let rds_registration =
-        tokio::task::spawn_blocking(move || locallycloud_rds::register(&rds_registry))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result.map_err(|error| error.to_string()));
-    let rds = match rds_registration {
-        Ok(rds) => rds,
-        Err(error) => {
-            tracing::error!(%error, "failed to register RDS");
-            std::process::exit(4);
-        }
-    };
+    let rds_config = startup.rds;
+    let rds_data_dir = rds_config.data_dir.clone();
+    let rds = match tokio::task::spawn_blocking(move || {
+        locallycloud_rds::register(&rds_registry, rds_config, rds_packs)
+    })
+    .await
+    {
+        Ok(Ok(handler)) => Ok(handler),
+        Ok(Err(error)) => Err(("state_initialization_failed", error.to_string())),
+        Err(error) => Err(("initializer_task_failed", error.to_string())),
+    }
+    .unwrap_or_else(|(cause_code, error)| {
+        tracing::error!(
+            service = "rds",
+            operation = "startup",
+            cause_code,
+            directory = %rds_data_dir.display(),
+            %error,
+            "RDS startup failed. Check LOCALLYCLOUD_RDS_DATA_DIR"
+        );
+        std::process::exit(4);
+    });
     if let Err(error) = rds.recover_runtime().await {
         tracing::error!(%error,"RDS runtime recovery failed; data retained");
         std::process::exit(4);
@@ -1039,7 +1211,10 @@ async fn main() {
             }
         }
     };
-    let rds_data_config = locallycloud_rds_data::RdsDataConfig::default();
+    let rds_data_config = locallycloud_rds_data::RdsDataConfig {
+        runtime: startup.rds_data,
+        ..Default::default()
+    };
     let rds_data_handle = match locallycloud_rds_data::register_with_cluster_resolver(
         &registry,
         rds_data_config,
@@ -1057,7 +1232,10 @@ async fn main() {
         certificates: acm,
     };
     let server = LocallyCloudServer::new(config, registry)
+        .with_finops(ledger.clone())
         .with_tls_state(state.clone())
+        .with_amplify(amplify)
+        .with_amplify_gen3(amplify_gen3)
         .with_tls_resolver(Arc::new(domain_tls))
         .with_architecture_source(Arc::new(
             locallycloud_architecture::CloudFormationTopology::default(),
@@ -1080,6 +1258,8 @@ async fn main() {
         })
         .await;
     ecs_runtime.shutdown().await;
+    amplify_ssr.shutdown().await;
+    amplify_backend.shutdown().await;
     ec2.shutdown().await;
     if let Some(handler) = lambda_handler {
         handler.shutdown().await;
@@ -1092,6 +1272,13 @@ async fn main() {
     rds.shutdown().await;
     if let Some(dns) = dns {
         dns.shutdown().await;
+    }
+    if ledger.flush().await.is_err() {
+        tracing::error!(
+            service = "finops",
+            cause_code = "shutdown_flush_failed",
+            "Failed to flush usage"
+        );
     }
     if let Err(err) = server_result {
         tracing::error!(error = %err, "server terminated with error");

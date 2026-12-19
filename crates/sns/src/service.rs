@@ -177,7 +177,8 @@ impl NativeHandler for SnsHandler {
             .headers
             .get("x-amz-target")
             .and_then(|v| v.to_str().ok());
-        let (protocol, op, input) = Input::classify(x_amz_target, &request.body);
+        let (protocol, op, input) =
+            Input::classify_request(x_amz_target, &request.body, request.uri.query());
         let op = match op {
             Some(o) => o,
             None => {
@@ -207,21 +208,20 @@ impl NativeHandler for SnsHandler {
                     .unwrap_or_default(),
                 _ => "*".into(),
             };
-            if locallycloud_core::integration::authorization::authorize_native_read(
-                &self.registry,
-                &request,
-                "sns",
-                &format!("sns:{op}"),
-                &resource,
-            )
-            .is_err()
+            if let Err(refusal) =
+                locallycloud_core::integration::authorization::authorize_native_read_explained(
+                    &self.registry,
+                    &request,
+                    "sns",
+                    &format!("sns:{op}"),
+                    &resource,
+                )
             {
-                return SnsError::AuthorizationError("Not authorized to read SNS resources".into())
-                    .into_response_for_operation(
-                        protocol.aws(),
-                        &request.request_id,
-                        diagnostic_operation,
-                    );
+                return SnsError::from(refusal).into_response_for_operation(
+                    protocol.aws(),
+                    &request.request_id,
+                    diagnostic_operation,
+                );
             }
         }
         let ctx = Ctx {
@@ -269,7 +269,16 @@ impl NativeHandler for SnsHandler {
                         );
                     }
                 }
-                serialize(protocol, &op, &reply, &request.request_id)
+                let mut response = serialize(protocol, &op, &reply, &request.request_id);
+                if let Some(topic) = input
+                    .get("TopicArn")
+                    .filter(|v| TopicArn::parse(v).is_some())
+                {
+                    response
+                        .extensions_mut()
+                        .insert(locallycloud_core::metering::UsageResource(topic));
+                }
+                response
             }
             Err(err) => err.into_response_for_operation(
                 protocol.aws(),
@@ -305,7 +314,7 @@ pub fn register(registry: &Arc<ServiceRegistry>) -> Result<(), crate::persistenc
     register_with_config_and_endpoint(
         registry,
         crate::SnsConfig::default(),
-        "http://localhost:4566",
+        crate::config::DEFAULT_PUBLIC_ENDPOINT,
         &[],
     )
 }
@@ -335,7 +344,7 @@ pub fn register_with_state(
         registry,
         state,
         crate::SnsConfig::default(),
-        "http://localhost:4566",
+        crate::config::DEFAULT_PUBLIC_ENDPOINT,
         &[],
     )
 }
@@ -366,7 +375,13 @@ fn register_handler(registry: &Arc<ServiceRegistry>, handler: Arc<SnsHandler>) {
     // Internal service-principal calls use Query routing without fabricated SigV4 credentials.
     // Publish operations are unambiguous; identity authorization remains in the dispatcher.
     let mut metadata = ServiceMetadata::new(AwsProtocol::Query, None);
-    metadata.known_actions = vec!["Publish".into(), "PublishBatch".into()];
+    // Subscribers follow `ConfirmSubscription` and `Unsubscribe` links as unsigned GETs.
+    metadata.known_actions = vec![
+        "Publish".into(),
+        "PublishBatch".into(),
+        "ConfirmSubscription".into(),
+        "Unsubscribe".into(),
+    ];
     registry.register_native(ServiceName::new("sns"), metadata, handler);
 }
 
@@ -409,6 +424,7 @@ mod tests {
                 x_amz_target: None,
                 host: None,
                 path: "/",
+                query: None,
                 body: body.as_bytes(),
             };
             let decision = locallycloud_core::router::resolve(&registry, &input).unwrap();
@@ -601,6 +617,7 @@ mod tests {
                 region: "us-east-1".into(),
                 account: "000000000000".into(),
                 request_id: "rid".into(),
+                display_name: None,
             },
         };
         let saved = crate::persistence::SavedTopic::from_state(&*topic.read().await);
@@ -765,6 +782,7 @@ mod tests {
                 region: "us-east-1".into(),
                 account: "000000000000".into(),
                 request_id: "rid".into(),
+                display_name: None,
             },
         };
         // This is the accepted-publish commit; deliberately stop before scheduling fanout.
@@ -1342,5 +1360,198 @@ mod tests {
             ))
             .await;
         assert_eq!(repeated.status(), 200);
+    }
+
+    #[derive(Default)]
+    struct CapturedEmail(
+        std::sync::Mutex<Vec<locallycloud_core::integration::email::ServiceEmail>>,
+    );
+
+    #[async_trait::async_trait]
+    impl locallycloud_core::integration::email::InternalEmailSender for CapturedEmail {
+        async fn send(
+            &self,
+            email: locallycloud_core::integration::email::ServiceEmail,
+        ) -> Result<String, locallycloud_core::integration::email::EmailError> {
+            self.0.lock().unwrap().push(email);
+            Ok("captured".into())
+        }
+    }
+
+    async fn emails_after(
+        mail: &CapturedEmail,
+        count: usize,
+    ) -> Vec<locallycloud_core::integration::email::ServiceEmail> {
+        for _ in 0..200 {
+            if mail.0.lock().unwrap().len() >= count {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        mail.0.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn email_subscriptions_confirm_by_mailed_link_and_receive_notifications() {
+        let reg = registry();
+        let sns = handler(&reg, "sns");
+        let topic = sns_json(
+            &sns,
+            "CreateTopic",
+            json!({"Name": "reports", "Attributes": {"DisplayName": "Reports"}}),
+        )
+        .await;
+        let topic_arn = topic["TopicArn"].as_str().unwrap().to_owned();
+        let without_backend = sns
+            .handle(json_req(
+                "AmazonSimpleNotificationService",
+                "Subscribe",
+                json!({
+                    "TopicArn": topic_arn, "Protocol": "email", "Endpoint": "ops@example.test"
+                }),
+            ))
+            .await;
+        assert_eq!(without_backend.status(), 400);
+
+        let mail = Arc::new(CapturedEmail::default());
+        reg.set_email_sender(mail.clone());
+        let invalid = sns
+            .handle(json_req(
+                "AmazonSimpleNotificationService",
+                "Subscribe",
+                json!({
+                    "TopicArn": topic_arn, "Protocol": "email", "Endpoint": "not-an-address"
+                }),
+            ))
+            .await;
+        assert_eq!(invalid.status(), 400);
+        let pending = sns_json(
+            &sns,
+            "Subscribe",
+            json!({
+                "TopicArn": topic_arn, "Protocol": "email", "Endpoint": "ops@example.test"
+            }),
+        )
+        .await;
+        assert_eq!(pending["SubscriptionArn"], "pending confirmation");
+        let json_sub = sns_json(
+            &sns,
+            "Subscribe",
+            json!({
+                "TopicArn": topic_arn, "Protocol": "email-json", "Endpoint": "audit@example.test",
+                "ReturnSubscriptionArn": true
+            }),
+        )
+        .await;
+        let sent = emails_after(&mail, 2).await;
+        assert_eq!(sent.len(), 2);
+        let confirmation = &sent[0];
+        assert_eq!(confirmation.to, "ops@example.test");
+        assert_eq!(confirmation.from, "Reports <no-reply@sns.amazonaws.com>");
+        assert_eq!(
+            confirmation.subject,
+            "AWS Notification - Subscription Confirmation"
+        );
+        assert!(confirmation.text.contains(&topic_arn));
+        for email in &sent {
+            let token = email
+                .text
+                .split("Token=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned();
+            sns_json(
+                &sns,
+                "ConfirmSubscription",
+                json!({"TopicArn": topic_arn, "Token": token}),
+            )
+            .await;
+        }
+
+        sns_json(
+            &sns,
+            "Publish",
+            json!({
+                "TopicArn": topic_arn, "Subject": "Daily report", "Message": "report body"
+            }),
+        )
+        .await;
+        let sent = emails_after(&mail, 4).await;
+        assert_eq!(sent.len(), 4);
+        let plain = sent
+            .iter()
+            .find(|e| e.to == "ops@example.test" && e.subject == "Daily report")
+            .unwrap();
+        assert!(plain.text.starts_with("report body\n\n--\n"));
+        assert!(plain.text.contains("Action=Unsubscribe&SubscriptionArn="));
+        let envelope = sent
+            .iter()
+            .find(|e| e.to == "audit@example.test" && e.subject == "Daily report")
+            .unwrap();
+        let envelope: Value = serde_json::from_str(&envelope.text).unwrap();
+        assert_eq!(envelope["Type"], "Notification");
+        assert_eq!(envelope["Message"], "report body");
+        assert!(envelope["UnsubscribeURL"]
+            .as_str()
+            .unwrap()
+            .ends_with(json_sub["SubscriptionArn"].as_str().unwrap()));
+
+        sns_json(
+            &sns,
+            "Publish",
+            json!({"TopicArn": topic_arn, "Message": "untitled"}),
+        )
+        .await;
+        let sent = emails_after(&mail, 6).await;
+        assert!(sent.iter().any(|e| e.subject == "AWS Notification Message"));
+    }
+
+    #[tokio::test]
+    async fn email_subscriptions_can_be_confirmed_by_configuration() {
+        let reg = registry();
+        let config = crate::SnsConfig {
+            auto_confirm_email_subscriptions: true,
+            email_sender: "alerts@example.test".into(),
+            ..Default::default()
+        };
+        let mail = Arc::new(CapturedEmail::default());
+        reg.set_email_sender(mail.clone());
+        let store = SnsStore::new();
+        let handler = SnsHandler::from_store(
+            Arc::downgrade(&reg),
+            store,
+            config,
+            "http://localhost:4566",
+            &[],
+        )
+        .unwrap();
+        let sns: Arc<dyn NativeHandler> = Arc::new(handler);
+        let topic = sns_json(&sns, "CreateTopic", json!({"Name": "auto"})).await;
+        let topic_arn = topic["TopicArn"].as_str().unwrap();
+        let sub = sns_json(
+            &sns,
+            "Subscribe",
+            json!({
+                "TopicArn": topic_arn, "Protocol": "email", "Endpoint": "ops@example.test"
+            }),
+        )
+        .await;
+        assert!(sub["SubscriptionArn"]
+            .as_str()
+            .unwrap()
+            .starts_with("arn:aws:sns:"));
+        sns_json(
+            &sns,
+            "Publish",
+            json!({"TopicArn": topic_arn, "Message": "hello"}),
+        )
+        .await;
+        let sent = emails_after(&mail, 1).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].from, "AWS Notifications <alerts@example.test>");
+        assert!(sent[0].text.starts_with("hello"));
     }
 }

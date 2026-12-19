@@ -6,6 +6,7 @@ mod change_sets;
 mod contract_tests;
 mod cross_stack;
 mod documents;
+mod outputs;
 mod pagination;
 mod protection;
 mod rollback;
@@ -32,7 +33,7 @@ use crate::model::{
     Output, PendingRollback, ReconcileAction, Stack, StackEvent, StackResource, StackStatus,
 };
 use crate::proto::Query;
-use crate::provision::{Provisioner, Replacement};
+use crate::provision::{same_physical_resource, Provisioner, Replacement};
 use crate::store::{CfnStore, ChangeSet, ChangeSetChange};
 use crate::template::{resolve, ResolveCtx, ResolvedResource, ResourcePolicy, Template};
 use crate::xml::{query_envelope, text_el, xml_escape};
@@ -86,7 +87,7 @@ pub struct CfnHandler {
     registry: Weak<ServiceRegistry>,
     caller_access_key: Option<String>,
     response_endpoint: String,
-    permissive_s3_sources: Option<Arc<locallycloud_s3::S3CredentialSources>>,
+    permissive_s3_sources: Arc<locallycloud_s3::S3CredentialSources>,
     execution_role: Option<String>,
     source_stack_arn: Option<String>,
     caller_context: BTreeMap<String, Vec<String>>,
@@ -103,8 +104,8 @@ impl CfnHandler {
             source_stack_arn: None,
             caller_context: BTreeMap::new(),
             delegated_caller: None,
-            permissive_s3_sources: None,
-            response_endpoint: "http://127.0.0.1:4566".into(),
+            permissive_s3_sources: Default::default(),
+            response_endpoint: crate::config::DEFAULT_RESPONSE_ENDPOINT.into(),
         }
     }
 
@@ -114,6 +115,7 @@ impl CfnHandler {
             region.to_string(),
             account.to_string(),
         )
+        .with_config(self.store.config)
         .with_caller_access_key(self.caller_access_key.clone())
         .with_s3_sources(self.permissive_s3_sources.clone())
         .with_execution_role(self.execution_role.clone(), self.source_stack_arn.clone())
@@ -166,6 +168,7 @@ impl CfnHandler {
                 )
             })?;
         let authorization = ServiceRoleAuthorizationRequest {
+            execution_region: Some(region.into()),
             delegated_caller: self.delegated_caller.clone(),
             caller_context: self.caller_context.clone(),
             source_arn: Some(stack_arn.into()),
@@ -338,6 +341,28 @@ impl CfnHandler {
                 .as_ref()
                 .is_none_or(|s| s.status == StackStatus::DeleteComplete)
         {
+            if let Some(change) = self
+                .store
+                .review_change_set(account, region, &requested_name)
+            {
+                if !request.members("RetainResources")?.is_empty() {
+                    return Err(CfnError::Validation(
+                        "RetainResources can only be specified for a stack in DELETE_FAILED".into(),
+                    ));
+                }
+                let _permit = self.store.operation(account, region, &change.stack_name)?;
+                let mut stack = review_stack(&change);
+                stack.status = StackStatus::DeleteComplete;
+                stack.events.push(event(
+                    &stack.stack_name,
+                    STACK_TYPE,
+                    stack.status.as_str(),
+                    None,
+                ));
+                self.store
+                    .delete_review_stack(account, region, stack)
+                    .await?;
+            }
             return Ok(String::new());
         }
         let name = existing
@@ -485,6 +510,7 @@ impl CfnHandler {
                 status: StackStatus::CreateInProgress,
                 template_body: String::new(),
                 parameters: Default::default(),
+                ssm_keys: Default::default(),
                 resources: Vec::new(),
                 outputs: Vec::new(),
                 events: Vec::new(),
@@ -547,7 +573,13 @@ impl CfnHandler {
                 .await?;
             let template = Template::parse(&body)?;
             check_capabilities(&request, &template)?;
-            let parameters = effective_parameters(&request, &template, existing.as_ref())?;
+            let StackParameters {
+                inputs,
+                values: parameters,
+                ssm_keys,
+            } = self
+                .resolve_parameters(&request, &template, existing.as_ref(), region, account)
+                .await?;
             let conditions = template.evaluate_conditions(region, account, &parameters)?;
             let active = template.active_resources(&conditions)?;
             template.active_outputs(&conditions, &active)?;
@@ -562,6 +594,7 @@ impl CfnHandler {
                     .is_some_and(|old| old.role_arn == stack.role_arn)
                 && stack.template_body == body
                 && stack.parameters == parameters
+                && stack.ssm_keys == ssm_keys
                 && (!request.tags_specified() || stack.tags == request.tags())
                 && desired_policy
                     .as_ref()
@@ -577,9 +610,11 @@ impl CfnHandler {
             request
                 .documents
                 .insert("TemplateBody".into(), body.clone());
+            snapshot_parameters(&mut request, &inputs, &parameters, &ssm_keys);
             if operation == "CreateStack" {
                 stack.template_body = body;
                 stack.parameters = parameters;
+                stack.ssm_keys = ssm_keys;
             }
         } else {
             Template::parse(&stack.template_body)?;
@@ -603,6 +638,7 @@ impl CfnHandler {
         {
             stack.template_body = stable.template_body;
             stack.parameters = stable.parameters;
+            stack.ssm_keys = stable.ssm_keys;
         }
         if !matches!(
             operation,
@@ -741,6 +777,17 @@ impl CfnHandler {
             .map(|existing| existing.stack_name.clone())
             .or_else(|| review.as_ref().map(|change| change.stack_name.clone()))
             .unwrap_or(stack);
+        // Initial change sets for the same stack must share the same review ID.
+        let review_permit = if change_type == "CREATE" {
+            Some(self.store.operation(account, region, &stack)?)
+        } else {
+            None
+        };
+        let existing = if review_permit.is_some() {
+            self.store.get(account, region, &stack).or(existing)
+        } else {
+            existing
+        };
         if existing.is_none()
             && (stack.len() > 128
                 || !stack
@@ -787,13 +834,20 @@ impl CfnHandler {
         let body = execution.resolve_template_body(q, region, account).await?;
         let template = Template::parse(&body)?;
         check_capabilities(q, &template)?;
-        let params = effective_parameters(q, &template, existing.as_ref())?;
+        let StackParameters {
+            inputs,
+            values: params,
+            ssm_keys,
+        } = execution
+            .resolve_parameters(q, &template, existing.as_ref(), region, account)
+            .await?;
         let conditions = template.evaluate_conditions(region, account, &params)?;
         let active = template.active_resources(&conditions)?;
         let changes = change_set_changes(existing.as_ref(), &active, region, account, &params)?;
         let unchanged = existing.as_ref().is_some_and(|old| {
             old.template_body == body
                 && old.parameters == params
+                && old.ssm_keys == ssm_keys
                 && old.role_arn == execution.execution_role
                 && (!q.tags_specified() || old.tags == q.tags())
         });
@@ -820,19 +874,7 @@ impl CfnHandler {
             }
         }
         request.params.remove("TemplateURL");
-        request
-            .params
-            .retain(|key, _| !key.starts_with("Parameters.member."));
-        for (index, (name, value)) in params.iter().enumerate() {
-            request.params.insert(
-                format!("Parameters.member.{}.ParameterKey", index + 1),
-                name.clone(),
-            );
-            request.params.insert(
-                format!("Parameters.member.{}.ParameterValue", index + 1),
-                value.clone(),
-            );
-        }
+        snapshot_parameters(&mut request, &inputs, &params, &ssm_keys);
         let inserted = self
             .store
             .insert_change(
@@ -908,9 +950,9 @@ impl CfnHandler {
         let entries = cs.changes.iter().map(|change| {
             let physical = change.physical_id.as_deref()
                 .map(|id| text_el("PhysicalResourceId", id)).unwrap_or_default();
-            (change.logical_id.clone(),format!("<member><Type>Resource</Type><ResourceChange>{}{}{}<Action>{}</Action></ResourceChange></member>",
+            (change.logical_id.clone(),format!("<member><Type>Resource</Type><ResourceChange>{}{}{}{}</ResourceChange></member>",
                 text_el("LogicalResourceId", &change.logical_id),
-                text_el("ResourceType", &change.resource_type), physical, change.action))
+                text_el("ResourceType", &change.resource_type), physical, text_el("Action", &change.action)))
         });
         let changes = pagination::page(
             q,
@@ -921,8 +963,21 @@ impl CfnHandler {
             entries,
             "Changes",
         )?;
+        let parameters = cs
+            .request
+            .documents
+            .get("TemplateBody")
+            .and_then(|body| Template::parse(body).ok())
+            .map(|template| {
+                render_parameters(
+                    &cs.request.parameters(),
+                    &cs.request.resolved_ssm,
+                    Some(&template.parameter_declarations().into_iter().collect()),
+                )
+            })
+            .unwrap_or_default();
         Ok(format!(
-            "{}{}{}{}{}{}{}{}{}{changes}",
+            "{}{}{}{}{}{}{}{}{}<Parameters>{parameters}</Parameters>{changes}",
             text_el("ChangeSetId", &cs.id),
             text_el("ChangeSetName", &cs.name),
             text_el("StackId", &cs.stack_id),
@@ -975,7 +1030,13 @@ impl CfnHandler {
         let body = self.resolve_template_body(q, region, account).await?;
         let template = Template::parse(&body)?;
         check_capabilities(q, &template)?;
-        let parameters = effective_parameters(q, &template, None)?;
+        let StackParameters {
+            values: parameters,
+            ssm_keys,
+            ..
+        } = self
+            .resolve_parameters(q, &template, None, region, account)
+            .await?;
         let conditions = template.evaluate_conditions(region, account, &parameters)?;
         let active = template.active_resources(&conditions)?;
         let outputs = template.active_outputs(&conditions, &active)?;
@@ -1040,6 +1101,7 @@ impl CfnHandler {
             status,
             template_body: body,
             parameters,
+            ssm_keys,
             resources,
             outputs,
             events,
@@ -1073,7 +1135,13 @@ impl CfnHandler {
         let template = Template::parse(&body)?;
         check_capabilities(q, &template)?;
         let previous_template = Template::parse(&existing.template_body)?;
-        let parameters = effective_parameters(q, &template, Some(&existing))?;
+        let StackParameters {
+            values: parameters,
+            ssm_keys,
+            ..
+        } = self
+            .resolve_parameters(q, &template, Some(&existing), region, account)
+            .await?;
         let conditions = template.evaluate_conditions(region, account, &parameters)?;
         let active = template.active_resources(&conditions)?;
         let output_exprs = template.active_outputs(&conditions, &active)?;
@@ -1187,6 +1255,7 @@ impl CfnHandler {
                     .unwrap_or_else(|| crate::model::StableTemplate {
                         template_body: existing.template_body.clone(),
                         parameters: existing.parameters.clone(),
+                        ssm_keys: existing.ssm_keys.clone(),
                     })
             });
         let stack = Stack {
@@ -1225,6 +1294,11 @@ impl CfnHandler {
                 existing.parameters.clone()
             } else {
                 parameters
+            },
+            ssm_keys: if update_failed {
+                existing.ssm_keys.clone()
+            } else {
+                ssm_keys
             },
             resources,
             outputs: if update_failed {
@@ -1997,7 +2071,14 @@ impl CfnHandler {
                     .await
                 {
                     Ok(updated) => {
-                        let replacement_failure = if current.ref_value != updated.ref_value {
+                        let replaced = !same_physical_resource(
+                            &decl.resource_type,
+                            &current.ref_value,
+                            Some(&previous_properties),
+                            &updated.ref_value,
+                            Some(&props),
+                        );
+                        let replacement_failure = if replaced {
                             policy
                                 .and_then(|policy| {
                                     policy
@@ -2012,8 +2093,8 @@ impl CfnHandler {
                         } else {
                             None
                         };
-                        let deferred = crate::provision::defers_replacement(&decl.resource_type)
-                            && current.ref_value != updated.ref_value;
+                        let deferred =
+                            replaced && crate::provision::defers_replacement(&decl.resource_type);
                         if let Some(resource) = resources
                             .iter_mut()
                             .find(|resource| resource.logical_id == decl.logical_id)
@@ -2248,7 +2329,7 @@ impl CfnHandler {
             .map(|(key, value, export)| {
                 Ok(Output {
                     key: key.clone(),
-                    value: crate::template::resolve_to_string(value, &ctx)?,
+                    value: outputs::resolve_value(value, &ctx, &self.response_endpoint)?,
                     export_name: export
                         .as_ref()
                         .map(|value| crate::template::resolve_to_string(value, &ctx))
@@ -2406,6 +2487,7 @@ impl CfnHandler {
                     ReconcileAction::Updated {
                         logical_id,
                         resource_type,
+                        previous_properties,
                         ..
                     } => {
                         events.push(event(
@@ -2439,7 +2521,13 @@ impl CfnHandler {
                                     resource.status = "UPDATE_ROLLBACK_COMPLETE".into();
                                     resource.rollback = None;
                                     resource.pending_cleanup.retain(|retired| {
-                                        retired.physical_id != restored.ref_value
+                                        !same_physical_resource(
+                                            resource_type,
+                                            &retired.physical_id,
+                                            Some(&retired.properties),
+                                            &restored.ref_value,
+                                            Some(previous_properties),
+                                        )
                                     });
                                     resource.lifecycle = existing
                                         .iter()
@@ -2727,16 +2815,16 @@ impl CfnHandler {
             .ok_or_else(|| CfnError::Validation(format!("Stack with id {name} does not exist")))?;
         let stack = resource_view(stack);
         let entries = stack.resources.iter().map(|r| {
+            let (reason, timestamp) = resource_status_fields(&stack, r);
             (
                 r.logical_id.clone(),
                 format!(
-                    "<member>{}{}{}{}{}<LastUpdatedTimestamp>{}</LastUpdatedTimestamp></member>",
+                    "<member>{}{}{}{}{reason}{}</member>",
                     text_el("LogicalResourceId", &r.logical_id),
                     physical_resource_id(r),
                     text_el("ResourceType", &r.resource_type),
                     text_el("ResourceStatus", &r.status),
-                    resource_status_reason(&stack, r),
-                    xml_escape(&stack.creation_time),
+                    text_el("LastUpdatedTimestamp", timestamp),
                 ),
             )
         });
@@ -2930,41 +3018,23 @@ impl NativeHandler for CfnHandler {
                     })
             })
             .unwrap_or_else(|| "*".into());
-            let allowed = locallycloud_core::integration::authorization::authorize_native_read(
-                &self.registry,
-                &request,
-                "cloudformation",
-                &format!("cloudformation:{op}"),
-                &resource,
-            )
-            .is_ok();
-            let list_allowed = op != "DescribeStacks"
-                || stack_name.is_some()
-                || locallycloud_core::integration::authorization::authorize_native_read(
+            let read = |action: &str, resource: &str| {
+                locallycloud_core::integration::authorization::authorize_native_read_explained(
                     &self.registry,
                     &request,
                     "cloudformation",
-                    "cloudformation:ListStacks",
-                    "*",
+                    action,
+                    resource,
                 )
-                .is_ok();
-            if !allowed || !list_allowed {
-                locallycloud_core::observability::log_service_error(
-                    "cloudformation",
-                    None,
-                    &request.request_id,
-                    "AccessDenied",
-                    403,
-                );
-                return locallycloud_core::error_mapping::AwsError::new(
-                    "AccessDenied",
-                    "Not authorized to perform this CloudFormation operation",
-                    403,
-                )
-                .with_request_id(request.request_id.clone())
-                .with_xml_namespace(crate::error::CFN_XMLNS)
-                .render(AwsProtocol::Query)
-                .into_response();
+                .err()
+            };
+            let refusal = read(&format!("cloudformation:{op}"), &resource).or_else(|| {
+                (op == "DescribeStacks" && stack_name.is_none())
+                    .then(|| read("cloudformation:ListStacks", "*"))
+                    .flatten()
+            });
+            if let Some(refusal) = refusal {
+                return crate::error::access_denied(&refusal, &request.request_id);
             }
         }
         let execution = Self {
@@ -3034,7 +3104,7 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     state: Arc<locallycloud_state::StateDb>,
 ) -> Result<(), String> {
-    register_with_state_and_endpoint(registry, state, "http://127.0.0.1:4566")
+    register_with_state_and_endpoint(registry, state, crate::config::DEFAULT_RESPONSE_ENDPOINT)
 }
 
 /// Register with the same endpoint advertised to compute guests.
@@ -3057,9 +3127,7 @@ pub fn register_with_state_and_endpoint_config(
     response_endpoint: &str,
     config: crate::CloudFormationConfig,
 ) -> Result<(), String> {
-    let sources = Arc::new(locallycloud_s3::S3CredentialSources::from_lookup(
-        &|name| std::env::var_os(name),
-    )?);
+    let sources = Arc::new(locallycloud_s3::S3CredentialSources::default());
     register_with_state_endpoint_config_and_s3_sources(
         registry,
         state,
@@ -3092,7 +3160,7 @@ pub fn register_with_state_endpoint_config_and_s3_sources(
             source_stack_arn: None,
             caller_context: BTreeMap::new(),
             delegated_caller: None,
-            permissive_s3_sources: Some(sources),
+            permissive_s3_sources: sources,
             response_endpoint: response_endpoint.into(),
         }),
     );
@@ -3153,7 +3221,7 @@ fn parameter_no_echo(definition: &Value) -> bool {
         .is_some_and(|value| value == true || value.as_str() == Some("true"))
 }
 
-fn effective_parameters(
+fn input_parameters(
     q: &Query,
     template: &Template,
     previous: Option<&Stack>,
@@ -3161,8 +3229,11 @@ fn effective_parameters(
     let declarations: BTreeMap<_, _> = template.parameter_declarations().into_iter().collect();
     let previous = previous
         .map(|stack| {
-            Template::parse(&stack.template_body)
-                .map(|template| template.effective_parameters(&stack.parameters))
+            Template::parse(&stack.template_body).map(|template| {
+                let mut values = template.effective_parameters(&stack.parameters);
+                values.extend(stack.ssm_keys.clone());
+                values
+            })
         })
         .transpose()?;
     let mut supplied = BTreeMap::new();
@@ -3229,6 +3300,73 @@ fn effective_parameters(
     Ok(parameters)
 }
 
+struct StackParameters {
+    inputs: BTreeMap<String, String>,
+    values: BTreeMap<String, String>,
+    ssm_keys: BTreeMap<String, String>,
+}
+
+impl CfnHandler {
+    async fn resolve_parameters(
+        &self,
+        q: &Query,
+        template: &Template,
+        previous: Option<&Stack>,
+        region: &str,
+        account: &str,
+    ) -> Result<StackParameters, CfnError> {
+        let inputs = input_parameters(q, template, previous)?;
+        let mut values = inputs.clone();
+        let mut ssm_keys = BTreeMap::new();
+        let mut fetched: BTreeMap<&String, String> = BTreeMap::new();
+        let provisioner = self
+            .provisioner(region, account)
+            .with_delegated_caller(self.delegated_caller.clone());
+        for name in template.ssm_parameter_names() {
+            let key = inputs.get(&name).ok_or(CfnError::Internal)?;
+            let value = match (q.resolved_ssm.get(&name), fetched.entry(key)) {
+                (Some(value), _) => value.clone(),
+                (None, std::collections::btree_map::Entry::Occupied(entry)) => entry.get().clone(),
+                (None, std::collections::btree_map::Entry::Vacant(entry)) => entry
+                    .insert(provisioner.resolve_ssm_string(key).await?)
+                    .clone(),
+            };
+            values.insert(name.clone(), value);
+            ssm_keys.insert(name, key.clone());
+        }
+        Ok(StackParameters {
+            inputs,
+            values,
+            ssm_keys,
+        })
+    }
+}
+
+fn snapshot_parameters(
+    q: &mut Query,
+    inputs: &BTreeMap<String, String>,
+    values: &BTreeMap<String, String>,
+    ssm_keys: &BTreeMap<String, String>,
+) {
+    q.params
+        .retain(|key, _| !key.starts_with("Parameters.member."));
+    for (index, (name, value)) in inputs.iter().enumerate() {
+        q.params.insert(
+            format!("Parameters.member.{}.ParameterKey", index + 1),
+            name.clone(),
+        );
+        q.params.insert(
+            format!("Parameters.member.{}.ParameterValue", index + 1),
+            value.clone(),
+        );
+    }
+    q.resolved_ssm = values
+        .iter()
+        .filter(|(name, _)| ssm_keys.contains_key(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+}
+
 fn value_to_text(value: &Value) -> String {
     value
         .as_str()
@@ -3254,10 +3392,10 @@ fn change_set_changes(
         .iter()
         .map(|r| (r.logical_id.as_str(), r))
         .collect::<BTreeMap<_, _>>();
-    let new = next
+    let next_ids: BTreeSet<_> = next
         .iter()
-        .map(|r| (r.logical_id.as_str(), r))
-        .collect::<BTreeMap<_, _>>();
+        .map(|resource| resource.logical_id.as_str())
+        .collect();
     let params_changed = existing.is_some_and(|stack| stack.parameters != *params);
     let mut changes = Vec::new();
     for resource in next {
@@ -3287,7 +3425,7 @@ fn change_set_changes(
         }
     }
     for resource in previous {
-        if !new.contains_key(resource.logical_id.as_str()) {
+        if !next_ids.contains(resource.logical_id.as_str()) {
             changes.push(ChangeSetChange {
                 logical_id: resource.logical_id.clone(),
                 resource_type: resource.resource_type,
@@ -3317,6 +3455,7 @@ fn review_stack(cs: &ChangeSet) -> Stack {
         status: StackStatus::ReviewInProgress,
         template_body: String::new(),
         parameters: Default::default(),
+        ssm_keys: Default::default(),
         resources: Vec::new(),
         outputs: Vec::new(),
         events: vec![event(
@@ -3330,6 +3469,30 @@ fn review_stack(cs: &ChangeSet) -> Stack {
         last_updated_time: None,
         disable_rollback: false,
     }
+}
+
+fn render_parameters(
+    inputs: &BTreeMap<String, String>,
+    resolved_ssm: &BTreeMap<String, String>,
+    declarations: Option<&BTreeMap<String, Value>>,
+) -> String {
+    inputs
+        .iter()
+        .map(|(key, value)| {
+            // Corrupt stored templates must not reveal values when masking metadata is unavailable.
+            let hidden = declarations
+                .is_none_or(|declarations| declarations.get(key).is_some_and(parameter_no_echo));
+            let resolved = resolved_ssm
+                .get(key)
+                .map(|value| text_el("ResolvedValue", if hidden { "*****" } else { value }))
+                .unwrap_or_default();
+            format!(
+                "<member>{}{}{resolved}</member>",
+                text_el("ParameterKey", key),
+                text_el("ParameterValue", if hidden { "*****" } else { value })
+            )
+        })
+        .collect()
 }
 
 fn render_stack(stack: &Stack) -> String {
@@ -3351,28 +3514,22 @@ fn render_stack(stack: &Stack) -> String {
         })
         .collect();
     // Report effective defaults without mutating the stored values used by Ref/provisioning.
-    let declarations = Template::parse(&stack.template_body)
-        .ok()
-        .map(|template| template.parameter_declarations());
-    let parameters = Template::parse(&stack.template_body)
+    let template = Template::parse(&stack.template_body).ok();
+    let declarations = template
+        .as_ref()
+        .map(|template| template.parameter_declarations().into_iter().collect());
+    let mut inputs = template
+        .as_ref()
         .map(|template| template.effective_parameters(&stack.parameters))
-        .unwrap_or_else(|_| stack.parameters.clone());
-    let params: String = parameters
+        .unwrap_or_else(|| stack.parameters.clone());
+    inputs.extend(stack.ssm_keys.clone());
+    let resolved_ssm = stack
+        .parameters
         .iter()
-        .map(|(key, value)| {
-            // Corrupt stored templates must not reveal values when masking metadata is unavailable.
-            let hidden = declarations.as_ref().is_none_or(|declarations| {
-                declarations
-                    .iter()
-                    .any(|(name, definition)| name == key && parameter_no_echo(definition))
-            });
-            format!(
-                "<member>{}{}</member>",
-                text_el("ParameterKey", key),
-                text_el("ParameterValue", if hidden { "*****" } else { value })
-            )
-        })
+        .filter(|(name, _)| stack.ssm_keys.contains_key(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    let params = render_parameters(&inputs, &resolved_ssm, declarations.as_ref());
     let tags: String = stack
         .tags
         .iter()
@@ -3536,30 +3693,32 @@ fn render_resource_detail(stack: &Stack, r: &StackResource) -> String {
     format!("<member>{}</member>", resource_detail_inner(stack, r))
 }
 
-fn resource_status_reason(stack: &Stack, r: &StackResource) -> String {
-    stack
-        .events
-        .iter()
-        .rev()
-        .find(|event| event.logical_id == r.logical_id && event.status == r.status)
+fn resource_status_fields<'a>(stack: &'a Stack, r: &StackResource) -> (String, &'a str) {
+    let event = stack.events.iter().rev().find(|event| {
+        event.logical_id == r.logical_id
+            && event.resource_type == r.resource_type
+            && event.status == r.status
+    });
+    let reason = event
         .and_then(|event| event.reason.as_deref())
         .map(|reason| text_el("ResourceStatusReason", reason))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let timestamp = event.map_or(stack.creation_time.as_str(), |event| &event.timestamp);
+    (reason, timestamp)
 }
 
 fn resource_detail_inner(stack: &Stack, r: &StackResource) -> String {
-    let reason = resource_status_reason(stack, r);
+    let (reason, timestamp) = resource_status_fields(stack, r);
     format!(
-        "{}{}{}{}{}{}{}<Timestamp>{}</Timestamp><LastUpdatedTimestamp>{}</LastUpdatedTimestamp>",
+        "{}{}{}{}{}{}{reason}{}{}",
         text_el("StackId", &stack.stack_id),
         text_el("StackName", &stack.stack_name),
         text_el("LogicalResourceId", &r.logical_id),
         physical_resource_id(r),
         text_el("ResourceType", &r.resource_type),
         text_el("ResourceStatus", &r.status),
-        reason,
-        xml_escape(&stack.creation_time),
-        xml_escape(&stack.creation_time),
+        text_el("Timestamp", timestamp),
+        text_el("LastUpdatedTimestamp", timestamp),
     )
 }
 
@@ -3708,6 +3867,16 @@ async fn cleanup_network_replacements(
         let mut remaining = Vec::new();
         while let Some(retired) = resource.pending_cleanup.pop() {
             let event_start = events.len();
+            let retires_active = same_physical_resource(
+                &resource.resource_type,
+                &retired.physical_id,
+                Some(&retired.properties),
+                &resource.physical_id,
+                resource
+                    .lifecycle
+                    .as_ref()
+                    .map(|lifecycle| &lifecycle.properties),
+            );
             match provisioner
                 .deprovision_named(
                     &resource.logical_id,
@@ -3718,7 +3887,7 @@ async fn cleanup_network_replacements(
                 .await
             {
                 Ok(()) => {
-                    if retired.physical_id == resource.physical_id {
+                    if retires_active {
                         removed.insert(resource.logical_id.clone());
                         resource.status = "DELETE_COMPLETE".into();
                     }
@@ -3730,7 +3899,7 @@ async fn cleanup_network_replacements(
                     ));
                 }
                 Err(error) => {
-                    if retired.physical_id == resource.physical_id {
+                    if retires_active {
                         resource.status = "DELETE_FAILED".into();
                     }
                     events.push(event(
@@ -3805,6 +3974,7 @@ mod tests {
             status: StackStatus::CreateInProgress,
             template_body: String::new(),
             parameters: BTreeMap::new(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: vec![
@@ -3816,11 +3986,16 @@ mod tests {
             last_updated_time: None,
             disable_rollback: false,
         };
+        stack.events[1].timestamp = "2026-01-02T03:04:05Z".into();
         let view = resource_view(stack.clone());
         let pending = view.resource("Custom").unwrap();
         assert_eq!(pending.status, "CREATE_IN_PROGRESS");
         assert!(pending.physical_id.is_empty());
-        assert!(!resource_detail_inner(&view, pending).contains("<PhysicalResourceId>"));
+        let detail = resource_detail_inner(&view, pending);
+        assert!(!detail.contains("<PhysicalResourceId>"));
+        assert!(
+            detail.contains("<LastUpdatedTimestamp>2026-01-02T03:04:05Z</LastUpdatedTimestamp>")
+        );
         assert!(
             stack.resources.is_empty(),
             "reading must not create provider ownership"
@@ -4041,6 +4216,7 @@ mod tests {
         };
         let query = |name: &str, enabled: bool| Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: [
                 ("StackName".into(), name.into()),
                 ("TemplateBody".into(), template(name, enabled)),
@@ -4209,12 +4385,200 @@ mod tests {
         }
     }
 
+    // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-dynamodb-table.html
+    #[tokio::test]
+    async fn dynamodb_deletion_protection_blocks_stack_deletion_and_updates_in_place() {
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_dynamodb::register(&registry);
+        let handler = CfnHandler {
+            store: CfnStore::new(),
+            registry: Arc::downgrade(&registry),
+            caller_access_key: None,
+            execution_role: None,
+            source_stack_arn: None,
+            caller_context: BTreeMap::new(),
+            delegated_caller: None,
+            permissive_s3_sources: Default::default(),
+            response_endpoint: "http://127.0.0.1:4566".into(),
+        };
+        let region = "us-east-1";
+        let account = "000000000000";
+        let mut template = serde_json::json!({"Resources":{"DataTable":{"Type":"AWS::DynamoDB::Table","Properties":{
+            "TableName":"protected-stack-table","BillingMode":"PAY_PER_REQUEST",
+            "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+            "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"DeletionProtectionEnabled":true}}}});
+        let mut query = Query::parse(b"StackName=protected-stack");
+        query
+            .params
+            .insert("TemplateBody".into(), template.to_string());
+        handler
+            .dispatch("CreateStack", &query, region, account)
+            .await
+            .unwrap();
+        let initial = handler
+            .store
+            .get(account, region, "protected-stack")
+            .unwrap();
+        assert_eq!(initial.status, StackStatus::CreateComplete);
+        let stack_id = initial.stack_id.clone();
+        let physical_id = initial.resources[0].physical_id.clone();
+        let provisioner = handler.provisioner(region, account);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-amz-target",
+            "DynamoDB_20120810.DescribeTable".parse().unwrap(),
+        );
+        headers.insert(
+            "content-type",
+            "application/x-amz-json-1.0".parse().unwrap(),
+        );
+        let describe_body = Bytes::from(serde_json::json!({"TableName":physical_id}).to_string());
+        // Both an explicit false and removing the property disable protection without replacement.
+        for remove in [false, true] {
+            template["Resources"]["DataTable"]["Properties"]["DeletionProtectionEnabled"] =
+                serde_json::json!(true);
+            if remove {
+                query
+                    .params
+                    .insert("TemplateBody".into(), template.to_string());
+                handler
+                    .dispatch("UpdateStack", &query, region, account)
+                    .await
+                    .unwrap();
+            }
+            if remove {
+                template["Resources"]["DataTable"]["Properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("DeletionProtectionEnabled");
+            } else {
+                template["Resources"]["DataTable"]["Properties"]["DeletionProtectionEnabled"] =
+                    serde_json::json!(false);
+            }
+            query
+                .params
+                .insert("TemplateBody".into(), template.to_string());
+            handler
+                .dispatch("UpdateStack", &query, region, account)
+                .await
+                .unwrap();
+            let stack = handler
+                .store
+                .get(account, region, "protected-stack")
+                .unwrap();
+            assert_eq!(stack.status, StackStatus::UpdateComplete);
+            assert_eq!(stack.resources[0].physical_id, physical_id);
+            let (status, body) = provisioner
+                .call(
+                    "dynamodb",
+                    Method::POST,
+                    "/",
+                    headers.clone(),
+                    describe_body.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["Table"]
+                    ["DeletionProtectionEnabled"],
+                false
+            );
+        }
+        template["Resources"]["DataTable"]["Properties"]["DeletionProtectionEnabled"] =
+            serde_json::json!(true);
+        query
+            .params
+            .insert("TemplateBody".into(), template.to_string());
+        handler
+            .dispatch("UpdateStack", &query, region, account)
+            .await
+            .unwrap();
+        handler
+            .dispatch("DeleteStack", &query, region, account)
+            .await
+            .unwrap();
+        let failed = handler
+            .store
+            .get(account, region, "protected-stack")
+            .unwrap();
+        assert_eq!(failed.status, StackStatus::DeleteFailed);
+        assert_eq!(failed.resources[0].status, "DELETE_FAILED");
+        assert!(failed
+            .events
+            .iter()
+            .any(|event| event.status == "DELETE_FAILED"
+                && event
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("protected against deletion"))));
+        let (status, body) = provisioner
+            .call(
+                "dynamodb",
+                Method::POST,
+                "/",
+                headers.clone(),
+                describe_body.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["Table"]["DeletionProtectionEnabled"],
+            true
+        );
+        headers.insert(
+            "x-amz-target",
+            "DynamoDB_20120810.UpdateTable".parse().unwrap(),
+        );
+        let (status, _) = provisioner
+            .call(
+                "dynamodb",
+                Method::POST,
+                "/",
+                headers.clone(),
+                Bytes::from(
+                    serde_json::json!({"TableName":physical_id,"DeletionProtectionEnabled":false})
+                        .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        handler
+            .dispatch("DeleteStack", &query, region, account)
+            .await
+            .unwrap();
+        assert_eq!(
+            handler
+                .store
+                .find(account, region, &stack_id)
+                .unwrap()
+                .status,
+            StackStatus::DeleteComplete
+        );
+        assert!(handler
+            .store
+            .get(account, region, "protected-stack")
+            .is_none());
+        headers.insert(
+            "x-amz-target",
+            "DynamoDB_20120810.DescribeTable".parse().unwrap(),
+        );
+        let (status, _) = provisioner
+            .call("dynamodb", Method::POST, "/", headers, describe_body)
+            .await
+            .unwrap();
+        assert_eq!(status, 400);
+    }
+
     #[tokio::test]
     async fn durable_completed_stack_restart_updates_and_deletes_actual_queue() {
         use locallycloud_state::{StateCipher, StateDb};
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/cfn-durable-tests")
-            .join(uuid::Uuid::new_v4().to_string());
+        let root = std::env::temp_dir().join(format!(
+            "locallycloud-cfn-durable-tests-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         let make_handler = || {
             let registry = Arc::new(ServiceRegistry::new());
@@ -4227,7 +4591,7 @@ mod tests {
                 source_stack_arn: None,
                 caller_context: BTreeMap::new(),
                 delegated_caller: None,
-                permissive_s3_sources: None,
+                permissive_s3_sources: Default::default(),
                 response_endpoint: "http://127.0.0.1:4566".into(),
             };
             (registry, handler)
@@ -4241,6 +4605,7 @@ mod tests {
         });
         let mut query = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: [
                 ("StackName".into(), "orders".into()),
                 ("TemplateBody".into(), template.to_string()),
@@ -4670,6 +5035,7 @@ mod tests {
         });
         let query = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: BTreeMap::from([
                 ("StackName".into(), "noecho-stack".into()),
                 ("TemplateBody".into(), raw.to_string()),
@@ -4780,6 +5146,7 @@ mod tests {
     fn failure_options_validate_without_inheriting_previous_stack_flags() {
         let q = |pairs: &[(&str, &str)]| Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: pairs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -4830,7 +5197,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
             });
             let (_registry, handler) = handler_with_s3(s3.clone());
-            let mut query = Query { documents: Default::default(), params: [
+            let mut query = Query { documents: Default::default(), resolved_ssm: Default::default(), params: [
                 ("StackName".into(), "stack".into()),
                 ("TemplateBody".into(), r#"{"Resources":{"First":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"first"}},"Second":{"Type":"AWS::S3::Bucket","DependsOn":"First","Properties":{"BucketName":"second"}}}}"#.into()),
             ].into() };
@@ -4889,6 +5256,7 @@ mod tests {
             let initial = serde_json::json!({"Parameters":{"Marker":{"Type":"String","Default":"old"}},"Resources":{"First":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"first"}}},"Outputs":{"Marker":{"Value":{"Ref":"Marker"}}}});
             let mut query = Query {
                 documents: Default::default(),
+                resolved_ssm: Default::default(),
                 params: [
                     ("StackName".into(), "stack".into()),
                     ("TemplateBody".into(), initial.to_string()),
@@ -5087,6 +5455,7 @@ mod tests {
                     status: StackStatus::CreateComplete,
                     template_body,
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources: vec![StackResource {
                         rollback: None,
                         logical_id: "Bucket".into(),
@@ -5602,6 +5971,7 @@ mod tests {
                     status: StackStatus::CreateComplete,
                     template_body: body,
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources,
                     outputs: Vec::new(),
                     events: Vec::new(),
@@ -5694,6 +6064,7 @@ mod tests {
                     status: StackStatus::CreateComplete,
                     template_body,
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources: vec![
                         StackResource {
                             rollback: None,
@@ -5967,6 +6338,7 @@ mod tests {
         });
         let mut query = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: [
                 ("StackName".into(), "traced".into()),
                 ("TemplateBody".into(), template.to_string()),
@@ -6225,6 +6597,7 @@ mod tests {
                     status: StackStatus::UpdateComplete,
                     template_body: changed_body,
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources: updated,
                     outputs: Vec::new(),
                     events,
@@ -6300,7 +6673,7 @@ mod interrupted_progress_tests {
             source_stack_arn: None,
             caller_context: BTreeMap::new(),
             delegated_caller: None,
-            permissive_s3_sources: None,
+            permissive_s3_sources: Default::default(),
             response_endpoint: "http://127.0.0.1:4566".into(),
         }
     }
@@ -6348,9 +6721,10 @@ mod interrupted_progress_tests {
     #[tokio::test]
     async fn interrupted_create_and_update_expose_and_recover_owned_resources() {
         for updating in [false, true] {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../compatibility-tests/.work/cfn-progress-recovery")
-                .join(uuid::Uuid::new_v4().to_string());
+            let root = std::env::temp_dir().join(format!(
+                "locallycloud-cfn-progress-recovery-{}",
+                uuid::Uuid::new_v4()
+            ));
             let db = StateDb::open(root.join("state.sqlite3")).unwrap();
             let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[47; 32])).unwrap();
             let registry = Arc::new(ServiceRegistry::new());
@@ -6386,6 +6760,7 @@ mod interrupted_progress_tests {
                     .create_stack(
                         &Query {
                             documents: Default::default(),
+                            resolved_ssm: Default::default(),
                             params: [
                                 ("StackName".into(), name.into()),
                                 ("TemplateBody".into(), baseline.to_string()),
@@ -6403,6 +6778,7 @@ mod interrupted_progress_tests {
             }
             let query = Query {
                 documents: Default::default(),
+                resolved_ssm: Default::default(),
                 params: [
                     ("StackName".into(), name.into()),
                     ("TemplateBody".into(), desired.to_string()),
@@ -6426,6 +6802,7 @@ mod interrupted_progress_tests {
                     status: StackStatus::CreateInProgress,
                     template_body: desired.to_string(),
                     parameters: BTreeMap::new(),
+                    ssm_keys: Default::default(),
                     resources: Vec::new(),
                     outputs: Vec::new(),
                     events: Vec::new(),

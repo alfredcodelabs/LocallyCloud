@@ -30,8 +30,9 @@ closes the questions that depend on it.
 
 ## What the view reads
 
-The server builds the topology from the stack's deployed resources and processed
-template, using read-only calls. The browser receives resource identities, flows
+The server reads every page of CloudFormation `ListStackResources` and joins it
+with the processed template. The dashboard profile needs permission to list stack
+resources. A failed page stops the review load to avoid a partial inventory. The browser receives resource identities, flows
 and classifications; property values and policy documents stay on the server.
 
 | Evidence | Meaning |
@@ -121,6 +122,35 @@ Saved views and the diagram do not change the report. **Download Markdown** and
 browser. Like the review, it reflects declared configuration, not observed
 behavior.
 
+## Documented trust boundaries
+
+Save the review JSON and give the agent the relevant architecture decisions and
+control matrix. Ask it to propose `add-boundaries` through `propose_model_change`.
+The agent supplies a list of `views`. Each view needs an ID, name, node IDs and a
+`boundary` with the stage, crossing, actor, data, control, owner, source and flow IDs.
+Optionally include `boundary.context` (up to 1,024 characters) to describe who
+has access, typical volume, inherited controls and the impact of an incorrect
+change. Edit that context in the dashboard and save the review JSON to keep it.
+Avoid secrets and personal data. Context appears in exports and is available to
+the MCP companion. It does not change severity or verify a control.
+
+Expand a boundary to review open findings and decisions due for another review.
+Select a title to edit its decision. A crossing without a configured flow still
+needs a check even if its gap count is zero.
+
+Use an empty `flowIds` list for a documented crossing with no matching flow.
+Only configured or proposed flows between selected resources qualify.
+
+Open the proposal against the exact saved review, check the scope and accept it
+to add the views. Save the updated JSON. To refresh later, open that file first
+and choose **Refresh from server**. Missing resources and flows appear in the
+boundary summary. The dashboard never reads source documents from disk.
+
+A resource can participate in several crossings. The report counts gaps within
+each view independently, so the counts can overlap. STRIDE progress counts
+categories with a current decision. Evidence counts refer to recorded references.
+Verify each control separately.
+
 ## Agent companion (MCP)
 
 An optional stdio MCP server lets an agent read a saved review and write proposals.
@@ -147,7 +177,7 @@ in your agent's MCP configuration; Node.js 22 or later is required.
 | `list_pending_questions` | Pending questions per target, or one target's questions and answers. |
 | `read_evidence` | Declared facts, unresolved references and recorded evidence for one target. |
 | `propose_answer` | A proposed answer for a question; requires the current digest. |
-| `propose_model_change` | A proposed design-only component or flow. |
+| `propose_model_change` | Propose a component, flow or documented boundary views. |
 
 Agents never compute severity, close findings or verify controls. A proposal made
 against an older revision or digest is rejected. Labels, notes and evidence are

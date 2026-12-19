@@ -68,20 +68,29 @@ fn validate_query_name(name: &str) -> Result<(), SsmError> {
     Ok(())
 }
 // The current store retains its current version only. Unknown versions/labels remain missing.
-pub(super) fn query_name(name: &str, scope: &Scope) -> Result<(String, Option<String>), SsmError> {
+pub(super) fn query_name(
+    name: &str,
+    scope: &Scope,
+) -> Result<(Scope, String, Option<String>), SsmError> {
     validate_query_name(name)?;
     let name = name.trim();
-    let name = if name.starts_with("arn:") {
-        let prefix = format!(
-            "arn:aws:ssm:{}:{}:parameter/",
-            scope.region, scope.account_id
-        );
-        let raw = name
-            .strip_prefix(&prefix)
+    let (owner, name) = if name.starts_with("arn:") {
+        let arn = locallycloud_core::integration::arn::Arn::parse(name)
+            .map_err(|_| SsmError::Validation)?;
+        if arn.partition != "aws"
+            || arn.service != "ssm"
+            || !arn.has_valid_account()
+            || arn.region != scope.region
+        {
+            return Err(SsmError::ParameterNotFound);
+        }
+        let raw = arn
+            .resource
+            .strip_prefix("parameter/")
             .ok_or(SsmError::ParameterNotFound)?;
-        format!("/{raw}")
+        (Scope::new(&arn.account_id, &arn.region), format!("/{raw}"))
     } else {
-        name.to_owned()
+        (scope.clone(), name.to_owned())
     };
     let (base, selector) = name
         .rsplit_once(':')
@@ -97,7 +106,7 @@ pub(super) fn query_name(name: &str, scope: &Scope) -> Result<(String, Option<St
     }) {
         return Err(SsmError::Validation);
     }
-    Ok((base.to_owned(), selector))
+    Ok((owner, base.to_owned(), selector))
 }
 
 #[cfg(test)]
@@ -118,6 +127,7 @@ mod tests {
                     false,
                     None,
                     1.0,
+                    None,
                 )
                 .unwrap();
         }

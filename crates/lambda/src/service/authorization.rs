@@ -22,9 +22,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
         .headers
         .get("x-locallycloud-verified-internal-scope")
         .is_some_and(|v| v == "1");
-    let denied = || {
-        LambdaError::AccessDenied("User is not authorized to perform this Lambda operation".into())
-    };
+    let denied = LambdaError::unexplained_denial;
     let external = req
         .headers
         .get("x-locallycloud-verified-external-sigv4")
@@ -58,8 +56,10 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
     let segments: Vec<&str> = req.uri.path().trim_matches('/').split('/').collect();
     let method = req.method.as_str();
     let function = |name: &str| -> Result<String, LambdaError> {
-        let name = resolve_function_name(&percent_decode_path(name), &req.region)?;
-        Ok(function_arn(&req.region, &req.account_id, &name))
+        let decoded = percent_decode_path(name);
+        let owner = crate::model::invocation_account(&decoded, &req.region, &req.account_id)?;
+        let name = resolve_function_name(&decoded, &req.region)?;
+        Ok(function_arn(&req.region, &owner, &name))
     };
     let event_function = |name: &str| -> Result<String, LambdaError> {
         let reference = crate::event_invoke::reference(
@@ -83,13 +83,18 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
         })?;
         Ok(format!("{base}:{qualifier}"))
     };
-    let layer = |name: &str| -> String {
-        format!(
-            "arn:aws:lambda:{}:{}:layer:{}",
-            req.region,
-            req.account_id,
-            percent_decode_path(name)
-        )
+    let layer = |name: &str| -> Result<String, LambdaError> {
+        let reference = crate::layer_policy::LayerReference::from_path(
+            name,
+            "1",
+            &req.region,
+            &req.account_id,
+        )?;
+        Ok(crate::model::layer_arn(
+            &req.region,
+            &reference.owner,
+            &reference.name,
+        ))
     };
     let mut context =
         locallycloud_core::integration::request_context::verified_request_context(req);
@@ -102,8 +107,15 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
         Target::Any => "*".to_string(),
         Target::Function(name) => function(name)?,
         Target::QualifiedFunction(name) => event_function(name)?,
-        Target::Layer(name) => layer(name),
-        Target::LayerVersion(name, version) => format!("{}:{version}", layer(name)),
+        Target::Layer(name) => layer(name)?,
+        Target::LayerVersionByArn => layer_version_by_arn(req)?.arn(&req.region),
+        Target::LayerVersion(name, version) => crate::layer_policy::LayerReference::from_path(
+            name,
+            version,
+            &req.region,
+            &req.account_id,
+        )?
+        .arn(&req.region),
         Target::Mapping(uuid) => mapping_arn(req, uuid),
         Target::Arn(arn) => percent_decode_path(arn),
         Target::FunctionInBody => function(body_function_name(req)?.as_str())?,
@@ -115,7 +127,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
     };
     let authorize = |action: &str, resource: String, context: BTreeMap<String, Vec<String>>| {
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: identity.clone(),
                 delegated_identity: delegated_identity.clone(),
                 source_service: "lambda".into(),
@@ -123,7 +135,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
                 resource,
                 context,
             })
-            .map_err(|_| denied())
+            .map_err(LambdaError::from)
     };
     context.insert("aws:requestedregion".into(), vec![req.region.clone()]);
     if action == "CreateEventSourceMapping" || action == "TagResource" {
@@ -160,15 +172,14 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
                 ))
             })
             .map(|mapping| mapping.tags)
-    } else if let Some(name) = resource.strip_prefix(&format!(
-        "arn:aws:lambda:{}:{}:function:",
-        req.region, req.account_id
-    )) {
-        handler.store.get_tags(
-            &req.account_id,
-            &req.region,
-            name.split(':').next().unwrap_or(name),
-        )
+    } else if let Ok(arn) = locallycloud_core::integration::arn::Arn::parse(&resource) {
+        arn.resource.strip_prefix("function:").and_then(|name| {
+            handler.store.get_tags(
+                &arn.account_id,
+                &arn.region,
+                name.split(':').next().unwrap_or(name),
+            )
+        })
     } else {
         None
     };
@@ -184,11 +195,16 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
         .into_iter()
         .map(|(key, value)| (key.to_ascii_lowercase(), value))
         .collect();
-    if action == "InvokeFunction" {
+    if action == "GetLayerVersion" {
+        let reference = crate::layer_policy::LayerReference::parse(&resource, &req.region)?;
+        check_layer_access(handler, req, &reference)?;
+    } else if action == "InvokeFunction" {
+        let owner = resource.split(':').nth(4).ok_or_else(denied)?.to_owned();
+        context.insert("aws:resourceaccount".into(), vec![owner.clone()]);
         let name = resource.split(':').nth(6).ok_or_else(denied)?;
         let document = handler
             .store
-            .permissions_for_resource(&req.account_id, &req.region, name, &resource)
+            .permissions_for_resource(&owner, &req.region, name, &resource)
             .filter(|statements| !statements.is_empty())
             .map(|statements| json!({"Version":"2012-10-17", "Statement":statements}).to_string());
         if internal {
@@ -206,7 +222,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
             }
         }
         evaluator
-            .authorize_resource_policy(
+            .authorize_resource_policy_explained(
                 AuthorizationRequest {
                     request_identity: identity.clone(),
                     delegated_identity: delegated_identity.clone(),
@@ -216,9 +232,9 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
                     context: context.clone(),
                 },
                 document.as_deref(),
-                &req.account_id,
+                &owner,
             )
-            .map_err(|_| denied())?;
+            .map_err(LambdaError::from)?;
     } else {
         if matches!(
             delegated_identity,
@@ -251,6 +267,7 @@ pub(super) fn check(handler: &LambdaHandler, req: &ServiceRequest) -> Result<(),
             authorize("iam:PassRole", role.into(), conditions)?;
             evaluator.authorize_service_role_trust(
                 locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest {
+ execution_region: Some(req.region.clone()),
                     delegated_caller: locallycloud_core::integration::identity::trusted_role(req),
                     caller_context: BTreeMap::new(),
                     caller: identity.clone(),
@@ -275,6 +292,7 @@ pub(super) enum Target<'a> {
     QualifiedFunction(&'a str),
     Layer(&'a str),
     LayerVersion(&'a str, &'a str),
+    LayerVersionByArn,
     Mapping(&'a str),
     Arn(&'a str),
     FunctionInBody,
@@ -288,8 +306,11 @@ pub(super) struct RouteAction<'a> {
 }
 
 impl RouteAction<'_> {
-    /// The API operation name: the IAM action, except `Invoke` (`lambda:InvokeFunction`).
+    /// The API operation name, including operations that share an IAM action.
     pub(super) fn operation(&self) -> &'static str {
+        if matches!(self.target, Target::LayerVersionByArn) {
+            return "GetLayerVersionByArn";
+        }
         match self.action {
             "InvokeFunction" => "Invoke",
             action => action,
@@ -394,6 +415,11 @@ pub(super) fn route_action<'a>(
         (["2019-09-25", "functions", name, "event-invoke-config", "list"], "GET") => {
             ("ListFunctionEventInvokeConfigs", Target::Function(name))
         }
+        (["2018-10-31", "layers"], "GET")
+            if query_value(query, "find").as_deref() == Some("LayerVersion") =>
+        {
+            ("GetLayerVersion", Target::LayerVersionByArn)
+        }
         (["2018-10-31", "layers"], "GET") => ("ListLayers", Target::Any),
         (["2018-10-31", "layers", name, "versions"], "POST") => {
             ("PublishLayerVersion", Target::Layer(name))
@@ -407,6 +433,17 @@ pub(super) fn route_action<'a>(
         (["2018-10-31", "layers", name, "versions", version], "DELETE") => {
             ("DeleteLayerVersion", Target::LayerVersion(name, version))
         }
+        (["2018-10-31", "layers", name, "versions", version, "policy"], "POST") => (
+            "AddLayerVersionPermission",
+            Target::LayerVersion(name, version),
+        ),
+        (["2018-10-31", "layers", name, "versions", version, "policy"], "GET") => {
+            ("GetLayerVersionPolicy", Target::LayerVersion(name, version))
+        }
+        (["2018-10-31", "layers", name, "versions", version, "policy", _], "DELETE") => (
+            "RemoveLayerVersionPermission",
+            Target::LayerVersion(name, version),
+        ),
         (["2019-09-30", "functions", name, "provisioned-concurrency"], "PUT") => {
             ("PutProvisionedConcurrencyConfig", Target::Function(name))
         }
@@ -457,6 +494,72 @@ fn mapping_arn(req: &ServiceRequest, uuid: &str) -> String {
         "arn:aws:lambda:{}:{}:event-source-mapping:{uuid}",
         req.region, req.account_id
     )
+}
+
+/// A layer attachment uses the caller's identity permission and the owner's version policy.
+pub(super) fn check_layer_access(
+    handler: &LambdaHandler,
+    req: &ServiceRequest,
+    reference: &crate::layer_policy::LayerReference,
+) -> Result<(), LambdaError> {
+    let registry = handler.registry.upgrade();
+    let evaluator = registry
+        .as_ref()
+        .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")))
+        .filter(|evaluator| evaluator.strict_sigv4_required());
+    let Some(evaluator) = evaluator else {
+        let account_grant = reference.owner == req.account_id
+            || handler
+                .layers
+                .policy(reference, &req.region)
+                .is_some_and(|policy| policy.grants_account(&req.account_id, None));
+        let organization = if account_grant {
+            None
+        } else {
+            registry
+                .and_then(|registry| registry.organizations_api(&ServiceName::new("organizations")))
+                .map(|api| api.organization_for_account(&req.account_id))
+                .transpose()
+                .map_err(|_| {
+                    LambdaError::InternalError("Organization membership is unavailable".into())
+                })?
+                .flatten()
+        };
+        return handler.layers.require_layer_access(
+            reference,
+            &req.region,
+            &req.account_id,
+            organization
+                .as_ref()
+                .map(|membership| membership.organization_id.as_str()),
+        );
+    };
+    let (request_identity, delegated_identity) =
+        verified_caller(evaluator.as_ref(), req).map_err(|_| LambdaError::unexplained_denial())?;
+    let policy = handler
+        .layers
+        .policy(reference, &req.region)
+        .filter(|policy| !policy.is_empty())
+        .map(|policy| policy.document());
+    let mut context =
+        locallycloud_core::integration::request_context::verified_request_context(req);
+    context.insert("aws:resourceaccount".into(), vec![reference.owner.clone()]);
+    context.insert("aws:requestedregion".into(), vec![req.region.clone()]);
+    evaluator
+        .authorize_resource_policy_explained(
+            AuthorizationRequest {
+                request_identity,
+                delegated_identity,
+                source_service: "lambda".into(),
+                action: crate::layer_policy::GET_LAYER_VERSION.into(),
+                resource: reference.arn(&req.region),
+                context,
+            },
+            policy.as_deref(),
+            &reference.owner,
+        )
+        .map_err(LambdaError::from)?;
+    handler.layers.require_layer_version(reference, &req.region)
 }
 
 #[cfg(test)]

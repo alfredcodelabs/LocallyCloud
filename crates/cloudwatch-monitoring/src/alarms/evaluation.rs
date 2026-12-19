@@ -40,35 +40,48 @@ impl Alarms {
             } else {
                 Vec::new()
             };
-            let mut buckets = Vec::new();
+            let count = config.evaluation_periods + 2;
+            let mut bounds = config.threshold.map(|threshold| (threshold, threshold));
+            let buckets;
             if !config.metrics.is_empty() {
-                buckets = math::Plan::parse(&config.metrics, &scope)?.buckets(
-                    domain,
+                let plan = math::Plan::parse(
+                    &config.metrics,
+                    config.threshold_metric_id.as_deref(),
                     &scope,
-                    end,
-                    config.evaluation_periods + 2,
                 )?;
-            } else {
-                for index in 0..config.evaluation_periods + 2 {
-                    let upper = end - index as i64 * period;
-                    let samples: Vec<_> = points
-                        .iter()
-                        .filter(|p| p.timestamp_ms >= upper - period && p.timestamp_ms < upper)
-                        .map(|p| p.value)
-                        .collect();
-                    buckets.push(
-                        (!samples.is_empty()).then(|| statistic(&config.statistic, &samples)),
-                    );
+                buckets = plan.buckets(domain, &scope, end, count)?;
+                if config.threshold_metric_id.is_some() {
+                    bounds = plan.anomaly_bounds(domain, &scope, end - count as i64 * period)?;
                 }
+            } else {
+                buckets = (0..count)
+                    .map(|index| {
+                        let upper = end - index as i64 * period;
+                        let samples: Vec<_> = points
+                            .iter()
+                            .filter(|p| p.timestamp_ms >= upper - period && p.timestamp_ms < upper)
+                            .map(|p| p.value)
+                            .collect();
+                        (!samples.is_empty()).then(|| statistic(&config.statistic, &samples))
+                    })
+                    .collect();
             }
-            let values: Vec<_> = buckets
+            let results: Vec<_> = buckets
+                .into_iter()
+                .map(|value| {
+                    value.zip(bounds).map(|(value, (lower, upper))| {
+                        config.comparison_operator.breaches(value, lower, upper)
+                    })
+                })
+                .collect();
+            let values: Vec<_> = results
                 .iter()
                 .flatten()
                 .copied()
                 .take(config.evaluation_periods as usize)
                 .collect();
             let real = values.len();
-            let breaches = values.iter().filter(|v| breaches(config, **v)).count() as u64;
+            let breaches = values.iter().filter(|v| **v).count() as u64;
             let missing = config.evaluation_periods - real as u64;
             let needed = config
                 .datapoints_to_alarm
@@ -97,16 +110,14 @@ impl Alarms {
                         }
                     }
                     _ => {
-                        let oldest_breach = buckets.iter().rposition(|value| {
-                            value.is_some_and(|value| self::breaches(config, value))
-                        });
+                        let oldest_breach = results.iter().rposition(|value| *value == Some(true));
                         let aged_breach = oldest_breach
                             .is_some_and(|index| index as u64 + 1 >= needed)
                             && real > 0
                             && breaches == real as u64;
                         if breaches >= needed || aged_breach {
                             "ALARM"
-                        } else if values.iter().any(|value| !self::breaches(config, *value)) {
+                        } else if values.contains(&false) {
                             "OK"
                         } else {
                             "INSUFFICIENT_DATA"

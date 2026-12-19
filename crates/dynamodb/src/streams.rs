@@ -12,10 +12,14 @@ use serde_json::{json, Map, Value};
 
 use crate::error::DdbError;
 use crate::ops::Ctx;
-use crate::store::TableStore;
-use crate::store::{KeyType, StreamRecord};
+use crate::store::{validate_table_name, KeyType, StreamRecord, TableData, TableStore};
 use crate::value::item_to_json;
 
+const MAX_LIST_STREAMS: u64 = 100;
+const MAX_GET_RECORDS: u64 = 1000;
+const MIN_STREAM_ARN_BYTES: usize = 37;
+const MAX_STREAM_ARN_BYTES: usize = 1024;
+const MAX_ITERATOR_BYTES: usize = 2048;
 /// The single shard id exposed per stream.
 const SHARD_ID: &str = "shardId-00000000000000000000-00000000";
 
@@ -43,55 +47,85 @@ fn table_name_from_stream_arn(arn: &str) -> Result<&str, DdbError> {
         .ok_or_else(|| DdbError::Validation(format!("invalid stream ARN: {arn}")))
 }
 
-pub(crate) async fn resolve_stream_table(
+async fn read_stream_table(
     ctx: &Ctx<'_>,
     stream_arn: &str,
-) -> Result<std::sync::Arc<crate::store::StoredTable>, DdbError> {
+) -> Result<tokio::sync::OwnedRwLockReadGuard<TableData>, DdbError> {
     let name = table_name_from_stream_arn(stream_arn)?;
     let table = ctx
         .store
         .get(ctx.account, ctx.region, name)
         .ok_or_else(|| DdbError::ResourceNotFound(format!("Stream not found: {stream_arn}")))?;
-    // The ARN must match the table's current stream ARN.
-    {
-        let guard = table.read().await;
-        if guard.stream_arn().as_deref() != Some(stream_arn) {
-            return Err(DdbError::ResourceNotFound(format!(
-                "Stream not found: {stream_arn}"
-            )));
-        }
+    let guard = table.data.clone().read_owned().await;
+    if guard.stream_arn().as_deref() != Some(stream_arn) {
+        return Err(DdbError::ResourceNotFound(format!(
+            "Stream not found: {stream_arn}"
+        )));
     }
-    Ok(table)
+    Ok(guard)
 }
 
 pub async fn list_streams(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
-    let filter = req.get("TableName").and_then(Value::as_str);
+    let limit = req
+        .get("Limit")
+        .map_or(Some(MAX_LIST_STREAMS), Value::as_u64)
+        .filter(|limit| *limit > 0)
+        .ok_or_else(|| DdbError::Validation("Limit must be a positive integer".into()))?
+        .min(MAX_LIST_STREAMS) as usize;
+    let filter = req
+        .get("TableName")
+        .map(|_| req_str(req, "TableName"))
+        .transpose()?;
+    if let Some(name) = filter {
+        validate_table_name(name)?;
+    }
+    let start = req
+        .get("ExclusiveStartStreamArn")
+        .map(|_| {
+            let arn = req_str(req, "ExclusiveStartStreamArn")?;
+            if !(MIN_STREAM_ARN_BYTES..=MAX_STREAM_ARN_BYTES).contains(&arn.len()) {
+                return Err(DdbError::Validation("invalid stream ARN length".into()));
+            }
+            let table = validate_stream_scope(ctx.account, ctx.region, arn)?;
+            validate_table_name(table)?;
+            Ok::<_, DdbError>(table)
+        })
+        .transpose()?;
     let mut streams = Vec::new();
-    for name in ctx.store.list_names(ctx.account, ctx.region) {
-        if let Some(f) = filter {
-            if f != name {
-                continue;
-            }
+    let mut last_arn = None;
+    let names = ctx.store.list_names(ctx.account, ctx.region);
+    for name in names.into_iter().filter(|name| {
+        filter.is_none_or(|table| table == name.as_str())
+            && start.is_none_or(|table| table < name.as_str())
+    }) {
+        let Some(table) = ctx.store.get(ctx.account, ctx.region, &name) else {
+            continue;
+        };
+        let guard = table.read().await;
+        let Some(arn) = guard.stream_arn() else {
+            continue;
+        };
+        if streams.len() == limit {
+            return Ok(json!({ "Streams": streams, "LastEvaluatedStreamArn": last_arn }));
         }
-        if let Some(table) = ctx.store.get(ctx.account, ctx.region, &name) {
-            let guard = table.read().await;
-            if let Some(arn) = guard.stream_arn() {
-                streams.push(json!({
-                    "StreamArn": arn,
-                    "TableName": name,
-                    "StreamLabel": guard.def.creation_date,
-                }));
-            }
-        }
+        streams.push(json!({
+            "StreamArn": arn,
+            "TableName": name,
+            "StreamLabel": guard.def.creation_date,
+        }));
+        last_arn = Some(arn);
     }
     Ok(json!({ "Streams": streams }))
 }
 
 pub async fn describe_stream(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> {
     let stream_arn = req_str(req, "StreamArn")?;
-    let table = resolve_stream_table(ctx, stream_arn).await?;
-    let guard = table.read().await;
-    let view_type = guard.def.stream_spec.as_ref().unwrap().view_type.clone();
+    let guard = read_stream_table(ctx, stream_arn).await?;
+    let spec = guard
+        .def
+        .stream_spec
+        .as_ref()
+        .ok_or_else(|| DdbError::ResourceNotFound(format!("Stream not found: {stream_arn}")))?;
     let key_schema: Vec<Value> = guard
         .def
         .key_schema
@@ -113,7 +147,7 @@ pub async fn describe_stream(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbErr
             "StreamArn": stream_arn,
             "StreamLabel": guard.def.creation_date,
             "StreamStatus": "ENABLED",
-            "StreamViewType": view_type,
+            "StreamViewType": spec.view_type,
             "CreationRequestDateTime": guard.def.creation_date.parse::<f64>().unwrap_or(0.0),
             "TableName": guard.def.name,
             "KeySchema": key_schema,
@@ -134,8 +168,7 @@ pub async fn get_shard_iterator(ctx: &Ctx<'_>, req: &Value) -> Result<Value, Ddb
         )));
     }
     let iterator_type = req_str(req, "ShardIteratorType")?;
-    let table = resolve_stream_table(ctx, stream_arn).await?;
-    let guard = table.read().await;
+    let guard = read_stream_table(ctx, stream_arn).await?;
 
     let position = match iterator_type {
         "TRIM_HORIZON" => 0usize,
@@ -166,8 +199,7 @@ pub async fn get_records(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
     let iterator = req_str(req, "ShardIterator")?;
     let (stream_arn, position) = decode_iterator(iterator)?;
     let limit = get_records_limit(req)?;
-    let table = resolve_stream_table(ctx, &stream_arn).await?;
-    let guard = table.read().await;
+    let guard = read_stream_table(ctx, &stream_arn).await?;
 
     let end = position
         .saturating_add(limit)
@@ -222,16 +254,16 @@ pub async fn get_records(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbError> 
 
 pub(crate) fn get_records_limit(body: &Value) -> Result<usize, DdbError> {
     let Some(value) = body.get("Limit") else {
-        return Ok(1000);
+        return Ok(MAX_GET_RECORDS as usize);
     };
     let limit = value
         .as_u64()
         .filter(|limit| *limit > 0)
         .ok_or_else(|| DdbError::Validation("Limit must be a positive integer".into()))?;
-    if limit > 1000 {
-        return Err(DdbError::LimitExceeded(
-            "GetRecords cannot return more than 1000 records".into(),
-        ));
+    if limit > MAX_GET_RECORDS {
+        return Err(DdbError::LimitExceeded(format!(
+            "GetRecords cannot return more than {MAX_GET_RECORDS} records"
+        )));
     }
     Ok(limit as usize)
 }
@@ -264,7 +296,7 @@ fn encode_iterator(stream_arn: &str, position: usize) -> String {
 }
 
 pub(crate) fn decode_iterator(iterator: &str) -> Result<(String, usize), DdbError> {
-    if iterator.is_empty() || iterator.len() > 2048 {
+    if iterator.is_empty() || iterator.len() > MAX_ITERATOR_BYTES {
         return Err(DdbError::Validation("invalid shard iterator".into()));
     }
     let decoded = b64()
@@ -296,11 +328,11 @@ pub(crate) fn validate_scope_values(account: &str, region: &str) -> Result<(), D
     Ok(())
 }
 
-pub(crate) fn validate_stream_scope(
+pub(crate) fn validate_stream_scope<'a>(
     account: &str,
     region: &str,
-    arn: &str,
-) -> Result<(), DdbError> {
+    arn: &'a str,
+) -> Result<&'a str, DdbError> {
     validate_scope_values(account, region)?;
     let prefix = format!("arn:aws:dynamodb:{region}:{account}:table/");
     let resource = arn.strip_prefix(&prefix).ok_or_else(|| {
@@ -312,7 +344,7 @@ pub(crate) fn validate_stream_scope(
     if table.is_empty() || label.is_empty() || table.contains('/') || label.contains('/') {
         return Err(DdbError::Validation("invalid stream ARN".into()));
     }
-    Ok(())
+    Ok(table)
 }
 
 pub(crate) struct NativeStreamsApi {
@@ -334,13 +366,9 @@ impl DynamoDbStreamsApi for NativeStreamsApi {
             account,
             region,
         };
-        let table = resolve_stream_table(&ctx, &arn)
+        let guard = read_stream_table(&ctx, &arn)
             .await
             .map_err(|error| error.to_string())?;
-        let guard = table.read().await;
-        if guard.stream_arn().as_deref() != Some(arn.as_str()) {
-            return Err("stream was replaced".into());
-        }
         match position.checked_sub(1) {
             None => Ok(String::new()),
             Some(index) => guard

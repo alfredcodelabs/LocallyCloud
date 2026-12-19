@@ -6,7 +6,7 @@
 //! enforced.
 
 pub mod config;
-pub use config::{SqsConfig, SqsEndpointStrategy};
+pub use config::{SqsConfig, SqsEndpointStrategy, SqsRuntimeConfig};
 pub mod error;
 pub mod md5;
 pub mod metrics;
@@ -19,4 +19,7 @@ pub mod service;
 pub mod store;
 
 pub use model::QueueUrlStyle;
-pub use service::{register, register_with_state, register_with_state_and_queue_urls};
+pub use service::{
+    register, register_with_state, register_with_state_and_queue_urls,
+    register_with_state_and_runtime_config,
+};

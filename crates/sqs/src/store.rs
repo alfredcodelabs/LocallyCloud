@@ -203,6 +203,7 @@ enum MoveTaskUpdate {
 /// Region/account-scoped queue store.
 #[derive(Default)]
 pub struct SqsStore {
+    pub(crate) runtime: crate::SqsRuntimeConfig,
     queues: DashMap<Key, Arc<GuardedQueue>>,
     recently_deleted: DashMap<Key, Instant>,
     move_tasks: DashMap<String, MoveTask>,
@@ -225,6 +226,11 @@ impl SqsStore {
         }
         store.persistence = Some(persistence);
         Ok(store)
+    }
+
+    pub(crate) fn with_runtime_config(mut self, runtime: crate::SqsRuntimeConfig) -> Self {
+        self.runtime = runtime;
+        self
     }
 
     pub fn persistence(&self) -> Option<&SqsPersistence> {

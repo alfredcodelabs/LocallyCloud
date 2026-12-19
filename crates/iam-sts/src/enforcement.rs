@@ -10,13 +10,38 @@
 //! is the same one that powers the Simulate APIs.
 //! See Requirement 22.
 
+use locallycloud_core::registry::{Disposition, ServiceName, ServiceRegistry};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use locallycloud_core::integration::RequestIdentity;
 
 use crate::error::IamStsError;
-use crate::policy::{evaluate, Decision, EvalRequest, PolicyDocument};
+use crate::policy::{denial_reason, evaluate, Decision, EvalRequest, PolicyDocument};
+use locallycloud_core::integration::authorization::{AuthorizationError, Denial, Refusal};
+
+/// Why `check_explained` refused a request.
+pub(crate) enum CheckFailure {
+    Denied(Denial),
+    Error(IamStsError),
+}
+
+impl From<IamStsError> for CheckFailure {
+    fn from(error: IamStsError) -> Self {
+        Self::Error(error)
+    }
+}
+
+/// Other services receive policy denials explained and IAM's own refusals as plain denials.
+impl From<CheckFailure> for Refusal {
+    fn from(failure: CheckFailure) -> Self {
+        match failure {
+            CheckFailure::Denied(denial) => Refusal::denied(denial),
+            CheckFailure::Error(IamStsError::AccessDenied(_)) => AuthorizationError::Denied.into(),
+            CheckFailure::Error(_) => AuthorizationError::Internal.into(),
+        }
+    }
+}
 use crate::store::IamStore;
 use crate::sts::SessionStore;
 
@@ -55,9 +80,14 @@ pub(crate) struct CallerContext {
     pub(crate) session: Option<Vec<PolicyDocument>>,
     attributes: BTreeMap<String, Vec<String>>,
     mfa_present: Option<bool>,
+    service_control: Vec<Vec<PolicyDocument>>,
 }
 
 impl CallerContext {
+    pub(crate) fn service_control_allows(&self, request: &EvalRequest) -> bool {
+        crate::service_control::allows(&self.service_control, request)
+    }
+
     pub(crate) fn attribute(&self, name: &str) -> Option<&str> {
         self.attributes
             .get(name)
@@ -73,16 +103,18 @@ impl CallerContext {
     ) -> bool {
         let mut context = context.clone();
         self.apply_attributes(&mut context);
-        evaluate(
-            &self.identity,
-            self.boundary.as_deref(),
-            self.session.as_deref(),
-            &EvalRequest {
-                action: action.into(),
-                resource: resource.into(),
-                context,
-            },
-        ) == Decision::Allowed
+        let request = EvalRequest {
+            action: action.into(),
+            resource: resource.into(),
+            context,
+        };
+        self.service_control_allows(&request)
+            && evaluate(
+                &self.identity,
+                self.boundary.as_deref(),
+                self.session.as_deref(),
+                &request,
+            ) == Decision::Allowed
     }
 
     pub(crate) fn denies(
@@ -140,6 +172,7 @@ pub(crate) fn strip_principal_attributes(context: &mut BTreeMap<String, Vec<Stri
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws:principal"))
             && !key.eq_ignore_ascii_case("aws:userid")
             && !key.eq_ignore_ascii_case("aws:multifactorauthpresent")
+            && !key.eq_ignore_ascii_case("aws:sourceidentity")
     });
 }
 
@@ -172,11 +205,87 @@ fn principal_attributes(
 pub struct EnforcementFilter {
     store: Arc<IamStore>,
     sessions: Arc<SessionStore>,
+    registry: Option<Weak<ServiceRegistry>>,
 }
 
 impl EnforcementFilter {
     pub fn new(store: Arc<IamStore>, sessions: Arc<SessionStore>) -> Self {
-        EnforcementFilter { store, sessions }
+        EnforcementFilter {
+            store,
+            sessions,
+            registry: None,
+        }
+    }
+
+    pub(crate) fn with_registry(
+        store: Arc<IamStore>,
+        sessions: Arc<SessionStore>,
+        registry: &Arc<ServiceRegistry>,
+    ) -> Self {
+        Self {
+            store,
+            sessions,
+            registry: Some(Arc::downgrade(registry)),
+        }
+    }
+
+    fn bind_organization(
+        &self,
+        account: &str,
+        mut caller: CallerContext,
+    ) -> Result<CallerContext, IamStsError> {
+        let unavailable =
+            || IamStsError::AccessDenied("Organization policy state is unavailable".into());
+        let Some(registry) = &self.registry else {
+            return Ok(caller);
+        };
+        let registry = registry.upgrade().ok_or_else(unavailable)?;
+        let name = ServiceName::new("organizations");
+        let Some(api) = registry.organizations_api(&name) else {
+            return if registry.disposition(&name) == Disposition::Native {
+                Err(unavailable())
+            } else {
+                Ok(caller)
+            };
+        };
+        let Some(policies) = api
+            .service_control_policies(account)
+            .map_err(|_| unavailable())?
+        else {
+            return Ok(caller);
+        };
+        caller
+            .attributes
+            .insert("aws:principalorgid".into(), vec![policies.organization_id]);
+        let linked_role = caller
+            .attribute("aws:principalarn")
+            .and_then(|arn| {
+                let name = arn.rsplit('/').next()?;
+                self.store
+                    .get_role(account, name)
+                    .filter(|role| role.arn == arn)
+            })
+            .is_some_and(|role| crate::service_linked::is_linked_role(&role, account));
+        if linked_role {
+            return Ok(caller);
+        }
+        if let Some(levels) = policies.levels {
+            if levels.is_empty() {
+                return Err(unavailable());
+            }
+            caller.service_control = levels
+                .into_iter()
+                .map(|level| {
+                    level
+                        .into_iter()
+                        .map(|document| {
+                            crate::service_control::parse(&document).map_err(|_| unavailable())
+                        })
+                        .collect()
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(caller)
     }
 
     /// Permissive never blocks. Strict denies callers or stored policy state that cannot be
@@ -199,12 +308,29 @@ impl EnforcementFilter {
         resource: &str,
         context: &BTreeMap<String, Vec<String>>,
     ) -> Result<(), IamStsError> {
+        self.check_explained(mode, identity, action, resource, context)
+            .map_err(|failure| match failure {
+                CheckFailure::Denied(denial) => IamStsError::AccessDenied(denial.message()),
+                CheckFailure::Error(error) => error,
+            })
+    }
+
+    /// `check_with_context`, keeping a policy denial structured for the caller's service.
+    pub(crate) fn check_explained(
+        &self,
+        mode: EnforcementMode,
+        identity: &RequestIdentity,
+        action: &str,
+        resource: &str,
+        context: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), CheckFailure> {
         if mode == EnforcementMode::Permissive {
             return Ok(());
         }
-        let access_key_id = identity.access_key_id.as_deref().ok_or_else(|| {
-            IamStsError::AccessDenied("request has no resolvable access key".into())
-        })?;
+        let access_key_id = identity
+            .access_key_id
+            .as_deref()
+            .ok_or_else(IamStsError::unresolvable_access_key)?;
         if self
             .sessions
             .resolve(access_key_id)
@@ -213,7 +339,7 @@ impl EnforcementFilter {
                 || (action.starts_with("sts:")
                     && !matches!(action, "sts:AssumeRole" | "sts:GetCallerIdentity")))
         {
-            return Err(IamStsError::AccessDenied("session credentials cannot perform this IAM/STS operation without supported MFA context".into()));
+            return Err(IamStsError::session_requires_mfa().into());
         }
         let caller = self.resolve_caller(&identity.account_id, access_key_id)?;
         let mut context = context.clone();
@@ -223,17 +349,43 @@ impl EnforcementFilter {
             resource: resource.to_string(),
             context,
         };
-        match evaluate(
+        if !caller.service_control_allows(&req) {
+            return Err(IamStsError::AccessDenied(
+                "Organization service control policies do not allow this action".into(),
+            )
+            .into());
+        }
+        let Some(reason) = denial_reason(
             &caller.identity,
             caller.boundary.as_deref(),
             caller.session.as_deref(),
             &req,
-        ) {
-            Decision::Allowed => Ok(()),
-            Decision::ImplicitDeny | Decision::ExplicitDeny => Err(IamStsError::AccessDenied(
-                format!("User is not authorized to perform: {action} on resource: {resource}"),
-            )),
+        ) else {
+            return Ok(());
+        };
+        match self.caller_display_arn(&identity.account_id, access_key_id) {
+            Some(principal_arn) => Err(CheckFailure::Denied(Denial {
+                principal_arn,
+                action: action.to_string(),
+                resource: resource.to_string(),
+                reason,
+            })),
+            None => Err(IamStsError::unexplained_denial(action, resource).into()),
         }
+    }
+
+    /// The caller ARN AWS prints in access-denied messages: the session ARN for
+    /// assumed roles rather than the role ARN policies match.
+    pub(crate) fn caller_display_arn(&self, account: &str, access_key_id: &str) -> Option<String> {
+        if let Some(root) = self.store.root_for_key(account, access_key_id) {
+            return Some(root.arn());
+        }
+        if let Some(session) = self.sessions.resolve(access_key_id) {
+            return (session.account == account).then_some(session.arn);
+        }
+        self.store
+            .user_for_key(account, access_key_id)
+            .map(|user| user.arn)
     }
 
     /// Resource/key policies may provide a direct Allow, but cannot override denies or limits.
@@ -261,7 +413,8 @@ impl EnforcementFilter {
     }
 
     /// Evaluate one role's stored identity policies and permission boundary.
-    pub fn check_role(
+    #[cfg(test)]
+    pub(crate) fn check_role(
         &self,
         account: &str,
         role_arn: &str,
@@ -291,7 +444,8 @@ impl EnforcementFilter {
         }
     }
 
-    pub fn role_policy_denies(
+    #[cfg(test)]
+    fn role_policy_denies(
         &self,
         account: &str,
         role_arn: &str,
@@ -347,22 +501,34 @@ impl EnforcementFilter {
             .transpose()?
             .map(|policy| vec![policy]);
         let user_id = session_name.map(|session| format!("{}:{session}", role.role_id));
-        Ok(CallerContext {
-            identity,
-            boundary,
-            session: None,
-            mfa_present: session_name.map(|_| false),
-            attributes: principal_attributes(
-                account,
-                &role.arn,
-                "AssumedRole",
-                user_id.as_deref(),
-                &role.tags,
-            ),
-        })
+        self.bind_organization(
+            account,
+            CallerContext {
+                identity,
+                boundary,
+                session: None,
+                mfa_present: session_name.map(|_| false),
+                service_control: Vec::new(),
+                attributes: principal_attributes(
+                    account,
+                    &role.arn,
+                    "AssumedRole",
+                    user_id.as_deref(),
+                    &role.tags,
+                ),
+            },
+        )
     }
 
     pub(crate) fn resolve_caller(
+        &self,
+        account: &str,
+        access_key_id: &str,
+    ) -> Result<CallerContext, IamStsError> {
+        self.bind_organization(account, self.resolve_identity(account, access_key_id)?)
+    }
+
+    fn resolve_identity(
         &self,
         account: &str,
         access_key_id: &str,
@@ -392,6 +558,7 @@ impl EnforcementFilter {
                     boundary: None,
                     session: session_policy,
                     mfa_present: Some(false),
+                    service_control: Vec::new(),
                     attributes: principal_attributes(
                         account,
                         &session.arn,
@@ -419,18 +586,23 @@ impl EnforcementFilter {
                 .map(|arn| self.policy_doc(account, arn))
                 .transpose()?
                 .map(|policy| vec![policy]);
+            let mut attributes = principal_attributes(
+                account,
+                &role.arn,
+                "AssumedRole",
+                Some(&session.user_id),
+                &session.attributes.principal_tags(&role.tags),
+            );
+            if let Some(source) = &session.attributes.source_identity {
+                attributes.insert("aws:sourceidentity".into(), vec![source.clone()]);
+            }
             return Ok(CallerContext {
                 identity,
                 boundary,
                 session: session_policy,
                 mfa_present: Some(false),
-                attributes: principal_attributes(
-                    account,
-                    &role.arn,
-                    "AssumedRole",
-                    Some(&session.user_id),
-                    &role.tags,
-                ),
+                service_control: Vec::new(),
+                attributes,
             });
         }
 
@@ -462,6 +634,7 @@ impl EnforcementFilter {
             boundary,
             session: None,
             mfa_present: None,
+            service_control: Vec::new(),
             attributes: principal_attributes(
                 account,
                 &user.arn,
@@ -513,7 +686,8 @@ fn parse_stored_policy(document: &str) -> Result<PolicyDocument, IamStsError> {
 }
 
 fn context_denies(caller: &CallerContext, request: &EvalRequest) -> bool {
-    evaluate(&caller.identity, None, None, request) == Decision::ExplicitDeny
+    !caller.service_control_allows(request)
+        || evaluate(&caller.identity, None, None, request) == Decision::ExplicitDeny
         || caller
             .boundary
             .as_ref()
@@ -539,6 +713,7 @@ fn root_context(account: &str, mfa_present: Option<bool>) -> CallerContext {
         boundary: None,
         session: None,
         mfa_present,
+        service_control: Vec::new(),
         attributes: principal_attributes(
             account,
             &format!("arn:aws:iam::{account}:root"),
@@ -1016,6 +1191,7 @@ mod tests {
                 session: None,
                 attributes: BTreeMap::new(),
                 mfa_present: None,
+                service_control: Vec::new(),
             };
             let forged = BTreeMap::from([
                 (

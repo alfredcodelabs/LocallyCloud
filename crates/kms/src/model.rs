@@ -17,6 +17,31 @@ impl Scope {
         }
     }
 
+    /// A full key/alias ARN selects its owner; the signing region still selects the endpoint.
+    pub(crate) fn for_key(
+        selector: &str,
+        account: &str,
+        region: &str,
+    ) -> Result<Self, crate::error::KmsError> {
+        use crate::error::KmsError;
+        if !selector.starts_with("arn:") {
+            return Ok(Self::new(account, region));
+        }
+        let arn = locallycloud_core::integration::arn::Arn::parse(selector)
+            .map_err(|_| KmsError::Validation)?;
+        if arn.partition != "aws"
+            || arn.service != "kms"
+            || !(arn.resource.starts_with("key/") || arn.resource.starts_with("alias/"))
+            || !arn.has_valid_account()
+        {
+            return Err(KmsError::Validation);
+        }
+        if arn.region != region {
+            return Err(KmsError::NotFound);
+        }
+        Ok(Self::new(&arn.account_id, region))
+    }
+
     pub(crate) fn key_arn(&self, key_id: &str) -> String {
         format!(
             "arn:aws:kms:{}:{}:key/{key_id}",

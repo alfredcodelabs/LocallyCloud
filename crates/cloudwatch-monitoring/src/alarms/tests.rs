@@ -553,6 +553,103 @@ fn metric_math_uses_actual_samples_fill_updates_and_delete() {
 }
 
 #[test]
+fn anomaly_alarm_uses_prior_samples_and_persists_its_threshold_id() {
+    // https://docs.aws.amazon.com/AmazonCloudWatch/latest/APIReference/API_PutMetricAlarm.html
+    let scope = ScopeKey {
+        account_id: "000000000000".into(),
+        region: "us-east-1".into(),
+    };
+    let domain = MonitoringDomain::default();
+    let path = std::env::temp_dir().join(format!(
+        "locallycloud-anomaly-alarm-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let db = Arc::new(locallycloud_state::StateDb::open(path.join("state.sqlite3")).unwrap());
+    let persistence = Arc::new(
+        persistence::Persistence::with_cipher(
+            db,
+            locallycloud_state::StateCipher::with_key(&[19; 32]),
+        )
+        .unwrap(),
+    );
+    let alarms = Alarms::new(Some(persistence.clone())).unwrap();
+    let mut config = json!({
+        "AlarmName":"service-latency",
+        "Metrics":[
+            {"Id":"series","ReturnData":true,"MetricStat":{"Metric":{"Namespace":"Demo","MetricName":"Latency"},"Period":60,"Stat":"Average"}},
+            {"Id":"band","Expression":"ANOMALY_DETECTION_BAND(series)"}
+        ],
+        "ThresholdMetricId":"band",
+        "EvaluationPeriods":1,
+        "ComparisonOperator":"LessThanLowerOrGreaterThanUpperThreshold"
+    });
+    alarms.process("PutMetricAlarm", &config, &scope).unwrap();
+    let end = now_ms() / 60_000 * 60_000;
+    let describe = || {
+        alarms
+            .process(
+                "DescribeAlarms",
+                &json!({"AlarmNames":["service-latency"]}),
+                &scope,
+            )
+            .unwrap()["MetricAlarms"][0]
+            .clone()
+    };
+    let put = |minutes: i64, value: f64| {
+        domain
+            .commit(vec![MetricObservation {
+                account_id: scope.account_id.clone(),
+                region: scope.region.clone(),
+                namespace: "Demo".into(),
+                metric_name: "Latency".into(),
+                dimensions: BTreeMap::new(),
+                timestamp_ms: end - minutes * 60_000 - 1000,
+                value,
+                unit: None,
+                storage_resolution: 60,
+                origin: MetricOrigin::PublicPutMetricData,
+                correlation_id: format!("latency-{minutes}-{value}"),
+            }])
+            .unwrap();
+    };
+    put(0, 40.0);
+    alarms.evaluate(&domain, end).unwrap();
+    assert_eq!(describe()["StateValue"], "INSUFFICIENT_DATA");
+    put(4, 8.0);
+    put(5, 12.0);
+    alarms.evaluate(&domain, end + 60_000).unwrap();
+    assert_eq!(describe()["StateValue"], "ALARM");
+    assert_eq!(describe()["ThresholdMetricId"], "band");
+    assert!(describe().get("Threshold").is_none());
+
+    config["ComparisonOperator"] = json!("LessThanLowerThreshold");
+    alarms.process("PutMetricAlarm", &config, &scope).unwrap();
+    alarms.evaluate(&domain, end + 60_000).unwrap();
+    assert_eq!(describe()["StateValue"], "OK");
+
+    let mut invalid = config.clone();
+    invalid["ThresholdMetricId"] = json!("series");
+    assert!(alarms.process("PutMetricAlarm", &invalid, &scope).is_err());
+    invalid["ThresholdMetricId"] = json!("band");
+    invalid["Threshold"] = json!(1);
+    assert!(alarms.process("PutMetricAlarm", &invalid, &scope).is_err());
+    assert_eq!(describe()["ThresholdMetricId"], "band");
+    drop(alarms);
+
+    let restored = Alarms::new(Some(persistence.clone())).unwrap();
+    let alarms = restored
+        .process("DescribeAlarms", &json!({}), &scope)
+        .unwrap();
+    assert_eq!(alarms["MetricAlarms"][0]["ThresholdMetricId"], "band");
+    assert_eq!(alarms["MetricAlarms"][0]["StateValue"], "OK");
+    assert!(alarms["MetricAlarms"][0].get("Threshold").is_none());
+    drop(restored);
+    drop(persistence);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn invalid_math_queries_fail_before_mutating_existing_alarm() {
     let scope = ScopeKey {
         account_id: "000000000000".into(),

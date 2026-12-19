@@ -17,6 +17,8 @@ use crate::error::LambdaError;
 
 /// Maximum total unzipped size accepted for a function package (AWS limit: 250 MB).
 pub const MAX_UNZIPPED_SIZE: u64 = 262_144_000;
+/// Emulator safeguard: bounds the entries read from a client archive; AWS documents no limit.
+const MAX_ZIP_ENTRIES: usize = 100_000;
 
 /// The result of storing a code package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,8 +91,7 @@ impl CodeStore {
 /// Validate a Zip archive before a control-plane mutation. This reads every entry so malformed
 /// compressed data is rejected immediately, checks traversal, and enforces the unzipped-size cap.
 pub fn validate_zip(zip_bytes: &[u8]) -> Result<(), LambdaError> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
-        .map_err(|e| LambdaError::InvalidParameterValue(format!("invalid Zip archive: {e}")))?;
+    let mut archive = open_archive(zip_bytes)?;
     let mut total = 0_u64;
     for index in 0..archive.len() {
         let mut entry = archive
@@ -119,9 +120,19 @@ pub fn validate_zip(zip_bytes: &[u8]) -> Result<(), LambdaError> {
 }
 
 /// Extract a Zip archive into `dest`, rejecting traversal entries and enforcing the size cap.
-fn extract_zip_into(zip_bytes: &[u8], dest: &Path) -> Result<(), LambdaError> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+fn open_archive(zip_bytes: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>, LambdaError> {
+    let archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| LambdaError::InvalidParameterValue(format!("invalid Zip archive: {e}")))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(LambdaError::InvalidParameterValue(format!(
+            "Zip archive has more than {MAX_ZIP_ENTRIES} entries"
+        )));
+    }
+    Ok(archive)
+}
+
+fn extract_zip_into(zip_bytes: &[u8], dest: &Path) -> Result<(), LambdaError> {
+    let mut archive = open_archive(zip_bytes)?;
 
     let mut total: u64 = 0;
     for i in 0..archive.len() {
@@ -187,6 +198,26 @@ mod tests {
     fn temp_root() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lc-codestore-{}", uuid::Uuid::new_v4()));
         dir
+    }
+
+    #[test]
+    fn archives_with_too_many_entries_are_rejected() {
+        let archive = |entries: usize| {
+            let mut buf = Vec::new();
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut buf));
+            for index in 0..entries {
+                writer
+                    .add_directory(format!("{index}/"), SimpleFileOptions::default())
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            buf
+        };
+        assert!(validate_zip(&archive(MAX_ZIP_ENTRIES)).is_ok());
+        assert!(matches!(
+            validate_zip(&archive(MAX_ZIP_ENTRIES + 1)),
+            Err(LambdaError::InvalidParameterValue(message)) if message.contains("entries")
+        ));
     }
 
     /// Build an in-memory zip from `(name, contents)` entries.

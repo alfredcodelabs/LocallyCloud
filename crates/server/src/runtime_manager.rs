@@ -24,7 +24,7 @@ Options:\n\
   --arch x86_64|arm64    Override automatic host architecture selection\n\
   --digest sha256:HEX    Pin install/update to an immutable image digest\n\
   -h, --help            Print this help\n\n\
-Examples: nodejs24.x, python3.14, ruby4.0, dotnet10, provided.al2023, postgres16.\n\
+Examples: nodejs26.x, nodejs24.x, python3.15, ruby4.0, dotnet10, provided.al2023, postgres16, amplifygen3-backend.\n\
 Preparation requires Python 3. Listing, rollback and removal do not.\n\
 No server, state database or KMS master key is required.";
 
@@ -808,6 +808,20 @@ async fn install(
     digest: Option<String>,
     update: bool,
 ) -> Result<Value, String> {
+    let reviewed = locallycloud_compute::runtime_pack::reviewed_image_digest(&spec.name, &arch);
+    let digest = if let Some(release) = reviewed {
+        if digest
+            .as_deref()
+            .is_some_and(|digest| digest != spec.reference && digest != release)
+        {
+            return Err(
+                "this runtime accepts only its reviewed image index or platform digest".into(),
+            );
+        }
+        None
+    } else {
+        digest
+    };
     let root = blocking(move || {
         private(&root)?;
         fs::canonicalize(root)
@@ -819,7 +833,7 @@ async fn install(
     let existing =
         blocking(move || installed(&inspect_root, Some(&name), Some(&inspect_arch))).await?;
     if let Some(row) = existing.first() {
-        if !update {
+        if !update || reviewed.is_some_and(|release| row["digest"] == release) {
             if digest
                 .as_ref()
                 .is_some_and(|d| row["digest"].as_str() != Some(d))
@@ -841,8 +855,12 @@ async fn install(
                 return Err("runtime changed concurrently; retry installation".into());
             }
             let mut result = row.clone();
-            result["operation"] = json!("install");
-            result["status"] = json!("already-installed");
+            result["operation"] = json!(if update { "update" } else { "install" });
+            result["status"] = json!(if update {
+                "up-to-date"
+            } else {
+                "already-installed"
+            });
             return Ok(result);
         }
     } else if update {
@@ -1112,6 +1130,13 @@ pub async fn execute(options: &Options) -> Result<(), String> {
                     let arch = row["architecture"]
                         .as_str()
                         .ok_or("runtime architecture missing")?;
+                    if let Some(release) =
+                        locallycloud_compute::runtime_pack::reviewed_image_digest(name, arch)
+                    {
+                        row["availableDigest"] = json!(release);
+                        row["updateAvailable"] = json!(row["digest"] != release);
+                        continue;
+                    }
                     let lookup_root = root.clone();
                     let lookup_runtime = runtime(name)?;
                     let lookup_arch = arch.to_owned();

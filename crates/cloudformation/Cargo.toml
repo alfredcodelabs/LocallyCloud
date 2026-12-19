@@ -17,6 +17,7 @@ tokio.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 http.workspace = true
+percent-encoding.workspace = true
 bytes.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -33,6 +34,9 @@ time.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+locallycloud-ssm.workspace = true
+locallycloud-dynamodb.workspace = true
+locallycloud-analytics.workspace = true
 reqwest.workspace = true
 locallycloud-eventbridge.workspace = true
 locallycloud-stepfunctions.workspace = true
@@ -44,3 +48,4 @@ locallycloud-lambda.workspace = true
 locallycloud-ec2.workspace = true
 locallycloud-kinesis.workspace = true
 locallycloud-sqs.workspace = true
+locallycloud-sns.workspace = true

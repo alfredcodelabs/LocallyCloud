@@ -10,6 +10,9 @@ pub(crate) const MAX_REQUEST_BODY: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub(crate) enum Operation {
     PutParameter,
+    PutResourcePolicy,
+    GetResourcePolicies,
+    DeleteResourcePolicy,
     GetParameter,
     GetParameters,
     GetParametersByPath,
@@ -152,11 +155,15 @@ pub(crate) struct GetParameterResponse {
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct DescribeParametersResponse {
     pub(crate) parameters: Vec<ParameterMetadataOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) next_token: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct ParameterMetadataOutput {
+    #[serde(rename = "ARN")]
+    pub(crate) arn: String,
     pub(crate) name: String,
     #[serde(rename = "Type")]
     pub(crate) parameter_type: &'static str,
@@ -195,4 +202,27 @@ pub(crate) struct ListTagsForResourceResponse {
 pub(crate) struct TagOutput {
     pub(crate) key: String,
     pub(crate) value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(crate) struct PutResourcePolicyRequest {
+    pub(crate) resource_arn: String,
+    pub(crate) policy: String,
+    pub(crate) policy_id: Option<String>,
+    pub(crate) policy_hash: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(crate) struct GetResourcePoliciesRequest {
+    pub(crate) resource_arn: String,
+    pub(crate) max_results: Option<u32>,
+    pub(crate) next_token: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(crate) struct DeleteResourcePolicyRequest {
+    pub(crate) resource_arn: String,
+    pub(crate) policy_id: String,
+    pub(crate) policy_hash: String,
 }

@@ -18,10 +18,14 @@ const XMLNS: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
 
 #[cfg(test)]
 mod durability_tests;
+#[cfg(test)]
+mod multi_account_tests;
 mod persistence;
+mod shared;
 use locallycloud_state::{StateCipher, StateDb};
 pub use persistence::{register_with_state_and_instance_runtime, Ec2StateError};
 use persistence::{Change, Persistence};
+use shared::{NetworkAdmission, ResourceIndex, ResourceKind, TokenIdentity, TokenScope};
 mod authorization;
 mod security_group_tags;
 use security_group_tags::tags_xml;
@@ -87,6 +91,8 @@ struct IngressRule {
     to_port: Option<u16>,
     peer: RulePeer,
     #[serde(default)]
+    peer_owner: Option<String>,
+    #[serde(default)]
     description: Option<String>,
 }
 
@@ -120,6 +126,7 @@ struct NetworkInterface {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkSelection {
+    pub network_owner_account_id: String,
     pub vpc_id: String,
     pub subnet_id: String,
     pub subnet_cidr: Ipv4Net,
@@ -162,6 +169,8 @@ enum InstanceState {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Instance {
+    #[serde(default)]
+    owner: String,
     spec: InstanceSpec,
     eni_id: String,
     state: InstanceState,
@@ -169,14 +178,28 @@ struct Instance {
     endpoint: Option<SocketAddr>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum InstanceTokenNamespace {
+    #[default]
+    Legacy,
+    Account,
+    Zonal,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct IdempotentInstance {
+    #[serde(skip)]
+    namespace: InstanceTokenNamespace,
+    #[serde(default)]
+    owner: String,
     params: BTreeMap<String, String>,
     instance_id: String,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct IdempotentEni {
+    #[serde(default)]
+    owner: String,
     params: BTreeMap<String, String>,
     eni_id: String,
 }
@@ -231,9 +254,9 @@ struct ScopeState {
     subnets: BTreeMap<String, Subnet>,
     security_groups: BTreeMap<String, SecurityGroup>,
     network_interfaces: BTreeMap<String, NetworkInterface>,
-    eni_tokens: BTreeMap<String, IdempotentEni>,
+    eni_tokens: BTreeMap<(String, String), IdempotentEni>,
     instances: BTreeMap<String, Instance>,
-    instance_tokens: BTreeMap<String, IdempotentInstance>,
+    instance_tokens: BTreeMap<(String, String, String), IdempotentInstance>,
     route_tables: BTreeMap<String, RouteTable>,
     internet_gateways: BTreeMap<String, InternetGateway>,
     elastic_ips: BTreeMap<String, ElasticIp>,
@@ -244,7 +267,25 @@ struct ScopeState {
     vpc_endpoint_tokens: BTreeMap<String, (BTreeMap<String, String>, String)>,
     task_networks: BTreeMap<String, String>,
     task_dns: BTreeMap<String, String>,
-    task_endpoints: BTreeMap<(Ipv4Addr, u16), PrivateEndpoint>,
+    task_endpoints: BTreeMap<(String, Ipv4Addr, u16), PrivateEndpoint>,
+}
+
+impl ScopeState {
+    fn occupied_private_ips<'a>(
+        &'a self,
+        subnet_id: &'a str,
+    ) -> impl Iterator<Item = Ipv4Addr> + Clone + 'a {
+        self.network_interfaces
+            .values()
+            .filter(move |eni| eni.subnet_id == subnet_id)
+            .map(|eni| eni.private_ip)
+            .chain(
+                self.nat_gateways
+                    .values()
+                    .filter(move |gateway| gateway.subnet_id.as_deref() == Some(subnet_id))
+                    .filter_map(|gateway| gateway.private_ip),
+            )
+    }
 }
 
 /// An opaque dependency that prevents VPC deletion while a consumer retains it.
@@ -276,6 +317,7 @@ pub struct TaskNetworkLease {
     task_id: String,
     key: (String, String),
     scopes: Arc<Mutex<HashMap<(String, String), ScopeState>>>,
+    resource_index: Arc<Mutex<ResourceIndex>>,
 }
 
 impl TaskNetworkLease {
@@ -335,8 +377,11 @@ impl TaskNetworkLease {
         if scope.task_networks.get(&self.eni_id) != Some(&self.task_id) {
             return false;
         }
+        let Some(eni) = scope.network_interfaces.get(&self.eni_id) else {
+            return false;
+        };
         scope.task_endpoints.insert(
-            (self.private_ip, port),
+            (eni.vpc_id.clone(), eni.private_ip, port),
             PrivateEndpoint {
                 task_id: self.task_id.clone(),
                 address: endpoint,
@@ -354,10 +399,17 @@ impl Drop for TaskNetworkLease {
                 if scope.task_networks.get(&self.eni_id) == Some(&self.task_id) {
                     scope.task_networks.remove(&self.eni_id);
                     scope.task_dns.remove(&self.eni_id);
-                    scope.network_interfaces.remove(&self.eni_id);
-                    scope
-                        .task_endpoints
-                        .retain(|_, endpoint| endpoint.task_id != self.task_id);
+                    let eni = scope.network_interfaces.remove(&self.eni_id);
+                    if let Ok(mut index) = self.resource_index.lock() {
+                        index.remove(&self.key, ResourceKind::NetworkInterface, &self.eni_id);
+                    }
+                    if let Some(eni) = eni {
+                        scope.task_endpoints.retain(|(vpc, ip, _), endpoint| {
+                            vpc != &eni.vpc_id
+                                || *ip != eni.private_ip
+                                || endpoint.task_id != self.task_id
+                        });
+                    }
                 }
             }
         }
@@ -367,6 +419,7 @@ impl Drop for TaskNetworkLease {
 /// Retains Lambda VPC dependencies until the function or its versions are removed.
 #[derive(Clone, Debug)]
 pub struct LambdaNetworkLease {
+    network_owner_account_id: String,
     pub vpc_id: String,
     pub subnet_ids: Vec<String>,
     pub security_group_ids: Vec<String>,
@@ -378,6 +431,7 @@ pub struct LambdaNetworkLease {
 /// Atomic reference to an ALB network selection. Dropping all clones releases its dependencies.
 #[derive(Clone)]
 pub struct AlbNetworkLease {
+    network_owner_account_id: String,
     pub vpc_id: String,
     /// Subnet ID and availability zone pairs.
     pub subnets: Vec<(String, String)>,
@@ -391,6 +445,7 @@ pub struct AlbNetworkLease {
 #[derive(Clone)]
 pub struct Ec2Handler {
     scopes: Arc<Mutex<HashMap<(String, String), ScopeState>>>,
+    resource_index: Arc<Mutex<ResourceIndex>>,
     runtime: Option<Arc<dyn InstanceRuntime>>,
     persistence: Option<Arc<Persistence>>,
     registry: Option<Weak<ServiceRegistry>>,
@@ -400,6 +455,7 @@ impl Default for Ec2Handler {
     fn default() -> Self {
         Self {
             scopes: Arc::default(),
+            resource_index: Arc::default(),
             runtime: None,
             persistence: None,
             registry: None,
@@ -442,7 +498,11 @@ impl Ec2Handler {
         target_ip: Ipv4Addr,
     ) -> bool {
         let state = self.scopes.lock().unwrap();
-        let Some(scope) = state.get(&(account.to_owned(), region.to_owned())) else {
+        let Some(key) = self.resource_location(&state, account, region, ResourceKind::Vpc, vpc_id)
+        else {
+            return false;
+        };
+        let Some(scope) = state.get(&key) else {
             return false;
         };
         let Some(target) = scope
@@ -493,22 +553,38 @@ impl Ec2Handler {
             })
     }
 
-    /// Read-only, scoped VPC check for typed consumers such as ELBv2.
-    pub fn vpc_exists(&self, account: &str, region: &str, vpc_id: &str) -> bool {
-        self.scopes
-            .lock()
-            .unwrap()
-            .get(&(account.to_owned(), region.to_owned()))
-            .is_some_and(|scope| scope.vpcs.contains_key(vpc_id))
+    #[cfg(test)]
+    fn vpc_exists(&self, account: &str, region: &str, vpc_id: &str) -> bool {
+        self.scopes.lock().ok().is_some_and(|state| {
+            self.vpc_network_key(&state, account, region, vpc_id)
+                .is_some()
+        })
     }
 
     /// Acquire a scoped dependency atomically with `DeleteVpc`.
     pub fn vpc_lease(&self, account: &str, region: &str, vpc_id: &str) -> Option<VpcLease> {
-        self.scopes
-            .lock()
-            .unwrap()
-            .get(&(account.to_owned(), region.to_owned()))
-            .and_then(|scope| scope.vpcs.get(vpc_id))
+        let state = self.scopes.lock().ok()?;
+        let key = self.vpc_network_key(&state, account, region, vpc_id)?;
+        state
+            .get(&key)?
+            .vpcs
+            .get(vpc_id)
+            .map(|vpc| VpcLease { vpc: vpc.clone() })
+    }
+
+    /// Restore a VPC dependency belonging to a previously persisted service resource.
+    pub fn existing_vpc_lease(
+        &self,
+        account: &str,
+        region: &str,
+        vpc_id: &str,
+    ) -> Option<VpcLease> {
+        let state = self.scopes.lock().ok()?;
+        let key = self.resource_location(&state, account, region, ResourceKind::Vpc, vpc_id)?;
+        state
+            .get(&key)?
+            .vpcs
+            .get(vpc_id)
             .map(|vpc| VpcLease { vpc: vpc.clone() })
     }
 
@@ -521,18 +597,56 @@ impl Ec2Handler {
         group_ids: &[String],
         task_id: &str,
     ) -> Option<TaskNetworkLease> {
+        self.reserve_task_network_impl(
+            account,
+            region,
+            subnet_id,
+            group_ids,
+            task_id,
+            NetworkAdmission::NewResource,
+        )
+    }
+
+    /// Restore a network only for an already persisted service resource.
+    pub fn reserve_existing_task_network(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_id: &str,
+        group_ids: &[String],
+        task_id: &str,
+    ) -> Option<TaskNetworkLease> {
+        self.reserve_task_network_impl(
+            account,
+            region,
+            subnet_id,
+            group_ids,
+            task_id,
+            NetworkAdmission::ExistingResource,
+        )
+    }
+
+    fn reserve_task_network_impl(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_id: &str,
+        group_ids: &[String],
+        task_id: &str,
+        admission: NetworkAdmission,
+    ) -> Option<TaskNetworkLease> {
         if task_id.is_empty() || group_ids.is_empty() {
             return None;
         }
-        let key = (account.to_owned(), region.to_owned());
         let mut state = self.scopes.lock().ok()?;
+        let key = self.subnet_network_key(&state, account, region, subnet_id, admission)?;
         let scope = state.get_mut(&key)?;
         let subnet = scope.subnets.get(subnet_id)?.clone();
         if group_ids.iter().any(|id| {
             scope
                 .security_groups
                 .get(id)
-                .is_none_or(|group| group.vpc_id != subnet.vpc_id)
+                .is_none_or(|group| group.vpc_id != subnet.vpc_id || group.owner != account)
         }) {
             return None;
         }
@@ -544,14 +658,9 @@ impl Ec2Handler {
         {
             return None;
         }
-        let private_ip = first_available_private_ip(
-            subnet.cidr,
-            scope
-                .network_interfaces
-                .values()
-                .filter(|eni| eni.subnet_id == subnet_id)
-                .map(|eni| eni.private_ip),
-        )?;
+        let private_ip =
+            first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))?;
+        let mut index = self.resource_index.lock().ok()?;
         let eni_id = resource_id("eni");
         scope.network_interfaces.insert(
             eni_id.clone(),
@@ -567,6 +676,7 @@ impl Ec2Handler {
             },
         );
         scope.task_networks.insert(eni_id.clone(), task_id.into());
+        index.put(&key, ResourceKind::NetworkInterface, &eni_id, account);
         Some(TaskNetworkLease {
             eni_id,
             vpc_id: subnet.vpc_id,
@@ -576,6 +686,7 @@ impl Ec2Handler {
             task_id: task_id.into(),
             key,
             scopes: self.scopes.clone(),
+            resource_index: self.resource_index.clone(),
         })
     }
 
@@ -587,10 +698,14 @@ impl Ec2Handler {
         subnet_id: &str,
     ) -> Option<(String, String, Ipv4Net)> {
         let state = self.scopes.lock().ok()?;
-        let subnet = state
-            .get(&(account.to_owned(), region.to_owned()))?
-            .subnets
-            .get(subnet_id)?;
+        let key = self.subnet_network_key(
+            &state,
+            account,
+            region,
+            subnet_id,
+            NetworkAdmission::NewResource,
+        )?;
+        let subnet = state.get(&key)?.subnets.get(subnet_id)?;
         Some((subnet.vpc_id.clone(), subnet.zone.clone(), subnet.cidr))
     }
 
@@ -600,10 +715,16 @@ impl Ec2Handler {
         region: &str,
         group_id: &str,
     ) -> Option<String> {
-        self.scopes
-            .lock()
-            .ok()?
-            .get(&(account.to_owned(), region.to_owned()))?
+        let state = self.scopes.lock().ok()?;
+        let key = self.owned_resource_key(
+            &state,
+            account,
+            region,
+            ResourceKind::SecurityGroup,
+            group_id,
+        )?;
+        state
+            .get(&key)?
             .security_groups
             .get(group_id)
             .map(|group| group.vpc_id.clone())
@@ -634,18 +755,26 @@ impl Ec2Handler {
         subnet_id: &str,
         group_ids: &[String],
     ) -> Option<NetworkSelection> {
-        let state = self.scopes.lock().unwrap();
-        let scope = state.get(&(account.to_owned(), region.to_owned()))?;
+        let state = self.scopes.lock().ok()?;
+        let key = self.subnet_network_key(
+            &state,
+            account,
+            region,
+            subnet_id,
+            NetworkAdmission::NewResource,
+        )?;
+        let scope = state.get(&key)?;
         let subnet = scope.subnets.get(subnet_id)?;
         if !group_ids.iter().all(|id| {
             scope
                 .security_groups
                 .get(id)
-                .is_some_and(|group| group.vpc_id == subnet.vpc_id)
+                .is_some_and(|group| group.vpc_id == subnet.vpc_id && group.owner == account)
         }) {
             return None;
         }
         Some(NetworkSelection {
+            network_owner_account_id: key.0,
             vpc_id: subnet.vpc_id.clone(),
             subnet_id: subnet.id.clone(),
             subnet_cidr: subnet.cidr,
@@ -654,13 +783,47 @@ impl Ec2Handler {
         })
     }
 
-    /// Validate Lambda's VPC selection and retain every network dependency atomically.
+    /// Validate a new Lambda VPC selection and retain its owner network dependencies.
     pub fn network_selection_lease(
         &self,
         account: &str,
         region: &str,
         subnet_ids: &[String],
         group_ids: &[String],
+    ) -> Option<LambdaNetworkLease> {
+        self.network_selection_lease_impl(
+            account,
+            region,
+            subnet_ids,
+            group_ids,
+            NetworkAdmission::NewResource,
+        )
+    }
+
+    /// Restore dependencies for a previously persisted Lambda VPC configuration.
+    pub fn existing_network_selection_lease(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        group_ids: &[String],
+    ) -> Option<LambdaNetworkLease> {
+        self.network_selection_lease_impl(
+            account,
+            region,
+            subnet_ids,
+            group_ids,
+            NetworkAdmission::ExistingResource,
+        )
+    }
+
+    fn network_selection_lease_impl(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        group_ids: &[String],
+        admission: NetworkAdmission,
     ) -> Option<LambdaNetworkLease> {
         if subnet_ids.is_empty() || group_ids.is_empty() {
             return None;
@@ -672,25 +835,31 @@ impl Ec2Handler {
             return None;
         }
         let state = self.scopes.lock().ok()?;
-        let scope = state.get(&(account.to_owned(), region.to_owned()))?;
-        let first = scope.subnets.get(&subnet_ids[0])?;
+        let key =
+            self.subnet_network_key(&state, account, region, subnet_ids.first()?, admission)?;
+        let scope = state.get(&key)?;
+        let first = scope.subnets.get(subnet_ids.first()?)?;
         let vpc_id = first.vpc_id.clone();
         let vpc = scope.vpcs.get(&vpc_id)?.clone();
         let subnet_guards = subnet_ids
             .iter()
             .map(|id| {
                 let subnet = scope.subnets.get(id)?;
-                (subnet.vpc_id == vpc_id).then(|| subnet.guard.clone())
+                (subnet.vpc_id == vpc_id
+                    && (admission == NetworkAdmission::ExistingResource
+                        || self.subnet_shared(&key.0, account, region, id)))
+                .then(|| subnet.guard.clone())
             })
             .collect::<Option<Vec<_>>>()?;
         let group_guards = group_ids
             .iter()
             .map(|id| {
                 let group = scope.security_groups.get(id)?;
-                (group.vpc_id == vpc_id).then(|| group.guard.clone())
+                (group.vpc_id == vpc_id && group.owner == account).then(|| group.guard.clone())
             })
             .collect::<Option<Vec<_>>>()?;
         Some(LambdaNetworkLease {
+            network_owner_account_id: key.0,
             vpc_id,
             subnet_ids: subnet_ids.to_vec(),
             security_group_ids: group_ids.to_vec(),
@@ -714,16 +883,33 @@ impl Ec2Handler {
             return false;
         }
         let state = self.scopes.lock().unwrap();
-        let Some(scope) = state.get(&(account.to_owned(), region.to_owned())) else {
+        let Some(key) = self.owned_resource_key(
+            &state,
+            account,
+            region,
+            ResourceKind::SecurityGroup,
+            &group_ids[0],
+        ) else {
+            return false;
+        };
+        let Some(scope) = state.get(&key) else {
             return false;
         };
         let groups = group_ids
             .iter()
-            .map(|id| scope.security_groups.get(id))
+            .map(|id| {
+                scope
+                    .security_groups
+                    .get(id)
+                    .filter(|group| group.owner == account)
+            })
             .collect::<Option<Vec<_>>>();
         let Some(groups) = groups else {
             return false;
         };
+        if groups.iter().any(|group| group.vpc_id != groups[0].vpc_id) {
+            return false;
+        }
         groups.iter().any(|group| {
             group.ingress.iter().any(|rule| {
                 rule.peer.contains(&source)
@@ -744,17 +930,58 @@ impl Ec2Handler {
         subnet_ids: &[String],
         security_group_ids: &[String],
     ) -> Option<AlbNetworkLease> {
+        self.alb_network_lease_impl(
+            account,
+            region,
+            subnet_ids,
+            security_group_ids,
+            NetworkAdmission::NewResource,
+        )
+    }
+
+    /// Restore network leases for a previously persisted load balancer.
+    pub fn existing_alb_network_lease(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        security_group_ids: &[String],
+    ) -> Option<AlbNetworkLease> {
+        self.alb_network_lease_impl(
+            account,
+            region,
+            subnet_ids,
+            security_group_ids,
+            NetworkAdmission::ExistingResource,
+        )
+    }
+
+    fn alb_network_lease_impl(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        security_group_ids: &[String],
+        admission: NetworkAdmission,
+    ) -> Option<AlbNetworkLease> {
         if subnet_ids.len() < 2 || security_group_ids.is_empty() {
             return None;
         }
         let mut state = self.scopes.lock().ok()?;
-        let scope = state.get_mut(&(account.to_owned(), region.to_owned()))?;
+        let key =
+            self.subnet_network_key(&state, account, region, subnet_ids.first()?, admission)?;
+        let scope = state.get_mut(&key)?;
         let mut vpc_id: Option<&str> = None;
         let mut zones = std::collections::HashSet::new();
         let mut subnets = Vec::with_capacity(subnet_ids.len());
         let mut subnet_guards = Vec::with_capacity(subnet_ids.len());
         for id in subnet_ids {
             let subnet = scope.subnets.get(id)?;
+            if admission == NetworkAdmission::NewResource
+                && !self.subnet_shared(&key.0, account, region, id)
+            {
+                return None;
+            }
             if vpc_id.is_some_and(|vpc| vpc != subnet.vpc_id) || !zones.insert(subnet.zone.as_str())
             {
                 return None;
@@ -772,7 +999,7 @@ impl Ec2Handler {
                 return None;
             }
             let group = scope.security_groups.get(id)?;
-            if group.vpc_id != vpc_id {
+            if group.vpc_id != vpc_id || group.owner != account {
                 return None;
             }
             group_guards.push(group.guard.clone());
@@ -783,17 +1010,11 @@ impl Ec2Handler {
             .iter()
             .map(|id| {
                 let subnet = scope.subnets.get(id)?;
-                let ip = first_available_private_ip(
-                    subnet.cidr,
-                    scope
-                        .network_interfaces
-                        .values()
-                        .filter(|eni| eni.vpc_id == vpc_id)
-                        .map(|eni| eni.private_ip),
-                )?;
+                let ip = first_available_private_ip(subnet.cidr, scope.occupied_private_ips(id))?;
                 Some((subnet.clone(), ip))
             })
             .collect::<Option<Vec<_>>>()?;
+        let mut index = self.resource_index.lock().ok()?;
         let mut source_networks = Vec::with_capacity(planned.len());
         for (subnet, private_ip) in planned {
             let eni_id = resource_id("eni");
@@ -812,6 +1033,7 @@ impl Ec2Handler {
                 },
             );
             scope.task_networks.insert(eni_id.clone(), task_id.clone());
+            index.put(&key, ResourceKind::NetworkInterface, &eni_id, account);
             source_networks.push(Arc::new(TaskNetworkLease {
                 eni_id,
                 vpc_id: vpc_id.clone(),
@@ -819,11 +1041,13 @@ impl Ec2Handler {
                 private_ip,
                 security_group_ids: security_group_ids.to_vec(),
                 task_id,
-                key: (account.into(), region.into()),
+                key: key.clone(),
                 scopes: self.scopes.clone(),
+                resource_index: self.resource_index.clone(),
             }));
         }
         Some(AlbNetworkLease {
+            network_owner_account_id: key.0,
             vpc_id: vpc_id.to_owned(),
             subnets,
             security_group_ids: security_group_ids.to_vec(),
@@ -846,7 +1070,7 @@ impl Ec2Handler {
                 ));
             }
         }
-        let key = (req.account_id.clone(), req.region.clone());
+        let key = self.operation_key(req, input)?;
         match action {
             "CreateVpc" => {
                 let tags = input.vpc_tags()?;
@@ -876,7 +1100,6 @@ impl Ec2Handler {
                     tags,
                 };
                 let mut state = self.scopes.lock().unwrap();
-                let scope = state.entry(key.clone()).or_default();
                 let main_table = RouteTable {
                     id: resource_id("rtb"),
                     vpc_id: id.clone(),
@@ -908,6 +1131,7 @@ impl Ec2Handler {
                         Change::put("sg", &default_id, &default_group)?,
                     ],
                 )?;
+                let scope = state.entry(key.clone()).or_default();
                 scope.vpcs.insert(id.clone(), Arc::new(vpc.clone()));
                 scope.vpc_dns.insert(id.clone(), (true, false));
                 scope.route_tables.insert(main_table.id.clone(), main_table);
@@ -917,47 +1141,18 @@ impl Ec2Handler {
             }
             "ModifyVpcAttribute" => self.modify_vpc_attribute(key, input),
             "DescribeVpcAttribute" => self.describe_vpc_attribute(key, input),
-            "DescribeVpcs" => {
-                input
-                    .allow_describe("VpcId", &["vpc-id", "cidr", "state", "owner-id", "tag-key"])?;
-                let ids = input.indexed("VpcId")?;
-                let filters = input.filters()?;
-                let state = self.scopes.lock().unwrap();
-                let scope = state.get(&key);
-                let mut result = Vec::new();
-                for id in &ids {
-                    let vpc = scope.and_then(|s| s.vpcs.get(id)).ok_or_else(|| {
-                        Ec2Error::new(
-                            "InvalidVpcID.NotFound",
-                            format!("The vpc ID '{id}' does not exist"),
-                        )
-                    })?;
-                    result.push(vpc.clone());
-                }
-                if ids.is_empty() {
-                    result.extend(scope.into_iter().flat_map(|s| s.vpcs.values().cloned()));
-                }
-                let body = result
-                    .iter()
-                    .filter(|vpc| {
-                        filters.iter().all(|(name, vals)| match name.as_str() {
-                            "vpc-id" => vals.contains(&vpc.id),
-                            "cidr" => vals.contains(&vpc.cidr.to_string()),
-                            "state" => vals.iter().any(|v| v == "available"),
-                            "owner-id" => vals.contains(&vpc.owner),
-                            name => security_group_tags::tag_filter(&vpc.tags, name, vals),
-                        })
-                    })
-                    .map(|vpc| format!("<item>{}</item>", vpc_xml(vpc)))
-                    .collect::<String>();
-                Ok(format!("<vpcSet>{body}</vpcSet>"))
-            }
+            "DescribeVpcs" => self.describe_visible_vpcs(req, input),
             "DeleteVpc" => {
                 input.allow(&["Action", "Version", "VpcId", "DryRun"])?;
                 input.dry_run()?;
                 let id = input.required("VpcId")?;
                 let mut state = self.scopes.lock().unwrap();
-                let scope = state.entry(key.clone()).or_default();
+                let scope = state.get_mut(&key).ok_or_else(|| {
+                    Ec2Error::new(
+                        "InvalidVpcID.NotFound",
+                        format!("The vpc ID '{id}' does not exist"),
+                    )
+                })?;
                 if !scope.vpcs.contains_key(id) {
                     return Err(Ec2Error::new(
                         "InvalidVpcID.NotFound",
@@ -1040,7 +1235,12 @@ impl Ec2Handler {
                     ));
                 }
                 let mut state = self.scopes.lock().unwrap();
-                let scope = state.entry(key.clone()).or_default();
+                let scope = state.get_mut(&key).ok_or_else(|| {
+                    Ec2Error::new(
+                        "InvalidVpcID.NotFound",
+                        format!("The vpc ID '{vpc_id}' does not exist"),
+                    )
+                })?;
                 let vpc = scope.vpcs.get(vpc_id).ok_or_else(|| {
                     Ec2Error::new(
                         "InvalidVpcID.NotFound",
@@ -1080,62 +1280,18 @@ impl Ec2Handler {
                     subnet_xml(&subnet, &req.region, scope)
                 ))
             }
-            "DescribeSubnets" => {
-                input.allow_describe(
-                    "SubnetId",
-                    &[
-                        "subnet-id",
-                        "vpc-id",
-                        "cidr-block",
-                        "state",
-                        "availability-zone",
-                        "tag-key",
-                    ],
-                )?;
-                let ids = input.indexed("SubnetId")?;
-                let filters = input.filters()?;
-                let state = self.scopes.lock().unwrap();
-                let scope = state.get(&key);
-                let mut result = Vec::new();
-                for id in &ids {
-                    let subnet = scope.and_then(|s| s.subnets.get(id)).ok_or_else(|| {
-                        Ec2Error::new(
-                            "InvalidSubnetID.NotFound",
-                            format!("The subnet ID '{id}' does not exist"),
-                        )
-                    })?;
-                    result.push(subnet.clone());
-                }
-                if ids.is_empty() {
-                    result.extend(scope.into_iter().flat_map(|s| s.subnets.values().cloned()));
-                }
-                let body = result
-                    .iter()
-                    .filter(|subnet| {
-                        filters.iter().all(|(name, vals)| match name.as_str() {
-                            "subnet-id" => vals.contains(&subnet.id),
-                            "vpc-id" => vals.contains(&subnet.vpc_id),
-                            "cidr-block" => vals.contains(&subnet.cidr.to_string()),
-                            "state" => vals.iter().any(|v| v == "available"),
-                            "availability-zone" => vals.contains(&subnet.zone),
-                            name => security_group_tags::tag_filter(&subnet.tags, name, vals),
-                        })
-                    })
-                    .map(|subnet| {
-                        format!(
-                            "<item>{}</item>",
-                            subnet_xml(subnet, &req.region, scope.expect("result implies scope"))
-                        )
-                    })
-                    .collect::<String>();
-                Ok(format!("<subnetSet>{body}</subnetSet>"))
-            }
+            "DescribeSubnets" => self.describe_visible_subnets(req, input),
             "DeleteSubnet" => {
                 input.allow(&["Action", "Version", "SubnetId", "DryRun"])?;
                 input.dry_run()?;
                 let id = input.required("SubnetId")?;
                 let mut state = self.scopes.lock().unwrap();
-                let scope = state.entry(key.clone()).or_default();
+                let scope = state.get_mut(&key).ok_or_else(|| {
+                    Ec2Error::new(
+                        "InvalidSubnetID.NotFound",
+                        format!("The subnet ID '{id}' does not exist"),
+                    )
+                })?;
                 if !scope.subnets.contains_key(id) {
                     return Err(Ec2Error::new(
                         "InvalidSubnetID.NotFound",
@@ -1182,7 +1338,7 @@ impl Ec2Handler {
             "CreateSecurityGroup" => {
                 self.create_security_group(key, &req.account_id, &req.region, input)
             }
-            "DescribeSecurityGroups" => self.describe_security_groups(key, input),
+            "DescribeSecurityGroups" => self.describe_visible_security_groups(req, input),
             "DeleteSecurityGroup" => self.delete_security_group(key, input),
             "AuthorizeSecurityGroupIngress" => self.authorize_security_group_ingress(key, input),
             "RevokeSecurityGroupIngress" => self.revoke_security_group_ingress(key, input),
@@ -1191,9 +1347,7 @@ impl Ec2Handler {
             "CreateNetworkInterface" => {
                 self.create_network_interface(key, &req.account_id, &req.region, input)
             }
-            "DescribeNetworkInterfaces" => {
-                self.describe_network_interfaces(key, &req.region, input)
-            }
+            "DescribeNetworkInterfaces" => self.describe_visible_network_interfaces(req, input),
             "DeleteNetworkInterface" => self.delete_network_interface(key, input),
             "CreateInternetGateway" => self.create_internet_gateway(key, input),
             "DescribeInternetGateways" => self.describe_internet_gateways(key, input),
@@ -1252,18 +1406,33 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        if self
+            .vpc_network_key(&state, account, region, vpc_id)
+            .as_ref()
+            != Some(&key)
+        {
+            return Err(Ec2Error::new(
+                "InvalidVpcID.NotFound",
+                "The VPC is unavailable",
+            ));
+        }
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidVpcID.NotFound",
+                format!("The vpc ID '{vpc_id}' does not exist"),
+            )
+        })?;
         if !scope.vpcs.contains_key(vpc_id) {
             return Err(Ec2Error::new(
                 "InvalidVpcID.NotFound",
                 format!("The vpc ID '{vpc_id}' does not exist"),
             ));
         }
-        if scope
-            .security_groups
-            .values()
-            .any(|group| group.vpc_id == vpc_id && group.name.eq_ignore_ascii_case(name))
-        {
+        if scope.security_groups.values().any(|group| {
+            group.vpc_id == vpc_id
+                && group.owner == account
+                && group.name.eq_ignore_ascii_case(name)
+        }) {
             return Err(Ec2Error::new(
                 "InvalidGroup.Duplicate",
                 "The security group already exists",
@@ -1289,54 +1458,6 @@ impl Ec2Handler {
         Ok(format!("<return>true</return><groupId>{}</groupId><securityGroupArn>arn:aws:ec2:{}:{}:security-group/{}</securityGroupArn>{tag_set}", escape(&id), escape(region), escape(account), escape(&id)))
     }
 
-    fn describe_security_groups(
-        &self,
-        key: (String, String),
-        input: &Input,
-    ) -> Result<String, Ec2Error> {
-        input.allow_describe(
-            "GroupId",
-            &["group-id", "group-name", "vpc-id", "description", "tag-key"],
-        )?;
-        let ids = input.indexed("GroupId")?;
-        let filters = input.filters()?;
-        let state = self.scopes.lock().unwrap();
-        let scope = state.get(&key);
-        let mut result = Vec::new();
-        for id in &ids {
-            let group = scope
-                .and_then(|s| s.security_groups.get(id))
-                .ok_or_else(|| {
-                    Ec2Error::new(
-                        "InvalidGroup.NotFound",
-                        format!("The security group '{id}' does not exist"),
-                    )
-                })?;
-            result.push(group.clone());
-        }
-        if ids.is_empty() {
-            result.extend(
-                scope
-                    .into_iter()
-                    .flat_map(|s| s.security_groups.values().cloned()),
-            );
-        }
-        let body = result
-            .iter()
-            .filter(|group| {
-                filters.iter().all(|(name, vals)| match name.as_str() {
-                    "group-id" => vals.contains(&group.id),
-                    "group-name" => vals.contains(&group.name),
-                    "vpc-id" => vals.contains(&group.vpc_id),
-                    "description" => vals.contains(&group.description),
-                    name => security_group_tags::tag_filter(&group.tags, name, vals),
-                })
-            })
-            .map(|group| format!("<item>{}</item>", group_xml(group)))
-            .collect::<String>();
-        Ok(format!("<securityGroupInfo>{body}</securityGroupInfo>"))
-    }
-
     fn delete_security_group(
         &self,
         key: (String, String),
@@ -1346,7 +1467,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("GroupId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidGroup.NotFound",
+                format!("The security group '{id}' does not exist"),
+            )
+        })?;
         let group = scope.security_groups.get(id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidGroup.NotFound",
@@ -1440,22 +1566,41 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let token_key = token.map(|token| (account.to_owned(), token.to_owned()));
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidSubnetID.NotFound",
+                format!("The subnet ID '{subnet_id}' does not exist"),
+            )
+        })?;
         if let Some(token) = token {
-            if let Some(previous) = scope.eni_tokens.get(token) {
+            if let Some(previous) = scope
+                .eni_tokens
+                .get(&(account.to_owned(), token.to_owned()))
+            {
                 if previous.params != params {
                     return Err(Ec2Error::new(
                         "IdempotentParameterMismatch",
                         "ClientToken was already used with different parameters",
                     ));
                 }
-                if let Some(eni) = scope.network_interfaces.get(&previous.eni_id) {
+                if let Some(eni) = scope
+                    .network_interfaces
+                    .get(&previous.eni_id)
+                    .filter(|eni| eni.owner == account)
+                {
                     return Ok(format!(
                         "<networkInterface>{}</networkInterface>",
                         eni_xml(eni, scope, region)
                     ));
                 }
             }
+        }
+        if !self.subnet_shared(&key.0, account, region, subnet_id) {
+            return Err(Ec2Error::new(
+                "InvalidSubnetID.NotFound",
+                "The subnet is unavailable",
+            ));
         }
         let subnet = scope.subnets.get(subnet_id).ok_or_else(|| {
             Ec2Error::new(
@@ -1483,7 +1628,7 @@ impl Ec2Handler {
                     format!("The security group '{id}' does not exist"),
                 )
             })?;
-            if group.vpc_id != subnet.vpc_id {
+            if group.vpc_id != subnet.vpc_id || group.owner != account {
                 return Err(Ec2Error::new(
                     "InvalidParameterValue",
                     "Security group is not in the subnet VPC",
@@ -1509,9 +1654,8 @@ impl Ec2Handler {
         };
         let is_free = |ip: Ipv4Addr| {
             !scope
-                .network_interfaces
-                .values()
-                .any(|eni| eni.subnet_id == subnet_id && eni.private_ip == ip)
+                .occupied_private_ips(subnet_id)
+                .any(|occupied| occupied == ip)
         };
         let private_ip = match requested_ip {
             Some(ip) if !is_usable(ip) => {
@@ -1527,20 +1671,13 @@ impl Ec2Handler {
                 ))
             }
             Some(ip) => ip,
-            None => first_available_private_ip(
-                subnet.cidr,
-                scope
-                    .network_interfaces
-                    .values()
-                    .filter(|eni| eni.subnet_id == subnet_id)
-                    .map(|eni| eni.private_ip),
-            )
-            .ok_or_else(|| {
-                Ec2Error::new(
-                    "InsufficientFreeAddressesInSubnet",
-                    "No private IP addresses available",
-                )
-            })?,
+            None => first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))
+                .ok_or_else(|| {
+                    Ec2Error::new(
+                        "InsufficientFreeAddressesInSubnet",
+                        "No private IP addresses available",
+                    )
+                })?,
         };
         let id = input.resource_id("eni");
         let eni = NetworkInterface {
@@ -1554,11 +1691,12 @@ impl Ec2Handler {
             group_ids,
         };
         let mut changes = vec![Change::put("eni", &id, &eni)?];
-        if let Some(token) = token {
+        if let Some(token) = token_key.as_ref() {
             changes.push(Change::put(
-                "eni-token",
-                token,
+                "eni-token-v2",
+                &Self::token_record_id(token)?,
                 &IdempotentEni {
+                    owner: account.into(),
                     params: params.clone(),
                     eni_id: id.clone(),
                 },
@@ -1566,91 +1704,20 @@ impl Ec2Handler {
         }
         self.persist(&key, &changes)?;
         scope.network_interfaces.insert(id.clone(), eni.clone());
-        if let Some(token) = token {
-            scope
-                .eni_tokens
-                .insert(token.to_owned(), IdempotentEni { params, eni_id: id });
+        if let Some(token) = token_key {
+            scope.eni_tokens.insert(
+                token,
+                IdempotentEni {
+                    owner: account.into(),
+                    params,
+                    eni_id: id,
+                },
+            );
         }
         Ok(format!(
             "<networkInterface>{}</networkInterface>",
             eni_xml(&eni, scope, region)
         ))
-    }
-
-    fn describe_network_interfaces(
-        &self,
-        key: (String, String),
-        region: &str,
-        input: &Input,
-    ) -> Result<String, Ec2Error> {
-        input.allow_describe(
-            "NetworkInterfaceId",
-            &[
-                "network-interface-id",
-                "subnet-id",
-                "vpc-id",
-                "private-ip-address",
-                "group-id",
-                "status",
-                "availability-zone",
-            ],
-        )?;
-        let ids = input.indexed("NetworkInterfaceId")?;
-        let filters = input.filters()?;
-        let state = self.scopes.lock().unwrap();
-        let scope = state.get(&key);
-        let mut result = Vec::new();
-        for id in &ids {
-            let eni = scope
-                .and_then(|s| s.network_interfaces.get(id))
-                .ok_or_else(|| {
-                    Ec2Error::new(
-                        "InvalidNetworkInterfaceID.NotFound",
-                        format!("The network interface '{id}' does not exist"),
-                    )
-                })?;
-            result.push(eni.clone());
-        }
-        if ids.is_empty() {
-            result.extend(
-                scope
-                    .into_iter()
-                    .flat_map(|s| s.network_interfaces.values().cloned()),
-            );
-        }
-        let body = result
-            .iter()
-            .filter(|eni| {
-                filters.iter().all(|(name, vals)| match name.as_str() {
-                    "network-interface-id" => vals.contains(&eni.id),
-                    "subnet-id" => vals.contains(&eni.subnet_id),
-                    "vpc-id" => vals.contains(&eni.vpc_id),
-                    "private-ip-address" => vals.contains(&eni.private_ip.to_string()),
-                    "group-id" => eni.group_ids.iter().any(|id| vals.contains(id)),
-                    "status" => vals.iter().any(|v| {
-                        let status = if scope
-                            .expect("result implies scope")
-                            .task_networks
-                            .contains_key(&eni.id)
-                        {
-                            "in-use"
-                        } else {
-                            "available"
-                        };
-                        v == status
-                    }),
-                    "availability-zone" => vals.contains(&eni.zone),
-                    _ => false,
-                })
-            })
-            .map(|eni| {
-                format!(
-                    "<item>{}</item>",
-                    eni_xml(eni, scope.expect("result implies scope"), region)
-                )
-            })
-            .collect::<String>();
-        Ok(format!("<networkInterfaceSet>{body}</networkInterfaceSet>"))
     }
 
     fn delete_network_interface(
@@ -1662,7 +1729,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("NetworkInterfaceId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidNetworkInterfaceID.NotFound",
+                format!("The network interface '{id}' does not exist"),
+            )
+        })?;
         if !scope.network_interfaces.contains_key(id) {
             return Err(Ec2Error::new(
                 "InvalidNetworkInterfaceID.NotFound",
@@ -1699,7 +1771,12 @@ impl Ec2Handler {
                 .eni_tokens
                 .iter()
                 .filter(|(_, record)| record.eni_id == id)
-                .map(|(token, _)| Change::delete("eni-token", token)),
+                .map(|(token, _)| {
+                    Self::delete_token_records("eni-token-v2", "eni-token", &key.0, token)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten(),
         );
         self.persist(&key, &changes)?;
         scope.network_interfaces.remove(id);
@@ -1726,7 +1803,12 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidVpcID.NotFound",
+                format!("The vpc ID '{vpc_id}' does not exist"),
+            )
+        })?;
         if let Some(token) = token {
             if let Some((previous_vpc, table_id)) = scope.route_table_tokens.get(token) {
                 if previous_vpc != vpc_id {
@@ -1802,20 +1884,37 @@ impl Ec2Handler {
         )?;
         let ids = input.indexed("RouteTableId")?;
         let filters = input.filters()?;
-        let state = self.scopes.lock().unwrap();
-        let scope = state.get(&key);
-        let mut tables = Vec::new();
-        for id in &ids {
-            tables.push(scope.and_then(|s| s.route_tables.get(id)).ok_or_else(|| {
-                Ec2Error::new(
-                    "InvalidRouteTableID.NotFound",
-                    format!("The route table ID '{id}' does not exist"),
-                )
-            })?);
+        let state = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let visible = self.visible_vpcs_by_owner(&key.0, &key.1, &state)?;
+        let mut available = BTreeMap::new();
+        for (network_key, vpcs) in visible {
+            if let Some(scope) = state.get(&network_key) {
+                available.extend(
+                    scope
+                        .route_tables
+                        .iter()
+                        .filter(|(_, table)| network_key.0 == key.0 || vpcs.contains(&table.vpc_id))
+                        .map(|(id, table)| (id.clone(), table)),
+                );
+            }
         }
-        if ids.is_empty() {
-            tables.extend(scope.into_iter().flat_map(|s| s.route_tables.values()));
-        }
+        let tables = if ids.is_empty() {
+            available.values().copied().collect::<Vec<_>>()
+        } else {
+            ids.iter()
+                .map(|id| {
+                    available.get(id).copied().ok_or_else(|| {
+                        Ec2Error::new(
+                            "InvalidRouteTableID.NotFound",
+                            format!("The route table ID '{id}' does not exist"),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let body = tables
             .into_iter()
             .filter(|table| {
@@ -1851,7 +1950,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("RouteTableId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidRouteTableID.NotFound",
+                format!("The route table ID '{id}' does not exist"),
+            )
+        })?;
         let table = scope.route_tables.get(id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidRouteTableID.NotFound",
@@ -1909,7 +2013,12 @@ impl Ec2Handler {
             ));
         }
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidRouteTableID.NotFound",
+                format!("The route table ID '{id}' does not exist"),
+            )
+        })?;
         let table = scope.route_tables.get(id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidRouteTableID.NotFound",
@@ -1988,7 +2097,12 @@ impl Ec2Handler {
             "DestinationCidrBlock",
         )?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidRouteTableID.NotFound",
+                format!("The route table ID '{id}' does not exist"),
+            )
+        })?;
         let mut table = scope.route_tables.get(id).cloned().ok_or_else(|| {
             Ec2Error::new(
                 "InvalidRouteTableID.NotFound",
@@ -2026,7 +2140,12 @@ impl Ec2Handler {
         let id = input.required("RouteTableId")?;
         let subnet_id = input.required("SubnetId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidSubnetID.NotFound",
+                format!("The subnet ID '{subnet_id}' does not exist"),
+            )
+        })?;
         let subnet = scope.subnets.get(subnet_id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidSubnetID.NotFound",
@@ -2074,7 +2193,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("AssociationId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.entry(key.clone()).or_default();
+        let scope = state.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidAssociationID.NotFound",
+                format!("The association ID '{id}' does not exist"),
+            )
+        })?;
         let table = scope
             .route_tables
             .values()
@@ -2178,7 +2302,6 @@ impl Ec2Handler {
             return Err(Ec2Error::unsupported("SecurityGroup"));
         }
         let params = input.eni_idempotency_params();
-        let key = (req.account_id.clone(), req.region.clone());
         if self.runtime.is_none() {
             return Err(Ec2Error::new(
                 "UnsupportedOperation",
@@ -2187,19 +2310,69 @@ impl Ec2Handler {
         }
         let spec = {
             let mut state = self.scopes.lock().unwrap();
-            let scope = state.entry(key.clone()).or_default();
+            let subnet_key = self
+                .subnet_network_key(
+                    &state,
+                    &req.account_id,
+                    &req.region,
+                    subnet_id,
+                    NetworkAdmission::ExistingResource,
+                )
+                .ok_or_else(|| {
+                    Ec2Error::new("InvalidSubnetID.NotFound", "The subnet is unavailable")
+                })?;
+            let zone = state
+                .get(&subnet_key)
+                .and_then(|scope| scope.subnets.get(subnet_id))
+                .map(|subnet| subnet.zone.clone())
+                .ok_or_else(Self::sharing_unavailable)?;
+            let key = if let Some(raw) = token {
+                let identity = TokenIdentity {
+                    account: req.account_id.clone(),
+                    scope: TokenScope::Instance(zone.clone()),
+                    raw: raw.into(),
+                };
+                self.resource_index
+                    .lock()
+                    .map_err(|_| Self::sharing_unavailable())?
+                    .token_owner(&req.region, &identity)
+                    .map(|owner| (owner.into(), req.region.clone()))
+                    .unwrap_or(subnet_key)
+            } else {
+                subnet_key
+            };
+            let scope = state.get_mut(&key).ok_or_else(|| {
+                Ec2Error::new(
+                    "InvalidSubnetID.NotFound",
+                    format!("The subnet ID '{subnet_id}' does not exist"),
+                )
+            })?;
             if let Some(token) = token {
-                if let Some(previous) = scope.instance_tokens.get(token) {
+                if let Some(previous) = scope.instance_tokens.get(&(
+                    req.account_id.clone(),
+                    zone.clone(),
+                    token.to_owned(),
+                )) {
                     if previous.params != params {
                         return Err(Ec2Error::new(
                             "IdempotentParameterMismatch",
                             "ClientToken was already used with different parameters",
                         ));
                     }
-                    if let Some(instance) = scope.instances.get(&previous.instance_id) {
+                    if let Some(instance) = scope
+                        .instances
+                        .get(&previous.instance_id)
+                        .filter(|instance| instance.owner == req.account_id)
+                    {
                         return Ok(PreparedInstance::Replay(format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &instance.spec.instance_id[2..])), escape(&req.account_id), instance_xml(instance, scope))));
                     }
                 }
+            }
+            if !self.subnet_shared(&key.0, &req.account_id, &req.region, subnet_id) {
+                return Err(Ec2Error::new(
+                    "InvalidSubnetID.NotFound",
+                    "The subnet is unavailable",
+                ));
             }
             let subnet = scope.subnets.get(subnet_id).ok_or_else(|| {
                 Ec2Error::new(
@@ -2233,27 +2406,21 @@ impl Ec2Handler {
                         format!("The security group '{id}' does not exist"),
                     )
                 })?;
-                if group.vpc_id != subnet.vpc_id {
+                if group.vpc_id != subnet.vpc_id || group.owner != req.account_id {
                     return Err(Ec2Error::new(
                         "InvalidParameterValue",
                         "Security group is not in the subnet VPC",
                     ));
                 }
             }
-            let private_ip = first_available_private_ip(
-                subnet.cidr,
-                scope
-                    .network_interfaces
-                    .values()
-                    .filter(|eni| eni.subnet_id == subnet_id)
-                    .map(|eni| eni.private_ip),
-            )
-            .ok_or_else(|| {
-                Ec2Error::new(
-                    "InsufficientFreeAddressesInSubnet",
-                    "No private IP addresses available",
-                )
-            })?;
+            let private_ip =
+                first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))
+                    .ok_or_else(|| {
+                        Ec2Error::new(
+                            "InsufficientFreeAddressesInSubnet",
+                            "No private IP addresses available",
+                        )
+                    })?;
             let spec = InstanceSpec {
                 instance_id: input.resource_id("i"),
                 image_id: image.into(),
@@ -2276,17 +2443,28 @@ impl Ec2Handler {
             };
             let eni_id = eni.id.clone();
             let instance = Instance {
+                owner: req.account_id.clone(),
                 spec: spec.clone(),
                 eni_id: eni_id.clone(),
                 state: InstanceState::Pending,
                 endpoint: None,
             };
-            let mut changes = vec![Change::put("instance", &spec.instance_id, &instance)?];
+            let mut changes = vec![
+                Change::put("instance", &spec.instance_id, &instance)?,
+                Change::put("eni", &eni.id, &eni)?,
+            ];
             if let Some(token) = token {
                 changes.push(Change::put(
-                    "instance-token",
-                    token,
+                    "instance-token-v3",
+                    &serde_json::to_string(&(
+                        req.account_id.clone(),
+                        zone.clone(),
+                        token.to_owned(),
+                    ))
+                    .map_err(|_| Self::sharing_unavailable())?,
                     &IdempotentInstance {
+                        namespace: InstanceTokenNamespace::Zonal,
+                        owner: req.account_id.clone(),
                         params: params.clone(),
                         instance_id: spec.instance_id.clone(),
                     },
@@ -2297,8 +2475,10 @@ impl Ec2Handler {
             scope.instances.insert(spec.instance_id.clone(), instance);
             if let Some(token) = token {
                 scope.instance_tokens.insert(
-                    token.into(),
+                    (req.account_id.clone(), zone.clone(), token.into()),
                     IdempotentInstance {
+                        namespace: InstanceTokenNamespace::Zonal,
+                        owner: req.account_id.clone(),
                         params,
                         instance_id: spec.instance_id.clone(),
                     },
@@ -2353,7 +2533,20 @@ impl Ec2Handler {
         let runtime = self.runtime.clone().ok_or_else(|| {
             Ec2Error::new("UnsupportedOperation", "Instance runtime is not configured")
         })?;
-        let key = (req.account_id.clone(), req.region.clone());
+        let key = {
+            let state = self
+                .scopes
+                .lock()
+                .map_err(|_| Self::sharing_unavailable())?;
+            self.owned_resource_key(
+                &state,
+                &req.account_id,
+                &req.region,
+                ResourceKind::Instance,
+                &spec.instance_id,
+            )
+            .ok_or_else(Self::sharing_unavailable)?
+        };
         let started = runtime.start_instance(&spec).await;
         let healthy = if started.is_ok() {
             probe_instance(runtime.as_ref(), &spec).await
@@ -2428,50 +2621,59 @@ impl Ec2Handler {
         )?;
         let ids = input.indexed("InstanceId")?;
         let filters = input.filters()?;
-        let key = (req.account_id.clone(), req.region.clone());
         if let Some(runtime) = &self.runtime {
             let running = {
-                let state = self.scopes.lock().unwrap();
-                state
-                    .get(&key)
-                    .map(|scope| {
-                        scope
-                            .instances
-                            .values()
-                            .filter(|i| i.state == InstanceState::Running)
-                            .filter_map(|i| {
-                                i.endpoint
-                                    .map(|endpoint| (i.spec.instance_id.clone(), endpoint))
-                            })
-                            .collect::<Vec<_>>()
+                let state = self
+                    .scopes
+                    .lock()
+                    .map_err(|_| Self::sharing_unavailable())?;
+                self.described_resource_locations(req, &state, ResourceKind::Instance)
+                    .into_iter()
+                    .filter_map(|(id, key)| {
+                        let instance = state.get(&key)?.instances.get(&id)?;
+                        (instance.state == InstanceState::Running)
+                            .then(|| instance.endpoint.map(|endpoint| (key, id, endpoint)))
+                            .flatten()
                     })
-                    .unwrap_or_default()
+                    .collect::<Vec<_>>()
             };
-            for (id, endpoint) in running {
+            for (key, id, endpoint) in running {
                 if !runtime.instance_running(&id).await {
                     self.mark_terminated(&key, &id, Some(endpoint)).await?;
                 }
             }
         }
-        let state = self.scopes.lock().unwrap();
-        let scope = state.get(&key);
-        let mut instances = Vec::new();
-        for id in &ids {
-            instances.push(scope.and_then(|s| s.instances.get(id)).ok_or_else(|| {
-                Ec2Error::new(
-                    "InvalidInstanceID.NotFound",
-                    format!("The instance ID '{id}' does not exist"),
-                )
-            })?);
+        let state = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let selected = shared::selected_locations(
+            self.described_resource_locations(req, &state, ResourceKind::Instance),
+            &ids,
+            "InvalidInstanceID.NotFound",
+        )?;
+        let mut body = String::new();
+        for (id, key) in selected {
+            let Some(scope) = state.get(&key) else {
+                continue;
+            };
+            let Some(instance) = scope.instances.get(&id) else {
+                continue;
+            };
+            if filters.iter().all(|(name, values)| match name.as_str() {
+                "instance-id" => values.contains(&instance.spec.instance_id),
+                "image-id" => values.contains(&instance.spec.image_id),
+                "instance-state-name" => values
+                    .iter()
+                    .any(|value| value == instance_state(instance.state)),
+                "private-ip-address" => values.contains(&instance.spec.private_ip.to_string()),
+                "subnet-id" => values.contains(&instance.spec.subnet_id),
+                "vpc-id" => values.contains(&instance.spec.vpc_id),
+                _ => false,
+            }) {
+                body.push_str(&format!("<item><reservationId>r-{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet></item>", escape(&instance.spec.instance_id[2..]), escape(&req.account_id), instance_xml(instance, scope)));
+            }
         }
-        if ids.is_empty() {
-            instances.extend(scope.into_iter().flat_map(|s| s.instances.values()));
-        }
-        let body = instances.into_iter().filter(|i| filters.iter().all(|(name, values)| match name.as_str() {
-            "instance-id" => values.contains(&i.spec.instance_id), "image-id" => values.contains(&i.spec.image_id),
-            "instance-state-name" => values.iter().any(|v| v == instance_state(i.state)), "private-ip-address" => values.contains(&i.spec.private_ip.to_string()),
-            "subnet-id" => values.contains(&i.spec.subnet_id), "vpc-id" => values.contains(&i.spec.vpc_id), _ => false,
-        })).map(|i| format!("<item><reservationId>r-{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet></item>", escape(&i.spec.instance_id[2..]), escape(&req.account_id), instance_xml(i, scope.expect("instance implies scope")))).collect::<String>();
         Ok(format!("<reservationSet>{body}</reservationSet>"))
     }
 
@@ -2496,47 +2698,68 @@ impl Ec2Handler {
         }
         input.dry_run()?;
         let ids = input.indexed("InstanceId")?;
-        if ids.is_empty() {
+        let Some(_) = ids.first() else {
             return Err(Ec2Error::new("MissingParameter", "InstanceId is required"));
-        }
-        let key = (req.account_id.clone(), req.region.clone());
+        };
         let runtime = self.runtime.as_ref().ok_or_else(|| {
             Ec2Error::new("UnsupportedOperation", "Instance runtime is not configured")
         })?;
         let handler = self.clone();
-        let operation_key = key.clone();
+        let account = req.account_id.clone();
+        let region = req.region.clone();
         let operation_ids = ids.clone();
         let previous = tokio::task::spawn_blocking(move || {
-            let key = operation_key;
-            let ids = operation_ids;
-            let mut state = handler.scopes.lock().unwrap();
-            let scope = state.entry(key.clone()).or_default();
-            for id in &ids {
-                if !scope.instances.contains_key(id) {
-                    return Err(Ec2Error::new(
-                        "InvalidInstanceID.NotFound",
-                        format!("The instance ID '{id}' does not exist"),
-                    ));
-                }
-            }
-            let mut proposed = Vec::new();
+            let mut state = handler
+                .scopes
+                .lock()
+                .map_err(|_| Self::sharing_unavailable())?;
             let mut previous = Vec::new();
-            let mut changes = Vec::new();
-            for id in &ids {
-                let mut instance = scope.instances.get(id).expect("validated").clone();
-                previous.push(instance.state);
+            let mut proposed = BTreeMap::<(String, String), Vec<Instance>>::new();
+            for id in &operation_ids {
+                let key = handler
+                    .owned_resource_key(&state, &account, &region, ResourceKind::Instance, id)
+                    .ok_or_else(|| {
+                        Ec2Error::new(
+                            "InvalidInstanceID.NotFound",
+                            format!("The instance ID '{id}' does not exist"),
+                        )
+                    })?;
+                let mut instance = state
+                    .get(&key)
+                    .and_then(|scope| scope.instances.get(id))
+                    .cloned()
+                    .ok_or_else(Self::sharing_unavailable)?;
+                previous.push((key.clone(), instance.state));
                 if instance.state != InstanceState::Terminated {
                     instance.state = InstanceState::ShuttingDown;
                     instance.endpoint = None;
-                    changes.push(Change::put("instance", id, &instance)?);
-                    proposed.push(instance);
+                    proposed.entry(key).or_default().push(instance);
                 }
             }
-            handler.persist(&key, &changes)?;
-            for instance in proposed {
-                scope
-                    .instances
-                    .insert(instance.spec.instance_id.clone(), instance);
+            let changes = proposed
+                .iter()
+                .map(|(key, instances)| {
+                    let changes = instances
+                        .iter()
+                        .map(|instance| {
+                            Change::put("instance", &instance.spec.instance_id, instance)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((key.clone(), changes))
+                })
+                .collect::<Result<Vec<_>, Ec2Error>>()?;
+            handler.persist_scoped(
+                changes
+                    .iter()
+                    .map(|(key, changes)| (key, changes.as_slice())),
+            )?;
+            for (key, instances) in proposed {
+                let scope = state.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
+                for instance in instances {
+                    scope
+                        .instances
+                        .insert(instance.spec.instance_id.clone(), instance);
+                }
             }
             Ok::<_, Ec2Error>(previous)
         })
@@ -2548,11 +2771,12 @@ impl Ec2Handler {
             )
         })??;
         let mut body = String::new();
-        for (id, old) in ids.iter().zip(previous) {
+        for (id, (key, old)) in ids.iter().zip(previous) {
             if old != InstanceState::Terminated {
-                if runtime.stop_instance(id).await.is_err() {
-                    return Err(Ec2Error::new("InternalError", "Could not stop instance"));
-                }
+                runtime
+                    .stop_instance(id)
+                    .await
+                    .map_err(|_| Ec2Error::new("InternalError", "Could not stop instance"))?;
                 self.mark_terminated(&key, id, None).await?;
             }
             body.push_str(&format!("<item><instanceId>{}</instanceId><currentState><code>48</code><name>terminated</name></currentState><previousState><code>{}</code><name>{}</name></previousState></item>", escape(id), instance_state_code(old), instance_state(old)));
@@ -2580,8 +2804,12 @@ impl Ec2Handler {
                             .instance_tokens
                             .iter()
                             .filter(|(_, record)| record.instance_id == id)
-                            .map(|(token, _)| Change::delete("instance-token", token)),
+                            .map(|(token, record)| Self::delete_instance_token(token, record))
+                            .collect::<Result<Vec<_>, _>>()?,
                     );
+                    if let Some(instance) = scope.instances.get(&id) {
+                        changes.push(Change::delete("eni", &instance.eni_id));
+                    }
                     handler.persist(&key, &changes)?;
                     if let Some(instance) = scope.instances.remove(&id) {
                         scope.network_interfaces.remove(&instance.eni_id);
@@ -2631,7 +2859,13 @@ impl Ec2Handler {
                     let mut instance = instance.clone();
                     instance.state = InstanceState::Terminated;
                     instance.endpoint = None;
-                    handler.persist(&key, &[Change::put("instance", &id, &instance)?])?;
+                    handler.persist(
+                        &key,
+                        &[
+                            Change::put("instance", &id, &instance)?,
+                            Change::delete("eni", &instance.eni_id),
+                        ],
+                    )?;
                     scope.network_interfaces.remove(&instance.eni_id);
                     scope.instances.insert(id, instance);
                 }
@@ -2912,22 +3146,30 @@ async fn serve_instance_proxy(
 #[async_trait]
 impl NativeHandler for Ec2Handler {
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
-        Ok(self
+        let scopes = self
             .scopes
             .lock()
-            .map_err(|_| "EC2 inventory unavailable")?
+            .map_err(|_| "EC2 inventory unavailable")?;
+        let mut regions = scopes
             .iter()
-            .filter(|(k, s)| {
-                k.0 == account
-                    && (!s.vpcs.is_empty()
-                        || !s.internet_gateways.is_empty()
-                        || !s.elastic_ips.is_empty()
-                        || s.instances
-                            .values()
-                            .any(|i| i.state != InstanceState::Terminated))
+            .filter(|(key, scope)| {
+                key.0 == account
+                    && (!scope.vpcs.is_empty()
+                        || !scope.internet_gateways.is_empty()
+                        || !scope.elastic_ips.is_empty()
+                        || scope.instances.values().any(|instance| {
+                            instance.owner == account && instance.state != InstanceState::Terminated
+                        }))
             })
-            .map(|(k, _)| k.1.clone())
-            .collect())
+            .map(|(key, _)| key.1.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        regions.extend(
+            self.resource_index
+                .lock()
+                .map_err(|_| "EC2 inventory unavailable")?
+                .regions(account),
+        );
+        Ok(regions.into_iter().collect())
     }
 
     async fn handle(&self, request: ServiceRequest) -> Response {
@@ -2989,7 +3231,8 @@ pub fn register(registry: &Arc<ServiceRegistry>) -> Arc<Ec2Handler> {
     register_handler(registry, Arc::new(handler))
 }
 
-pub fn register_with_instance_runtime(
+#[cfg(test)]
+fn register_with_instance_runtime(
     registry: &Arc<ServiceRegistry>,
     runtime: Arc<dyn InstanceRuntime>,
 ) -> Arc<Ec2Handler> {
@@ -3051,7 +3294,12 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
     .into_iter()
     .map(str::to_owned)
     .collect();
-    registry.register_native(ServiceName::new("ec2"), metadata, handler.clone());
+    registry.register_native_with_subnet_inventory(
+        ServiceName::new("ec2"),
+        metadata,
+        handler.clone(),
+        handler.clone(),
+    );
     handler
 }
 
@@ -3468,6 +3716,7 @@ impl Input {
             ));
         }
         Ok(IngressRule {
+            peer_owner: None,
             protocol: protocol.into(),
             from_port,
             to_port,

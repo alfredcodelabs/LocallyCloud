@@ -1,0 +1,6 @@
+{
+  "source": "https://raw.githubusercontent.com/aws-cloudformation/aws-cloudformation-resource-providers-sns/master/aws-sns-topicpolicy/aws-sns-topicpolicy.json",
+  "retrievedAt": "2026-12-11",
+  "typeName": "AWS::SNS::TopicPolicy",
+  "primaryIdentifier": ["/properties/Id"]
+}

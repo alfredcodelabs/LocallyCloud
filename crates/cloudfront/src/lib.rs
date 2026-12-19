@@ -25,6 +25,9 @@ const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OBJECT_BYTES: usize = 1024 * 1024;
 const MAX_VIEWER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_XML_NODES: usize = 256;
+const MAX_XML_DEPTH: usize = 32;
+const MAX_CACHE_TTL_SECONDS: u64 = 60;
 
 #[derive(Clone)]
 struct Config {
@@ -733,7 +736,7 @@ fn parse_xml(body: &[u8]) -> Result<Node, &'static str> {
         match reader.read_event().map_err(|_| "InvalidArgument")? {
             Event::Start(event) => {
                 count += 1;
-                if count > 256 || stack.len() >= 32 {
+                if count > MAX_XML_NODES || stack.len() >= MAX_XML_DEPTH {
                     return Err("InvalidArgument");
                 }
                 let name = event.local_name().as_ref().to_owned();
@@ -744,7 +747,7 @@ fn parse_xml(body: &[u8]) -> Result<Node, &'static str> {
             }
             Event::Empty(event) => {
                 count += 1;
-                if count > 256 {
+                if count > MAX_XML_NODES {
                     return Err("InvalidArgument");
                 }
                 let name = event.local_name().as_ref().to_owned();
@@ -982,8 +985,8 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
         .child("DefaultTTL")
         .map(|n| n.text.parse::<u64>().map_err(|_| "InvalidArgument"))
         .transpose()?
-        .unwrap_or(60)
-        .min(60);
+        .unwrap_or(MAX_CACHE_TTL_SECONDS)
+        .min(MAX_CACHE_TTL_SECONDS);
     let default_root_object = root
         .child("DefaultRootObject")
         .map(|n| n.text.clone())

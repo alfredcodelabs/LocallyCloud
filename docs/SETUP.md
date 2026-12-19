@@ -22,7 +22,7 @@ From the repository root, with these dependencies installed:
 - AWS CLI v2 for the usage examples, or an AWS SDK for your application.
 
 ```sh
-cargo build --release --locked -p locallycloud
+cargo build --release --locked -p locallycloud -j 2
 ```
 
 The executable is `target/release/locallycloud`. Continue with [Quick start](../README.md#quick-start).
@@ -34,7 +34,7 @@ Choose `amd64` or `arm64` from [GitHub Releases](https://github.com/alfredcodela
 and glibc baseline](PLATFORMS.md#support-levels). Install the downloaded file:
 
 ```sh
-sudo apt install ./locallycloud_0.1.3-1_amd64.deb
+sudo apt install ./locallycloud_VERSION-1_amd64.deb
 ```
 
 The package bundles SQLite and resolves system dependencies through `apt`. Rust is
@@ -45,7 +45,7 @@ not required. For compute, check the [optional runtime requirements](#optional-r
 When a tagged release is available, download its `.pkg.tar.zst` for Arch Linux `x86_64`:
 
 ```sh
-sudo pacman -U ./locallycloud-0.1.3-1-x86_64.pkg.tar.zst
+sudo pacman -U ./locallycloud-VERSION-1-x86_64.pkg.tar.zst
 ```
 
 Arch uses SQLite from its repositories. For Arch Linux ARM, build with `makepkg`
@@ -91,7 +91,7 @@ Alternatively, on a supported Debian or Ubuntu host with the required system lib
 
 ```sh
 mkdir -p "$HOME/.local/opt/locallycloud" "$HOME/.local/bin"
-dpkg-deb --extract ./locallycloud_0.1.3-1_amd64.deb "$HOME/.local/opt/locallycloud"
+dpkg-deb --extract ./locallycloud_VERSION-1_amd64.deb "$HOME/.local/opt/locallycloud"
 ln -s "$HOME/.local/opt/locallycloud/usr/bin/locallycloud" "$HOME/.local/bin/locallycloud"
 export PATH="$HOME/.local/bin:$PATH"
 ```
@@ -110,8 +110,9 @@ The server can start without a compute runtime. Install these dependencies only 
 | Invoke Lambda, run ECS/Fargate tasks, or run EC2 instances | `crun` or `youki` available in `PATH`, a systemd user session with a user D-Bus (`dbus-user-session` on Debian and Ubuntu), and delegated cgroup v2 memory control on a compatible Linux host. |
 | Run ECS/Fargate tasks | The OCI prerequisites above, delegated cgroup v2 CPU control, `ip` and `nft` in `PATH` (`iproute2` and `nftables` packages), and kernel netfilter redirect support (`nft_redir`). Task networking is configured inside owned guest namespaces; run the emulator as your ordinary user. |
 | Run Lambda code | A matching [official runtime pack](LAMBDA.md). Python 3 is needed only to install, check or update packs. |
-| Route Firehose Iceberg records with `MetadataExtraction` | `jq` available in `PATH`. |
-| Run broader Athena SQL on Iceberg tables | [DuckDB CLI and matching official extensions](#duckdb). |
+| Run Amplify Gen 3 SSR or backend environments | The OCI prerequisites and the matching pack for [SSR](SERVICES.md#amplify-gen-3-ssr) or [backend environments](SERVICES.md#gen-3-backend-runtime-pack). |
+| Route Firehose Iceberg records or partition Extended S3 records with `MetadataExtraction` | `jq` at `firehose.metadata_jq_path` (default `/usr/bin/jq`). |
+| Run broader Athena SQL on Glue text or Parquet tables and Iceberg snapshots | [DuckDB CLI and matching official extensions](#duckdb). |
 | Run EC2 instances | The OCI prerequisites above and `LOCALLYCLOUD_EC2_IMAGE_ROOTFS` pointing to the image's root filesystem. |
 | Run RDS PostgreSQL or Aurora PostgreSQL, including RDS Data API access | The OCI prerequisites above and an explicitly installed PostgreSQL pack: `locallycloud runtime install postgres18`. PostgreSQL 16, 17 and 18 are supported; the default is 18. No host PostgreSQL installation is required. |
 | Open the dashboard from the applications menu | `xdg-utils`. Opening the URL directly in a browser does not require it. |
@@ -144,15 +145,17 @@ For session setup, see [WSL 2](PLATFORMS.md#wsl-2) and
 
 ## Local AWS profile
 
-The quick-start configuration commands write the following entries. You can also add them manually, preserving your other profiles.
+The [quick start](../README.md#quick-start) configures a plaintext loopback
+endpoint. You can also write the profile by hand. For HTTPS, set the profile's
+`endpoint_url` to `https://127.0.0.1:4566` and add the `ca_bundle` path from
+[HTTPS setup](#https-for-aws-clients).
 
 In `~/.aws/config`:
 
 ```ini
 [profile locallycloud]
 region = us-east-1
-endpoint_url = https://aws.localhost:4566
-ca_bundle = /absolute/path/to/state.sqlite3.ca.pem
+endpoint_url = http://127.0.0.1:4566
 ```
 
 In `~/.aws/credentials`:
@@ -234,23 +237,33 @@ use the environment variables below.
 | --- | --- |
 | `common` | `host`, `port`, `region`, `account_id`, `allow_http`, `ui_enabled`, `upstream_timeout_secs`, `max_request_body_bytes` |
 | `iam` | `enforcement`: `strict` or `permissive`; an invalid environment value is also an error |
-| `apigateway` | `authorizer_cache_capacity` (default 1024, range 1–65536), `websocket_outbound_channel_capacity` (32, range 1–256), `websocket_outbound_history_capacity` (64, range 1–1024) |
+| `apigateway` | `authorizer_cache_capacity` (default 1024, range 1–65536), `websocket_outbound_channel_capacity` (32, range 1–256), `websocket_outbound_history_capacity` (64, range 1–1024), `websocket_send_timeout_ms` (1000, range 1–300000) |
 | `apigateway` | `http_client_cache_capacity` (default 16, range 1–256), `http_max_idle_per_host` (1, range 1–16), `http_idle_timeout_secs` (30, range 1–300) |
 | `apigateway` | `http_local_origins`: exact HTTP(S) origins allowed to reach host/private backends and JWT issuers (OIDC discovery and JWKS); default `[]` |
 | `logging` | `filter` (default `info`), `format` (`auto`, `pretty`, `json`), `color` (`auto`, `always`, `never`) |
 | `lambda` | `max_warm_total` (default 16, range 0–1024), `max_warm_per_key` (10, range 1–1024), `warm_idle_timeout_secs` (300, range 1–3600), `memory_budget_mb` (4096, range 1–4294967295), `work_dir`, `runtime_packs_dir` |
 | `ec2` | `image_rootfs` (optional path), `startup_timeout_secs` (default 5), `connect_timeout_secs` (2); both timeouts accept 1–300 seconds |
-| `cloudformation` | `operation_capacity`: concurrent stack operations (default 4, range 1–64); the same stack remains mutually exclusive |
-| `s3` | `notification_queue_capacity` (default 1024, range 1–16384), `notification_retry_interval_ms` (1000, range 100–60000) |
-| `sqs` | `endpoint_strategy`: `path` (default) or `aws` |
+| `rds` | `data_dir` (absolute path; default XDG data directory), `pg_bin_dir` (optional host PostgreSQL bin directory; relative paths resolve from the startup working directory) |
+| `rds.runtime` | `tool_check_timeout_secs` (default 5, range 1–300), `command_timeout_secs` (60, range 1–3600), `connect_timeout_secs` (5, range 1–300), `startup_timeout_secs` (30, range 1–3600), `shutdown_timeout_secs` (30, range 1–3600), `poll_interval_ms` (25, range 1–10000) |
+| `route53` | `dns_bind` (optional loopback socket address; DNS disabled when omitted), `dns_tcp_timeout_secs` (2, range 1–300), `dns_max_tcp_connections` (32, range 1–1024) |
+| `ecr` | `upload_idle_timeout_secs` (3600, range 1–86400), applied to pending upload sessions and stalled request bodies |
+| `cloudformation` | `operation_capacity`: concurrent stack operations (default 4, range 1–64); the same stack remains mutually exclusive. `custom_resource_poll_interval_ms` (100, range 1–1000) |
+| `s3` | `notification_queue_capacity` (default 1024, range 1–16384), `notification_retry_interval_ms` (1000, range 100–60000), `kms_call_timeout_ms` (3000, range 1–60000) |
+| `sqs` | `endpoint_strategy`: `path` (default) or `aws`; `runtime.kms_timeout_secs` (2, range 1–300), `runtime.move_retry_initial_ms` (100, range 1–60000), `runtime.move_retry_max_ms` (2000, range 1–60000; at least the initial delay) |
 | `dynamodb` | `engine`: `native` (default) or `extenddb`; `simulate_write_limits` (default false, native only); `kms_timeout_secs` (3, range 1–300; encrypted-table KMS broker) |
-| `eventbridge` | `retry_time_scale` (default 1, range 0.000001–1), `pending_retry_poll_interval_ms` (25, range 1–10000), `http_connect_timeout_secs` (5, range 1–300), `http_request_timeout_secs` (30, range 1–300), `http_response_body_limit_bytes` (10485760, range 1–10485760), `http_local_origins` (exact HTTPS origins allowed to reach host/private destinations; default `[]`), `http_client_cache_capacity` (16, range 1–256) |
+| `eventbridge` | `retry_time_scale` (default 1, range 0.000001–1), `pending_retry_poll_interval_ms` (25, range 1–10000), `http_connect_timeout_secs` (5, range 1–300), `http_request_timeout_secs` (30, range 1–300), `http_response_body_limit_bytes` (10485760, range 1–10485760), `http_local_origins` (exact HTTPS origins allowed to reach host/private destinations; default `[]`), `http_client_cache_capacity` (16, range 1–256), `pending_delivery_retry_interval_ms` (1000, range 1–60000), `pipe_source_poll_interval_ms` (250, range 1–10000), `pipe_batch_poll_interval_ms` (100, range 1–10000) |
 | `stepfunctions` | `execution_poll_interval_ms` (default 10, range 1–10000), `athena_poll_interval_ms` (50, range 1–10000), `athena_cancel_timeout_secs` (5, range 1–300) |
-| `sns` | `http_local_origins` (exact HTTP(S) origins permitted for local subscribers; default `[]`), `http_client_cache_capacity` (16, range 1–256), `http_timeout_secs` (5, range 1–300), `outbox_retry_initial_secs` (1, range 1–300), `outbox_retry_max_secs` (30, range 1–3600; at least the initial delay) |
+| `sns` | `http_local_origins` (exact HTTP(S) origins permitted for local subscribers; default `[]`), `http_client_cache_capacity` (16, range 1–256), `http_timeout_secs` (5, range 1–300), `outbox_retry_initial_secs` (1, range 1–300), `outbox_retry_max_secs` (30, range 1–3600; at least the initial delay), `email_sender` (`no-reply@sns.amazonaws.com`), `auto_confirm_email_subscriptions` (false) |
 | `kinesis` | `max_buffered_bytes` (67108864, range 1–1073741824, in-memory backend only), `simulate_write_limits` (false) |
-| `firehose` | `source_poll_interval_ms` (1000, range 1–60000), `s3_dispatch_timeout_secs` (10, range 1–300), `max_retry_delay_secs` (30, range 1–3600) |
+| `firehose` | `source_poll_interval_ms` (1000, range 1–60000), `s3_dispatch_timeout_secs` (10, range 1–300), `max_retry_delay_secs` (30, range 1–3600), `coalesce_delay_ms` (2000, range 1–60000), `error_log_timeout_secs` (2, range 1–300), `metadata_jq_path` (absolute path, `/usr/bin/jq`), `metadata_query_timeout_secs` (3, range 1–300), `metadata_max_concurrency` (2, range 1–64) |
+| `kms` | `internal_fault` (omitted by default; `unavailable` or `delay`), `internal_fault_after_calls` (0), `internal_fault_delay_ms` (5000, range 1–300000). Fault injection applies only to typed internal calls and requires a loopback listener |
+| `ssm` | `kms_timeout_ms` (2000, range 1–300000), per internal KMS validation/encryption/decryption call |
+| `secretsmanager` | `kms_timeout_ms` (2000, range 1–300000), per internal KMS validation/encryption/decryption call |
+| `monitoring` | `metric_channel_capacity` (64, range 1–4096), `alarm_poll_interval_ms` (1000, range 1–60000), `action_timeout_ms` (5000, range 1–300000). Workers start on first relevant work; saved alarms resume after restore |
 | `cognito` | `mailbox_dir` (optional absolute path to the local confirmation mailbox; disabled when omitted) |
-| `logs` | `delivery_retry_interval_ms` (5000, range 1–60000), `retention_reclaim_delay_ms` (100, range 1–60000) |
+| `cloudtrail` | `queue_capacity` (1024, range 1–16384) |
+| `rds_data` | `reaper_interval_ms` (1000, range 1–60000) |
+| `logs` | `delivery_retry_interval_ms` (5000, range 1–60000), `retention_reclaim_delay_ms` (100, range 1–60000), `query_start_delay_ms` (5, range 1–60000) |
 | `state` | `path`: absolute SQLite path, shared by the server and offline S3/DynamoDB migrations |
 | `ses` | Delivery provider, local verification simulation and worker/queue budgets; see [SES configuration](#ses-configuration) |
 
@@ -300,6 +313,28 @@ are not followed, and metadata and the emulator listener remain blocked. Failed
 confirmation delivery leaves the subscription pending and emits a safe diagnostic.
 The confirmation URL uses the startup-resolved endpoint.
 
+SNS `email` and `email-json` subscriptions are delivered through the SES provider
+([SES configuration](#ses-configuration)): `capture` stores the messages locally and
+`resend` sends them. Subscriptions start pending, and the confirmation email links to
+this endpoint. With `capture` there is no inbox to open it, so set
+`sns.auto_confirm_email_subscriptions` to `true`. Keep `capture` when testing
+templates that subscribe real addresses.
+
+RDS resolves paths and the Host/OCI selection once at startup. Environment overrides
+`LOCALLYCLOUD_RDS_DATA_DIR` and `LOCALLYCLOUD_PG_BIN_DIR` take precedence over the
+file. PostgreSQL tools are checked on first use; an unavailable explicit host
+path returns an error and keeps that selection. OCI uses `lambda.runtime_packs_dir`.
+
+An explicit state database path defaults RDS to a sibling `<state-db>.rds`
+directory. To reopen existing RDS databases stored under the previous shared
+directory, set `LOCALLYCLOUD_RDS_DATA_DIR` to that directory before restarting.
+
+The `rds.runtime` object controls local runtime deadlines; it does not change AWS
+quotas. Each `LOCALLYCLOUD_RDS_*` deadline override takes precedence over that
+object. Route 53 DNS remains opt-in and loopback-only. ECR upload inactivity and
+EventBridge worker polling also resolve once at startup; changes require restart.
+AWS API-destination and Pipes execution limits remain fixed.
+
 Kinesis's byte budget applies to its in-memory backend; persisted records use the
 SQLite backend. Write-limit simulation keeps the existing supported quota subset.
 Cognito's optional mailbox must be an absolute private directory; confirmation
@@ -344,6 +379,7 @@ transaction durability remain in the shared state layer.
 | `RUST_LOG` | Overrides `logging.filter` using tracing filter directives; maximum 1024 bytes | `info` |
 | `LOCALLYCLOUD_LOG_FORMAT` | Overrides `logging.format`: `auto`, `pretty`, or `json` | `auto` |
 | `LOCALLYCLOUD_LOG_COLOR` | Overrides `logging.color`: `auto`, `always`, or `never`; applies to readable output | `auto` |
+| `LOCALLYCLOUD_CLOUDFORMATION_CUSTOM_RESOURCE_POLL_INTERVAL_MS` | Pause between custom resource callback checks; 1–1000 milliseconds | `100` |
 | `LOCALLYCLOUD_CLOUDFORMATION_OPERATION_CAPACITY` | Maximum admitted stack operations, independently of per-stack exclusion; 1–64 | `4` |
 | `LOCALLYCLOUD_EC2_STARTUP_TIMEOUT_SECS` | Deadline for starting the local OCI HTTP instance; 1–300 seconds | `5` |
 | `LOCALLYCLOUD_EC2_CONNECT_TIMEOUT_SECS` | Deadline for connecting to an instance's local service; 1–300 seconds | `2` |
@@ -351,8 +387,12 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_LAMBDA_WARM_IDLE_TIMEOUT_SECS` | Retention of an idle warm environment; 1–3600 seconds | `300` |
 | `LOCALLYCLOUD_S3_NOTIFICATION_QUEUE_CAPACITY` | Pending in-memory S3 notification slots; 1–16384 | `1024` |
 | `LOCALLYCLOUD_S3_NOTIFICATION_RETRY_INTERVAL_MS` | Local durable-notification retry polling; 100–60000 ms | `1000` |
+| `LOCALLYCLOUD_S3_KMS_CALL_TIMEOUT_MS` | Deadline for S3 data key generation, decryption, and cached key authorization (1–60000 ms) | `3000` |
 | `LOCALLYCLOUD_DYNAMODB_KMS_TIMEOUT_SECS` | Encrypted-table broker KMS request deadline; 1–300 seconds | `3` |
 | `LOCALLYCLOUD_EVENTBRIDGE_PENDING_RETRY_POLL_INTERVAL_MS` | Local pending-retry polling; 1–10000 ms | `25` |
+| `LOCALLYCLOUD_EVENTBRIDGE_PENDING_DELIVERY_RETRY_INTERVAL_MS` | Pause after incomplete delivery or replay; 1–60000 ms | `1000` |
+| `LOCALLYCLOUD_EVENTBRIDGE_PIPE_SOURCE_POLL_INTERVAL_MS` | Local Pipes polling and retry pause; 1–10000 ms | `250` |
+| `LOCALLYCLOUD_EVENTBRIDGE_PIPE_BATCH_POLL_INTERVAL_MS` | Polling within the requested stream batch window; 1–10000 ms, capped by remaining window time | `100` |
 | `LOCALLYCLOUD_EVENTBRIDGE_HTTP_CONNECT_TIMEOUT_SECS` | HTTP connection deadline; 1–300 seconds | `5` |
 | `LOCALLYCLOUD_EVENTBRIDGE_HTTP_REQUEST_TIMEOUT_SECS` | HTTP client request deadline; 1–300 seconds | `30` |
 | `LOCALLYCLOUD_EVENTBRIDGE_HTTP_RESPONSE_BODY_LIMIT_BYTES` | Local budget for required HTTP response bodies, not an AWS quota; 1–10485760 | `10485760` |
@@ -365,7 +405,7 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_HOST` | Server listen address | `127.0.0.1` |
 | `LOCALLYCLOUD_PORT` | Endpoint port | `4566` |
 | `LOCALLYCLOUD_DEFAULT_REGION` | Local region | `us-east-1` |
-| `LOCALLYCLOUD_ACCOUNT_ID` | Account used in responses and ARNs | `000000000000` |
+| `LOCALLYCLOUD_ACCOUNT_ID` | Default/bootstrap account; verified credentials select their own account in the same instance. See [multiple accounts](SERVICES.md#multiple-accounts) | `000000000000` |
 | `LOCALLYCLOUD_STATE_DB` | SQLite state file | `~/.local/share/locallycloud/state.sqlite3`, or under `XDG_DATA_HOME` when set |
 | `LOCALLYCLOUD_KMS_MASTER_KEY` | Base64-encoded 32-byte master key | Required; no default |
 | `LOCALLYCLOUD_IAM_ENFORCEMENT` | IAM mode; `strict` evaluates policies | Permissive |
@@ -374,6 +414,7 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_APIGATEWAY_HTTP_IDLE_TIMEOUT_SECS` | HTTP integration idle connection retention in seconds; 1–300 | `30` |
 | `LOCALLYCLOUD_HTTP_INTEGRATION_LOCAL_ORIGINS` | JSON array overriding `apigateway.http_local_origins`, including `[]` to clear the file value | `[]` |
 | `LOCALLYCLOUD_APIGATEWAY_AUTHORIZER_CACHE_CAPACITY` | Maximum authorizer cache entries per account/region; 1–65536 | `1024` |
+| `LOCALLYCLOUD_APIGATEWAY_WEBSOCKET_SEND_TIMEOUT_MS` | Deadline for sending a WebSocket frame; 1–300000 milliseconds | `1000` |
 | `LOCALLYCLOUD_APIGATEWAY_WEBSOCKET_OUTBOUND_CHANNEL_CAPACITY` | Per-connection outbound channel capacity; 1–256 | `32` |
 | `LOCALLYCLOUD_APIGATEWAY_WEBSOCKET_OUTBOUND_HISTORY_CAPACITY` | Retained outbound messages per connection; 1–1024 | `64` |
 | `LOCALLYCLOUD_WORK_DIR` | Lambda work files | `${XDG_CACHE_HOME:-$HOME/.cache}/locallycloud/lambda` |
@@ -384,6 +425,9 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_SQS_ENDPOINT_STRATEGY` | Shape of returned SQS queue URLs: `path` (`https://aws.localhost:4566/<account>/<queue>`, on the endpoint advertised to Lambda as `AWS_ENDPOINT_URL`, so SDKs that call the queue URL host stay local) or `aws` (`https://sqs.<region>.amazonaws.com/<account>/<queue>`). Both forms are accepted as input | `path` |
 | `LOCALLYCLOUD_S3_ACCESS_KEY_ID`, `LOCALLYCLOUD_S3_SECRET_ACCESS_KEY` | Optional permissive presign secret and matching key; callback key defaults to `locallycloud`. These are environment-only inputs | Unset |
 | `AWS_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE` | Permissive S3 presign profile selection; selected file contents are read live without caching | `default`, `$HOME/.aws/credentials` |
+| `LOCALLYCLOUD_SQS_KMS_TIMEOUT_SECS` | Internal KMS validation/data-key deadline; 1–300 seconds | `2` |
+| `LOCALLYCLOUD_SQS_MOVE_RETRY_INITIAL_MS` | Initial redrive retry pause; 1–60000 milliseconds | `100` |
+| `LOCALLYCLOUD_SQS_MOVE_RETRY_MAX_MS` | Maximum redrive retry pause; 1–60000 milliseconds, at least the initial pause | `2000` |
 | `LOCALLYCLOUD_SQS_ESM_MAX_POLLERS` | Local ceiling for SQS event source mapping workers; integer from 2 to 1000, independent of Lambda reserved concurrency | `10` |
 | `LOCALLYCLOUD_DYNAMODB_SIMULATE_WRITE_LIMITS` | Native-engine write-capacity simulation: `1`/`true` or `0`/`false`; invalid values fail startup. Reads and hot partitions are not modeled | Disabled |
 | `LOCALLYCLOUD_SNS_HTTP_LOCAL_ORIGINS` | JSON array overriding `sns.http_local_origins` | `[]` |
@@ -391,24 +435,51 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_SNS_HTTP_TIMEOUT_SECS` | Subscriber connection/request deadline; 1–300 seconds | `5` |
 | `LOCALLYCLOUD_SNS_OUTBOX_RETRY_INITIAL_SECS` | Initial publication retry delay; 1–300 seconds | `1` |
 | `LOCALLYCLOUD_SNS_OUTBOX_RETRY_MAX_SECS` | Maximum retry delay; 1–3600 seconds, at least the initial delay | `30` |
+| `LOCALLYCLOUD_SNS_EMAIL_SENDER` | Sender address of SNS `email`/`email-json` messages (`sns.email_sender`); with the `resend` SES provider it must use a domain verified at Resend | `no-reply@sns.amazonaws.com` |
+| `LOCALLYCLOUD_SNS_AUTO_CONFIRM_EMAIL_SUBSCRIPTIONS` | `true` confirms `email`/`email-json` subscriptions on creation instead of mailing a confirmation link (`sns.auto_confirm_email_subscriptions`) | `false` |
 | `LOCALLYCLOUD_FIREHOSE_SOURCE_POLL_INTERVAL_MS` | Kinesis source poll interval; 1–60000 milliseconds | `1000` |
-| `LOCALLYCLOUD_FIREHOSE_S3_DISPATCH_TIMEOUT_SECS` | Internal S3 dispatch deadline; 1–300 seconds | `10` |
+| `LOCALLYCLOUD_FIREHOSE_S3_DISPATCH_TIMEOUT_SECS` | Internal S3 and Iceberg Glue dispatch deadline; 1–300 seconds | `10` |
+| `LOCALLYCLOUD_FIREHOSE_COALESCE_DELAY_MS` | Local delivery coalescing pause when no Iceberg buffering policy is supplied; 1–60000 milliseconds | `2000` |
+| `LOCALLYCLOUD_FIREHOSE_ERROR_LOG_TIMEOUT_SECS` | Delivery-error log append deadline; 1–300 seconds | `2` |
+| `LOCALLYCLOUD_FIREHOSE_METADATA_JQ_PATH` | Absolute path to the optional host jq executable; checked on first metadata extraction | `/usr/bin/jq` |
+| `LOCALLYCLOUD_FIREHOSE_METADATA_QUERY_TIMEOUT_SECS` | Deadline for each metadata admission wait and jq execution; 1–300 seconds. Fixed CPU/memory/output safeguards still apply | `3` |
+| `LOCALLYCLOUD_FIREHOSE_METADATA_MAX_CONCURRENCY` | Concurrent jq processes; 1–64 | `2` |
 | `LOCALLYCLOUD_FIREHOSE_MAX_RETRY_DELAY_SECS` | Maximum delivery retry delay; 1–3600 seconds | `30` |
+| `LOCALLYCLOUD_CLOUDTRAIL_QUEUE_CAPACITY` | Capacity of the local CloudTrail command and audit event queue; 1–16384 entries | `1024` |
+| `LOCALLYCLOUD_RDS_DATA_REAPER_INTERVAL_MS` | Local RDS Data API transaction cleanup interval; 1–60000 milliseconds | `1000` |
 | `LOCALLYCLOUD_LOGS_DELIVERY_RETRY_INTERVAL_MS` | Pending metric/subscription retry interval; 1–60000 milliseconds | `5000` |
+| `LOCALLYCLOUD_LOGS_QUERY_START_DELAY_MS` | Local Logs Insights scheduling pause before claiming queued queries; 1–60000 milliseconds | `5` |
 | `LOCALLYCLOUD_LOGS_RETENTION_RECLAIM_DELAY_MS` | Retention reclaim delay; 1–60000 milliseconds | `100` |
 | `LOCALLYCLOUD_KINESIS_SIMULATE_WRITE_LIMITS` | Simulate the supported provisioned write limits: `1`/`true` or `0`/`false`; invalid explicit values fail startup | Disabled |
 | `LOCALLYCLOUD_LAMBDA_MIN_UNRESERVED_CONCURRENCY` | Minimum slots left unreserved when assigning function RC; integer from 0 to the account quota. Set explicitly for quotas below 100 | `100` |
 | `LOCALLYCLOUD_PG_BIN_DIR` | Explicit host PostgreSQL toolchain override for RDS, instead of OCI runtime packs | Unset; use an installed PostgreSQL runtime pack |
+| `LOCALLYCLOUD_KMS_INTERNAL_FAULT` | Local integration fault mode for typed internal KMS calls: `unavailable` or `delay`; requires a loopback listener. Public KMS operations are unchanged | Disabled |
+| `LOCALLYCLOUD_KMS_INTERNAL_FAULT_AFTER_CALLS` | Number of successful internal calls before enabling the selected fault; nonnegative integer | `0` |
+| `LOCALLYCLOUD_KMS_INTERNAL_FAULT_DELAY_MS` | Sleep per affected internal call in delay mode; 1–300000 milliseconds | `5000` |
+| `LOCALLYCLOUD_SSM_KMS_TIMEOUT_MS` | Deadline per internal KMS call; 1–300000 milliseconds | `2000` |
+| `LOCALLYCLOUD_SECRETSMANAGER_KMS_TIMEOUT_MS` | Deadline per internal KMS call; 1–300000 milliseconds | `2000` |
+| `LOCALLYCLOUD_MONITORING_METRIC_CHANNEL_CAPACITY` | Capacity of the local metric-ingestion queue; 1–4096 batches | `64` |
+| `LOCALLYCLOUD_MONITORING_ALARM_POLL_INTERVAL_MS` | Active alarm evaluation and delivery interval; 1–60000 milliseconds | `1000` |
+| `LOCALLYCLOUD_MONITORING_ACTION_TIMEOUT_MS` | Internal alarm-action dispatch deadline; 1–300000 milliseconds | `5000` |
 | `LOCALLYCLOUD_COGNITO_MAILBOX_DIR` | Absolute private directory that receives Cognito confirmation codes | Disabled |
 | `LOCALLYCLOUD_UI` | Dashboard: `on` or `off`. `off` returns 404 for the dashboard and its read endpoints, which sign reads with your local AWS profiles; health and status stay available | `on` |
 | `LOCALLYCLOUD_ENDPOINT_URL` | Endpoint that Lambda, ECS and EC2 guests use to call back into the emulator. `AWS_ENDPOINT_URL` takes priority when set | Derived from the listen address; a wildcard bind becomes `127.0.0.1` |
 | `LOCALLYCLOUD_LEGACY_BACKEND_URL` | Optional external backend for services without a native handler | `http://localhost:4567` |
-| `LOCALLYCLOUD_MAX_REQUEST_BODY_BYTES` | Maximum buffered request body size in bytes. ECR registry layer uploads stream to disk and are bounded by the 52,000 MiB layer quota instead | `134217728` (128 MiB) |
+| `LOCALLYCLOUD_MAX_REQUEST_BODY_BYTES` | Maximum buffered request body size in bytes. ECR layer uploads stream to disk; see [ECR upload limits](SERVICES.md#ecr-authorization-and-upload-limits) | `134217728` (128 MiB) |
 | `LOCALLYCLOUD_SHUTDOWN_GRACE_PERIOD_SECS` | Seconds to finish in-flight requests on shutdown | `5` |
 | `LOCALLYCLOUD_TLS_HOSTNAME`, `LOCALLYCLOUD_TLS_CERT_PATH`, `LOCALLYCLOUD_TLS_KEY_PATH` | Override automatic HTTPS with a DNS hostname, PEM certificate and PKCS#8 key. Set all three or none | Automatic local CA and `aws.localhost` certificate |
-| `LOCALLYCLOUD_ALLOW_HTTP` | Also accept plaintext HTTP. Explicit compatibility mode; IAM observes it as insecure transport | `false` |
-| `LOCALLYCLOUD_ROUTE53_DNS_BIND` | Address for the Route 53 DNS server, for example `127.0.0.1:5353`. An invalid or busy address stops startup | Disabled |
-| `LOCALLYCLOUD_RDS_DATA_DIR` | Absolute directory for local RDS databases | `${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/rds` |
+| `LOCALLYCLOUD_ALLOW_HTTP` | Accept HTTP alongside HTTPS; IAM observes HTTP as insecure transport | `true` |
+| `LOCALLYCLOUD_ROUTE53_DNS_BIND` | Loopback socket address overriding `route53.dns_bind`, for example `127.0.0.1:5353`. Invalid values fail configuration; a busy address fails listener startup | Disabled |
+| `LOCALLYCLOUD_ROUTE53_DNS_TCP_TIMEOUT_SECS` | Complete DNS TCP exchange deadline; 1–300 seconds | `2` |
+| `LOCALLYCLOUD_ROUTE53_DNS_MAX_TCP_CONNECTIONS` | Concurrent DNS TCP connections; 1–1024 | `32` |
+| `LOCALLYCLOUD_ECR_UPLOAD_IDLE_TIMEOUT_SECS` | Pending-session and upload-body inactivity deadline; 1–86400 seconds | `3600` |
+| `LOCALLYCLOUD_RDS_DATA_DIR` | Absolute directory for local RDS databases | `<state-db>.rds` when the state database path is explicit. Otherwise `${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/rds` |
+| `LOCALLYCLOUD_RDS_TOOL_CHECK_TIMEOUT_SECS` | Server Host-tool version-check deadline; 1–300 seconds | `5` |
+| `LOCALLYCLOUD_RDS_COMMAND_TIMEOUT_SECS` | Host command and OCI tool/query deadline; 1–3600 seconds | `60` |
+| `LOCALLYCLOUD_RDS_CONNECT_TIMEOUT_SECS` | OCI SQL and proxy connection deadline; 1–300 seconds | `5` |
+| `LOCALLYCLOUD_RDS_STARTUP_TIMEOUT_SECS` | OCI readiness and promotion wait; 1–3600 seconds | `30` |
+| `LOCALLYCLOUD_RDS_SHUTDOWN_TIMEOUT_SECS` | OCI shutdown deadline; unconfirmed shutdown retains data; 1–3600 seconds | `30` |
+| `LOCALLYCLOUD_RDS_POLL_INTERVAL_MS` | OCI task/readiness polling; 1–10000 ms | `25` |
 | `LOCALLYCLOUD_EC2_IMAGE_ROOTFS` | Root filesystem directory for the `ami-locallycloud-http` image; required to run EC2 instances | None |
 | `LOCALLYCLOUD_DUCKDB_BIN` | DuckDB executable; see [preparation](#duckdb) | Disabled |
 | `LOCALLYCLOUD_DUCKDB_EXTENSIONS_DIR` | Directory directly containing matching `avro.duckdb_extension` and `iceberg.duckdb_extension` files | `${XDG_CACHE_HOME:-$HOME/.cache}/locallycloud/analytics/duckdb/extensions` |
@@ -446,8 +517,9 @@ For scaled concurrency and retry experiments, see the [throttling guide](THROTTL
 
 ### HTTPS for AWS clients
 
-HTTPS is enabled by default at `https://aws.localhost:4566`. The server creates a
-local CA automatically and stores its private key encrypted in the state database.
+HTTP and HTTPS share port 4566 by default. For HTTPS, use
+`https://127.0.0.1:4566` and trust the local CA. The server creates the CA and
+stores its private key encrypted in the state database.
 The public CA is exported alongside the database as `<state-db>.ca.pem`; startup
 logs print its path. The CA survives restarts with the same database and master key.
 No system trust store or `/etc/hosts` file is modified.
@@ -455,11 +527,11 @@ No system trust store or `/etc/hosts` file is modified.
 Configure the endpoint and trust file once for your local SDK or CLI profile:
 
 ```sh
-export AWS_ENDPOINT_URL=https://aws.localhost:4566
+export AWS_ENDPOINT_URL=https://127.0.0.1:4566
 export AWS_CA_BUNDLE="${LOCALLYCLOUD_STATE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/state.sqlite3}.ca.pem"
 # Node.js uses its TLS trust setting:
 export NODE_EXTRA_CA_CERTS="$AWS_CA_BUNDLE"
-aws sts get-caller-identity
+aws --profile locallycloud sts get-caller-identity
 ```
 
 Other clients must load that CA through their TLS trust configuration. Browsers
@@ -467,7 +539,7 @@ need the CA imported into their own trust store before opening the HTTPS dashboa
 Keep the default public trust anchors when adding it; never disable certificate
 verification. A custom `LOCALLYCLOUD_STATE_DB` changes the exported CA path.
 
-The endpoint certificate covers `aws.localhost`, one subdomain label (for example
+The endpoint certificate covers `localhost`, `aws.localhost`, one subdomain label (for example
 `bucket.aws.localhost`) and `sync-aws.localhost`. These support normal SDK endpoint
 prefixes without service-specific endpoint overrides. Guests receive a private CA,
 the canonical endpoint and local DNS automatically. Their CA private key stays in
@@ -475,20 +547,32 @@ the host process. VPC route, endpoint and security-group checks still apply.
 Guests reserve the canonical endpoint port; choose a different ECS application port.
 
 Clients that connect by IP address (for example `https://127.0.0.1:4566`) send no TLS
-server name and receive the same endpoint certificate. It does not name the IP, so
-verification fails unless the client skips it; Docker does this for loopback insecure
-registries. Custom API Gateway domains still require the client to send their name.
+server name and receive the same endpoint certificate, which also names `127.0.0.1` and
+`::1`. They verify it with the local CA, or skip verification as Docker does for
+loopback registries. Custom API Gateway domains still require the client to send their name.
+
+For API Gateway, use a served local alias such as
+`<api-id>.execute-api.<region>.amazonaws.localhost` and trust the local CA.
+The AWS name ending in `amazonaws.com` is not covered by the automatic local
+certificate. If a client derives TLS SNI from a custom `Host` header, use the
+local alias there too. Unsupported server names receive a TLS `unrecognized_name`
+alert. See [API endpoint formats](SERVICES.md#api-gateway-endpoints-and-custom-domains).
 
 On the host, check `getent hosts aws.localhost bucket.aws.localhost sync-aws.localhost`
 if DNS fails. Some Linux resolvers already map `.localhost` to loopback; others need
 local resolver configuration. `/etc/hosts` supports exact names, not wildcards, so
 it is unsuitable for arbitrary S3 bucket names. Guest DNS is handled internally.
 
-Set `LOCALLYCLOUD_ALLOW_HTTP=true` only for HTTP compatibility. It adds HTTP on
-the same port; a policy denying `aws:SecureTransport=false` still rejects those
-requests. By default, HTTP connections are closed rather than redirected, preserving
-SigV4 and the real transport semantics. The advertised endpoint stays HTTPS unless
-an HTTP endpoint override is explicitly supplied in compatibility mode.
+If `aws.localhost` fails to resolve, use the IP endpoint above. To advertise
+that same address in returned URLs such as SQS queue URLs, start the server with
+`LOCALLYCLOUD_ENDPOINT_URL=https://127.0.0.1:4566`. If the server process already
+has `AWS_ENDPOINT_URL` set, clear it or set it to the same address because it takes
+precedence. Use `http` in both places for plaintext development. Use path-style
+S3 with IP endpoints. Virtual-host S3 names and API Gateway aliases need local DNS.
+
+Set `LOCALLYCLOUD_ALLOW_HTTP=false` for HTTPS only; HTTP connections then close
+without redirection. Strict IAM still enforces policies denying
+`aws:SecureTransport=false` according to the actual transport.
 
 To provide your own identity, set `LOCALLYCLOUD_TLS_HOSTNAME`,
 `LOCALLYCLOUD_TLS_CERT_PATH` and `LOCALLYCLOUD_TLS_KEY_PATH` together. Use a PEM
@@ -538,7 +622,7 @@ Uninstalling the program preserves resources, keys, and client settings in your 
 
 | Location | Contents and cleanup |
 | --- | --- |
-| `${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/` | Default persistent state, including `state.sqlite3`, local RDS databases, and RDS Data API files. Delete only if you want to discard those resources. |
+| `${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/` | Default persistent state, including `state.sqlite3`, S3/ECR blob directories, local RDS databases, and RDS Data API files. Delete only if you want to discard those resources. |
 | `${XDG_CACHE_HOME:-$HOME/.cache}/locallycloud/` | Installed runtime packs (by default under `lambda/runtime-packs/`), Lambda code/root filesystems, compute bundles and analytics caches. Removing packs requires reinstalling them before execution. Stop LocallyCloud before removing this directory. |
 | `${TMPDIR:-/tmp}/locallycloud-lambda-<uid>/` | Legacy/fallback Lambda work directory. Inspect leftovers after stopping LocallyCloud. `<uid>` is the output of `id -u`. |
 | `${TMPDIR:-/tmp}/locallycloud-oci-<uid>/` and `locallycloud-ecs-<uid>/` | Legacy/fallback compute work directories. Remove only after their tasks have stopped. |
@@ -576,6 +660,9 @@ secret-input rules described above. Its section in the existing JSON file is:
 | --- | --- | --- |
 | `ses.provider` | `LOCALLYCLOUD_SES_PROVIDER` | `capture`; `resend` enables delivery through the managed provider's HTTPS API |
 | `ses.auto_verify_identities` | `LOCALLYCLOUD_SES_AUTO_VERIFY_IDENTITIES` | `false`; explicitly set `true` to simulate verification completion for new create/verify calls in local development |
+| `ses.connect_timeout_secs` | `LOCALLYCLOUD_SES_CONNECT_TIMEOUT_SECS` | `5`; provider connection deadline, 1–300 seconds |
+| `ses.delivery_poll_interval_secs` | `LOCALLYCLOUD_SES_DELIVERY_POLL_INTERVAL_SECS` | `1`; pause while deliveries are pending, 1–300 seconds |
+| `ses.state_error_retry_secs` | `LOCALLYCLOUD_SES_STATE_ERROR_RETRY_SECS` | `5`; pause when delivery state cannot be read, 1–300 seconds |
 | `ses.request_timeout_secs` | `LOCALLYCLOUD_SES_REQUEST_TIMEOUT_SECS` | `30`; 1–300 seconds |
 | `ses.max_concurrency` | `LOCALLYCLOUD_SES_MAX_CONCURRENCY` | `2`; 1–16 active delivery workers |
 | `ses.max_pending_messages` | `LOCALLYCLOUD_SES_MAX_PENDING_MESSAGES` | `1000`; 1–100000 messages awaiting delivery or resolution |

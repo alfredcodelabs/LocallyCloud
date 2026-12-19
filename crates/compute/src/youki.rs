@@ -152,6 +152,12 @@ impl YoukiRuntime {
         None
     }
 
+    /// Scope the runtime's OCI configurations to an owning service's private work directory.
+    pub fn with_bundle_root(mut self, directory: PathBuf) -> Self {
+        self.bundle_root = directory;
+        self
+    }
+
     async fn oci_command(&self, args: &[&str]) -> Result<std::process::Output, RuntimeError> {
         let mut command = Command::new(&self.runtime_binary);
         command.args(args).kill_on_drop(true);

@@ -1,0 +1,27 @@
+[package]
+name = "locallycloud-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "In-process AWS Rust SDK transport for locallycloud tests"
+
+[dependencies]
+locallycloud-core.workspace = true
+aws-smithy-runtime-api.workspace = true
+aws-smithy-types.workspace = true
+axum.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+sync_wrapper.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+locallycloud-sqs.workspace = true
+locallycloud-iam-sts.workspace = true
+aws-sdk-sqs.workspace = true
+aws-sdk-sts.workspace = true

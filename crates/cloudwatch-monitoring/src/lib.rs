@@ -1,6 +1,10 @@
 //! Native CloudWatch Monitoring subset used by locallycloud service integrations.
 
+mod config;
+pub use config::MonitoringConfig;
+
 mod query;
+use locallycloud_core::integration::authorization::Refusal;
 use query::{text_element, xml_escape, QueryRequest};
 
 mod alarms;
@@ -11,7 +15,7 @@ mod rpc_cbor;
 mod statistics;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -30,7 +34,6 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
 const XMLNS: &str = "http://monitoring.amazonaws.com/doc/2010-08-01/";
-const CHANNEL_CAPACITY: usize = 64;
 const MAX_METRIC_DATA: usize = 1_000;
 const MAX_DIMENSIONS: usize = 30;
 
@@ -52,9 +55,8 @@ struct MetricPoint {
     timestamp_ms: i64,
     value: f64,
     unit: Option<MetricUnit>,
-    _storage_resolution: u16,
+    #[cfg(test)]
     _origin: MetricOrigin,
-    _correlation_id: String,
 }
 
 #[derive(Default)]
@@ -96,9 +98,8 @@ impl MonitoringDomain {
                 timestamp_ms: observation.timestamp_ms,
                 value: observation.value,
                 unit: observation.unit,
-                _storage_resolution: observation.storage_resolution,
+                #[cfg(test)]
                 _origin: observation.origin,
-                _correlation_id: observation.correlation_id,
             };
             let points = series.entry(scope).or_default().entry(key).or_default();
             points.push(point);
@@ -135,6 +136,18 @@ impl MonitoringDomain {
         end_ms: i64,
         unit: Option<&str>,
     ) -> Result<Vec<MetricPoint>, MonitoringError> {
+        self.points_bounded(scope, key, start_ms, end_ms, unit, usize::MAX)
+    }
+
+    fn points_bounded(
+        &self,
+        scope: &ScopeKey,
+        key: &MetricKey,
+        start_ms: i64,
+        end_ms: i64,
+        unit: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MetricPoint>, MonitoringError> {
         let series = self
             .series
             .read()
@@ -148,6 +161,7 @@ impl MonitoringDomain {
             .unwrap_or_default();
         let first = points.partition_point(|point| point.timestamp_ms < start_ms);
         let last = points.partition_point(|point| point.timestamp_ms < end_ms);
+        let first = first.max(last.saturating_sub(limit));
         Ok(points[first..last.max(first)]
             .iter()
             .filter(|point| {
@@ -192,9 +206,8 @@ impl MonitoringDomain {
                     timestamp_ms: observation.timestamp_ms,
                     value: observation.value,
                     unit: observation.unit,
-                    _storage_resolution: observation.storage_resolution,
+                    #[cfg(test)]
                     _origin: observation.origin,
-                    _correlation_id: observation.correlation_id,
                 });
         }
         for metrics in series.values_mut() {
@@ -209,7 +222,23 @@ impl MonitoringDomain {
     }
 }
 
-struct WorkerGuard(Option<tokio::task::JoinHandle<()>>);
+#[derive(Default)]
+struct WorkerGuard(OnceLock<tokio::task::JoinHandle<()>>);
+impl WorkerGuard {
+    fn start_if_active(
+        &self,
+        registry: &Arc<ServiceRegistry>,
+        domain: &Arc<MonitoringDomain>,
+        alarms: &Arc<alarms::Alarms>,
+        config: MonitoringConfig,
+    ) {
+        if alarms.active() {
+            self.0.get_or_init(|| {
+                alarms::start_worker(registry, domain.clone(), alarms.clone(), config)
+            });
+        }
+    }
+}
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
@@ -219,7 +248,9 @@ impl Drop for WorkerGuard {
 }
 
 struct MonitoringMetricSink {
+    runtime: tokio::runtime::Handle,
     sender: mpsc::Sender<Vec<MetricObservation>>,
+    receiver: Mutex<Option<mpsc::Receiver<Vec<MetricObservation>>>>,
     domain: Arc<MonitoringDomain>,
 }
 
@@ -247,12 +278,37 @@ impl MetricSink for MonitoringMetricSink {
     }
     fn try_emit(&self, observations: Vec<MetricObservation>) -> EmitOutcome {
         if observations.is_empty()
+            || observations.len() > MAX_METRIC_DATA
             || observations
                 .iter()
                 .any(|observation| validate_observation(observation).is_err())
         {
             return EmitOutcome::Dropped;
         }
+        let Ok(mut receiver) = self.receiver.lock() else {
+            return EmitOutcome::Unavailable;
+        };
+        if let Some(mut receiver) = receiver.take() {
+            let domain = self.domain.clone();
+            self.runtime.spawn(async move {
+                while let Some(observations) = receiver.recv().await {
+                    let domain = domain.clone();
+                    if !matches!(
+                        tokio::task::spawn_blocking(move || domain.commit(observations)).await,
+                        Ok(Ok(()))
+                    ) {
+                        locallycloud_core::observability::log_service_error(
+                            "monitoring",
+                            Some("PutMetricData"),
+                            "background",
+                            "metric_commit_failed",
+                            500,
+                        );
+                    }
+                }
+            });
+        }
+        drop(receiver);
         match self.sender.try_send(observations) {
             Ok(()) => EmitOutcome::Accepted,
             Err(mpsc::error::TrySendError::Full(_)) => EmitOutcome::Full,
@@ -267,6 +323,7 @@ struct MonitoringHandler {
     domain: Arc<MonitoringDomain>,
     alarms: Arc<alarms::Alarms>,
     _worker: Arc<WorkerGuard>,
+    config: MonitoringConfig,
 }
 
 enum WireResponse {
@@ -290,6 +347,7 @@ impl NativeHandler for MonitoringHandler {
             })
             .await
             .unwrap_or_else(|_| Err(MonitoringError::Internal("monitoring worker failed".into())));
+            self.start_alarm_worker();
             return rpc_cbor::response(result, &request.request_id);
         }
         let protocol = if request.headers.contains_key("x-amz-target") {
@@ -302,6 +360,7 @@ impl NativeHandler for MonitoringHandler {
         let result = tokio::task::spawn_blocking(move || handler.process(&processing, protocol))
             .await
             .unwrap_or_else(|_| Err(MonitoringError::Internal("monitoring worker failed".into())));
+        self.start_alarm_worker();
         match result {
             Ok(WireResponse::Query { action, body }) => {
                 success_response(&action, &body, &request.request_id)
@@ -313,6 +372,12 @@ impl NativeHandler for MonitoringHandler {
 }
 
 impl MonitoringHandler {
+    fn start_alarm_worker(&self) {
+        if let Some(registry) = self.registry.upgrade() {
+            self._worker
+                .start_if_active(&registry, &self.domain, &self.alarms, self.config);
+        }
+    }
     fn process(
         &self,
         request: &ServiceRequest,
@@ -737,41 +802,45 @@ impl MonitoringHandler {
 
 pub fn register(registry: &Arc<ServiceRegistry>) {
     let domain = Arc::new(MonitoringDomain::default());
-    register_domain(registry, domain).expect("in-memory monitoring initialization");
+    register_domain(registry, domain, MonitoringConfig::default())
+        .expect("in-memory monitoring initialization");
 }
 
 pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     state: Arc<locallycloud_state::StateDb>,
 ) -> Result<(), String> {
+    register_with_state_and_config(registry, state, MonitoringConfig::default())
+}
+
+pub fn register_with_state_and_config(
+    registry: &Arc<ServiceRegistry>,
+    state: Arc<locallycloud_state::StateDb>,
+    config: MonitoringConfig,
+) -> Result<(), String> {
+    config.validate()?;
     let persistence = Arc::new(persistence::Persistence::new(state).map_err(|e| e.to_string())?);
     let loaded = persistence.load().map_err(|e| e.to_string())?;
     let domain = MonitoringDomain::restore(loaded, persistence).map_err(|e| e.to_string())?;
-    register_domain(registry, Arc::new(domain))?;
+    register_domain(registry, Arc::new(domain), config)?;
     Ok(())
 }
 
 fn register_domain(
     registry: &Arc<ServiceRegistry>,
     domain: Arc<MonitoringDomain>,
+    config: MonitoringConfig,
 ) -> Result<(), String> {
     let alarms =
         Arc::new(alarms::Alarms::new(domain.persistence.clone()).map_err(|e| e.to_string())?);
-    let worker = Arc::new(WorkerGuard(Some(alarms::start_worker(
-        registry,
-        domain.clone(),
-        alarms.clone(),
-    ))));
-    let (sender, mut receiver) = mpsc::channel::<Vec<MetricObservation>>(CHANNEL_CAPACITY);
-    let worker_domain = domain.clone();
-    tokio::spawn(async move {
-        while let Some(observations) = receiver.recv().await {
-            let domain = worker_domain.clone();
-            let _ = tokio::task::spawn_blocking(move || domain.commit(observations)).await;
-        }
-    });
+    let worker = Arc::new(WorkerGuard::default());
+    worker.start_if_active(registry, &domain, &alarms, config);
+    let (sender, receiver) =
+        mpsc::channel::<Vec<MetricObservation>>(config.metric_channel_capacity as usize);
     let sink: Arc<dyn MetricSink> = Arc::new(MonitoringMetricSink {
+        runtime: tokio::runtime::Handle::current(),
         sender,
+        receiver: Mutex::new(Some(receiver)),
         domain: domain.clone(),
     });
     let handler: Arc<dyn NativeHandler> = Arc::new(MonitoringHandler {
@@ -779,6 +848,7 @@ fn register_domain(
         domain,
         alarms,
         _worker: worker,
+        config,
     });
     let mut metadata =
         ServiceMetadata::new(AwsProtocol::Json10, Some("GraniteServiceVersion20100801"));
@@ -804,6 +874,9 @@ fn register_domain(
 enum MonitoringError {
     #[error("Access denied for CloudWatch operation")]
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    #[error("{0}")]
+    AccessDeniedExplained(String),
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
@@ -818,9 +891,21 @@ enum MonitoringError {
     Internal(String),
 }
 
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for MonitoringError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => MonitoringError::AccessDeniedExplained(denial.message()),
+            None => MonitoringError::AccessDenied,
+        }
+    }
+}
+
 fn error_response(error: MonitoringError, request_id: &str, protocol: AwsProtocol) -> Response {
     let (code, status) = match error {
-        MonitoringError::AccessDenied => ("AccessDenied", 403),
+        MonitoringError::AccessDenied | MonitoringError::AccessDeniedExplained(_) => {
+            ("AccessDenied", 403)
+        }
         MonitoringError::NotFound(_) => ("ResourceNotFound", 404),
         MonitoringError::ResourceNotFoundException(_) => ("ResourceNotFoundException", 404),
         MonitoringError::InvalidAction(_) => ("InvalidAction", 400),
@@ -1128,7 +1213,8 @@ mod tests {
         (
             MonitoringHandler {
                 registry: std::sync::Weak::new(),
-                _worker: Arc::new(WorkerGuard(None)),
+                _worker: Arc::new(WorkerGuard::default()),
+                config: MonitoringConfig::default(),
                 domain,
                 alarms: Arc::new(alarms::Alarms::new(None).unwrap()),
             },
@@ -1237,7 +1323,12 @@ mod tests {
         let weak_domain = Arc::downgrade(&domain);
         let weak_alarms = Arc::downgrade(&alarms);
         let registry = Arc::new(ServiceRegistry::new());
-        let guard = WorkerGuard(Some(alarms::start_worker(&registry, domain, alarms)));
+        let guard = WorkerGuard(OnceLock::from(alarms::start_worker(
+            &registry,
+            domain,
+            alarms,
+            MonitoringConfig::default(),
+        )));
         tokio::task::yield_now().await;
         drop(guard);
         tokio::task::yield_now().await;
@@ -1260,6 +1351,73 @@ mod tests {
             origin,
             correlation_id: correlation_id.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_batches_leave_consumer_idle_and_valid_sync_emission_commits() {
+        let domain = Arc::new(MonitoringDomain::default());
+        let (sender, receiver) = mpsc::channel(1);
+        let sink = Arc::new(MonitoringMetricSink {
+            runtime: tokio::runtime::Handle::current(),
+            sender,
+            receiver: Mutex::new(Some(receiver)),
+            domain: domain.clone(),
+        });
+        let mut observation = reserved_observation(MetricOrigin::PublicPutMetricData, "lazy");
+        observation.namespace = "Audit".into();
+        assert_eq!(
+            sink.try_emit(vec![observation.clone(); MAX_METRIC_DATA + 1]),
+            EmitOutcome::Dropped
+        );
+        assert!(sink.receiver.lock().unwrap().is_some());
+        assert!(domain.series.read().unwrap().is_empty());
+        let from_sync_thread = sink.clone();
+        assert_eq!(
+            std::thread::spawn(move || from_sync_thread.try_emit(vec![observation]))
+                .join()
+                .unwrap(),
+            EmitOutcome::Accepted
+        );
+        assert!(sink.receiver.lock().unwrap().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while domain.series.read().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let series = domain.series.read().unwrap();
+        let points: Vec<_> = series
+            .values()
+            .flat_map(|metrics| metrics.values())
+            .flatten()
+            .collect();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].value, 1.0);
+    }
+
+    #[tokio::test]
+    async fn alarm_worker_is_lazy_singleton_and_owned_until_shutdown() {
+        let registry = Arc::new(ServiceRegistry::new());
+        let domain = Arc::new(MonitoringDomain::default());
+        let alarms = Arc::new(alarms::Alarms::new(None).unwrap());
+        let worker = WorkerGuard::default();
+        worker.start_if_active(&registry, &domain, &alarms, MonitoringConfig::default());
+        assert!(worker.0.get().is_none());
+        let scope = ScopeKey {
+            account_id: TEST_ACCOUNT.into(),
+            region: TEST_REGION.into(),
+        };
+        alarms.process("PutMetricAlarm", &json!({"AlarmName":"lazy","Namespace":"Audit","MetricName":"Count","Statistic":"Sum","Period":60,"EvaluationPeriods":1,"Threshold":1,"ComparisonOperator":"GreaterThanThreshold"}), &scope).unwrap();
+        worker.start_if_active(&registry, &domain, &alarms, MonitoringConfig::default());
+        let id = worker.0.get().unwrap().id();
+        worker.start_if_active(&registry, &domain, &alarms, MonitoringConfig::default());
+        assert_eq!(worker.0.get().unwrap().id(), id);
+        let weak = Arc::downgrade(&alarms);
+        drop(alarms);
+        drop(worker);
+        tokio::task::yield_now().await;
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

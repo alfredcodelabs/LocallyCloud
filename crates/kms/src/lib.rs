@@ -1,5 +1,9 @@
+mod config;
+pub use config::{InternalFaultMode, KmsConfig};
+
 mod crypto;
 mod error;
+mod grants;
 mod model;
 mod persistence;
 mod policy;
@@ -15,7 +19,7 @@ use axum::body::Body;
 use axum::response::Response;
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::authorization::{AuthorizationRequest, Refusal};
 use locallycloud_core::integration::identity::{trusted_role, CallerIdentity};
 use locallycloud_core::integration::kms::{
     KmsDecryptOutput, KmsDecryptRequest, KmsEncryptOutput, KmsEncryptRequest,
@@ -54,18 +58,24 @@ enum InternalFault {
 }
 
 impl KmsHandler {
-    fn new(db: Arc<StateDb>) -> Result<Self, KmsError> {
+    #[cfg(test)]
+    fn with_registry(registry: &Arc<ServiceRegistry>, db: Arc<StateDb>) -> Result<Self, KmsError> {
+        Self::with_registry_and_config(registry, db, KmsConfig::default())
+    }
+    fn with_registry_and_config(
+        registry: &Arc<ServiceRegistry>,
+        db: Arc<StateDb>,
+        config: KmsConfig,
+    ) -> Result<Self, KmsError> {
+        let registry = Arc::downgrade(registry);
+        let mut service = KmsService::new(db)?;
+        service.registry = registry.clone();
         Ok(Self {
-            service: Arc::new(KmsService::new(db)?),
-            registry: Weak::new(),
-            internal_fault: InternalFault::from_env(),
+            service: Arc::new(service),
+            registry,
+            internal_fault: InternalFault::from_config(config),
             internal_call_count: AtomicU64::new(0),
         })
-    }
-    fn with_registry(registry: &Arc<ServiceRegistry>, db: Arc<StateDb>) -> Result<Self, KmsError> {
-        let mut handler = Self::new(db)?;
-        handler.registry = Arc::downgrade(registry);
-        Ok(handler)
     }
 
     fn before_internal_call(&self) -> Result<(), KmsInternalError> {
@@ -163,6 +173,8 @@ impl KmsService {
             | "GenerateDataKey"
             | "GetKeyPolicy"
             | "PutKeyPolicy"
+            | "CreateGrant"
+            | "RevokeGrant"
             | "DisableKey"
             | "EnableKey"
             | "ScheduleKeyDeletion"
@@ -190,7 +202,7 @@ impl KmsService {
             .upgrade()
             .and_then(|registry| registry.internal_dispatcher())
             .ok_or(KmsError::AccessDenied)?
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: request_identity(request),
                 delegated_identity: trusted_role(request),
                 source_service: "kms".into(),
@@ -198,7 +210,7 @@ impl KmsService {
                 resource,
                 context: verified_request_context(request),
             })
-            .map_err(|_| KmsError::AccessDenied)
+            .map_err(KmsError::from)
     }
 
     fn authorize_key_operation(
@@ -208,7 +220,7 @@ impl KmsService {
         body: &mut serde_json::Map<String, Value>,
         operation: &str,
     ) -> Result<(), KmsError> {
-        let key_id = self.request_key_id(operation, body, &request.account_id, &request.region)?;
+        let key_id = self.request_key_id(operation, body, &request.region)?;
         if matches!(
             operation,
             "EnableKey"
@@ -221,6 +233,8 @@ impl KmsService {
                 | "DisableKeyRotation"
                 | "GetKeyRotationStatus"
                 | "RotateKeyOnDemand"
+                | "CreateGrant"
+                | "RevokeGrant"
         ) && (key_id.starts_with("alias/") || key_id.contains(":alias/"))
         {
             return Err(KmsError::Validation);
@@ -248,6 +262,16 @@ impl KmsService {
         body: &serde_json::Map<String, Value>,
     ) -> Result<(), KmsError> {
         let (resource, policy, explicit_policy) = key_policy;
+        let owner = crate::model::Scope::for_key(&resource, &request.account_id, &request.region)?;
+        let foreign = owner.account_id != request.account_id;
+        if foreign
+            && !matches!(
+                operation,
+                "DescribeKey" | "Encrypt" | "Decrypt" | "GenerateDataKey" | "GetKeyRotationStatus"
+            )
+        {
+            return Err(KmsError::AccessDenied);
+        }
         let registry = registry.upgrade().ok_or(KmsError::AccessDenied)?;
         let dispatcher = registry
             .internal_dispatcher()
@@ -274,6 +298,9 @@ impl KmsService {
         if matches!(operation, "Encrypt" | "Decrypt" | "GenerateDataKey") {
             context.extend(self.public_encryption_context(body)?);
         }
+        if operation == "CreateGrant" {
+            context.insert("kms:grantisforawsresource".into(), vec!["false".into()]);
+        }
         if operation == "EnableKeyRotation" {
             let period = match body.get("RotationPeriodInDays") {
                 Some(value) => value.as_u64().ok_or(KmsError::Validation)?,
@@ -297,7 +324,10 @@ impl KmsService {
             context: context.clone(),
         };
         if dispatcher.identity_policy_denies(authorization.clone()) {
-            return Err(KmsError::AccessDenied);
+            return Err(dispatcher
+                .authorize_explained(authorization)
+                .err()
+                .map_or(KmsError::AccessDenied, KmsError::from));
         }
         if principal.is_none() {
             return if !explicit_policy && !dispatcher.strict_sigv4_required() {
@@ -306,17 +336,41 @@ impl KmsService {
                 Err(KmsError::AccessDenied)
             };
         }
-        let iam_allowed = dispatcher.identity_policy_allows(authorization);
-        if policy.allows_in_context(
+        let iam_allowed = dispatcher.identity_policy_allows(authorization.clone());
+        if foreign && !iam_allowed {
+            return Err(KmsError::AccessDenied);
+        }
+        let key_id = authorization
+            .resource
+            .rsplit_once(":key/")
+            .map(|(_, id)| id);
+        if policy.allows_with_grant(
             principal.as_deref(),
             &format!("kms:{operation}"),
-            &request.account_id,
+            &owner.account_id,
             iam_allowed,
             &context,
+            || {
+                operation == "Decrypt"
+                    && !foreign
+                    && key_id
+                        .zip(crate::service::encryption_context(body).ok())
+                        .is_some_and(|(key_id, context)| {
+                            let id = dispatcher.kms_grant_principal_id(
+                                &authorization.request_identity,
+                                authorization.delegated_identity.as_ref(),
+                            );
+                            self.decrypt_grant_allows(&owner, key_id, id.as_deref(), &context, None)
+                        })
+            },
         ) {
             Ok(())
         } else {
-            Err(KmsError::AccessDenied)
+            Err(dispatcher
+                .explain_resource_policy_denial(authorization)
+                .map_or(KmsError::AccessDenied, |denial| {
+                    Refusal::denied(denial).into()
+                }))
         }
     }
 
@@ -366,34 +420,39 @@ impl KmsService {
             (resource, policy, true),
             body,
         ) {
-            Err(KmsError::AccessDenied) => Err(KmsError::PolicyLockout),
+            Err(KmsError::AccessDenied | KmsError::AccessDeniedExplained(_)) => {
+                Err(KmsError::PolicyLockout)
+            }
             result => result,
         }
     }
 }
 
 impl InternalFault {
-    fn from_env() -> Option<Self> {
-        // Keep this gate-only fault control unavailable on externally bound servers.
-        if std::env::var("LOCALLYCLOUD_HOST").ok().as_deref() != Some("127.0.0.1") {
-            return None;
-        }
-        let mode = std::env::var("LOCALLYCLOUD_KMS_INTERNAL_FAULT").ok()?;
-        let after_calls = std::env::var("LOCALLYCLOUD_KMS_INTERNAL_FAULT_AFTER_CALLS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())?;
-        match mode.as_str() {
-            "unavailable" => Some(Self::Unavailable { after_calls }),
-            "delay" => Some(Self::Delay {
+    fn from_config(config: KmsConfig) -> Option<Self> {
+        let after_calls = config.internal_fault_after_calls;
+        match config.internal_fault {
+            Some(InternalFaultMode::Unavailable) => Some(Self::Unavailable { after_calls }),
+            Some(InternalFaultMode::Delay) => Some(Self::Delay {
                 after_calls,
-                duration: Duration::from_secs(5),
+                duration: Duration::from_millis(config.internal_fault_delay_ms),
             }),
-            _ => None,
+            None => None,
         }
     }
 }
 
 impl KmsInternalApi for KmsHandler {
+    fn create_replication_grant(
+        &self,
+        request: locallycloud_core::integration::kms::KmsReplicationGrantRequest,
+    ) -> Result<String, KmsInternalError> {
+        self.before_internal_call()?;
+        self.service
+            .create_replication_grant(request)
+            .map_err(map_internal_error)
+    }
+
     fn resource_aliases(&self, key_arn: &str) -> Result<Vec<String>, KmsInternalError> {
         self.service
             .resource_aliases(key_arn)
@@ -487,6 +546,16 @@ impl NativeHandler for KmsHandler {
                                 &operation,
                                 planned_key_id.as_deref(),
                             )?;
+                            let target_scope = match body.get("KeyId").and_then(Value::as_str) {
+                                Some(key) => crate::model::Scope::for_key(
+                                    key,
+                                    &request.account_id,
+                                    &request.region,
+                                )?,
+                                None => {
+                                    crate::model::Scope::new(&request.account_id, &request.region)
+                                }
+                            };
                             match planned_key_id {
                                 Some(id) => service.create_key(
                                     &body,
@@ -498,11 +567,26 @@ impl NativeHandler for KmsHandler {
                                     &crate::model::Scope::new(&request.account_id, &request.region),
                                     old_alias_target.as_deref(),
                                 ),
+                                None if operation == "CreateGrant" => {
+                                    let issuer = match trusted_role(&request) {
+                                        Some(CallerIdentity::AssumedRole { role_arn, .. }) => {
+                                            role_arn
+                                        }
+                                        _ => registry
+                                            .upgrade()
+                                            .and_then(|registry| registry.internal_dispatcher())
+                                            .ok_or(KmsError::AccessDenied)?
+                                            .resolve_caller_arn(&request_identity(&request))
+                                            .map_err(|_| KmsError::AccessDenied)?
+                                            .ok_or(KmsError::AccessDenied)?,
+                                    };
+                                    service.create_decrypt_grant(&body, &target_scope, issuer)
+                                }
                                 None => service.dispatch(
                                     &operation,
                                     &body,
-                                    &request.account_id,
-                                    &request.region,
+                                    &target_scope.account_id,
+                                    &target_scope.region,
                                 ),
                             }
                         })
@@ -558,16 +642,20 @@ fn map_internal_error(error: KmsError) -> KmsInternalError {
         | KmsError::PolicyLockout
         | KmsError::InvalidAliasName
         | KmsError::InvalidMarker
+        | KmsError::InvalidGrantToken
         | KmsError::TagLimitExceeded
         | KmsError::LimitExceeded
+        | KmsError::GrantLimit
         | KmsError::Conflict
         | KmsError::AlreadyExists
         | KmsError::Unsupported => KmsInternalError::InvalidRequest,
-        KmsError::NotFound => KmsInternalError::NotFound,
+        KmsError::NotFound | KmsError::GrantNotFound => KmsInternalError::NotFound,
         KmsError::InvalidState => KmsInternalError::InvalidState,
         KmsError::Disabled => KmsInternalError::Disabled,
         KmsError::InvalidCiphertext => KmsInternalError::InvalidCiphertext,
-        KmsError::AccessDenied => KmsInternalError::AccessDenied,
+        KmsError::AccessDenied | KmsError::AccessDeniedExplained(_) => {
+            KmsInternalError::AccessDenied
+        }
         KmsError::Internal
         | KmsError::MissingMasterKey
         | KmsError::InvalidMasterKey
@@ -588,8 +676,24 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     db: Arc<StateDb>,
 ) -> Result<(), &'static str> {
-    let handler =
-        Arc::new(KmsHandler::with_registry(registry, db).map_err(KmsError::startup_message)?);
+    register_configured(registry, db, KmsConfig::default()).map_err(KmsError::startup_message)
+}
+
+pub fn register_with_state_and_config(
+    registry: &Arc<ServiceRegistry>,
+    db: Arc<StateDb>,
+    config: KmsConfig,
+) -> Result<(), String> {
+    config.validate()?;
+    register_configured(registry, db, config).map_err(|error| error.startup_message().to_owned())
+}
+
+fn register_configured(
+    registry: &Arc<ServiceRegistry>,
+    db: Arc<StateDb>,
+    config: KmsConfig,
+) -> Result<(), KmsError> {
+    let handler = Arc::new(KmsHandler::with_registry_and_config(registry, db, config)?);
     let native_handler: Arc<dyn NativeHandler> = handler.clone();
     let kms_api: Arc<dyn KmsInternalApi> = handler;
     registry.register_native_with_kms_api(
@@ -881,6 +985,9 @@ mod tests {
             region: region.into(),
             request_id: "fixture".into(),
             caller_arn: Some(format!("arn:aws:iam::{account}:root")),
+            grant_principal_id: None,
+            replication_grant_id: None,
+            source: None,
             iam_policy_allowed: false,
             iam_policy_denied: false,
         };

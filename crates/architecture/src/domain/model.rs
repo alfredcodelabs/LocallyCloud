@@ -104,6 +104,8 @@ pub struct Node {
     #[serde(rename = "type")]
     pub resource_type: String,
     pub physical_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_arn: Option<String>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,

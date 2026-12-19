@@ -100,7 +100,7 @@ pub fn presign_s3_put(
         || base.query().is_some()
         || !path.starts_with('/')
         || path.contains('?')
-        || !(1..=604800).contains(&expires)
+        || !(1..=MAX_PRESIGN_EXPIRES).contains(&expires)
     {
         return None;
     }
@@ -245,7 +245,7 @@ fn verify_for_service_at(
     .assume_utc();
     let expires = params.get("X-Amz-Expires")?.parse::<i64>().ok()?;
     let age = now - time;
-    if !(1..=604800).contains(&expires)
+    if !(1..=i64::from(MAX_PRESIGN_EXPIRES)).contains(&expires)
         || age < time::Duration::seconds(-900)
         || age > time::Duration::seconds(expires)
     {

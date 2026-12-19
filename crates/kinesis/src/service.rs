@@ -31,7 +31,8 @@ use crate::TARGET_PREFIX;
 
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const MAX_REQUEST_BODY: usize = 15 * 1024 * 1024;
-const MAX_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_RECORD_KIB: usize = 1024;
+const MAX_RECORD_BYTES: usize = MAX_RECORD_KIB * 1024;
 const MAX_RECORDS: usize = 10_000;
 const MAX_GET_RECORD_BYTES: usize = 10 * 1024 * 1024;
 #[cfg(test)]
@@ -338,11 +339,11 @@ impl KinesisHandler {
         }
         if request
             .max_record_size_in_ki_b
-            .is_some_and(|size| size != 1024)
+            .is_some_and(|size| size != MAX_RECORD_KIB as i64)
         {
-            return Err(KinesisError::InvalidArgument(
-                "The maximum record size supported is 1024 KiB".into(),
-            ));
+            return Err(KinesisError::InvalidArgument(format!(
+                "The maximum record size supported is {MAX_RECORD_KIB} KiB"
+            )));
         }
         control::validate_tags(&request.tags)?;
         let key = StreamKey::new(scope, &request.stream_name);
@@ -550,7 +551,7 @@ impl KinesisHandler {
         let shard = shard_index(&request.shard_id)
             .and_then(|index| stream.shards.get(index))
             .ok_or_else(|| shard_not_found(&request.stream_name))?;
-        let token = self.encode_iterator(IteratorPayload {
+        let token = self.encode_token(&IteratorPayload {
             version: 1,
             account_id: scope.account_id.clone(),
             region: scope.region.clone(),
@@ -652,7 +653,7 @@ impl KinesisHandler {
                 "Limit must be between 1 and 10000".into(),
             ));
         }
-        let payload = self.decode_iterator(&request.shard_iterator)?;
+        let payload: IteratorPayload = self.decode_token(&request.shard_iterator)?;
         if payload.account_id != scope.account_id || payload.region != scope.region {
             return Err(invalid_iterator());
         }
@@ -761,7 +762,7 @@ impl KinesisHandler {
             }]);
         }
         let end = payload.position + records.len();
-        let next_iterator = self.encode_iterator(IteratorPayload {
+        let next_iterator = self.encode_token(&IteratorPayload {
             version: 1,
             account_id: scope.account_id.clone(),
             region: scope.region.clone(),
@@ -808,10 +809,6 @@ impl KinesisHandler {
         Ok(Success::Empty)
     }
 
-    fn encode_iterator(&self, payload: IteratorPayload) -> Result<String, KinesisError> {
-        self.encode_token(&payload)
-    }
-
     fn encode_token<T: Serialize>(&self, payload: &T) -> Result<String, KinesisError> {
         let payload = serde_json::to_vec(&payload).map_err(|_| KinesisError::Internal)?;
         let mut mac = HmacSha256::new_from_slice(&self.iterator_secret)
@@ -823,10 +820,6 @@ impl KinesisHandler {
             URL_SAFE_NO_PAD.encode(payload),
             URL_SAFE_NO_PAD.encode(signature)
         ))
-    }
-
-    fn decode_iterator(&self, token: &str) -> Result<IteratorPayload, KinesisError> {
-        self.decode_token(token)
     }
 
     fn decode_token<T: DeserializeOwned>(&self, token: &str) -> Result<T, KinesisError> {

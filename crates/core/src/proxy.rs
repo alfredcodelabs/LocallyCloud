@@ -29,6 +29,8 @@ pub struct ProxyConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
+    #[error("the service has no native handler and the optional fallback backend is unavailable")]
+    Unhealthy,
     #[error("legacy backend unreachable: {0}")]
     ConnectionFailed(String),
     #[error("upstream timed out after {0:?}")]
@@ -39,17 +41,25 @@ impl ProxyError {
     /// AWS error code for this failure.
     pub fn code(&self) -> &'static str {
         match self {
-            ProxyError::ConnectionFailed(_) => "BadGateway",
+            ProxyError::Unhealthy | ProxyError::ConnectionFailed(_) => "UnsupportedOperation",
             ProxyError::Timeout(_) => "GatewayTimeout",
         }
     }
 
-    /// HTTP status: 502 for connection failure, 504 for timeout (Req 11.1, 11.2).
+    /// An unavailable optional service is unsupported; a stalled backend remains a timeout.
     pub fn http_status(&self) -> u16 {
         match self {
-            ProxyError::ConnectionFailed(_) => 502,
+            ProxyError::Unhealthy | ProxyError::ConnectionFailed(_) => 400,
             ProxyError::Timeout(_) => 504,
         }
+    }
+
+    pub fn aws_error(&self) -> crate::error_mapping::AwsError {
+        let message = match self {
+            Self::Unhealthy | Self::ConnectionFailed(_) => Self::Unhealthy.to_string(),
+            Self::Timeout(_) => self.to_string(),
+        };
+        crate::error_mapping::AwsError::new(self.code(), message, self.http_status())
     }
 }
 
@@ -323,7 +333,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_failure_maps_to_502() {
+    async fn connection_failure_maps_to_aws_unsupported_operation() {
         // Port 1 is not listening.
         let cfg = ProxyConfig {
             backend_url: "http://127.0.0.1:1".to_string(),
@@ -338,6 +348,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err.http_status(), 502);
+        assert_eq!(err.http_status(), 400);
+        assert_eq!(err.code(), "UnsupportedOperation");
     }
 }

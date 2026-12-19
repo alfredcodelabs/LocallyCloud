@@ -12,6 +12,9 @@ pub(crate) struct ResourceScope {
     pub roles: Keys,
     pub policies: Keys,
     pub instance_profiles: Keys,
+    pub workload_providers: Keys,
+    pub workload_templates: Keys,
+    pub workload_deletions: Keys,
 }
 
 impl ResourceScope {
@@ -55,6 +58,14 @@ impl ResourceScope {
             "AddUserToGroup" | "RemoveUserFromGroup" => {
                 add(&mut scope.users, "UserName");
                 add(&mut scope.groups, "GroupName");
+            }
+            "CreateServiceLinkedRole" => {
+                if let Some(service) = q
+                    .get("AWSServiceName")
+                    .and_then(|service| crate::service_linked::LinkedService::parse(service).ok())
+                {
+                    return service.resource_scope(account);
+                }
             }
             "CreateRole"
             | "DeleteRole"

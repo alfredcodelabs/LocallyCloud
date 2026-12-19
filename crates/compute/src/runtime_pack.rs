@@ -11,6 +11,18 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+pub const AMPLIFY_BACKEND_RUNTIME: &str = "amplifygen3-backend";
+const AMPLIFY_BACKEND_REPOSITORY: &str = "k2e6k2x7/local";
+// The Notary-signed AWS Amplify local backend release 1.2.1 and its Linux images.
+const AMPLIFY_BACKEND_INDEX: &str =
+    "sha256:760a68b281f797d8b518916d68cfd2ca5e664f8bb1f0aa50ecfbd3a037a15f72";
+const AMPLIFY_BACKEND_AMD64: &str =
+    "sha256:32f1aeb906279956e610cf5bc34589976c41919a0557da20cc4a2b49badaba66";
+const AMPLIFY_BACKEND_ARM64: &str =
+    "sha256:94321a73d321a3f0a711411e2ab1a6e8d7f5391ed627fd0913493a0e26221fbd";
+const AMPLIFY_BACKEND_ENTRYPOINT: &str = "/usr/local/bin/entrypoint-local.sh";
+const AMPLIFY_GATEWAY: &str = "/usr/local/bin/amplify-gateway";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
@@ -33,6 +45,7 @@ struct Source {
     repository: String,
     image_digest: String,
     config_digest: String,
+    index_digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +179,9 @@ fn file_digest(path: &Path, expected: &str) -> io::Result<bool> {
 
 /// Map a supported runtime identifier to its upstream image repository and tag.
 pub fn official_image(runtime: &str) -> io::Result<(&'static str, String)> {
+    if runtime == AMPLIFY_BACKEND_RUNTIME {
+        return Ok((AMPLIFY_BACKEND_REPOSITORY, AMPLIFY_BACKEND_INDEX.into()));
+    }
     if let Some(major) = postgres_major(runtime) {
         return Ok(("docker/library/postgres", format!("{major}-bookworm")));
     }
@@ -223,6 +239,27 @@ fn repository(runtime: &str) -> io::Result<&'static str> {
     official_image(runtime).map(|(repository, _)| repository)
 }
 
+/// The platform image of a runtime whose updates are reviewed with LocallyCloud.
+pub fn reviewed_image_digest(runtime: &str, architecture: &str) -> Option<&'static str> {
+    match (runtime, architecture) {
+        (AMPLIFY_BACKEND_RUNTIME, "x86_64") => Some(AMPLIFY_BACKEND_AMD64),
+        (AMPLIFY_BACKEND_RUNTIME, "arm64") => Some(AMPLIFY_BACKEND_ARM64),
+        _ => None,
+    }
+}
+
+fn verify_amplify_source(source: &Source, architecture: &str) -> io::Result<()> {
+    let image = reviewed_image_digest(AMPLIFY_BACKEND_RUNTIME, architecture)
+        .ok_or_else(|| invalid("unsupported Amplify backend pack architecture"))?;
+    if source.index_digest.as_deref() != Some(AMPLIFY_BACKEND_INDEX) || source.image_digest != image
+    {
+        return Err(invalid(
+            "Amplify backend pack is not from the reviewed AWS release",
+        ));
+    }
+    Ok(())
+}
+
 impl RuntimePack {
     fn load(directory: &Path, runtime: &str, architecture: &str) -> io::Result<Self> {
         let lease = shared_lock(directory, ".lease")?;
@@ -238,9 +275,29 @@ impl RuntimePack {
         let manifest: Manifest =
             serde_json::from_slice(&bounded(&directory.join("manifest.json"), 65536)?)?;
         let postgres = postgres_major(runtime);
-        let (working_directory, entrypoint) = match postgres {
-            Some(_) => ("/", "docker-entrypoint.sh"),
-            None => ("/var/task", "/lambda-entrypoint.sh"),
+        let amplify = runtime == AMPLIFY_BACKEND_RUNTIME;
+        let (working_directory, entrypoint, required): (_, _, &[&str]) = match (amplify, postgres) {
+            (true, _) => (
+                "/",
+                AMPLIFY_BACKEND_ENTRYPOINT,
+                &[
+                    "etc",
+                    "opt",
+                    "tmp",
+                    "var/lib/postgresql/data",
+                    "var/log/amplify",
+                ],
+            ),
+            (false, Some(_)) => (
+                "/",
+                "docker-entrypoint.sh",
+                &["tmp", "etc", "usr", "usr/lib", "usr/lib/postgresql"],
+            ),
+            (false, None) => (
+                "/var/task",
+                "/lambda-entrypoint.sh",
+                &["var", "var/task", "var/runtime", "opt", "tmp", "etc"],
+            ),
         };
         if manifest.schema_version != 1
             || manifest.runtime != runtime
@@ -268,6 +325,9 @@ impl RuntimePack {
             return Err(invalid(
                 "runtime pack identity or launch configuration is invalid",
             ));
+        }
+        if amplify {
+            verify_amplify_source(&manifest.source, architecture)?;
         }
         let inventory = bounded(&directory.join("inventory.json"), 32 * 1024 * 1024)?;
         if !digest(&inventory, &manifest.inventory_sha256) {
@@ -319,16 +379,20 @@ impl RuntimePack {
                 _ => return Err(invalid("runtime pack entry type mismatch")),
             }
         }
-        let required = match postgres {
-            Some(_) => vec!["tmp", "etc", "usr", "usr/lib", "usr/lib/postgresql"],
-            None => vec!["var", "var/task", "var/runtime", "opt", "tmp", "etc"],
-        };
         for path in required {
             if !directories.contains(Path::new(path)) {
-                return Err(invalid(
-                    "runtime pack writable overlay paths must be real directories",
-                ));
+                return Err(invalid(format!(
+                    "runtime pack requires a real {path} directory"
+                )));
             }
+        }
+        if amplify
+            && !entries.iter().any(|entry| {
+                matches!(entry, Entry::File { path, mode, .. }
+                    if path == Path::new(AMPLIFY_GATEWAY.trim_start_matches('/')) && mode & 0o111 != 0)
+            })
+        {
+            return Err(invalid("Amplify backend pack is missing its executable gateway"));
         }
         if let Some(major) = postgres {
             if manifest.environment.get("PG_MAJOR").map(String::as_str) != Some(major) {
@@ -404,6 +468,9 @@ impl RuntimePack {
     }
 
     pub fn command(&self, runtime: &str, handler: Option<&str>) -> Vec<String> {
+        if self.runtime == AMPLIFY_BACKEND_RUNTIME {
+            return vec![AMPLIFY_GATEWAY.into()];
+        }
         if runtime.starts_with("provided.") {
             return vec!["/var/task/bootstrap".into()];
         }
@@ -419,6 +486,7 @@ impl RuntimePack {
 pub struct RuntimePacks {
     directory: PathBuf,
     verified: Mutex<HashMap<PathBuf, Weak<RuntimePack>>>,
+    mirrors: Mutex<HashMap<PathBuf, Weak<RuntimePack>>>,
 }
 
 impl RuntimePacks {
@@ -426,7 +494,93 @@ impl RuntimePacks {
         Self {
             directory,
             verified: Mutex::new(HashMap::new()),
+            mirrors: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Load a pack whose files can be hard-linked under `destination`. Hard links cannot
+    /// cross filesystems, and copying the pack into every environment saturates the disk
+    /// under concurrent cold starts, so a pack on another filesystem is snapshotted once
+    /// under `mirrors` and re-verified from there.
+    pub async fn load_colocated(
+        self: &Arc<Self>,
+        runtime: &str,
+        architecture: &str,
+        destination: &Path,
+        mirrors: &Path,
+    ) -> Result<Arc<RuntimePack>, String> {
+        let pack = self.load(runtime, architecture).await?;
+        let loader = self.clone();
+        let destination = destination.to_path_buf();
+        let mirrors = mirrors.to_path_buf();
+        let shown = mirrors.display().to_string();
+        tokio::task::spawn_blocking(move || loader.colocate(pack, &destination, &mirrors))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|error| {
+                format!(
+                    "Runtime pack mirror unavailable under {shown}: {error}. Runtime packs and the Lambda work directory are on different filesystems; free space there or place both on one filesystem"
+                )
+            })
+    }
+
+    fn colocate(
+        &self,
+        pack: Arc<RuntimePack>,
+        destination: &Path,
+        mirrors: &Path,
+    ) -> io::Result<Arc<RuntimePack>> {
+        fs::create_dir_all(destination)?;
+        if fs::metadata(&pack.root)?.dev() == fs::metadata(destination)?.dev() {
+            return Ok(pack);
+        }
+        self.mirror(&pack, mirrors)
+    }
+
+    fn mirror(&self, pack: &RuntimePack, mirrors: &Path) -> io::Result<Arc<RuntimePack>> {
+        let version = pack
+            .root
+            .parent()
+            .and_then(Path::file_name)
+            .ok_or_else(|| invalid("runtime pack version has no name"))?;
+        let mirror = mirrors
+            .join(&pack.runtime)
+            .join(&pack.architecture)
+            .join(version);
+        let mut cache = self
+            .mirrors
+            .lock()
+            .map_err(|_| invalid("runtime pack mirror lock poisoned"))?;
+        if let Some(found) = cache.get(&mirror).and_then(Weak::upgrade) {
+            return Ok(found);
+        }
+        if !mirror.join("manifest.json").is_file() {
+            let parent = mirror
+                .parent()
+                .ok_or_else(|| invalid("runtime pack mirror has no parent"))?;
+            fs::create_dir_all(parent)?;
+            let staging = parent.join(format!(".staging-{}", std::process::id()));
+            match fs::remove_dir_all(&staging) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            pack.snapshot(&staging)?;
+            if let Err(error) = fs::rename(&staging, &mirror) {
+                let _ = fs::remove_dir_all(&staging);
+                if !mirror.join("manifest.json").is_file() {
+                    return Err(error);
+                }
+            }
+        }
+        let mirrored = Arc::new(RuntimePack::load_snapshot(
+            &mirror,
+            &pack.runtime,
+            &pack.architecture,
+        )?);
+        cache.retain(|_, pack| pack.strong_count() != 0);
+        cache.insert(mirror, Arc::downgrade(&mirrored));
+        Ok(mirrored)
     }
 
     pub async fn load(
@@ -621,9 +775,15 @@ mod tests {
     #[test]
     fn official_images_map_managed_families_and_reject_invalid_names() {
         for (name, repository, tag) in [
+            (
+                AMPLIFY_BACKEND_RUNTIME,
+                AMPLIFY_BACKEND_REPOSITORY,
+                AMPLIFY_BACKEND_INDEX,
+            ),
             ("postgres16", "docker/library/postgres", "16-bookworm"),
             ("postgres17", "docker/library/postgres", "17-bookworm"),
             ("postgres18", "docker/library/postgres", "18-bookworm"),
+            ("nodejs26.x", "lambda/nodejs", "26"),
             ("nodejs24.x", "lambda/nodejs", "24"),
             ("python3.14", "lambda/python", "3.14"),
             ("ruby4.0", "lambda/ruby", "4.0"),
@@ -648,6 +808,23 @@ mod tests {
         ] {
             assert!(official_image(name).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn amplify_pack_binds_the_reviewed_index_and_platform() {
+        let mut source = Source {
+            registry: "public.ecr.aws".into(),
+            repository: AMPLIFY_BACKEND_REPOSITORY.into(),
+            index_digest: Some(AMPLIFY_BACKEND_INDEX.into()),
+            image_digest: AMPLIFY_BACKEND_AMD64.into(),
+            config_digest: format!("sha256:{}", "0".repeat(64)),
+        };
+        assert!(verify_amplify_source(&source, "x86_64").is_ok());
+        assert!(verify_amplify_source(&source, "arm64").is_err());
+        source.image_digest = AMPLIFY_BACKEND_ARM64.into();
+        assert!(verify_amplify_source(&source, "arm64").is_ok());
+        source.index_digest = None;
+        assert!(verify_amplify_source(&source, "arm64").is_err());
     }
 
     struct Fixture(PathBuf);
@@ -798,6 +975,56 @@ mod tests {
             0
         );
         drop(inherited_lease);
+    }
+
+    #[tokio::test]
+    async fn packs_on_another_filesystem_are_mirrored_once_and_reused() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("packs");
+        let version = root.join(".versions/python3.13/x86_64/digest");
+        fs::create_dir_all(&version).unwrap();
+        for name in ["rootfs", "manifest.json", "inventory.json"] {
+            fs::rename(fixture.0.join(name), version.join(name)).unwrap();
+        }
+        fs::create_dir(root.join("python3.13")).unwrap();
+        symlink(
+            "../.versions/python3.13/x86_64/digest",
+            root.join("python3.13/x86_64"),
+        )
+        .unwrap();
+        let loader = Arc::new(RuntimePacks::new(root));
+        let destination = fixture.0.join("rootfs-root");
+        let mirrors = fixture.0.join("mirrors");
+        let local = loader
+            .load_colocated("python3.13", "x86_64", &destination, &mirrors)
+            .await
+            .unwrap();
+        assert_eq!(
+            local.root,
+            fs::canonicalize(&version).unwrap().join("rootfs")
+        );
+        assert!(!mirrors.exists());
+
+        let mirrored = loader.mirror(&local, &mirrors).unwrap();
+        let mirror = mirrors.join("python3.13/x86_64/digest");
+        assert_eq!(mirrored.root, mirror.join("rootfs"));
+        assert!(Arc::ptr_eq(
+            &mirrored,
+            &loader.mirror(&local, &mirrors).unwrap()
+        ));
+        let staged: Vec<_> = fs::read_dir(mirror.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(staged, [std::ffi::OsString::from("digest")]);
+        mirrored.install(&destination.join("guest")).unwrap();
+        assert_eq!(
+            fs::read(destination.join("guest/etc/trust.pem")).unwrap(),
+            b"original"
+        );
+        drop(mirrored);
+        let reloaded = loader.mirror(&local, &mirrors).unwrap();
+        assert_eq!(reloaded.root, mirror.join("rootfs"));
     }
 
     #[tokio::test]

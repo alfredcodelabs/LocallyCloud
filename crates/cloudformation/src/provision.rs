@@ -16,11 +16,15 @@ use http::{HeaderMap, HeaderValue, Method};
 use serde_json::{json, Value};
 
 use locallycloud_core::handler::ServiceRequest;
+use locallycloud_core::integration::dynamodb::TTL_ATTRIBUTE_NAME_MAX_BYTES;
+use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 
 use crate::error::CfnError;
 use crate::template::{ResolvedResource, ResourcePolicy};
 
+pub(crate) mod amplify;
+pub(crate) mod amplifygen3;
 mod authorizer;
 mod custom_domains;
 mod custom_resources;
@@ -29,19 +33,33 @@ mod ec2;
 mod ecs_alb;
 mod ecs_sg;
 pub(crate) use ecs_alb::validate_ecs_alb_property_names;
+mod dynamodb_multi_account;
+mod event_bus_policy;
 mod event_invoke_config;
 mod firehose;
+mod global_endpoints;
 #[cfg(test)]
 mod glue_tests;
 mod kinesis;
 #[cfg(test)]
 mod kms_rotation_tests;
+#[cfg(test)]
+mod lambda_esm_tests;
+mod lambda_layers;
+pub(crate) use lambda_layers::validate_lambda_layer_properties;
 mod monitoring;
 mod replacement;
-pub(crate) use replacement::defers_replacement;
+pub(crate) use replacement::{
+    changes_create_only_properties, defers_replacement, same_physical_resource,
+};
+mod athena;
 mod s3_configuration;
 mod scheduler;
+mod ssm;
+pub(crate) use ssm::validate_ssm_parameter_properties;
+mod log_subscription;
 mod ses;
+mod sns_policy;
 pub(crate) use ec2::validate_network_property_names;
 
 /// How an update that changes a resource's physical identity must handle the old instance.
@@ -54,8 +72,19 @@ pub enum Replacement {
     Rollback,
 }
 
+enum GlobalTableChange {
+    ReplicaSettings,
+    AddReplica(String),
+    RemoveReplica(String),
+    Stream(Value),
+}
+
 /// Built-in resource types supported by this provisioner; custom types are checked separately.
 pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
+    amplify::APP,
+    amplify::BRANCH,
+    amplifygen3::APP,
+    amplifygen3::ENVIRONMENT,
     "AWS::EC2::SecurityGroupIngress",
     "AWS::EC2::SecurityGroupEgress",
     "AWS::ECS::Cluster",
@@ -73,6 +102,8 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::Route53::RecordSet",
     "AWS::S3::Bucket",
     "AWS::S3::BucketPolicy",
+    "AWS::S3::MultiRegionAccessPoint",
+    "AWS::S3::MultiRegionAccessPointPolicy",
     "AWS::Kinesis::Stream",
     "AWS::KinesisFirehose::DeliveryStream",
     "AWS::SQS::Queue",
@@ -81,23 +112,31 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::DynamoDB::GlobalTable",
     "AWS::Glue::Database",
     "AWS::Glue::Table",
+    "AWS::Athena::WorkGroup",
+    "AWS::SSM::Parameter",
     "AWS::KMS::Key",
     "AWS::KMS::Alias",
     "AWS::SES::EmailIdentity",
     "AWS::SNS::Topic",
+    "AWS::SNS::TopicPolicy",
     "AWS::SNS::Subscription",
+    "AWS::Events::Endpoint",
     "AWS::Events::EventBus",
+    event_bus_policy::RESOURCE_TYPE,
     "AWS::Events::Rule",
     "AWS::Pipes::Pipe",
     "AWS::Scheduler::Schedule",
     "AWS::CloudWatch::Alarm",
     "AWS::Logs::LogGroup",
     "AWS::Logs::LogStream",
+    "AWS::Logs::SubscriptionFilter",
     "AWS::StepFunctions::StateMachine",
     "AWS::IAM::Role",
     "AWS::Lambda::Function",
     "AWS::Lambda::Version",
     "AWS::Lambda::Permission",
+    "AWS::Lambda::LayerVersion",
+    "AWS::Lambda::LayerVersionPermission",
     "AWS::Lambda::EventInvokeConfig",
     "AWS::Lambda::EventSourceMapping",
     "AWS::EC2::VPC",
@@ -117,6 +156,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::ApiGateway::Method",
     "AWS::ApiGateway::Deployment",
     "AWS::ApiGatewayV2::Api",
+    "AWS::ApiGatewayV2::Authorizer",
     "AWS::ApiGatewayV2::Integration",
     "AWS::ApiGatewayV2::Route",
     "AWS::ApiGatewayV2::Stage",
@@ -132,11 +172,13 @@ pub struct Provisioner {
     region: String,
     account: String,
     caller_access_key: Option<String>,
+    delegated_caller: Option<CallerIdentity>,
     execution_role: Option<String>,
     source_stack_arn: Option<String>,
     stack_id: Option<String>,
     response_endpoint: String,
-    permissive_s3_sources: Option<std::sync::Arc<locallycloud_s3::S3CredentialSources>>,
+    custom_resource_poll_interval: std::time::Duration,
+    permissive_s3_sources: std::sync::Arc<locallycloud_s3::S3CredentialSources>,
 }
 
 impl Provisioner {
@@ -146,17 +188,27 @@ impl Provisioner {
             region,
             account,
             caller_access_key: None,
+            delegated_caller: None,
             execution_role: None,
             source_stack_arn: None,
             stack_id: None,
-            response_endpoint: "http://127.0.0.1:4566".into(),
-            permissive_s3_sources: None,
+            response_endpoint: crate::config::DEFAULT_RESPONSE_ENDPOINT.into(),
+            custom_resource_poll_interval: std::time::Duration::from_millis(
+                crate::CloudFormationConfig::default().custom_resource_poll_interval_ms,
+            ),
+            permissive_s3_sources: Default::default(),
         }
+    }
+
+    pub(crate) fn with_config(mut self, config: crate::CloudFormationConfig) -> Self {
+        self.custom_resource_poll_interval =
+            std::time::Duration::from_millis(config.custom_resource_poll_interval_ms);
+        self
     }
 
     pub(crate) fn with_s3_sources(
         mut self,
-        sources: Option<std::sync::Arc<locallycloud_s3::S3CredentialSources>>,
+        sources: std::sync::Arc<locallycloud_s3::S3CredentialSources>,
     ) -> Self {
         self.permissive_s3_sources = sources;
         self
@@ -180,6 +232,11 @@ impl Provisioner {
 
     pub(crate) fn with_caller_access_key(mut self, caller_access_key: Option<String>) -> Self {
         self.caller_access_key = caller_access_key;
+        self
+    }
+
+    pub(crate) fn with_delegated_caller(mut self, caller: Option<CallerIdentity>) -> Self {
+        self.delegated_caller = caller;
         self
     }
 
@@ -250,6 +307,17 @@ impl Provisioner {
                 self.route53_record_set(logical_id, properties, "CREATE")
                     .await
             }
+            "AWS::Events::Endpoint" => {
+                self.global_events_endpoint(logical_id, stack_name, properties, None)
+                    .await
+            }
+            "AWS::S3::MultiRegionAccessPoint" => {
+                self.global_s3_endpoint(logical_id, stack_name, properties)
+                    .await
+            }
+            "AWS::S3::MultiRegionAccessPointPolicy" => {
+                self.global_s3_policy(logical_id, properties).await
+            }
             "AWS::S3::Bucket" => self.s3_bucket(logical_id, stack_name, properties).await,
             "AWS::S3::BucketPolicy" => self.s3_bucket_policy(properties).await,
             "AWS::Kinesis::Stream" => {
@@ -275,12 +343,16 @@ impl Provisioner {
             }
             "AWS::Glue::Database" => self.glue_database(logical_id, properties).await,
             "AWS::Glue::Table" => self.glue_table(logical_id, properties).await,
+            "AWS::SSM::Parameter" => self.ssm_parameter(logical_id, stack_name, properties).await,
+            "AWS::Athena::WorkGroup" => self.athena_workgroup(logical_id, properties).await,
             "AWS::KMS::Key" => self.kms_key(logical_id, properties).await,
             "AWS::KMS::Alias" => self.kms_alias(logical_id, properties).await,
             "AWS::SES::EmailIdentity" => self.ses_identity(logical_id, properties).await,
             "AWS::SNS::Topic" => self.sns_topic(logical_id, stack_name, properties).await,
+            "AWS::SNS::TopicPolicy" => self.sns_topic_policy(logical_id, properties, None).await,
             "AWS::SNS::Subscription" => self.sns_subscription(logical_id, properties).await,
             "AWS::Events::EventBus" => self.events_event_bus(logical_id, properties).await,
+            event_bus_policy::RESOURCE_TYPE => self.event_bus_policy(logical_id, properties).await,
             "AWS::Events::Rule" => self.events_rule(logical_id, stack_name, properties).await,
             "AWS::Pipes::Pipe" => self.pipes_pipe(logical_id, stack_name, properties).await,
             "AWS::Scheduler::Schedule" => {
@@ -293,6 +365,10 @@ impl Provisioner {
             }
             "AWS::Logs::LogGroup" => self.logs_group(logical_id, stack_name, properties).await,
             "AWS::Logs::LogStream" => self.logs_stream(logical_id, stack_name, properties).await,
+            "AWS::Logs::SubscriptionFilter" => {
+                self.logs_subscription(logical_id, stack_name, properties)
+                    .await
+            }
             "AWS::StepFunctions::StateMachine" => {
                 self.stepfunctions_state_machine(logical_id, stack_name, properties)
                     .await
@@ -304,6 +380,10 @@ impl Provisioner {
             }
             "AWS::Lambda::Version" => self.lambda_version(properties).await,
             "AWS::Lambda::Permission" => self.lambda_permission(logical_id, properties).await,
+            "AWS::Lambda::LayerVersion" => self.lambda_layer_version(logical_id, properties).await,
+            "AWS::Lambda::LayerVersionPermission" => {
+                self.lambda_layer_permission(logical_id, properties).await
+            }
             "AWS::Lambda::EventInvokeConfig" => {
                 self.event_invoke_config(logical_id, properties, false)
                     .await
@@ -340,11 +420,30 @@ impl Provisioner {
                 self.apigateway_deployment(logical_id, properties).await
             }
             "AWS::ApiGatewayV2::Api" => self.apigateway_v2_api(logical_id, properties).await,
+            "AWS::ApiGatewayV2::Authorizer" => {
+                self.apigateway_v2_authorizer(logical_id, properties).await
+            }
             "AWS::ApiGatewayV2::Integration" => {
                 self.apigateway_v2_integration(logical_id, properties).await
             }
             "AWS::ApiGatewayV2::Route" => self.apigateway_v2_route(logical_id, properties).await,
             "AWS::ApiGatewayV2::Stage" => self.apigateway_v2_stage(logical_id, properties).await,
+            amplify::APP => {
+                self.create_amplify(logical_id, amplify::Resource::App, properties)
+                    .await
+            }
+            amplify::BRANCH => {
+                self.create_amplify(logical_id, amplify::Resource::Branch, properties)
+                    .await
+            }
+            amplifygen3::APP => {
+                self.create_amplifygen3(logical_id, amplifygen3::Resource::App, properties)
+                    .await
+            }
+            amplifygen3::ENVIRONMENT => {
+                self.create_amplifygen3(logical_id, amplifygen3::Resource::Environment, properties)
+                    .await
+            }
             other => Err(CfnError::ResourceFailed(format!(
                 "resource type {other} is not supported"
             ))),
@@ -380,6 +479,48 @@ impl Provisioner {
             return replaced;
         }
         match resource_type {
+            amplify::APP => {
+                self.update_amplify(
+                    logical_id,
+                    amplify::Resource::App,
+                    current,
+                    previous_properties,
+                    properties,
+                    replacement,
+                )
+                .await
+            }
+            amplify::BRANCH => {
+                self.update_amplify(
+                    logical_id,
+                    amplify::Resource::Branch,
+                    current,
+                    previous_properties,
+                    properties,
+                    replacement,
+                )
+                .await
+            }
+            amplifygen3::APP => {
+                self.update_amplifygen3(
+                    logical_id,
+                    amplifygen3::Resource::App,
+                    current,
+                    previous_properties,
+                    properties,
+                )
+                .await
+            }
+            amplifygen3::ENVIRONMENT => {
+                self.update_amplifygen3(
+                    logical_id,
+                    amplifygen3::Resource::Environment,
+                    current,
+                    previous_properties,
+                    properties,
+                )
+                .await
+            }
             kind if is_custom_resource(kind) => {
                 self.custom_resource(
                     logical_id,
@@ -511,8 +652,14 @@ impl Provisioner {
                     .await
             }
             "AWS::KinesisFirehose::DeliveryStream" => {
-                self.update_firehose_stream(logical_id, current, previous_properties, properties)
-                    .await
+                self.update_firehose_stream(
+                    logical_id,
+                    current,
+                    previous_properties,
+                    properties,
+                    replacement,
+                )
+                .await
             }
             "AWS::DynamoDB::Table" => {
                 self.update_dynamodb_table(logical_id, current, previous_properties, properties)
@@ -524,6 +671,7 @@ impl Provisioner {
                     current,
                     previous_properties,
                     properties,
+                    replacement,
                 )
                 .await
             }
@@ -533,6 +681,14 @@ impl Provisioner {
             }
             "AWS::Glue::Table" => {
                 self.update_glue_table(logical_id, current, previous_properties, properties)
+                    .await
+            }
+            "AWS::SSM::Parameter" => {
+                self.update_ssm_parameter(logical_id, current, previous_properties, properties)
+                    .await
+            }
+            "AWS::Athena::WorkGroup" => {
+                self.update_athena_workgroup(logical_id, current, previous_properties, properties)
                     .await
             }
             "AWS::KMS::Key" => {
@@ -573,14 +729,31 @@ impl Provisioner {
                 self.update_sns_topic(logical_id, current, previous_properties, properties)
                     .await
             }
+            "AWS::SNS::TopicPolicy" => {
+                self.sns_topic_policy(logical_id, properties, Some((current, previous_properties)))
+                    .await
+            }
             "AWS::SNS::Subscription" => {
                 self.update_sns_subscription(logical_id, current, previous_properties, properties)
                     .await
+            }
+            "AWS::Events::Endpoint" => {
+                self.global_events_endpoint(
+                    logical_id,
+                    &self.stack_name(),
+                    properties,
+                    Some(current),
+                )
+                .await
+            }
+            "AWS::S3::MultiRegionAccessPointPolicy" => {
+                self.global_s3_policy(logical_id, properties).await
             }
             "AWS::Events::EventBus" => {
                 self.update_events_event_bus(logical_id, current, previous_properties, properties)
                     .await
             }
+            event_bus_policy::RESOURCE_TYPE => self.event_bus_policy(logical_id, properties).await,
             "AWS::Events::Rule" => {
                 self.update_events_rule(
                     logical_id,
@@ -618,6 +791,10 @@ impl Provisioner {
             }
             "AWS::Logs::LogStream" => {
                 self.update_logs_stream(logical_id, current, previous_properties, properties)
+                    .await
+            }
+            "AWS::Logs::SubscriptionFilter" => {
+                self.update_logs_subscription(logical_id, current, properties)
                     .await
             }
             "AWS::StepFunctions::StateMachine" => {
@@ -660,6 +837,9 @@ impl Provisioner {
                 .await
             }
             "AWS::Lambda::Version" => self.lambda_version(properties).await,
+            "AWS::Lambda::LayerVersion" | "AWS::Lambda::LayerVersionPermission" => {
+                Ok(current.clone())
+            }
             "AWS::Lambda::Permission" => {
                 ensure_only_supported_changes(
                     logical_id,
@@ -760,14 +940,29 @@ impl Provisioner {
                 self.apigateway_deployment(logical_id, properties).await
             }
             "AWS::ApiGatewayV2::Api" => {
-                self.update_apigateway_v2_api(
+                let response = self
+                    .update_apigateway_v2_api(
+                        logical_id,
+                        &current.ref_value,
+                        previous_properties,
+                        properties,
+                    )
+                    .await?;
+                let mut updated = current.clone();
+                updated.attributes.insert(
+                    "ApiEndpoint".into(),
+                    required_response_string(&response, "apiEndpoint", logical_id)?,
+                );
+                Ok(updated)
+            }
+            "AWS::ApiGatewayV2::Authorizer" => {
+                self.update_apigateway_v2_authorizer(
                     logical_id,
-                    &current.ref_value,
+                    current,
                     previous_properties,
                     properties,
                 )
-                .await?;
-                Ok(current.clone())
+                .await
             }
             "AWS::ApiGatewayV2::Integration" => {
                 ensure_only_supported_changes(
@@ -935,6 +1130,11 @@ impl Provisioner {
                 self.change_route53_record_set(physical_id, properties, "DELETE")
                     .await
             }
+            "AWS::Events::Endpoint" => self.delete_global_events_endpoint(physical_id).await,
+            "AWS::S3::MultiRegionAccessPoint" => self.delete_global_s3_endpoint(physical_id).await,
+            "AWS::S3::MultiRegionAccessPointPolicy" => {
+                self.delete_global_s3_policy(physical_id).await
+            }
             "AWS::S3::Bucket" => self.delete_bucket(physical_id).await,
             "AWS::S3::BucketPolicy" => self.delete_bucket_policy(physical_id).await,
             "AWS::Kinesis::Stream" => self.delete_kinesis_stream(physical_id).await,
@@ -943,6 +1143,7 @@ impl Provisioner {
             }
             "AWS::SQS::Queue" => self.delete_sqs_queue(physical_id).await,
             "AWS::SQS::QueuePolicy" => self.delete_sqs_queue_policy(properties).await,
+            "AWS::SNS::TopicPolicy" => self.delete_sns_topic_policy(properties).await,
             "AWS::DynamoDB::Table" => self.delete_dynamodb_table(physical_id).await,
             "AWS::DynamoDB::GlobalTable" => {
                 self.delete_dynamodb_global_table(physical_id, properties)
@@ -950,12 +1151,15 @@ impl Provisioner {
             }
             "AWS::Glue::Database" => self.delete_glue_database(physical_id, properties).await,
             "AWS::Glue::Table" => self.delete_glue_table(physical_id, properties).await,
+            "AWS::SSM::Parameter" => self.delete_ssm_parameter(physical_id).await,
+            "AWS::Athena::WorkGroup" => self.delete_athena_workgroup(physical_id, properties).await,
             "AWS::KMS::Key" => self.delete_kms_key(physical_id, properties).await,
             "AWS::KMS::Alias" => self.delete_kms_alias(physical_id).await,
             "AWS::SES::EmailIdentity" => self.delete_ses_identity(physical_id).await,
             "AWS::SNS::Topic" => self.delete_sns_topic(physical_id).await,
             "AWS::SNS::Subscription" => self.delete_sns_subscription(physical_id).await,
             "AWS::Events::EventBus" => self.delete_events_event_bus(physical_id).await,
+            event_bus_policy::RESOURCE_TYPE => self.delete_event_bus_policy(physical_id).await,
             "AWS::Events::Rule" => self.delete_events_rule(physical_id, properties).await,
             "AWS::Pipes::Pipe" => self.delete_pipes_pipe(physical_id).await,
             "AWS::Scheduler::Schedule" => {
@@ -968,6 +1172,9 @@ impl Provisioner {
                 self.delete_logs_stream(logs_stream_group(properties)?, physical_id)
                     .await
             }
+            "AWS::Logs::SubscriptionFilter" => {
+                self.delete_logs_subscription(physical_id, properties).await
+            }
             "AWS::StepFunctions::StateMachine" => {
                 self.delete_stepfunctions_state_machine(physical_id).await
             }
@@ -976,6 +1183,10 @@ impl Provisioner {
             // The physical id is only the published-version ARN and the current Lambda backend
             // has no viable version-delete API. Treat teardown as explicitly synthetic.
             "AWS::Lambda::Version" => Ok(()),
+            "AWS::Lambda::LayerVersion" => self.delete_lambda_layer_version(physical_id).await,
+            "AWS::Lambda::LayerVersionPermission" => {
+                self.delete_lambda_layer_permission(physical_id).await
+            }
             "AWS::Lambda::Permission" => self.delete_lambda_permission(physical_id).await,
             "AWS::Lambda::EventInvokeConfig" => self.delete_event_invoke_config(physical_id).await,
             "AWS::Lambda::EventSourceMapping" => {
@@ -1017,6 +1228,10 @@ impl Provisioner {
                     .await
             }
             "AWS::ApiGatewayV2::Api" => self.delete_apigateway_v2_api(physical_id).await,
+            "AWS::ApiGatewayV2::Authorizer" => {
+                self.delete_apigateway_v2_authorizer(physical_id, properties)
+                    .await
+            }
             "AWS::ApiGatewayV2::Integration" => {
                 self.delete_apigateway_v2_integration(physical_id, properties)
                     .await
@@ -1027,6 +1242,22 @@ impl Provisioner {
             }
             "AWS::ApiGatewayV2::Stage" => {
                 self.delete_apigateway_v2_stage(physical_id, properties)
+                    .await
+            }
+            amplify::APP => {
+                self.delete_amplify(amplify::Resource::App, physical_id)
+                    .await
+            }
+            amplify::BRANCH => {
+                self.delete_amplify(amplify::Resource::Branch, physical_id)
+                    .await
+            }
+            amplifygen3::APP => {
+                self.delete_amplifygen3(amplifygen3::Resource::App, physical_id)
+                    .await
+            }
+            amplifygen3::ENVIRONMENT => {
+                self.delete_amplifygen3(amplifygen3::Resource::Environment, physical_id)
                     .await
             }
             other => Err(CfnError::ResourceFailed(format!(
@@ -1782,7 +2013,21 @@ impl Provisioner {
         stack_name: &str,
         props: &Value,
     ) -> Result<ResolvedResource, CfnError> {
-        validate_dynamodb_table_properties(logical_id, props)?;
+        self.dynamodb_table_with_replication(logical_id, stack_name, props, None)
+            .await
+    }
+
+    async fn dynamodb_table_with_replication(
+        &self,
+        logical_id: &str,
+        stack_name: &str,
+        props: &Value,
+        replication: Option<&Value>,
+    ) -> Result<ResolvedResource, CfnError> {
+        let inherited =
+            replication.is_some_and(|value| value.get("GlobalTableSourceArn").is_some());
+        validate_dynamodb_table_properties_inner(logical_id, props, inherited)?;
+        let policy = self.dynamodb_resource_policy(logical_id, props)?;
         let table_name = match props.get("TableName") {
             Some(Value::String(name)) if !name.is_empty() => name.clone(),
             Some(_) => {
@@ -1793,13 +2038,29 @@ impl Provisioner {
             None => generate_name(stack_name, logical_id, 255),
         };
 
-        let mut body = json!({
-            "TableName": table_name,
-            "AttributeDefinitions": props["AttributeDefinitions"],
-            "KeySchema": props["KeySchema"],
-            "BillingMode": dynamodb_billing_mode(props),
-        });
-        for name in ["LocalSecondaryIndexes", "GlobalSecondaryIndexes", "Tags"] {
+        let mut body = json!({"TableName": table_name});
+        for name in ["AttributeDefinitions", "KeySchema"] {
+            if let Some(value) = props.get(name) {
+                body[name] = value.clone();
+            }
+        }
+        if !inherited || props.get("BillingMode").is_some() {
+            body["BillingMode"] = json!(dynamodb_billing_mode(props));
+        }
+        if let Some(replication) = replication.and_then(Value::as_object) {
+            for (key, value) in replication {
+                body[key] = value.clone();
+            }
+        }
+        if let Some(policy) = policy {
+            body["ResourcePolicy"] = json!(policy);
+        }
+        for name in [
+            "LocalSecondaryIndexes",
+            "GlobalSecondaryIndexes",
+            "Tags",
+            "DeletionProtectionEnabled",
+        ] {
             if let Some(value) = props.get(name) {
                 body[name] = value.clone();
             }
@@ -1873,6 +2134,11 @@ impl Provisioner {
         stack_name: &str,
         props: &Value,
     ) -> Result<ResolvedResource, CfnError> {
+        if dynamodb_multi_account::is_multi_account(props) {
+            return self
+                .dynamodb_multi_account_table(logical_id, stack_name, props)
+                .await;
+        }
         let (table_props, replicas) = self.global_table_properties(logical_id, props)?;
         let resolved = self
             .dynamodb_table(logical_id, stack_name, &table_props)
@@ -1880,13 +2146,13 @@ impl Provisioner {
         let mut created: Vec<String> = Vec::new();
         for region in replicas.iter().filter(|region| *region != &self.region) {
             if let Err(primary) = self
-                .dynamodb_replica_update(logical_id, &resolved.ref_value, region, true)
+                .dynamodb_replica_update(logical_id, &resolved.ref_value, region, Some(props))
                 .await
             {
                 let mut failure = primary;
                 for added in created.iter().rev() {
                     if let Err(cleanup) = self
-                        .dynamodb_replica_update(logical_id, &resolved.ref_value, added, false)
+                        .dynamodb_replica_update(logical_id, &resolved.ref_value, added, None)
                         .await
                     {
                         failure = with_cleanup_failure(failure, cleanup);
@@ -1921,33 +2187,95 @@ impl Provisioner {
         current: &ResolvedResource,
         previous: &Value,
         props: &Value,
+        replacement: Replacement,
     ) -> Result<ResolvedResource, CfnError> {
-        let (old_table, old_replicas) = self.global_table_properties(logical_id, previous)?;
-        let (new_table, new_replicas) = self.global_table_properties(logical_id, props)?;
-        if old_table != new_table {
-            return Err(CfnError::ResourceFailed(format!(
-                "AWS::DynamoDB::GlobalTable {logical_id} only supports changing Replicas"
-            )));
+        if dynamodb_multi_account::is_multi_account(previous)
+            || dynamodb_multi_account::is_multi_account(props)
+        {
+            return self
+                .update_dynamodb_multi_account_table(logical_id, current, previous, props)
+                .await;
         }
-        let removed: Vec<_> = old_replicas.difference(&new_replicas).collect();
-        let added: Vec<_> = new_replicas.difference(&old_replicas).collect();
-        if removed.len() + added.len() > 1 {
-            return Err(CfnError::Validation(format!(
-                "AWS::DynamoDB::GlobalTable {logical_id} supports one replica change per update"
-            )));
-        }
-        if let Some(region) = removed.first() {
-            self.dynamodb_replica_update(logical_id, &current.ref_value, region, false)
+        match self.global_table_change(logical_id, previous, props) {
+            // The plan validates both templates and checks symmetric constraints before
+            // any writes. A refused plan leaves no DynamoDB changes to reverse.
+            Err(_) if matches!(replacement, Replacement::Rollback) => return Ok(current.clone()),
+            Err(error) => return Err(error),
+            Ok(GlobalTableChange::ReplicaSettings) => {}
+            Ok(GlobalTableChange::AddReplica(region)) => {
+                self.dynamodb_replica_update(logical_id, &current.ref_value, &region, Some(props))
+                    .await?;
+            }
+            Ok(GlobalTableChange::RemoveReplica(region)) => {
+                self.dynamodb_replica_update(logical_id, &current.ref_value, &region, None)
+                    .await?;
+            }
+            Ok(GlobalTableChange::Stream(specification)) => {
+                self.call_aws_json(
+                    "dynamodb",
+                    "DynamoDB_20120810.UpdateTable",
+                    json!({"TableName": current.ref_value, "StreamSpecification": specification}),
+                    logical_id,
+                )
                 .await?;
-        }
-        if let Some(region) = added.first() {
-            self.dynamodb_replica_update(logical_id, &current.ref_value, region, true)
-                .await?;
+            }
         }
         self.configure_global_table_replicas(logical_id, &current.ref_value, Some(previous), props)
             .await?;
+        self.update_dynamodb_ttl(logical_id, &current.ref_value, previous, props)
+            .await?;
         self.describe_dynamodb_table(&current.ref_value, logical_id)
             .await
+    }
+
+    fn global_table_change(
+        &self,
+        logical_id: &str,
+        previous: &Value,
+        next: &Value,
+    ) -> Result<GlobalTableChange, CfnError> {
+        let (old_table, old_replicas) = self.global_table_properties(logical_id, previous)?;
+        let (new_table, new_replicas) = self.global_table_properties(logical_id, next)?;
+        for region in old_replicas.intersection(&new_replicas) {
+            if dynamodb_replica_key(previous, region) != dynamodb_replica_key(next, region) {
+                return Err(CfnError::Unsupported(format!(
+                    "AWS::DynamoDB::GlobalTable {logical_id} cannot change the KMS key of an existing replica"
+                )));
+            }
+        }
+        ensure_only_supported_changes(
+            logical_id,
+            "AWS::DynamoDB::GlobalTable",
+            &old_table,
+            &new_table,
+            &["StreamSpecification", "TimeToLiveSpecification"],
+        )?;
+        validate_dynamodb_ttl_update(logical_id, "AWS::DynamoDB::GlobalTable", previous, next)?;
+        let old_stream = old_table.get("StreamSpecification");
+        let new_stream = new_table.get("StreamSpecification");
+        if old_stream != new_stream {
+            if old_replicas.len() != 1 || new_replicas.len() != 1 {
+                return Err(CfnError::Validation(format!(
+                    "AWS::DynamoDB::GlobalTable {logical_id} can change StreamSpecification only in a single-Region update"
+                )));
+            }
+            return dynamodb_stream_update_specification(logical_id, new_stream)
+                .map(GlobalTableChange::Stream);
+        }
+        let mut removed = old_replicas.difference(&new_replicas);
+        let mut added = new_replicas.difference(&old_replicas);
+        match (removed.next(), added.next()) {
+            (None, None) => Ok(GlobalTableChange::ReplicaSettings),
+            (Some(region), None) if removed.next().is_none() => {
+                Ok(GlobalTableChange::RemoveReplica(region.clone()))
+            }
+            (None, Some(region)) if added.next().is_none() => {
+                Ok(GlobalTableChange::AddReplica(region.clone()))
+            }
+            _ => Err(CfnError::Validation(format!(
+                "AWS::DynamoDB::GlobalTable {logical_id} supports one replica change per update"
+            ))),
+        }
     }
 
     async fn delete_dynamodb_global_table(
@@ -1955,9 +2283,13 @@ impl Provisioner {
         table_name: &str,
         props: &Value,
     ) -> Result<(), CfnError> {
+        if dynamodb_multi_account::is_multi_account(props) {
+            self.multi_account_properties("delete", props)?;
+            return self.delete_dynamodb_table(table_name).await;
+        }
         let replicas = self.global_table_replicas("delete", props)?;
         for region in replicas.iter().filter(|region| *region != &self.region) {
-            self.dynamodb_replica_update("delete", table_name, region, false)
+            self.dynamodb_replica_update("delete", table_name, region, None)
                 .await?;
         }
         self.delete_dynamodb_table(table_name).await
@@ -2047,10 +2379,14 @@ impl Provisioner {
         logical_id: &str,
         table_name: &str,
         region: &str,
-        create: bool,
+        create: Option<&Value>,
     ) -> Result<(), CfnError> {
-        let update = if create {
-            json!({"Create": {"RegionName": region}})
+        let update = if let Some(props) = create {
+            let mut replica = json!({"RegionName": region});
+            if let Some(key) = dynamodb_replica_key(props, region) {
+                replica["KMSMasterKeyId"] = key.clone();
+            }
+            json!({"Create": replica})
         } else {
             json!({"Delete": {"RegionName": region}})
         };
@@ -2083,8 +2419,17 @@ impl Provisioner {
                 "MultiRegionConsistency",
                 "GlobalSecondaryIndexes",
                 "SSESpecification",
+                "TimeToLiveSpecification",
             ],
         )?;
+        if let Some(specification) = props.get("SSESpecification") {
+            dynamodb_known_object_fields(
+                logical_id,
+                "GlobalTable.SSESpecification",
+                specification,
+                &["SSEEnabled", "SSEType"],
+            )?;
+        }
         if props.get("BillingMode").and_then(Value::as_str) != Some("PAY_PER_REQUEST") {
             return Err(CfnError::Validation(format!(
                 "AWS::DynamoDB::GlobalTable {logical_id} requires PAY_PER_REQUEST billing"
@@ -2103,18 +2448,32 @@ impl Provisioner {
             return Err(CfnError::Validation(format!("AWS::DynamoDB::GlobalTable {logical_id} requires StreamSpecification for multiple replicas")));
         }
         let mut table = props.clone();
-        table
-            .as_object_mut()
-            .ok_or_else(|| {
-                CfnError::Validation(format!(
-                    "AWS::DynamoDB::GlobalTable {logical_id} Properties must be an object"
-                ))
-            })?
-            .remove("Replicas");
-        table
-            .as_object_mut()
-            .unwrap()
-            .remove("MultiRegionConsistency");
+        let table_fields = table.as_object_mut().ok_or_else(|| {
+            CfnError::Validation(format!(
+                "AWS::DynamoDB::GlobalTable {logical_id} Properties must be an object"
+            ))
+        })?;
+        table_fields.remove("Replicas");
+        table_fields.remove("MultiRegionConsistency");
+        let regional_key = dynamodb_replica_key(props, &self.region);
+        if replicas
+            .iter()
+            .any(|region| dynamodb_replica_key(props, region).is_some() != regional_key.is_some())
+        {
+            return Err(CfnError::Validation(format!(
+                "AWS::DynamoDB::GlobalTable {logical_id} requires a KMS key for every replica when using customer-managed keys"
+            )));
+        }
+        if let Some(key) = regional_key {
+            let specification = table_fields
+                .get_mut("SSESpecification")
+                .and_then(Value::as_object_mut)
+                .filter(|spec| spec.get("SSEEnabled").and_then(Value::as_bool) == Some(true))
+                .ok_or_else(|| CfnError::Validation(format!(
+                    "AWS::DynamoDB::GlobalTable {logical_id} requires SSESpecification.SSEEnabled=true with a replica KMS key"
+                )))?;
+            specification.insert("KMSMasterKeyId".into(), key.clone());
+        }
         validate_dynamodb_table_properties(logical_id, &table)?;
         Ok((table, replicas))
     }
@@ -2135,11 +2494,17 @@ impl Provisioner {
             })?;
         let mut regions = std::collections::BTreeSet::new();
         for entry in entries {
+            validate_dynamodb_replica_encryption(logical_id, entry, true)?;
             dynamodb_known_object_fields(
                 logical_id,
                 "Replica",
                 entry,
-                &["Region", "Tags", "PointInTimeRecoverySpecification"],
+                &[
+                    "Region",
+                    "Tags",
+                    "PointInTimeRecoverySpecification",
+                    "ReplicaSSESpecification",
+                ],
             )?;
             dynamodb_tags(logical_id, entry)?;
             if let Some(specification) = entry.get("PointInTimeRecoverySpecification") {
@@ -2169,6 +2534,42 @@ impl Provisioner {
         Ok(regions)
     }
 
+    async fn update_dynamodb_ttl(
+        &self,
+        logical_id: &str,
+        table_name: &str,
+        previous: &Value,
+        next: &Value,
+    ) -> Result<(), CfnError> {
+        let (previous, next) = (
+            previous.get("TimeToLiveSpecification"),
+            next.get("TimeToLiveSpecification"),
+        );
+        if previous == next {
+            return Ok(());
+        }
+        let specification = next.cloned().unwrap_or_else(|| {
+            json!({
+                "Enabled": false,
+                "AttributeName": previous
+                    .and_then(|value| value.get("AttributeName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            })
+        });
+        self.call_aws_json(
+            "dynamodb",
+            "DynamoDB_20120810.UpdateTimeToLive",
+            json!({
+                "TableName": table_name,
+                "TimeToLiveSpecification": specification,
+            }),
+            logical_id,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn update_dynamodb_table(
         &self,
         logical_id: &str,
@@ -2178,19 +2579,23 @@ impl Provisioner {
     ) -> Result<ResolvedResource, CfnError> {
         validate_dynamodb_table_properties(logical_id, previous)?;
         validate_dynamodb_table_properties(logical_id, props)?;
-        validate_dynamodb_ttl_update(logical_id, previous, props)?;
+        validate_dynamodb_ttl_update(logical_id, "AWS::DynamoDB::Table", previous, props)?;
+        self.dynamodb_resource_policy(logical_id, props)?;
         ensure_only_supported_changes(
             logical_id,
             "AWS::DynamoDB::Table",
             previous,
             props,
             &[
+                "DeletionProtectionEnabled",
                 "BillingMode",
                 "ProvisionedThroughput",
                 "StreamSpecification",
                 "TimeToLiveSpecification",
                 "PointInTimeRecoverySpecification",
                 "Tags",
+                "SSESpecification",
+                "ResourcePolicy",
             ],
         )?;
 
@@ -2213,10 +2618,20 @@ impl Provisioner {
             )?;
         }
         if previous.get("StreamSpecification") != props.get("StreamSpecification") {
-            update["StreamSpecification"] = match props.get("StreamSpecification") {
-                Some(value) => dynamodb_stream_specification(logical_id, value)?,
-                None => json!({ "StreamEnabled": false }),
+            update["StreamSpecification"] =
+                dynamodb_stream_update_specification(logical_id, props.get("StreamSpecification"))?;
+        }
+        if previous.get("SSESpecification") != props.get("SSESpecification") {
+            update["SSESpecification"] = match props.get("SSESpecification") {
+                Some(value) => dynamodb_sse_specification(logical_id, value)?,
+                None => json!({"Enabled": false}),
             };
+        }
+        if previous.get("DeletionProtectionEnabled") != props.get("DeletionProtectionEnabled") {
+            update["DeletionProtectionEnabled"] = props
+                .get("DeletionProtectionEnabled")
+                .cloned()
+                .unwrap_or(json!(false));
         }
         if update.as_object().is_some_and(|body| body.len() > 1) {
             self.call_aws_json(
@@ -2228,31 +2643,8 @@ impl Provisioner {
             .await?;
         }
 
-        if previous.get("TimeToLiveSpecification") != props.get("TimeToLiveSpecification") {
-            let specification = props
-                .get("TimeToLiveSpecification")
-                .cloned()
-                .unwrap_or_else(|| {
-                    json!({
-                        "Enabled": false,
-                        "AttributeName": previous
-                            .get("TimeToLiveSpecification")
-                            .and_then(|value| value.get("AttributeName"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                    })
-                });
-            self.call_aws_json(
-                "dynamodb",
-                "DynamoDB_20120810.UpdateTimeToLive",
-                json!({
-                    "TableName": table_name,
-                    "TimeToLiveSpecification": specification,
-                }),
-                logical_id,
-            )
+        self.update_dynamodb_ttl(logical_id, table_name, previous, props)
             .await?;
-        }
 
         if previous.get("PointInTimeRecoverySpecification")
             != props.get("PointInTimeRecoverySpecification")
@@ -2308,6 +2700,8 @@ impl Provisioner {
             .await?;
         }
 
+        self.update_dynamodb_resource_policy(logical_id, &resource_arn, previous, props)
+            .await?;
         self.describe_dynamodb_table(table_name, logical_id).await
     }
 
@@ -2584,7 +2978,24 @@ impl Provisioner {
                 "AWS::SQS::Queue name and FIFO mode require replacement for {logical_id}"
             )));
         }
-        let attributes = sqs_attributes(props);
+        let mut attributes = sqs_attributes(props);
+        let removed_kms =
+            previous.get("KmsMasterKeyId").is_some() && props.get("KmsMasterKeyId").is_none();
+        if removed_kms {
+            attributes.insert("KmsMasterKeyId".into(), json!(""));
+        }
+        if props.get("SqsManagedSseEnabled").is_none()
+            && (previous.get("SqsManagedSseEnabled").is_some() || removed_kms)
+        {
+            let uses_kms = props
+                .get("KmsMasterKeyId")
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.is_empty());
+            attributes.insert(
+                "SqsManagedSseEnabled".into(),
+                json!((!uses_kms).to_string()),
+            );
+        }
         if !attributes.is_empty() {
             self.call_aws_json(
                 "sqs",
@@ -2629,9 +3040,11 @@ impl Provisioner {
                 "KmsMasterKeyId",
                 "SignatureVersion",
                 "DeliveryPolicy",
+                "Subscription",
                 "Tags",
             ],
         )?;
+        let subscriptions = sns_topic_subscriptions(props, logical_id)?;
         let fifo = props
             .get("FifoTopic")
             .and_then(Value::as_bool)
@@ -2665,6 +3078,14 @@ impl Provisioner {
             )
             .await?;
         let arn = required_response_string(&response, "TopicArn", logical_id)?;
+        for subscription in &subscriptions {
+            if let Err(primary) = self.subscribe_topic(&arn, subscription, logical_id).await {
+                return Err(match self.delete_sns_topic(&arn).await {
+                    Ok(()) => primary,
+                    Err(cleanup) => with_cleanup_failure(primary, cleanup),
+                });
+            }
+        }
         let mut attributes = std::collections::BTreeMap::new();
         attributes.insert("Arn".into(), arn.clone());
         attributes.insert("TopicName".into(), name);
@@ -2694,6 +3115,7 @@ impl Provisioner {
                 "KmsMasterKeyId",
                 "SignatureVersion",
                 "DeliveryPolicy",
+                "Subscription",
                 "Tags",
             ],
         )?;
@@ -2703,6 +3125,22 @@ impl Provisioner {
             return Err(CfnError::ResourceFailed(format!(
                 "AWS::SNS::Topic name and FIFO mode require replacement for {logical_id}"
             )));
+        }
+        let previous_subscriptions = sns_topic_subscriptions(previous, logical_id)?;
+        let next_subscriptions = sns_topic_subscriptions(props, logical_id)?;
+        for subscription in &next_subscriptions {
+            if !previous_subscriptions.contains(subscription) {
+                self.subscribe_topic(&current.ref_value, subscription, logical_id)
+                    .await?;
+            }
+        }
+        let removed: Vec<_> = previous_subscriptions
+            .iter()
+            .filter(|subscription| !next_subscriptions.contains(subscription))
+            .collect();
+        if !removed.is_empty() {
+            self.unsubscribe_topic_endpoints(&current.ref_value, &removed, logical_id)
+                .await?;
         }
         let previous_attributes = sns_topic_attributes(previous);
         let next_attributes = sns_topic_attributes(props);
@@ -2760,6 +3198,82 @@ impl Provisioner {
             }
         }
         Ok(current.clone())
+    }
+
+    async fn subscribe_topic(
+        &self,
+        topic_arn: &str,
+        subscription: &SnsTopicSubscription,
+        logical_id: &str,
+    ) -> Result<(), CfnError> {
+        self.call_aws_json(
+            "sns",
+            "AmazonSimpleNotificationService.Subscribe",
+            json!({
+                "TopicArn": topic_arn,
+                "Protocol": subscription.protocol,
+                "Endpoint": subscription.endpoint,
+                "ReturnSubscriptionArn": "true"
+            }),
+            logical_id,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn unsubscribe_topic_endpoints(
+        &self,
+        topic_arn: &str,
+        removed: &[&SnsTopicSubscription],
+        logical_id: &str,
+    ) -> Result<(), CfnError> {
+        let mut next_token: Option<String> = None;
+        let mut arns = Vec::new();
+        loop {
+            let mut body = json!({"TopicArn": topic_arn});
+            if let Some(token) = &next_token {
+                body["NextToken"] = Value::String(token.clone());
+            }
+            let page = self
+                .call_aws_json(
+                    "sns",
+                    "AmazonSimpleNotificationService.ListSubscriptionsByTopic",
+                    body,
+                    logical_id,
+                )
+                .await?;
+            for listed in page
+                .get("Subscriptions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let matches = removed.iter().any(|subscription| {
+                    listed.get("Protocol").and_then(Value::as_str)
+                        == Some(subscription.protocol.as_str())
+                        && listed.get("Endpoint").and_then(Value::as_str)
+                            == Some(subscription.endpoint.as_str())
+                });
+                if let Some(arn) = listed
+                    .get("SubscriptionArn")
+                    .and_then(Value::as_str)
+                    .filter(|arn| matches && arn.starts_with("arn:"))
+                {
+                    arns.push(arn.to_owned());
+                }
+            }
+            next_token = page
+                .get("NextToken")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if next_token.is_none() {
+                break;
+            }
+        }
+        for arn in arns {
+            self.delete_sns_subscription(&arn).await?;
+        }
+        Ok(())
     }
 
     async fn sns_subscription(
@@ -3032,25 +3546,25 @@ impl Provisioner {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| generate_name(stack_name, logical_id, 64));
-        let result = async {
-            let response = self
-                .call_json(
-                    "pipes",
-                    Method::POST,
-                    &format!("/v1/pipes/{name}"),
-                    pipe_body(props),
-                    logical_id,
-                )
-                .await?;
-            pipe_resolution(&response, &name, logical_id)
-        }
-        .await;
+        let (status, response) = self
+            .call(
+                "pipes",
+                Method::POST,
+                &format!("/v1/pipes/{name}"),
+                json_host(),
+                Bytes::from(pipe_body(props).to_string()),
+            )
+            .await?;
+        let result = provisioning_json_response("pipes", logical_id, status, &response)
+            .and_then(|response| pipe_resolution(&response, &name, logical_id));
         match result {
-            Ok(resource) => Ok(resource),
-            Err(error) => match self.delete_pipes_pipe(&name).await {
+            // A failed create, including a name collision, does not establish ownership.
+            Err(error) if (200..300).contains(&status) => match self.delete_pipes_pipe(&name).await
+            {
                 Ok(()) => Err(error),
                 Err(cleanup_error) => Err(with_cleanup_failure(error, cleanup_error)),
             },
+            result => result,
         }
     }
 
@@ -3180,9 +3694,52 @@ impl Provisioner {
                 .replace_s3_bucket(logical_id, &current.ref_value, props, replacement)
                 .await;
         }
+        use s3_configuration::{object_lock_requested, OBJECT_LOCK_ENABLED, OBJECT_LOCK_QUERY};
+        let was_enabled = object_lock_requested(previous);
+        if was_enabled && props.get(OBJECT_LOCK_ENABLED).and_then(Value::as_bool) == Some(false) {
+            return Err(CfnError::Validation(format!(
+                "AWS::S3::Bucket {logical_id} Object Lock cannot be disabled"
+            )));
+        }
+        if object_lock_requested(props)
+            && !was_enabled
+            && self
+                .snapshot_s3_bucket_configuration(logical_id, &current.ref_value, OBJECT_LOCK_QUERY)
+                .await?
+                .is_none()
+        {
+            return Err(CfnError::Unsupported(format!(
+                "AWS::S3::Bucket {logical_id} can only enable Object Lock when creating a bucket"
+            )));
+        }
         self.update_s3_bucket_configuration(logical_id, &current.ref_value, previous, props)
             .await?;
         Ok(current.clone())
+    }
+
+    async fn snapshot_s3_bucket_configuration(
+        &self,
+        logical_id: &str,
+        bucket: &str,
+        query: &str,
+    ) -> Result<Option<Bytes>, CfnError> {
+        let (status, body) = self
+            .call(
+                "s3",
+                Method::GET,
+                &format!("/{bucket}?{query}"),
+                path_host(),
+                Bytes::new(),
+            )
+            .await?;
+        match status {
+            200..=299 => Ok(Some(body)),
+            404 => Ok(None),
+            _ => Err(CfnError::ResourceFailed(format!(
+                "S3 snapshot {query} for {logical_id} failed ({status}): {}",
+                String::from_utf8_lossy(&body)
+            ))),
+        }
     }
 
     async fn update_s3_bucket_configuration(
@@ -3192,41 +3749,37 @@ impl Provisioner {
         previous: &Value,
         props: &Value,
     ) -> Result<(), CfnError> {
+        use s3_configuration::replication::{PROPERTY as REPLICATION, QUERY as REPLICATION_QUERY};
+        use s3_configuration::{OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_QUERY};
         // Snapshot backend state, not template values: manual changes and defaults
         // must also survive a failed in-place multi-operation update.
         let mut changes = Vec::new();
-        for (property, query) in [
-            ("BucketEncryption", "encryption"),
-            ("VersioningConfiguration", "versioning"),
-            ("PublicAccessBlockConfiguration", "publicAccessBlock"),
-            ("Tags", "tagging"),
-            ("NotificationConfiguration", "notification"),
-            ("LifecycleConfiguration", "lifecycle"),
-            ("OwnershipControls", "ownershipControls"),
-            ("LoggingConfiguration", "logging"),
-        ] {
+        let remove_replication =
+            previous.get(REPLICATION).is_some() && props.get(REPLICATION).is_none();
+        let replication = (REPLICATION, REPLICATION_QUERY);
+        for (property, query) in remove_replication
+            .then_some(replication)
+            .into_iter()
+            .chain([
+                ("DefaultStorageClass", "default-storage-class"),
+                ("BucketEncryption", "encryption"),
+                ("VersioningConfiguration", "versioning"),
+                ("PublicAccessBlockConfiguration", "publicAccessBlock"),
+                ("Tags", "tagging"),
+                ("NotificationConfiguration", "notification"),
+                ("LifecycleConfiguration", "lifecycle"),
+                ("OwnershipControls", "ownershipControls"),
+                (OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_QUERY),
+                ("LoggingConfiguration", "logging"),
+            ])
+            .chain((!remove_replication).then_some(replication))
+        {
             if previous.get(property) == props.get(property) {
                 continue;
             }
-            let (status, body) = self
-                .call(
-                    "s3",
-                    Method::GET,
-                    &format!("/{bucket}?{query}"),
-                    path_host(),
-                    Bytes::new(),
-                )
+            let snapshot = self
+                .snapshot_s3_bucket_configuration(logical_id, bucket, query)
                 .await?;
-            let snapshot = match status {
-                200..=299 => Some(body),
-                404 => None,
-                _ => {
-                    return Err(CfnError::ResourceFailed(format!(
-                        "S3 snapshot {query} for {logical_id} failed ({status}): {}",
-                        String::from_utf8_lossy(&body)
-                    )))
-                }
-            };
             changes.push((property, query, snapshot));
         }
         let mut completed: Vec<(&str, Option<Bytes>)> = Vec::new();
@@ -3372,7 +3925,18 @@ impl Provisioner {
         previous: Option<&Value>,
         props: &Value,
     ) -> Result<(), CfnError> {
+        use s3_configuration::{
+            object_lock_requested, NO_DEFAULT_RETENTION, OBJECT_LOCK_CONFIGURATION,
+            OBJECT_LOCK_QUERY, PUT_OBJECT_LOCK,
+        };
         for (property, query, operation, serialize) in [
+            (
+                "DefaultStorageClass",
+                "default-storage-class",
+                "PutBucketDefaultStorageClass",
+                s3_configuration::default_storage_class
+                    as fn(&str, &Value) -> Result<String, CfnError>,
+            ),
             (
                 "LifecycleConfiguration",
                 "lifecycle",
@@ -3384,6 +3948,12 @@ impl Provisioner {
                 "ownershipControls",
                 "PutBucketOwnershipControls",
                 s3_configuration::ownership,
+            ),
+            (
+                OBJECT_LOCK_CONFIGURATION,
+                OBJECT_LOCK_QUERY,
+                PUT_OBJECT_LOCK,
+                s3_configuration::object_lock,
             ),
             (
                 "LoggingConfiguration",
@@ -3402,6 +3972,29 @@ impl Provisioner {
                             query,
                             operation,
                             serialize(logical_id, value)?,
+                        )
+                        .await?;
+                    }
+                    None if property == "DefaultStorageClass" => {
+                        self.put_s3_bucket_configuration(
+                            logical_id,
+                            bucket,
+                            query,
+                            operation,
+                            s3_configuration::default_storage_class(
+                                logical_id,
+                                &json!("STANDARD"),
+                            )?,
+                        )
+                        .await?;
+                    }
+                    None if property == OBJECT_LOCK_CONFIGURATION => {
+                        self.put_s3_bucket_configuration(
+                            logical_id,
+                            bucket,
+                            query,
+                            operation,
+                            NO_DEFAULT_RETENTION.into(),
                         )
                         .await?;
                     }
@@ -3446,9 +4039,13 @@ impl Provisioner {
         }
 
         let versioning = props.get("VersioningConfiguration");
-        if previous.map_or(versioning.is_some(), |value| {
-            value.get("VersioningConfiguration") != versioning
-        }) {
+        let keeps_lock_versioning = versioning.is_none()
+            && (object_lock_requested(props) || previous.is_some_and(object_lock_requested));
+        if !keeps_lock_versioning
+            && previous.map_or(versioning.is_some(), |value| {
+                value.get("VersioningConfiguration") != versioning
+            })
+        {
             let xml = match versioning {
                 Some(value) => s3_bucket_versioning_xml(logical_id, value)?,
                 None => {
@@ -3464,6 +4061,28 @@ impl Provisioner {
                 xml,
             )
             .await?;
+        }
+
+        use s3_configuration::replication::{
+            self, PROPERTY as REPLICATION, QUERY as REPLICATION_QUERY,
+        };
+        let replication = props.get(REPLICATION);
+        if previous.map_or(replication.is_some(), |old| {
+            old.get(REPLICATION) != replication
+        }) {
+            if let Some(value) = replication {
+                self.put_s3_bucket_configuration(
+                    logical_id,
+                    bucket,
+                    REPLICATION_QUERY,
+                    "PutBucketReplication",
+                    replication::configuration(logical_id, value)?,
+                )
+                .await?;
+            } else {
+                self.delete_s3_call(&format!("/{bucket}?{REPLICATION_QUERY}"), bucket)
+                    .await?;
+            }
         }
 
         for (property, query, operation) in [
@@ -4258,7 +4877,7 @@ impl Provisioner {
             .map(str::to_string)
             .unwrap_or_else(|| generate_name(stack_name, logical_id, 64));
 
-        // Resolve the code package into an inline base64 zip the Lambda service accepts.
+        // The owning Lambda service resolves image references through the ECR integration.
         let code = self.resolve_code(props).await?;
 
         let mut body = json!({
@@ -4269,6 +4888,8 @@ impl Provisioner {
         for (cfn, api) in [
             ("Handler", "Handler"),
             ("Runtime", "Runtime"),
+            ("PackageType", "PackageType"),
+            ("ImageConfig", "ImageConfig"),
             ("Role", "Role"),
             ("Description", "Description"),
             ("Architectures", "Architectures"),
@@ -4347,6 +4968,7 @@ impl Provisioner {
         previous_props: &Value,
         props: &Value,
     ) -> Result<(), CfnError> {
+        let package = crate::function_package::FunctionPackage::parse(props)?;
         let reserved = lambda_reserved_concurrency(logical_id, props)?;
         let tracing = lambda_tracing_mode(logical_id, props)?;
         // Stacks created before TracingConfig was forwarded may hold a value Lambda never saw.
@@ -4412,8 +5034,14 @@ impl Provisioner {
                         ("Description", "Description"),
                         ("Environment", "Environment"),
                         ("VpcConfig", "VpcConfig"),
+                        ("ImageConfig", "ImageConfig"),
                     ],
                 );
+                if package == crate::function_package::FunctionPackage::Image
+                    && properties.get("ImageConfig").is_none()
+                {
+                    configuration["ImageConfig"] = json!({});
+                }
                 if let Some(memory) = properties.get("MemorySize") {
                     configuration["MemorySize"] = coerce_number(memory);
                 }
@@ -4602,8 +5230,10 @@ impl Provisioner {
             .get("MaximumBatchingWindowInSeconds")
             .cloned()
             .unwrap_or(json!(0));
-        if props.get("ScalingConfig").is_some() || previous.get("ScalingConfig").is_some() {
-            body["ScalingConfig"] = props.get("ScalingConfig").cloned().unwrap_or(json!({}));
+        for field in ["ScalingConfig", "ProvisionedPollerConfig"] {
+            if props.get(field).is_some() || previous.get(field).is_some() {
+                body[field] = props.get(field).cloned().unwrap_or(json!({}));
+            }
         }
         self.call_json(
             "lambda",
@@ -5149,7 +5779,7 @@ impl Provisioner {
         api_id: &str,
         previous: &Value,
         props: &Value,
-    ) -> Result<(), CfnError> {
+    ) -> Result<Value, CfnError> {
         ensure_only_supported_changes(
             logical_id,
             "AWS::ApiGatewayV2::Api",
@@ -5228,14 +5858,15 @@ impl Provisioner {
             "corsConfiguration",
             Value::Null,
         );
-        self.call_json(
-            "apigatewayv2",
-            Method::PATCH,
-            &format!("/v2/apis/{api_id}"),
-            body,
-            logical_id,
-        )
-        .await?;
+        let response = self
+            .call_json(
+                "apigatewayv2",
+                Method::PATCH,
+                &format!("/v2/apis/{api_id}"),
+                body,
+                logical_id,
+            )
+            .await?;
         if previous.get("Body") != props.get("Body") {
             self.clear_api_body_routes(logical_id, api_id).await?;
             if let Some(routes) = new_routes {
@@ -5253,7 +5884,7 @@ impl Provisioner {
                 }
             }
         }
-        Ok(())
+        Ok(response)
     }
 
     async fn update_apigateway_v2_integration(
@@ -5434,6 +6065,28 @@ impl Provisioner {
                 "Lambda function is missing Code".into(),
             ));
         };
+        if crate::function_package::FunctionPackage::parse(props)?
+            == crate::function_package::FunctionPackage::Image
+        {
+            let image = code
+                .get("ImageUri")
+                .and_then(Value::as_str)
+                .filter(|uri| !uri.is_empty())
+                .ok_or_else(|| {
+                    CfnError::Validation("Image function Code requires ImageUri".into())
+                })?;
+            if code.as_object().is_none_or(|fields| fields.len() != 1) {
+                return Err(CfnError::Validation(
+                    "Image function Code supports only ImageUri".into(),
+                ));
+            }
+            return Ok(json!({"ImageUri": image}));
+        }
+        if code.get("ImageUri").is_some() {
+            return Err(CfnError::Validation(
+                "Code.ImageUri requires PackageType Image".into(),
+            ));
+        }
         if let Some(source) = code.get("ZipFile") {
             const MAX_INLINE_BYTES: usize = 4 * 1024 * 1024;
             let source = source.as_str().ok_or_else(|| {
@@ -5493,17 +6146,29 @@ impl Provisioner {
                 json!({"ZipFile": base64::engine::general_purpose::STANDARD.encode(archive)}),
             );
         }
+        self.resolve_s3_code(code).await
+    }
+
+    /// Resolve one versioned S3 deployment artifact for functions and layers alike.
+    async fn resolve_s3_code(&self, code: &Value) -> Result<Value, CfnError> {
         let bucket = code.get("S3Bucket").and_then(Value::as_str);
         let key = code.get("S3Key").and_then(Value::as_str);
         if let (Some(bucket), Some(key)) = (bucket, key) {
+            let mut path = format!(
+                "/{}/{}",
+                enc(bucket),
+                key.split('/').map(enc).collect::<Vec<_>>().join("/")
+            );
+            if let Some(version) = code.get("S3ObjectVersion") {
+                let version = version
+                    .as_str()
+                    .filter(|version| !version.is_empty())
+                    .ok_or_else(|| CfnError::Validation("Invalid S3ObjectVersion".into()))?;
+                path.push_str("?versionId=");
+                path.push_str(&enc(version));
+            }
             let (status, bytes) = self
-                .call(
-                    "s3",
-                    Method::GET,
-                    &format!("/{bucket}/{key}"),
-                    path_host(),
-                    Bytes::new(),
-                )
+                .call("s3", Method::GET, &path, path_host(), Bytes::new())
                 .await?;
             if !(200..300).contains(&status) {
                 return Err(CfnError::ResourceFailed(format!(
@@ -6139,7 +6804,17 @@ impl Provisioner {
         body: Value,
         logical_id: &str,
     ) -> Result<Value, CfnError> {
-        let mut headers = json_11_host();
+        self.call_logs_with_headers(operation, body, logical_id, json_11_host())
+            .await
+    }
+
+    async fn call_logs_with_headers(
+        &self,
+        operation: &str,
+        body: Value,
+        logical_id: &str,
+        mut headers: HeaderMap,
+    ) -> Result<Value, CfnError> {
         headers.insert(
             "x-amz-target",
             HeaderValue::from_str(&format!("Logs_20140328.{operation}"))
@@ -6188,21 +6863,7 @@ impl Provisioner {
                 Bytes::from(body.to_string()),
             )
             .await?;
-        if !(200..300).contains(&status) {
-            return Err(CfnError::ResourceFailed(format!(
-                "{service} provisioning for {logical_id} failed ({status}): {}",
-                String::from_utf8_lossy(&response)
-            )));
-        }
-        if response.is_empty() {
-            Ok(Value::Null)
-        } else {
-            serde_json::from_slice(&response).map_err(|error| {
-                CfnError::ResourceFailed(format!(
-                    "{service} returned invalid JSON for {logical_id}: {error}"
-                ))
-            })
-        }
+        provisioning_json_response(service, logical_id, status, &response)
     }
 
     pub(crate) async fn call(
@@ -6230,7 +6891,7 @@ impl Provisioner {
         };
         let response = if let Some(dispatcher) = registry.internal_dispatcher() {
             let mut headers = request.headers;
-            let caller = if self.execution_role.is_some() {
+            let caller = if self.execution_role.is_some() || self.delegated_caller.is_some() {
                 "locallycloud-cloudformation"
             } else {
                 self.caller_access_key.as_deref().unwrap_or("locallycloud")
@@ -6245,9 +6906,6 @@ impl Provisioner {
             );
             if let Some(role) = &self.execution_role {
                 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
-                use locallycloud_core::integration::identity::{
-                    CallerIdentity, IdentityPropagator,
-                };
                 use locallycloud_core::integration::RequestIdentity;
                 let evaluator = registry
                     .authorization_evaluator(&ServiceName::new("iam"))
@@ -6259,6 +6917,7 @@ impl Provisioner {
                 let source = self.source_stack_arn.as_ref().ok_or(CfnError::Internal)?;
                 evaluator
                     .authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+                        execution_region: Some(self.region.clone()),
                         delegated_caller: None,
                         caller_context: Default::default(),
                         source_arn: Some(source.clone()),
@@ -6293,6 +6952,8 @@ impl Provisioner {
                     "x-locallycloud-source-account",
                     HeaderValue::from_str(&self.account).map_err(|_| CfnError::Internal)?,
                 );
+            } else if let Some(caller) = &self.delegated_caller {
+                IdentityPropagator::attach(&mut headers, caller);
             } else if let Some(access_key) = &self.caller_access_key {
                 let identity = locallycloud_core::integration::RequestIdentity {
                     account_id: self.account.clone(),
@@ -6335,9 +6996,10 @@ impl Provisioner {
                 )
                 .await
         } else {
-            if self.execution_role.is_some() {
+            if self.execution_role.is_some() || self.delegated_caller.is_some() {
                 return Err(CfnError::ResourceFailed(
-                    "Internal dispatch is required to use a CloudFormation execution role".into(),
+                    "Internal dispatch is required to use a CloudFormation execution identity"
+                        .into(),
                 ));
             }
             handler.handle(request).await
@@ -6749,6 +7411,11 @@ fn sqs_queue_policy_document(logical_id: &str, props: &Value) -> Result<String, 
         })
 }
 
+const SQS_MIN_POLLERS: u64 = 2;
+const SQS_MAX_MINIMUM_POLLERS: u64 = 200;
+const SQS_MAX_POLLERS: u64 = 10_000;
+const SQS_DEFAULT_MAX_POLLERS: u64 = 200;
+
 fn validate_lambda_event_source_mapping(logical_id: &str, props: &Value) -> Result<(), CfnError> {
     ensure_known_properties(
         logical_id,
@@ -6762,6 +7429,7 @@ fn validate_lambda_event_source_mapping(logical_id: &str, props: &Value) -> Resu
             "FunctionResponseTypes",
             "StartingPosition",
             "ScalingConfig",
+            "ProvisionedPollerConfig",
             "MaximumBatchingWindowInSeconds",
         ],
     )?;
@@ -6780,8 +7448,50 @@ fn validate_lambda_event_source_mapping(logical_id: &str, props: &Value) -> Resu
             "AWS::Lambda::EventSourceMapping resource {logical_id} has unsupported EventSourceArn"
         )));
     };
+    let provisioned = if let Some(config) = props.get("ProvisionedPollerConfig") {
+        let invalid = || {
+            CfnError::Validation(format!(
+                "Invalid SQS ProvisionedPollerConfig for {logical_id}"
+            ))
+        };
+        let object = config
+            .as_object()
+            .filter(|_| source_type == "sqs")
+            .ok_or_else(invalid)?;
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "MinimumPollers" | "MaximumPollers"))
+        {
+            return Err(invalid());
+        }
+        if object.is_empty() {
+            false
+        } else {
+            let parse = |field: &str, default: u64, maximum: u64| {
+                object
+                    .get(field)
+                    .map(Value::as_u64)
+                    .unwrap_or(Some(default))
+                    .filter(|value| (SQS_MIN_POLLERS..=maximum).contains(value))
+                    .ok_or_else(invalid)
+            };
+            let minimum = parse("MinimumPollers", SQS_MIN_POLLERS, SQS_MAX_MINIMUM_POLLERS)?;
+            let maximum = parse("MaximumPollers", SQS_DEFAULT_MAX_POLLERS, SQS_MAX_POLLERS)?;
+            if minimum > maximum {
+                return Err(invalid());
+            }
+            true
+        }
+    } else {
+        false
+    };
+    if provisioned && props.pointer("/ScalingConfig/MaximumConcurrency").is_some() {
+        return Err(CfnError::Validation(format!(
+            "ScalingConfig and ProvisionedPollerConfig cannot be used together for {logical_id}"
+        )));
+    }
     if let Some(batch_size) = props.get("BatchSize") {
-        let max = if source_type == "sqs" && source.ends_with(".fifo") {
+        let max = if source_type == "sqs" && source.ends_with(".fifo") && !provisioned {
             10
         } else {
             10_000
@@ -6816,6 +7526,7 @@ fn validate_lambda_event_source_mapping(logical_id: &str, props: &Value) -> Resu
         .map(|value| value.as_u64().filter(|window| *window <= 300))
         .unwrap_or(Some(0));
     if window.is_none()
+        || (source_type == "sqs" && source.ends_with(".fifo") && !provisioned && window != Some(0))
         || (source_type == "sqs"
             && props
                 .get("BatchSize")
@@ -6884,6 +7595,7 @@ fn lambda_event_source_mapping_create_body(props: &Value) -> Value {
             ("FunctionResponseTypes", "FunctionResponseTypes"),
             ("StartingPosition", "StartingPosition"),
             ("ScalingConfig", "ScalingConfig"),
+            ("ProvisionedPollerConfig", "ProvisionedPollerConfig"),
             (
                 "MaximumBatchingWindowInSeconds",
                 "MaximumBatchingWindowInSeconds",
@@ -6951,6 +7663,14 @@ fn dynamodb_billing_mode(props: &Value) -> &str {
 }
 
 fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result<(), CfnError> {
+    validate_dynamodb_table_properties_inner(logical_id, props, false)
+}
+
+fn validate_dynamodb_table_properties_inner(
+    logical_id: &str,
+    props: &Value,
+    inherited: bool,
+) -> Result<(), CfnError> {
     ensure_known_properties(
         logical_id,
         "AWS::DynamoDB::Table",
@@ -6959,6 +7679,7 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
             "TableName",
             "AttributeDefinitions",
             "KeySchema",
+            "DeletionProtectionEnabled",
             "BillingMode",
             "ProvisionedThroughput",
             "LocalSecondaryIndexes",
@@ -6968,8 +7689,18 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
             "TimeToLiveSpecification",
             "PointInTimeRecoverySpecification",
             "SSESpecification",
+            "ResourcePolicy",
         ],
     )?;
+
+    if props
+        .get("DeletionProtectionEnabled")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(CfnError::Validation(format!(
+            "AWS::DynamoDB::Table resource {logical_id} requires boolean DeletionProtectionEnabled"
+        )));
+    }
 
     if props.get("TableName").is_some()
         && props
@@ -6983,7 +7714,11 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
         )));
     }
 
-    let attribute_definitions = dynamodb_required_array(logical_id, props, "AttributeDefinitions")?;
+    let attribute_definitions = if inherited && props.get("AttributeDefinitions").is_none() {
+        &[][..]
+    } else {
+        dynamodb_required_array(logical_id, props, "AttributeDefinitions")?
+    };
     for definition in attribute_definitions {
         dynamodb_known_object_fields(
             logical_id,
@@ -7009,13 +7744,19 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
             )));
         }
     }
-    validate_dynamodb_key_schema(
-        logical_id,
-        dynamodb_required_array(logical_id, props, "KeySchema")?,
-        "KeySchema",
-    )?;
+    if !inherited || props.get("KeySchema").is_some() {
+        validate_dynamodb_key_schema(
+            logical_id,
+            dynamodb_required_array(logical_id, props, "KeySchema")?,
+            "KeySchema",
+        )?;
+    }
 
-    let billing_mode = dynamodb_billing_mode(props);
+    let billing_mode = if inherited && props.get("BillingMode").is_none() {
+        "PAY_PER_REQUEST"
+    } else {
+        dynamodb_billing_mode(props)
+    };
     if props.get("BillingMode").is_some() && !props["BillingMode"].is_string() {
         return Err(CfnError::Validation(format!(
             "AWS::DynamoDB::Table resource {logical_id} requires BillingMode to be a string"
@@ -7073,12 +7814,17 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
                 ))
             })?;
         if enabled {
-            dynamodb_required_string(
+            let attribute = dynamodb_required_string(
                 logical_id,
                 specification,
                 "AttributeName",
                 "TimeToLiveSpecification",
             )?;
+            if attribute.len() > TTL_ATTRIBUTE_NAME_MAX_BYTES {
+                return Err(CfnError::Validation(format!(
+                    "{logical_id} TimeToLiveSpecification.AttributeName exceeds {TTL_ATTRIBUTE_NAME_MAX_BYTES} bytes"
+                )));
+            }
         } else if specification.get("AttributeName").is_some()
             && specification
                 .get("AttributeName")
@@ -7097,6 +7843,7 @@ fn validate_dynamodb_table_properties(logical_id: &str, props: &Value) -> Result
     if let Some(specification) = props.get("SSESpecification") {
         dynamodb_sse_specification(logical_id, specification)?;
     }
+    dynamodb_multi_account::policy_document(logical_id, props)?;
     Ok(())
 }
 
@@ -7105,7 +7852,7 @@ fn dynamodb_sse_specification(logical: &str, specification: &Value) -> Result<Va
         logical,
         "SSESpecification",
         specification,
-        &["SSEEnabled", "SSEType"],
+        &["SSEEnabled", "SSEType", "KMSMasterKeyId"],
     )?;
     let enabled = specification
         .get("SSEEnabled")
@@ -7116,6 +7863,10 @@ fn dynamodb_sse_specification(logical: &str, specification: &Value) -> Result<Va
             ))
         })?;
     let mut body = json!({"Enabled":enabled});
+    if specification.get("KMSMasterKeyId").is_some() {
+        body["KMSMasterKeyId"] =
+            json!(required_property(specification, "KMSMasterKeyId", logical)?);
+    }
     if let Some(kind) = specification.get("SSEType") {
         if !matches!(kind.as_str(), Some("AES256" | "KMS")) {
             return Err(CfnError::Validation(format!(
@@ -7155,6 +7906,7 @@ fn validate_dynamodb_recovery(logical_id: &str, specification: &Value) -> Result
 
 fn validate_dynamodb_ttl_update(
     logical_id: &str,
+    resource_type: &str,
     previous: &Value,
     next: &Value,
 ) -> Result<(), CfnError> {
@@ -7176,7 +7928,7 @@ fn validate_dynamodb_ttl_update(
         .and_then(Value::as_str);
     if previous_enabled && next_enabled && previous_attribute != next_attribute {
         return Err(CfnError::ResourceFailed(format!(
-            "AWS::DynamoDB::Table resource {logical_id} cannot change the enabled TTL attribute without disabling TTL first"
+            "{resource_type} resource {logical_id} cannot change the enabled TTL attribute without disabling TTL first"
         )));
     }
     Ok(())
@@ -7218,6 +7970,39 @@ fn dynamodb_known_object_fields(
             "AWS::DynamoDB::Table resource {logical_id} property {property} contains unsupported fields"
         )));
     }
+    Ok(())
+}
+
+fn dynamodb_replica_key<'a>(props: &'a Value, region: &str) -> Option<&'a Value> {
+    props
+        .get("Replicas")?
+        .as_array()?
+        .iter()
+        .find(|replica| replica.get("Region").and_then(Value::as_str) == Some(region))?
+        .pointer("/ReplicaSSESpecification/KMSMasterKeyId")
+}
+
+fn validate_dynamodb_replica_encryption(
+    logical_id: &str,
+    replica: &Value,
+    allow_regional_key: bool,
+) -> Result<(), CfnError> {
+    if replica.get("SSESpecification").is_some() {
+        return Err(CfnError::Unsupported(format!(
+            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].SSESpecification"
+        )));
+    }
+    let Some(specification) = replica.get("ReplicaSSESpecification") else {
+        return Ok(());
+    };
+    if !allow_regional_key {
+        return Err(CfnError::Unsupported(format!(
+            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].ReplicaSSESpecification for multi-account replication"
+        )));
+    }
+    let property = "Replicas[].ReplicaSSESpecification";
+    dynamodb_known_object_fields(logical_id, property, specification, &["KMSMasterKeyId"])?;
+    dynamodb_required_string(logical_id, specification, "KMSMasterKeyId", property)?;
     Ok(())
 }
 
@@ -7391,6 +8176,16 @@ fn dynamodb_stream_specification(logical_id: &str, value: &Value) -> Result<Valu
     }))
 }
 
+fn dynamodb_stream_update_specification(
+    logical_id: &str,
+    value: Option<&Value>,
+) -> Result<Value, CfnError> {
+    match value {
+        Some(value) => dynamodb_stream_specification(logical_id, value),
+        None => Ok(json!({"StreamEnabled": false})),
+    }
+}
+
 fn dynamodb_tags(
     logical_id: &str,
     props: &Value,
@@ -7419,6 +8214,29 @@ fn dynamodb_tags(
         }
     }
     Ok(output)
+}
+
+fn provisioning_json_response(
+    service: &str,
+    logical_id: &str,
+    status: u16,
+    response: &[u8],
+) -> Result<Value, CfnError> {
+    if !(200..300).contains(&status) {
+        return Err(CfnError::ResourceFailed(format!(
+            "{service} provisioning for {logical_id} failed ({status}): {}",
+            String::from_utf8_lossy(response)
+        )));
+    }
+    if response.is_empty() {
+        Ok(Value::Null)
+    } else {
+        serde_json::from_slice(response).map_err(|error| {
+            CfnError::ResourceFailed(format!(
+                "{service} returned invalid JSON for {logical_id}: {error}"
+            ))
+        })
+    }
 }
 
 fn pipe_body(props: &Value) -> Value {
@@ -7454,6 +8272,52 @@ fn pipe_resolution(
         ref_value: name.to_string(),
         attributes,
     })
+}
+
+#[derive(Debug, PartialEq)]
+struct SnsTopicSubscription {
+    protocol: String,
+    endpoint: String,
+}
+
+/// `AWS::SNS::Topic.Subscription`: a list of `{Endpoint, Protocol}`, both required strings.
+fn sns_topic_subscriptions(
+    props: &Value,
+    logical_id: &str,
+) -> Result<Vec<SnsTopicSubscription>, CfnError> {
+    let Some(value) = props.get("Subscription") else {
+        return Ok(Vec::new());
+    };
+    let invalid = || {
+        CfnError::ResourceFailed(format!(
+            "AWS::SNS::Topic Subscription for {logical_id} must be a list of objects with string Endpoint and Protocol"
+        ))
+    };
+    let mut subscriptions = Vec::new();
+    for item in value.as_array().ok_or_else(invalid)? {
+        let object = item.as_object().ok_or_else(invalid)?;
+        if object
+            .keys()
+            .any(|key| key != "Endpoint" && key != "Protocol")
+        {
+            return Err(invalid());
+        }
+        let field = |name: &str| {
+            object
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(invalid)
+        };
+        let subscription = SnsTopicSubscription {
+            protocol: field("Protocol")?,
+            endpoint: field("Endpoint")?,
+        };
+        if !subscriptions.contains(&subscription) {
+            subscriptions.push(subscription);
+        }
+    }
+    Ok(subscriptions)
 }
 
 fn sns_topic_attributes(props: &Value) -> serde_json::Map<String, Value> {
@@ -7669,14 +8533,15 @@ fn ensure_known_properties(
     props: &Value,
     supported: &[&str],
 ) -> Result<(), CfnError> {
-    if props
+    if let Some(name) = props
         .as_object()
         .into_iter()
-        .flatten()
-        .any(|(name, _)| !supported.contains(&name.as_str()))
+        .flat_map(serde_json::Map::keys)
+        .find(|name| !supported.contains(&name.as_str()))
     {
         return Err(CfnError::ResourceFailed(format!(
-            "{resource_type} resource {logical_id} contains unsupported properties"
+            "{resource_type} resource {logical_id} contains unsupported property {}",
+            name.escape_debug()
         )));
     }
     Ok(())
@@ -8552,6 +9417,8 @@ fn mapped_properties(props: &Value, fields: &[(&str, &str)]) -> Value {
 }
 
 fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), CfnError> {
+    use s3_configuration::replication::{self, PROPERTY as REPLICATION};
+    use s3_configuration::{object_lock_requested, OBJECT_LOCK_CONFIGURATION, OBJECT_LOCK_ENABLED};
     if !props.is_object() {
         return Err(CfnError::Validation(format!(
             "AWS::S3::Bucket resource {logical_id} requires Properties to be an object"
@@ -8565,14 +9432,18 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
             "BucketName",
             "BucketNamePrefix",
             "BucketNamespace",
+            "DefaultStorageClass",
             "PublicAccessBlockConfiguration",
             "Tags",
             "BucketEncryption",
             "VersioningConfiguration",
             "NotificationConfiguration",
             "LifecycleConfiguration",
+            REPLICATION,
             "OwnershipControls",
             "LoggingConfiguration",
+            OBJECT_LOCK_CONFIGURATION,
+            OBJECT_LOCK_ENABLED,
         ],
     )?;
     if props.get("BucketName").is_some()
@@ -8620,10 +9491,53 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
     if let Some(value) = props.get("VersioningConfiguration") {
         s3_bucket_versioning_xml(logical_id, value)?;
     }
+    if let Some(value) = props.get(REPLICATION) {
+        if props
+            .pointer("/VersioningConfiguration/Status")
+            .and_then(Value::as_str)
+            != Some("Enabled")
+        {
+            return Err(CfnError::Validation(format!(
+                "AWS::S3::Bucket {logical_id} requires enabled versioning for ReplicationConfiguration"
+            )));
+        }
+        replication::configuration(logical_id, value)?;
+    }
+    if props
+        .get(OBJECT_LOCK_ENABLED)
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(CfnError::Validation(format!(
+            "AWS::S3::Bucket {logical_id} ObjectLockEnabled must be a boolean"
+        )));
+    }
+    let object_lock_requested = object_lock_requested(props);
+    if object_lock_requested
+        && props
+            .pointer("/VersioningConfiguration/Status")
+            .and_then(Value::as_str)
+            == Some("Suspended")
+    {
+        return Err(CfnError::Validation(format!(
+            "AWS::S3::Bucket {logical_id} cannot suspend versioning while Object Lock is enabled"
+        )));
+    }
+    if let Some(value) = props.get(OBJECT_LOCK_CONFIGURATION) {
+        if !object_lock_requested {
+            return Err(CfnError::Validation(format!(
+                "AWS::S3::Bucket {logical_id} requires ObjectLockEnabled for ObjectLockConfiguration"
+            )));
+        }
+        s3_configuration::object_lock(logical_id, value)?;
+    }
     if let Some(value) = props.get("NotificationConfiguration") {
         s3_bucket_notification_xml(logical_id, value)?;
     }
     for (property, serialize) in [
+        (
+            "DefaultStorageClass",
+            s3_configuration::default_storage_class as fn(&str, &Value) -> Result<String, CfnError>,
+        ),
         (
             "LifecycleConfiguration",
             s3_configuration::lifecycle as fn(&str, &Value) -> Result<String, CfnError>,
@@ -8639,6 +9553,19 @@ fn validate_s3_bucket_properties(logical_id: &str, props: &Value) -> Result<(), 
 }
 
 fn s3_public_access_block_xml(logical_id: &str, value: &Value) -> Result<String, CfnError> {
+    public_access_block_xml(
+        logical_id,
+        "AWS::S3::Bucket",
+        "PublicAccessBlockConfiguration",
+        value,
+    )
+}
+fn public_access_block_xml(
+    logical_id: &str,
+    resource_type: &str,
+    root: &str,
+    value: &Value,
+) -> Result<String, CfnError> {
     let fields = [
         "BlockPublicAcls",
         "IgnorePublicAcls",
@@ -8647,23 +9574,23 @@ fn s3_public_access_block_xml(logical_id: &str, value: &Value) -> Result<String,
     ];
     if !value.is_object() {
         return Err(CfnError::Validation(format!(
-            "AWS::S3::Bucket {logical_id} PublicAccessBlockConfiguration must be an object"
+            "{resource_type} {logical_id} PublicAccessBlockConfiguration must be an object"
         )));
     }
     ensure_known_properties(
         logical_id,
-        "AWS::S3::Bucket.PublicAccessBlockConfiguration",
+        &format!("{resource_type}.PublicAccessBlockConfiguration"),
         value,
         &fields,
     )?;
-    let mut xml = String::from("<PublicAccessBlockConfiguration>");
+    let mut xml = format!("<{root}>");
     for field in fields {
         if let Some(value) = value.get(field) {
-            let boolean=match value { Value::Bool(v)=>*v, Value::String(v) if v=="true"=>true, Value::String(v) if v=="false"=>false, _=>return Err(CfnError::Validation(format!("AWS::S3::Bucket {logical_id} PublicAccessBlockConfiguration.{field} requires a boolean"))) };
+            let boolean=match value { Value::Bool(v)=>*v, Value::String(v) if v=="true"=>true, Value::String(v) if v=="false"=>false, _=>return Err(CfnError::Validation(format!("{resource_type} {logical_id} PublicAccessBlockConfiguration.{field} requires a boolean"))) };
             xml.push_str(&format!("<{field}>{boolean}</{field}>"));
         }
     }
-    xml.push_str("</PublicAccessBlockConfiguration>");
+    xml.push_str(&format!("</{root}>"));
     Ok(xml)
 }
 
@@ -8847,43 +9774,7 @@ fn s3_bucket_versioning_xml(logical_id: &str, value: &Value) -> Result<String, C
 }
 
 fn s3_bucket_notification_xml(logical_id: &str, value: &Value) -> Result<String, CfnError> {
-    ensure_known_properties(
-        logical_id,
-        "AWS::S3::Bucket.NotificationConfiguration",
-        value,
-        &["EventBridgeConfiguration"],
-    )?;
-    let event_bridge = value
-        .as_object()
-        .and_then(|value| value.get("EventBridgeConfiguration"))
-        .ok_or_else(|| {
-            CfnError::Validation(format!(
-                "AWS::S3::Bucket resource {logical_id} requires EventBridgeConfiguration"
-            ))
-        })?;
-    ensure_known_properties(
-        logical_id,
-        "AWS::S3::Bucket.EventBridgeConfiguration",
-        event_bridge,
-        &["EventBridgeEnabled"],
-    )?;
-    let enabled = event_bridge
-        .as_object()
-        .and_then(|value| value.get("EventBridgeEnabled"))
-        .and_then(Value::as_bool)
-        .ok_or_else(|| {
-            CfnError::Validation(format!(
-                "AWS::S3::Bucket resource {logical_id} requires EventBridgeEnabled to be a boolean"
-            ))
-        })?;
-    if enabled {
-        Ok(
-            "<NotificationConfiguration><EventBridgeConfiguration/></NotificationConfiguration>"
-                .to_string(),
-        )
-    } else {
-        Ok("<NotificationConfiguration/>".to_string())
-    }
+    s3_configuration::notification(logical_id, value)
 }
 
 fn xml_escape(value: &str) -> String {
@@ -9182,6 +10073,12 @@ fn required_response_string(
 
 fn s3_bucket_headers(props: &Value) -> HeaderMap {
     let mut headers = path_host();
+    if s3_configuration::object_lock_requested(props) {
+        headers.insert(
+            "x-amz-bucket-object-lock-enabled",
+            HeaderValue::from_static("true"),
+        );
+    }
     if props.get("BucketNamespace").and_then(Value::as_str) == Some("account-regional") {
         headers.insert(
             "x-amz-bucket-namespace",
@@ -9191,9 +10088,11 @@ fn s3_bucket_headers(props: &Value) -> HeaderMap {
     headers
 }
 
-fn path_host() -> HeaderMap {
+const S3_PATH_STYLE_HOST: &str = "localhost";
+
+pub(crate) fn path_host() -> HeaderMap {
     let mut h = HeaderMap::new();
-    h.insert("host", HeaderValue::from_static("localhost:4566"));
+    h.insert("host", HeaderValue::from_static(S3_PATH_STYLE_HOST));
     h
 }
 
@@ -9372,6 +10271,113 @@ fn enc(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn pipe_creation_only_cleans_up_confirmed_creates() {
+        struct PipesFixture {
+            create_status: u16,
+            create_body: &'static str,
+            calls: Mutex<Vec<Method>>,
+        }
+        #[async_trait]
+        impl NativeHandler for PipesFixture {
+            async fn handle(&self, request: ServiceRequest) -> axum::response::Response {
+                assert_eq!(request.uri.path(), "/v1/pipes/fixture");
+                self.calls.lock().unwrap().push(request.method.clone());
+                let (status, body) = match request.method {
+                    Method::POST => (self.create_status, self.create_body),
+                    Method::DELETE => (204, ""),
+                    method => panic!("unexpected method {method}"),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        }
+
+        // https://docs.aws.amazon.com/eventbridge/latest/pipes-reference/API_CreatePipe.html
+        for (status, body, success, cleanup) in [
+            (409, r#"{"message":"already exists"}"#, false, false),
+            (400, r#"{"message":"invalid source"}"#, false, false),
+            (200, "not JSON", false, true),
+            (200, "{}", false, true),
+            (
+                200,
+                r#"{"Arn":"arn:aws:pipes:us-east-1:123456789012:pipe/fixture"}"#,
+                true,
+                false,
+            ),
+        ] {
+            let registry = ServiceRegistry::with_known_services();
+            let fixture = Arc::new(PipesFixture {
+                create_status: status,
+                create_body: body,
+                calls: Mutex::new(Vec::new()),
+            });
+            registry.register_native(
+                ServiceName::new("pipes"),
+                ServiceMetadata::new(AwsProtocol::RestJson, None),
+                fixture.clone(),
+            );
+            let provisioner = Provisioner::new(
+                Arc::downgrade(&registry),
+                "us-east-1".into(),
+                "123456789012".into(),
+            );
+            let result = provisioner
+                .pipes_pipe("Pipe", "stack", &json!({"Name":"fixture"}))
+                .await;
+            assert_eq!(result.is_ok(), success, "{status} {body}: {result:?}");
+            let expected = if cleanup {
+                vec![Method::POST, Method::DELETE]
+            } else {
+                vec![Method::POST]
+            };
+            assert_eq!(*fixture.calls.lock().unwrap(), expected, "{status} {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn image_code_adapter_preserves_uri_and_rejects_mixed_packages_before_dispatch() {
+        let p = super::Provisioner::new(
+            std::sync::Weak::new(),
+            "us-east-1".into(),
+            "123456789012".into(),
+        );
+        let props = serde_json::json!({"PackageType":"Image","Code":{"ImageUri":"123456789012.dkr.ecr.us-east-1.amazonaws.com/app:v1"}});
+        assert_eq!(p.resolve_code(&props).await.unwrap(), props["Code"]);
+        for invalid in [
+            serde_json::json!({"PackageType":"Image","Code":{"ZipFile":"ignored"}}),
+            serde_json::json!({"PackageType":"Image","Code":{"ImageUri":"image","ZipFile":"ignored"}}),
+            serde_json::json!({"PackageType":"Zip","Runtime":"nodejs22.x","Code":{"ImageUri":"image","ZipFile":"exports.handler=()=>{}"}}),
+            serde_json::json!({"PackageType":"other","Code":{"ImageUri":"image"}}),
+        ] {
+            assert!(p.resolve_code(&invalid).await.is_err());
+        }
+        let current = crate::template::ResolvedResource {
+            ref_value: "named-function".into(),
+            attributes: Default::default(),
+        };
+        let previous = serde_json::json!({"FunctionName":"named-function"});
+        let next = serde_json::json!({"FunctionName":"named-function","PackageType":"Image"});
+        let result = p
+            .replace_if_required(
+                "Function",
+                "AWS::Lambda::Function",
+                &current,
+                &previous,
+                &next,
+                super::Replacement::Update(crate::template::ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("custom-named resource"));
+    }
+
     #[test]
     fn api_gateway_response_statuses_are_validated_before_provisioning() {
         let fields = [
@@ -9416,6 +10422,190 @@ mod tests {
     use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
 
     use super::*;
+
+    #[tokio::test]
+    async fn sqs_encryption_updates_remove_previous_mode_without_replacing_queues() {
+        // CFN encryption updates require no interruption and default to SSE-SQS:
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-sqs-queue.html
+        // SetQueueAttributes is a patch: removing a KMS selector requires an empty string.
+        // https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-java-configure-sse.html
+        let registry = ServiceRegistry::with_known_services();
+        locallycloud_sqs::register(&registry);
+        locallycloud_core::integration::InternalDispatcher::ensure_standalone(&registry);
+        let p = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "000000000000".into(),
+        );
+        for name in ["source", "dlq"] {
+            let mut previous = json!({"QueueName":name,"KmsMasterKeyId":"alias/original"});
+            let queue = p.sqs_queue(name, "encryption", &previous).await.unwrap();
+            for (encryption, expected_key, expected_sse) in [
+                (json!({"SqsManagedSseEnabled":true}), None, "true"),
+                (
+                    json!({"KmsMasterKeyId":"alias/restored"}),
+                    Some("alias/restored"),
+                    "false",
+                ),
+                (json!({}), None, "true"),
+                (json!({"SqsManagedSseEnabled":false}), None, "false"),
+                (json!({}), None, "true"),
+            ] {
+                let mut desired = encryption;
+                desired["QueueName"] = json!(name);
+                let updated = p
+                    .update_sqs_queue(name, &queue.ref_value, &previous, &desired)
+                    .await
+                    .unwrap();
+                assert_eq!(updated.ref_value, queue.ref_value);
+                let response = p
+                    .call_aws_json(
+                        "sqs",
+                        "AmazonSQS.GetQueueAttributes",
+                        json!({"QueueUrl":queue.ref_value,"AttributeNames":["All"]}),
+                        name,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response["Attributes"]["KmsMasterKeyId"].as_str(),
+                    expected_key
+                );
+                assert_eq!(response["Attributes"]["SqsManagedSseEnabled"], expected_sse);
+                previous = desired;
+            }
+        }
+    }
+
+    #[test]
+    fn dynamodb_deletion_protection_requires_boolean() {
+        let mut props = json!({"BillingMode":"PAY_PER_REQUEST",
+            "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+            "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}]});
+        for value in [json!(true), json!(false)] {
+            props["DeletionProtectionEnabled"] = value;
+            assert!(validate_dynamodb_table_properties("Table", &props).is_ok());
+        }
+        for value in [Value::Null, json!("true"), json!(1), json!([])] {
+            props["DeletionProtectionEnabled"] = value;
+            assert!(validate_dynamodb_table_properties("Table", &props).is_err());
+        }
+    }
+
+    #[test]
+    fn dynamodb_sse_maps_customer_key_selectors_and_rejects_invalid_fields() {
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-dynamodb-table-ssespecification.html
+        for key in [
+            "12345678-1234-1234-1234-123456789012",
+            "arn:aws:kms:us-east-1:000000000000:key/example",
+            "alias/table-key",
+            "arn:aws:kms:us-east-1:000000000000:alias/table-key",
+        ] {
+            assert_eq!(
+                dynamodb_sse_specification(
+                    "Table",
+                    &json!({"SSEEnabled":true,"SSEType":"KMS","KMSMasterKeyId":key})
+                )
+                .unwrap(),
+                json!({"Enabled":true,"SSEType":"KMS","KMSMasterKeyId":key})
+            );
+        }
+        for invalid in [json!(null), json!(""), json!(123), json!([])] {
+            assert!(dynamodb_sse_specification(
+                "Table",
+                &json!({"SSEEnabled":true,"KMSMasterKeyId":invalid})
+            )
+            .is_err());
+        }
+        assert!(
+            dynamodb_sse_specification("Table", &json!({"SSEEnabled":true,"Unknown":true}))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamodb_sse_create_and_update_use_native_requests_without_replacing_table() {
+        struct Recorder(Mutex<Vec<(String, Value)>>);
+        #[async_trait]
+        impl NativeHandler for Recorder {
+            async fn handle(&self, request: ServiceRequest) -> axum::response::Response {
+                let operation = request.headers["x-amz-target"].to_str().unwrap().to_owned();
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                self.0.lock().unwrap().push((operation.clone(), body));
+                let response = match operation.as_str() {
+                    "DynamoDB_20120810.CreateTable" | "DynamoDB_20120810.UpdateTable" => json!({}),
+                    "DynamoDB_20120810.DescribeTable" => {
+                        json!({"Table":{"TableName":"encrypted","TableArn":"arn:aws:dynamodb:us-east-1:000000000000:table/encrypted"}})
+                    }
+                    _ => panic!("unexpected operation {operation}"),
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(Body::from(response.to_string()))
+                    .unwrap()
+            }
+        }
+        let registry = Arc::new(ServiceRegistry::new());
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        registry.register_native(
+            ServiceName::new("dynamodb"),
+            ServiceMetadata::new(AwsProtocol::Json10, Some("DynamoDB_20120810")),
+            recorder.clone(),
+        );
+        let p = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "000000000000".into(),
+        );
+        let mut props = json!({"TableName":"encrypted","BillingMode":"PAY_PER_REQUEST","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"SSESpecification":{"SSEEnabled":true,"SSEType":"KMS","KMSMasterKeyId":"alias/table-key"}});
+        let current = p.dynamodb_table("Table", "stack", &props).await.unwrap();
+        assert_eq!(current.ref_value, "encrypted");
+        assert_eq!(
+            recorder.0.lock().unwrap()[0].1["SSESpecification"],
+            json!({"Enabled":true,"SSEType":"KMS","KMSMasterKeyId":"alias/table-key"})
+        );
+        let previous = props.clone();
+        props["SSESpecification"]["KMSMasterKeyId"] =
+            json!("arn:aws:kms:us-east-1:000000000000:key/example");
+        let updated = p
+            .update_dynamodb_table("Table", &current, &previous, &props)
+            .await
+            .unwrap();
+        assert_eq!(updated.ref_value, current.ref_value);
+        let calls = recorder.0.lock().unwrap().clone();
+        let updates: Vec<_> = calls
+            .iter()
+            .filter(|(op, _)| op == "DynamoDB_20120810.UpdateTable")
+            .collect();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].1["SSESpecification"]["KMSMasterKeyId"],
+            props["SSESpecification"]["KMSMasterKeyId"]
+        );
+        let before = calls.len();
+        let mut invalid = props.clone();
+        invalid["SSESpecification"]["KMSMasterKeyId"] = json!(false);
+        assert!(p
+            .update_dynamodb_table("Table", &current, &props, &invalid)
+            .await
+            .is_err());
+        assert_eq!(recorder.0.lock().unwrap().len(), before);
+        let previous = props.clone();
+        props.as_object_mut().unwrap().remove("SSESpecification");
+        p.update_dynamodb_table("Table", &current, &previous, &props)
+            .await
+            .unwrap();
+        let calls = recorder.0.lock().unwrap();
+        let reset = calls
+            .iter()
+            .rev()
+            .find(|(op, _)| op == "DynamoDB_20120810.UpdateTable")
+            .unwrap();
+        assert_eq!(reset.1["SSESpecification"], json!({"Enabled":false}));
+        let mut global = previous;
+        global["Replicas"] = json!([{"Region":"us-east-1"}]);
+        assert!(p.global_table_properties("Global", &global).is_err());
+    }
 
     #[tokio::test]
     async fn permissive_operator_can_remove_eventbridge_queue_policy_but_not_explicit_deny() {
@@ -9472,6 +10662,129 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("403"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn sns_topic_subscription_property_subscribes_updates_and_compensates() {
+        use locallycloud_core::integration::InternalDispatcher;
+        use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_iam_sts::register(&registry);
+        locallycloud_sqs::register(&registry);
+        locallycloud_sns::register(&registry).unwrap();
+        registry.set_internal_dispatcher(Arc::new(InternalDispatcher::new_shared(
+            &registry,
+            ProxyConfig {
+                backend_url: "http://127.0.0.1:1".into(),
+                upstream_timeout: std::time::Duration::from_secs(1),
+            },
+            LegacyHealth::new(false),
+            "us-east-1".into(),
+            "000000000000".into(),
+        )));
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "000000000000".into(),
+        )
+        .with_caller_access_key(Some("test".into()));
+        let mut queues = Vec::new();
+        for name in ["first", "second"] {
+            let queue = provisioner
+                .provision(name, "topic-subs", "AWS::SQS::Queue", &json!({}))
+                .await
+                .unwrap();
+            queues.push(queue.attributes["Arn"].clone());
+        }
+        let endpoints = |topic: &str| {
+            let provisioner = &provisioner;
+            let topic = topic.to_owned();
+            async move {
+                let listed = provisioner
+                    .call_aws_json(
+                        "sns",
+                        "AmazonSimpleNotificationService.ListSubscriptionsByTopic",
+                        json!({"TopicArn": topic}),
+                        "Topic",
+                    )
+                    .await
+                    .unwrap();
+                let mut endpoints: Vec<String> = listed["Subscriptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["Endpoint"].as_str().unwrap().to_owned())
+                    .collect();
+                endpoints.sort();
+                endpoints
+            }
+        };
+        let first = json!({"TopicName": "subs", "Subscription": [
+            {"Protocol": "sqs", "Endpoint": queues[0]}
+        ]});
+        let topic = provisioner
+            .provision("Topic", "topic-subs", "AWS::SNS::Topic", &first)
+            .await
+            .unwrap();
+        assert_eq!(endpoints(&topic.ref_value).await, [queues[0].clone()]);
+
+        let second = json!({"TopicName": "subs", "Subscription": [
+            {"Protocol": "sqs", "Endpoint": queues[1]}
+        ]});
+        provisioner
+            .update(
+                "Topic",
+                "AWS::SNS::Topic",
+                &topic,
+                &first,
+                &second,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endpoints(&topic.ref_value).await, [queues[1].clone()]);
+
+        for invalid in [
+            json!({"TopicName": "bad", "Subscription": {"Protocol": "sqs"}}),
+            json!({"TopicName": "bad", "Subscription": [{"Protocol": "sqs"}]}),
+            json!({"TopicName": "bad", "Subscription": [{"Protocol": "sqs", "Endpoint": queues[0], "Extra": 1}]}),
+        ] {
+            assert!(provisioner
+                .provision("Bad", "topic-subs", "AWS::SNS::Topic", &invalid)
+                .await
+                .is_err());
+        }
+        let rejected = json!({"TopicName": "email", "Subscription": [
+            {"Protocol": "sqs", "Endpoint": queues[0]},
+            {"Protocol": "email", "Endpoint": "ops@example.invalid"}
+        ]});
+        assert!(provisioner
+            .provision("Email", "topic-subs", "AWS::SNS::Topic", &rejected)
+            .await
+            .is_err());
+        let topics = provisioner
+            .call_aws_json(
+                "sns",
+                "AmazonSimpleNotificationService.ListTopics",
+                json!({}),
+                "Topic",
+            )
+            .await
+            .unwrap();
+        let names: Vec<_> = topics["Topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|topic| {
+                topic["TopicArn"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit(':')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(names, ["subs"]);
     }
 
     #[tokio::test]
@@ -10387,7 +11700,7 @@ mod tests {
             "us-west-2".into(),
             "123456789012".into(),
         );
-        for (protocol, scheme) in [("HTTP", "https"), ("WEBSOCKET", "wss")] {
+        for (protocol, scheme) in [("HTTP", "http"), ("WEBSOCKET", "ws")] {
             let props = json!({"Name": "attributes", "ProtocolType": protocol,
                 "RouteSelectionExpression": if protocol == "HTTP" {
                     "$request.method $request.path"
@@ -10407,7 +11720,7 @@ mod tests {
             assert_eq!(
                 api.attributes["ApiEndpoint"],
                 format!(
-                    "{scheme}://{}.execute-api.us-west-2.amazonaws.com",
+                    "{scheme}://{}.execute-api.us-west-2.amazonaws.localhost:4566",
                     api.ref_value
                 )
             );
@@ -10586,6 +11899,54 @@ mod tests {
             "Replicas": [{"Region": "us-east-1"}, {"Region": "us-west-2"}]
         });
         assert!(provisioner.global_table_properties("Orders", &base).is_ok());
+        let mut with_recovery = base.clone();
+        with_recovery["Replicas"][1]["PointInTimeRecoverySpecification"] =
+            json!({"PointInTimeRecoveryEnabled":true});
+        assert!(provisioner
+            .global_table_properties("Orders", &with_recovery)
+            .is_ok());
+        let mut with_replica_key = with_recovery.clone();
+        with_replica_key["Replicas"][1]["SSESpecification"] =
+            json!({"KMSMasterKeyId":"alias/replica-key"});
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &with_recovery, &with_replica_key),
+            Err(CfnError::Unsupported(message)) if message.contains("Replicas[].SSESpecification")
+        ));
+        let mut with_replica_key = with_recovery.clone();
+        with_replica_key["Replicas"][1]["ReplicaSSESpecification"] =
+            json!({"KMSMasterKeyId":"alias/replica-key"});
+        assert!(matches!(
+            provisioner.global_table_properties("Orders", &with_replica_key),
+            Err(CfnError::Validation(message)) if message.contains("requires a KMS key for every replica")
+        ));
+        with_replica_key["Replicas"][0]["ReplicaSSESpecification"] =
+            json!({"KMSMasterKeyId":"alias/stack-key"});
+        with_replica_key["SSESpecification"] = json!({"SSEEnabled":true,"SSEType":"KMS"});
+        let (encrypted, _) = provisioner
+            .global_table_properties("Orders", &with_replica_key)
+            .unwrap();
+        assert_eq!(
+            encrypted["SSESpecification"]["KMSMasterKeyId"],
+            "alias/stack-key"
+        );
+        let mut regional = with_replica_key;
+        regional["Replicas"] = json!([{
+            "Region": "us-east-1",
+            "ReplicaSSESpecification": {"KMSMasterKeyId": "alias/regional-table"},
+            "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true}
+        }]);
+        regional["SSESpecification"] = json!({"SSEEnabled": false});
+        assert!(provisioner
+            .global_table_properties("Orders", &regional)
+            .is_err());
+        regional["SSESpecification"] = json!({"SSEEnabled": true, "SSEType": "KMS"});
+        let (table, _) = provisioner
+            .global_table_properties("Orders", &regional)
+            .unwrap();
+        assert_eq!(
+            dynamodb_sse_specification("Orders", &table["SSESpecification"]).unwrap(),
+            json!({"Enabled":true,"SSEType":"KMS","KMSMasterKeyId":"alias/regional-table"})
+        );
         let mut wrong_region = base.clone();
         wrong_region["Replicas"] = json!([{"Region": "us-west-2"}]);
         assert!(provisioner
@@ -10596,6 +11957,131 @@ mod tests {
         assert!(provisioner
             .global_table_properties("Orders", &unsupported)
             .is_err());
+    }
+
+    #[test]
+    fn global_table_stream_updates_are_independent_of_replica_changes() {
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-dynamodb-globaltable.html
+        let (provisioner, _, _registry) = recorder_provisioner(None);
+        let regional = json!({
+            "TableName": "orders",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "Replicas": [{"Region": "us-east-1"}]
+        });
+        let mut stream = regional.clone();
+        stream["StreamSpecification"] = json!({"StreamViewType":"NEW_AND_OLD_IMAGES"});
+        let mut replicated = stream.clone();
+        replicated["Replicas"] = json!([{"Region":"us-east-1"},{"Region":"us-west-2"}]);
+
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &regional, &stream),
+            Ok(GlobalTableChange::Stream(request))
+                if request == json!({"StreamEnabled":true,"StreamViewType":"NEW_AND_OLD_IMAGES"})
+        ));
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &stream, &regional),
+            Ok(GlobalTableChange::Stream(request)) if request == json!({"StreamEnabled":false})
+        ));
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &stream, &replicated),
+            Ok(GlobalTableChange::AddReplica(region)) if region == "us-west-2"
+        ));
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &replicated, &stream),
+            Ok(GlobalTableChange::RemoveReplica(region)) if region == "us-west-2"
+        ));
+        let mut changed_view = replicated.clone();
+        changed_view["StreamSpecification"]["StreamViewType"] = json!("NEW_IMAGE");
+        for (previous, next) in [
+            (&regional, &replicated),
+            (&replicated, &regional),
+            (&replicated, &changed_view),
+            (&changed_view, &replicated),
+        ] {
+            assert!(matches!(
+                provisioner.global_table_change("Orders", previous, next),
+                Err(CfnError::Validation(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn global_table_ttl_create_and_updates_configure_every_native_replica() {
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-dynamodb-globaltable-timetolivespecification.html
+        let registry = ServiceRegistry::with_known_services();
+        locallycloud_dynamodb::register(&registry);
+        locallycloud_core::integration::InternalDispatcher::ensure_standalone(&registry);
+        let primary = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "123456789012".into(),
+        );
+        let secondary = Provisioner {
+            region: "us-west-2".into(),
+            ..primary.clone()
+        };
+        let enabled = json!({
+            "TableName": "orders",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "StreamSpecification": {"StreamViewType": "NEW_AND_OLD_IMAGES"},
+            "Replicas": [{"Region": "us-east-1"}, {"Region": "us-west-2"}],
+            "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "expires_at"},
+        });
+        let current = primary
+            .dynamodb_global_table("Orders", "stack", &enabled)
+            .await
+            .unwrap();
+        let mut renamed = enabled.clone();
+        renamed["TimeToLiveSpecification"]["AttributeName"] = json!("expires_next");
+        let replacement = Replacement::Update(ResourcePolicy::Delete);
+        assert!(primary
+            .update_dynamodb_global_table("Orders", &current, &enabled, &renamed, replacement)
+            .await
+            .is_err());
+        let mut disabled = enabled.clone();
+        disabled
+            .as_object_mut()
+            .unwrap()
+            .remove("TimeToLiveSpecification");
+        for (previous, next, expected) in [
+            (
+                &enabled,
+                &enabled,
+                json!({"TimeToLiveStatus":"ENABLED","AttributeName":"expires_at"}),
+            ),
+            (&enabled, &disabled, json!({"TimeToLiveStatus":"DISABLED"})),
+            (
+                &disabled,
+                &renamed,
+                json!({"TimeToLiveStatus":"ENABLED","AttributeName":"expires_next"}),
+            ),
+        ] {
+            let updated = primary
+                .update_dynamodb_global_table("Orders", &current, previous, next, replacement)
+                .await
+                .unwrap();
+            assert_eq!(updated.ref_value, current.ref_value);
+            for provisioner in [&primary, &secondary] {
+                let description = provisioner
+                    .call_aws_json(
+                        "dynamodb",
+                        "DynamoDB_20120810.DescribeTimeToLive",
+                        json!({"TableName": current.ref_value}),
+                        "Orders",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(description["TimeToLiveDescription"], expected);
+            }
+        }
+        let mut invalid = enabled;
+        invalid["TimeToLiveSpecification"]["AttributeName"] =
+            json!("x".repeat(TTL_ATTRIBUTE_NAME_MAX_BYTES + 1));
+        assert!(primary.global_table_properties("Orders", &invalid).is_err());
     }
 
     #[test]

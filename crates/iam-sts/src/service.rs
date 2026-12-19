@@ -6,6 +6,10 @@ mod endpoint_policy_tests;
 mod iam_authorization;
 #[cfg(test)]
 mod iam_authorization_tests;
+#[cfg(test)]
+mod service_control_tests;
+#[cfg(test)]
+mod service_linked_tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,10 +19,12 @@ use axum::body::Body;
 use axum::response::Response;
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+use locallycloud_core::integration::amplifygen3;
 use locallycloud_core::integration::authorization::{
-    AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, ResourcePolicyDecision,
-    ResourcePolicyError, ResourcePolicyEvaluationRequest, S3PutPresignRequest,
-    ServiceRoleAuthorizationRequest, ServiceRoleCredentials, SigningCredentials,
+    AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, Denial, DenialReason,
+    Refusal, ResourcePolicyDecision, ResourcePolicyError, ResourcePolicyEvaluationRequest,
+    S3PutPresignRequest, ServiceRoleAuthorizationRequest, ServiceRoleCredentials,
+    SigningCredentials,
 };
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
@@ -33,6 +39,7 @@ use crate::policy::service_trust_allows;
 use crate::query::{response_envelope, QueryRequest, IAM_XMLNS, STS_XMLNS};
 use crate::store::{AccountRoot, IamStore};
 use crate::sts::{self, SessionStore};
+#[cfg(test)]
 use crate::transaction::ResourceScope;
 use crate::{
     arn::build_iam_arn,
@@ -74,15 +81,51 @@ fn pass_role_context(request: &ServiceRoleAuthorizationRequest) -> BTreeMap<Stri
     context
 }
 
+fn execution_role_context(
+    request: &ServiceRoleAuthorizationRequest,
+) -> Result<BTreeMap<String, Vec<String>>, AuthorizationError> {
+    let region = request
+        .execution_region
+        .as_deref()
+        .filter(|region| {
+            !region.is_empty()
+                && region
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+        .ok_or(AuthorizationError::InvalidRequest)?;
+    Ok(BTreeMap::from([(
+        "aws:requestedregion".into(),
+        vec![region.into()],
+    )]))
+}
+
 impl IamStsState {
     #[cfg(test)]
     fn new(store: Arc<IamStore>, sessions: Arc<SessionStore>) -> Self {
         Self::with_mode(store, sessions, EnforcementMode::default())
     }
 
+    #[cfg(test)]
     fn with_mode(store: Arc<IamStore>, sessions: Arc<SessionStore>, mode: EnforcementMode) -> Self {
         let enforcement = EnforcementFilter::new(store.clone(), sessions.clone());
         IamStsState {
+            store,
+            sessions,
+            enforcement,
+            mode,
+        }
+    }
+
+    fn with_registry(
+        store: Arc<IamStore>,
+        sessions: Arc<SessionStore>,
+        mode: EnforcementMode,
+        registry: &Arc<ServiceRegistry>,
+    ) -> Self {
+        let enforcement =
+            EnforcementFilter::with_registry(store.clone(), sessions.clone(), registry);
+        Self {
             store,
             sessions,
             enforcement,
@@ -137,16 +180,37 @@ impl IamStsState {
                 "scheduler.amazonaws.com" => ("scheduler", "schedule-group/"),
                 "apigateway.amazonaws.com" => ("execute-api", ""),
                 "cloudformation.amazonaws.com" => ("cloudformation", "stack/"),
+                "logs.amazonaws.com"
+                    if parts
+                        .get(5)
+                        .is_some_and(|resource| resource.starts_with("destination:")) =>
+                {
+                    ("logs", "destination:")
+                }
+                "logs.amazonaws.com" => ("logs", "log-group:"),
+                "s3.amazonaws.com" => ("s3", ""),
+                amplifygen3::SERVICE_PRINCIPAL => (amplifygen3::SERVICE, amplifygen3::APP_PREFIX),
                 _ => return Err(AuthorizationError::InvalidRequest),
             };
             if parts.len() != 6
                 || parts[0] != "arn"
                 || parts[1] != "aws"
                 || parts[2] != expected_service
-                || parts[4] != account
-                || parts[3].is_empty()
+                || (expected_service != "s3" && (parts[4] != account || parts[3].is_empty()))
+                || (expected_service == "s3"
+                    && (!parts[4].is_empty()
+                        || !parts[3].is_empty()
+                        || parts[5].len() < 3
+                        || parts[5].len() > 63
+                        || !parts[5].bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || matches!(byte, b'.' | b'-')
+                        })))
                 || !parts[5].starts_with(resource_prefix)
                 || parts[5].len() == resource_prefix.len()
+                || (expected_service == amplifygen3::SERVICE
+                    && !amplifygen3::is_environment_resource(parts[5]))
                 || (expected_service == "execute-api"
                     && (parts[5].split('/').count() < 3 || parts[5].starts_with('/')))
             {
@@ -171,24 +235,20 @@ impl IamStsState {
         &self,
         request: &ServiceRequest,
         query: &QueryRequest,
-    ) -> Result<(), IamStsError> {
+    ) -> Result<sts::AssumeRoleContext, IamStsError> {
         use crate::policy::{evaluate, Decision, EvalRequest, PolicyDocument};
-        if self.mode == EnforcementMode::Permissive {
-            return Ok(());
-        }
-        if [
-            "Tags",
-            "TransitiveTagKeys",
-            "SourceIdentity",
-            "ProvidedContexts",
-        ]
-        .iter()
-        .any(|prefix| query.has_parameter_prefix(prefix))
-        {
-            return Err(IamStsError::ValidationError(
-                "Session tags, source identity and trusted context assertions are not supported"
-                    .into(),
+        if query.has_parameter_prefix("ProvidedContexts") {
+            return Err(crate::workload_identity::unsupported(
+                "AssumeRole.ProvidedContexts",
             ));
+        }
+        let inherited = access_key_id_from_auth(request)
+            .and_then(|key| self.sessions.resolve(&key))
+            .filter(|session| session.account == request.account_id);
+        let prepared = sts::AssumeRoleContext::prepare(&self.store, query, inherited.as_ref())?;
+        let attributes = &prepared.attributes.session;
+        if self.mode == EnforcementMode::Permissive {
+            return Ok(prepared);
         }
         let denied =
             || IamStsError::AccessDenied("The caller is not trusted to assume this role".into());
@@ -207,7 +267,8 @@ impl IamStsState {
         {
             return Err(denied());
         }
-        let role = sts::resolve_role(&self.store, &request.account_id, query.require("RoleArn")?)?;
+        let role = &prepared.role;
+        let target_account = &prepared.target_account;
         let caller = self.enforcement.resolve_caller(&request.account_id, key)?;
         let principal = caller
             .attribute("aws:principalarn")
@@ -246,57 +307,80 @@ impl IamStsState {
             context.insert("sts:externalid".into(), vec![external_id.into()]);
         }
         caller.apply_attributes(&mut context);
-        let evaluation = EvalRequest {
-            action: "sts:AssumeRole".into(),
-            resource: role.arn,
-            context,
-        };
-        let mut trusted = false;
-        let mut direct = false;
-        for item in crate::resource_policy::parse_trust(&role.assume_role_policy_document)
-            .map_err(|_| denied())?
-        {
-            let Some(grant) = item.principal_match(&request.account_id, Some(&principal), None)
-            else {
-                continue;
+        context.extend(prepared.attributes.context.clone());
+        for (key, value) in &role.tags {
+            context.insert(
+                format!("aws:resourcetag/{}", key.to_ascii_lowercase()),
+                vec![value.clone()],
+            );
+        }
+        let trust = crate::resource_policy::parse_trust(&role.assume_role_policy_document)
+            .map_err(|_| denied())?;
+        for action in attributes.required_actions() {
+            let mut action_context = context.clone();
+            if action == "sts:SetSourceIdentity" {
+                action_context.retain(|key, _| {
+                    !key.starts_with("aws:requesttag/")
+                        && key != "aws:tagkeys"
+                        && key != "sts:transitivetagkeys"
+                });
+            }
+            let evaluation = EvalRequest {
+                action: action.into(),
+                resource: role.arn.clone(),
+                context: action_context,
             };
-            match evaluate(
-                &[PolicyDocument {
-                    statements: vec![item.statement],
-                }],
-                None,
-                None,
-                &evaluation,
-            ) {
-                Decision::ExplicitDeny => return Err(denied()),
-                Decision::Allowed => {
-                    trusted = true;
-                    direct |= grant;
+            if !caller.service_control_allows(&evaluation) {
+                return Err(denied());
+            }
+            let mut trusted = false;
+            let mut direct = false;
+            for item in &trust {
+                let Some(grant) = item.principal_match(&request.account_id, Some(&principal), None)
+                else {
+                    continue;
+                };
+                match evaluate(
+                    &[PolicyDocument {
+                        statements: vec![item.statement.clone()],
+                    }],
+                    None,
+                    None,
+                    &evaluation,
+                ) {
+                    Decision::ExplicitDeny => return Err(denied()),
+                    Decision::Allowed => {
+                        trusted = true;
+                        direct |= grant;
+                    }
+                    Decision::ImplicitDeny => {}
                 }
-                Decision::ImplicitDeny => {}
+            }
+            let decision = evaluate(
+                &caller.identity,
+                caller.boundary.as_deref(),
+                caller.session.as_deref(),
+                &evaluation,
+            );
+            if !trusted || decision == Decision::ExplicitDeny {
+                return Err(denied());
+            }
+            let limits_allow = caller.boundary.as_ref().is_none_or(|policies| {
+                evaluate(policies, None, None, &evaluation) == Decision::Allowed
+            }) && caller.session.as_ref().is_none_or(|policies| {
+                evaluate(policies, None, None, &evaluation) == Decision::Allowed
+            });
+            let source_identity_chaining = action == "sts:SetSourceIdentity" && prepared.chained;
+            if decision != Decision::Allowed
+                && !(request.account_id == *target_account
+                    && !source_identity_chaining
+                    && direct
+                    && (principal.contains(":user/") || limits_allow))
+            {
+                return Err(denied());
             }
         }
-        let decision = evaluate(
-            &caller.identity,
-            caller.boundary.as_deref(),
-            caller.session.as_deref(),
-            &evaluation,
-        );
-        if !trusted || decision == Decision::ExplicitDeny {
-            return Err(denied());
-        }
-        let limits_allow = caller.boundary.as_ref().is_none_or(|policies| {
-            evaluate(policies, None, None, &evaluation) == Decision::Allowed
-        }) && caller.session.as_ref().is_none_or(|policies| {
-            evaluate(policies, None, None, &evaluation) == Decision::Allowed
-        });
-        if decision == Decision::Allowed
-            || (direct && (principal.contains(":user/") || limits_allow))
-        {
-            Ok(())
-        } else {
-            Err(denied())
-        }
+        Ok(prepared)
     }
 
     /// Resolve the caller identity from the request and apply strict-mode enforcement.
@@ -432,6 +516,76 @@ impl IamStsState {
 }
 
 impl AuthorizationEvaluator for IamStsState {
+    fn ensure_service_linked_role(
+        &self,
+        mut caller: AuthorizationRequest,
+        service_principal: &str,
+    ) -> Result<(), AuthorizationError> {
+        use crate::service_linked::LinkedService;
+        let service = LinkedService::parse(service_principal)
+            .map_err(|_| AuthorizationError::InvalidRequest)?;
+        let account = caller.request_identity.account_id.clone();
+        if account.len() != locallycloud_core::integration::arn::AWS_ACCOUNT_ID_DIGITS
+            || !account.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(AuthorizationError::InvalidRequest);
+        }
+        caller.source_service = "iam".into();
+        caller.action = "iam:CreateServiceLinkedRole".into();
+        caller.resource = service.arn(&account);
+        caller.context.insert(
+            "iam:awsservicename".into(),
+            vec![service.principal().into()],
+        );
+        self.store
+            .transact_resources_with_scope(
+                |_| service.resource_scope(&account),
+                |staged| {
+                    if let Some(role) = staged.get_role(&account, service.role_name()) {
+                        return if service.valid_role(&role, &account) {
+                            Ok(())
+                        } else {
+                            Err(IamStsError::AccessDenied(
+                                "The service-linked role is not valid for its service".into(),
+                            ))
+                        };
+                    }
+                    // The committed authorization store is read under its mutation gate.
+                    self.authorize(caller.clone()).map_err(|_| {
+                        IamStsError::AccessDenied(
+                            "Not authorized to create the service-linked role".into(),
+                        )
+                    })?;
+                    service.create(staged, &account, None).map(|_| ())
+                },
+            )
+            .map_err(|error| match error {
+                IamStsError::AccessDenied(_) => AuthorizationError::Denied,
+                _ => AuthorizationError::Unavailable,
+            })
+    }
+
+    fn service_linked_role_exists(
+        &self,
+        account: &str,
+        service: &str,
+    ) -> Result<bool, AuthorizationError> {
+        if account.len() != locallycloud_core::integration::arn::AWS_ACCOUNT_ID_DIGITS
+            || !account.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(AuthorizationError::InvalidRequest);
+        }
+        let service = crate::service_linked::LinkedService::parse(service)
+            .map_err(|_| AuthorizationError::InvalidRequest)?;
+        let Some(role) = self.store.get_role(account, service.role_name()) else {
+            return Ok(false);
+        };
+        if !service.valid_role(&role, account) {
+            return Err(AuthorizationError::Denied);
+        }
+        Ok(true)
+    }
+
     fn presign_s3_put(&self, request: S3PutPresignRequest) -> Result<String, AuthorizationError> {
         if self.credential_account(&request.access_key)?.as_deref() != Some(&request.account) {
             return Err(AuthorizationError::Denied);
@@ -472,6 +626,10 @@ impl AuthorizationEvaluator for IamStsState {
 
     fn is_account_root(&self, identity: &RequestIdentity) -> Result<bool, AuthorizationError> {
         Ok(self.root_caller(identity))
+    }
+
+    fn validate_service_control_policy(&self, document: &str) -> Result<(), ResourcePolicyError> {
+        crate::service_control::parse(document).map(|_| ())
     }
 
     fn validate_resource_policy(&self, document: &str) -> Result<(), ResourcePolicyError> {
@@ -584,14 +742,24 @@ impl AuthorizationEvaluator for IamStsState {
 
     fn authorize_resource_policy(
         &self,
-        mut request: AuthorizationRequest,
+        request: AuthorizationRequest,
         document: Option<&str>,
         owner_account: &str,
     ) -> Result<(), AuthorizationError> {
-        use crate::policy::{evaluate, Decision, EvalRequest, PolicyDocument};
+        self.authorize_resource_policy_explained(request, document, owner_account)
+            .map_err(|refusal| refusal.error)
+    }
+
+    fn authorize_resource_policy_explained(
+        &self,
+        mut request: AuthorizationRequest,
+        document: Option<&str>,
+        owner_account: &str,
+    ) -> Result<(), Refusal> {
+        use crate::policy::{denial_reason, evaluate, Decision, EvalRequest, PolicyDocument};
         use locallycloud_core::integration::identity::CallerIdentity;
         if request.action.is_empty() || request.resource.is_empty() || owner_account.is_empty() {
-            return Err(AuthorizationError::InvalidRequest);
+            return Err(AuthorizationError::InvalidRequest.into());
         }
         crate::enforcement::strip_principal_attributes(&mut request.context);
         let account = request.request_identity.account_id.clone();
@@ -619,7 +787,7 @@ impl AuthorizationEvaluator for IamStsState {
                 None,
                 "AWSService",
             ),
-            Some(CallerIdentity::Default) => return Err(AuthorizationError::Denied),
+            Some(CallerIdentity::Default) => return Err(AuthorizationError::Denied.into()),
             None => match request.request_identity.access_key_id.as_deref() {
                 Some(key) => {
                     // The current session engine has no inherited user context for these
@@ -630,7 +798,7 @@ impl AuthorizationEvaluator for IamStsState {
                             .resolve(key)
                             .is_some_and(|session| session.role_arn.is_none())
                     {
-                        return Err(AuthorizationError::Denied);
+                        return Err(AuthorizationError::Denied.into());
                     }
                     let caller = self
                         .enforcement
@@ -672,11 +840,35 @@ impl AuthorizationEvaluator for IamStsState {
         } else {
             crate::enforcement::apply_time_attributes(&mut request.context);
         }
+        // AWS explains only same-account denials of a signed, non-delegated caller.
+        let display_arn = request
+            .request_identity
+            .access_key_id
+            .as_deref()
+            .filter(|_| {
+                arn.is_some() && account == owner_account && request.delegated_identity.is_none()
+            })
+            .and_then(|key| self.enforcement.caller_display_arn(&account, key));
         let evaluation = EvalRequest {
             action: request.action,
             resource: request.resource,
             context: request.context,
         };
+        let refuse = |reason| match &display_arn {
+            Some(principal_arn) => Refusal::denied(Denial {
+                principal_arn: principal_arn.clone(),
+                action: evaluation.action.clone(),
+                resource: evaluation.resource.clone(),
+                reason,
+            }),
+            None => AuthorizationError::Denied.into(),
+        };
+        if caller
+            .as_ref()
+            .is_some_and(|caller| !caller.service_control_allows(&evaluation))
+        {
+            return Err(AuthorizationError::Denied.into());
+        }
         let mut resource_allow = false;
         let mut direct_allow = false;
         let mut principal_arn_session_allow = false;
@@ -698,7 +890,9 @@ impl AuthorizationEvaluator for IamStsState {
                     None,
                     &evaluation,
                 ) {
-                    Decision::ExplicitDeny => return Err(AuthorizationError::Denied),
+                    Decision::ExplicitDeny => {
+                        return Err(refuse(DenialReason::ResourceExplicitDeny))
+                    }
                     Decision::Allowed => {
                         resource_allow = true;
                         direct_allow |= direct;
@@ -708,6 +902,14 @@ impl AuthorizationEvaluator for IamStsState {
                 }
             }
         }
+        let identity_reason = caller.as_ref().and_then(|caller| {
+            denial_reason(
+                &caller.identity,
+                caller.boundary.as_deref(),
+                caller.session.as_deref(),
+                &evaluation,
+            )
+        });
         let (identity_allow, limits_allow) = match caller {
             Some(caller) => {
                 let decision = evaluate(
@@ -717,7 +919,9 @@ impl AuthorizationEvaluator for IamStsState {
                     &evaluation,
                 );
                 if decision == Decision::ExplicitDeny {
-                    return Err(AuthorizationError::Denied);
+                    return Err(refuse(
+                        identity_reason.unwrap_or(DenialReason::IdentityExplicitDeny),
+                    ));
                 }
                 let limits_allow = caller.boundary.as_ref().is_none_or(|policies| {
                     evaluate(policies, None, None, &evaluation) == Decision::Allowed
@@ -741,7 +945,9 @@ impl AuthorizationEvaluator for IamStsState {
         if allowed {
             Ok(())
         } else {
-            Err(AuthorizationError::Denied)
+            Err(refuse(
+                identity_reason.unwrap_or(DenialReason::NoIdentityAllow),
+            ))
         }
     }
 
@@ -752,6 +958,7 @@ impl AuthorizationEvaluator for IamStsState {
         service_principal: &str,
     ) -> Result<ServiceRoleCredentials, AuthorizationError> {
         self.validate_service_role(&ServiceRoleAuthorizationRequest {
+            execution_region: None,
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: None,
@@ -818,32 +1025,34 @@ impl AuthorizationEvaluator for IamStsState {
     }
 
     fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError> {
+        self.authorize_explained(request)
+            .map_err(|refusal| refusal.error)
+    }
+
+    fn authorize_explained(&self, request: AuthorizationRequest) -> Result<(), Refusal> {
         if request.source_service.is_empty()
             || request.action.is_empty()
             || request.resource.is_empty()
             || request.request_identity.account_id.is_empty()
         {
-            return Err(AuthorizationError::InvalidRequest);
+            return Err(AuthorizationError::InvalidRequest.into());
         }
         if self.mode == EnforcementMode::Strict && request.delegated_identity.is_some() {
             return if self.identity_policy_allows(request) {
                 Ok(())
             } else {
-                Err(AuthorizationError::Denied)
+                Err(AuthorizationError::Denied.into())
             };
         }
         self.enforcement
-            .check_with_context(
+            .check_explained(
                 self.mode,
                 &request.request_identity,
                 &request.action,
                 &request.resource,
                 &request.context,
             )
-            .map_err(|error| match error {
-                IamStsError::AccessDenied(_) => AuthorizationError::Denied,
-                _ => AuthorizationError::Internal,
-            })
+            .map_err(Refusal::from)
     }
 
     fn authorize_service_role(
@@ -862,12 +1071,14 @@ impl AuthorizationEvaluator for IamStsState {
             resource: request.role_arn.clone(),
             context: pass_role_context(&request),
         })?;
+        let context = execution_role_context(&request)?;
         self.enforcement
-            .check_role(
+            .check_role_with_context(
                 &request.caller.account_id,
                 &request.role_arn,
                 &request.action,
                 &request.resource,
+                &context,
             )
             .map_err(|_| AuthorizationError::Denied)
     }
@@ -905,12 +1116,14 @@ impl AuthorizationEvaluator for IamStsState {
         if self.mode != EnforcementMode::Strict {
             return Ok(());
         }
+        let context = execution_role_context(&request)?;
         self.enforcement
-            .check_role(
+            .check_role_with_context(
                 &request.caller.account_id,
                 &request.role_arn,
                 &request.action,
                 &request.resource,
+                &context,
             )
             .map_err(|_| AuthorizationError::Denied)
     }
@@ -980,6 +1193,47 @@ impl AuthorizationEvaluator for IamStsState {
             .store
             .user_for_key(&identity.account_id, access_key_id)
             .map(|user| user.arn))
+    }
+
+    fn iam_principal_id(&self, principal: &str) -> Option<String> {
+        let arn = locallycloud_core::integration::arn::Arn::parse(principal).ok()?;
+        if arn.partition != "aws"
+            || arn.service != "iam"
+            || !arn.region.is_empty()
+            || !arn.has_valid_account()
+        {
+            return None;
+        }
+        let (kind, path) = arn.resource.split_once('/')?;
+        let name = path.rsplit('/').next()?;
+        match kind {
+            "user" => self
+                .store
+                .get_user(&arn.account_id, name)
+                .filter(|user| user.arn == principal)
+                .map(|user| user.user_id),
+            "role" => self
+                .store
+                .get_role(&arn.account_id, name)
+                .filter(|role| role.arn == principal)
+                .map(|role| role.role_id),
+            _ => None,
+        }
+    }
+
+    fn explain_resource_policy_denial(&self, request: &AuthorizationRequest) -> Option<Denial> {
+        if request.delegated_identity.is_some() || request.action.is_empty() {
+            return None;
+        }
+        let key = request.request_identity.access_key_id.as_deref()?;
+        Some(Denial {
+            principal_arn: self
+                .enforcement
+                .caller_display_arn(&request.request_identity.account_id, key)?,
+            action: request.action.clone(),
+            resource: request.resource.clone(),
+            reason: DenialReason::NoResourceAllow,
+        })
     }
 
     fn identity_policy_denies(&self, request: AuthorizationRequest) -> bool {
@@ -1085,13 +1339,17 @@ impl NativeHandler for IamHandler {
             let state = self.state.clone();
             let authorization_request = request.clone();
             tokio::task::spawn_blocking(move || {
-                let scope = ResourceScope::for_operation(&account, &operation, &q);
                 let apply = |staged: &IamStore| {
                     // Evaluate the complete committed store while its mutation gate is held.
                     state.authorize_iam(&authorization_request, &operation, &q)?;
                     dispatch_iam_store(staged, &account, &operation, &q)
                 };
-                store.transact_resources(scope, apply)
+                store.transact_resources_with_scope(
+                    |committed| {
+                        crate::workload_identity::resources(committed, &account, &operation, &q)
+                    },
+                    apply,
+                )
             })
             .await
             .unwrap_or_else(|_| {
@@ -1132,22 +1390,32 @@ impl NativeHandler for StsHandler {
                 && (q.get("SerialNumber").is_some() || q.get("TokenCode").is_some()) => {
                 Err(IamStsError::AccessDenied("MFA assertions are not verified by this emulator".into()))
             }
-            "AssumeRole" => self.state.authorize_assume_role(&request, &q),
+            "AssumeRole" => self.state.authorize_assume_role(&request, &q).map(Some),
             "AssumeRoleWithWebIdentity" | "AssumeRoleWithSAML"
                 if self.state.mode == EnforcementMode::Strict =>
             {
                 Err(IamStsError::AccessDenied("Federated STS credentials require verified identity-provider assertions, which are not supported".into()))
             }
-            _ => self.state.enforce(&request, "sts", &action, "*"),
+            _ => self.state.enforce(&request, "sts", &action, "*").map(|()| None),
         };
-        if let Err(e) = authorization {
-            return e.into_response(&request.request_id, STS_XMLNS, Some(action.as_str()));
-        }
+        let prepared = match authorization {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return error.into_response(&request.request_id, STS_XMLNS, Some(action.as_str()))
+            }
+        };
         let state = self.state.clone();
         let account = request.account_id.clone();
         let operation = action.clone();
         let result = tokio::task::spawn_blocking(move || {
-            dispatch_sts(&state, &account, &operation, &q, caller_key.as_deref())
+            dispatch_sts(
+                &state,
+                &account,
+                &operation,
+                &q,
+                caller_key.as_deref(),
+                prepared,
+            )
         })
         .await
         .unwrap_or_else(|_| Err(crate::persistence::state_error("STS worker failed")));
@@ -1168,6 +1436,10 @@ fn dispatch_iam(state: &IamStsState, account: &str, action: &str, q: &QueryReque
 }
 
 fn dispatch_iam_store(store: &IamStore, account: &str, action: &str, q: &QueryRequest) -> OpResult {
+    if crate::workload_identity::is_operation(action) {
+        return crate::workload_identity::dispatch(store, account, action, q);
+    }
+
     match action {
         // Users
         "CreateUser" => iam::create_user(store, account, q),
@@ -1187,6 +1459,9 @@ fn dispatch_iam_store(store: &IamStore, account: &str, action: &str, q: &QueryRe
         "ListGroupsForUser" => iam::list_groups_for_user(store, account, q),
         "DeleteGroup" => iam::delete_group(store, account, q),
         // Roles
+        "CreateServiceLinkedRole" => {
+            crate::workload_identity::create_service_linked_role(store, account, q)
+        }
         "CreateRole" => iam::create_role(store, account, q),
         "GetRole" => iam::get_role(store, account, q),
         "ListRoles" => iam::list_roles(store, account, q),
@@ -1281,18 +1556,16 @@ fn dispatch_sts(
     action: &str,
     q: &QueryRequest,
     caller_key: Option<&str>,
+    prepared: Option<sts::AssumeRoleContext>,
 ) -> OpResult {
     let store = &state.store;
     let sessions = &state.sessions;
     match action {
-        "AssumeRole" => sts::assume_role_for_caller(
-            store,
+        "AssumeRole" => sts::issue_assumed_role(
             sessions,
-            account,
-            q,
-            caller_key
-                .and_then(|key| sessions.resolve(key))
-                .is_some_and(|session| session.role_arn.is_some()),
+            prepared.ok_or_else(|| {
+                IamStsError::InternalFailure("AssumeRole authorization context is missing".into())
+            })?,
         ),
         "AssumeRoleWithWebIdentity" => {
             sts::assume_role_with_web_identity(store, sessions, account, q)
@@ -1356,6 +1629,11 @@ fn dispatch_sts(
             sts::get_federation_token(sessions, account, q, root_issuer)
         }
         "DecodeAuthorizationMessage" => sts::decode_authorization_message(q),
+        "IssueWorkloadIdentityContext" | "GetWebIdentityToken" | "GetCertificate" => {
+            Err(crate::workload_identity::unsupported(
+                "STS workload identity issuance requires verified native platform attestation",
+            ))
+        }
         other => Err(IamStsError::InvalidAction(format!(
             "unsupported STS action {other}"
         ))),
@@ -1418,18 +1696,9 @@ fn seed_durable_bootstrap(store: &IamStore, account: &str, credentials: Bootstra
     }
 }
 
-/// Register IAM and STS for the configured account. Validate bootstrap before publishing
-/// either service, so strict mode never starts with an unreachable control plane.
-pub fn register_with_account(
-    registry: &ServiceRegistry,
-    account: &str,
-) -> Result<(), BootstrapError> {
-    register_with_account_and_config(registry, account, crate::config::IamConfig::from_env()?)
-}
-
 /// Register in-memory handlers with an explicitly resolved startup configuration.
 pub fn register_with_account_and_config(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     config: crate::config::IamConfig,
 ) -> Result<(), BootstrapError> {
@@ -1439,7 +1708,7 @@ pub fn register_with_account_and_config(
 
 /// Register without consulting the process environment for credentials.
 pub fn register_with_account_and_inputs(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     config: crate::config::IamConfig,
     credentials: IamCredentials,
@@ -1465,7 +1734,7 @@ pub enum RegistrationError {
 }
 
 pub fn register_with_state(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     db: Arc<locallycloud_state::StateDb>,
 ) -> Result<(), RegistrationError> {
@@ -1474,7 +1743,7 @@ pub fn register_with_state(
 
 /// Register with one validated mode used for bootstrap validation and both published handlers.
 pub fn register_with_state_and_config(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     db: Arc<locallycloud_state::StateDb>,
     config: crate::config::IamConfig,
@@ -1485,7 +1754,7 @@ pub fn register_with_state_and_config(
 
 /// Register durable handlers using the credentials resolved by the composition root.
 pub fn register_with_state_and_inputs(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     db: Arc<locallycloud_state::StateDb>,
     config: crate::config::IamConfig,
@@ -1517,10 +1786,12 @@ pub fn register_with_state_and_inputs(
 }
 
 /// Compatibility registration for standalone permissive tests.
-pub fn register(registry: &ServiceRegistry) {
+pub fn register(registry: &Arc<ServiceRegistry>) {
+    let defaults = locallycloud_core::config::LocallyCloudConfig::resolve(&|_| None)
+        .expect("core configuration defaults are valid");
     register_inner(
         registry,
-        "000000000000",
+        &defaults.account_id,
         None,
         None,
         EnforcementMode::Permissive,
@@ -1529,7 +1800,7 @@ pub fn register(registry: &ServiceRegistry) {
 }
 
 fn register_inner(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     account: &str,
     credentials: Option<BootstrapCredentials>,
     root: Option<AccountRoot>,
@@ -1552,18 +1823,18 @@ fn register_inner(
 /// Publish explicitly provisioned IAM/STS stores with an injected enforcement mode.
 /// This performs no environment lookup or bootstrap provisioning.
 pub fn register_with_store_and_mode(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     store: Arc<IamStore>,
     sessions: Arc<SessionStore>,
     mode: EnforcementMode,
 ) {
     publish_state(
         registry,
-        Arc::new(IamStsState::with_mode(store, sessions, mode)),
+        Arc::new(IamStsState::with_registry(store, sessions, mode, registry)),
     );
 }
 
-fn publish_state(registry: &ServiceRegistry, state: Arc<IamStsState>) {
+fn publish_state(registry: &Arc<ServiceRegistry>, state: Arc<IamStsState>) {
     let iam_handler: Arc<dyn NativeHandler> = Arc::new(IamHandler {
         state: state.clone(),
     });
@@ -1586,6 +1857,9 @@ fn publish_state(registry: &ServiceRegistry, state: Arc<IamStsState>) {
         "GetSessionToken",
         "GetFederationToken",
         "DecodeAuthorizationMessage",
+        "IssueWorkloadIdentityContext",
+        "GetWebIdentityToken",
+        "GetCertificate",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1698,6 +1972,7 @@ mod tests {
             x_amz_target: None,
             host: Some("localhost"),
             path: "/",
+            query: None,
             body: b"Action=GetCallerIdentity&Version=2011-06-15",
         };
         assert_eq!(
@@ -1802,6 +2077,7 @@ mod tests {
             "GetSessionToken",
             &QueryRequest::parse(b"Action=GetSessionToken"),
             Some(key),
+            None,
         )
         .unwrap();
         let temporary = issued_key(&result);
@@ -1826,7 +2102,8 @@ mod tests {
             "000000000000",
             "GetSessionToken",
             &QueryRequest::parse(b"Action=GetSessionToken"),
-            Some(temporary)
+            Some(temporary),
+            None,
         )
         .is_err());
     }
@@ -1840,6 +2117,7 @@ mod tests {
             "GetSessionToken",
             &QueryRequest::parse(b"DurationSeconds=129600"),
             root.access_key_id.as_deref(),
+            None,
         )
         .unwrap();
         let key = issued_key(&result);
@@ -1877,7 +2155,8 @@ mod tests {
             "000000000000",
             "GetSessionToken",
             &QueryRequest::parse(b""),
-            Some(key)
+            Some(key),
+            None,
         )
         .is_err());
         let legacy =
@@ -1910,6 +2189,7 @@ mod tests {
             "GetSessionToken",
             &QueryRequest::parse(b""),
             root.access_key_id.as_deref(),
+            None,
         )
         .unwrap();
         let key = issued_key(&issued);
@@ -2090,6 +2370,95 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cross_account_assume_requires_both_grants_and_issues_target_credentials() {
+        use crate::model::IamRole;
+        use serde_json::json;
+        let source = "111111111111";
+        let target = "222222222222";
+        let key = "AKIA1111111111110001";
+        let store = Arc::new(IamStore::new());
+        seed_bootstrap_user(
+            &store,
+            source,
+            BootstrapCredentials {
+                access_key_id: key.into(),
+                secret_access_key: "a".repeat(40),
+            },
+        );
+        store.update_user(source, "locallycloud-bootstrap", |user| {
+            user.inline_policies.clear()
+        });
+        let role_arn = format!("arn:aws:iam::{target}:role/Workload");
+        let trust = json!({"Statement":{"Effect":"Allow","Principal":{"AWS":format!("arn:aws:iam::{source}:user/locallycloud-bootstrap")},"Action":"sts:AssumeRole"}}).to_string();
+        store.create_role(
+            target,
+            IamRole {
+                role_name: "Workload".into(),
+                role_id: "AROATARGET".into(),
+                arn: role_arn.clone(),
+                path: "/".into(),
+                create_date: now_iso8601(),
+                assume_role_policy_document: trust.clone(),
+                description: None,
+                max_session_duration: 3600,
+                tags: BTreeMap::new(),
+                attached_policies: Vec::new(),
+                inline_policies: BTreeMap::new(),
+                permission_boundary: None,
+            },
+        );
+        let sessions = Arc::new(SessionStore::new());
+        let mut state = IamStsState::new(store.clone(), sessions.clone());
+        state.mode = EnforcementMode::Strict;
+        let mut request = request("Action=AssumeRole");
+        request.account_id = source.into();
+        request.headers.insert(
+            http::header::AUTHORIZATION,
+            format!("AWS4-HMAC-SHA256 Credential={key}/20261206/us-east-1/sts/aws4_request")
+                .parse()
+                .unwrap(),
+        );
+        let query = QueryRequest::parse(
+            format!("RoleArn={role_arn}&RoleSessionName=cross-account").as_bytes(),
+        );
+        assert!(state.authorize_assume_role(&request, &query).is_err());
+        store.update_user(source, "locallycloud-bootstrap", |user| {
+            user.inline_policies.insert("AssumeTarget".into(), json!({"Statement":{"Effect":"Allow","Action":"sts:AssumeRole","Resource":role_arn}}).to_string());
+        });
+        state.authorize_assume_role(&request, &query).unwrap();
+        let result = sts::assume_role(&store, &sessions, source, &query).unwrap();
+        let issued = result
+            .split("<AccessKeyId>")
+            .nth(1)
+            .unwrap()
+            .split("</AccessKeyId>")
+            .next()
+            .unwrap();
+        let session = sessions.resolve(issued).unwrap();
+        assert_eq!(session.account, target);
+        assert_eq!(
+            session.arn,
+            format!("arn:aws:sts::{target}:assumed-role/Workload/cross-account")
+        );
+        assert_eq!(session.role_arn.as_deref(), Some(role_arn.as_str()));
+        store.update_role(target, "Workload", |role| {
+            role.assume_role_policy_document = trust.replace("Allow", "Deny")
+        });
+        assert!(state.authorize_assume_role(&request, &query).is_err());
+        store.update_role(target, "Workload", |role| {
+            role.assume_role_policy_document = trust
+        });
+        store.update_user(source, "locallycloud-bootstrap", |user| {
+            user.inline_policies.insert(
+                "ExplicitDeny".into(),
+                json!({"Statement":{"Effect":"Deny","Action":"sts:AssumeRole","Resource":"*"}})
+                    .to_string(),
+            );
+        });
+        assert!(state.authorize_assume_role(&request, &query).is_err());
+    }
+
     fn iam_handler() -> IamHandler {
         let state = Arc::new(IamStsState::new(
             Arc::new(IamStore::new()),
@@ -2111,7 +2480,7 @@ mod tests {
     #[tokio::test]
     async fn injected_mode_is_the_mode_published_for_both_services() {
         for mode in [EnforcementMode::Strict, EnforcementMode::Permissive] {
-            let registry = ServiceRegistry::new();
+            let registry = Arc::new(ServiceRegistry::new());
             // Startup already validated the mode; publishing must never resolve environment again.
             register_inner(&registry, "000000000000", None, None, mode).unwrap();
             assert_eq!(
@@ -2154,6 +2523,7 @@ mod tests {
                     root_account: false,
                     role_arn: Some("arn:aws:iam::000000000000:role/team/worker".into()),
                     session_policy: None,
+                    attributes: Default::default(),
                     expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
                 },
             )
@@ -2214,6 +2584,7 @@ mod tests {
                     root_account: false,
                     role_arn: Some("arn:aws:iam::000000000000:role/worker".into()),
                     session_policy: None,
+                    attributes: Default::default(),
                     expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
                 },
             )
@@ -2273,6 +2644,7 @@ mod tests {
             root_account: false,
             role_arn: Some("arn:aws:iam::222222222222:role/worker".into()),
             session_policy: None,
+            attributes: Default::default(),
             expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
         };
         sessions.register("session-key", session.clone()).unwrap();
@@ -2460,6 +2832,134 @@ mod tests {
     }
 
     #[test]
+    fn same_account_denials_explain_the_deciding_policy_like_aws() {
+        use locallycloud_core::integration::authorization::{Denial, DenialReason};
+        let account = "000000000000";
+        let store = Arc::new(IamStore::new());
+        seed_bootstrap_user(
+            &store,
+            account,
+            BootstrapCredentials {
+                access_key_id: "explain-key".into(),
+                secret_access_key: "secret".into(),
+            },
+        );
+        store.update_user(account, "locallycloud-bootstrap", |user| {
+            user.inline_policies.clear()
+        });
+        let mut state = IamStsState::new(store.clone(), Arc::new(SessionStore::new()));
+        state.mode = EnforcementMode::Strict;
+        let user = format!("arn:aws:iam::{account}:user/locallycloud-bootstrap");
+        let table = format!("arn:aws:dynamodb:us-east-1:{account}:table/Orders");
+        let request = |action: &str, resource: &str| AuthorizationRequest {
+            request_identity: RequestIdentity {
+                account_id: account.into(),
+                access_key_id: Some("explain-key".into()),
+                arn: None,
+            },
+            delegated_identity: None,
+            source_service: "test".into(),
+            action: action.into(),
+            resource: resource.into(),
+            context: BTreeMap::new(),
+        };
+        let denial = |refusal: Refusal| *refusal.denial.expect("same-account denial is explained");
+
+        let implicit = denial(
+            state
+                .authorize_explained(request("dynamodb:GetItem", &table))
+                .unwrap_err(),
+        );
+        assert_eq!(
+            implicit,
+            Denial {
+                principal_arn: user.clone(),
+                action: "dynamodb:GetItem".into(),
+                resource: table.clone(),
+                reason: DenialReason::NoIdentityAllow,
+            }
+        );
+        assert_eq!(
+            implicit.message(),
+            format!("User: {user} is not authorized to perform: dynamodb:GetItem on resource: {table} because no identity-based policy allows the dynamodb:GetItem action")
+        );
+
+        let key = format!("arn:aws:kms:us-east-1:{account}:key/1234");
+        assert_eq!(
+            state
+                .explain_resource_policy_denial(&request("kms:Decrypt", &key))
+                .map(|denial| denial.message()),
+            Some(format!("User: {user} is not authorized to perform: kms:Decrypt on resource: {key} because no resource-based policy allows the kms:Decrypt action"))
+        );
+        let delegated = AuthorizationRequest {
+            delegated_identity: Some(
+                locallycloud_core::integration::identity::CallerIdentity::AssumedRole {
+                    role_arn: format!("arn:aws:iam::{account}:role/any"),
+                    session_name: "worker".into(),
+                },
+            ),
+            ..request("kms:Decrypt", &key)
+        };
+        assert_eq!(state.explain_resource_policy_denial(&delegated), None);
+
+        let object = "arn:aws:s3:::bucket/key";
+        let s3 = denial(
+            state
+                .authorize_resource_policy_explained(request("s3:GetObject", object), None, account)
+                .unwrap_err(),
+        );
+        assert_eq!(
+            s3.s3_message(),
+            format!("User: {user} is not authorized to perform: s3:GetObject on resource: \"{object}\" because no identity-based policy allows the s3:GetObject action")
+        );
+        let bucket_deny =
+            r#"{"Statement":{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":"*"}}"#;
+        assert_eq!(
+            denial(
+                state
+                    .authorize_resource_policy_explained(
+                        request("s3:GetObject", object),
+                        Some(bucket_deny),
+                        account
+                    )
+                    .unwrap_err()
+            )
+            .reason,
+            DenialReason::ResourceExplicitDeny
+        );
+        // Cross-account callers receive S3's generic message.
+        assert_eq!(
+            state
+                .authorize_resource_policy_explained(
+                    request("s3:GetObject", object),
+                    None,
+                    "111111111111"
+                )
+                .unwrap_err(),
+            Refusal::from(AuthorizationError::Denied)
+        );
+
+        store.update_user(account, "locallycloud-bootstrap", |user| {
+            user.inline_policies.insert(
+                "deny".into(),
+                r#"{"Statement":[{"Effect":"Allow","Action":"*","Resource":"*"},{"Effect":"Deny","Action":"dynamodb:DeleteTable","Resource":"*"}]}"#.into(),
+            );
+        });
+        let explicit = denial(
+            state
+                .authorize_explained(request("dynamodb:DeleteTable", &table))
+                .unwrap_err(),
+        );
+        assert_eq!(
+            explicit.message(),
+            format!("User: {user} is not authorized to perform: dynamodb:DeleteTable on resource: {table} with an explicit deny in an identity-based policy")
+        );
+        assert!(state
+            .authorize_explained(request("dynamodb:GetItem", &table))
+            .is_ok());
+    }
+
+    #[test]
     fn kms_identity_decisions_preserve_permissive_mode_without_faking_allow() {
         let mut state = IamStsState::new(Arc::new(IamStore::new()), Arc::new(SessionStore::new()));
         let request = AuthorizationRequest {
@@ -2503,6 +3003,7 @@ mod tests {
         let mut state = IamStsState::new(store, Arc::new(SessionStore::new()));
         state.mode = EnforcementMode::Strict;
         let mut request = ServiceRoleAuthorizationRequest {
+            execution_region: Some("us-east-1".into()),
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: Some(format!(
@@ -2561,6 +3062,7 @@ mod tests {
         let mut state = IamStsState::new(store.clone(), Arc::new(SessionStore::new()));
         state.mode = EnforcementMode::Strict;
         let request = ServiceRoleAuthorizationRequest {
+            execution_region: Some("us-east-1".into()),
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: None,
@@ -2635,6 +3137,7 @@ mod tests {
 
         assert_eq!(
             state.authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 action: "iam:PassRole".into(),
@@ -2645,6 +3148,7 @@ mod tests {
         );
         assert_eq!(
             state.authorize_service_role(ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 resource: format!("arn:aws:kinesis:us-east-1:{account}:stream/other"),
@@ -2684,6 +3188,7 @@ mod tests {
         assert_eq!(state.authorize_service_role(request.clone()), Ok(()));
         assert_eq!(
             state.authorize_service_role(ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 service_principal: "lambda.amazonaws.com".into(),
@@ -2696,6 +3201,7 @@ mod tests {
         });
         assert_eq!(
             state.authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 action: "iam:PassRole".into(),
@@ -2714,6 +3220,7 @@ mod tests {
         );
         let source_arn = format!("arn:aws:events:us-east-1:{account}:rule/Orders");
         let scoped = ServiceRoleAuthorizationRequest {
+            execution_region: Some("us-east-1".into()),
             delegated_caller: None,
             caller_context: Default::default(),
             source_arn: Some(source_arn.clone()),
@@ -2747,6 +3254,7 @@ mod tests {
         ] {
             assert_eq!(
                 state.authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some("us-east-1".into()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: source,
@@ -2761,6 +3269,7 @@ mod tests {
         ] {
             assert_eq!(
                 state.authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some("us-east-1".into()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: Some(source),
@@ -2792,6 +3301,7 @@ mod tests {
             assert_eq!(
                 state
                     .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                        execution_region: Some("us-east-1".into()),
                         delegated_caller: None,
                         caller_context: Default::default(),
                         source_arn: None,
@@ -2837,6 +3347,10 @@ mod tests {
                 "pipes",
                 format!("arn:aws:pipes:us-east-1:{account}:pipe/Orders"),
             ),
+            (
+                "amplifygen3",
+                format!("arn:aws:amplifygen3:us-east-1:{account}:app/site/environment/preview"),
+            ),
         ] {
             set_trust(
                 serde_json::json!({"Statement":{
@@ -2847,6 +3361,7 @@ mod tests {
                 .to_string(),
             );
             let call = ServiceRoleAuthorizationRequest {
+                execution_region: Some("us-east-1".into()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 source_arn: Some(source),
@@ -2856,6 +3371,7 @@ mod tests {
             assert_eq!(state.authorize_service_role_execution(call.clone()), Ok(()));
             assert_eq!(
                 state.authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some("us-east-1".into()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: None,
@@ -3075,7 +3591,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_action_uses_the_documented_error_in_each_service_namespace() {
-        let registry = ServiceRegistry::new();
+        let registry = Arc::new(ServiceRegistry::new());
         register(&registry);
         for (service, xmlns) in [("iam", IAM_XMLNS), ("sts", STS_XMLNS)] {
             let handler = registry.native_handler(&ServiceName::new(service)).unwrap();
@@ -3547,3 +4063,7 @@ mod anonymous_resource_policy_tests;
 #[cfg(test)]
 #[path = "transaction_tests.rs"]
 mod transaction_tests;
+
+#[cfg(test)]
+#[path = "session_attributes_tests.rs"]
+mod session_attributes_tests;

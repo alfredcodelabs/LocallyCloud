@@ -96,17 +96,6 @@ impl VtlEngine {
             })
     }
 
-    pub fn evaluate_selected(
-        &self,
-        templates: &BTreeMap<String, String>,
-        content_type: Option<&str>,
-        context: &VtlContext<'_>,
-    ) -> Result<Option<EvaluatedTemplate>, VtlError> {
-        self.select_template(templates, content_type)
-            .map(|template| self.evaluate(template, context))
-            .transpose()
-    }
-
     pub fn evaluate(
         &self,
         template: &str,

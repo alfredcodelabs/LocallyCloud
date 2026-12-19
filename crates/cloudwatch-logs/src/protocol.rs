@@ -525,6 +525,8 @@ pub struct SubscriptionFilterDescription {
     pub filter_pattern: String,
     pub destination_arn: String,
     pub distribution: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_arn: Option<String>,
     pub creation_time: i64,
 }
 

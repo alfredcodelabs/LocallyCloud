@@ -1,6 +1,7 @@
 # Task delivery and human review
 
-1. Read [.agents/rules/code.md](.agents/rules/code.md) before starting. Complete the requested
+1. Read the rules in [.agents/rules/](.agents/rules/) before starting: `code.md`,
+   `configuration.md` and `aws-fidelity.md`. Complete the requested
    change and run the relevant checks defined in `AGENTS.md`. Before delivery, review the diff
    against the code rules again (the `code-rules` slice of `whitebox-review` covers them).
    Report failed or unexecuted checks explicitly; do not present partial validation as complete.

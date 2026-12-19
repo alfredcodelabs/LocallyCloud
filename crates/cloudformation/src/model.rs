@@ -201,6 +201,8 @@ pub struct Stack {
     pub status: StackStatus,
     pub template_body: String,
     pub parameters: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) ssm_keys: BTreeMap<String, String>,
     pub resources: Vec<StackResource>,
     pub outputs: Vec<Output>,
     pub events: Vec<StackEvent>,
@@ -221,6 +223,8 @@ pub struct Stack {
 pub struct StableTemplate {
     pub template_body: String,
     pub parameters: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) ssm_keys: BTreeMap<String, String>,
 }
 
 impl Stack {

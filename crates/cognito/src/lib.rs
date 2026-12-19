@@ -20,20 +20,7 @@ const TARGET_PREFIX: &str = "AWSCognitoIdentityProviderService";
 
 /// Register only `cognito-idp` as Native; `cognito-identity` remains untouched.
 pub fn register(registry: &Arc<ServiceRegistry>) -> Arc<CognitoHandler> {
-    let handler = Arc::new(CognitoHandler::with_registry(Arc::downgrade(registry)));
-    registry.register_native(
-        ServiceName::new("cognito-idp"),
-        ServiceMetadata::new(AwsProtocol::Json11, Some(TARGET_PREFIX)),
-        handler.clone(),
-    );
-    handler
-}
-
-/// Configure opt-in local delivery; invalid directory settings fail startup.
-pub fn register_with_mailbox(
-    registry: &Arc<ServiceRegistry>,
-) -> Result<Arc<CognitoHandler>, String> {
-    register_with_config(registry, CognitoConfig::default())
+    register_with_config(registry, CognitoConfig::default()).expect("default Cognito configuration")
 }
 
 pub fn register_with_config(

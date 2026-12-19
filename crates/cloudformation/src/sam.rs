@@ -1,9 +1,11 @@
-//! Deliberately bounded AWS::Serverless transform for the native HTTP API path.
+//! Deliberately bounded AWS::Serverless transform for native HTTP API and SQS paths.
 
 use serde_json::{json, Map, Value};
 
 use crate::error::CfnError;
 
+#[path = "sam/authorizers.rs"]
+mod authorizers;
 #[path = "sam/policies.rs"]
 mod policies;
 
@@ -106,6 +108,48 @@ fn http_api_domain(
         )?;
     }
     Ok(())
+}
+
+fn sqs_event(
+    generated: &mut Map<String, Value>,
+    function: &str,
+    event_id: &str,
+    event: &Value,
+) -> Result<(), CfnError> {
+    let properties = event
+        .get("Properties")
+        .ok_or_else(|| unsupported(format!("{function}.{event_id} requires Properties")))?;
+    let properties = object(properties, "SQS event Properties")?;
+    only_keys(
+        properties,
+        &[
+            "Queue",
+            "BatchSize",
+            "Enabled",
+            "FunctionResponseTypes",
+            "MaximumBatchingWindowInSeconds",
+            "ProvisionedPollerConfig",
+            "ScalingConfig",
+        ],
+        "SQS event",
+    )?;
+    let queue = properties
+        .get("Queue")
+        .ok_or_else(|| unsupported(format!("{function}.{event_id} requires Queue")))?;
+    if !queue.is_string() && !queue.is_object() {
+        return Err(unsupported(
+            "SQS event Queue must be an ARN or an intrinsic function",
+        ));
+    }
+    let mut mapping = properties.clone();
+    mapping.remove("Queue");
+    mapping.insert("EventSourceArn".into(), queue.clone());
+    mapping.insert("FunctionName".into(), json!({"Ref":function}));
+    add_generated(
+        generated,
+        format!("{function}{event_id}"),
+        json!({"Type":"AWS::Lambda::EventSourceMapping","Properties":mapping}),
+    )
 }
 
 fn unsupported(message: impl Into<String>) -> CfnError {
@@ -381,6 +425,7 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
     let original = resources.clone();
     let mut generated = Map::new();
     let mut implicit_api = false;
+    let mut http_routes = std::collections::BTreeSet::new();
     for (id, declaration) in &original {
         let kind = declaration
             .get("Type")
@@ -424,7 +469,10 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
             }
             "AWS::Serverless::HttpApi" => {
                 let p = object(&props, id)?;
-                only_keys(p, &["Name", "StageName", "Domain"], id)?;
+                only_keys(p, &["Name", "StageName", "Domain", "Auth"], id)?;
+                if let Some(auth) = p.get("Auth") {
+                    authorizers::configure(&mut generated, id, auth)?;
+                }
                 let mut api = json!({"Body": api_body(p.get("Name").cloned().unwrap_or_else(|| json!({"Ref":"AWS::StackName"})))});
                 if let Some(paths) = resources
                     .get(id)
@@ -456,6 +504,10 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                     p,
                     &[
                         "CodeUri",
+                        "PackageType",
+                        "ImageUri",
+                        "ImageConfig",
+                        "Architectures",
                         "Handler",
                         "Runtime",
                         "Role",
@@ -476,6 +528,9 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                 for key in [
                     "Handler",
                     "Runtime",
+                    "Architectures",
+                    "PackageType",
+                    "ImageConfig",
                     "Role",
                     "Environment",
                     "VpcConfig",
@@ -504,8 +559,19 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                         managed_policies
                             .push(json!("arn:aws:iam::aws:policy/AWSXrayWriteOnlyAccess"));
                     }
-                    let (extra_managed, inline) =
+                    let (extra_managed, mut inline) =
                         policies::role_policies(&role_id, p.get("Policies"))?;
+                    if let Some(events) = p.get("Events") {
+                        for (event_id, event) in object(events, "Events")? {
+                            if event.get("Type").and_then(Value::as_str) == Some("SQS") {
+                                let queue =
+                                    event.pointer("/Properties/Queue").ok_or_else(|| {
+                                        unsupported(format!("{id}.{event_id} requires Queue"))
+                                    })?;
+                                inline.push(json!({"PolicyName":format!("{id}{event_id}SqsPolicy"),"PolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:ReceiveMessage","sqs:DeleteMessage","sqs:GetQueueAttributes"],"Resource":queue}]}}));
+                            }
+                        }
+                    }
                     for policy in extra_managed {
                         if !managed_policies.contains(&policy) {
                             managed_policies.push(policy);
@@ -521,10 +587,22 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                     }
                     add_generated(&mut generated, role_id, role)?;
                 }
-                let uri = p
-                    .get("CodeUri")
-                    .ok_or_else(|| unsupported(format!("{id} requires CodeUri")))?;
-                function.insert("Code".into(), code_uri(uri)?);
+                let package = crate::function_package::FunctionPackage::parse(&props)?;
+                let code = match package {
+                    crate::function_package::FunctionPackage::Zip => {
+                        let uri = p
+                            .get("CodeUri")
+                            .ok_or_else(|| unsupported(format!("{id} requires CodeUri")))?;
+                        code_uri(uri)?
+                    }
+                    crate::function_package::FunctionPackage::Image => {
+                        let uri = p
+                            .get("ImageUri")
+                            .ok_or_else(|| unsupported(format!("{id} requires ImageUri")))?;
+                        json!({"ImageUri": uri})
+                    }
+                };
+                function.insert("Code".into(), code);
                 let mut result = declaration.clone();
                 result["Type"] = json!("AWS::Lambda::Function");
                 result["Properties"] = Value::Object(function);
@@ -532,17 +610,24 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                 if let Some(events) = p.get("Events") {
                     for (event_id, event) in object(events, "Events")? {
                         only_keys(object(event, event_id)?, &["Type", "Properties"], event_id)?;
-                        if event.get("Type").and_then(Value::as_str) != Some("HttpApi") {
-                            return Err(unsupported(format!(
-                                "{id}.{event_id} only HttpApi events are supported"
-                            )));
+                        match event.get("Type").and_then(Value::as_str) {
+                            Some("SQS") => {
+                                sqs_event(&mut generated, id, event_id, event)?;
+                                continue;
+                            }
+                            Some("HttpApi") => {}
+                            _ => {
+                                return Err(unsupported(format!(
+                                    "{id}.{event_id} only HttpApi and SQS events are supported"
+                                )))
+                            }
                         }
                         let empty = json!({});
                         let ep = object(
                             event.get("Properties").unwrap_or(&empty),
                             "HttpApi event Properties",
                         )?;
-                        only_keys(ep, &["ApiId", "Path", "Method"], "HttpApi event")?;
+                        only_keys(ep, &["ApiId", "Path", "Method", "Auth"], "HttpApi event")?;
                         let api = if let Some(api_ref) = ep.get("ApiId") {
                             let reference = object(api_ref, "HttpApi event ApiId")?;
                             only_keys(reference, &["Ref"], "HttpApi event ApiId")?;
@@ -585,6 +670,10 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                                 ))
                             }
                         };
+                        if !http_routes.insert((api.to_string(), path.to_string(), method.clone()))
+                        {
+                            return Err(unsupported("duplicate HttpApi route"));
+                        }
                         let api_resource =
                             if api == "ServerlessHttpApi" {
                                 generated.entry(api).or_insert_with(|| json!({
@@ -629,7 +718,30 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                         } else {
                             method.to_ascii_lowercase()
                         };
-                        if methods.insert(method_key, operation).is_some() {
+                        if let Some(mut route) = authorizers::route(api, &original, ep)? {
+                            let integration = format!("{id}{event_id}Integration");
+                            add_generated(
+                                &mut generated,
+                                integration.clone(),
+                                json!({"Type":"AWS::ApiGatewayV2::Integration","Properties":{
+                                    "ApiId":{"Ref":api}, "IntegrationType":"AWS_PROXY", "IntegrationMethod":"POST", "PayloadFormatVersion":"2.0",
+                                    "IntegrationUri":operation["x-amazon-apigateway-integration"]["uri"]
+                                }}),
+                            )?;
+                            route["ApiId"] = json!({"Ref":api});
+                            route["RouteKey"] = json!(if path == "$default" {
+                                "$default".to_string()
+                            } else {
+                                format!("{method} {path}")
+                            });
+                            route["Target"] =
+                                json!({"Fn::Join":["",["integrations/",{"Ref":integration}]]});
+                            add_generated(
+                                &mut generated,
+                                format!("{id}{event_id}Route"),
+                                json!({"Type":"AWS::ApiGatewayV2::Route","Properties":route}),
+                            )?;
+                        } else if methods.insert(method_key, operation).is_some() {
                             return Err(unsupported("duplicate HttpApi route"));
                         }
                         add_generated(
@@ -772,6 +884,46 @@ mod tests {
     }
 
     #[test]
+    fn sqs_event_transforms_provisioned_fifo_mapping_and_generated_role_permissions() {
+        // https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-property-function-sqs.html
+        let mut template = json!({"Transform":"AWS::Serverless-2016-10-31","Resources":{"Worker":{"Type":"AWS::Serverless::Function","Properties":{"CodeUri":"s3://artifacts/worker.zip","Handler":"index.handler","Runtime":"python3.13","Events":{"Queue":{"Type":"SQS","Properties":{"Queue":{"Fn::GetAtt":["Events","Arn"]},"BatchSize":10000,"MaximumBatchingWindowInSeconds":300,"ProvisionedPollerConfig":{"MinimumPollers":2,"MaximumPollers":4},"FunctionResponseTypes":["ReportBatchItemFailures"]}}}}}}});
+        let original = template.clone();
+        transform(&mut template).unwrap();
+        let mapping = &template["Resources"]["WorkerQueue"];
+        assert_eq!(mapping["Type"], "AWS::Lambda::EventSourceMapping");
+        assert_eq!(
+            mapping["Properties"]["FunctionName"],
+            json!({"Ref":"Worker"})
+        );
+        assert_eq!(
+            mapping["Properties"]["EventSourceArn"],
+            json!({"Fn::GetAtt":["Events","Arn"]})
+        );
+        assert_eq!(
+            mapping["Properties"]["ProvisionedPollerConfig"],
+            original["Resources"]["Worker"]["Properties"]["Events"]["Queue"]["Properties"]
+                ["ProvisionedPollerConfig"]
+        );
+        let policies = template["Resources"]["WorkerRole"]["Properties"]["Policies"]
+            .as_array()
+            .unwrap();
+        assert!(policies
+            .iter()
+            .any(|policy| policy["PolicyDocument"]["Statement"][0]["Action"]
+                == json!([
+                    "sqs:ReceiveMessage",
+                    "sqs:DeleteMessage",
+                    "sqs:GetQueueAttributes"
+                ])));
+        let mut bad = original;
+        bad["Resources"]["Worker"]["Properties"]["Events"]["Queue"]["Properties"]
+            ["FilterCriteria"] = json!({"Filters":[]});
+        let before = bad.clone();
+        assert!(transform(&mut bad).is_err());
+        assert_eq!(bad, before);
+    }
+
+    #[test]
     fn function_preserves_reserved_concurrency() {
         let mut template = json!({"Transform":"AWS::Serverless-2016-10-31", "Resources":{
         "Worker":{"Type":"AWS::Serverless::Function", "Properties":{
@@ -908,6 +1060,43 @@ mod globals_tests {
     pub(super) fn template(globals: Value, properties: Value) -> Value {
         json!({"Transform":"AWS::Serverless-2016-10-31", "Globals":globals,
             "Resources":{"Worker":{"Type":"AWS::Serverless::Function", "Properties":properties}}})
+    }
+
+    #[test]
+    fn image_package_uses_image_uri_and_preserves_configuration_without_zip_artifacts() {
+        // https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-function.html
+        let uri =
+            json!({"Fn::Sub":"${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/app:v1"});
+        let config = json!({"Command":["index.handler"],"WorkingDirectory":"/var/task"});
+        let mut raw = template(
+            json!({}),
+            json!({"PackageType":"Image","ImageUri":uri,"ImageConfig":config,"CodeUri":{"ignored":"for image package"}}),
+        );
+        transform(&mut raw).unwrap();
+        let props = &raw["Resources"]["Worker"]["Properties"];
+        assert_eq!(props["PackageType"], "Image");
+        assert_eq!(props["Code"]["ImageUri"], uri);
+        assert_eq!(props["ImageConfig"], config);
+        assert!(props.get("Runtime").is_none());
+        assert!(props.get("CodeUri").is_none());
+        for architecture in ["x86_64", "arm64"] {
+            let mut image = template(
+                json!({}),
+                json!({"PackageType":"Image","ImageUri":"image", "Architectures":[architecture]}),
+            );
+            transform(&mut image).unwrap();
+            assert_eq!(
+                image["Resources"]["Worker"]["Properties"]["Architectures"],
+                json!([architecture])
+            );
+        }
+        for package in [json!(null), json!("unknown"), json!(true)] {
+            let mut invalid =
+                template(json!({}), json!({"PackageType":package,"ImageUri":"image"}));
+            let before = invalid.clone();
+            assert!(transform(&mut invalid).is_err());
+            assert_eq!(before, invalid);
+        }
     }
 
     #[test]

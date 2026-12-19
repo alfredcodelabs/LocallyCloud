@@ -13,9 +13,6 @@ use std::sync::{Arc, Mutex};
 use crate::error::LambdaError;
 use locallycloud_core::config::LambdaConcurrencyConfig;
 
-/// Default account/region concurrent-execution cap (AWS default is 1000).
-pub const DEFAULT_REGION_LIMIT: u32 = 1000;
-
 #[derive(Default)]
 struct State {
     /// Total in-flight across the region.

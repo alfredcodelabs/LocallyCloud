@@ -86,8 +86,12 @@ mod timestamp_bits {
 }
 
 pub(crate) struct AnalyticsState {
+    pub(crate) query_history: crate::athena::history::QueryHistory,
+    pub(crate) workgroups: Mutex<
+        std::collections::HashMap<Scope, BTreeMap<String, crate::athena::workgroups::WorkGroup>>,
+    >,
     catalogs: DashMap<Scope, Arc<Mutex<Catalog>>>,
-    pub(crate) persistence: Option<crate::persistence::Persistence>,
+    pub(crate) persistence: Option<Arc<crate::persistence::Persistence>>,
     pub(crate) iceberg_creations: Arc<tokio::sync::Semaphore>,
 }
 
@@ -114,7 +118,9 @@ impl AnalyticsState {
 
     pub(crate) fn new() -> Self {
         Self {
+            query_history: crate::athena::history::QueryHistory::default(),
             catalogs: DashMap::new(),
+            workgroups: Mutex::new(std::collections::HashMap::new()),
             persistence: None,
             iceberg_creations: Arc::new(tokio::sync::Semaphore::new(16)),
         }
@@ -126,11 +132,12 @@ impl AnalyticsState {
     ) -> Result<Self, crate::persistence::PersistError> {
         let persistence = crate::persistence::Persistence::new(database, cipher)?;
         let state = Self {
-            persistence: Some(persistence),
+            persistence: Some(Arc::new(persistence)),
             ..Self::new()
         };
         if let Some(persistence) = &state.persistence {
             persistence.restore(&state)?;
+            state.query_history.restore(persistence, &state)?;
         }
         Ok(state)
     }
@@ -140,5 +147,34 @@ impl AnalyticsState {
             .entry(scope.clone())
             .or_insert_with(|| Arc::new(Mutex::new(Catalog::default())))
             .clone()
+    }
+
+    pub(crate) fn iceberg_publication_visible(
+        &self,
+        scope: &Scope,
+        database: &str,
+        table: &str,
+        metadata_location: &str,
+    ) -> Result<bool, crate::persistence::PersistError> {
+        let Some(catalog) = self
+            .catalogs
+            .get(scope)
+            .map(|entry| Arc::clone(entry.value()))
+        else {
+            return Ok(false);
+        };
+        let catalog = catalog
+            .lock()
+            .map_err(|_| std::io::Error::other("Glue catalog is unavailable"))?;
+        let parameters = catalog
+            .databases
+            .get(database)
+            .and_then(|database| database.tables.get(table))
+            .and_then(|table| table.input.fields.get("Parameters"));
+        Ok(parameters.is_some_and(|parameters| {
+            ["metadata_location", "previous_metadata_location"]
+                .into_iter()
+                .any(|key| parameters.get(key).and_then(Value::as_str) == Some(metadata_location))
+        }))
     }
 }

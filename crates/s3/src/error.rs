@@ -6,6 +6,7 @@
 
 use axum::body::Body;
 use axum::response::Response;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::observability::log_service_error;
 
 use crate::xml::escape;
@@ -42,6 +43,10 @@ pub enum S3Error {
     DeleteMarkerVersion(String),
     #[error("The specified multipart upload does not exist.")]
     NoSuchUpload,
+    #[error("The specified multipart upload part does not exist.")]
+    NoSuchPart,
+    #[error("The operation is not valid for the object storage class.")]
+    InvalidObjectState,
     #[error("Your previous request to create the named bucket succeeded and you already own it.")]
     BucketAlreadyOwnedByYou,
     #[error("The requested bucket name is not available.")]
@@ -50,10 +55,28 @@ pub enum S3Error {
     BucketNotEmpty,
     #[error("The specified bucket is not valid.")]
     InvalidBucketName,
+    #[error("The specified location-constraint is not valid")]
+    InvalidLocationConstraint,
+    #[error("The request signature version is not supported")]
+    UnsupportedSignature,
+    #[error("The specified Multi-Region Access Point does not exist")]
+    NoSuchMultiRegionAccessPoint,
+    #[error("The specified request was not found")]
+    NoSuchAsyncRequest,
+    #[error(
+        "Your Multi-Region Access Point idempotency token was already used for a different request"
+    )]
+    ClientTokenConflict,
+    #[error("Please reduce your request rate")]
+    SlowDown,
+    #[error("The bucket you tried to delete has access points attached. Delete your access points before deleting your bucket.")]
+    BucketHasAccessPointsAttached,
     #[error("At least one of the pre-conditions you specified did not hold")]
     PreconditionFailed,
     #[error("Not Modified")]
     NotModified,
+    #[error("The bucket you are attempting to access must be addressed using the specified endpoint. Please send all future requests to this endpoint.")]
+    PermanentRedirect { endpoint: String },
     #[error("The requested range is not satisfiable")]
     InvalidRange,
     #[error("The Content-MD5 you specified did not match what we received.")]
@@ -82,6 +105,13 @@ pub enum S3Error {
     InvalidExpression(String),
     #[error("{0}")]
     UnsupportedSqlOperation(String),
+    #[error(
+        "The SQL expression is too long: The maximum byte-length for the SQL expression is {} KB.",
+        crate::select::MAX_EXPRESSION_BYTES / 1024
+    )]
+    ExpressionTooLong,
+    #[error("Failed to parse SQL expression, try reducing complexity. For example, reduce number of operators used.")]
+    MaxOperatorsExceeded,
     #[error("{0}")]
     CsvParsingError(String),
     #[error("{0}")]
@@ -96,6 +126,9 @@ pub enum S3Error {
     AccessForbidden,
     #[error("Access Denied")]
     AccessDenied,
+    /// A same-account IAM denial with the explanation S3 returns since its enhanced messages.
+    #[error("{0}")]
+    AccessDeniedExplained(String),
     #[error("Legacy SSE-KMS data requires offline migrate-s3-encryption before authorized reads")]
     LegacyKmsMigrationRequired,
     #[error("The specified KMS key is not enabled")]
@@ -110,9 +143,26 @@ pub enum S3Error {
     InternalError,
 }
 
+/// S3 explains same-account IAM denials; other refusals stay the generic `Access Denied`.
+impl From<Refusal> for S3Error {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => S3Error::AccessDeniedExplained(denial.s3_message()),
+            None => S3Error::AccessDenied,
+        }
+    }
+}
+
 impl S3Error {
     pub fn code(&self) -> &'static str {
         match self {
+            S3Error::PermanentRedirect { .. } => "PermanentRedirect",
+            S3Error::InvalidLocationConstraint => "InvalidLocationConstraint",
+            S3Error::NoSuchMultiRegionAccessPoint => "NoSuchMultiRegionAccessPoint",
+            S3Error::NoSuchAsyncRequest => "NoSuchAsyncRequest",
+            S3Error::ClientTokenConflict => "ClientTokenConflict",
+            S3Error::SlowDown => "SlowDown",
+            S3Error::BucketHasAccessPointsAttached => "BucketHasAccessPointsAttached",
             S3Error::NoSuchBucket => "NoSuchBucket",
             S3Error::NoSuchBucketPolicy => "NoSuchBucketPolicy",
             S3Error::NoSuchCORSConfiguration => "NoSuchCORSConfiguration",
@@ -129,9 +179,12 @@ impl S3Error {
             S3Error::NoSuchKey | S3Error::NoSuchKeyDeleteMarker => "NoSuchKey",
             S3Error::DeleteMarkerVersion(_) => "MethodNotAllowed",
             S3Error::NoSuchUpload => "NoSuchUpload",
+            S3Error::NoSuchPart => "NoSuchPart",
+            S3Error::InvalidObjectState => "InvalidObjectState",
             S3Error::BucketAlreadyOwnedByYou => "BucketAlreadyOwnedByYou",
             S3Error::BucketAlreadyExists => "BucketAlreadyExists",
             S3Error::BucketNotEmpty => "BucketNotEmpty",
+            S3Error::UnsupportedSignature => "UnsupportedSignature",
             S3Error::InvalidBucketName => "InvalidBucketName",
             S3Error::PreconditionFailed => "PreconditionFailed",
             S3Error::NotModified => "NotModified",
@@ -149,13 +202,17 @@ impl S3Error {
             S3Error::InvalidRequestParameter(_) => "InvalidRequestParameter",
             S3Error::InvalidExpression(_) => "InvalidExpression",
             S3Error::UnsupportedSqlOperation(_) => "UnsupportedSqlOperation",
+            S3Error::ExpressionTooLong => "ExpressionTooLong",
+            S3Error::MaxOperatorsExceeded => "MaxOperatorsExceeded",
             S3Error::CsvParsingError(_) => "CSVParsingError",
             S3Error::JsonParsingError(_) => "JSONParsingError",
             S3Error::MalformedXML => "MalformedXML",
             S3Error::AuthorizationQueryParametersError => "AuthorizationQueryParametersError",
             S3Error::InvalidTag => "InvalidTag",
             S3Error::AccessForbidden => "AccessForbidden",
-            S3Error::AccessDenied | S3Error::LegacyKmsMigrationRequired => "AccessDenied",
+            S3Error::AccessDenied
+            | S3Error::AccessDeniedExplained(_)
+            | S3Error::LegacyKmsMigrationRequired => "AccessDenied",
             S3Error::KmsDisabled => "KMS.DisabledException",
             S3Error::KmsInvalidState => "KMS.KMSInvalidStateException",
             S3Error::KmsNotFound => "KMS.NotFoundException",
@@ -166,10 +223,18 @@ impl S3Error {
 
     pub fn http_status(&self) -> u16 {
         match self {
+            S3Error::PermanentRedirect { .. } => 301,
+            S3Error::InvalidLocationConstraint => 400,
+            S3Error::NoSuchMultiRegionAccessPoint => 404,
+            S3Error::NoSuchAsyncRequest => 404,
+            S3Error::ClientTokenConflict => 409,
+            S3Error::SlowDown => 503,
+            S3Error::BucketHasAccessPointsAttached => 400,
             S3Error::NoSuchBucket
             | S3Error::NoSuchKey
             | S3Error::NoSuchKeyDeleteMarker
             | S3Error::NoSuchUpload
+            | S3Error::NoSuchPart
             | S3Error::NoSuchPublicAccessBlockConfiguration => 404,
             S3Error::NoSuchBucketPolicy
             | S3Error::NoSuchCORSConfiguration
@@ -182,7 +247,8 @@ impl S3Error {
             S3Error::BucketAlreadyOwnedByYou
             | S3Error::BucketAlreadyExists
             | S3Error::BucketNotEmpty => 409,
-            S3Error::InvalidBucketName
+            S3Error::UnsupportedSignature
+            | S3Error::InvalidBucketName
             | S3Error::AccessControlListNotSupported
             | S3Error::BadDigest
             | S3Error::InvalidDigest
@@ -196,6 +262,8 @@ impl S3Error {
             | S3Error::InvalidRequestParameter(_)
             | S3Error::InvalidExpression(_)
             | S3Error::UnsupportedSqlOperation(_)
+            | S3Error::ExpressionTooLong
+            | S3Error::MaxOperatorsExceeded
             | S3Error::CsvParsingError(_)
             | S3Error::JsonParsingError(_)
             | S3Error::MalformedXML
@@ -206,8 +274,10 @@ impl S3Error {
             S3Error::NotModified => 304,
             S3Error::InvalidRange => 416,
             S3Error::MethodNotAllowed | S3Error::DeleteMarkerVersion(_) => 405,
-            S3Error::AccessForbidden
+            S3Error::InvalidObjectState
+            | S3Error::AccessForbidden
             | S3Error::AccessDenied
+            | S3Error::AccessDeniedExplained(_)
             | S3Error::LegacyKmsMigrationRequired => 403,
             S3Error::NotImplemented(_) => 501,
             S3Error::InternalError => 500,
@@ -231,8 +301,14 @@ impl S3Error {
                 .body(Body::empty())
                 .expect("304 response is always valid");
         }
+        let endpoint = match &self {
+            Self::PermanentRedirect { endpoint } => {
+                format!("<Endpoint>{}</Endpoint>", escape(endpoint))
+            }
+            _ => String::new(),
+        };
         let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource><RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource><RequestId>{}</RequestId><HostId>{}</HostId>{endpoint}</Error>",
             self.code(),
             escape(&self.to_string()),
             escape(resource),

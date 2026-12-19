@@ -36,6 +36,7 @@ fn fixture() -> (IamStsState, ServiceRoleAuthorizationRequest, String, String) {
         inline_policies:BTreeMap::from([("invoke".into(),json!({"Statement":{"Effect":"Allow","Action":"lambda:InvokeFunction","Resource":"*"}}).to_string())]),
     });
     let request = ServiceRoleAuthorizationRequest {
+        execution_region: Some("us-east-1".into()),
         caller_context: BTreeMap::from([
             ("aws:securetransport".into(), vec!["true".into()]),
             ("aws:sourceip".into(), vec!["2001:db8::42".into()]),
@@ -303,6 +304,7 @@ fn mfa_presence_is_verified_for_temporary_and_delegated_identity_policies() {
                 root_account: false,
                 role_arn: None,
                 session_policy: None,
+                attributes: Default::default(),
                 expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
             },
         )

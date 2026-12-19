@@ -1,3 +1,4 @@
+use locallycloud_core::integration::authorization::Refusal;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -11,6 +12,7 @@ use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
+#[cfg(test)]
 use locallycloud_core::integration::InternalDispatcher;
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceRegistry};
@@ -153,6 +155,7 @@ pub(crate) struct EcsHandler {
     state: Arc<Mutex<State>>,
     runtime: Option<Arc<dyn TaskRuntime>>,
     reconcile_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
     dispatcher: Option<Arc<InternalDispatcher>>,
     registry: std::sync::Weak<ServiceRegistry>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -169,6 +172,7 @@ impl EcsHandler {
             state: Arc::new(Mutex::new(State::default())),
             runtime,
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
             dispatcher: None,
             registry: std::sync::Weak::new(),
             worker: Mutex::new(None),
@@ -184,6 +188,7 @@ impl EcsHandler {
         handler.registry = registry;
         handler
     }
+    #[cfg(test)]
     pub(crate) fn with_dispatcher(
         runtime: Option<Arc<dyn TaskRuntime>>,
         dispatcher: Arc<InternalDispatcher>,
@@ -217,6 +222,7 @@ impl EcsHandler {
             state: self.state.clone(),
             runtime: self.runtime.clone(),
             reconcile_lock: self.reconcile_lock.clone(),
+            #[cfg(test)]
             dispatcher: self.dispatcher.clone(),
             registry: self.registry.clone(),
             worker: Mutex::new(None),
@@ -266,16 +272,7 @@ impl EcsHandler {
         if worker.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let handler = Self {
-            state: self.state.clone(),
-            runtime: self.runtime.clone(),
-            reconcile_lock: self.reconcile_lock.clone(),
-            dispatcher: self.dispatcher.clone(),
-            registry: self.registry.clone(),
-            worker: Mutex::new(None),
-            persistence: self.persistence.clone(),
-            launch_lock: self.launch_lock.clone(),
-        };
+        let handler = self.fork();
         *worker = Some(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -307,14 +304,16 @@ impl EcsHandler {
         action: &str,
         fields: &[(&str, String)],
     ) -> Result<String, EcsError> {
-        let dispatcher = self
-            .dispatcher
-            .clone()
-            .or_else(|| {
-                self.registry
-                    .upgrade()
-                    .and_then(|registry| registry.internal_dispatcher())
-            })
+        let from_registry = || {
+            self.registry
+                .upgrade()
+                .and_then(|registry| registry.internal_dispatcher())
+        };
+        #[cfg(not(test))]
+        let dispatcher = from_registry();
+        #[cfg(test)]
+        let dispatcher = self.dispatcher.clone().or_else(from_registry);
+        let dispatcher = dispatcher
             .ok_or_else(|| EcsError::Client("Service integration is unavailable".into()))?;
         let encode = |value: &str| {
             value
@@ -384,6 +383,7 @@ impl EcsHandler {
             };
             evaluator
                 .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some(scope.region.clone()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: None,
@@ -527,6 +527,7 @@ impl EcsHandler {
             }
             evaluator
                 .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                    execution_region: Some(scope.region.clone()),
                     delegated_caller: None,
                     caller_context: Default::default(),
                     source_arn: None,
@@ -565,6 +566,7 @@ impl EcsHandler {
                 .ok_or(EcsError::AccessDenied)?;
             evaluator
                 .authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                    execution_region: Some(request.region.clone()),
                     delegated_caller: locallycloud_core::integration::identity::trusted_role(
                         request,
                     ),
@@ -2566,6 +2568,8 @@ impl DesiredTaskStatus {
 #[derive(Debug)]
 enum EcsError {
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    AccessDeniedExplained(String),
     Serialization(String),
     Client(String),
     InvalidParameter(String),
@@ -2573,11 +2577,29 @@ enum EcsError {
     UnknownOperation,
     Internal,
 }
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "Request is not authorized";
+/// ECS reports AccessDeniedException with HTTP 400.
+const ACCESS_DENIED_STATUS: u16 = 400;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for EcsError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => EcsError::AccessDeniedExplained(denial.message()),
+            None => EcsError::AccessDenied,
+        }
+    }
+}
+
 impl From<EcsError> for AwsError {
     fn from(value: EcsError) -> Self {
         match value {
             EcsError::AccessDenied => {
-                AwsError::new("AccessDeniedException", "Request is not authorized", 400)
+                AwsError::new(ACCESS_DENIED, UNEXPLAINED_DENIAL, ACCESS_DENIED_STATUS)
+            }
+            EcsError::AccessDeniedExplained(message) => {
+                AwsError::new(ACCESS_DENIED, message, ACCESS_DENIED_STATUS)
             }
             EcsError::Serialization(message) => {
                 AwsError::new("SerializationException", message, 400)

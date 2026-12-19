@@ -152,7 +152,9 @@ pub(super) fn response(result: Result<Value, MonitoringError>, request_id: &str)
         Ok(body) => (200, body),
         Err(error) => {
             let (code, status) = match &error {
-                MonitoringError::AccessDenied => ("AccessDenied", 403),
+                MonitoringError::AccessDenied | MonitoringError::AccessDeniedExplained(_) => {
+                    ("AccessDenied", 403)
+                }
                 MonitoringError::NotFound(_) => ("ResourceNotFound", 404),
                 MonitoringError::ResourceNotFoundException(_) => ("ResourceNotFoundException", 404),
                 MonitoringError::InvalidAction(_) => ("InvalidAction", 400),

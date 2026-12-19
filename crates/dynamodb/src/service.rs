@@ -9,7 +9,8 @@ use axum::response::Response;
 use serde_json::Value;
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::authorization::{AuthorizationError, AuthorizationRequest};
+use locallycloud_core::integration::dynamodb::REPLICATION_SERVICE_PRINCIPAL;
 use locallycloud_core::integration::request_context::verified_request_context;
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
@@ -118,11 +119,40 @@ impl DynamoHandler {
         });
     }
 
-    async fn dispatch(&self, op: &str, ctx: &Ctx<'_>, body: &Value) -> Result<Value, DdbError> {
+    async fn dispatch(
+        &self,
+        request: &ServiceRequest,
+        op: &str,
+        ctx: &Ctx<'_>,
+        body: &Value,
+    ) -> Result<Value, DdbError> {
         match op {
+            "CreateTable" if body.get("GlobalTableSourceArn").is_some() => {
+                crate::global_tables::create_replica(ctx, &self.registry, request, body).await
+            }
             "CreateTable" => ops::create_table(ctx, body).await,
             "DescribeTable" => ops::describe_table(ctx, body).await,
-            "UpdateTable" => ops::update_table(ctx, body).await,
+            "UpdateTable" => {
+                match crate::global_tables::update(ctx, &self.registry, request, body).await? {
+                    Some(response) => Ok(response),
+                    None => {
+                        ops::update_table_with_replication_role(
+                            ctx,
+                            body,
+                            self.ensure_replication_role(request),
+                            Some(crate::native_encryption::ReplicaKeyProvisioner {
+                                store: &self.store,
+                                registry: &self.registry,
+                                request,
+                            }),
+                        )
+                        .await
+                    }
+                }
+            }
+            "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => {
+                crate::resource_policy::dispatch(&self.registry, request, ctx, op, body).await
+            }
             "DeleteTable" => ops::delete_table(ctx, body).await,
             "ListTables" => ops::list_tables(ctx, body).await,
             "PutItem" => ops::put_item(ctx, body).await,
@@ -139,7 +169,6 @@ impl DynamoHandler {
             "UpdateTimeToLive" => ops::update_time_to_live(ctx, body).await,
             "DescribeContinuousBackups" => ops::describe_continuous_backups(ctx, body).await,
             "UpdateContinuousBackups" => ops::update_continuous_backups(ctx, body).await,
-            "RestoreTableToPointInTime" => ops::restore_table_to_point_in_time(ctx, body).await,
             "ListTagsOfResource" => ops::list_tags_of_resource(ctx, body).await,
             "TagResource" => ops::tag_resource(ctx, body).await,
             "UntagResource" => ops::untag_resource(ctx, body).await,
@@ -162,6 +191,39 @@ impl DynamoHandler {
                 "unsupported operation {other}"
             ))),
         }
+    }
+
+    async fn ensure_replication_role(&self, request: &ServiceRequest) -> Result<(), DdbError> {
+        let Some(evaluator) = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")))
+        else {
+            return Ok(());
+        };
+        let caller = AuthorizationRequest {
+            request_identity: crate::resource_policy::caller(request),
+            delegated_identity: crate::resource_policy::delegated(request),
+            source_service: "dynamodb".into(),
+            action: "iam:CreateServiceLinkedRole".into(),
+            resource: "*".into(),
+            context: verified_request_context(request),
+        };
+        tokio::task::spawn_blocking(move || {
+            evaluator.ensure_service_linked_role(caller, REPLICATION_SERVICE_PRINCIPAL)
+        })
+        .await
+        .map_err(|_| DdbError::Internal("DynamoDB replication role is unavailable".into()))?
+        .map_err(|error| match error {
+            AuthorizationError::Denied => DdbError::AccessDenied(
+                "Not authorized to create the DynamoDB replication service-linked role".into(),
+            ),
+            AuthorizationError::Unavailable
+            | AuthorizationError::InvalidRequest
+            | AuthorizationError::Internal => {
+                DdbError::Internal("DynamoDB replication role is unavailable".into())
+            }
+        })
     }
 }
 
@@ -201,35 +263,71 @@ pub(crate) async fn authorize(
     op: &str,
     body: &Value,
 ) -> Result<(), DdbError> {
-    let Some(registry) = registry.upgrade() else {
-        return Ok(());
-    };
-    let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
-        return Ok(());
-    };
-    if !evaluator.strict_sigv4_required() {
-        return Ok(());
+    let scope = format!(
+        "arn:aws:dynamodb:{}:{}:",
+        request.region, request.account_id
+    );
+    for (_, resource) in authorization_targets(op, body)? {
+        if resource.starts_with("arn:") && !resource.starts_with(&scope) {
+            return Err(DdbError::UnsupportedOperation(
+                "Cross-account or cross-Region resource access is not supported".into(),
+            ));
+        }
     }
-    let access_key = request
-        .headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|header| header.to_str().ok())
-        .and_then(RequestIdentity::access_key_from_authorization);
-    let delegated_identity = locallycloud_core::integration::identity::trusted_role(request);
-    if access_key.is_none() && delegated_identity.is_none() {
-        // Core rejects unsigned external requests in strict mode. Internal service
-        // calls without an execution role retain their existing authorization path.
-        return Ok(());
-    }
+    let registry = registry.upgrade();
+    let evaluator = registry
+        .as_ref()
+        .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")));
+    let strict = evaluator
+        .as_ref()
+        .is_some_and(|evaluator| evaluator.strict_sigv4_required());
+    let access_key = crate::resource_policy::caller(request).access_key_id;
+    let delegated_identity = crate::resource_policy::delegated(request);
     crate::ops::check_entry_limits(op, body)?;
     let parsed = partiql::prepare_authorization(op, body)?;
     let mut targets = match &parsed {
         Some(parsed) => parsed.targets(),
         None => authorization_targets(op, body)?,
     };
+    if op == "DeleteTable" {
+        if let Some((_, table)) = targets.first() {
+            if keys.global_member(request, table).await? {
+                targets.push(("DeleteTableReplica".into(), table.clone()));
+            }
+        }
+    }
+    if op == "UpdateTable"
+        && body
+            .get("ReplicaUpdates")
+            .and_then(Value::as_array)
+            .is_some_and(|updates| {
+                updates
+                    .iter()
+                    .any(|update| update.get("Disassociate").is_some())
+            })
+    {
+        if let Some((_, table)) = targets.first() {
+            targets.push(("DisassociateTableReplica".into(), table.clone()));
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     targets.retain(|target| seen.insert(target.clone()));
     for (action, table) in targets {
+        let policy = keys.resource_policy(request, &table).await?;
+        if !strict && policy.is_none() {
+            continue;
+        }
+        let evaluator = evaluator.as_ref().ok_or_else(|| {
+            DdbError::AccessDenied("ResourcePolicy authorization is unavailable".into())
+        })?;
+        if access_key.is_none() && delegated_identity.is_none() && policy.is_none() {
+            continue;
+        }
+        let root_recovery = action == "DeleteResourcePolicy"
+            && delegated_identity.is_none()
+            && evaluator
+                .is_account_root(&crate::resource_policy::caller(request))
+                .unwrap_or(false);
         let leading_keys =
             leading_keys::values(keys, request, op, body, &action, &table, parsed.as_ref()).await;
         let resource = if table == "*" {
@@ -260,22 +358,27 @@ pub(crate) async fn authorize(
         {
             context.insert(leading_keys::CONTEXT_KEY.into(), values.clone());
         }
-        evaluator
-            .authorize(AuthorizationRequest {
-                request_identity: RequestIdentity {
-                    account_id: request.account_id.clone(),
-                    access_key_id: access_key.clone(),
-                    arn: None,
-                },
-                delegated_identity: delegated_identity.clone(),
-                source_service: "dynamodb".into(),
-                action: format!("dynamodb:{action}"),
-                resource,
-                context,
-            })
-            .map_err(|_| {
-                DdbError::AccessDenied(format!("not authorized to perform dynamodb:{action}"))
-            })?;
+        let authorization = AuthorizationRequest {
+            request_identity: RequestIdentity {
+                account_id: request.account_id.clone(),
+                access_key_id: access_key.clone(),
+                arn: None,
+            },
+            delegated_identity: delegated_identity.clone(),
+            source_service: "dynamodb".into(),
+            action: format!("dynamodb:{action}"),
+            resource,
+            context,
+        };
+        let decision = match policy.as_deref().filter(|_| !root_recovery) {
+            Some(policy) => evaluator.authorize_resource_policy_explained(
+                authorization,
+                Some(policy),
+                &request.account_id,
+            ),
+            None => evaluator.authorize_explained(authorization),
+        };
+        decision.map_err(|refusal| DdbError::denied(&action, refusal))?;
         // Never run a request whose leading keys IAM could not see.
         leading_keys?;
     }
@@ -433,7 +536,7 @@ impl NativeHandler for DynamoHandler {
                 .into_response(&request.request_id, None)
             }
         };
-        let body = match parse_body(&request) {
+        let mut body = match parse_body(&request) {
             Ok(body) => body,
             Err(err) => return err.into_response(&request.request_id, Some(op.as_str())),
         };
@@ -442,7 +545,27 @@ impl NativeHandler for DynamoHandler {
         {
             return error.into_response(&request.request_id, Some(op.as_str()));
         }
+        if op == "CreateTable" {
+            if let Err(error) = crate::resource_policy::create_document(&self.registry, &body) {
+                return error.into_response(&request.request_id, Some(op.as_str()));
+            }
+        }
+        let mut prepared = match crate::native_encryption::prepare(
+            &self.store,
+            &self.registry,
+            &request,
+            &op,
+            &mut body,
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => return error.into_response(&request.request_id, Some(op.as_str())),
+        };
         let gate = self.store.operation_gate.clone().lock_owned().await;
+        if let Err(error) = prepared.validate(&self.store, &request) {
+            return error.into_response(&request.request_id, Some(op.as_str()));
+        }
         let gate = if self.store.has_uncommitted() {
             match self.store.persist_locked(gate).await {
                 Ok(gate) => gate,
@@ -451,9 +574,15 @@ impl NativeHandler for DynamoHandler {
         } else {
             gate
         };
+        if let Err(error) =
+            authorize(&self.registry, self.store.as_ref(), &request, &op, &body).await
+        {
+            return error.into_response(&request.request_id, Some(op.as_str()));
+        }
         let read_only = matches!(
             op.as_str(),
             "DescribeTable"
+                | "GetResourcePolicy"
                 | "ListTables"
                 | "GetItem"
                 | "Query"
@@ -476,9 +605,35 @@ impl NativeHandler for DynamoHandler {
         if may_mutate {
             self.store.mark_uncommitted();
         }
-        let result = self
-            .dispatch(&op, &context(&self.store, &request), &body)
-            .await;
+        let mut result = match (prepared.create.take(), prepared.restore.take()) {
+            (Some(data), _) => {
+                let name = data.def.name.clone();
+                match self
+                    .store
+                    .create(&request.account_id, &request.region, data)
+                {
+                    Ok(()) => ops::describe_table(
+                        &context(&self.store, &request),
+                        &serde_json::json!({"TableName":name}),
+                    )
+                    .await
+                    .map(|value| serde_json::json!({"TableDescription":value["Table"]})),
+                    Err(error) => Err(error),
+                }
+            }
+            (None, Some((point, keys))) => {
+                ops::restore_table_to_point_in_time(&context(&self.store, &request), point, keys)
+                    .await
+            }
+            (None, None) => {
+                self.dispatch(&request, &op, &context(&self.store, &request), &body)
+                    .await
+            }
+        };
+        if let Ok(value) = &mut result {
+            crate::native_encryption::describe(&self.store, &self.registry, &request, &op, value)
+                .await;
+        }
         if !read_only || self.store.has_dirty_items().await {
             if let Err(err) = self.store.persist_locked(gate).await {
                 return err.into_response(&request.request_id, Some(op.as_str()));
@@ -527,13 +682,17 @@ impl NativeHandler for StreamsHandler {
             }
             _ => body.clone(),
         };
-        if let Some(arn) = authorization_body.get("StreamArn").and_then(Value::as_str) {
-            if let Err(error) =
-                streams::validate_stream_scope(&request.account_id, &request.region, arn)
-            {
-                return error.into_response(&request.request_id, Some(op.as_str()));
+        let stream = match authorization_body.get("StreamArn").and_then(Value::as_str) {
+            Some(arn) => {
+                match streams::validate_stream_scope(&request.account_id, &request.region, arn) {
+                    Ok(name) => Some((name, arn)),
+                    Err(error) => {
+                        return error.into_response(&request.request_id, Some(op.as_str()))
+                    }
+                }
             }
-        }
+            None => None,
+        };
         if let Err(error) = authorize(
             &self.registry,
             self.store.as_ref(),
@@ -545,7 +704,31 @@ impl NativeHandler for StreamsHandler {
         {
             return error.into_response(&request.request_id, Some(op.as_str()));
         }
+        let prepared = if let Some((name, arn)) = stream {
+            match crate::native_encryption::prepare_stream(
+                &self.store,
+                &self.registry,
+                &request,
+                name,
+                arn,
+            )
+            .await
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error) => return error.into_response(&request.request_id, Some(op.as_str())),
+            }
+        } else {
+            None
+        };
         let gate = self.store.operation_gate.clone().lock_owned().await;
+        let recheck_permissions = if let Some((prepared, used_kms)) = prepared {
+            if let Err(error) = prepared.validate(&self.store, &request) {
+                return error.into_response(&request.request_id, Some(op.as_str()));
+            }
+            used_kms
+        } else {
+            false
+        };
         let gate = if self.store.has_uncommitted() {
             match self.store.persist_locked(gate).await {
                 Ok(gate) => gate,
@@ -555,6 +738,19 @@ impl NativeHandler for StreamsHandler {
             gate
         };
         let _gate = gate;
+        if recheck_permissions {
+            if let Err(error) = authorize(
+                &self.registry,
+                self.store.as_ref(),
+                &request,
+                &op,
+                &authorization_body,
+            )
+            .await
+            {
+                return error.into_response(&request.request_id, Some(op.as_str()));
+            }
+        }
         let ctx = context(&self.store, &request);
         let result = match op.as_str() {
             "ListStreams" => streams::list_streams(&ctx, &body).await,
@@ -1035,6 +1231,131 @@ mod tests {
         );
     }
 
+    // Contract: https://repost.aws/knowledge-center/dynamodb-accidental-delete-protection
+    #[tokio::test]
+    async fn deletion_protection_survives_restart_and_preserves_table_and_items() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-state")
+            .join(format!("ddb-deletion-protection-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+        let make_handler = || {
+            DynamoHandler::with_store(
+                Arc::new(TableStore::with_state(state.clone()).unwrap()),
+                Weak::new(),
+            )
+        };
+        let mut h = make_handler();
+        let create = serde_json::json!({"TableName":"protected", "BillingMode":"PAY_PER_REQUEST",
+            "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
+            "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"DeletionProtectionEnabled":true});
+        let (status, body) = call_json(&h, "CreateTable", &create.to_string()).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["TableDescription"]["DeletionProtectionEnabled"], true);
+        assert_eq!(
+            call(
+                &h,
+                "PutItem",
+                r#"{"TableName":"protected","Item":{"id":{"S":"kept"}}}"#
+            )
+            .await
+            .status(),
+            200
+        );
+        for _ in 0..2 {
+            let (status, body) = call_json(&h, "DeleteTable", r#"{"TableName":"protected"}"#).await;
+            assert_eq!(status, 400);
+            assert_eq!(
+                body["__type"],
+                "com.amazonaws.dynamodb.v20120810#ValidationException"
+            );
+            assert_eq!(body["message"], "Resource cannot be deleted as it is currently protected against deletion. Disable deletion protection first.");
+            let (status, body) =
+                call_json(&h, "DescribeTable", r#"{"TableName":"protected"}"#).await;
+            assert_eq!(status, 200);
+            assert_eq!(body["Table"]["DeletionProtectionEnabled"], true);
+            let (_, body) = call_json(
+                &h,
+                "GetItem",
+                r#"{"TableName":"protected","Key":{"id":{"S":"kept"}}}"#,
+            )
+            .await;
+            assert_eq!(body["Item"]["id"]["S"], "kept");
+            drop(h);
+            h = make_handler();
+        }
+        // An unrelated update must preserve protection.
+        assert_eq!(call(&h, "UpdateTable", r#"{"TableName":"protected","WarmThroughput":{"ReadUnitsPerSecond":12000,"WriteUnitsPerSecond":4000}}"#).await.status(), 200);
+        let (_, body) = call_json(&h, "DescribeTable", r#"{"TableName":"protected"}"#).await;
+        assert_eq!(body["Table"]["DeletionProtectionEnabled"], true);
+        let (status, body) = call_json(
+            &h,
+            "UpdateTable",
+            r#"{"TableName":"protected","DeletionProtectionEnabled":false}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["TableDescription"]["DeletionProtectionEnabled"], false);
+        drop(h);
+        let h = make_handler();
+        let (_, body) = call_json(&h, "DescribeTable", r#"{"TableName":"protected"}"#).await;
+        assert_eq!(body["Table"]["DeletionProtectionEnabled"], false);
+        assert_eq!(
+            call(&h, "DeleteTable", r#"{"TableName":"protected"}"#)
+                .await
+                .status(),
+            200
+        );
+        assert_eq!(
+            call(&h, "DescribeTable", r#"{"TableName":"protected"}"#)
+                .await
+                .status(),
+            400
+        );
+        drop(h);
+        drop(state);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deletion_protection_defaults_and_invalid_values_are_atomic() {
+        let h = DynamoHandler::new();
+        create_provisioned(&h).await;
+        let (_, body) = call_json(&h, "DescribeTable", r#"{"TableName":"tbl"}"#).await;
+        assert_eq!(body["Table"]["DeletionProtectionEnabled"], false);
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!({}),
+        ] {
+            assert_validation(&h, "CreateTable", serde_json::json!({"TableName":"invalid", "BillingMode":"PAY_PER_REQUEST",
+                "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
+                "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"DeletionProtectionEnabled":invalid})).await;
+            assert_eq!(
+                call(&h, "DescribeTable", r#"{"TableName":"invalid"}"#)
+                    .await
+                    .status(),
+                400
+            );
+            assert_validation(
+                &h,
+                "UpdateTable",
+                serde_json::json!({"TableName":"tbl", "DeletionProtectionEnabled":invalid}),
+            )
+            .await;
+        }
+        let (status, body) = call_json(
+            &h,
+            "UpdateTable",
+            r#"{"TableName":"tbl","DeletionProtectionEnabled":true}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["TableDescription"]["DeletionProtectionEnabled"], true);
+        assert_validation(&h, "UpdateTable", serde_json::json!({"TableName":"tbl","DeletionProtectionEnabled":false,"BillingMode":"invalid"})).await;
+        assert_validation(&h, "DeleteTable", serde_json::json!({"TableName":"tbl"})).await;
+    }
+
     #[tokio::test]
     async fn malformed_expression_maps_are_rejected_before_item_mutation_or_empty_reads() {
         let h = DynamoHandler::new();
@@ -1315,6 +1636,16 @@ mod tests {
     async fn legacy_descriptions_and_replica_warm_updates() {
         let h = DynamoHandler::new();
         create_provisioned(&h).await;
+        assert_eq!(
+            call(
+                &h,
+                "UpdateTable",
+                r#"{"TableName":"tbl","DeletionProtectionEnabled":true}"#
+            )
+            .await
+            .status(),
+            200
+        );
         let table = h.store.get("000000000000", "us-east-1", "tbl").unwrap();
         // Deserialize the shape persisted before warm marks existed.
         let mut old = serde_json::to_value(&table.read().await.def).unwrap();
@@ -1344,6 +1675,49 @@ mod tests {
         );
         let peer = h.store.get("000000000000", "us-west-2", "tbl").unwrap();
         assert_eq!(peer.read().await.def.warm_throughput.unwrap().read, 40000);
+        assert!(table.read().await.def.deletion_protection_enabled);
+        assert!(!peer.read().await.def.deletion_protection_enabled);
+    }
+
+    #[tokio::test]
+    async fn protected_replica_removal_preserves_topology_until_disabled() {
+        let h = DynamoHandler::new();
+        create_provisioned(&h).await;
+        assert_eq!(
+            call(
+                &h,
+                "UpdateTable",
+                r#"{"TableName":"tbl","ReplicaUpdates":[{"Create":{"RegionName":"us-west-2"}}]}"#
+            )
+            .await
+            .status(),
+            200
+        );
+        let mut update = request(
+            "UpdateTable",
+            r#"{"TableName":"tbl","DeletionProtectionEnabled":true}"#,
+        );
+        update.region = "us-west-2".into();
+        assert_eq!(h.handle(update).await.status(), 200);
+        let remove = serde_json::json!({"TableName":"tbl","ReplicaUpdates":[{"Delete":{"RegionName":"us-west-2"}}]});
+        assert_validation(&h, "UpdateTable", remove.clone()).await;
+        let source = h.store.get("000000000000", "us-east-1", "tbl").unwrap();
+        let replica = h.store.get("000000000000", "us-west-2", "tbl").unwrap();
+        assert!(replica.read().await.def.deletion_protection_enabled);
+        assert_eq!(source.read().await.def.replicas.len(), 2);
+        assert_eq!(replica.read().await.def.replicas.len(), 2);
+        let mut update = request(
+            "UpdateTable",
+            r#"{"TableName":"tbl","DeletionProtectionEnabled":false}"#,
+        );
+        update.region = "us-west-2".into();
+        assert_eq!(h.handle(update).await.status(), 200);
+        assert_eq!(
+            call(&h, "UpdateTable", &remove.to_string()).await.status(),
+            200
+        );
+        assert!(h.store.get("000000000000", "us-west-2", "tbl").is_none());
+        assert!(source.read().await.def.replicas.is_empty());
     }
 
     #[tokio::test]
@@ -1634,6 +2008,16 @@ mod tests {
         assert_eq!(
             call(
                 &h,
+                "UpdateTable",
+                r#"{"TableName":"tbl","DeletionProtectionEnabled":true}"#
+            )
+            .await
+            .status(),
+            200
+        );
+        assert_eq!(
+            call(
+                &h,
                 "PutItem",
                 r#"{"TableName":"tbl","Item":{"id":{"S":"a"},"n":{"N":"1"}}}"#
             )
@@ -1673,6 +2057,7 @@ mod tests {
             let request = serde_json::json!({"SourceTableName":"tbl","TargetTableName":target,"RestoreDateTime":timestamp}).to_string();
             let (status, body) = call_json(&h, "RestoreTableToPointInTime", &request).await;
             assert_eq!(status, 200, "{body}");
+            assert_eq!(body["TableDescription"]["DeletionProtectionEnabled"], false);
             let (_, body) = call_json(
                 &h,
                 "GetItem",
@@ -1752,6 +2137,56 @@ mod tests {
     async fn create_streamed(h: &DynamoHandler) {
         let create = r#"{"TableName":"sbl","KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"BillingMode":"PAY_PER_REQUEST","StreamSpecification":{"StreamEnabled":true,"StreamViewType":"NEW_AND_OLD_IMAGES"}}"#;
         assert_eq!(call(h, "CreateTable", create).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn list_streams_resumes_after_the_returned_stream_and_checks_scope() {
+        use serde_json::json;
+
+        // https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_streams_ListStreams.html
+        let h = DynamoHandler::new();
+        for (name, enabled) in [
+            ("aaa-stream", true),
+            ("bbb-no-stream", false),
+            ("ccc-stream", true),
+        ] {
+            let mut input = json!({
+                "TableName": name,
+                "KeySchema": [{"AttributeName":"id","KeyType":"HASH"}],
+                "AttributeDefinitions": [{"AttributeName":"id","AttributeType":"S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            });
+            if enabled {
+                input["StreamSpecification"] =
+                    json!({"StreamEnabled":true,"StreamViewType":"NEW_IMAGE"});
+            }
+            let (status, reply) = call_json(&h, "CreateTable", &input.to_string()).await;
+            assert_eq!(status, 200, "{reply}");
+        }
+        let (status, first) = call_json(&h, "ListStreams", r#"{"Limit":1}"#).await;
+        assert_eq!(status, 200);
+        assert_eq!(first["Streams"].as_array().unwrap().len(), 1);
+        assert_eq!(first["Streams"][0]["TableName"], "aaa-stream");
+        assert_eq!(
+            first["LastEvaluatedStreamArn"],
+            first["Streams"][0]["StreamArn"]
+        );
+
+        let cursor = first["LastEvaluatedStreamArn"].as_str().unwrap();
+        let input = json!({"Limit":1,"ExclusiveStartStreamArn":cursor});
+        let (status, second) = call_json(&h, "ListStreams", &input.to_string()).await;
+        assert_eq!(status, 200);
+        assert_eq!(second["Streams"].as_array().unwrap().len(), 1);
+        assert_eq!(second["Streams"][0]["TableName"], "ccc-stream");
+        assert!(second.get("LastEvaluatedStreamArn").is_none());
+
+        assert_validation(
+            &h,
+            "ListStreams",
+            json!({"ExclusiveStartStreamArn":cursor.replace("us-east-1", "us-west-2")}),
+        )
+        .await;
+        assert_validation(&h, "ListStreams", json!({"Limit":"1"})).await;
     }
 
     #[tokio::test]
@@ -1898,6 +2333,45 @@ mod tests {
         // GSI consistent read is rejected.
         let qc = r#"{"TableName":"gbl","IndexName":"gsi","ConsistentRead":true,"KeyConditionExpression":"gsk = :v","ExpressionAttributeValues":{":v":{"S":"x"}}}"#;
         assert_eq!(call(&h, "Query", qc).await.status(), 400);
+        let sc = r#"{"TableName":"gbl","IndexName":"gsi","ConsistentRead":true}"#;
+        let (s, v) = call_json(&h, "Scan", sc).await;
+        assert_eq!(s, 400);
+        assert!(v["__type"]
+            .as_str()
+            .unwrap()
+            .contains("ValidationException"));
+        let scan = r#"{"TableName":"gbl","IndexName":"gsi"}"#;
+        assert_eq!(call(&h, "Scan", scan).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn update_item_updated_values_return_only_updated_attributes() {
+        let h = DynamoHandler::new();
+        let create = r#"{"TableName":"upd","KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"BillingMode":"PAY_PER_REQUEST"}"#;
+        call(&h, "CreateTable", create).await;
+        call(
+            &h,
+            "PutItem",
+            r#"{"TableName":"upd","Item":{"id":{"S":"a"},"n":{"N":"1"},"gone":{"S":"x"},"other":{"S":"kept"}}}"#,
+        )
+        .await;
+        let update = |values: &str| {
+            format!(
+                r#"{{"TableName":"upd","Key":{{"id":{{"S":"a"}}}},"UpdateExpression":"SET n = n + :one REMOVE gone","ExpressionAttributeValues":{{":one":{{"N":"1"}}}},"ReturnValues":"{values}"}}"#
+            )
+        };
+        let (_, old) = call_json(&h, "UpdateItem", &update("UPDATED_OLD")).await;
+        assert_eq!(
+            old["Attributes"],
+            serde_json::json!({"n":{"N":"1"},"gone":{"S":"x"}})
+        );
+        let (_, new) = call_json(&h, "UpdateItem", &update("UPDATED_NEW")).await;
+        assert_eq!(new["Attributes"], serde_json::json!({"n":{"N":"3"}}));
+        let (_, all) = call_json(&h, "UpdateItem", &update("ALL_NEW")).await;
+        assert_eq!(
+            all["Attributes"],
+            serde_json::json!({"id":{"S":"a"},"n":{"N":"4"},"other":{"S":"kept"}})
+        );
     }
 
     #[tokio::test]

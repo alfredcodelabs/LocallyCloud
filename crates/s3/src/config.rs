@@ -1,13 +1,19 @@
-//! Local notification buffers and retry polling, not AWS resource quotas.
+//! Local notification buffers, retry polling and internal KMS call budgets.
 use std::ffi::OsString;
+use std::time::Duration;
 
 use serde::Deserialize;
+
+pub(crate) const DEFAULT_ENDPOINT: &str = "https://aws.localhost:4566";
+const MIN_KMS_CALL_TIMEOUT_MS: u64 = 1;
+const MAX_KMS_CALL_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct S3Config {
     pub notification_queue_capacity: usize,
     pub notification_retry_interval_ms: u64,
+    pub kms_call_timeout_ms: u64,
 }
 
 impl Default for S3Config {
@@ -15,6 +21,7 @@ impl Default for S3Config {
         Self {
             notification_queue_capacity: 1024,
             notification_retry_interval_ms: 1000,
+            kms_call_timeout_ms: 3000,
         }
     }
 }
@@ -27,7 +34,17 @@ impl S3Config {
         if !(100..=60_000).contains(&self.notification_retry_interval_ms) {
             return Err("s3.notification_retry_interval_ms must be between 100 and 60000".into());
         }
+        if !(MIN_KMS_CALL_TIMEOUT_MS..=MAX_KMS_CALL_TIMEOUT_MS).contains(&self.kms_call_timeout_ms)
+        {
+            return Err(format!(
+                "s3.kms_call_timeout_ms must be between {MIN_KMS_CALL_TIMEOUT_MS} and {MAX_KMS_CALL_TIMEOUT_MS}"
+            ));
+        }
         Ok(())
+    }
+
+    pub(crate) fn kms_call_timeout(&self) -> Duration {
+        Duration::from_millis(self.kms_call_timeout_ms)
     }
 
     pub fn resolve_with(mut self, get: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, String> {
@@ -42,6 +59,12 @@ impl S3Config {
                 .to_str()
                 .and_then(|value| value.parse().ok())
                 .ok_or("LOCALLYCLOUD_S3_NOTIFICATION_RETRY_INTERVAL_MS must be a valid integer")?;
+        }
+        if let Some(value) = get("LOCALLYCLOUD_S3_KMS_CALL_TIMEOUT_MS") {
+            self.kms_call_timeout_ms = value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or("LOCALLYCLOUD_S3_KMS_CALL_TIMEOUT_MS must be a valid integer")?;
         }
         self.validate()?;
         Ok(self)

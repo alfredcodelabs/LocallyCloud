@@ -1,8 +1,9 @@
 //! API Gateway error model rendered as the REST-JSON `{"message":...}` shape with an
 //! `x-amzn-errortype` header (shared by the v1 and v2 control planes).
 
-use axum::http::{header::RETRY_AFTER, HeaderValue};
+use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::registry::AwsProtocol;
 
 const RETRY_AFTER_SECONDS: &str = "1";
@@ -31,7 +32,18 @@ pub enum ApiGwError {
     PayloadTooLarge(String),
 }
 
+pub(crate) const UNEXPLAINED_RESOURCE_DENIAL: &str =
+    "Not authorized to access API Gateway resources";
+pub(crate) const UNEXPLAINED_POLICY_DENIAL: &str = "Not authorized to update REST API policy";
+pub(crate) const UNEXPLAINED_CONNECTION_DENIAL: &str = "Not authorized to manage this connection";
+pub(crate) const UNEXPLAINED_ROLE_DENIAL: &str = "Not authorized to assign the API Gateway role";
+
 impl ApiGwError {
+    /// AWS explains same-account IAM denials; other refusals keep `unexplained`.
+    pub(crate) fn refused(refusal: Refusal, unexplained: &str) -> Self {
+        ApiGwError::Forbidden(refusal.message_or(unexplained))
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             ApiGwError::NotFound(_) => "NotFoundException",
@@ -87,11 +99,96 @@ impl ApiGwError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthorizerFailure {
+    Unauthorized,
+    Denied,
+    ExplicitDeny,
+    Configuration,
+    Execution,
+}
+
+pub(crate) struct RestGatewayError<'a> {
+    pub(crate) response_type: &'a str,
+    pub(crate) status: u16,
+    pub(crate) message: &'a str,
+    pub(crate) message_key: &'static str,
+    pub(crate) error_type: Option<&'static str>,
+}
+
+impl<'a> RestGatewayError<'a> {
+    pub(crate) fn new(response_type: &'a str, status: u16, message: &'a str) -> Self {
+        Self {
+            response_type,
+            status,
+            message,
+            message_key: "message",
+            error_type: None,
+        }
+    }
+}
+
+impl AuthorizerFailure {
+    pub(crate) fn status(self) -> u16 {
+        match self {
+            Self::Unauthorized => 401,
+            Self::Denied | Self::ExplicitDeny => 403,
+            Self::Configuration | Self::Execution => 500,
+        }
+    }
+
+    pub(crate) fn rest_response(self) -> RestGatewayError<'static> {
+        let status = self.status();
+        match self {
+            Self::Unauthorized => RestGatewayError {
+                error_type: Some("UnauthorizedException"),
+                ..RestGatewayError::new("UNAUTHORIZED", status, "Unauthorized")
+            },
+            Self::Denied => RestGatewayError::new("ACCESS_DENIED", status, "Forbidden"),
+            Self::ExplicitDeny => RestGatewayError {
+                message_key: "Message",
+                error_type: Some("AccessDeniedException"),
+                ..RestGatewayError::new(
+                    "ACCESS_DENIED",
+                    status,
+                    "User is not authorized to access this resource with an explicit deny",
+                )
+            },
+            Self::Configuration => RestGatewayError::new(
+                "AUTHORIZER_CONFIGURATION_ERROR",
+                status,
+                "Internal server error",
+            ),
+            Self::Execution => {
+                RestGatewayError::new("AUTHORIZER_FAILURE", status, "Internal server error")
+            }
+        }
+    }
+}
+
+impl From<InvokeFailure> for AuthorizerFailure {
+    fn from(failure: InvokeFailure) -> Self {
+        match failure {
+            InvokeFailure::Configuration
+            | InvokeFailure::LambdaRejected(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
+                Self::Configuration
+            }
+            InvokeFailure::Dispatch
+            | InvokeFailure::LambdaRejected(_)
+            | InvokeFailure::Timeout
+            | InvokeFailure::Http(_)
+            | InvokeFailure::ResponseTooLarge
+            | InvokeFailure::ResponseRead => Self::Execution,
+        }
+    }
+}
+
 /// Internal invocation causes remain distinct from control-plane AWS exceptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InvokeFailure {
     Configuration,
     Dispatch,
+    LambdaRejected(StatusCode),
     Timeout,
     Http(crate::http_integration::HttpIntegrationError),
     ResponseTooLarge,
@@ -138,6 +235,7 @@ impl InvokeFailure {
             Self::Timeout | Self::Http(HttpError::Timeout) => 504,
             Self::Configuration
             | Self::Dispatch
+            | Self::LambdaRejected(_)
             | Self::ResponseTooLarge
             | Self::ResponseRead
             | Self::Http(
@@ -174,7 +272,9 @@ impl InvokeFailure {
             ) => GatewayFailure::Configuration,
             // AWS's exact oversized backend response error is not yet verified.
             // Preserve its existing generic 500, rather than treating it as request 413.
-            Self::ResponseTooLarge | Self::Dispatch => GatewayFailure::Internal,
+            Self::ResponseTooLarge | Self::Dispatch | Self::LambdaRejected(_) => {
+                GatewayFailure::Internal
+            }
         }
     }
 
@@ -182,7 +282,7 @@ impl InvokeFailure {
         use crate::http_integration::HttpIntegrationError as HttpError;
         match self {
             Self::Configuration => "integration_configuration",
-            Self::Dispatch => "integration_dispatch",
+            Self::Dispatch | Self::LambdaRejected(_) => "integration_dispatch",
             Self::Timeout | Self::Http(HttpError::Timeout) => "integration_timeout",
             Self::Http(HttpError::InvalidUrl | HttpError::InvalidOrigin(_)) => {
                 "invalid_integration_url"

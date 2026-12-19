@@ -31,7 +31,22 @@ impl Ec2Handler {
         };
         input.dry_run()?;
         let handler = self.clone();
-        let key = (request.account_id.clone(), request.region.clone());
+        let key = {
+            let state = self
+                .scopes
+                .lock()
+                .map_err(|_| Self::sharing_unavailable())?;
+            self.owned_resource_key(
+                &state,
+                &request.account_id,
+                &request.region,
+                ResourceKind::Instance,
+                &id,
+            )
+            .ok_or_else(|| {
+                Ec2Error::new("InvalidInstanceID.NotFound", "The instance does not exist")
+            })?
+        };
         // The operation owns its completion even when the HTTP client disconnects.
         tokio::spawn(async move {
             let _permit = handler

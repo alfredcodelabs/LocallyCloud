@@ -1,6 +1,6 @@
 use locallycloud_state::StateDb;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD;
@@ -10,6 +10,7 @@ use locallycloud_core::integration::kms::{
     KmsGenerateDataKeyOutput, KmsGenerateDataKeyRequest, KmsKeySelector, KmsValidateKeyOutput,
     KmsValidateKeyRequest, SensitiveBytes,
 };
+use locallycloud_core::registry::ServiceRegistry;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -21,23 +22,81 @@ use crate::policy::KeyPolicy;
 use crate::store::KmsStore;
 
 mod aliases;
+mod grants;
 mod keys;
 mod rotation;
 
 pub(crate) struct KmsService {
     store: KmsStore,
+    pub(crate) registry: Weak<ServiceRegistry>,
     clock: Arc<dyn Fn() -> Result<f64, KmsError> + Send + Sync>,
 }
 
 impl KmsService {
+    fn internal_key_scope(&self, selector: &str, call: &KmsCallContext) -> Result<Scope, KmsError> {
+        let scope = Scope::for_key(selector, &call.account_id, &call.region)?;
+        if scope.account_id != call.account_id
+            && self.is_own_managed_alias(selector, &scope, &call.source_service)
+        {
+            return Err(KmsError::AccessDenied);
+        }
+        Ok(scope)
+    }
+
+    fn authorize_internal_key(
+        &self,
+        scope: &Scope,
+        key_id: &str,
+        call: &KmsCallContext,
+        action: &str,
+        encryption: &BTreeMap<String, String>,
+    ) -> Result<(), KmsError> {
+        self.store
+            .with_key(scope, key_id, |key| {
+                if !key.is_enabled() {
+                    return Err(inactive_key_error(key));
+                }
+                if key
+                    .owner_service
+                    .as_deref()
+                    .is_some_and(|owner| owner != call.source_service)
+                    || !self.internal_policy_allows(key, scope, call, action, encryption)
+                {
+                    return Err(KmsError::AccessDenied);
+                }
+                Ok(())
+            })
+            .ok_or(KmsError::NotFound)?
+    }
+
+    fn internal_key_id(
+        &self,
+        selector: &str,
+        scope: &Scope,
+        call: &KmsCallContext,
+        action: &str,
+        encryption: &BTreeMap<String, String>,
+    ) -> Result<String, KmsError> {
+        let id = self.resolve_key_selector(selector, scope)?;
+        self.authorize_internal_key(scope, &id, call, action, encryption)?;
+        self.rotate_if_due(scope, &id)?;
+        Ok(id)
+    }
+
     pub(crate) fn authorize_cached_key_internal(
         &self,
         request: locallycloud_core::integration::kms::KmsAuthorizeCachedKeyRequest,
     ) -> Result<(), KmsError> {
         validate_internal_call(&request.call)?;
         validate_internal_context(&request.encryption_context)?;
-        let scope = Scope::new(&request.call.account_id, &request.call.region);
-        let key_id = self.resolve_key_id(&request.key_id, &scope)?;
+        let scope = self.internal_key_scope(&request.key_id, &request.call)?;
+        let key_id = self.internal_key_id(
+            &request.key_id,
+            &scope,
+            &request.call,
+            request.action.as_str(),
+            &request.encryption_context,
+        )?;
         let envelope = crypto::parse_envelope(request.ciphertext.as_slice())?;
         if envelope.scope != scope || envelope.key_id != key_id {
             return Err(KmsError::InvalidCiphertext);
@@ -51,8 +110,9 @@ impl KmsService {
                     .owner_service
                     .as_deref()
                     .is_some_and(|owner| owner != request.call.source_service)
-                    || !internal_policy_allows(
+                    || !self.internal_policy_allows(
                         key,
+                        &scope,
                         &request.call,
                         request.action.as_str(),
                         &request.encryption_context,
@@ -109,6 +169,7 @@ impl KmsService {
         Ok(Self {
             store: KmsStore::new(db)?,
             clock,
+            registry: Weak::new(),
         })
     }
 
@@ -116,7 +177,6 @@ impl KmsService {
         &self,
         operation: &str,
         body: &Map<String, Value>,
-        account: &str,
         region: &str,
     ) -> Result<String, KmsError> {
         if operation != "Decrypt" || body.contains_key("KeyId") {
@@ -124,10 +184,10 @@ impl KmsService {
         }
         let envelope =
             crypto::parse_envelope(&decode_blob(body, "CiphertextBlob", crypto::MAX_ENVELOPE)?)?;
-        if envelope.scope != Scope::new(account, region) {
+        if envelope.scope.region != region {
             return Err(KmsError::InvalidCiphertext);
         }
-        Ok(envelope.key_id)
+        Ok(envelope.scope.key_arn(&envelope.key_id))
     }
 
     pub(crate) fn request_alias_name<'a>(
@@ -195,6 +255,7 @@ impl KmsService {
             "DisableKeyRotation" => self.set_key_rotation(body, &scope, false),
             "RotateKeyOnDemand" => self.rotate_on_demand(body, &scope),
             "PutKeyPolicy" => self.put_key_policy(body, &scope),
+            "RevokeGrant" => self.revoke_grant(body, &scope),
             "ScheduleKeyDeletion" => self.schedule_key_deletion(body, &scope),
             _ => Err(KmsError::Unsupported),
         }
@@ -215,11 +276,17 @@ impl KmsService {
             return Err(KmsError::Validation);
         }
         validate_internal_context(&encryption_context)?;
-        let scope = Scope::new(&call.account_id, &call.region);
+        let scope = self.internal_key_scope(&key_id, &call)?;
         let key_id = if self.is_own_managed_alias(&key_id, &scope, &call.source_service) {
             self.service_default_key(&scope, &call.source_service)?
         } else {
-            self.resolve_key_id(&key_id, &scope)?
+            self.internal_key_id(
+                &key_id,
+                &scope,
+                &call,
+                "kms:GenerateDataKey",
+                &encryption_context,
+            )?
         };
         let context = crypto::canonical_context(&encryption_context)?;
         let mut plaintext = Zeroizing::new(crypto::generate_data_key(number_of_bytes)?);
@@ -233,8 +300,9 @@ impl KmsService {
                     .owner_service
                     .as_deref()
                     .is_some_and(|owner| owner != call.source_service)
-                    || !internal_policy_allows(
+                    || !self.internal_policy_allows(
                         key,
+                        &scope,
                         &call,
                         "kms:GenerateDataKey",
                         &encryption_context,
@@ -272,13 +340,22 @@ impl KmsService {
         } = request;
         validate_internal_call(&call)?;
         validate_internal_context(&encryption_context)?;
-        let scope = Scope::new(&call.account_id, &call.region);
+        let scope = match &key {
+            KmsKeySelector::Explicit(key) => self.internal_key_scope(key, &call)?,
+            KmsKeySelector::ServiceDefault(_) => Scope::new(&call.account_id, &call.region),
+        };
         let key_id = match key {
             KmsKeySelector::Explicit(key_id) => {
                 if self.is_own_managed_alias(&key_id, &scope, &call.source_service) {
                     self.service_default_key(&scope, &call.source_service)?
                 } else {
-                    self.resolve_key_id(&key_id, &scope)?
+                    self.internal_key_id(
+                        &key_id,
+                        &scope,
+                        &call,
+                        "kms:Encrypt",
+                        &encryption_context,
+                    )?
                 }
             }
             KmsKeySelector::ServiceDefault(service) => {
@@ -302,7 +379,13 @@ impl KmsService {
                 if !key.is_enabled() {
                     return Err(inactive_key_error(key));
                 }
-                if !internal_policy_allows(key, &call, "kms:Encrypt", &encryption_context) {
+                if !self.internal_policy_allows(
+                    key,
+                    &scope,
+                    &call,
+                    "kms:Encrypt",
+                    &encryption_context,
+                ) {
                     return Err(KmsError::AccessDenied);
                 }
                 crypto::seal(
@@ -333,19 +416,20 @@ impl KmsService {
         } = request;
         validate_internal_call(&call)?;
         validate_internal_context(&encryption_context)?;
-        let scope = Scope::new(&call.account_id, &call.region);
         let ciphertext = Zeroizing::new(ciphertext.into_vec());
         let envelope = crypto::parse_envelope(&ciphertext)?;
-        if envelope.scope != scope {
+        let scope = envelope.scope.clone();
+        if scope.region != call.region {
             return Err(KmsError::InvalidCiphertext);
         }
         if let Some(requested) = requested_key_id {
-            if self.resolve_key_id(&requested, &scope)? != envelope.key_id {
+            if self.resolve_key_selector(&requested, &scope)? != envelope.key_id {
                 return Err(KmsError::InvalidCiphertext);
             }
         }
         let context = crypto::canonical_context(&encryption_context)?;
         let key_id = envelope.key_id.clone();
+        self.authorize_internal_key(&scope, &key_id, &call, "kms:Decrypt", &encryption_context)?;
         self.rotate_if_due(&scope, &key_id)?;
         let plaintext = self
             .store
@@ -360,7 +444,13 @@ impl KmsService {
                 if !key.is_enabled() {
                     return Err(inactive_key_error(key));
                 }
-                if !internal_policy_allows(key, &call, "kms:Decrypt", &encryption_context) {
+                if !self.internal_policy_allows(
+                    key,
+                    &scope,
+                    &call,
+                    "kms:Decrypt",
+                    &encryption_context,
+                ) {
                     return Err(KmsError::AccessDenied);
                 }
                 let material = key
@@ -380,7 +470,7 @@ impl KmsService {
         request: KmsValidateKeyRequest,
     ) -> Result<KmsValidateKeyOutput, KmsError> {
         validate_internal_call(&request.call)?;
-        let scope = Scope::new(&request.call.account_id, &request.call.region);
+        let scope = self.internal_key_scope(&request.key_id, &request.call)?;
         let key_id =
             if self.is_own_managed_alias(&request.key_id, &scope, &request.call.source_service) {
                 self.service_default_key_unrotated(&scope, &request.call.source_service)?
@@ -389,10 +479,12 @@ impl KmsService {
             };
         self.store
             .with_key(&scope, &key_id, |key| {
-                if key
-                    .owner_service
-                    .as_deref()
-                    .is_some_and(|owner| owner != request.call.source_service)
+                if (scope.account_id != request.call.account_id
+                    && key.manager != KeyManager::Customer)
+                    || key
+                        .owner_service
+                        .as_deref()
+                        .is_some_and(|owner| owner != request.call.source_service)
                 {
                     Err(KmsError::AccessDenied)
                 } else if key.is_enabled() {
@@ -507,7 +599,6 @@ impl KmsService {
                 "DryRunModifiers",
             ],
         )?;
-        reject_nonempty_array(body, "GrantTokens")?;
         reject_nonempty_array(body, "DryRunModifiers")?;
         require_enum(body, "EncryptionAlgorithm", "SYMMETRIC_DEFAULT")?;
         if body.contains_key("Recipient") || optional_bool(body, "DryRun")?.unwrap_or(false) {
@@ -525,6 +616,13 @@ impl KmsService {
         }
         let context = crypto::canonical_context(&encryption_context(body)?)?;
         let key_id = envelope.key_id.clone();
+        if let Some(tokens) = body.get("GrantTokens") {
+            self.store.validate_grant_tokens(
+                scope,
+                &key_id,
+                tokens.as_array().ok_or(KmsError::Validation)?,
+            )?;
+        }
         self.rotate_if_due(scope, &key_id)?;
         let key_arn = scope.key_arn(&key_id);
         let mut plaintext = self
@@ -682,61 +780,99 @@ fn inactive_key_error(key: &KeyRecord) -> KmsError {
     }
 }
 
-fn internal_policy_allows(
-    key: &KeyRecord,
-    call: &KmsCallContext,
-    action: &str,
-    encryption: &BTreeMap<String, String>,
-) -> bool {
-    if call.iam_policy_denied {
-        return false;
+impl KmsService {
+    fn internal_policy_allows(
+        &self,
+        key: &KeyRecord,
+        scope: &Scope,
+        call: &KmsCallContext,
+        action: &str,
+        encryption: &BTreeMap<String, String>,
+    ) -> bool {
+        let owner_account = &scope.account_id;
+        if call.iam_policy_denied {
+            return false;
+        }
+        let caller_account = call
+            .caller_arn
+            .as_deref()
+            .and_then(|arn| {
+                locallycloud_core::integration::arn::Arn::parse(arn)
+                    .ok()
+                    .map(|arn| arn.account_id)
+            })
+            .unwrap_or_else(|| call.account_id.clone());
+        if &caller_account != owner_account
+            && (key.manager != KeyManager::Customer || !call.iam_policy_allowed)
+        {
+            return false;
+        }
+        if call.replication_grant_id.is_none()
+            && !key.explicit_policy
+            && (call.caller_arn.is_none()
+                || (key.manager == KeyManager::Aws
+                    && matches!(call.source_service.as_str(), "ssm" | "secretsmanager")
+                    && key.owner_service.as_deref() == Some(call.source_service.as_str())))
+        {
+            // Unknown development identities retain permissive-mode behavior. The strict IAM
+            // capability sets iam_policy_denied for unresolved identities before reaching here.
+            return true;
+        }
+        let mut context = BTreeMap::from([
+            ("kms:calleraccount".into(), vec![caller_account.to_string()]),
+            (
+                "kms:viaservice".into(),
+                vec![format!(
+                    "{}.{}.amazonaws.com",
+                    call.source_service, call.region
+                )],
+            ),
+            (
+                "kms:encryptioncontextkeys".into(),
+                encryption.keys().cloned().collect(),
+            ),
+        ]);
+        if let Some(source) = &call.source {
+            context.insert("aws:sourcearn".into(), vec![source.arn.clone()]);
+            context.insert("aws:sourceaccount".into(), vec![source.account_id.clone()]);
+        }
+        if action == "kms:CreateGrant" && call.source_service == "dynamodb" {
+            context.insert("kms:grantisforawsresource".into(), vec!["true".into()]);
+        }
+        for (key, value) in encryption {
+            context
+                .entry(format!(
+                    "kms:encryptioncontext:{}",
+                    key.to_ascii_lowercase()
+                ))
+                .or_insert_with(Vec::new)
+                .push(value.clone());
+        }
+        let replication_grant = call.replication_grant_id.as_deref();
+        let grant_allows = || {
+            action == "kms:Decrypt"
+                && &caller_account == owner_account
+                && self.decrypt_grant_allows(
+                    scope,
+                    &key.key_id,
+                    call.grant_principal_id.as_deref(),
+                    encryption,
+                    replication_grant,
+                )
+        };
+        let replication_allowed = replication_grant.is_some() && grant_allows();
+        if replication_grant.is_some() && !replication_allowed {
+            return false;
+        }
+        key.policy.allows_with_grant(
+            call.caller_arn.as_deref(),
+            action,
+            owner_account,
+            call.iam_policy_allowed,
+            &context,
+            || replication_allowed || (replication_grant.is_none() && grant_allows()),
+        )
     }
-    if !key.explicit_policy
-        && (call.caller_arn.is_none()
-            || (key.manager == KeyManager::Aws
-                && matches!(call.source_service.as_str(), "ssm" | "secretsmanager")
-                && key.owner_service.as_deref() == Some(call.source_service.as_str())))
-    {
-        // Unknown development identities retain permissive-mode behavior. The strict IAM
-        // capability sets iam_policy_denied for unresolved identities before reaching here.
-        return true;
-    }
-    let caller_account = call
-        .caller_arn
-        .as_deref()
-        .filter(|arn| arn.starts_with("arn:"))
-        .and_then(|arn| arn.split(':').nth(4))
-        .unwrap_or(&call.account_id);
-    let mut context = BTreeMap::from([
-        ("kms:calleraccount".into(), vec![caller_account.to_string()]),
-        (
-            "kms:viaservice".into(),
-            vec![format!(
-                "{}.{}.amazonaws.com",
-                call.source_service, call.region
-            )],
-        ),
-        (
-            "kms:encryptioncontextkeys".into(),
-            encryption.keys().cloned().collect(),
-        ),
-    ]);
-    for (key, value) in encryption {
-        context
-            .entry(format!(
-                "kms:encryptioncontext:{}",
-                key.to_ascii_lowercase()
-            ))
-            .or_insert_with(Vec::new)
-            .push(value.clone());
-    }
-    key.policy.allows_in_context(
-        call.caller_arn.as_deref(),
-        action,
-        &call.account_id,
-        call.iam_policy_allowed,
-        &context,
-    )
 }
 
 fn policy_name(body: &Map<String, Value>) -> Result<(), KmsError> {
@@ -826,7 +962,9 @@ fn require_known_fields(body: &Map<String, Value>, known: &[&str]) -> Result<(),
     }
 }
 
-fn encryption_context(body: &Map<String, Value>) -> Result<BTreeMap<String, String>, KmsError> {
+pub(crate) fn encryption_context(
+    body: &Map<String, Value>,
+) -> Result<BTreeMap<String, String>, KmsError> {
     let Some(value) = body.get("EncryptionContext") else {
         return Ok(BTreeMap::new());
     };

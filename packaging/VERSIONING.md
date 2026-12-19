@@ -49,6 +49,252 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.1.9 release
+
+Proposed tag `v0.1.9`, packaging revision 1.
+
+- [Amplify Hosting](../docs/SERVICES.md#amplify-hosting) and [Gen 3](../docs/SERVICES.md#amplify-gen-3) are available, including prebuilt Gen 3 SSR.
+- [Athena](../docs/SERVICES.md#athena-and-duckdb) adds Iceberg v2 writes through DuckDB.
+- The dashboard adds [Billing](../docs/FINOPS.md) and Amplify resource explorers.
+
+[Back up state and keep the master key](../docs/FAQ.md#will-my-resources-survive-a-restart)
+before upgrading. Check the [RDS data directory setting](../docs/SETUP.md#configuration)
+if you use an explicit state database path. Complete the [release gates](#publish-a-release)
+before tagging.
+
+## 0.1.8 release
+
+Proposed tag `v0.1.8`, packaging revision 1.
+
+- EventBridge Global Endpoints and S3 Multi-Region Access Points add native
+  control and data paths for supported operations. S3 also routes global
+  bucket requests to their home region.
+- CloudFormation adds SNS topic policies and extends updates for DynamoDB
+  GlobalTable streams, CloudWatch Logs subscription filters and Firehose
+  Extended S3 prefixes. Pipe creation and replacement preserve existing
+  pipes when a name conflicts. See the [resource update matrix](../docs/SERVICES.md#resource-update-matrix).
+- Athena reads supported Hive Parquet tables and can write Parquet to S3
+  with `UNLOAD`. Configured DuckDB supports bounded CTE and window queries.
+  See [Athena and DuckDB](../docs/SERVICES.md#athena-and-duckdb).
+- Step Functions improves JSONata matching, execution history timestamps and
+  CloudWatch SDK integrations. EventBridge, Route 53, DynamoDB Streams and
+  load balancer listings improve filtering or pagination.
+- Service settings are resolved during startup. Review the
+  [configuration reference](../docs/SETUP.md#configuration) if you override
+  service limits or timeouts.
+
+Back up state and keep the original master key before upgrading. See
+[state backup guidance](../docs/FAQ.md#will-my-resources-survive-a-restart)
+and [service limits](../docs/SERVICES.md).
+
+The local Arch x86_64 candidate passed Rust 1.95 formatting and Clippy, with
+2,821 workspace tests passed and five ignored. The optimized binary passed the
+upgrade from the published 0.1.7 package, rootless Lambda delivery to S3, and
+restart. The extracted Arch package passed its startup check. Rust dependency
+audits passed, with the existing `chrono` and `unsafe-libyaml` maintenance warnings.
+Complete the release-diff security review, the final-commit CI matrix, and the
+Ubuntu 24.04 or WSL 2 checks before tagging.
+
+## 0.1.7 release
+
+Proposed tag: `v0.1.7`; packaging revision: 1.
+
+- [Multi-account workflows](../docs/SERVICES.md#multiple-accounts) add
+  Organizations/SCPs, RAM subnet and Advanced SSM sharing, account-scoped secret
+  filters, organization-shared Lambda layers and same-region EventBridge forwarding.
+- [Athena](../docs/SERVICES.md#athena-and-duckdb) adds SQL execution parameters,
+  scoped query history and client-token idempotency across restarts.
+- CloudFormation supports native SSM parameters, Lambda layer permissions and
+  DynamoDB deletion protection. Lambda validation/publishing/pagination, HTTP API
+  authorizers, S3 Select/multipart boundaries and unsupported TLS-name errors improve.
+- Debian CI caches dependencies and audit/license tools without removing release
+  gates. A remote warm-cache speedup has not yet been measured.
+
+Version 0.1.7 passed local Rust 1.95 formatting, workspace Clippy, build and 2,758
+workspace tests (five ignored). Upgrade from the published v0.1.6 and a candidate
+restart passed using private state. The version update changes only workspace
+package versions; external dependencies and product Rust source are unchanged.
+The release-diff whitebox review confirmed no high or critical issue. Dependency
+and license checks passed, and the server SBOM was regenerated for 0.1.7.
+
+Ubuntu 24.04 x86_64 (glibc 2.39, crun 1.14.1) passed real rootless Lambda → S3 and
+restart as a regular user with the source-equivalent CI73 Debian artifact. That
+artifact still reports 0.1.6; it does not certify installation of a 0.1.7 package.
+CI73 passed both architectures before the version update. Require CI and the
+packaging/install matrix on the final release commit before tagging.
+
+Known limitations include Lambda UpdateFunctionCode DryRun error fidelity,
+non-string EventBridge EventBusName fallback, remaining shared-VPC network
+acceptance and unmeasured AWS error precedence. See the
+[service scope](../docs/SERVICES.md). Back up state using the
+[state backup guidance](../docs/FAQ.md#will-my-resources-survive-a-restart).
+
+## 0.1.6 release
+
+Proposed tag: `v0.1.6`; packaging revision: 1.
+
+- API Gateway Lambda authorizers through CloudFormation, regional local invocation
+  URLs and HTTP/HTTPS on one port; see [API Gateway](../docs/SERVICES.md#api-gateway-endpoints-and-custom-domains).
+- Cross-account IAM/STS, KMS, secrets and API/Lambda integrations; native DynamoDB
+  customer-managed keys and owned-key multi-account MREC global tables.
+- [Lambda runtimes](../docs/LAMBDA.md) add Node.js 26 and Python 3.15; lifecycle
+  events and provisioned SQS FIFO mappings extend event-source support.
+- S3 bucket default storage classes and multipart part reads/events, Athena DuckDB
+  workgroups and IAM workload identity management. Workload credential issuance
+  remains unsupported.
+- Debian MSRV Clippy fixes in IAM, EventBridge and Athena; CI reports lint and
+  tests separately. Both dependency graphs pin `serde_json` 1.0.157 for
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
+Local checks passed: 2,599 workspace tests (five pre-existing ignored), Rust 1.95
+Clippy, dependency audits, the 0.1.5 upgrade probe and Ubuntu 24.04 OCI/restart checks.
+Before tagging, require the full CI packaging/install matrix on the final commit
+for both architectures. See [release gates](#publish-a-release).
+
+## 0.1.5 release
+
+Proposed tag: `v0.1.5`; packaging revision: 1. Publish after the candidate checks
+and release gates below pass.
+
+### SNS email subscriptions
+
+- `email` and `email-json` subscriptions deliver through the SES provider: `capture`
+  keeps messages locally, `resend` sends them. Confirmation emails link back to the
+  local endpoint; set `sns.auto_confirm_email_subscriptions` to skip confirmation
+  with `capture`. See [SNS email setup](../docs/SETUP.md#ses-configuration).
+- New settings `sns.email_sender` and `sns.auto_confirm_email_subscriptions`, with
+  their `LOCALLYCLOUD_SNS_*` environment variables. Both are optional.
+
+### CloudFormation
+
+- `AWS::SNS::Topic.Subscription` creates, adds and removes the topic's subscriptions.
+- Lambda-backed custom resources complete when their helper posts to the `ResponseURL`
+  host without a port, as `cfn-response` does.
+
+### Strict IAM messages
+
+Access-denied errors now use the AWS message format in every service that evaluates
+strict IAM, including KMS key policies: the caller ARN, the action, the resource
+and why it was denied. See [strict IAM](../docs/SERVICES.md#tool-compatibility).
+Error codes and HTTP statuses are unchanged.
+
+### Lambda
+
+- `HOME` is unset in guests unless the function or its image defines it, as in AWS.
+- Runtime packs on a different filesystem from the Lambda work directory are copied
+  once per pack version instead of into every environment, which filled the disk
+  under concurrent cold starts. See [runtime packs](../docs/LAMBDA.md#install-only-what-you-use).
+
+### Known limitations
+
+- SNS `Publish` accepts a `Subject` that AWS rejects (line breaks, control
+  characters or 100 characters or more). Email subscribers do not receive such a
+  message; the email is dropped without injecting headers.
+- In strict IAM, unsigned `ConfirmSubscription` links return 403. Use
+  `sns.auto_confirm_email_subscriptions` for email subscriptions in strict mode.
+
+### Upgrading from v0.1.4
+
+No migration is needed. Tests that match the old generic strict-mode denial text
+must expect the AWS message. Back up state as described in the
+[state backup guidance](../docs/FAQ.md#will-my-resources-survive-a-restart).
+
+### Candidate verification
+
+The Rust source at `95bbae3` plus the version update passed local formatting,
+workspace Clippy and the full workspace suite: 2,488 tests passed, with four ignored.
+The dependency check passed for both shipped Rust graphs, with the existing
+maintenance warnings for `chrono` and `unsafe-libyaml`. The server SBOM was
+regenerated; the ExtendDB worker graph is unchanged and its SBOM comes from CI.
+
+The [private-state upgrade probe](#local-release-checks) passed from the published
+0.1.4 package (SHA-256 `f92a1265…6fda`) to the candidate, including a restart.
+Startup took 0.10 s and peak memory stayed near 50 MiB.
+
+The locally tested binary's SHA-256 was
+`92e996f2cb0de6ba1736ded616a71a560a2ab3d2be0f30fa610495c566afc8b5`.
+Final package assets receive their own build hashes.
+
+The security audit covered the diff from `v0.1.4`: the whitebox review of all 173
+crate and slice steps, the dependency check above and strict-mode SDK checks of
+unsigned SNS links, denial messages and log secrets. It found no vulnerability; its
+two AWS-contract findings are the known limitations above. No threat model covers
+this scope.
+
+Pending before the tag: the VM/WSL install and Lambda/OCI checks on Ubuntu 24.04,
+and the CI and packages workflow on the release commit.
+
+## 0.1.4 release
+
+Proposed tag: `v0.1.4`; packaging revision: 1. Publish after the candidate checks
+and release gates below pass.
+
+### Lambda container images
+
+- `PackageType=Image` functions run images pushed to the local ECR, created and updated
+  through the Lambda API. See [container image functions](../docs/LAMBDA.md#container-image-functions).
+  CloudFormation, SAM and Terraform support for Image functions is not included yet.
+- ECR stores layers as encrypted files beside the state database and streams layer
+  uploads, so pushes are no longer limited to 64 MiB layers or the 128 MiB request limit.
+  Pending uploads have [shared capacity and idle-session limits](../docs/SERVICES.md#ecr-authorization-and-upload-limits).
+- `docker login`/`push`/`pull` work against `127.0.0.1:<port>` with default credentials
+  in permissive mode: registry tokens no longer require an IAM access key there, and
+  clients that send no TLS server name receive the endpoint certificate.
+
+### CloudFormation
+
+- `CancelUpdateStack`, `RollbackStack` and `ContinueUpdateRollback` with `ResourcesToSkip`.
+- Change sets keep their execution outcome across later updates; executing one deletes the
+  stack's other change sets, and stale change sets are `OBSOLETE`.
+- Changing a create-only property replaces the resource for
+  [supported types](../docs/SERVICES.md#resource-update-matrix),
+  keeping the old one until the update succeeds. IAM roles update boundaries, tags,
+  description and session duration in place.
+- Unsupported request options now fail with `UnsupportedOperation` instead of being
+  ignored. See [CloudFormation scope](../docs/SERVICES.md).
+
+### Fixes
+
+- WAFv2 control-plane operations are authorized in strict IAM, and Web ACLs, IP sets and
+  associations survive restarts. `CreateWebACL` and `UpdateWebACL` accept omitted `Rules`.
+- PartiQL authorization work is bounded per statement.
+- A failed EventBridge commit rolls back instead of leaving the service unavailable.
+- RDS returns a non-retryable `InvalidParameterCombination` when the PostgreSQL runtime is
+  missing, so Terraform fails fast; `AutoMinorVersionUpgrade` is modeled.
+- Firehose Iceberg buffering updates in place and supports wider schemas.
+
+### Upgrading from v0.1.3
+
+Follow the [state backup guidance](../docs/FAQ.md#will-my-resources-survive-a-restart)
+before upgrading. Include ECR's new layer files with the database; existing registry
+blobs remain readable.
+
+### Candidate verification
+
+The Rust source at `71e6768` passed local formatting, workspace Clippy on Rust
+1.95.0 and 1.99.1, and the full workspace suite: 2,475 tests passed, with four ignored.
+The SES retry and changed-credential checks also passed 20 repetitions each.
+The canonical review found no remaining findings in the fixes. Dependency and license
+checks passed for both shipped Rust graphs; their SBOMs remain valid because the
+dependency graphs did not change. Maintenance warnings remain for `chrono` and
+`unsafe-libyaml`.
+
+The [private-state upgrade probe](#local-release-checks) passed from the published
+0.1.3 package to the candidate, including a restart. In QEMU on Ubuntu 24.04
+`x86_64` with glibc 2.39 and crun 1.14.1, SDK checks passed for Node.js 22 Lambda
+ZIP functions writing S3, WAF requests without `Rules`, and PostgreSQL 18 in rootless
+OCI with UUIDv7. Lambda execution, S3 data and SQL rows survived a server restart.
+
+The locally tested binary's SHA-256 was
+`97f51de0c36eae8827838a25eae3ab46dd58f00c0326d88dd0380dc23cf23052`.
+Final package assets receive their own build hashes.
+
+Base commit `b490cfb` passed the
+[CI and packages workflow](https://github.com/alfredcodelabs/LocallyCloud/actions/runs/46057264718),
+including both Debian architectures, the installation matrix, ExtendDB, Arch,
+AppImages and release-bundle assembly. That run predates the final fixes. Run the
+workflow on the final release commit before creating `v0.1.4`.
+
 ## 0.1.3 release
 
 Proposed tag: `v0.1.3`; packaging revision: 1. Publish after the candidate checks
@@ -238,9 +484,8 @@ SHA-256. CI is configured to build native x86_64 and aarch64 images and check
 compute and AWS behavior need separate tests.
 See [AppImage requirements and usage](../docs/SETUP.md#appimage-without-installation).
 
-The [candidate validation](#candidate-validation) records the successful build and
-CLI smoke checks on both architectures. Server upgrade and VM/OCI checks remain
-separate release gates.
+The [0.1.4 candidate verification](#candidate-verification) records the baseline
+package CI and local upgrade and VM/OCI checks.
 
 ### Publish a release
 

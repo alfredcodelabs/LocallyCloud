@@ -229,6 +229,13 @@ async fn deployed_stack_topology_through_the_dashboard_endpoint() {
     assert!(edge("configured", "Bus", "Deliver"), "{model}");
     assert!(edge("dependency", "Inbox", "Deliver"), "{model}");
     assert!(edge("dependency", "Bus", "Deliver"), "{model}");
+    let rule = nodes.iter().find(|n| n["id"] == "Deliver").unwrap();
+    let source = rule["ruleArn"].as_str().unwrap();
+    assert!(
+        source.contains(":rule/architecture-review-bus/"),
+        "{source}"
+    );
+    verify_delivery_cost(&client, &server.endpoint, source).await;
     assert!(!model.to_string().contains("EventPattern"));
     assert!(!model
         .to_string()
@@ -239,4 +246,52 @@ async fn deployed_stack_topology_through_the_dashboard_endpoint() {
 
     drop(server);
     let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+async fn verify_delivery_cost(client: &reqwest::Client, endpoint: &str, source: &str) {
+    let response: Value = client
+        .post(format!("{endpoint}/"))
+        .header("content-type", "application/x-amz-json-1.1")
+        .header("x-amz-target", "AWSEvents.PutEvents")
+        .json(&serde_json::json!({"Entries":[{
+            "EventBusName":"architecture-review-bus","Source":"architecture-review",
+            "DetailType":"Review","Detail":"{}"
+        }]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["FailedEntryCount"], 0, "{response}");
+
+    for _ in 0..100 {
+        let report: Value = client
+            .post(format!("{endpoint}/_locallycloud/costs"))
+            .header("x-locallycloud-dashboard", "1")
+            .json(&serde_json::json!({"stack":STACK, "days":1}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(send) = report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["operation"] == "SendMessage")
+        {
+            assert_eq!(send["sourceArn"], source);
+            assert_eq!(send["usage"]["requests"], 1);
+            assert_eq!(report["pricedRequests"], 1);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("missing delivery from {source}");
 }

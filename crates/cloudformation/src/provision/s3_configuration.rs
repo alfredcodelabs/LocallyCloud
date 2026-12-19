@@ -1,5 +1,6 @@
 //! Translate the supported S3 control-plane configuration and preflight before creating buckets.
 use super::*;
+pub(super) mod replication;
 
 fn invalid() -> CfnError {
     CfnError::Validation("Invalid or unsupported S3 bucket configuration".into())
@@ -15,6 +16,154 @@ fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str, CfnError> {
 }
 fn element(name: &str, value: &str) -> String {
     format!("<{name}>{}</{name}>", xml_escape(value))
+}
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-configure.html
+const MAX_RETENTION_DAYS: u64 = 36_500;
+const MAX_RETENTION_YEARS: u64 = 100;
+pub(super) const OBJECT_LOCK_QUERY: &str = "object-lock";
+pub(super) const OBJECT_LOCK_CONFIGURATION: &str = "ObjectLockConfiguration";
+pub(super) const OBJECT_LOCK_ENABLED: &str = "ObjectLockEnabled";
+pub(super) const PUT_OBJECT_LOCK: &str = "PutObjectLockConfiguration";
+pub(super) const NO_DEFAULT_RETENTION: &str =
+    "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>";
+
+pub(super) fn object_lock_requested(props: &Value) -> bool {
+    props.get(OBJECT_LOCK_ENABLED).and_then(Value::as_bool) == Some(true)
+}
+
+pub(super) fn object_lock(logical: &str, value: &Value) -> Result<String, CfnError> {
+    let invalid = || {
+        CfnError::Validation(format!(
+        "AWS::S3::Bucket {logical} ObjectLockConfiguration requires Enabled and a default retention Mode with either Days or Years"
+    ))
+    };
+    known(logical, value, &[OBJECT_LOCK_ENABLED, "Rule"])?;
+    if value
+        .get(OBJECT_LOCK_ENABLED)
+        .is_some_and(|enabled| enabled.as_str() != Some("Enabled"))
+    {
+        return Err(invalid());
+    }
+    let Some(rule) = value.get("Rule") else {
+        return Ok(NO_DEFAULT_RETENTION.into());
+    };
+    known(logical, rule, &["DefaultRetention"])?;
+    let retention = rule.get("DefaultRetention").ok_or_else(invalid)?;
+    known(logical, retention, &["Mode", "Days", "Years"])?;
+    let mode = retention
+        .get("Mode")
+        .and_then(Value::as_str)
+        .filter(|mode| matches!(*mode, "GOVERNANCE" | "COMPLIANCE"))
+        .ok_or_else(invalid)?;
+    let (unit, duration, limit) = match (retention.get("Days"), retention.get("Years")) {
+        (Some(days), None) => ("Days", days, MAX_RETENTION_DAYS),
+        (None, Some(years)) => ("Years", years, MAX_RETENTION_YEARS),
+        _ => return Err(invalid()),
+    };
+    let duration = duration
+        .as_u64()
+        .filter(|value| (1..=limit).contains(value))
+        .ok_or_else(|| {
+            CfnError::Validation(format!(
+            "AWS::S3::Bucket {logical} ObjectLockConfiguration {unit} must be between 1 and {limit}"
+        ))
+        })?;
+    Ok(format!(
+        "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>{}{}</DefaultRetention></Rule></ObjectLockConfiguration>",
+        element("Mode", mode), element(unit, &duration.to_string())
+    ))
+}
+
+pub(super) fn default_storage_class(logical: &str, value: &Value) -> Result<String, CfnError> {
+    let class = value
+        .as_str()
+        .filter(|class| matches!(*class, "STANDARD" | "INTELLIGENT_TIERING"))
+        .ok_or_else(|| {
+            CfnError::Validation(format!(
+            "AWS::S3::Bucket {logical} DefaultStorageClass must be STANDARD or INTELLIGENT_TIERING"
+        ))
+        })?;
+    Ok(format!(
+        "<DefaultStorageClassConfiguration>{}</DefaultStorageClassConfiguration>",
+        element("DefaultStorageClass", class)
+    ))
+}
+pub(super) fn notification(logical: &str, value: &Value) -> Result<String, CfnError> {
+    known(
+        logical,
+        value,
+        &[
+            "EventBridgeConfiguration",
+            "QueueConfigurations",
+            "TopicConfigurations",
+            "LambdaConfigurations",
+        ],
+    )?;
+    let mut xml = String::from("<NotificationConfiguration>");
+    if let Some(bridge) = value.get("EventBridgeConfiguration") {
+        known(logical, bridge, &["EventBridgeEnabled"])?;
+        match bridge.get("EventBridgeEnabled").and_then(Value::as_bool) {
+            Some(true) => xml.push_str("<EventBridgeConfiguration/>"),
+            Some(false) => {}
+            None => return Err(invalid()),
+        }
+    }
+    for (property, tag, target, target_tag) in [
+        (
+            "QueueConfigurations",
+            "QueueConfiguration",
+            "Queue",
+            "Queue",
+        ),
+        (
+            "TopicConfigurations",
+            "TopicConfiguration",
+            "Topic",
+            "Topic",
+        ),
+        (
+            "LambdaConfigurations",
+            "CloudFunctionConfiguration",
+            "Function",
+            "CloudFunction",
+        ),
+    ] {
+        let Some(entries) = value.get(property) else {
+            continue;
+        };
+        for entry in entries.as_array().ok_or_else(invalid)? {
+            known(logical, entry, &["Event", target, "Filter"])?;
+            xml.push_str(&format!("<{tag}>"));
+            xml.push_str(&element(target_tag, string(entry, target)?));
+            xml.push_str(&element("Event", string(entry, "Event")?));
+            if let Some(filter) = entry.get("Filter") {
+                known(logical, filter, &["S3Key"])?;
+                let key = filter.get("S3Key").ok_or_else(invalid)?;
+                known(logical, key, &["Rules"])?;
+                let rules = key
+                    .get("Rules")
+                    .and_then(Value::as_array)
+                    .ok_or_else(invalid)?;
+                xml.push_str("<Filter><S3Key>");
+                for rule in rules {
+                    known(logical, rule, &["Name", "Value"])?;
+                    xml.push_str("<FilterRule>");
+                    xml.push_str(&element("Name", string(rule, "Name")?));
+                    xml.push_str(&element("Value", string(rule, "Value")?));
+                    xml.push_str("</FilterRule>");
+                }
+                xml.push_str("</S3Key></Filter>");
+            }
+            xml.push_str(&format!("</{tag}>"));
+        }
+    }
+    xml.push_str("</NotificationConfiguration>");
+    locallycloud_s3::notifications::parse_configuration(xml.as_bytes()).map_err(|error| {
+        CfnError::Validation(format!(
+            "S3 notification configuration for {logical}: {error}"
+        ))
+    })?;
+    Ok(xml)
 }
 fn optional(
     xml: &mut String,
@@ -69,6 +218,8 @@ pub(super) fn logging(logical: &str, value: &Value) -> Result<String, CfnError> 
         element("TargetPrefix", prefix)
     ))
 }
+const MAX_LIFECYCLE_SIZE_DIGITS: usize = 20;
+
 pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError> {
     known(logical, value, &["Rules"])?;
     let rules = value
@@ -86,12 +237,17 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
                 "Status",
                 "Prefix",
                 "TagFilters",
+                "ObjectSizeGreaterThan",
+                "ObjectSizeLessThan",
                 "ExpirationInDays",
                 "ExpirationDate",
                 "ExpiredObjectDeleteMarker",
                 "Transitions",
+                "Transition",
                 "NoncurrentVersionExpiration",
+                "NoncurrentVersionExpirationInDays",
                 "NoncurrentVersionTransitions",
+                "NoncurrentVersionTransition",
                 "AbortIncompleteMultipartUpload",
             ],
         )?;
@@ -101,6 +257,20 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
         let mut filters = String::new();
         optional(&mut filters, rule, "Prefix", "Prefix", false)?;
         let mut count = usize::from(rule.get("Prefix").is_some());
+        for field in ["ObjectSizeGreaterThan", "ObjectSizeLessThan"] {
+            if let Some(size) = rule.get(field) {
+                let size = size
+                    .as_str()
+                    .filter(|size| size.len() <= MAX_LIFECYCLE_SIZE_DIGITS)
+                    .ok_or_else(|| {
+                        CfnError::Validation(format!(
+                            "AWS::S3::Bucket {logical} LifecycleConfiguration.Rules.{field} must be a string of at most {MAX_LIFECYCLE_SIZE_DIGITS} digits; quote the size in the template"
+                        ))
+                    })?;
+                filters.push_str(&element(field, size));
+                count += 1;
+            }
+        }
         if let Some(tags) = rule.get("TagFilters") {
             let tags = tags
                 .as_array()
@@ -148,7 +318,12 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
             }
             xml.push_str("</Expiration>");
         }
-        if let Some(expiration) = rule.get("NoncurrentVersionExpiration") {
+        let legacy_expiration = "NoncurrentVersionExpirationInDays";
+        let noncurrent_expiration = rule.get("NoncurrentVersionExpiration");
+        if rule.get(legacy_expiration).is_some() && noncurrent_expiration.is_some() {
+            return Err(invalid());
+        }
+        if let Some(expiration) = noncurrent_expiration {
             known(
                 logical,
                 expiration,
@@ -173,6 +348,10 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
                 true,
             )?;
             xml.push_str("</NoncurrentVersionExpiration>");
+        } else if rule.get(legacy_expiration).is_some() {
+            xml.push_str("<NoncurrentVersionExpiration>");
+            optional(&mut xml, rule, legacy_expiration, "NoncurrentDays", true)?;
+            xml.push_str("</NoncurrentVersionExpiration>");
         }
         for (field, tag, noncurrent) in [
             ("Transitions", "Transition", false),
@@ -182,50 +361,54 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
                 true,
             ),
         ] {
-            if let Some(transitions) = rule.get(field) {
-                let transitions = transitions
+            let transitions = match (rule.get(tag), rule.get(field)) {
+                (None, None) => continue,
+                (Some(single), None) => std::slice::from_ref(single),
+                (None, Some(many)) => many
                     .as_array()
                     .filter(|values| !values.is_empty() && values.len() <= 10)
-                    .ok_or_else(invalid)?;
-                for transition in transitions {
-                    known(
-                        logical,
-                        transition,
-                        if noncurrent {
-                            &[
-                                "StorageClass",
-                                "TransitionInDays",
-                                "NewerNoncurrentVersions",
-                            ]
-                        } else {
-                            &["StorageClass", "TransitionInDays", "TransitionDate"]
-                        },
-                    )?;
-                    xml.push_str(&format!("<{tag}>"));
-                    xml.push_str(&element(
-                        "StorageClass",
-                        string(transition, "StorageClass")?,
-                    ));
+                    .ok_or_else(invalid)?
+                    .as_slice(),
+                (Some(_), Some(_)) => return Err(invalid()),
+            };
+            for transition in transitions {
+                known(
+                    logical,
+                    transition,
+                    if noncurrent {
+                        &[
+                            "StorageClass",
+                            "TransitionInDays",
+                            "NewerNoncurrentVersions",
+                        ]
+                    } else {
+                        &["StorageClass", "TransitionInDays", "TransitionDate"]
+                    },
+                )?;
+                xml.push_str(&format!("<{tag}>"));
+                xml.push_str(&element(
+                    "StorageClass",
+                    string(transition, "StorageClass")?,
+                ));
+                optional(
+                    &mut xml,
+                    transition,
+                    "TransitionInDays",
+                    if noncurrent { "NoncurrentDays" } else { "Days" },
+                    true,
+                )?;
+                if noncurrent {
                     optional(
                         &mut xml,
                         transition,
-                        "TransitionInDays",
-                        if noncurrent { "NoncurrentDays" } else { "Days" },
+                        "NewerNoncurrentVersions",
+                        "NewerNoncurrentVersions",
                         true,
                     )?;
-                    if noncurrent {
-                        optional(
-                            &mut xml,
-                            transition,
-                            "NewerNoncurrentVersions",
-                            "NewerNoncurrentVersions",
-                            true,
-                        )?;
-                    } else {
-                        optional(&mut xml, transition, "TransitionDate", "Date", false)?;
-                    }
-                    xml.push_str(&format!("</{tag}>"));
+                } else {
+                    optional(&mut xml, transition, "TransitionDate", "Date", false)?;
                 }
+                xml.push_str(&format!("</{tag}>"));
             }
         }
         if let Some(abort) = rule.get("AbortIncompleteMultipartUpload") {
@@ -255,14 +438,40 @@ mod tests {
     use std::sync::Arc;
     #[test]
     fn unsupported_and_malformed_properties_are_rejected_during_preflight() {
+        for value in [
+            json!(null),
+            json!(true),
+            json!("GLACIER"),
+            json!({"DefaultStorageClass":"STANDARD"}),
+        ] {
+            assert!(default_storage_class("Bucket", &value).is_err());
+        }
         for properties in [
             json!({"Rules":[]}),
             json!({"Rules":[{"Status":"Enabled","Unknown":1}]}),
             json!({"Rules":[{"Status":"Enabled","ExpirationInDays":-1}]}),
             json!({"Rules":[{"Status":"Enabled","ExpirationInDays":1,"ExpiredObjectDeleteMarker":true}]}),
             json!({"Rules":[{"Status":"Enabled","Transitions":[{"StorageClass":"UNKNOWN","TransitionInDays":1}]}]}),
+            json!({"Rules":[{"Status":"Enabled","ExpirationInDays":3,"ObjectSizeGreaterThan":"100","ObjectSizeLessThan":"100"}]}),
+            json!({"Rules":[{"Status":"Enabled","NoncurrentVersionExpiration":{"NoncurrentDays":3},"NoncurrentVersionExpirationInDays":3}]}),
+            json!({"Rules":[{"Status":"Enabled","Transition":{"StorageClass":"GLACIER","TransitionInDays":1},"Transitions":[{"StorageClass":"GLACIER","TransitionInDays":1}]}]}),
         ] {
             assert!(lifecycle("Bucket", &properties).is_err(), "{properties}");
+        }
+        // CloudFormation models both size filters as strings.
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-s3-bucket-rule.html
+        for field in ["ObjectSizeGreaterThan", "ObjectSizeLessThan"] {
+            let mut properties = json!({"Rules":[{"Status":"Enabled","ExpirationInDays":3}]});
+            properties["Rules"][0][field] = json!(100);
+            assert!(matches!(
+                lifecycle("Bucket", &properties),
+                Err(CfnError::Validation(message))
+                    if message.contains(field) && message.contains("quote the size")
+            ));
+            properties["Rules"][0][field] = json!("100");
+            assert!(lifecycle("Bucket", &properties)
+                .unwrap()
+                .contains(&format!("<{field}>100</{field}>")));
         }
         assert!(ownership(
             "Bucket",
@@ -276,6 +485,30 @@ mod tests {
         .is_err());
         let xml = lifecycle("Bucket",&json!({"Rules":[{"Id":"tagged","Status":"Enabled","Prefix":"parquet/","TagFilters":[{"Key":"archive","Value":"true"}],"Transitions":[{"StorageClass":"GLACIER_IR","TransitionInDays":0}]}]})).unwrap();
         assert!(xml.contains("<And><Prefix>parquet/</Prefix><Tag>"));
+    }
+
+    #[test]
+    fn notification_targets_and_filters_use_native_validation() {
+        let xml = notification("Bucket", &json!({
+            "EventBridgeConfiguration":{"EventBridgeEnabled":true},
+            "QueueConfigurations":[{"Event":"s3:MultipartUpload:PartUploaded", "Queue":"arn:aws:sqs:us-east-1:000000000000:parts", "Filter":{"S3Key":{"Rules":[{"Name":"prefix", "Value":"incoming/&"}]}}}],
+            "LambdaConfigurations":[{"Event":"s3:ObjectCreated:Put", "Function":"arn:aws:lambda:us-east-1:000000000000:function:processor"}],
+            "TopicConfigurations":[{"Event":"s3:ObjectCreated:Copy", "Topic":"arn:aws:sns:us-east-1:000000000000:copies"}]
+        })).unwrap();
+        let parsed = locallycloud_s3::notifications::parse_configuration(xml.as_bytes()).unwrap();
+        assert!(parsed.event_bridge);
+        assert_eq!(parsed.queues.len(), 1);
+        assert_eq!(parsed.lambdas.len(), 1);
+        assert_eq!(parsed.topics.len(), 1);
+        assert!(xml.contains("incoming/&amp;"));
+        for value in [
+            json!({"QueueConfigurations":[{"Event":"s3:Unknown", "Queue":"arn:aws:sqs:us-east-1:000000000000:parts"}]}),
+            json!({"QueueConfigurations":[{"Event":"s3:ObjectCreated:Put", "Queue":"bad-arn"}]}),
+            json!({"EventBridgeConfiguration":{"EventBridgeEnabled":"true"}}),
+            json!({"LambdaConfigurations":[{"Event":"s3:ObjectCreated:Put", "Function":"arn:aws:lambda:us-east-1:000000000000:function:processor", "Filter":{"S3Key":{"Rules":[{"Name":"unknown", "Value":"x"}]}}}]}),
+        ] {
+            assert!(notification("Bucket", &value).is_err(), "{value}");
+        }
     }
     #[tokio::test]
     async fn native_configs_are_updated_removed_and_rolled_back_from_actual_backend_snapshot() {
@@ -294,7 +527,22 @@ mod tests {
             )
             .await
             .unwrap();
-        let properties = json!({"BucketName":"review-source", "LifecycleConfiguration":{"Rules":[{"Id":"expire","Status":"Enabled","ExpirationInDays":2}]},"OwnershipControls":{"Rules":[{"ObjectOwnership":"BucketOwnerEnforced"}]},"LoggingConfiguration":{"DestinationBucketName":"review-access-logs","LogFilePrefix":"access/"}});
+        let properties = json!({
+            "BucketName": "review-source",
+            "LifecycleConfiguration": {"Rules": [{
+                "Id": "archive",
+                "Status": "Enabled",
+                "Prefix": "parquet/",
+                "ObjectSizeGreaterThan": "128",
+                "ObjectSizeLessThan": "1048576",
+                "ExpirationInDays": 365,
+                "Transition": {"StorageClass": "GLACIER", "TransitionInDays": 60},
+                "NoncurrentVersionExpirationInDays": 365,
+                "NoncurrentVersionTransition": {"StorageClass": "GLACIER_IR", "TransitionInDays": 30}
+            }]},
+            "OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]},
+            "LoggingConfiguration": {"DestinationBucketName": "review-access-logs", "LogFilePrefix": "access/"}
+        });
         let resource = provisioner
             .s3_bucket("Source", "review", &properties)
             .await
@@ -310,6 +558,23 @@ mod tests {
                 200
             );
         }
+        let (_, lifecycle_xml) = provisioner
+            .call(
+                "s3",
+                Method::GET,
+                &get("lifecycle"),
+                path_host(),
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+        let lifecycle_xml = std::str::from_utf8(&lifecycle_xml).unwrap();
+        assert!(lifecycle_xml.contains("<And><Prefix>parquet/</Prefix><ObjectSizeGreaterThan>128</ObjectSizeGreaterThan><ObjectSizeLessThan>1048576</ObjectSizeLessThan></And>"));
+        assert!(lifecycle_xml.contains("<NoncurrentVersionExpiration><NoncurrentDays>365</NoncurrentDays></NoncurrentVersionExpiration>"));
+        assert!(lifecycle_xml.contains(
+            "<Transition><StorageClass>GLACIER</StorageClass><Days>60</Days></Transition>"
+        ));
+        assert!(lifecycle_xml.contains("<NoncurrentVersionTransition><StorageClass>GLACIER_IR</StorageClass><NoncurrentDays>30</NoncurrentDays></NoncurrentVersionTransition>"));
         let out_of_band = lifecycle(
             "Source",
             &json!({"Rules":[{"Id":"manual","Status":"Enabled","ExpirationInDays":7}]}),
@@ -326,7 +591,7 @@ mod tests {
             .await
             .unwrap();
         let mut changed = properties.clone();
-        changed["LifecycleConfiguration"]["Rules"][0]["ExpirationInDays"] = json!(9);
+        changed["LifecycleConfiguration"]["Rules"][0]["ExpirationInDays"] = json!(366);
         changed["LoggingConfiguration"]["DestinationBucketName"] = json!("missing-access-logs");
         assert!(provisioner
             .update_s3_bucket(
@@ -391,5 +656,289 @@ mod tests {
             .delete_bucket("review-access-logs")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn object_lock_configuration_is_applied_updated_and_removed_without_disabling_lock() {
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_s3::register(&registry);
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-2".into(),
+            "000000000000".into(),
+        );
+        let original = json!({
+            "BucketName": "cfn-object-lock",
+            "ObjectLockEnabled": true,
+            "VersioningConfiguration": {"Status": "Enabled"},
+            "ObjectLockConfiguration": {
+                "ObjectLockEnabled": "Enabled",
+                "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 5}}
+            },
+        });
+        let mut invalid = original.clone();
+        invalid["ObjectLockConfiguration"]["Rule"]["DefaultRetention"]["Years"] = json!(1);
+        assert!(provisioner
+            .s3_bucket("Bucket", "test", &invalid)
+            .await
+            .is_err());
+        assert_eq!(
+            provisioner
+                .call(
+                    "s3",
+                    Method::HEAD,
+                    "/cfn-object-lock",
+                    path_host(),
+                    Bytes::new()
+                )
+                .await
+                .unwrap()
+                .0,
+            404
+        );
+
+        let resource = provisioner
+            .s3_bucket("Bucket", "test", &original)
+            .await
+            .unwrap();
+        let get = || {
+            provisioner.call(
+                "s3",
+                Method::GET,
+                "/cfn-object-lock?object-lock",
+                path_host(),
+                Bytes::new(),
+            )
+        };
+        let (status, xml) = get().await.unwrap();
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&xml).contains("<Mode>GOVERNANCE</Mode><Days>5</Days>"));
+
+        // Out-of-band changes to the live retention rule must survive a failed update.
+        let drift = json!({"Rule": {"DefaultRetention": {"Mode":"GOVERNANCE", "Days": 7}}});
+        provisioner
+            .put_s3_bucket_configuration(
+                "Bucket",
+                &resource.ref_value,
+                OBJECT_LOCK_QUERY,
+                PUT_OBJECT_LOCK,
+                object_lock("Bucket", &drift).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut next = original.clone();
+        next[OBJECT_LOCK_CONFIGURATION] =
+            json!({"Rule": {"DefaultRetention": {"Mode":"COMPLIANCE", "Years": 1}}});
+        let mut rejected = next.clone();
+        rejected["LoggingConfiguration"] =
+            json!({"DestinationBucketName": "nonexistent-lock-logs"});
+        assert!(provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &rejected,
+                Replacement::Update(ResourcePolicy::Delete)
+            )
+            .await
+            .is_err());
+        let (_, restored) = get().await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&restored).contains("<Mode>GOVERNANCE</Mode><Days>7</Days>")
+        );
+
+        provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &next,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        let (_, updated) = get().await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&updated).contains("<Mode>COMPLIANCE</Mode><Years>1</Years>")
+        );
+
+        let disabled = json!({"BucketName":"cfn-object-lock", "ObjectLockEnabled":false});
+        let disable_error = provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &next,
+                &disabled,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap_err();
+        assert!(disable_error
+            .to_string()
+            .contains("Object Lock cannot be disabled"));
+        let (_, unchanged) = get().await.unwrap();
+        assert_eq!(unchanged, updated);
+
+        let removed = json!({"BucketName":"cfn-object-lock", "ObjectLockEnabled":true});
+        provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &next,
+                &removed,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        let (status, xml) = get().await.unwrap();
+        assert_eq!(status, 200);
+        let xml = String::from_utf8_lossy(&xml);
+        assert!(xml.contains("<ObjectLockEnabled>Enabled</ObjectLockEnabled>"));
+        assert!(!xml.contains("<Rule>"));
+        let (_, versioning) = provisioner
+            .call(
+                "s3",
+                Method::GET,
+                "/cfn-object-lock?versioning",
+                path_host(),
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&versioning).contains("<Status>Enabled</Status>"));
+
+        let unlocked = json!({"BucketName":"cfn-unlocked-bucket"});
+        let resource = provisioner
+            .s3_bucket("Bucket", "test", &unlocked)
+            .await
+            .unwrap();
+        let enable = json!({"BucketName":"cfn-unlocked-bucket", "ObjectLockEnabled":true});
+        let enable_error = provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &unlocked,
+                &enable,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(enable_error, CfnError::Unsupported(_)));
+        assert_eq!(
+            provisioner
+                .call(
+                    "s3",
+                    Method::GET,
+                    "/cfn-unlocked-bucket?object-lock",
+                    path_host(),
+                    Bytes::new()
+                )
+                .await
+                .unwrap()
+                .0,
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn default_storage_class_is_reset_and_actual_snapshot_is_restored_on_failure() {
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_s3::register(&registry);
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-2".into(),
+            "000000000000".into(),
+        );
+        let original =
+            json!({"BucketName":"class-defaults", "DefaultStorageClass":"INTELLIGENT_TIERING"});
+        let resource = provisioner
+            .s3_bucket("Bucket", "test", &original)
+            .await
+            .unwrap();
+        let get = || {
+            provisioner.call(
+                "s3",
+                Method::GET,
+                "/class-defaults?default-storage-class",
+                path_host(),
+                Bytes::new(),
+            )
+        };
+        let (_, xml) = get().await.unwrap();
+        assert!(String::from_utf8_lossy(&xml).contains("INTELLIGENT_TIERING"));
+
+        let failed = json!({"BucketName":"class-defaults", "DefaultStorageClass":"STANDARD", "LoggingConfiguration":{"DestinationBucketName":"missing-log-bucket"}});
+        assert!(provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &failed,
+                Replacement::Update(ResourcePolicy::Delete)
+            )
+            .await
+            .is_err());
+        let (_, xml) = get().await.unwrap();
+        assert!(String::from_utf8_lossy(&xml).contains("INTELLIGENT_TIERING"));
+
+        // Backend drift must survive rollback rather than being overwritten with the old template.
+        provisioner
+            .put_s3_bucket_configuration(
+                "Bucket",
+                "class-defaults",
+                "default-storage-class",
+                "PutBucketDefaultStorageClass",
+                default_storage_class("Bucket", &json!("STANDARD")).unwrap(),
+            )
+            .await
+            .unwrap();
+        let failed = json!({"BucketName":"class-defaults", "DefaultStorageClass":"STANDARD", "LoggingConfiguration":{"DestinationBucketName":"missing-log-bucket"}});
+        assert!(provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &failed,
+                Replacement::Update(ResourcePolicy::Delete)
+            )
+            .await
+            .is_err());
+        let (_, xml) = get().await.unwrap();
+        assert!(String::from_utf8_lossy(&xml)
+            .contains("<DefaultStorageClass>STANDARD</DefaultStorageClass>"));
+
+        let standard = json!({"BucketName":"class-defaults"});
+        provisioner
+            .update_s3_bucket(
+                "Bucket",
+                &resource,
+                &original,
+                &standard,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        let (_, xml) = get().await.unwrap();
+        assert!(String::from_utf8_lossy(&xml)
+            .contains("<DefaultStorageClass>STANDARD</DefaultStorageClass>"));
+        let invalid = json!({"BucketName":"invalid-class-bucket", "DefaultStorageClass":"GLACIER"});
+        assert!(provisioner
+            .s3_bucket("Invalid", "test", &invalid)
+            .await
+            .is_err());
+        assert_eq!(
+            provisioner
+                .call(
+                    "s3",
+                    Method::HEAD,
+                    "/invalid-class-bucket",
+                    path_host(),
+                    Bytes::new()
+                )
+                .await
+                .unwrap()
+                .0,
+            404
+        );
     }
 }

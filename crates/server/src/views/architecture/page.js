@@ -14,6 +14,13 @@ const STACK_PAGES = 20;
 const DESIGN_KINDS = ["External actor", "Process", "Data store"];
 const ICONS = new Set([
   "acm",
+  "amplify",
+  "ce",
+  "bcm-pricing-calculator",
+  "organizations",
+  "ram",
+  "ses",
+
   "apigateway",
   "athena",
   "cloudformation",
@@ -45,6 +52,10 @@ const ICONS = new Set([
   "xray",
 ]);
 const ICON_ALIASES = new Map([
+  ["amplifygen3", "amplify"],
+  ["amplifyuibuilder", "amplify"],
+  ["bcmpricingcalculator", "bcm-pricing-calculator"],
+  ["costexplorer", "ce"],
   ["apigatewayv2", "apigateway"],
   ["cognito", "cognito-idp"],
   ["kinesisfirehose", "firehose"],
@@ -56,6 +67,9 @@ const ICON_ALIASES = new Map([
   ["eventschemas", "events"],
 ]);
 
+function matches(node, query) {
+  return `${node.name} ${node.type}`.toLowerCase().includes(query);
+}
 function serviceIcon(type) {
   const service = type.split("::")[1]?.toLowerCase() || "";
   const id = ICON_ALIASES.get(service) || service;
@@ -506,35 +520,40 @@ export function mount(root, ctx) {
               }
             },
           }),
-          h(
-            "label",
-            { cls: "ar-file", title: t("arOpenJsonHint") },
-            h("span", { text: t("arOpenJson") }),
-            h("input", {
-              id: "ar-import",
-              type: "file",
-              accept: "application/json,.json",
-              onchange: openReview,
-            }),
-          ),
           h("button", {
             type: "button",
             id: "ar-save",
             text: t("arSaveJson"),
             onclick: saveReview,
           }),
-          h("button", {
-            type: "button",
-            id: "ar-export-svg",
-            text: t("arExportSvg"),
-            onclick: exportSvg,
-          }),
-          h("button", {
-            type: "button",
-            id: "ar-export-threat-dragon",
-            text: t("arExportThreatDragon"),
-            onclick: exportThreatDragon,
-          }),
+          h("details", { cls: "ar-files" },
+            h("summary", { text: t("arFiles") }),
+            h("div", { cls: "ar-actions" },
+              h(
+                "label",
+                { cls: "ar-file", title: t("arOpenJsonHint") },
+                h("span", { text: t("arOpenJson") }),
+                h("input", {
+                  id: "ar-import",
+                  type: "file",
+                  accept: "application/json,.json",
+                  onchange: openReview,
+                }),
+              ),
+              h("button", {
+                type: "button",
+                id: "ar-export-svg",
+                text: t("arExportSvg"),
+                onclick: exportSvg,
+              }),
+              h("button", {
+                type: "button",
+                id: "ar-export-threat-dragon",
+                text: t("arExportThreatDragon"),
+                onclick: exportThreatDragon,
+              }),
+            ),
+          ),
           h("a", {
             href: ctx.contextual(ctx.homePath() + "architecture/"),
             text: t("arOtherStack"),
@@ -547,8 +566,10 @@ export function mount(root, ctx) {
         role: "status",
         "aria-live": "polite",
       }),
-      h("p", { cls: "dim ar-evidence", text: t("arEvidenceNote") }),
       h("p", { cls: "dim", id: "ar-counts" }),
+      h("section", { id: "ar-boundaries", cls: "ar-overview ar-boundaries", hidden: true }),
+      h("section", { id: "ar-overview", cls: "ar-overview", hidden: true }),
+      h("p", { cls: "dim ar-evidence", text: t("arEvidenceNote") }),
       h("nav", {
         id: "ar-phases",
         cls: "ar-phases",
@@ -600,7 +621,20 @@ export function mount(root, ctx) {
                 id: "ar-search",
                 type: "search",
                 placeholder: t("arFindPlaceholder"),
-                oninput: renderGraph,
+                oninput: () => {
+                  $("browser").open = !!$("search").value.trim();
+                  renderServices(diagram());
+                  const query = $("search").value.trim().toLowerCase();
+                  const nodes = new Map(diagram().nodes.map((n) => [n.id, n]));
+                  for (const el of $("canvas").querySelectorAll(".ar-node")) {
+                    el.classList.toggle("dim", !matches(nodes.get(el.dataset.node), query));
+                  }
+                },
+                onkeydown: (event) => {
+                  if (event.key === "Enter") {
+                    $("services").querySelector("button")?.click();
+                  }
+                },
               }),
             ),
             h(
@@ -648,6 +682,11 @@ export function mount(root, ctx) {
               }),
             ),
           ),
+          h("details", { id: "ar-browser", cls: "ar-browser" },
+            h("summary", { text: t("arServices") }),
+            h("div", { id: "ar-services" }),
+          ),
+          h("details", { id: "ar-connections", cls: "ar-browser" }),
           h(
             "p",
             { cls: "ar-legend" },
@@ -1292,11 +1331,17 @@ export function mount(root, ctx) {
       g.addEventListener("keydown", (event) => activate(event, target));
       canvas.append(g);
     }
-    const query = $("search").value.toLowerCase();
+    const query = $("search").value.trim().toLowerCase();
+    const costServices = new Map([
+      ["AWS::SQS::Queue", "sqs"], ["AWS::DynamoDB::Table", "dynamodb"], ["AWS::DynamoDB::GlobalTable", "dynamodb"],
+      ["AWS::Lambda::Function", "lambda"], ["AWS::S3::Bucket", "s3"], ["AWS::SNS::Topic", "sns"],
+      ["AWS::Logs::LogGroup", "logs"], ["AWS::KMS::Key", "kms"], ["AWS::StepFunctions::StateMachine", "states"],
+      ["AWS::Events::Rule", "events"], ["AWS::CloudTrail::Trail", "cloudtrail"],
+    ]);
     for (const node of graph.nodes) {
       const target = "n:" + node.id,
         dim =
-          query && !`${node.name} ${node.type}`.toLowerCase().includes(query);
+          !matches(node, query);
       const g = svg("g", {
         transform: `translate(${node.x} ${node.y})`,
         class: `ar-node${selected === target ? " selected" : ""}${dim ? " dim" : ""}`,
@@ -1306,6 +1351,7 @@ export function mount(root, ctx) {
         "aria-label": `${node.name}, ${node.type}, ${node.status}`,
       });
       const icon = serviceIcon(node.type);
+      const impact = node.physicalId && ctx.impacts?.get(costServices.get(node.type));
       g.append(svg("rect", { width: 200, height: 105, rx: 6 }));
       if (icon) {
         g.append(
@@ -1330,6 +1376,11 @@ export function mount(root, ctx) {
         svg("text", { x: 14, y: 94, class: "status" }, short(node.status, 29)),
         svg("title", {}, `${node.name}\n${node.type}\n${node.status}`),
       );
+      if (impact) {
+        g.classList.add(impact.leader ? "cost-primary" : "cost-secondary");
+        g.append(svg("text", { x: 188, y: 30, class: "mark", "text-anchor": "end" }, impact.share));
+        g.setAttribute("aria-label", g.getAttribute("aria-label") + ", " + t("share") + " " + impact.share);
+      }
       g.addEventListener("click", () => choose(target));
       g.addEventListener("keydown", (event) => activate(event, target));
       canvas.append(g);
@@ -1381,6 +1432,228 @@ export function mount(root, ctx) {
     $("finding-evidence").value = finding?.evidence || "";
     $("threat-title").focus();
   }
+  function locate(target) {
+    $("search").value = "";
+    $("review-scope").value = "element";
+    if (model.edges.some((e) => "e:" + e.id === target && e.kind === "dependency")) {
+      $("dependencies").checked = true;
+    }
+    choose(target);
+    const item = $("canvas").querySelector(".selected");
+    item?.focus({ preventScroll: true });
+    item?.scrollIntoView({ block: "center", inline: "center" });
+  }
+
+  function findingActions(f) {
+    function inspect() {
+      phase = "threats";
+      locate(f.element.target);
+    }
+    return h("div", { cls: "ar-actions" },
+      h("button", { type: "button", text: t("arLocate"), onclick: inspect }),
+      h("button", {
+        type: "button",
+        text: t(f.decision ? "arEditDecision" : "arDecide"),
+        onclick: () => {
+          inspect();
+          const item = assessment.find((i) => i.target === selected && i.catalogId === f.rule);
+          if (item) {
+            decide(item);
+          }
+        },
+      }),
+    );
+  }
+
+  function boundaryContext(b) {
+    const input = h("textarea", {
+      rows: 3, maxlength: 1024, placeholder: t("arBoundaryHint"),
+      oninput: () => {
+        const view = model.views.find(v => v.id === b.id);
+        view.boundary.context = input.value.trim();
+        changed();
+        renderReview();
+      },
+    });
+    input.value = b.context || "";
+    return field(t("arBoundaryContext"), input);
+  }
+
+  function renderBoundaries() {
+    const panel = $("boundaries");
+    panel.hidden = !report.boundaries.length;
+    if (panel.hidden) {
+      return;
+    }
+    const byId = new Map(model.threats.map(f => [f.id, f]));
+    panel.replaceChildren(
+      h("strong", { text: t("arBoundaries") }),
+      h("p", { cls: "dim", text: t("arBoundaryNote") }),
+      ...report.boundaries.map((b) => {
+        const target = b.flowIds.find(id => model.edges.some(e => e.id === id && e.kind !== "dependency"));
+        const node = b.nodeIds.find(id => model.nodes.some(n => n.id === id));
+        return h("details", { open: activeView === b.id },
+          h("summary", { text: [b.stage, b.name, t("arReportFindings") + " " + b.gaps,
+            t("arBoundaryPending", { count: b.pendingIds.length })].join(" · ") }),
+          h("strong", { text: b.crossing }),
+          h("p", null, h("strong", { text: t("arBoundaryActor") }), " · " + b.actor),
+          h("p", null, h("strong", { text: t("arBoundaryData") }), " · " + b.data),
+          boundaryContext(b),
+          !b.configured ? h("p", { cls: "ar-sev-medium", text: t("arBoundaryUnlinked") }) : null,
+          h("p", { text: t("arReportControl") + " · " + b.control }),
+          h("p", { text: t("arOwner") + " · " + b.owner }),
+          h("p", { cls: "dim", text: b.source }),
+          h("p", { text: t("arBoundaryCounts", b) }),
+          b.pendingIds.map(id => {
+            const finding = byId.get(id);
+            return h("p", null, h("button", {
+              type: "button", cls: "link", text: finding.title,
+              onclick: () => {
+                phase = "threats";
+                activeView = b.id;
+                locate(finding.target);
+                openThreat(finding);
+              },
+            }));
+          }),
+          h("p", { text: t("arStrideDecisions", { count: b.decidedCategories.length, evidence: b.evidenceCount }) +
+            (b.decidedCategories.length ? " · " + b.decidedCategories.map(strideLabel).join(", ") : "") }),
+          h("div", { cls: "ar-actions" },
+            h("button", {
+              type: "button", disabled: !node, text: t("arLocate"),
+              onclick: () => {
+                phase = "scope";
+                activeView = b.id;
+                autoFit = true;
+                locate(target ? "e:" + target : "n:" + node);
+              },
+            }),
+            b.flowIds.map(id => {
+              const edge = model.edges.find(e => e.id === id && e.kind !== "dependency");
+              if (!edge) { return null; }
+              return h("button", {
+                type: "button", cls: "link", text: labelTarget("e:" + id),
+                onclick: () => {
+                  phase = "scope";
+                  activeView = b.id;
+                  locate("e:" + id);
+                },
+              });
+            }),
+          ),
+        );
+      }),
+    );
+  }
+
+  function renderOverview() {
+    const box = $("overview");
+    box.hidden = phase === REPORT;
+    if (box.hidden) {
+      return;
+    }
+    const { findings, toReview } = report.summary;
+    const next = Report.priority(report.findings, model.threats);
+    const metrics = Object.entries(findings)
+      .filter(([key, count]) => count || ["high", "medium", "low"].includes(key))
+      .map(([key, count]) => [severityLabel(key), count, key]);
+    metrics.push([t("arVerify"), toReview, "review"]);
+    box.replaceChildren(
+      h("div", { cls: "ar-actions" },
+        h("strong", { text: t("arGaps") + " (" + report.findings.length + ")" }),
+        h("button", { type: "button", cls: "link", text: t("arShowReport"),
+          onclick: () => {
+            showPhase(REPORT);
+            $("report-panel").scrollIntoView({ block: "start" });
+          },
+        }),
+      ),
+      h("div", { cls: "ar-metrics" }, metrics.map(([label, count, key]) =>
+        h("div", null, h("strong", { cls: count ? "ar-sev-" + key : "", text: count }), label),
+      )),
+      next && h("div", { cls: "ar-priority" },
+        h("strong", { text: next.element.name + " · " + next.title }),
+        h("p", { cls: "dim", text: [
+          severityLabel(next.severity), next.rule,
+          next.decision ? statusLabel(next.decision) : t("arPendingDecision"),
+          next.decision && next.decision !== "open" ? t("arRecheck") : "",
+        ].filter(Boolean).join(" · ") }),
+        h("p", { text: next.evidence.map((e) => e.source).join(" · ") }),
+        h("p", { text: next.recommendation.map((r) => r.text).join(" · ") }),
+        findingActions(next),
+      ),
+    );
+  }
+
+  function renderServices(graph) {
+    const query = $("search").value.trim().toLowerCase();
+    const groups = new Map();
+    const gaps = new Map();
+    for (const f of report.findings) {
+      const id = f.element.target;
+      gaps.set(id, (gaps.get(id) || 0) + 1);
+    }
+    for (const n of graph.nodes) {
+      if (!matches(n, query)) {
+        continue;
+      }
+      const name = n.type.split("::")[1] || n.type;
+      if (!groups.has(name)) {
+        groups.set(name, []);
+      }
+      groups.get(name).push(n);
+    }
+    const list = $("services");
+    const expanded = new Set([...list.querySelectorAll("details[open]")].map((d) => d.dataset.service));
+    list.replaceChildren(...[...groups].sort(([a], [b]) => a.localeCompare(b)).map(([name, nodes]) => {
+      const count = nodes.reduce((sum, n) => sum + (gaps.get("n:" + n.id) || 0), 0);
+      return h("details", { "data-service": name, open: !!query || expanded.has(name) },
+        h("summary", { text: name + " (" + nodes.length + ")" },
+          count ? h("span", { cls: "badge", text: t("arReportFindings") + " " + count }) : null),
+        nodes.map((n) => h("button", {
+          type: "button", cls: "link", text: n.name, title: n.type,
+          onclick: () => {
+            $("browser").open = false;
+            locate("n:" + n.id);
+          },
+        })),
+      );
+    }));
+    if (!groups.size) {
+      list.textContent = t("arNoMatches");
+    }
+  }
+
+  function renderConnections(graph) {
+    const names = new Map(graph.nodes.map((n) => [n.id, n.name]));
+    const edges = graph.edges.filter((e) =>
+      selected === "n:" + e.from || selected === "n:" + e.to || selected === "e:" + e.id);
+    $("connections").hidden = !edges.length;
+    $("connections").replaceChildren(
+      h("summary", { text: t("arConnections") + " (" + edges.length + ")" }),
+      ...edges.map((e) => h("div", { cls: "ar-actions" },
+        ...[e.from, e.to].flatMap((id, index) => [
+          index ? "→" : null,
+          h("button", { type: "button", cls: "link", text: names.get(id),
+            onclick: () => locate("n:" + id) }),
+        ]),
+        h("button", { type: "button", text: kindLabel(e.kind), onclick: () => locate("e:" + e.id) }),
+      )),
+    );
+  }
+
+  function decide(item) {
+    if (selected !== item.target) {
+      choose(item.target);
+    }
+    const recorded = model.threats.find((f) => f.id === item.finding?.id);
+    if (recorded) {
+      openThreat(recorded);
+    } else {
+      openThreat(null, A.draft(item, ctx.lang()));
+    }
+  }
+
   function catalogCard(item) {
     const recorded =
       item.finding && model.threats.find((f) => f.id === item.finding.id);
@@ -1430,16 +1703,7 @@ export function mount(root, ctx) {
       h("button", {
         type: "button",
         text: t(recorded ? "arEditDecision" : "arRecordFinding"),
-        onclick: () => {
-          if (selected !== item.target) {
-            choose(item.target);
-          }
-          if (recorded) {
-            openThreat(recorded);
-          } else {
-            openThreat(null, A.draft(item, ctx.lang()));
-          }
-        },
+        onclick: () => decide(item),
       }),
     );
   }
@@ -1626,6 +1890,7 @@ export function mount(root, ctx) {
       model.scope.account,
       model.scope.region,
       model.scope.capturedAt,
+      ctx.impacts ? t("costMapNote") : "",
     ]
       .filter(Boolean)
       .join(" · ");
@@ -1634,7 +1899,6 @@ export function mount(root, ctx) {
       total: model.nodes.length,
       edges: graph.edges.length,
       unresolved: graph.unresolved.length,
-      open: model.threats.filter((f) => f.status === "open").length,
     });
     $("unresolved-list").replaceChildren(
       ...graph.unresolved.map((u) =>
@@ -1702,6 +1966,10 @@ export function mount(root, ctx) {
     }
     assessment = A.assess(graph);
     report = Report.build(model, ctx.lang());
+    renderBoundaries();
+    renderOverview();
+    renderServices(graph);
+    renderConnections(graph);
     renderPhases(graph);
     fit();
     renderGraph();
@@ -2193,6 +2461,7 @@ export function mount(root, ctx) {
       h("p", { cls: "meta", id: "ar-report-scope" }),
       h("p", { cls: "dim", text: t("arReportBasis") }),
       h("ul", { cls: "ar-report-summary", id: "ar-report-summary" }),
+      h("div", { id: "ar-report-boundaries" }),
       h("h3", { text: t("arReportFindings") }),
       table("ar-report-findings", [
         "arReportSeverity",
@@ -2247,6 +2516,17 @@ export function mount(root, ctx) {
         null,
         h("td", { colspan: String(columns), cls: "dim", text: t("arReportNone") }),
       );
+    $("report-boundaries").replaceChildren(...report.boundaries.map(b =>
+      h("div", { cls: "ar-card" },
+        h("strong", { text: b.stage + " · " + b.name }),
+        h("p", { text: b.crossing + " · " + b.control }),
+        b.context ? h("p", { text: b.context }) : null,
+        h("p", { text: t("arBoundaryPending", { count: b.pendingIds.length }) }),
+        h("p", { text: b.owner + " · " + b.source }),
+        h("p", { text: t("arBoundaryCounts", b) }),
+        h("p", { text: t("arStrideDecisions", { count: b.decidedCategories.length, evidence: b.evidenceCount }) }),
+      ),
+    ));
     $("report-findings").replaceChildren(
       ...(report.findings.length
         ? report.findings.map((f) =>
@@ -2266,7 +2546,7 @@ export function mount(root, ctx) {
                   .join("; "),
               }),
               h("td", { text: f.recommendation.map((r) => r.text).join("; ") }),
-              h("td", { text: f.decision ? statusLabel(f.decision) : "—" }),
+              h("td", null, f.decision ? statusLabel(f.decision) : t("arPendingDecision"), findingActions(f)),
             ),
           )
         : [none(7)]),

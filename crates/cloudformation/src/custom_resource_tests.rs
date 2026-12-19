@@ -92,7 +92,7 @@ impl NativeHandler for Provider {
                     })
                     .unwrap();
                 assert!(
-                    locallycloud_s3::presign::validate_url_with_sources(&callback, &sources)
+                    locallycloud_s3::presign::validate_url(&callback, &sources)
                         .await
                         .is_ok(),
                     "custom resource URL must use the expected injected credential generation"
@@ -243,10 +243,15 @@ async fn custom_resource_stack_lifecycle_and_replacement_use_provider_identity()
 
 #[tokio::test]
 async fn public_stack_operations_presign_with_injected_live_profile_credentials() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../compatibility-tests/.work/cfn-live-credentials")
-        .join(uuid::Uuid::new_v4().to_string());
-    tokio::fs::create_dir_all(&root).await.unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "locallycloud-cfn-live-credentials-{}",
+        uuid::Uuid::new_v4()
+    ));
+    tokio::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .await
+        .unwrap();
     let path = root.join("credentials");
     let profile = |secret: &str| {
         format!("[owned]\naws_access_key_id=INJECTED\naws_secret_access_key={secret}\n")
@@ -266,7 +271,7 @@ async fn public_stack_operations_presign_with_injected_live_profile_credentials(
     let expected = Arc::new(Mutex::new("first-generation".to_owned()));
     let (_registry, mut handler, requests, _control) =
         fixture_with_callback_secret(Some(expected.clone()));
-    handler.permissive_s3_sources = Some(sources);
+    handler.permissive_s3_sources = sources;
 
     async fn public_operation(
         handler: &CfnHandler,

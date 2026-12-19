@@ -76,9 +76,35 @@ pub struct CorsRule {
     pub max_age_seconds: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DefaultStorageClass {
+    #[default]
+    #[serde(rename = "STANDARD")]
+    Standard,
+    #[serde(rename = "INTELLIGENT_TIERING")]
+    IntelligentTiering,
+}
+
+impl DefaultStorageClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "STANDARD",
+            Self::IntelligentTiering => "INTELLIGENT_TIERING",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedMultipartUpload {
+    pub id: String,
+    pub initiated: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredObjectPart {
     pub number: u16,
+    #[serde(default)]
+    pub etag: String,
     pub size: usize,
     pub checksums: BTreeMap<ChecksumAlgorithm, String>,
 }
@@ -407,11 +433,21 @@ pub struct StoredObject {
     pub legal_hold: bool,
     pub encryption: ServerSideEncryption,
     pub parts: Vec<StoredObjectPart>,
+    #[serde(default)]
+    pub multipart_upload: Option<CompletedMultipartUpload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replication_status: Option<crate::replication::Status>,
 }
 
 impl StoredObject {
     pub fn size(&self) -> usize {
         self.body.len()
+    }
+
+    pub(crate) fn blocks_lifecycle(&self) -> bool {
+        self.replication_status
+            .as_ref()
+            .is_some_and(crate::replication::Status::blocks_lifecycle)
     }
 }
 
@@ -433,6 +469,8 @@ pub struct StoredVersion {
     pub id: String,
     pub last_modified: OffsetDateTime,
     pub value: VersionValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) marker_replication: Option<crate::replication::MarkerReplication>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +515,8 @@ pub struct BucketState {
     pub website: Option<String>,
     #[serde(default)]
     pub lifecycle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replication: Option<crate::replication::Configuration>,
     #[serde(default)]
     pub logging: Option<String>,
     #[serde(default)]
@@ -491,6 +531,8 @@ pub struct BucketState {
     #[serde(default)]
     pub versions: DirtyMap<String, Vec<StoredVersion>>,
     pub versioning: VersioningState,
+    #[serde(default)]
+    pub default_storage_class: DefaultStorageClass,
     #[serde(default)]
     pub uploads: DirtyMap<String, MultipartUpload>,
 }
@@ -534,6 +576,13 @@ impl Default for AccountStore {
 }
 
 impl AccountStore {
+    pub(crate) fn bucket_names(&self) -> Vec<(String, String)> {
+        self.buckets
+            .iter()
+            .map(|entry| (entry.value().0.clone(), entry.key().clone()))
+            .collect()
+    }
+
     pub(crate) async fn resource_regions(
         &self,
         account: &str,
@@ -580,8 +629,8 @@ impl AccountStore {
         use dashmap::mapref::entry::Entry;
         match self.buckets.entry(name.to_string()) {
             Entry::Occupied(slot) if slot.get().0 == account => {
-                if region == "us-east-1"
-                    && slot.get().1.region == "us-east-1"
+                if region == crate::endpoint::LEGACY_GLOBAL_REGION
+                    && slot.get().1.region == crate::endpoint::LEGACY_GLOBAL_REGION
                     && !name.ends_with("-an")
                 {
                     Ok(())
@@ -604,6 +653,7 @@ impl AccountStore {
                         policy: None,
                         website: None,
                         lifecycle: None,
+                        replication: None,
                         logging: None,
                         ownership_controls: None,
                         object_lock: object_lock_enabled.then_some(ObjectLockConfiguration {
@@ -618,6 +668,7 @@ impl AccountStore {
                         } else {
                             VersioningState::NeverEnabled
                         },
+                        default_storage_class: DefaultStorageClass::default(),
                         uploads: DirtyMap::default(),
                     }),
                 ));
@@ -892,6 +943,7 @@ mod body_tests {
             identity: None,
             delegated_identity: None,
             strict_external: false,
+            kms_call_timeout: crate::S3Config::default().kms_call_timeout(),
         };
         let encryption = ServerSideEncryption::default();
         for len in [
@@ -1187,6 +1239,7 @@ impl AccountStore {
                             id: "null".into(),
                             last_modified: object.last_modified,
                             value: VersionValue::Object(Box::new(object.clone())),
+                            marker_replication: None,
                         }],
                     );
                 }
@@ -1235,12 +1288,14 @@ impl BucketState {
             policy: &'a Option<String>,
             website: &'a Option<String>,
             lifecycle: &'a Option<String>,
+            replication: &'a Option<crate::replication::Configuration>,
             logging: &'a Option<String>,
             ownership_controls: &'a Option<String>,
             object_lock: &'a Option<ObjectLockConfiguration>,
             public_access_block: &'a Option<PublicAccessBlock>,
             encryption: &'a ServerSideEncryption,
             versioning: &'a VersioningState,
+            default_storage_class: &'a DefaultStorageClass,
         }
         serde_json::to_vec(&Metadata {
             name: &self.name,
@@ -1252,12 +1307,14 @@ impl BucketState {
             policy: &self.policy,
             website: &self.website,
             lifecycle: &self.lifecycle,
+            replication: &self.replication,
             logging: &self.logging,
             ownership_controls: &self.ownership_controls,
             object_lock: &self.object_lock,
             public_access_block: &self.public_access_block,
             encryption: &self.encryption,
             versioning: &self.versioning,
+            default_storage_class: &self.default_storage_class,
         })
         .map_err(|_| S3Error::InternalError)
     }

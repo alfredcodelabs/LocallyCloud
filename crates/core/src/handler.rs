@@ -84,6 +84,12 @@ pub trait NativeHandler: Send + Sync {
         None
     }
 
+    /// Resolve an existing global service hostname for TLS and protocol ingress.
+    /// This proves native ownership of the name; request authorization still runs normally.
+    async fn global_endpoint_region(&self, _host: &str) -> Option<String> {
+        None
+    }
+
     /// Regions containing existing resources owned by this account. Global services and
     /// handlers without regional control-plane resources contribute no regions.
     /// Read-created scopes, defaults, deletion tombstones and telemetry are excluded.

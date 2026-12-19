@@ -94,7 +94,9 @@ fn parse_with_options(
                 }
             }
             for operator in statement.conditions.keys() {
-                let base = operator.strip_suffix("IfExists").unwrap_or(operator);
+                let base = crate::policy::condition_operator_base(operator).ok_or_else(|| {
+                    ResourcePolicyError::Unsupported(format!("condition operator {operator}"))
+                })?;
                 if !matches!(
                     base,
                     "Null"
@@ -124,7 +126,9 @@ fn parse_with_options(
                 }
             }
             for (operator, keys) in &statement.conditions {
-                if operator.starts_with("Numeric") {
+                if crate::policy::condition_operator_base(operator)
+                    .is_some_and(|base| base.starts_with("Numeric"))
+                {
                     if keys.keys().any(|key| key != "s3:max-keys") {
                         return Err(ResourcePolicyError::Unsupported(
                             "numeric resource condition key".into(),
@@ -143,8 +147,8 @@ fn parse_with_options(
             }
             for (operator, keys) in &statement.conditions {
                 if matches!(
-                    operator.strip_suffix("IfExists").unwrap_or(operator),
-                    "Bool" | "Null"
+                    crate::policy::condition_operator_base(operator),
+                    Some("Bool" | "Null")
                 ) && keys
                     .values()
                     .flatten()
@@ -157,9 +161,11 @@ fn parse_with_options(
                 for key in keys.keys() {
                     if !matches!(
                         key.as_str(),
-                        "aws:securetransport"
+                        "aws:sourceidentity"
+                            | "aws:securetransport"
                             | "aws:principalarn"
                             | "aws:principalaccount"
+                            | "aws:principalorgid"
                             | "aws:principaltype"
                             | "aws:userid"
                             | "aws:principalisawsservice"
@@ -179,6 +185,7 @@ fn parse_with_options(
                             | "s3:objectcreationoperation"
                             | "events:source"
                             | "events:detail-type"
+                            | "events:eventbusinvocation"
                     ) && key
                         .strip_prefix("aws:principaltag/")
                         .is_none_or(|tag| tag.is_empty())
@@ -188,7 +195,15 @@ fn parse_with_options(
                                 "sts:externalid"
                                     | "sts:rolesessionname"
                                     | "aws:multifactorauthpresent"
-                            ))
+                                    | "sts:sourceidentity"
+                                    | "sts:transitivetagkeys"
+                                    | "aws:tagkeys"
+                            ) && key
+                                .strip_prefix("aws:requesttag/")
+                                .is_none_or(|tag| tag.is_empty())
+                                && key
+                                    .strip_prefix("aws:resourcetag/")
+                                    .is_none_or(|tag| tag.is_empty()))
                     {
                         return Err(ResourcePolicyError::Unsupported(format!(
                             "condition key {key}"
@@ -341,11 +356,16 @@ mod tests {
     }
 
     #[test]
-    fn event_bus_conditions_accept_source_and_detail_type_but_reject_unknown_keys() {
-        for key in ["events:source", "events:detail-type"] {
+    fn event_bus_conditions_preserve_supported_context_and_reject_unknown_keys() {
+        for (operator, key, value) in [
+            ("StringEquals", "events:source", "blocked"),
+            ("StringEquals", "events:detail-type", "blocked"),
+            ("Bool", "events:eventbusinvocation", "false"),
+            ("BoolIfExists", "events:eventbusinvocation", "false"),
+        ] {
             let document = serde_json::json!({"Statement":{
                 "Effect":"Deny","Principal":"*","Action":"events:PutEvents","Resource":"*",
-                "Condition":{"StringEquals":{key:"blocked"}}
+                "Condition":{operator:{key:value}}
             }})
             .to_string();
             let statements = parse(&document).unwrap();
@@ -362,7 +382,7 @@ mod tests {
                         resource: "arn:aws:events:us-east-1:000000000000:event-bus/default".into(),
                         context: std::collections::BTreeMap::from([(
                             key.into(),
-                            vec!["blocked".into()]
+                            vec![value.into()]
                         )]),
                     }
                 ),

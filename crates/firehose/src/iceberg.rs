@@ -120,6 +120,7 @@ pub(super) struct Target {
 
 pub(super) struct Context<'a> {
     pub dispatcher: &'a InternalDispatcher,
+    pub dispatch_timeout: std::time::Duration,
     pub account: &'a str,
     pub region: &'a str,
     pub bucket: &'a str,
@@ -139,9 +140,22 @@ pub(super) enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 pub(super) fn s3_access_denied(status: http::StatusCode, body: &[u8]) -> bool {
+    status == http::StatusCode::FORBIDDEN && s3_error_code(body) == Some(S3ErrorCode::AccessDenied)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum S3ErrorCode {
+    AccessDenied,
+    KmsDisabled,
+    KmsInvalidState,
+    KmsNotFound,
+    Other,
+}
+
+pub(super) fn s3_error_code(body: &[u8]) -> Option<S3ErrorCode> {
     use quick_xml::events::Event;
-    if status != http::StatusCode::FORBIDDEN || body.len() > MAX_S3_ERROR_BODY {
-        return false;
+    if body.len() > MAX_S3_ERROR_BODY {
+        return None;
     }
     let mut reader = quick_xml::Reader::from_reader(body);
     let mut depth = 0_u8;
@@ -152,36 +166,42 @@ pub(super) fn s3_access_denied(status: http::StatusCode, body: &[u8]) -> bool {
         match reader.read_event() {
             Ok(Event::Start(tag)) => {
                 if in_code || depth >= 8 {
-                    return false;
+                    return None;
                 }
                 if depth == 0 {
                     if root_seen || tag.local_name().as_ref() != "Error" {
-                        return false;
+                        return None;
                     }
                     root_seen = true;
                 }
                 depth += 1;
                 if depth == 2 && tag.local_name().as_ref() == "Code" {
                     if code.is_some() {
-                        return false;
+                        return None;
                     }
                     in_code = true;
                 }
             }
             Ok(Event::Text(text)) if in_code => {
                 if code.is_some() {
-                    return false;
+                    return None;
                 }
-                code = Some(text.as_ref() == "AccessDenied");
+                code = Some(match text.as_ref() {
+                    "AccessDenied" => S3ErrorCode::AccessDenied,
+                    "KMS.DisabledException" => S3ErrorCode::KmsDisabled,
+                    "KMS.KMSInvalidStateException" => S3ErrorCode::KmsInvalidState,
+                    "KMS.NotFoundException" => S3ErrorCode::KmsNotFound,
+                    _ => S3ErrorCode::Other,
+                });
             }
             Ok(Event::Text(text))
                 if depth == 0 && !text.as_ref().bytes().all(|b| b.is_ascii_whitespace()) =>
             {
-                return false
+                return None
             }
             Ok(Event::End(_)) => {
                 if depth == 0 || (in_code && code.is_none()) {
-                    return false;
+                    return None;
                 }
                 in_code = false;
                 depth -= 1;
@@ -192,12 +212,12 @@ pub(super) fn s3_access_denied(status: http::StatusCode, body: &[u8]) -> bool {
                     || in_code
                     || (depth == 1 && tag.local_name().as_ref() == "Code") =>
             {
-                return false
+                return None
             }
-            Ok(Event::DocType(_)) | Err(_) => return false,
-            Ok(Event::CData(_) | Event::GeneralRef(_)) if in_code || depth == 0 => return false,
-            Ok(Event::Decl(_)) if root_seen => return false,
-            Ok(Event::Eof) => return root_seen && depth == 0 && code == Some(true),
+            Ok(Event::DocType(_)) | Err(_) => return None,
+            Ok(Event::CData(_) | Event::GeneralRef(_)) if in_code || depth == 0 => return None,
+            Ok(Event::Decl(_)) if root_seen => return None,
+            Ok(Event::Eof) => return code.filter(|_| root_seen && depth == 0),
             _ => {}
         }
     }
@@ -232,20 +252,16 @@ impl Context<'_> {
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/x-amz-json-1.1"),
             );
-            headers.insert(
-                http::header::AUTHORIZATION,
-                HeaderValue::from_static(
-                    "AWS4-HMAC-SHA256 Credential=local/19700101/us-east-1/glue/aws4_request",
-                ),
-            );
-        } else {
-            headers.insert(
-                http::header::AUTHORIZATION,
-                HeaderValue::from_static(
-                    "AWS4-HMAC-SHA256 Credential=local/19700101/us-east-1/s3/aws4_request",
-                ),
-            );
         }
+        let service = if target.is_some() { "glue" } else { "s3" };
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "AWS4-HMAC-SHA256 Credential=local/19700101/{}/{service}/aws4_request",
+                self.region
+            ))
+            .map_err(|_| Error::Unsupported)?,
+        );
         IdentityPropagator::attach(
             &mut headers,
             &CallerIdentity::AssumedRole {
@@ -254,7 +270,7 @@ impl Context<'_> {
             },
         );
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            self.dispatch_timeout,
             self.dispatcher.dispatch_scoped(
                 &method,
                 &uri,
@@ -1398,5 +1414,67 @@ mod tests {
         let row = reader.get_row_iter(None).unwrap().next().unwrap().unwrap();
         assert_eq!(row.len(), MAX_SCHEMA_FIELDS);
         assert_eq!(row.get_string(MAX_SCHEMA_FIELDS - 1).unwrap(), "last");
+    }
+}
+
+#[cfg(test)]
+mod dispatch_config_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::response::Response;
+    use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+    use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
+    use std::time::Duration;
+
+    struct Stalled(std::sync::Mutex<Vec<String>>);
+    #[async_trait]
+    impl NativeHandler for Stalled {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            self.0.lock().unwrap().push(
+                request.headers[http::header::AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            std::future::pending().await
+        }
+    }
+    #[tokio::test]
+    async fn iceberg_dispatch_uses_injected_scope_and_deadline() {
+        let registry = ServiceRegistry::with_known_services();
+        InternalDispatcher::ensure_standalone(&registry);
+        let handler = Arc::new(Stalled(std::sync::Mutex::new(Vec::new())));
+        for (service, protocol) in [("s3", AwsProtocol::RestXml), ("glue", AwsProtocol::Json11)] {
+            registry.register_native(
+                ServiceName::new(service),
+                ServiceMetadata::new(protocol, None),
+                handler.clone(),
+            );
+        }
+        let dispatcher = registry.internal_dispatcher().unwrap();
+        let context = Context {
+            dispatcher: &dispatcher,
+            dispatch_timeout: Duration::from_millis(20),
+            account: "123456789012",
+            region: "eu-west-1",
+            bucket: "deadline-test",
+            role_arn: "arn:aws:iam::123456789012:role/firehose",
+        };
+        for (target, service) in [(None, "s3"), (Some("AWSGlue.GetTable"), "glue")] {
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                context.call(Method::POST, "/".parse().unwrap(), target, Bytes::new()),
+            )
+            .await
+            .expect("injected deadline must precede the former ten-second limit");
+            assert!(matches!(result, Err(Error::Transient)));
+            assert!(handler
+                .0
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains(&format!("/eu-west-1/{service}/aws4_request")));
+        }
     }
 }

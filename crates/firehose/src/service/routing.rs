@@ -7,7 +7,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_ROUTING_BYTES: usize = 2 * 1024 * 1024;
-const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_JSON_ESCAPE_BYTES: usize = 6;
+const JSON_ITEM_OVERHEAD_BYTES: usize = 3;
+const JSON_ARRAY_OVERHEAD_BYTES: usize = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct RoutingConfiguration {
@@ -47,49 +49,7 @@ impl RoutingConfiguration {
         append_only: bool,
         tables: Vec<DestinationTableConfiguration>,
     ) -> Result<Option<Self>, FirehoseError> {
-        let query = match processing.filter(|config| config.enabled) {
-            None => None,
-            Some(config) => {
-                if config.processors.len() != 1 {
-                    return Err(unsupported(
-                        "Iceberg supports one MetadataExtraction processor",
-                    ));
-                }
-                let processor = config.processors.first().ok_or(FirehoseError::Internal)?;
-                if processor.kind != "MetadataExtraction" {
-                    return Err(unsupported(
-                        "Iceberg processing currently supports MetadataExtraction",
-                    ));
-                }
-                let mut parameters = BTreeMap::new();
-                for parameter in &processor.parameters {
-                    if !matches!(
-                        parameter.parameter_name.as_str(),
-                        "MetadataExtractionQuery" | "JsonParsingEngine"
-                    ) || parameters
-                        .insert(
-                            parameter.parameter_name.as_str(),
-                            parameter.parameter_value.as_str(),
-                        )
-                        .is_some()
-                    {
-                        return Err(FirehoseError::InvalidArgument(
-                            "MetadataExtraction parameters must be unique and supported".into(),
-                        ));
-                    }
-                }
-                if parameters.get("JsonParsingEngine") != Some(&"JQ-1.6") {
-                    return Err(FirehoseError::InvalidArgument(
-                        "MetadataExtraction requires JsonParsingEngine=JQ-1.6".into(),
-                    ));
-                }
-                let query = parameters.get("MetadataExtractionQuery").ok_or_else(|| {
-                    FirehoseError::InvalidArgument("MetadataExtractionQuery is required".into())
-                })?;
-                validate_query(query)?;
-                Some((*query).to_owned())
-            }
-        };
+        let query = metadata_query(processing)?;
         if query.is_none() && tables.len() != 1 {
             return Err(FirehoseError::InvalidArgument(
                 "Multiple Iceberg tables require MetadataExtraction routing".into(),
@@ -111,23 +71,124 @@ impl RoutingConfiguration {
     }
 
     pub fn description(&self) -> Option<ProcessingConfiguration> {
-        self.query.as_ref().map(|query| ProcessingConfiguration {
-            enabled: true,
-            processors: vec![Processor {
-                kind: "MetadataExtraction".into(),
-                parameters: vec![
-                    ProcessorParameter {
-                        parameter_name: "MetadataExtractionQuery".into(),
-                        parameter_value: query.clone(),
-                    },
-                    ProcessorParameter {
-                        parameter_name: "JsonParsingEngine".into(),
-                        parameter_value: "JQ-1.6".into(),
-                    },
-                ],
-            }],
-        })
+        self.query.as_deref().map(processing_description)
     }
+}
+
+pub(super) fn metadata_query(
+    processing: Option<&ProcessingConfiguration>,
+) -> Result<Option<String>, FirehoseError> {
+    if processing.is_some_and(|config| config.enabled && config.processors.len() != 1) {
+        return Err(unsupported(
+            "ProcessingConfiguration supports one MetadataExtraction processor",
+        ));
+    }
+    Ok(parse_processors(processing, false)?.query)
+}
+
+#[derive(Default)]
+pub(super) struct S3Processors {
+    pub query: Option<String>,
+    pub append_delimiter: bool,
+}
+
+pub(super) fn parse_processors(
+    processing: Option<&ProcessingConfiguration>,
+    allow_delimiter: bool,
+) -> Result<S3Processors, FirehoseError> {
+    let mut parsed = S3Processors::default();
+    let Some(config) = processing.filter(|config| config.enabled) else {
+        return Ok(parsed);
+    };
+    for processor in &config.processors {
+        match processor.kind.as_str() {
+            "MetadataExtraction" if parsed.query.is_none() => {
+                parsed.query = Some(parse_metadata_processor(processor)?);
+            }
+            "AppendDelimiterToRecord" if allow_delimiter && !parsed.append_delimiter => {
+                if !processor.parameters.is_empty() {
+                    return Err(unsupported("AppendDelimiterToRecord parameters"));
+                }
+                parsed.append_delimiter = true;
+            }
+            "MetadataExtraction" | "AppendDelimiterToRecord" if allow_delimiter => {
+                return Err(FirehoseError::InvalidArgument(format!(
+                    "ProcessingConfiguration repeats {}",
+                    processor.kind
+                )));
+            }
+            _ => return Err(unsupported("ProcessingConfiguration.Processors.Type")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_metadata_processor(processor: &Processor) -> Result<String, FirehoseError> {
+    let mut parameters = BTreeMap::new();
+    for parameter in &processor.parameters {
+        if !matches!(
+            parameter.parameter_name.as_str(),
+            "MetadataExtractionQuery" | "JsonParsingEngine"
+        ) || parameters
+            .insert(
+                parameter.parameter_name.as_str(),
+                parameter.parameter_value.as_str(),
+            )
+            .is_some()
+        {
+            return Err(FirehoseError::InvalidArgument(
+                "MetadataExtraction parameters must be unique and supported".into(),
+            ));
+        }
+    }
+    if parameters.get("JsonParsingEngine") != Some(&"JQ-1.6") {
+        return Err(FirehoseError::InvalidArgument(
+            "MetadataExtraction requires JsonParsingEngine=JQ-1.6".into(),
+        ));
+    }
+    let query = parameters.get("MetadataExtractionQuery").ok_or_else(|| {
+        FirehoseError::InvalidArgument("MetadataExtractionQuery is required".into())
+    })?;
+    validate_query(query)?;
+    Ok((*query).to_owned())
+}
+
+pub(super) fn processing_description(query: &str) -> ProcessingConfiguration {
+    ProcessingConfiguration {
+        enabled: true,
+        processors: vec![Processor {
+            kind: "MetadataExtraction".into(),
+            parameters: vec![
+                ProcessorParameter {
+                    parameter_name: "MetadataExtractionQuery".into(),
+                    parameter_value: query.to_owned(),
+                },
+                ProcessorParameter {
+                    parameter_name: "JsonParsingEngine".into(),
+                    parameter_value: "JQ-1.6".into(),
+                },
+            ],
+        }],
+    }
+}
+
+pub(super) fn s3_processing_description(
+    query: Option<&str>,
+    append_delimiter: bool,
+) -> Option<ProcessingConfiguration> {
+    let mut config = query
+        .map(processing_description)
+        .unwrap_or(ProcessingConfiguration {
+            enabled: true,
+            processors: Vec::new(),
+        });
+    if append_delimiter {
+        config.processors.push(Processor {
+            kind: "AppendDelimiterToRecord".into(),
+            parameters: Vec::new(),
+        });
+    }
+    (!config.processors.is_empty()).then_some(config)
 }
 
 fn validate_query(query: &str) -> Result<(), FirehoseError> {
@@ -225,46 +286,54 @@ pub(super) trait MetadataEvaluator: Send + Sync {
         query: &str,
         records: &[Vec<u8>],
     ) -> Result<Vec<Value>, ExtractionError>;
+    async fn extract_partition_keys(
+        &self,
+        query: &str,
+        keys: &[&str],
+        records: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<Value>>>, ExtractionError>;
 }
 
 pub(super) struct JqEvaluator {
     executable: PathBuf,
+    timeout: Duration,
     capacity: Arc<tokio::sync::Semaphore>,
 }
 
-impl Default for JqEvaluator {
-    fn default() -> Self {
+impl JqEvaluator {
+    pub fn with_config(config: &crate::FirehoseConfig) -> Self {
         Self {
-            executable: PathBuf::from("/usr/bin/jq"),
-            capacity: Arc::new(tokio::sync::Semaphore::new(2)),
+            executable: config.metadata_jq_path.clone(),
+            timeout: Duration::from_secs(config.metadata_query_timeout_secs),
+            capacity: Arc::new(tokio::sync::Semaphore::new(
+                config.metadata_max_concurrency as usize,
+            )),
         }
     }
-}
 
-impl JqEvaluator {
     #[cfg(test)]
     pub fn new(executable: PathBuf) -> Self {
-        Self {
-            executable,
-            capacity: Arc::new(tokio::sync::Semaphore::new(2)),
-        }
+        Self::with_config(&crate::FirehoseConfig {
+            metadata_jq_path: executable,
+            ..Default::default()
+        })
     }
 
-    async fn execute(&self, program: &str, input: Vec<u8>) -> Result<Vec<u8>, ExtractionError> {
-        let _permit = tokio::time::timeout(QUERY_TIMEOUT, self.capacity.acquire())
+    async fn execute(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: Vec<u8>,
+    ) -> Result<Vec<u8>, ExtractionError> {
+        let _permit = tokio::time::timeout(self.timeout, self.capacity.acquire())
             .await
             .map_err(|_| ExtractionError::Limit)?
             .map_err(|_| ExtractionError::Unavailable)?;
         let mut command = tokio::process::Command::new(&self.executable);
         command
-            .args([
-                "--compact-output",
-                "--slurp",
-                "-L",
-                "/dev/null",
-                "--",
-                program,
-            ])
+            .args(["--compact-output", "--slurp", "-L", "/dev/null"])
+            .args(args)
+            .args(["--", program])
             .env_clear()
             .current_dir("/")
             .stdin(Stdio::piped())
@@ -296,7 +365,7 @@ impl JqEvaluator {
         let mut stdin = child.stdin.take().ok_or(ExtractionError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(ExtractionError::Unavailable)?;
         let stderr = child.stderr.take().ok_or(ExtractionError::Unavailable)?;
-        let result = tokio::time::timeout(QUERY_TIMEOUT, async {
+        let result = tokio::time::timeout(self.timeout, async {
             tokio::try_join!(
                 async move {
                     stdin.write_all(&input).await?;
@@ -320,6 +389,26 @@ impl JqEvaluator {
             }
         }
     }
+
+    async fn extract_results<T: serde::de::DeserializeOwned>(
+        &self,
+        program: &str,
+        args: &[&str],
+        records: &[Vec<u8>],
+    ) -> Result<Vec<T>, ExtractionError> {
+        let mut input = Vec::new();
+        for record in records {
+            input.extend(record);
+            input.push(b'\n');
+        }
+        let output = self.execute(program, args, input).await?;
+        let results: Vec<T> =
+            serde_json::from_slice(&output).map_err(|_| ExtractionError::Invalid)?;
+        if results.len() != records.len() {
+            return Err(ExtractionError::Invalid);
+        }
+        Ok(results)
+    }
 }
 
 async fn bounded_output(reader: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -338,9 +427,13 @@ async fn bounded_output(reader: impl AsyncRead + Unpin, limit: usize) -> std::io
 impl MetadataEvaluator for JqEvaluator {
     async fn validate(&self, query: &str) -> Result<(), ExtractionError> {
         validate_query(query).map_err(|_| ExtractionError::Invalid)?;
-        self.execute(&format!("if false then ({query}) else null end"), vec![])
-            .await
-            .map(|_| ())
+        self.execute(
+            &format!("if false then ({query}) else null end"),
+            &[],
+            vec![],
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn extract(
@@ -349,23 +442,53 @@ impl MetadataEvaluator for JqEvaluator {
         records: &[Vec<u8>],
     ) -> Result<Vec<Value>, ExtractionError> {
         validate_query(query).map_err(|_| ExtractionError::Invalid)?;
-        let mut input = Vec::new();
-        for record in records {
-            input.extend(record);
-            input.push(b'\n');
-        }
-        let output = self
-            .execute(
-                &format!(
-                    "map(try ([({query})] | if length == 1 then .[0] else null end) catch null)"
-                ),
-                input,
-            )
-            .await?;
-        let results: Vec<Value> =
-            serde_json::from_slice(&output).map_err(|_| ExtractionError::Invalid)?;
-        if results.len() != records.len() {
-            return Err(ExtractionError::Invalid);
+        self.extract_results(
+            &format!("map(try ([({query})] | if length == 1 then .[0] else null end) catch null)"),
+            &[],
+            records,
+        )
+        .await
+    }
+
+    async fn extract_partition_keys(
+        &self,
+        query: &str,
+        keys: &[&str],
+        records: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<Value>>>, ExtractionError> {
+        validate_query(query).map_err(|_| ExtractionError::Invalid)?;
+        let key_names = serde_json::to_string(keys).map_err(|_| ExtractionError::Invalid)?;
+        let prefix_limit = MAX_EXTENDED_S3_PREFIX_BYTES.to_string();
+        let args = [
+            "--argjson",
+            "lc_keys",
+            &key_names,
+            "--argjson",
+            "lc_prefix_limit",
+            &prefix_limit,
+        ];
+        let program = format!(
+            "map(try ([limit(2; (\n{query}\n))]
+                      | if length == 1 and (.[0] | type == \"object\") then
+                          .[0] as $metadata
+                          | [$lc_keys[] | $metadata[.]]
+                          | if any(.[]; type != \"string\" and type != \"number\")
+                               or (map(tostring | utf8bytelength) | add) > $lc_prefix_limit
+                            then null else . end
+                        else null end) catch null)"
+        );
+        // The selected values occupy at most one prefix before JSON escaping.
+        // Bound each invocation's output even when every value needs escaping.
+        let row_bound = MAX_EXTENDED_S3_PREFIX_BYTES * MAX_JSON_ESCAPE_BYTES
+            + keys.len() * JSON_ITEM_OVERHEAD_BYTES
+            + JSON_ARRAY_OVERHEAD_BYTES;
+        let chunk_size = (MAX_ROUTING_BYTES - JSON_ARRAY_OVERHEAD_BYTES) / row_bound;
+        let mut results = Vec::with_capacity(records.len());
+        for chunk in records.chunks(chunk_size.max(1)) {
+            results.extend(
+                self.extract_results::<Option<Vec<Value>>>(&program, &args, chunk)
+                    .await?,
+            );
         }
         Ok(results)
     }
@@ -396,7 +519,7 @@ impl Operation {
     }
 }
 
-pub(super) fn backup_token(token: Uuid, prefix: &str) -> Uuid {
+pub(super) fn prefix_token(token: Uuid, prefix: &str) -> Uuid {
     let mut hash = Sha256::new();
     hash.update(token.as_bytes());
     hash.update(b"backup\0");
@@ -421,6 +544,8 @@ pub(super) struct Plan {
     pub groups: Vec<Group>,
     pub failed: Vec<usize>,
     pub record_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioned_s3: Option<partitioning::Plan>,
 }
 
 impl Plan {
@@ -471,6 +596,7 @@ impl Plan {
                 .collect(),
             failed,
             record_count,
+            partitioned_s3: None,
         }
     }
 
@@ -489,7 +615,11 @@ impl Plan {
 
 impl Plan {
     fn validate(&self, config: &RoutingConfiguration, count: usize) -> bool {
-        if self.record_count != count || self.groups.len() > count || self.failed.len() > count {
+        if self.partitioned_s3.is_some()
+            || self.record_count != count
+            || self.groups.len() > count
+            || self.failed.len() > count
+        {
             return false;
         }
         let mut indices = self.failed.clone();
@@ -509,7 +639,7 @@ impl Plan {
 }
 
 impl Inner {
-    fn load_routing_plan(
+    pub(super) fn load_routing_plan(
         &self,
         stream: &StreamKey,
         token: Uuid,
@@ -574,7 +704,7 @@ impl Inner {
         }
     }
 
-    async fn remember_routing_plan(
+    pub(super) async fn remember_routing_plan(
         self: &Arc<Self>,
         batch: &Batch,
         plan: Plan,
@@ -677,6 +807,7 @@ impl Inner {
             iceberg::write(
                 iceberg::Context {
                     dispatcher,
+                    dispatch_timeout: Duration::from_secs(self.config.s3_dispatch_timeout_secs),
                     account: &batch.key.scope.account_id,
                     region: &batch.key.scope.region,
                     bucket: &target.bucket,
@@ -772,6 +903,31 @@ impl Inner {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn configured_metadata_executable_and_deadline_bound_real_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            std::env::temp_dir().join(format!("firehose-jq-deadline-{}", Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let executable = directory.join("slow-jq");
+        std::fs::write(&executable, "#!/bin/sh\nexec /usr/bin/sleep 5\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let evaluator = JqEvaluator::with_config(&crate::FirehoseConfig {
+            metadata_jq_path: executable,
+            metadata_query_timeout_secs: 1,
+            ..Default::default()
+        });
+        let result = tokio::time::timeout(
+            Duration::from_millis(1500),
+            evaluator.execute(".", &[], Vec::new()),
+        )
+        .await
+        .expect("configured deadline must precede the old three-second limit");
+        assert!(matches!(result, Err(ExtractionError::Limit)));
+        assert_eq!(evaluator.capacity.available_permits(), 2);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
     fn table(name: &str) -> DestinationTableConfiguration {
         DestinationTableConfiguration {
             destination_database_name: "ledger".into(),
@@ -815,7 +971,7 @@ mod tests {
             eprintln!("jq integration not executed: optional jq capability is not installed");
             return;
         }
-        let evaluator = JqEvaluator::default();
+        let evaluator = JqEvaluator::with_config(&crate::FirehoseConfig::default());
         let config = config();
         let query = config.query.as_deref().unwrap();
         evaluator.validate(query).await.unwrap();
@@ -915,6 +1071,8 @@ mod tests {
             retained: VecDeque::new(),
             buffered_bytes: 0,
             retry_token: None,
+            batch_s3_prefix: None,
+            batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
             retry_at: None,
@@ -946,6 +1104,10 @@ mod tests {
                 size_in_m_bs: Some(64),
                 interval_in_seconds: Some(300),
             }),
+            s3_error_output_prefix: None,
+            s3_kms_key: None,
+            s3_partitioning: None,
+            s3_append_delimiter: false,
             iceberg_delivery: Some(IcebergDeliveryPolicy::default()),
             error_backup: Some(ErrorBackup {
                 prefix: "errors/present/".into(),
@@ -959,14 +1121,8 @@ mod tests {
 
     #[tokio::test]
     async fn journal_survives_restart_and_backup_excludes_confirmed_table_groups() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../compatibility-tests/.work/firehose-routing")
-            .join(Uuid::new_v4().to_string());
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .await
-            .unwrap();
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-routing-{}", Uuid::new_v4()));
         let path = root.join("state.sqlite3");
         let state = Arc::new(StateDb::open(path.clone()).unwrap());
         let (handler, _) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
@@ -980,14 +1136,19 @@ mod tests {
         let stream = sample_stream(destination());
         handler.inner.persist_create(&key, &stream).unwrap();
         let batch = Batch {
+            s3_key: None,
             phase: DeliveryPhase::Primary,
             primary_failure: FailureCode::InternalError,
+            first_attempt: true,
             key: key.clone(),
             generation: stream.generation,
+            version: stream.version,
             token: Uuid::new_v4(),
             destination: stream.destination.clone(),
             role_caller: None,
             records: vec![vec![0; 1024 * 1024], b"{}".to_vec(), b"{}".to_vec()],
+            legacy_kinesis_s3: false,
+            started_ms: None,
         };
         let mut plan = Plan::build(
             &config(),
@@ -1031,7 +1192,13 @@ mod tests {
         assert_eq!(pending, 4);
         let now = Instant::now();
         retained.exhaust_primary_at(now, pending);
-        assert_eq!(retained.delivery_delay(now), Some(Duration::from_secs(300)));
+        assert_eq!(
+            retained.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::from_secs(300))
+        );
         drop(restored);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
@@ -1044,9 +1211,18 @@ mod tests {
         stream.buffered_bytes += b"{}".len();
         let bytes = stream.retained.iter().map(Vec::len).sum();
         stream.exhaust_primary_at(now, bytes);
-        assert_eq!(stream.delivery_delay(now), Some(Duration::from_secs(300)));
         assert_eq!(
-            stream.delivery_delay(now + Duration::from_secs(300)),
+            stream.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            stream.delivery_delay(
+                now + Duration::from_secs(300),
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
             Some(Duration::ZERO)
         );
         stream.destination.s3_buffering_hints = Some(BufferingHints {
@@ -1057,6 +1233,12 @@ mod tests {
         stream.buffered_bytes = 1024 * 1024;
         let bytes = stream.retained.iter().map(Vec::len).sum();
         stream.exhaust_primary_at(now, bytes);
-        assert_eq!(stream.delivery_delay(now), Some(Duration::ZERO));
+        assert_eq!(
+            stream.delivery_delay(
+                now,
+                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+            ),
+            Some(Duration::ZERO)
+        );
     }
 }

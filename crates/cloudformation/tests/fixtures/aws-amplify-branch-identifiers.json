@@ -1,0 +1,8 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-amplify-branch.json",
+  "retrievedAt": "2026-12-15",
+  "schemaSha256": "dc8ea50449cc1832bd21558e6b92ac706ee2bf99986e22863237306f6e85a983",
+  "typeName": "AWS::Amplify::Branch",
+  "primaryIdentifier": ["/properties/Arn"],
+  "createOnlyProperties": ["/properties/AppId", "/properties/BranchName"]
+}

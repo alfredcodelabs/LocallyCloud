@@ -1,0 +1,264 @@
+use super::*;
+use serde_json::{json, Value};
+const ACCOUNT: &str = "111111111111";
+const REGION: &str = "us-east-1";
+pub(super) fn database() -> (tempfile::TempDir, Arc<StateDb>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = StateDb::open(tmp.path().join("private/state.db")).unwrap();
+    (tmp, Arc::new(db))
+}
+fn open(db: &Arc<StateDb>) -> Arc<Ledger> {
+    Ledger::new(Store::open(db.clone(), StateCipher::with_key(&[1; 32])).unwrap())
+}
+fn key(service: &str, operation: &str, resource: Option<&str>) -> Key {
+    Key {
+        account: ACCOUNT.into(),
+        region: REGION.into(),
+        day: today(),
+        dimension: Dimension {
+            service: service.into(),
+            operation: operation.into(),
+            resource: resource.map(str::to_owned),
+            source_arn: None,
+        },
+    }
+}
+#[tokio::test]
+async fn execution_and_stack_scope_survive_restart_without_plaintext_identifiers() {
+    let (_tmp, db) = database();
+    let ledger = open(&db);
+    let observer = Collector(ledger.clone());
+    for arm in [true, false] {
+        observer.lambda(LambdaUsage {
+            account: ACCOUNT,
+            region: REGION,
+            function: "billing-fixture",
+            arm,
+            memory_mb: 512,
+            billed_ms: 2000,
+            failed: false,
+        });
+    }
+    observer.push(
+        key("sts", "GetCallerIdentity", None),
+        Usage {
+            requests: 1,
+            ..Usage::default()
+        },
+    );
+    observer.push(
+        key("sqs", "SendMessage", Some("elsewhere")),
+        Usage {
+            requests: 1,
+            ..Usage::default()
+        },
+    );
+    ledger.flush().await.unwrap();
+    let payloads: Vec<Vec<u8>> = db
+        .connection()
+        .unwrap()
+        .prepare("SELECT dimension FROM finops_daily")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(payloads.len(), 4);
+    assert!(payloads
+        .iter()
+        .all(|p| !String::from_utf8_lossy(p).contains("billing-fixture")));
+    assert!(Store::open(db.clone(), StateCipher::with_key(&[2; 32])).is_err());
+    let restored = open(&db);
+    let stack = json!({"scope":{"stack":"sample"},"nodes":[{"type":"AWS::Lambda::Function","physicalId":"billing-fixture"}]});
+    let report = restored
+        .report(ACCOUNT.into(), REGION.into(), 1, Some(stack.clone()))
+        .await
+        .unwrap();
+    assert_eq!(report["requests"], 2);
+    assert_eq!(report["unassigned"], 1);
+    let expected = 0.0000166667 + 0.0000133334 + 2.0 * 0.0000002;
+    assert!((report["usd"].as_f64().unwrap() - expected).abs() < 1e-12);
+    assert!(report.get("monthlyUsd").is_none());
+    let month = restored
+        .report(ACCOUNT.into(), REGION.into(), 30, Some(stack))
+        .await
+        .unwrap();
+    assert_eq!(month["usd"], report["usd"]);
+    assert_eq!(month["catalogId"], report["catalogId"]);
+    for (account, region) in [(ACCOUNT, "us-east-2"), ("222222222222", REGION)] {
+        let report = restored
+            .report(account.into(), region.into(), 1, None)
+            .await
+            .unwrap();
+        assert_eq!(report["requests"], 0);
+        assert_eq!(report["usd"], Value::Null);
+    }
+}
+#[tokio::test]
+async fn paid_activity_spike_uses_previous_active_days_and_unpriced_rows_are_explicit() {
+    let (_tmp, db) = database();
+    let ledger = open(&db);
+    let observer = Collector(ledger.clone());
+    for offset in 0..=3 {
+        let mut k = key("sqs", "SendMessage", Some("orders.fifo"));
+        k.day -= time::Duration::days(offset);
+        observer.push(
+            k,
+            Usage {
+                requests: if offset == 0 { 30 } else { 10 },
+                ..Usage::default()
+            },
+        );
+    }
+    ledger.flush().await.unwrap();
+    observer.push(
+        key("sqs", "SendMessage", Some("orders.fifo")),
+        Usage {
+            requests: 1,
+            ..Usage::default()
+        },
+    );
+    observer.push(
+        key("glue", "GetTables", None),
+        Usage {
+            requests: 10,
+            ..Usage::default()
+        },
+    );
+    let r = ledger
+        .report(ACCOUNT.into(), REGION.into(), 7, None)
+        .await
+        .unwrap();
+    assert_eq!(r["requests"], 71);
+    assert_eq!(r["pricedRequests"], 61);
+    assert_eq!(r["spike"], true);
+    assert!((r["usd"].as_f64().unwrap() - 61.0 * 0.0000005).abs() < 1e-12);
+    assert!(r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["advice"] == "batch"));
+    assert!(ledger
+        .report(ACCOUNT.into(), REGION.into(), 91, None)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn shared_queue_is_charged_once_to_each_caller_across_restarts() {
+    let (_tmp, db) = database();
+    let ledger = open(&db);
+    let observer = Collector(ledger.clone());
+    let machine = format!("arn:aws:states:{REGION}:{ACCOUNT}:stateMachine:writer");
+    let rule = format!("arn:aws:events:{REGION}:{ACCOUNT}:rule/shared/incoming");
+    let pipe = format!("arn:aws:pipes:{REGION}:{ACCOUNT}:pipe/input");
+    for (source, requests) in [
+        (Some(machine.clone()), 2),
+        (Some(rule.clone()), 3),
+        (Some(pipe), 4),
+        (None, 1),
+    ] {
+        let mut k = key("sqs", "SendMessage", Some("shared"));
+        k.dimension.source_arn = source;
+        observer.push(
+            k,
+            Usage {
+                requests,
+                ..Usage::default()
+            },
+        );
+    }
+    ledger.flush().await.unwrap();
+    let restored = open(&db);
+    let mut sum = 0.0;
+    for (node, requests) in [
+        (
+            json!({"type":"AWS::StepFunctions::StateMachine","physicalId":machine}),
+            2,
+        ),
+        (
+            json!({"type":"AWS::Events::Rule","physicalId":"incoming","ruleArn":rule}),
+            3,
+        ),
+        (json!({"type":"AWS::Pipes::Pipe","physicalId":"input"}), 4),
+        (json!({"type":"AWS::SQS::Queue","physicalId":"shared"}), 1),
+        (
+            json!({"type":"AWS::Events::Rule","physicalId":"incoming","ruleArn":format!("arn:aws:events:{REGION}:{ACCOUNT}:rule/other/incoming")}),
+            0,
+        ),
+    ] {
+        let data = restored
+            .report(
+                ACCOUNT.into(),
+                REGION.into(),
+                1,
+                Some(json!({"nodes":[node]})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(data["requests"], requests);
+        sum += data["usd"].as_f64().unwrap_or_default();
+    }
+    let all = restored
+        .report(ACCOUNT.into(), REGION.into(), 1, None)
+        .await
+        .unwrap();
+    assert_eq!(all["requests"], 10);
+    assert_eq!(all["rows"].as_array().unwrap().len(), 4);
+    assert!((sum - all["usd"].as_f64().unwrap()).abs() < 1e-12);
+}
+
+#[test]
+fn legacy_dimensions_keep_their_storage_identity() {
+    let original = r#"{"service":"sqs","operation":"SendMessage","resource":"queue"}"#;
+    let parsed: Dimension = serde_json::from_str(original).unwrap();
+    assert!(parsed.source_arn.is_none());
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), original);
+}
+
+#[tokio::test]
+async fn regional_queue_polls_match_local_stack_without_scaling_as_events() {
+    let (_tmp, db) = database();
+    let ledger = open(&db);
+    let observer = Collector(ledger.clone());
+    for (region, owner, count) in [
+        (REGION, ACCOUNT, 9),
+        ("us-west-1", ACCOUNT, 5),
+        (REGION, "222222222222", 4),
+    ] {
+        let url = format!("https://sqs.{region}.amazonaws.com/{owner}/ingress");
+        observer.push(
+            key("sqs", "ReceiveMessage", Some(&url)),
+            Usage {
+                requests: count,
+                ..Usage::default()
+            },
+        );
+    }
+    let stack = json!({"nodes":[{"type":"AWS::SQS::Queue","physicalId":format!("https://aws.localhost:4566/{ACCOUNT}/ingress")},{"type":"AWS::Lambda::Function"}]});
+    let data = ledger
+        .report(ACCOUNT.into(), REGION.into(), 1, Some(stack.clone()))
+        .await
+        .unwrap();
+    assert_eq!(data["inventory"]["sqs"], 1);
+    assert!(data["inventory"].get("lambda").is_none());
+    assert_eq!(data["withoutPhysicalId"]["lambda"], 1);
+    assert_eq!(data["requests"], 9);
+    assert_eq!(data["pollRequests"], 9);
+    assert_eq!(data["eventUsd"], Value::Null);
+    let url = format!("https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/ingress");
+    observer.push(
+        key("sqs", "SendMessage", Some(&url)),
+        Usage {
+            requests: 1,
+            ..Usage::default()
+        },
+    );
+    let data = ledger
+        .report(ACCOUNT.into(), REGION.into(), 1, Some(stack))
+        .await
+        .unwrap();
+    assert_eq!(data["requests"], 10);
+    assert_eq!(data["eventUsd"], data["unitRates"]["sqs"]);
+    assert_eq!(data["eventUsd"], 0.0000004);
+}

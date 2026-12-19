@@ -53,9 +53,18 @@ impl SqsHandler {
         Self::from_parts(Arc::new(SqsStore::new()), Arc::downgrade(registry))
     }
 
+    #[cfg(test)]
     fn with_state(registry: &Arc<ServiceRegistry>, state: Arc<StateDb>) -> Result<Self, SqsError> {
+        Self::with_state_and_runtime_config(registry, state, crate::SqsRuntimeConfig::default())
+    }
+
+    fn with_state_and_runtime_config(
+        registry: &Arc<ServiceRegistry>,
+        state: Arc<StateDb>,
+        runtime: crate::SqsRuntimeConfig,
+    ) -> Result<Self, SqsError> {
         Ok(Self::from_parts(
-            Arc::new(SqsStore::with_state(state)?),
+            Arc::new(SqsStore::with_state(state)?.with_runtime_config(runtime)),
             Arc::downgrade(registry),
         ))
     }
@@ -338,7 +347,7 @@ impl SqsHandler {
                 None
             };
             return evaluator
-                .authorize_resource_policy(
+                .authorize_resource_policy_explained(
                     AuthorizationRequest {
                         request_identity: RequestIdentity {
                             account_id: request.account_id.clone(),
@@ -359,7 +368,7 @@ impl SqsHandler {
                     arn.as_ref()
                         .map_or(request.account_id.as_str(), |queue| queue.account.as_str()),
                 )
-                .map_err(|_| SqsError::AccessDenied);
+                .map_err(SqsError::from);
         }
         let same_account_iam = arn.as_ref().is_some_and(|queue| {
             if external || internal {
@@ -719,8 +728,27 @@ pub fn register_with_state_and_queue_urls(
     state: Arc<StateDb>,
     queue_urls: QueueUrlStyle,
 ) -> Result<(), SqsError> {
-    let handler: Arc<dyn NativeHandler> =
-        Arc::new(SqsHandler::with_state(registry, state)?.with_queue_url_style(queue_urls));
+    register_with_state_and_runtime_config(
+        registry,
+        state,
+        queue_urls,
+        crate::SqsRuntimeConfig::default(),
+    )
+}
+
+pub fn register_with_state_and_runtime_config(
+    registry: &Arc<ServiceRegistry>,
+    state: Arc<StateDb>,
+    queue_urls: QueueUrlStyle,
+    runtime: crate::SqsRuntimeConfig,
+) -> Result<(), SqsError> {
+    runtime
+        .validate()
+        .map_err(SqsError::InvalidParameterValue)?;
+    let handler: Arc<dyn NativeHandler> = Arc::new(
+        SqsHandler::with_state_and_runtime_config(registry, state, runtime)?
+            .with_queue_url_style(queue_urls),
+    );
     registry.register_native(
         ServiceName::new("sqs"),
         ServiceMetadata::new(AwsProtocol::Json10, Some(TARGET_PREFIX)),
@@ -762,6 +790,141 @@ mod tests {
             account_id: "000000000000".to_string(),
             request_id: "rid".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn configured_kms_deadline_rejects_stalled_validation_without_sending() {
+        use locallycloud_core::integration::kms;
+        struct PendingKey {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        }
+        #[async_trait]
+        impl NativeHandler for PendingKey {
+            async fn handle(&self, _: ServiceRequest) -> Response {
+                Response::builder().status(500).body(Body::empty()).unwrap()
+            }
+        }
+        impl kms::KmsInternalApi for PendingKey {
+            fn encrypt(
+                &self,
+                _: kms::KmsEncryptRequest,
+            ) -> Result<kms::KmsEncryptOutput, kms::KmsInternalError> {
+                Err(kms::KmsInternalError::Unavailable)
+            }
+            fn generate_data_key(
+                &self,
+                _: kms::KmsGenerateDataKeyRequest,
+            ) -> Result<kms::KmsGenerateDataKeyOutput, kms::KmsInternalError> {
+                Err(kms::KmsInternalError::Unavailable)
+            }
+            fn decrypt(
+                &self,
+                _: kms::KmsDecryptRequest,
+            ) -> Result<kms::KmsDecryptOutput, kms::KmsInternalError> {
+                Err(kms::KmsInternalError::Unavailable)
+            }
+            fn validate_key(
+                &self,
+                _: kms::KmsValidateKeyRequest,
+            ) -> Result<kms::KmsValidateKeyOutput, kms::KmsInternalError> {
+                self.entered.notify_one();
+                let (lock, condition) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = condition.wait(released).unwrap();
+                }
+                Err(kms::KmsInternalError::Unavailable)
+            }
+        }
+        struct Release(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let (lock, condition) = &*self.0;
+                *lock.lock().unwrap() = true;
+                condition.notify_all();
+            }
+        }
+        let registry = Arc::new(ServiceRegistry::new());
+        InternalDispatcher::ensure_standalone(&registry);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let guard = Release(release.clone());
+        let pending = Arc::new(PendingKey {
+            entered: entered.clone(),
+            release,
+        });
+        registry.register_native_with_kms_api(
+            ServiceName::new("kms"),
+            ServiceMetadata::new(AwsProtocol::Json11, Some("TrentService")),
+            pending.clone(),
+            pending,
+        );
+        let store = Arc::new(
+            SqsStore::new().with_runtime_config(crate::SqsRuntimeConfig {
+                kms_timeout_secs: 1,
+                ..Default::default()
+            }),
+        );
+        let handler = Arc::new(SqsHandler::from_parts(store, Arc::downgrade(&registry)));
+        let created = handler
+            .handle(request(
+                "CreateQueue",
+                json!({"QueueName":"deadline","Attributes":{"KmsMasterKeyId":"alias/deadline"}}),
+            ))
+            .await;
+        assert_eq!(created.status(), 200);
+        let bytes = axum::body::to_bytes(created.into_body(), 8192)
+            .await
+            .unwrap();
+        let queue_url = serde_json::from_slice::<Value>(&bytes).unwrap()["QueueUrl"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut send = request(
+            "SendMessage",
+            json!({"QueueUrl":queue_url,"MessageBody":"must not be sent"}),
+        );
+        locallycloud_core::integration::identity::IdentityPropagator::attach(
+            &mut send.headers,
+            &CallerIdentity::AssumedRole {
+                role_arn: "arn:aws:iam::000000000000:role/producer".into(),
+                session_name: "deadline".into(),
+            },
+        );
+        send.headers.insert(
+            "x-locallycloud-verified-internal-scope",
+            HeaderValue::from_static("1"),
+        );
+        let owned = handler.clone();
+        let task = tokio::spawn(async move { owned.handle(send).await });
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("KMS validation was not entered");
+        let response = tokio::time::timeout(Duration::from_millis(1500), task).await;
+        drop(guard);
+        let response = response
+            .expect("configured one-second KMS deadline ignored")
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("KMS.AccessDeniedException"));
+        let attributes = handler
+            .handle(request(
+                "GetQueueAttributes",
+                json!({"QueueUrl":queue_url,"AttributeNames":["ApproximateNumberOfMessages"]}),
+            ))
+            .await;
+        let bytes = axum::body::to_bytes(attributes.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["Attributes"]
+                ["ApproximateNumberOfMessages"],
+            "0"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

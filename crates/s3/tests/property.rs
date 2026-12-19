@@ -194,6 +194,7 @@ fn object_event(
         etag: Some("\"etag\"".into()),
         version_id: None,
         sequencer: "1".into(),
+        multipart_upload: None,
         configuration,
     }
 }
@@ -659,12 +660,12 @@ proptest! {
         let path = format!("/bucket/{key}");
         let valid = signed_request(method.clone(), &path, expires);
         prop_assert!(locallycloud_s3::presign::is_presigned_url(&valid));
-        prop_assert!(locallycloud_s3::presign::validate_url(&valid).await.is_ok());
+        prop_assert!(locallycloud_s3::presign::validate_url(&valid, &locallycloud_s3::S3CredentialSources::default()).await.is_ok());
         let mut tampered = valid.clone();
         tampered.uri = format!("/bucket/{key}x?{}", valid.uri.query().expect("signed query"))
             .parse()
             .expect("tampered URI");
-        let error = locallycloud_s3::presign::validate_url(&tampered).await.expect_err("tamper must fail");
+        let error = locallycloud_s3::presign::validate_url(&tampered, &locallycloud_s3::S3CredentialSources::default()).await.expect_err("tamper must fail");
         prop_assert_eq!(error.http_status(), 403);
         Ok(())
         })?;
@@ -742,7 +743,8 @@ proptest! {
                 state.versioning = VersioningState::Enabled;
                 state.notification_configuration = configuration.clone();
             }
-            let concurrent_ctx = locallycloud_s3::ops::Ctx { store: &concurrent_store, account: account_a, storage_account: account_a, copy_source_account: None, region: "us-east-1", request_id: "concurrent", dispatcher: None, identity: None, delegated_identity: None, strict_external: false };
+            let test_kms_timeout = std::time::Duration::from_millis(locallycloud_s3::S3Config::default().kms_call_timeout_ms);
+            let concurrent_ctx = locallycloud_s3::ops::Ctx { store: &concurrent_store, account: account_a, storage_account: account_a, copy_source_account: None, region: "us-east-1", request_id: "concurrent", dispatcher: None, identity: None, delegated_identity: None, strict_external: false, kms_call_timeout: test_kms_timeout };
             let headers = HeaderMap::new();
             let (first, second) = tokio::join!(
                 locallycloud_s3::ops::put_object(&concurrent_ctx, "bucket", "a", &headers, Bytes::from(left.clone())),
@@ -758,7 +760,7 @@ proptest! {
                 state.versioning = VersioningState::Enabled;
                 state.notification_configuration = configuration;
             }
-            let sequential_ctx = locallycloud_s3::ops::Ctx { store: &sequential_store, account: account_a, storage_account: account_a, copy_source_account: None, region: "us-east-1", request_id: "sequential", dispatcher: None, identity: None, delegated_identity: None, strict_external: false };
+            let sequential_ctx = locallycloud_s3::ops::Ctx { store: &sequential_store, account: account_a, storage_account: account_a, copy_source_account: None, region: "us-east-1", request_id: "sequential", dispatcher: None, identity: None, delegated_identity: None, strict_external: false, kms_call_timeout: test_kms_timeout };
             let sequential_results = vec![
                 locallycloud_s3::ops::put_object(&sequential_ctx, "bucket", "a", &headers, Bytes::from(left)).await.expect("first sequential write"),
                 locallycloud_s3::ops::put_object(&sequential_ctx, "bucket", "b", &headers, Bytes::from(right)).await.expect("second sequential write"),

@@ -33,13 +33,6 @@ pub async fn register_with_state(
     Ok(())
 }
 
-pub fn register_with_query_engine(
-    registry: &Arc<ServiceRegistry>,
-    engine: Option<Arc<DuckDbEngine>>,
-) {
-    register_handlers(registry, Arc::new(AnalyticsState::new()), engine);
-}
-
 pub async fn register_with_state_and_query_engine(
     registry: &Arc<ServiceRegistry>,
     database: Arc<locallycloud_state::StateDb>,
@@ -67,16 +60,10 @@ fn register_handlers(
         ServiceMetadata::new(AwsProtocol::Json11, Some(glue::TARGET_PREFIX)),
         glue_handler,
     );
-    let athena_handler: Arc<dyn NativeHandler> = match engine {
-        Some(engine) => Arc::new(AthenaHandler::with_query_engine(
-            Arc::downgrade(registry),
-            Some(engine),
-        )),
-        None => Arc::new(AthenaHandler::new(Arc::downgrade(registry))),
-    };
+    let athena_handler = AthenaHandler::with_state(state, Arc::downgrade(registry), engine);
     registry.register_native(
         ServiceName::new("athena"),
         ServiceMetadata::new(AwsProtocol::Json11, Some(athena::TARGET_PREFIX)),
-        athena_handler,
+        Arc::new(athena_handler),
     );
 }

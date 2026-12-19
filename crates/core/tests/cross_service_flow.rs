@@ -154,7 +154,7 @@ async fn native_and_proxied_boundary_is_explicit() {
     assert_eq!(native.status(), 200);
 
     // Proxied disposition: a service not registered native takes the legacy forwarding path,
-    // an observably distinct boundary (dead backend -> 502, not a native 200/501).
+    // an unavailable fallback exposes the AWS UnsupportedOperation boundary.
     let proxied = dispatcher
         .dispatch(
             &Method::POST,
@@ -166,7 +166,13 @@ async fn native_and_proxied_boundary_is_explicit() {
         .await;
     assert_eq!(
         proxied.status(),
-        502,
+        400,
         "proxied service must cross the legacy boundary, not resolve natively"
     );
+    let body = axum::body::to_bytes(proxied.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8(body.to_vec())
+        .unwrap()
+        .contains("UnsupportedOperation"));
 }

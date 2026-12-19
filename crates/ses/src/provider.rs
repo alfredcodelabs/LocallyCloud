@@ -36,7 +36,7 @@ impl Delivery {
                 EgressSettings {
                     client_capacity: 1,
                     max_idle_per_host: config.max_concurrency,
-                    connect_timeout: Some(Duration::from_secs(5)),
+                    connect_timeout: Some(Duration::from_secs(config.connect_timeout_secs)),
                     request_timeout: Some(Duration::from_secs(config.request_timeout_secs)),
                     ..EgressSettings::default()
                 },

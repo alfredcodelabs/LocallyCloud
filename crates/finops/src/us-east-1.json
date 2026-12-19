@@ -1,0 +1,94 @@
+{
+  "region": "us-east-1",
+  "source": "AWS Price List (bundled)",
+  "rates": [
+    {
+      "serviceCode": "AWSLambda",
+      "usageType": "Lambda-GB-Second",
+      "operation": "",
+      "unit": "Lambda-GB-Second",
+      "usd": 1.66667e-05,
+      "published": "2026-12-10T23:59:12Z"
+    },
+    {
+      "serviceCode": "AWSLambda",
+      "usageType": "Request",
+      "operation": "",
+      "unit": "Requests",
+      "usd": 2e-07,
+      "published": "2026-12-10T23:59:12Z"
+    },
+    {
+      "serviceCode": "AWSQueueService",
+      "usageType": "Requests-FIFO-RBP",
+      "operation": "",
+      "unit": "Requests",
+      "usd": 5e-07,
+      "published": "2026-12-10T17:54:25Z"
+    },
+    {
+      "serviceCode": "AWSQueueService",
+      "usageType": "Requests-RBP",
+      "operation": "",
+      "unit": "Requests",
+      "usd": 4e-07,
+      "published": "2026-12-10T17:54:25Z"
+    },
+    {
+      "serviceCode": "AmazonDynamoDB",
+      "usageType": "WriteRequestUnits",
+      "operation": "PayPerRequestThroughput",
+      "unit": "WriteRequestUnits",
+      "usd": 6.25e-07,
+      "published": "2026-12-10T17:54:51Z"
+    },
+    {
+      "serviceCode": "AmazonDynamoDB",
+      "usageType": "ReadRequestUnits",
+      "operation": "PayPerRequestThroughput",
+      "unit": "ReadRequestUnits",
+      "usd": 1.25e-07,
+      "published": "2026-12-10T17:54:51Z"
+    },
+    {
+      "serviceCode": "AmazonS3",
+      "usageType": "Requests-Tier2",
+      "operation": "",
+      "unit": "Requests",
+      "usd": 4e-07,
+      "published": "2026-12-14T23:07:27Z"
+    },
+    {
+      "serviceCode": "AmazonS3",
+      "usageType": "Requests-Tier1",
+      "operation": "",
+      "unit": "Requests",
+      "usd": 5e-06,
+      "published": "2026-12-14T23:07:27Z"
+    },
+    {
+      "serviceCode": "AmazonSNS",
+      "usageType": "Requests-Tier1",
+      "operation": "",
+      "unit": "Requests",
+      "usd": 5e-07,
+      "published": "2026-12-15T16:41:32Z"
+    },
+    {
+      "serviceCode": "AWSLambda",
+      "usageType": "Request-ARM",
+      "operation": "",
+      "unit": "Requests",
+      "usd": 2e-07,
+      "published": "2026-12-10T23:59:12Z"
+    },
+    {
+      "serviceCode": "AWSLambda",
+      "usageType": "Lambda-GB-Second-ARM",
+      "operation": "",
+      "unit": "Lambda-GB-Second",
+      "usd": 1.33334e-05,
+      "published": "2026-12-10T23:59:12Z"
+    }
+  ]
+}

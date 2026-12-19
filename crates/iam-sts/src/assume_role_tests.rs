@@ -319,9 +319,6 @@ async fn unsupported_session_attributes_are_rejected_instead_of_ignored() {
     for extra in [
         "&PolicyArns.member.1.arn=arn:aws:iam::000000000000:policy/limit",
         "&PolicyArns.member.2.arn=",
-        "&Tags.member.1.Key=team&Tags.member.1.Value=finance",
-        "&TransitiveTagKeys.member.1=team",
-        "&SourceIdentity=somebody",
         "&ProvidedContexts.member.1.ContextAssertion=unverified",
     ] {
         let (status, body) = response(state.clone(), KEY, extra).await;

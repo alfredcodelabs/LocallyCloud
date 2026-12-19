@@ -5,6 +5,8 @@
 //! authentication before reaching the shared repository store.
 
 mod authorization;
+mod config;
+pub use config::EcrConfig;
 mod blob_store;
 #[cfg(test)]
 mod durability_tests;
@@ -42,6 +44,7 @@ pub type ImageBlobs = (bytes::Bytes, Vec<(bytes::Bytes, bool)>);
 
 const TARGET_PREFIX: &str = "AmazonEC2ContainerRegistry_V20150921";
 const DEFAULT_PAGE_SIZE: usize = 100;
+const MAX_BATCH_IMAGE_IDS: usize = 100;
 const TOKEN_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_ACTIVE_TOKENS: usize = 4096;
 
@@ -652,32 +655,19 @@ impl EcrHandler {
             .get("imageIds")
             .and_then(Value::as_array)
             .ok_or_else(|| invalid("imageIds must be an array"))?;
-        if !(1..=100).contains(&image_ids.len()) {
-            return Err(invalid("imageIds must contain between 1 and 100 items"));
+        if !(1..=MAX_BATCH_IMAGE_IDS).contains(&image_ids.len()) {
+            return Err(invalid(&format!(
+                "imageIds must contain between 1 and {MAX_BATCH_IMAGE_IDS} items"
+            )));
         }
-        for image_id in image_ids {
-            validate_image_id(image_id)?;
-        }
-        if self
-            .registry_v2
-            .image_ids(account, region, name)
-            .is_some_and(|ids| !ids.is_empty())
-        {
-            return Err(unknown_operation(
-                "BatchDeleteImage for populated repositories is not supported".into(),
-            ));
-        }
-        let failures: Vec<Value> = image_ids
+        let identifiers = image_ids
             .iter()
-            .map(|image_id| {
-                json!({
-                    "imageId": image_id,
-                    "failureCode": "ImageNotFound",
-                    "failureReason": "Requested image not found"
-                })
-            })
-            .collect();
-        Ok(json!({ "imageIds": [], "failures": failures }))
+            .map(parse_image_id)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.registry_v2
+            .delete_images(account, region, name, &identifiers)
+            .map_err(|_| AwsError::new("ServerException", "ECR persistence unavailable", 500))?
+            .ok_or_else(|| repository_not_found(name, account))
     }
 
     fn repository_names_in_scope(&self, account: &str, region: &str) -> Vec<String> {
@@ -854,7 +844,28 @@ fn reject_unknown_fields(
     Ok(())
 }
 
-fn validate_image_id(value: &Value) -> Result<(), AwsError> {
+pub(crate) enum ImageId<'a> {
+    Tag(&'a str),
+    Digest(&'a str),
+    TaggedDigest { tag: &'a str, digest: &'a str },
+}
+impl ImageId<'_> {
+    fn tag(&self) -> Option<&str> {
+        match self {
+            Self::Tag(tag) | Self::TaggedDigest { tag, .. } => Some(tag),
+            Self::Digest(_) => None,
+        }
+    }
+    fn value(&self) -> Value {
+        match self {
+            Self::Tag(tag) => json!({"imageTag":tag}),
+            Self::Digest(digest) => json!({"imageDigest":digest}),
+            Self::TaggedDigest { tag, digest } => json!({"imageTag":tag,"imageDigest":digest}),
+        }
+    }
+}
+
+fn parse_image_id(value: &Value) -> Result<ImageId<'_>, AwsError> {
     let image_id = value
         .as_object()
         .ok_or_else(|| invalid("each imageId must be an object"))?;
@@ -864,7 +875,7 @@ fn validate_image_id(value: &Value) -> Result<(), AwsError> {
             let digest = value
                 .as_str()
                 .ok_or_else(|| invalid("imageDigest must be a string"))?;
-            let hash = digest
+            digest
                 .strip_prefix("sha256:")
                 .filter(|hash| {
                     hash.len() == 64
@@ -873,7 +884,7 @@ fn validate_image_id(value: &Value) -> Result<(), AwsError> {
                             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                 })
                 .ok_or_else(|| invalid("imageDigest must be a sha256 digest"))?;
-            Some(hash)
+            Some(digest)
         }
         None => None,
     };
@@ -889,10 +900,12 @@ fn validate_image_id(value: &Value) -> Result<(), AwsError> {
         }
         None => None,
     };
-    if digest.is_none() && tag.is_none() {
-        return Err(invalid("imageId requires imageDigest or imageTag"));
+    match (digest, tag) {
+        (Some(digest), Some(tag)) => Ok(ImageId::TaggedDigest { digest, tag }),
+        (Some(digest), None) => Ok(ImageId::Digest(digest)),
+        (None, Some(tag)) => Ok(ImageId::Tag(tag)),
+        (None, None) => Err(invalid("imageId requires imageDigest or imageTag")),
     }
-    Ok(())
 }
 
 fn encode_token(kind: &str, account: &str, region: &str, context: &str, cursor: &str) -> String {
@@ -1102,28 +1115,37 @@ impl NativeHandler for EcrHandler {
     }
 }
 
-/// Restore durable repositories and committed images before registering ECR.
+/// Restore durable repositories with default local upload settings.
 pub async fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     database: Arc<StateDb>,
 ) -> Result<Arc<EcrHandler>, EcrStateError> {
-    register_with_state_config(registry, database, None).await
+    register_with_state_and_config(registry, database, None, EcrConfig::default()).await
 }
 
-/// Register durable ECR advertising the server's canonical SDK endpoint.
+/// Register a canonical endpoint using the default local upload settings.
 pub async fn register_with_state_and_endpoint(
     registry: &Arc<ServiceRegistry>,
     database: Arc<StateDb>,
     endpoint: &str,
 ) -> Result<Arc<EcrHandler>, EcrStateError> {
-    register_with_state_config(registry, database, Some(endpoint.to_owned())).await
+    register_with_state_and_config(
+        registry,
+        database,
+        Some(endpoint.to_owned()),
+        EcrConfig::default(),
+    )
+    .await
 }
 
-async fn register_with_state_config(
+/// Register durable ECR with the resolved endpoint and upload settings.
+pub async fn register_with_state_and_config(
     registry: &Arc<ServiceRegistry>,
     database: Arc<StateDb>,
     endpoint: Option<String>,
+    config: EcrConfig,
 ) -> Result<Arc<EcrHandler>, EcrStateError> {
+    config.validate().map_err(std::io::Error::other)?;
     let registry_for_restore = registry.clone();
     let handle = tokio::task::spawn_blocking(move || {
         let mut handler = EcrHandler::with_registry(&registry_for_restore);
@@ -1133,6 +1155,7 @@ async fn register_with_state_config(
         let persistence = Arc::new(Persistence::new(database, StateCipher::from_env()?)?);
         handler.registry_v2 = Arc::new(registry_v2::RegistryV2Handler::with_persistence(
             persistence.clone(),
+            config,
         ));
         persistence.restore(&handler)?;
         Ok::<_, EcrStateError>(Arc::new(handler))

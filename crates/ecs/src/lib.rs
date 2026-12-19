@@ -28,23 +28,6 @@ pub fn register_with_runtime(
     );
 }
 
-/// Register ECS with scoped cross-service dispatch for managed ALB targets.
-pub fn register_with_runtime_and_dispatcher(
-    registry: &Arc<ServiceRegistry>,
-    runtime: Option<Arc<dyn TaskRuntime>>,
-    dispatcher: Arc<locallycloud_core::integration::InternalDispatcher>,
-) {
-    registry.register_native(
-        ServiceName::new("ecs"),
-        ServiceMetadata::new(AwsProtocol::Json11, Some(TARGET_PREFIX)),
-        Arc::new(service::EcsHandler::with_dispatcher(
-            runtime,
-            dispatcher,
-            Arc::downgrade(registry),
-        )),
-    );
-}
-
 /// Restored desired services resume only after their network and ALB dependencies are ready.
 pub struct RecoveryHandle {
     handler: std::sync::Weak<service::EcsHandler>,

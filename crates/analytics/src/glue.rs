@@ -23,7 +23,11 @@ use crate::state::{
 };
 
 pub(crate) const TARGET_PREFIX: &str = "AWSGlue";
+pub(crate) const ICEBERG_COMMIT_HEADER: &str = "x-locallycloud-iceberg-commit";
+pub(crate) const ICEBERG_QUERY_HEADER: &str = "x-locallycloud-iceberg-query";
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
+const MAX_PAGE_SIZE: i64 = 100;
+const MAX_PAGE_TOKEN_BYTES: usize = 4096;
 
 #[cfg(test)]
 #[path = "glue/durability_tests.rs"]
@@ -102,7 +106,7 @@ impl GlueHandler {
         }
         for resource in resources {
             evaluator
-                .authorize(AuthorizationRequest {
+                .authorize_explained(AuthorizationRequest {
                     request_identity: RequestIdentity {
                         account_id: request.account_id.clone(),
                         access_key_id: access_key_id.clone(),
@@ -114,7 +118,7 @@ impl GlueHandler {
                     resource,
                     context: Default::default(),
                 })
-                .map_err(|_| AnalyticsError::AccessDenied)?;
+                .map_err(AnalyticsError::from)?;
         }
         Ok(())
     }
@@ -477,6 +481,18 @@ impl GlueHandler {
         if input.update_open_table_format_input.is_some() {
             return Err(AnalyticsError::InvalidInput);
         }
+        let expected_metadata =
+            iceberg_commit_predecessor(request, &input.table_input, input.version_id.as_deref())?;
+        let query_commit = expected_metadata
+            .and_then(|_| request.headers.get(ICEBERG_QUERY_HEADER))
+            .map(|value| {
+                let id = value.to_str().map_err(|_| AnalyticsError::InvalidInput)?;
+                if uuid::Uuid::parse_str(id).is_err() {
+                    return Err(AnalyticsError::InvalidInput);
+                }
+                Ok(id)
+            })
+            .transpose()?;
         validate_catalog_id(input.catalog_id.as_deref(), &request.account_id)?;
         self.authorize_path(
             request,
@@ -499,6 +515,11 @@ impl GlueHandler {
             .version_id
             .as_deref()
             .is_some_and(|version_id| version_id != table.version_id.to_string())
+            || expected_metadata.is_some_and(|expected| {
+                iceberg_metadata(&table.input)
+                    .and_then(|parameters| parameters["metadata_location"].as_str())
+                    != Some(expected)
+            })
         {
             return Err(AnalyticsError::ConcurrentModification);
         }
@@ -515,9 +536,23 @@ impl GlueHandler {
             partitions: table.partitions.clone(),
         };
         if let Some(persistence) = &self.state.persistence {
-            persistence
-                .save_table(&scope, &input.database_name, &candidate)
-                .map_err(|_| AnalyticsError::Internal)?;
+            match query_commit {
+                Some(id) => {
+                    let metadata = iceberg_metadata(&candidate.input)
+                        .and_then(|parameters| parameters["metadata_location"].as_str())
+                        .filter(|uri| is_s3_object_uri(uri))
+                        .ok_or(AnalyticsError::InvalidInput)?;
+                    persistence.commit_iceberg_table(
+                        &scope,
+                        &input.database_name,
+                        &candidate,
+                        id,
+                        metadata,
+                    )
+                }
+                None => persistence.save_table(&scope, &input.database_name, &candidate),
+            }
+            .map_err(|_| AnalyticsError::Internal)?;
         }
         *table = candidate;
         Ok(json!({}))
@@ -659,7 +694,7 @@ fn operation(headers: &HeaderMap) -> Result<&str, AnalyticsError> {
     headers
         .get("x-amz-target")
         .and_then(|value| value.to_str().ok())
-        .and_then(|target| target.strip_prefix(&format!("{TARGET_PREFIX}.")))
+        .and_then(|target| target.strip_prefix(TARGET_PREFIX)?.strip_prefix('.'))
         .filter(|operation| !operation.is_empty() && !operation.contains('.'))
         .ok_or(AnalyticsError::UnknownOperation)
 }
@@ -676,9 +711,8 @@ fn validate_catalog_id<'a>(
 }
 
 fn page_limit(max_results: Option<i64>) -> Result<usize, AnalyticsError> {
-    match max_results {
-        Some(value @ 1..=100) => Ok(value as usize),
-        None => Ok(100),
+    match max_results.unwrap_or(MAX_PAGE_SIZE) {
+        value @ 1..=MAX_PAGE_SIZE => Ok(value as usize),
         _ => Err(AnalyticsError::InvalidInput),
     }
 }
@@ -702,14 +736,15 @@ fn page_cursor(
     let Some(token) = token else {
         return Ok(None);
     };
-    if token.len() > 4096 {
+    if token.len() > MAX_PAGE_TOKEN_BYTES {
         return Err(AnalyticsError::InvalidInput);
     }
     let prefix = page_token(request, collection, "");
-    let last_name = token.strip_prefix(&prefix).filter(|name| !name.is_empty());
-    last_name
-        .map(|name| Some(name.to_owned()))
-        .ok_or(AnalyticsError::InvalidInput)
+    let last_name = token
+        .strip_prefix(&prefix)
+        .filter(|name| !name.is_empty())
+        .ok_or(AnalyticsError::InvalidInput)?;
+    Ok(Some(last_name.to_owned()))
 }
 
 fn validate_name(name: &str) -> Result<(), AnalyticsError> {
@@ -762,6 +797,40 @@ fn is_s3_object_uri(uri: &str) -> bool {
     uri.strip_prefix("s3://")
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(bucket, key)| !bucket.is_empty() && !key.is_empty())
+}
+
+fn iceberg_metadata(input: &TableInput) -> Option<&Value> {
+    let parameters = input.fields.get("Parameters")?;
+    parameters["table_type"]
+        .as_str()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("ICEBERG"))
+        .then_some(parameters)
+}
+
+fn iceberg_commit_predecessor<'a>(
+    request: &ServiceRequest,
+    table: &'a TableInput,
+    version: Option<&str>,
+) -> Result<Option<&'a str>, AnalyticsError> {
+    // Core supplies the attestation after stripping client-supplied scope headers.
+    if request
+        .headers
+        .get("x-locallycloud-verified-internal-scope")
+        .is_none_or(|value| value != "1")
+        || request
+            .headers
+            .get(ICEBERG_COMMIT_HEADER)
+            .is_none_or(|value| value != "1")
+    {
+        return Ok(None);
+    }
+    version
+        .filter(|version| !version.is_empty())
+        .and_then(|_| iceberg_metadata(table))
+        .and_then(|parameters| parameters["previous_metadata_location"].as_str())
+        .filter(|uri| is_s3_object_uri(uri))
+        .map(Some)
+        .ok_or(AnalyticsError::InvalidInput)
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, AnalyticsError> {
@@ -1415,6 +1484,85 @@ mod tests {
             Err(AnalyticsError::InvalidInput)
         ));
         assert_eq!(handler.process(&request("GetTable", get)).unwrap(), latest);
+    }
+
+    #[test]
+    fn iceberg_commit_rejects_recreated_table_with_the_same_version() {
+        let handler = GlueHandler::new(Arc::new(AnalyticsState::new()));
+        handler
+            .process(&request(
+                "CreateDatabase",
+                json!({"DatabaseInput":{"Name":"lake"}}),
+            ))
+            .unwrap();
+        let original = "s3://warehouse/events/metadata/original.json";
+        let replacement = "s3://warehouse/events/metadata/replacement.json";
+        let create = |metadata| {
+            request(
+                "CreateTable",
+                json!({"DatabaseName":"lake","TableInput":{
+                    "Name":"events","Parameters":{
+                        "table_type":"ICEBERG","metadata_location":metadata
+                    }
+                }}),
+            )
+        };
+        handler.process(&create(original)).unwrap();
+        let get = request("GetTable", json!({"DatabaseName":"lake","Name":"events"}));
+        assert_eq!(handler.process(&get).unwrap()["Table"]["VersionId"], "1");
+        handler
+            .process(&request(
+                "DeleteTable",
+                json!({"DatabaseName":"lake","Name":"events"}),
+            ))
+            .unwrap();
+        handler.process(&create(replacement)).unwrap();
+        let before = handler.process(&get).unwrap();
+        assert_eq!(before["Table"]["VersionId"], "1");
+        let update = |version, previous| {
+            request(
+                "UpdateTable",
+                json!({"DatabaseName":"lake","VersionId":version,"TableInput":{
+                    "Name":"events","Parameters":{
+                        "table_type":"ICEBERG",
+                        "metadata_location":"s3://warehouse/events/metadata/commit.json",
+                        "previous_metadata_location":previous
+                    }
+                }}),
+            )
+        };
+        let commit = |previous| {
+            let mut update = update("1", previous);
+            update.headers.insert(
+                "x-locallycloud-verified-internal-scope",
+                HeaderValue::from_static("1"),
+            );
+            update
+                .headers
+                .insert(ICEBERG_COMMIT_HEADER, HeaderValue::from_static("1"));
+            update
+        };
+        assert!(matches!(
+            handler.process(&commit(original)),
+            Err(AnalyticsError::ConcurrentModification)
+        ));
+        assert_eq!(handler.process(&get).unwrap(), before);
+        handler.process(&commit(replacement)).unwrap();
+        let after = handler.process(&get).unwrap();
+        assert_eq!(after["Table"]["VersionId"], "2");
+        assert_eq!(
+            after["Table"]["Parameters"]["metadata_location"],
+            "s3://warehouse/events/metadata/commit.json"
+        );
+
+        // The header is an internal opt-in. Public Glue clients retain their
+        // usual VersionId condition regardless of the metadata parameters.
+        let mut public = update("2", original);
+        public
+            .headers
+            .insert(ICEBERG_COMMIT_HEADER, HeaderValue::from_static("1"));
+        handler.process(&public).unwrap();
+        assert_eq!(handler.process(&get).unwrap()["Table"]["VersionId"], "3");
     }
 
     #[test]

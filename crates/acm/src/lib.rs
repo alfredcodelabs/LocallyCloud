@@ -24,6 +24,9 @@ use zeroize::Zeroizing;
 const PREFIX: &str = "CertificateManager.";
 const MAX_BODY: usize = 3 * 1024 * 1024;
 const MAX_CERTS: usize = 1000;
+const DEFAULT_LIST_ITEMS: usize = 100;
+const MAX_LIST_ITEMS: u64 = 1000;
+const MAX_LIST_FILTER_VALUES: usize = 100;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Scope {
@@ -125,7 +128,7 @@ impl AcmHandler {
         req: &ServiceRequest,
         body: &Map<String, Value>,
     ) -> Result<Value, AwsError> {
-        locallycloud_core::integration::authorization::authorize_native_read(
+        locallycloud_core::integration::authorization::authorize_native_read_explained(
             &self.registry,
             req,
             "acm",
@@ -134,13 +137,7 @@ impl AcmHandler {
                 .and_then(Value::as_str)
                 .unwrap_or("*"),
         )
-        .map_err(|_| {
-            AwsError::new(
-                "AccessDeniedException",
-                "Not authorized for this ACM operation",
-                403,
-            )
-        })?;
+        .map_err(refused)?;
         match op {
             "RequestCertificate" => self.request_certificate(req, body),
             "ImportCertificate" => self.import(req, body),
@@ -292,10 +289,10 @@ impl AcmHandler {
             return Err(invalid_parameter());
         }
         let max = match body.get("MaxItems") {
-            None => 100,
+            None => DEFAULT_LIST_ITEMS,
             Some(v) => v
                 .as_u64()
-                .filter(|n| (1..=1000).contains(n))
+                .filter(|n| (1..=MAX_LIST_ITEMS).contains(n))
                 .ok_or_else(invalid_parameter)? as usize,
         };
         let statuses = optional_strings(body, "CertificateStatuses")?;
@@ -731,7 +728,7 @@ fn optional_strings(body: &Map<String, Value>, key: &str) -> Result<Option<Vec<S
         return Ok(None);
     };
     let array = value.as_array().ok_or_else(invalid_parameter)?;
-    if array.is_empty() || array.len() > 100 {
+    if array.is_empty() || array.len() > MAX_LIST_FILTER_VALUES {
         return Err(invalid_parameter());
     }
     array
@@ -812,6 +809,19 @@ fn validate_arn(req: &ServiceRequest, arn: &str) -> Result<(), AwsError> {
         return Err(err("InvalidArnException", "Invalid certificate ARN"));
     }
     Ok(())
+}
+
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "Not authorized for this ACM operation";
+const ACCESS_DENIED_STATUS: u16 = 403;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+fn refused(refusal: locallycloud_core::integration::authorization::Refusal) -> AwsError {
+    AwsError::new(
+        ACCESS_DENIED,
+        refusal.message_or(UNEXPLAINED_DENIAL),
+        ACCESS_DENIED_STATUS,
+    )
 }
 
 #[cfg(test)]

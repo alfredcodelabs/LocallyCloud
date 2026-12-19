@@ -176,6 +176,9 @@ async fn api(
     let prefix = match service {
         "states" => "AWSStepFunctions",
         "glue" => "AWSGlue",
+        "logs" => "Logs_20140328",
+        "monitoring" => "GraniteServiceVersion20100801",
+        "events" => "AWSEvents",
         _ => panic!("unexpected fixture service"),
     };
     let mut request = request(Method::POST, "/", body.to_string());
@@ -185,7 +188,7 @@ async fn api(
     );
     request.headers.insert(
         "content-type",
-        HeaderValue::from_static(if service == "states" {
+        HeaderValue::from_static(if matches!(service, "states" | "monitoring") {
             "application/x-amz-json-1.0"
         } else {
             "application/x-amz-json-1.1"
@@ -678,4 +681,415 @@ async fn express_rejects_athena_sync_before_starting_a_query() {
     assert_eq!(error["__type"], "InvalidDefinition");
     assert_eq!(athena.starts.load(Ordering::SeqCst), 0);
     assert!(athena.stops.lock().unwrap().is_empty());
+}
+
+// https://docs.aws.amazon.com/step-functions/latest/dg/supported-services-awssdk.html
+#[tokio::test]
+async fn aws_sdk_observability_tasks_write_native_metrics_and_logs() {
+    let registry = registry();
+    locallycloud_cloudwatch_monitoring::register(&registry);
+    locallycloud_cloudwatch_logs::register(&registry).unwrap();
+    api(
+        &registry,
+        "logs",
+        "CreateLogGroup",
+        json!({"logGroupName":"/taxes"}),
+    )
+    .await;
+    api(
+        &registry,
+        "logs",
+        "CreateLogStream",
+        json!({"logGroupName":"/taxes","logStreamName":"batch"}),
+    )
+    .await;
+    let timestamp = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let definition = json!({"StartAt":"Metric","States":{
+        "Metric":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:cloudwatch:putMetricData",
+            "Parameters":{"Namespace":"Taxes","MetricData":[{"MetricName":"BatchSize","Value":3}]},
+            "ResultPath":null,"Next":"Log"},
+        "Log":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:cloudwatchlogs:putLogEvents",
+            "Parameters":{"LogGroupName":"/taxes","LogStreamName":"batch","LogEvents":[{"Timestamp":timestamp,"Message":"batch completed"}]},"End":true}
+    }});
+    let created = api(&registry,"states","CreateStateMachine",json!({
+        "name":"observability-sdk","type":"EXPRESS","roleArn":"arn:aws:iam::000000000000:role/states",
+        "definition":definition.to_string()
+    })).await;
+    let arn = &created["stateMachineArn"];
+    let execution = api(
+        &registry,
+        "states",
+        "StartSyncExecution",
+        json!({"stateMachineArn":arn,"input":"{}"}),
+    )
+    .await;
+    assert_eq!(execution["status"], "SUCCEEDED", "{execution}");
+    let output: Value = serde_json::from_str(execution["output"].as_str().unwrap()).unwrap();
+    assert!(output.get("NextSequenceToken").is_some(), "{output}");
+    let events = api(
+        &registry,
+        "logs",
+        "GetLogEvents",
+        json!({"logGroupName":"/taxes","logStreamName":"batch","startFromHead":true}),
+    )
+    .await;
+    assert_eq!(events["events"][0]["message"], "batch completed");
+    assert_eq!(events["events"][0]["timestamp"], timestamp);
+    let seconds = timestamp as f64 / 1000.0;
+    let metrics = api(&registry,"monitoring","GetMetricStatistics",json!({
+        "Namespace":"Taxes","MetricName":"BatchSize","StartTime":seconds-60.0,"EndTime":seconds+60.0,"Period":60,"Statistics":["Sum"]
+    })).await;
+    assert_eq!(metrics["Datapoints"][0]["Sum"], 3.0, "{metrics}");
+    api(
+        &registry,
+        "logs",
+        "DeleteLogGroup",
+        json!({"logGroupName":"/taxes"}),
+    )
+    .await;
+    let denied = api(
+        &registry,
+        "states",
+        "StartSyncExecution",
+        json!({"stateMachineArn":arn,"input":"{}"}),
+    )
+    .await;
+    assert_eq!(denied["status"], "FAILED", "{denied}");
+    assert_eq!(denied["error"], "CloudWatchLogs.ResourceNotFoundException");
+}
+
+#[derive(Default)]
+struct SubscriptionLambda {
+    checks: AtomicUsize,
+    delivered_sources: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl NativeHandler for SubscriptionLambda {
+    async fn handle(&self, request: ServiceRequest) -> Response {
+        let status = match request.headers["x-amz-invocation-type"].to_str().unwrap() {
+            "DryRun" => {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+                204
+            }
+            "Event" => {
+                assert!(!request.body.is_empty());
+                self.delivered_sources.lock().unwrap().push(
+                    request.headers["x-locallycloud-source-arn"]
+                        .to_str()
+                        .unwrap()
+                        .into(),
+                );
+                202
+            }
+            invocation_type => panic!("unexpected invocation type {invocation_type}"),
+        };
+        http::Response::builder()
+            .status(status)
+            .body(Body::empty())
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn cloudformation_subscription_filter_updates_and_deletes_native_logs_state() {
+    use locallycloud_cloudformation::provision::{Provisioner, Replacement};
+    use locallycloud_cloudformation::template::{ResourcePolicy, Template};
+    let registry = registry();
+    locallycloud_cloudwatch_logs::register(&registry).unwrap();
+    let lambda = Arc::new(SubscriptionLambda::default());
+    registry.register_native(
+        ServiceName::new("lambda"),
+        ServiceMetadata::new(AwsProtocol::RestJson, None),
+        lambda.clone(),
+    );
+    let provisioner = Provisioner::new(
+        Arc::downgrade(&registry),
+        "us-east-1".into(),
+        "000000000000".into(),
+    );
+    provisioner
+        .provision(
+            "Group",
+            "taxes",
+            "AWS::Logs::LogGroup",
+            &json!({"LogGroupName":"/taxes"}),
+        )
+        .await
+        .unwrap();
+    let props = json!({"LogGroupName":"/taxes","DestinationArn":"arn:aws:lambda:us-east-1:000000000000:function:ship","FilterPattern":""});
+    Template::parse(&json!({"Resources":{"Filter":{"Type":"AWS::Logs::SubscriptionFilter","Properties":props}}}).to_string()).unwrap();
+    let resource = provisioner
+        .provision(
+            "Subscription",
+            "taxes",
+            "AWS::Logs::SubscriptionFilter",
+            &props,
+        )
+        .await
+        .unwrap();
+    let actual = api(
+        &registry,
+        "logs",
+        "DescribeSubscriptionFilters",
+        json!({"logGroupName":"/taxes"}),
+    )
+    .await;
+    assert_eq!(
+        actual["subscriptionFilters"][0]["filterName"],
+        resource.ref_value
+    );
+    assert_eq!(
+        actual["subscriptionFilters"][0]["destinationArn"],
+        props["DestinationArn"]
+    );
+    let mut next = props.clone();
+    next["FilterPattern"] = json!("ERROR");
+    let updated = provisioner
+        .update(
+            "Subscription",
+            "AWS::Logs::SubscriptionFilter",
+            &resource,
+            &props,
+            &next,
+            Replacement::Update(ResourcePolicy::Delete),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.ref_value, resource.ref_value);
+    let mut unsupported = next.clone();
+    unsupported["RoleArn"] = json!("arn:aws:iam::000000000000:role/ship");
+    assert!(provisioner
+        .update(
+            "Subscription",
+            "AWS::Logs::SubscriptionFilter",
+            &resource,
+            &next,
+            &unsupported,
+            Replacement::Update(ResourcePolicy::Delete)
+        )
+        .await
+        .is_err());
+    let actual = api(
+        &registry,
+        "logs",
+        "DescribeSubscriptionFilters",
+        json!({"logGroupName":"/taxes"}),
+    )
+    .await;
+    assert_eq!(actual["subscriptionFilters"][0]["filterPattern"], "ERROR");
+    assert_eq!(lambda.checks.load(Ordering::Relaxed), 2);
+    provisioner
+        .deprovision("AWS::Logs::SubscriptionFilter", &resource.ref_value, &next)
+        .await
+        .unwrap();
+    provisioner
+        .deprovision("AWS::Logs::SubscriptionFilter", &resource.ref_value, &next)
+        .await
+        .unwrap();
+    let actual = api(
+        &registry,
+        "logs",
+        "DescribeSubscriptionFilters",
+        json!({"logGroupName":"/taxes"}),
+    )
+    .await;
+    assert_eq!(actual["subscriptionFilters"], json!([]));
+}
+
+#[tokio::test]
+async fn cloudformation_subscription_filter_replaces_the_group_and_delivers_only_from_the_new_group(
+) {
+    let registry = registry();
+    locallycloud_cloudwatch_logs::register(&registry).unwrap();
+    locallycloud_cloudformation::register(&registry);
+    let lambda = Arc::new(SubscriptionLambda::default());
+    registry.register_native(
+        ServiceName::new("lambda"),
+        ServiceMetadata::new(AwsProtocol::RestJson, None),
+        lambda.clone(),
+    );
+    let cfn = registry
+        .native_handler(&ServiceName::new("cloudformation"))
+        .unwrap();
+    for group in ["/subscription-old", "/subscription-new"] {
+        api(
+            &registry,
+            "logs",
+            "CreateLogGroup",
+            json!({"logGroupName":group}),
+        )
+        .await;
+        api(
+            &registry,
+            "logs",
+            "CreateLogStream",
+            json!({"logGroupName":group,"logStreamName":"input"}),
+        )
+        .await;
+    }
+
+    for (action, group, expected) in [
+        ("CreateStack", "/subscription-old", "CREATE_COMPLETE"),
+        ("UpdateStack", "/subscription-new", "UPDATE_COMPLETE"),
+    ] {
+        let template = json!({"Resources":{"Filter":{
+            "Type":"AWS::Logs::SubscriptionFilter",
+            "Properties":{"LogGroupName":group,"FilterName":"ship","FilterPattern":"ERROR",
+                "DestinationArn":"arn:aws:lambda:us-east-1:000000000000:function:receiver"}
+        }}, "Outputs":{"Name":{"Value":{"Ref":"Filter"}}}});
+        let encoded: String = template
+            .to_string()
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect();
+        let request_body =
+            format!("Action={action}&StackName=subscription-move&TemplateBody={encoded}");
+        let response = cfn.handle(request(Method::POST, "/", request_body)).await;
+        assert_eq!(response.status(), 200);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = cfn
+                    .handle(request(
+                        Method::POST,
+                        "/",
+                        "Action=DescribeStacks&StackName=subscription-move",
+                    ))
+                    .await;
+                let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let view = std::str::from_utf8(&body).unwrap();
+                assert!(
+                    !view.contains("ROLLBACK") && !view.contains("_FAILED"),
+                    "{view}"
+                );
+                if view.contains(&format!("<StackStatus>{expected}</StackStatus>")) {
+                    assert!(view.contains("<OutputValue>ship</OutputValue>"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let old = api(
+        &registry,
+        "logs",
+        "DescribeSubscriptionFilters",
+        json!({"logGroupName":"/subscription-old"}),
+    )
+    .await;
+    assert_eq!(old["subscriptionFilters"], json!([]));
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    for group in ["/subscription-old", "/subscription-new"] {
+        api(
+            &registry,
+            "logs",
+            "PutLogEvents",
+            json!({"logGroupName":group,"logStreamName":"input",
+            "logEvents":[{"timestamp":timestamp,"message":"ERROR example"}]}),
+        )
+        .await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !lambda.delivered_sources.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *lambda.delivered_sources.lock().unwrap(),
+        ["arn:aws:logs:us-east-1:000000000000:log-group:/subscription-new"]
+    );
+}
+
+#[tokio::test]
+async fn eventbridge_batch_request_reaches_athena_unload_and_a_readable_s3_object() {
+    let registry = registry();
+    locallycloud_eventbridge::register(&registry);
+    s3(&registry, request(Method::PUT, "/etl-data", "")).await;
+    let definition = json!({"StartAt":"Compact","States":{"Compact":{"Type":"Task",
+        "Resource":"arn:aws:states:::athena:startQueryExecution.sync","Parameters":{
+            "QueryString":"UNLOAD (SELECT 1 AS batch) TO 's3://etl-data/data/' WITH (format='PARQUET',compression='SNAPPY')",
+            "ResultConfiguration":{"OutputLocation":"s3://etl-data/results/"}},"End":true}}});
+    let machine = api(&registry,"states","CreateStateMachine",json!({"name":"taxes-event-batch","roleArn":"arn:aws:iam::000000000000:role/etl","definition":definition.to_string()})).await;
+    let arn = &machine["stateMachineArn"];
+    api(
+        &registry,
+        "events",
+        "PutRule",
+        json!({"Name":"batch-request","EventPattern":"{\"source\":[\"taxes.regression\"]}"}),
+    )
+    .await;
+    let targets = api(&registry,"events","PutTargets",json!({"Rule":"batch-request","Targets":[{"Id":"compact","Arn":arn,"RoleArn":"arn:aws:iam::000000000000:role/events","RetryPolicy":{"MaximumRetryAttempts":0}}]})).await;
+    assert_eq!(targets["FailedEntryCount"], 0, "{targets}");
+    let published = api(&registry,"events","PutEvents",json!({"Entries":[{"Source":"taxes.regression","DetailType":"BatchRequested","Detail":"{\"batch\":1}"}]})).await;
+    assert_eq!(published["FailedEntryCount"], 0, "{published}");
+    let execution = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let executions = api(
+                &registry,
+                "states",
+                "ListExecutions",
+                json!({"stateMachineArn":arn}),
+            )
+            .await;
+            if let Some(execution) = executions["executions"].as_array().unwrap().first() {
+                match execution["status"].as_str().unwrap() {
+                    "SUCCEEDED" => {
+                        return api(
+                            &registry,
+                            "states",
+                            "DescribeExecution",
+                            json!({"executionArn":execution["executionArn"]}),
+                        )
+                        .await
+                    }
+                    "RUNNING" => {}
+                    _ => panic!("{executions}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let output: Value = serde_json::from_str(execution["output"].as_str().unwrap()).unwrap();
+    let manifest = output["QueryExecution"]["Statistics"]["DataManifestLocation"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("s3://etl-data/")
+        .unwrap();
+    let response = s3(
+        &registry,
+        request(Method::GET, &format!("/etl-data/{manifest}"), ""),
+    )
+    .await;
+    let manifest = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let manifest = std::str::from_utf8(&manifest)
+        .unwrap()
+        .trim()
+        .trim_matches('"');
+    let key = manifest.strip_prefix("s3://etl-data/").unwrap();
+    let response = s3(
+        &registry,
+        request(Method::GET, &format!("/etl-data/{key}"), ""),
+    )
+    .await;
+    let data = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(data.starts_with(b"PAR1"));
+    assert!(data.ends_with(b"PAR1"));
 }

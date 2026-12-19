@@ -106,7 +106,11 @@ impl LogsHandler {
             registry.clone(),
             std::time::Duration::from_millis(config.delivery_retry_interval_ms),
         );
-        let query_worker = QueryWorker::new(store.clone(), clock.clone());
+        let query_worker = QueryWorker::new(
+            store.clone(),
+            clock.clone(),
+            std::time::Duration::from_millis(config.query_start_delay_ms),
+        );
         let (retention_pending, metrics_pending, subscriptions_pending, queries_pending) = store
             .background_work()
             .map_err(|_| RegistrationError::StateUnavailable)?;
@@ -178,7 +182,7 @@ impl LogsApi {
         }
         let scope = ScopeKey::new(&request.account_id, &request.region);
         self.authorize(request, operation, &body, &scope)?;
-        self.dispatch(operation, body, scope)
+        self.dispatch(operation, body, scope, request)
             .await
             .map(|value| (value, operation))
     }
@@ -307,17 +311,15 @@ impl LogsApi {
                 )
             ) {
                 let document = self.store.delivery_policy(scope, &resource)?;
-                evaluator.authorize_resource_policy(
+                evaluator.authorize_resource_policy_explained(
                     authorization,
                     document.as_deref(),
                     &scope.account_id,
                 )
             } else {
-                evaluator.authorize(authorization)
+                evaluator.authorize_explained(authorization)
             };
-            result.map_err(|_| {
-                LogsError::AccessDenied("Not authorized for this CloudWatch Logs operation".into())
-            })?;
+            result.map_err(LogsError::from)?;
         }
         Ok(())
     }
@@ -449,7 +451,9 @@ impl LogsApi {
         operation: Operation,
         body: Value,
         scope: ScopeKey,
+        request: &ServiceRequest,
     ) -> Result<Value, LogsError> {
+        let headers = &request.headers;
         match operation {
             Operation::PutResourcePolicy => {
                 let input: crate::resource_policies::Put = decode(body)?;
@@ -576,14 +580,29 @@ impl LogsApi {
             }
             Operation::PutSubscriptionFilter => {
                 let registry = self.registry.upgrade().ok_or_else(|| {
-                    LogsError::OperationUnavailable("Lambda is unavailable".into())
+                    LogsError::OperationUnavailable(
+                        "subscription destination is unavailable".into(),
+                    )
                 })?;
+                let mode = if headers
+                    .get("x-locallycloud-verified-internal-scope")
+                    .is_some_and(|value| value == "1")
+                    && headers
+                        .get(http::header::IF_NONE_MATCH)
+                        .is_some_and(|value| value == "*")
+                {
+                    subscriptions::SubscriptionWrite::CreateOnly
+                } else {
+                    subscriptions::SubscriptionWrite::Upsert
+                };
                 subscriptions::put(
                     &self.store,
                     &registry,
                     decode(body)?,
                     scope,
                     self.clock.now_ms(),
+                    mode,
+                    request,
                 )
                 .await?;
                 Ok(json!({}))
@@ -598,12 +617,29 @@ impl LogsApi {
                 subscriptions::delete(&self.store, decode(body)?, scope)?;
                 Ok(json!({}))
             }
-            Operation::PutDestination
-            | Operation::PutDestinationPolicy
-            | Operation::DescribeDestinations
-            | Operation::DeleteDestination => Err(LogsError::OperationUnavailable(
-                "destination resources require a concrete supported destination adapter".into(),
-            )),
+            Operation::PutDestination | Operation::PutDestinationPolicy => {
+                let registry = self.registry.upgrade().ok_or_else(|| {
+                    LogsError::OperationUnavailable("destination policy is unavailable".into())
+                })?;
+                if operation == Operation::PutDestination {
+                    crate::destinations::put(
+                        &self.store,
+                        &registry,
+                        scope,
+                        decode(body)?,
+                        request,
+                        self.clock.now_ms(),
+                    )
+                } else {
+                    crate::destinations::put_policy(&self.store, &registry, scope, decode(body)?)
+                }
+            }
+            Operation::DescribeDestinations => {
+                crate::destinations::describe(&self.store, scope, decode(body)?)
+            }
+            Operation::DeleteDestination => {
+                crate::destinations::delete(&self.store, scope, decode(body)?)
+            }
             Operation::StartQuery => serde_json::to_value(insights::start(
                 &self.store,
                 decode(body)?,

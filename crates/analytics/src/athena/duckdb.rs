@@ -1,11 +1,14 @@
 //! Optional official DuckDB query engine behind the Athena authorization boundary.
 use super::*;
+use iceberg::spec::{DataContentType, DataFileFormat, ManifestContentType};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(test)]
+mod merge_on_read_test;
 mod select;
 
 const MAX_MIRROR_OBJECTS: usize = 4096;
@@ -20,6 +23,13 @@ pub(super) trait IcebergQueryEngine: Send + Sync {
         sql: &str,
         database: Option<&str>,
     ) -> Result<(QueryResult, u64), WorkerFailure>;
+    async fn query_mutation(
+        &self,
+        access: QueryAccess<'_>,
+        sql: &str,
+        database: Option<&str>,
+        target: MutationTarget<'_>,
+    ) -> Result<MutationQueryResult, WorkerFailure>;
     async fn query(
         &self,
         access: QueryAccess<'_>,
@@ -36,7 +46,22 @@ impl IcebergQueryEngine for DuckDbEngine {
         sql: &str,
         database: Option<&str>,
     ) -> Result<(QueryResult, u64), WorkerFailure> {
-        self.run(access, QueryInput::Sql(sql, database)).await
+        self.run(access, QueryInput::Sql(sql, database, select::Mode::Read))
+            .await
+            .map(MutationQueryResult::into_read_result)
+    }
+    async fn query_mutation(
+        &self,
+        access: QueryAccess<'_>,
+        sql: &str,
+        database: Option<&str>,
+        target: MutationTarget<'_>,
+    ) -> Result<MutationQueryResult, WorkerFailure> {
+        self.run(
+            access,
+            QueryInput::Sql(sql, database, select::Mode::Mutation(target)),
+        )
+        .await
     }
     async fn query(
         &self,
@@ -44,13 +69,15 @@ impl IcebergQueryEngine for DuckDbEngine {
         table: &GlueTableOutput,
         parsed: &sql::ParsedQuery,
     ) -> Result<(QueryResult, u64), WorkerFailure> {
-        self.run(access, QueryInput::Simple(table, parsed)).await
+        self.run(access, QueryInput::Simple(table, parsed))
+            .await
+            .map(MutationQueryResult::into_read_result)
     }
 }
 
 enum QueryInput<'a> {
     Simple(&'a GlueTableOutput, &'a sql::ParsedQuery),
-    Sql(&'a str, Option<&'a str>),
+    Sql(&'a str, Option<&'a str>, select::Mode<'a>),
 }
 
 #[derive(Clone)]
@@ -84,7 +111,7 @@ impl DuckDbEngine {
         &self,
         access: QueryAccess<'_>,
         input: QueryInput<'_>,
-    ) -> Result<(QueryResult, u64), WorkerFailure> {
+    ) -> Result<MutationQueryResult, WorkerFailure> {
         for name in ["avro", "iceberg"] {
             let path = self.extensions.join(format!("{name}.duckdb_extension"));
             if tokio::fs::metadata(path).await.is_err() {
@@ -116,8 +143,17 @@ impl DuckDbEngine {
             .await
             .map_err(|_| failure("Cannot secure DuckDB query directory", 0))?;
         let result = match input {
-            QueryInput::Simple(table, parsed) => self.query_in(&work, access, table, parsed).await,
-            QueryInput::Sql(sql, database) => self.select_in(&work, access, sql, database).await,
+            QueryInput::Simple(table, parsed) => self
+                .query_in(&work, access, table, parsed)
+                .await
+                .map(|(result, scanned)| MutationQueryResult {
+                    result,
+                    scanned,
+                    partitions: HashMap::new(),
+                }),
+            QueryInput::Sql(sql, database, mode) => {
+                self.select_in(&work, access, sql, database, mode).await
+            }
         };
         let cleanup = tokio::fs::remove_dir_all(&work).await;
         match (result, cleanup) {
@@ -163,7 +199,7 @@ impl DuckDbEngine {
             .ok_or_else(|| failure("Iceberg metadata_location is missing", scanned))?;
         let metadata_path = mirror.save(metadata_uri, metadata_body).await?;
         mirror
-            .prepare(access, &metadata, manifest_list, &parsed.predicates)
+            .prepare(access, &metadata, manifest_list, &parsed.predicates, None)
             .await?;
         let (statement, output) = render(parsed, &columns, projected, &metadata_path)?;
         let script = self.script(work, &mirror.allowed_paths, &statement)?;
@@ -354,11 +390,41 @@ pub(super) struct QueryAccess<'a> {
     pub record: &'a Arc<Mutex<QueryRecord>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MutationTarget<'a> {
+    pub database: &'a str,
+    pub table: &'a str,
+    pub relation: &'a str,
+    pub file_column: &'a str,
+    pub row_column: &'a str,
+    pub expected_metadata: &'a str,
+    pub allow_values: bool,
+}
+
+pub(super) struct MutationQueryResult {
+    pub result: QueryResult,
+    pub scanned: u64,
+    pub partitions: HashMap<String, Option<String>>,
+}
+
+impl MutationQueryResult {
+    fn into_read_result(self) -> (QueryResult, u64) {
+        (self.result, self.scanned)
+    }
+}
+
+struct PositionFile {
+    uri: String,
+    rows: u64,
+    partition: Option<String>,
+}
+
 struct SnapshotMirror<'a> {
     directory: &'a Path,
     root: S3Location,
     scanned: u64,
     paths: HashMap<String, PathBuf>,
+    position_files: HashMap<PathBuf, PositionFile>,
     allowed_paths: Vec<PathBuf>,
     object_limit: usize,
     manifest_limit: usize,
@@ -379,6 +445,7 @@ impl<'a> SnapshotMirror<'a> {
             root,
             scanned,
             paths: HashMap::new(),
+            position_files: HashMap::new(),
             allowed_paths: Vec::new(),
             object_limit: MAX_MIRROR_OBJECTS,
             manifest_limit: MAX_MIRROR_MANIFESTS,
@@ -479,7 +546,12 @@ impl<'a> SnapshotMirror<'a> {
         metadata: &Value,
         manifest_list: Bytes,
         predicates: &[Predicate],
+        position_spec: Option<i64>,
     ) -> Result<(), WorkerFailure> {
+        let current_partition = position_spec
+            .map(|spec| iceberg_partition(metadata, spec, self.scanned))
+            .transpose()?
+            .flatten();
         if manifest_list.is_empty() {
             return Ok(());
         }
@@ -511,21 +583,22 @@ impl<'a> SnapshotMirror<'a> {
             self.manifests += 1;
             let descriptor = descriptor
                 .map_err(|_| failure("Iceberg manifest descriptor is invalid", self.scanned))?;
-            let content = avro_integer(
+            let manifest_content = i32::try_from(avro_integer(
                 avro_field(&descriptor, "content", self.scanned)?,
                 self.scanned,
-            )?;
-            if !matches!(content, 0 | 1) {
-                return Err(failure(
-                    "Iceberg manifest content is unsupported",
-                    self.scanned,
-                ));
-            }
+            )?)
+            .ok()
+            .and_then(|content| ManifestContentType::try_from(content).ok())
+            .ok_or_else(|| failure("Iceberg manifest content is unsupported", self.scanned))?;
             let spec = avro_integer(
                 avro_field(&descriptor, "partition_spec_id", self.scanned)?,
                 self.scanned,
             )?;
-            let partition = iceberg_partition(metadata, spec, self.scanned)?;
+            let partition = if predicates.is_empty() {
+                None
+            } else {
+                iceberg_partition(metadata, spec, self.scanned)?
+            };
             let path = avro_string(
                 avro_field(&descriptor, "manifest_path", self.scanned)?,
                 self.scanned,
@@ -547,6 +620,7 @@ impl<'a> SnapshotMirror<'a> {
                     }
                 }
                 let file = avro_field(&entry, "data_file", self.scanned)?;
+                let content = validate_file_content(file, manifest_content, self.scanned)?;
                 if let Some(partition) = &partition {
                     let tuple = avro_field(file, "partition", self.scanned)?;
                     let value = partition.value(
@@ -576,12 +650,85 @@ impl<'a> SnapshotMirror<'a> {
                     }
                 }
                 let path = avro_string(avro_field(file, "file_path", self.scanned)?, self.scanned)?;
+                if let Some(expected) = position_spec.filter(|_| content == DataContentType::Data) {
+                    if spec != expected {
+                        return Err(failure(
+                            "Iceberg positional writes require every active data file to use the current partition spec",
+                            self.scanned,
+                        ));
+                    }
+                    let rows = avro_nonnegative(
+                        avro_field(file, "record_count", self.scanned)?,
+                        self.scanned,
+                    )?;
+                    let position_file = PositionFile {
+                        uri: path.to_owned(),
+                        rows,
+                        partition: current_partition
+                            .as_ref()
+                            .map(|partition| {
+                                let tuple = avro_field(file, "partition", self.scanned)?;
+                                partition.value(
+                                    avro_field(tuple, &partition.name, self.scanned)?,
+                                    self.scanned,
+                                )
+                            })
+                            .transpose()?
+                            .flatten(),
+                    };
+                    if self
+                        .position_files
+                        .insert(self.local_path(path)?, position_file)
+                        .is_some()
+                    {
+                        return Err(failure(
+                            "Iceberg snapshot repeats a data file",
+                            self.scanned,
+                        ));
+                    }
+                }
                 if objects.insert(path.to_owned()) {
                     self.fetch(access, path).await?;
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn validate_file_content(
+    file: &AvroValue,
+    manifest: ManifestContentType,
+    scanned: u64,
+) -> Result<DataContentType, WorkerFailure> {
+    let content = i32::try_from(avro_integer(
+        avro_field(file, "content", scanned)?,
+        scanned,
+    )?)
+    .ok()
+    .and_then(|value| DataContentType::try_from(value).ok())
+    .ok_or_else(|| failure("Iceberg file content is unsupported", scanned))?;
+    match (manifest, content) {
+        (ManifestContentType::Data, DataContentType::Data) => Ok(content),
+        (
+            ManifestContentType::Deletes,
+            DataContentType::PositionDeletes | DataContentType::EqualityDeletes,
+        ) => {
+            let format = avro_string(avro_field(file, "file_format", scanned)?, scanned)?;
+            if format.parse::<DataFileFormat>().ok() != Some(DataFileFormat::Parquet) {
+                return Err(failure(
+                    "DuckDB supports only Parquet Iceberg v2 delete files",
+                    scanned,
+                ));
+            }
+            Ok(content)
+        }
+        (ManifestContentType::Data, _) | (ManifestContentType::Deletes, DataContentType::Data) => {
+            Err(failure(
+                "Iceberg file content does not match its manifest",
+                scanned,
+            ))
+        }
     }
 }
 
@@ -619,6 +766,18 @@ fn decode_value(kind: &str, value: &Value) -> Result<Option<String>, &'static st
 }
 
 fn snapshot_scan(path: &Path) -> Result<String, WorkerFailure> {
+    snapshot_scan_with_positions(path, None)
+}
+
+enum PositionFileColumn<'a> {
+    Named(&'a str),
+    Virtual,
+}
+
+fn snapshot_scan_with_positions(
+    path: &Path,
+    file_column: Option<PositionFileColumn<'_>>,
+) -> Result<String, WorkerFailure> {
     let metadata_directory = path
         .parent()
         .filter(|parent| parent.file_name().is_some_and(|name| name == "metadata"))
@@ -642,7 +801,14 @@ fn snapshot_scan(path: &Path) -> Result<String, WorkerFailure> {
                 0,
             )
         })?;
-    Ok(format!("iceberg_scan({},version={},version_name_format='%s%s.metadata.json',allow_moved_paths=true)",
+    let options = match file_column {
+        Some(PositionFileColumn::Named(name)) => {
+            format!(",filename={},file_row_number=true", sql_literal(name))
+        }
+        Some(PositionFileColumn::Virtual) => ",file_row_number=true".into(),
+        None => String::new(),
+    };
+    Ok(format!("iceberg_scan({},version={},version_name_format='%s%s.metadata.json',allow_moved_paths=true{options})",
         sql_path(table_root)?, sql_literal(version)))
 }
 
@@ -758,6 +924,10 @@ mod tests {
             .await
             .unwrap();
         let record = Arc::new(Mutex::new(QueryRecord {
+            lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: Arc::default(),
+            persistence: None,
             id: "cli-compatibility".into(),
             spec: QuerySpec {
                 query_string: "SELECT 1 AS ok".into(),
@@ -766,6 +936,9 @@ mod tests {
                     output_location: "s3://results/cli/".into(),
                 },
                 work_group: None,
+                engine: workgroups::Engine::V3,
+                selected_engine: "Athena engine version 3".into(),
+                managed_results: false,
             },
             effective_output_location: S3Location {
                 bucket: "results".into(),

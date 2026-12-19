@@ -1,4 +1,4 @@
-//! Template response fields and resource identifiers observed from AWS.
+//! Template response fields and resource identifiers from AWS responses and public schemas.
 use super::*;
 
 pub(super) fn render_template_summary(template: &Template, include_types: bool) -> String {
@@ -118,18 +118,26 @@ pub(super) fn render_template_summary(template: &Template, include_types: bool) 
     )
 }
 
-// Measured with GetTemplateSummary in us-east-1 on 2026-11-26.
+// The baseline was measured with GetTemplateSummary in us-east-1 on 2026-11-26.
+// Later native types use the public schema provenance fixtures below.
 fn resource_identifiers(kind: &str) -> &'static [&'static str] {
     match kind {
+        crate::provision::amplify::APP | crate::provision::amplify::BRANCH => &["Arn"],
+        crate::provision::amplifygen3::APP => &["AppArn", "AppName"],
+        crate::provision::amplifygen3::ENVIRONMENT => {
+            &["EnvironmentArn", "AppName,EnvironmentName"]
+        }
         "AWS::CloudWatch::Alarm" => &["AlarmName"],
         "AWS::KMS::Alias" => &["AliasName"],
         "AWS::ApiGatewayV2::Api" => &["ApiId"],
+        "AWS::ApiGatewayV2::Authorizer" => &["ApiId,AuthorizerId"],
         "AWS::ApiGatewayV2::Integration" => &["ApiId,IntegrationId"],
         "AWS::ApiGatewayV2::Route" => &["ApiId,RouteId"],
         "AWS::ApiGatewayV2::Stage" => &["ApiId,StageName"],
         "AWS::ApiGatewayV2::ApiMapping" => &["ApiMappingId,DomainName"],
         "AWS::SNS::Subscription" => &["Arn"],
         "AWS::Events::Rule" => &["Arn", "RuleName"],
+        "AWS::Events::EventBusPolicy" => &["EventBusName,StatementId"],
         "AWS::StepFunctions::StateMachine" => &["Arn", "StateMachineName"],
         "AWS::EC2::VPCGatewayAttachment" => &["AttachmentType,VpcId"],
         "AWS::S3::BucketPolicy" => &["Bucket"],
@@ -137,6 +145,11 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::Glue::Table" => &["CatalogId,DatabaseName,Name"],
         "AWS::ECS::Cluster" => &["ClusterName"],
         "AWS::Glue::Database" => &["DatabaseName"],
+        "AWS::Athena::WorkGroup"
+        | "AWS::SSM::Parameter"
+        | "AWS::Events::Endpoint"
+        | "AWS::S3::MultiRegionAccessPoint" => &["Name"],
+        "AWS::S3::MultiRegionAccessPointPolicy" => &["MrapName"],
         "AWS::KinesisFirehose::DeliveryStream" => &["DeliveryStreamName"],
         "AWS::ApiGateway::Deployment" => &["DeploymentId,RestApiId"],
         "AWS::ApiGateway::DomainName" | "AWS::ApiGatewayV2::DomainName" => &["DomainName"],
@@ -144,6 +157,8 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::SES::EmailIdentity" => &["EmailIdentity"],
         "AWS::Lambda::Version" => &["FunctionArn"],
         "AWS::Lambda::Function" => &["FunctionName"],
+        "AWS::Lambda::LayerVersion" => &["LayerVersionArn"],
+        "AWS::Lambda::LayerVersionPermission" => &["Id"],
         "AWS::Lambda::Permission" => &["FunctionName,Id"],
         "AWS::Lambda::EventInvokeConfig" => &["FunctionName,Qualifier"],
         "AWS::Route53::HealthCheck" => &["HealthCheckId"],
@@ -154,6 +169,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         | "AWS::EC2::VPCEndpoint"
         | "AWS::Lambda::EventSourceMapping"
         | "AWS::Route53::HostedZone"
+        | "AWS::SNS::TopicPolicy"
         | "AWS::SQS::QueuePolicy" => &["Id"],
         "AWS::EC2::InternetGateway" => &["InternetGatewayId"],
         "AWS::KMS::Key" => &["KeyId"],
@@ -161,6 +177,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::ElasticLoadBalancingV2::LoadBalancer" => &["LoadBalancerArn"],
         "AWS::Logs::LogGroup" => &["LogGroupName"],
         "AWS::Logs::LogStream" => &["LogGroupName,LogStreamName"],
+        "AWS::Logs::SubscriptionFilter" => &["FilterName,LogGroupName"],
         "AWS::Events::EventBus" | "AWS::Kinesis::Stream" | "AWS::Scheduler::Schedule" => &["Name"],
         "AWS::Pipes::Pipe" => &["Name", "Arn"],
         "AWS::Route53::RecordSet" => &["Name,HostedZoneId,Type,SetIdentifier"],
@@ -223,7 +240,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len(),
+            expected.len() + 15, // Additional resource identifiers have schema or observed coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -241,9 +258,193 @@ mod tests {
     }
 
     #[test]
-    fn every_native_resource_has_measured_identifiers() {
+    fn event_bus_policy_identifiers_match_aws_get_template_summary() {
+        // Observed using GetTemplateSummary in us-east-1 on 2026-12-17.
+        let template =
+            Template::parse(r#"{"Resources":{"Policy":{"Type":"AWS::Events::EventBusPolicy"}}}"#)
+                .unwrap();
+        let summary = render_template_summary(&template, true);
+        assert!(summary.contains(
+            "<ResourceIdentifiers><member>EventBusName,StatementId</member></ResourceIdentifiers>"
+        ));
+    }
+
+    #[test]
+    fn every_native_resource_has_measured_or_schema_identifiers() {
         for kind in crate::provision::SUPPORTED_RESOURCE_TYPES {
             assert!(!resource_identifiers(kind).is_empty(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn additional_resource_identifiers_match_public_schemas() {
+        for fixture in [
+            include_str!("../../tests/fixtures/aws-amplify-app-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplify-branch-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplifygen3-app-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplifygen3-environment-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-sns-topicpolicy-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-logs-subscriptionfilter-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-events-endpoint-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-s3-multiregionaccesspoint-identifiers.json"),
+            include_str!(
+                "../../tests/fixtures/aws-s3-multiregionaccesspointpolicy-identifiers.json"
+            ),
+        ] {
+            let schema: Value = serde_json::from_str(fixture).unwrap();
+            let kind = schema["typeName"].as_str().unwrap();
+            let identifiers: Vec<_> = std::iter::once(&schema["primaryIdentifier"])
+                .chain(
+                    schema["additionalIdentifiers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(|group| {
+                    let mut fields: Vec<_> = group
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|field| {
+                            field
+                                .as_str()
+                                .unwrap()
+                                .strip_prefix("/properties/")
+                                .unwrap()
+                        })
+                        .collect();
+                    fields.sort_unstable();
+                    fields.join(",")
+                })
+                .collect();
+            assert_eq!(resource_identifiers(kind), identifiers);
+            let template = Template::parse(
+                &serde_json::json!({"Resources":{"Resource":{"Type":kind}}}).to_string(),
+            )
+            .unwrap();
+            let members: String = identifiers
+                .iter()
+                .map(|identifier| text_el("member", identifier))
+                .collect();
+            assert!(render_template_summary(&template, true).contains(&format!(
+                "<ResourceIdentifiers>{members}</ResourceIdentifiers>"
+            )));
+        }
+    }
+
+    #[test]
+    fn v2_authorizer_identifiers_match_the_public_cloudformation_schema() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/aws-apigatewayv2-authorizer-identifiers.json"
+        ))
+        .unwrap();
+        let kind = schema["typeName"].as_str().unwrap();
+        assert!(crate::provision::is_supported_resource_type(kind));
+        let mut fields = schema["primaryIdentifier"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().strip_prefix("/properties/").unwrap())
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        assert_eq!(resource_identifiers(kind), &[fields.join(",")]);
+        let template =
+            Template::parse(r#"{"Resources":{"Auth":{"Type":"AWS::ApiGatewayV2::Authorizer"}}}"#)
+                .unwrap();
+        assert!(render_template_summary(&template, true).contains(
+            "<ResourceIdentifiers><member>ApiId,AuthorizerId</member></ResourceIdentifiers>"
+        ));
+    }
+
+    #[test]
+    fn athena_workgroup_identifiers_match_the_public_cloudformation_schema() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/aws-athena-workgroup-identifiers.json"
+        ))
+        .unwrap();
+        let kind = schema["typeName"].as_str().unwrap();
+        assert!(crate::provision::is_supported_resource_type(kind));
+        let fields = schema["primaryIdentifier"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| {
+                field
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("/properties/")
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(resource_identifiers(kind), fields);
+        let template = Template::parse(r#"{"Resources":{"Queries":{"Type":"AWS::Athena::WorkGroup","Properties":{"Name":"queries"}}}}"#).unwrap();
+        let xml = render_template_summary(&template, true);
+        assert!(xml.contains("<ResourceType>AWS::Athena::WorkGroup</ResourceType>"));
+        assert!(xml.contains("<ResourceIdentifiers><member>Name</member></ResourceIdentifiers>"));
+    }
+    #[test]
+    fn ssm_parameter_summary_uses_the_public_schema_identifier() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/aws-ssm-parameter-identifiers.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            schema["primaryIdentifier"],
+            serde_json::json!(["/properties/Name"])
+        );
+        assert_eq!(
+            resource_identifiers(schema["typeName"].as_str().unwrap()),
+            &["Name"]
+        );
+        let template=Template::parse(r#"{"Resources":{"AuthTokensParameter":{"Type":"AWS::SSM::Parameter","Properties":{"Type":"String","Value":"fake"}}}}"#).unwrap();
+        let xml = render_template_summary(&template, true);
+        assert!(xml.contains("<ResourceType>AWS::SSM::Parameter</ResourceType>"));
+        assert!(xml.contains("<ResourceIdentifiers><member>Name</member></ResourceIdentifiers>"));
+    }
+
+    #[test]
+    fn lambda_layer_summaries_match_the_public_cloudformation_schemas() {
+        for (kind, fixture) in [
+            (
+                "AWS::Lambda::LayerVersion",
+                include_str!("../../tests/fixtures/aws-lambda-layerversion-identifiers.json"),
+            ),
+            (
+                "AWS::Lambda::LayerVersionPermission",
+                include_str!(
+                    "../../tests/fixtures/aws-lambda-layerversionpermission-identifiers.json"
+                ),
+            ),
+        ] {
+            let schema: Value = serde_json::from_str(fixture).unwrap();
+            assert_eq!(schema["typeName"], kind);
+            assert!(crate::provision::is_supported_resource_type(kind));
+            let identifiers = schema["primaryIdentifier"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| {
+                    field
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("/properties/")
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(resource_identifiers(kind), identifiers);
+            let template = Template::parse(
+                &serde_json::json!({"Resources":{"LayerResource":{"Type":kind}}}).to_string(),
+            )
+            .unwrap();
+            let xml = render_template_summary(&template, true);
+            let identifiers = identifiers
+                .iter()
+                .map(|id| text_el("member", id))
+                .collect::<String>();
+            assert!(xml.contains(&format!(
+                "<member>{}<LogicalResourceIds><member>LayerResource</member></LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",
+                text_el("ResourceType", kind)
+            )), "{kind}");
         }
     }
 }

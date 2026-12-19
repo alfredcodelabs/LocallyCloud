@@ -192,6 +192,11 @@ impl Persistence {
                 name: group,
             };
             match kind.as_str() {
+                "destination" => {
+                    state
+                        .destinations
+                        .insert((key.scope, id), decode(&plaintext)?);
+                }
                 "resource-policy" => {
                     state
                         .resource_policies
@@ -601,13 +606,14 @@ mod tests {
                     pattern_text: String::new(),
                     pattern: Arc::new(FilterPattern::compile(None).unwrap()),
                     destination_arn: "arn:aws:lambda:us-east-1:000000000000:function:orders".into(),
-                    function_name: "orders".into(),
+                    destination: crate::subscription_target::Destination::Lambda("orders".into()),
                     distribution: "ByLogStream".into(),
                     creation_time_ms: 0,
                     revision: 0,
                 },
                 2,
                 5,
+                crate::subscriptions::SubscriptionWrite::Upsert,
             )
             .unwrap();
         append(&store, &key, "private order one", 1_700_000_000_000);

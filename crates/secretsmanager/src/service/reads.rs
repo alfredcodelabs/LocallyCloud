@@ -7,6 +7,15 @@ impl SecretsManagerHandler {
         scope: &Scope,
         request: &ServiceRequest,
     ) -> Result<Vec<u8>, SecretsError> {
+        serialize(self.read_secret_value(input, scope, request).await?)
+    }
+
+    pub(super) async fn read_secret_value(
+        &self,
+        input: GetSecretValueRequest,
+        scope: &Scope,
+        request: &ServiceRequest,
+    ) -> Result<GetSecretValueOutput, SecretsError> {
         validate_optional_token(input.version_id.as_deref())?;
         if let Some(stage) = input.version_stage.as_deref() {
             validate_stage(stage)?;
@@ -55,13 +64,13 @@ impl SecretsManagerHandler {
             )
         };
         let plaintext = self
-            .decrypt_value(request, scope, &arn, &version_id, &key_arn, ciphertext)
+            .decrypt_value(request, &arn, &version_id, &key_arn, ciphertext)
             .await?;
         let (secret_string, secret_binary) = match kind {
             ValueKind::String => (Some(plaintext), None),
             ValueKind::Binary => (None, Some(plaintext)),
         };
-        serialize(GetSecretValueOutput {
+        Ok(GetSecretValueOutput {
             arn,
             name,
             version_id,
@@ -78,10 +87,10 @@ impl SecretsManagerHandler {
         scope: &Scope,
         request: &ServiceRequest,
     ) -> Result<Vec<u8>, SecretsError> {
+        const OPERATION: &str = "ListSecretVersionIds";
         let max = validate_max_results(input.max_results)?;
         let include_deprecated = input.include_deprecated.unwrap_or(false);
-        let slot =
-            self.resolve_and_authorize(scope, &input.secret_id, request, "ListSecretVersionIds")?;
+        let slot = self.resolve_and_authorize(scope, &input.secret_id, request, OPERATION)?;
         let guard = lock(&slot)?;
         let record = active_record(&guard)?;
         let ids: Vec<String> = record
@@ -93,7 +102,7 @@ impl SecretsManagerHandler {
         let query = format!("{}:{include_deprecated}:{max}", record.arn);
         let page = self.store.paginate(
             scope,
-            "ListSecretVersionIds",
+            OPERATION,
             query,
             ids,
             max,
@@ -108,7 +117,7 @@ impl SecretsManagerHandler {
                     "VersionId": version.id,
                     "VersionStages": version.stages,
                     "CreatedDate": version.created_date,
-                    "KmsKeyIds": [version.key_arn.clone()]
+                    "KmsKeyIds": [version.key_arn]
                 })
             })
             .collect();
@@ -118,10 +127,7 @@ impl SecretsManagerHandler {
             "Versions": versions
         });
         if let Some(next_token) = page.next_token {
-            response
-                .as_object_mut()
-                .ok_or(SecretsError::Internal)?
-                .insert("NextToken".to_owned(), next_token.into());
+            response["NextToken"] = next_token.into();
         }
         serialize(response)
     }
@@ -145,14 +151,29 @@ impl SecretsManagerHandler {
         scope: &Scope,
         request: &ServiceRequest,
     ) -> Result<Vec<u8>, SecretsError> {
-        if input.filters.is_some() || input.sort_order.is_some() {
-            return Err(SecretsError::UnsupportedOperation);
+        if input.sort_order.is_some() {
+            return Err(SecretsError::UnsupportedField("SortOrder"));
         }
+        let filters = crate::filters::Filters::compile(input.filters.unwrap_or_default())?;
         let max = validate_max_results(input.max_results)?;
         let include_deleted = input.include_planned_deletion.unwrap_or(false);
         self.authorize(request, "ListSecrets", "*")?;
-        let names = self.store.list_names(scope, include_deleted);
-        let query = format!("{include_deleted}:{max}");
+        let identity = Self::authorization_request(request, "ListSecrets", "*");
+        let query = String::from_utf8(serialize((
+            identity.request_identity.access_key_id,
+            identity
+                .delegated_identity
+                .map(|identity| identity.principal()),
+            include_deleted,
+            &filters,
+        ))?)
+        .map_err(|_| SecretsError::Internal)?;
+        let names = if input.next_token.is_some() {
+            Vec::new()
+        } else {
+            self.store
+                .list_filtered_names(scope, include_deleted, |record| filters.matches(record))
+        };
         let page = self.store.paginate(
             scope,
             "ListSecrets",

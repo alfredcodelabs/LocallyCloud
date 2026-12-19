@@ -50,8 +50,19 @@ so that a user session and D-Bus exist. In the distribution, add to `/etc/wsl.co
 systemd=true
 ```
 
-Then run `wsl --shutdown` from Windows and reopen the distribution. WSL 2 forwards `localhost` to
-Windows, so tools on Windows can use `http://127.0.0.1:4566` directly.
+Run `wsl --shutdown` from Windows and reopen the distribution. With WSL localhost
+forwarding, Windows tools can reach the Linux server at `https://127.0.0.1:4566`
+with the [LocallyCloud CA trusted by the client](SETUP.md#https-for-aws-clients).
+See [WSL networking](https://learn.microsoft.com/windows/wsl/networking#accessing-linux-networking-apps-from-windows-localhost).
+
+If `aws.localhost` does not resolve inside Ubuntu, use the
+[IP endpoint and advertised URL settings](SETUP.md#https-for-aws-clients).
+
+Keep an active WSL session for a long-running server. Both `nohup` and systemd
+user services depend on the lifetime of the WSL instance. If the endpoint
+disappears after closing the terminal, check `wsl --list --running` from Windows.
+Restart LocallyCloud with the same state directory and master key to reopen its
+persisted resources. See [systemd on WSL](https://learn.microsoft.com/windows/wsl/systemd).
 
 ## macOS and Windows without WSL
 

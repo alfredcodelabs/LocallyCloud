@@ -20,13 +20,16 @@ pub struct CfnStore {
     mutation: Mutex<()>,
     operations: Mutex<std::collections::BTreeSet<String>>,
     operation_limit: Arc<tokio::sync::Semaphore>,
+    pub(crate) config: crate::CloudFormationConfig,
     /// Stacks whose running update was asked to stop (`CancelUpdateStack`).
     cancellations: dashmap::DashSet<String>,
 }
 
 impl Default for CfnStore {
     fn default() -> Self {
+        let config = crate::CloudFormationConfig::default();
         Self {
+            config,
             stacks: DashMap::new(),
             change_sets: DashMap::new(),
             deleted: DashMap::new(),
@@ -34,9 +37,7 @@ impl Default for CfnStore {
             mutation: Mutex::new(()),
             operations: Mutex::new(Default::default()),
             cancellations: dashmap::DashSet::new(),
-            operation_limit: Arc::new(tokio::sync::Semaphore::new(
-                crate::CloudFormationConfig::default().operation_capacity,
-            )),
+            operation_limit: Arc::new(tokio::sync::Semaphore::new(config.operation_capacity)),
         }
     }
 }
@@ -223,6 +224,30 @@ impl CfnStore {
         })
         .await
     }
+    pub(crate) async fn delete_review_stack(
+        self: &Arc<Self>,
+        account: &str,
+        region: &str,
+        stack: Stack,
+    ) -> Result<(), CfnError> {
+        self.write(account, region, move |store, account, region| {
+            let _guard = store.mutation.lock().map_err(|_| CfnError::Internal)?;
+            if store.get(account, region, &stack.stack_name).is_some() {
+                return Err(CfnError::Validation(format!(
+                    "Stack [{}] is no longer in REVIEW_IN_PROGRESS",
+                    stack.stack_name
+                )));
+            }
+            if store
+                .review_change_set(account, region, &stack.stack_id)
+                .is_some()
+            {
+                store.archive_locked(account, region, stack, true)?;
+            }
+            Ok(())
+        })
+        .await
+    }
     pub(crate) async fn delete_change(
         self: &Arc<Self>,
         account: &str,
@@ -277,6 +302,7 @@ impl CfnStore {
         let persistence = Persistence::new(db, cipher)?;
         let store = Self {
             persistence: Some(persistence),
+            config,
             operation_limit: Arc::new(tokio::sync::Semaphore::new(config.operation_capacity)),
             ..Self::default()
         };
@@ -843,8 +869,18 @@ impl CfnStore {
             .retain(|_, (deleted_at, _)| *deleted_at > now() - RETENTION_SECONDS);
     }
 
-    pub fn archive(&self, account: &str, region: &str, mut stack: Stack) -> Result<(), CfnError> {
+    pub fn archive(&self, account: &str, region: &str, stack: Stack) -> Result<(), CfnError> {
         let _guard = self.mutation.lock().map_err(|_| CfnError::Internal)?;
+        self.archive_locked(account, region, stack, false)
+    }
+
+    fn archive_locked(
+        &self,
+        account: &str,
+        region: &str,
+        mut stack: Stack,
+        include_review_siblings: bool,
+    ) -> Result<(), CfnError> {
         stack.label_events();
         let active_key = Self::key(account, region, &stack.stack_name);
         let archive_key = Self::key(account, region, &stack.stack_id);
@@ -852,7 +888,14 @@ impl CfnStore {
         let changes = self
             .change_sets
             .iter()
-            .filter(|e| e.key().starts_with(&prefix) && e.stack_id == stack.stack_id)
+            .filter(|e| {
+                e.key().starts_with(&prefix)
+                    && (e.stack_id == stack.stack_id
+                        || (include_review_siblings
+                            && e.stack_name == stack.stack_name
+                            && e.change_type == "CREATE"
+                            && !e.executed))
+            })
             .map(|e| e.key().clone())
             .collect::<Vec<_>>();
         let deleted_at = now();
@@ -896,6 +939,15 @@ impl CfnStore {
         change: ChangeSet,
     ) -> Result<bool, CfnError> {
         let _guard = self.mutation.lock().map_err(|_| CfnError::Internal)?;
+        if self
+            .deleted
+            .contains_key(&Self::key(account, region, &change.stack_id))
+        {
+            return Err(CfnError::Validation(format!(
+                "Stack [{}] no longer exists",
+                change.stack_id
+            )));
+        }
         let key = Self::key(
             account,
             region,
@@ -1049,6 +1101,7 @@ mod tests {
             status: crate::model::StackStatus::CreateComplete,
             template_body: "{}".into(),
             parameters: Default::default(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: Vec::new(),
@@ -1117,15 +1170,17 @@ mod tests {
 
     #[test]
     fn configured_stack_operation_capacity_is_enforced_and_released() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../compatibility-tests/.work/cfn-capacity")
-            .join(uuid::Uuid::new_v4().to_string());
+        let root = std::env::temp_dir().join(format!(
+            "locallycloud-cfn-capacity-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = StateDb::open(root.join("state.sqlite3")).unwrap();
         let store = CfnStore::with_cipher_and_config(
             &db,
             StateCipher::with_key(&[47; 32]),
             crate::CloudFormationConfig {
                 operation_capacity: 2,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1143,9 +1198,10 @@ mod tests {
 
     #[test]
     fn progress_is_incremental_visible_and_recovered_before_interruption() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../compatibility-tests/.work/cfn-progress")
-            .join(uuid::Uuid::new_v4().to_string());
+        let root = std::env::temp_dir().join(format!(
+            "locallycloud-cfn-progress-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = StateDb::open(root.join("state.sqlite3")).unwrap();
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[47; 32])).unwrap();
         let store = reopen();
@@ -1164,6 +1220,7 @@ mod tests {
             status: crate::model::StackStatus::CreateInProgress,
             template_body: "private-template".into(),
             parameters: Default::default(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: Vec::new(),
@@ -1354,9 +1411,10 @@ mod tests {
 
     #[test]
     fn durable_ownership_restart_isolation_claim_archive_and_failed_commit() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.kiro/localcloud-tmp/cfn-durable-tests")
-            .join(uuid::Uuid::new_v4().to_string());
+        let root = std::env::temp_dir().join(format!(
+            "locallycloud-cfn-durable-tests-{}",
+            uuid::Uuid::new_v4()
+        ));
         let db = StateDb::open(root.join("state.sqlite3")).unwrap();
         let reopen = || CfnStore::with_cipher(&db, StateCipher::with_key(&[31; 32])).unwrap();
         let store = reopen();
@@ -1375,6 +1433,7 @@ mod tests {
             status: crate::model::StackStatus::CreateComplete,
             template_body: "private-template-NoEcho-token".into(),
             parameters: [("Password".into(), "secret-password".into())].into(),
+            ssm_keys: Default::default(),
             resources: vec![crate::model::StackResource {
                 rollback: None,
                 logical_id: "Queue".into(),
@@ -1433,6 +1492,7 @@ mod tests {
             creation_time: None,
             request: Query {
                 documents: Default::default(),
+                resolved_ssm: Default::default(),
                 params: [("TemplateBody".into(), "private-change-template".into())].into(),
             },
             changes: vec![ChangeSetChange {
@@ -1637,6 +1697,7 @@ mod tests {
             status: crate::model::StackStatus::DeleteComplete,
             template_body: "{\"Resources\":{}}".into(),
             parameters: Default::default(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: Vec::new(),
@@ -1684,6 +1745,7 @@ mod tests {
             creation_time: None,
             request: Query {
                 documents: Default::default(),
+                resolved_ssm: Default::default(),
                 params: Default::default(),
             },
             changes: Vec::new(),
@@ -1706,6 +1768,7 @@ mod tests {
             status: StackStatus::CreateInProgress,
             template_body: String::new(),
             parameters: Default::default(),
+            ssm_keys: Default::default(),
             resources: Vec::new(),
             outputs: Vec::new(),
             events: Vec::new(),

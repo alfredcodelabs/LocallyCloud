@@ -4,6 +4,7 @@ use locallycloud_core::error_mapping::AwsError;
 pub(crate) enum FirehoseError {
     Serialization(String),
     InvalidArgument(String),
+    UnsupportedOperation(String),
     UnknownOperation,
     ConcurrentModification,
     ResourceInUse(String),
@@ -21,6 +22,7 @@ impl From<FirehoseError> for AwsError {
         let (code, message, status) = match error {
             FirehoseError::Serialization(message) => ("SerializationException", message, 400),
             FirehoseError::InvalidArgument(message) => ("InvalidArgumentException", message, 400),
+            FirehoseError::UnsupportedOperation(message) => ("UnsupportedOperation", message, 400),
             FirehoseError::ConcurrentModification => (
                 "ConcurrentModificationException",
                 "The delivery stream version has changed; describe it again before updating".into(),

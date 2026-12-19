@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task::JoinSet,
@@ -28,6 +28,10 @@ use tokio_rustls::{
     LazyConfigAcceptor,
 };
 use zeroize::Zeroizing;
+
+// RFC 8446 sections 5.1 and 6: plaintext TLS record carrying a fatal
+// unrecognized_name alert, before any ServerHello or traffic keys exist.
+const UNRECOGNIZED_NAME_ALERT: &[u8] = &[21, 3, 3, 0, 2, 2, 112];
 
 pub struct TlsIdentity {
     pub certificate_der: Vec<u8>,
@@ -97,20 +101,36 @@ pub struct ConnectionInfo {
     pub secure_transport: bool,
 }
 
-/// Names covered by one endpoint certificate and its single-label wildcard SAN.
+/// Names covered by the endpoint certificate, including local API invocation aliases.
 pub fn endpoint_hostname_matches(name: &str, endpoint: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let endpoint = endpoint.to_ascii_lowercase();
     name == endpoint
+        || (endpoint == "aws.localhost" && name == "localhost")
+        || (endpoint == "aws.localhost"
+            && name.strip_suffix(".localhost").is_some_and(|account| {
+                account.len() == 12 && account.bytes().all(|c| c.is_ascii_digit())
+            }))
+        || (endpoint == "aws.localhost" && crate::endpoint::is_local_api_hostname(&name))
         || name == format!("sync-{endpoint}")
         || name
             .strip_suffix(&format!(".{endpoint}"))
             .is_some_and(|label| {
-                !label.is_empty()
+                let single_label = !label.is_empty()
                     && !label.contains('.')
                     && label
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+                single_label
+                    || label
+                        .split_once(".execute-api.")
+                        .is_some_and(|(api, region)| {
+                            [api, region].iter().all(|part| {
+                                !part.is_empty()
+                                    && part.len() <= 63
+                                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            })
+                        })
             })
 }
 
@@ -216,7 +236,7 @@ async fn negotiate(
         ));
     }
     let resolver = resolver.ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
-    let start =
+    let mut start =
         LazyConfigAcceptor::new(tokio_rustls::rustls::server::Acceptor::default(), tcp).await?;
     let server_name = start
         .client_hello()
@@ -225,8 +245,14 @@ async fn negotiate(
     let identity = match &server_name {
         Some(name) => resolver.resolve(name).await,
         None => resolver.resolve_without_sni().await,
-    }
-    .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    };
+    let Some(identity) = identity else {
+        if server_name.is_some() {
+            start.io.write_all(UNRECOGNIZED_NAME_ALERT).await?;
+            start.io.flush().await?;
+        }
+        return Err(io::ErrorKind::PermissionDenied.into());
+    };
     let config = tls_config(&identity)?;
     let stream = start.into_stream(Arc::new(config)).await?;
     Ok((
@@ -284,6 +310,160 @@ impl AsyncWrite for DomainIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unresolved_sni_receives_unrecognized_name_alert() {
+        struct LocalIdentity(TlsIdentity);
+
+        #[async_trait::async_trait]
+        impl TlsIdentityResolver for LocalIdentity {
+            async fn resolve(&self, name: &str) -> Option<TlsIdentity> {
+                (name == "localhost").then(|| TlsIdentity {
+                    certificate_der: self.0.certificate_der.clone(),
+                    private_key_der: self.0.private_key_der.clone(),
+                })
+            }
+        }
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let resolver = Arc::new(LocalIdentity(TlsIdentity {
+            certificate_der: certificate.cert.der().to_vec(),
+            private_key_der: Zeroizing::new(certificate.signing_key.serialize_der()),
+        }));
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots.add(certificate.cert.der().clone()).unwrap();
+        let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                DomainListener::new(tcp, Some(resolver)),
+                axum::Router::new(),
+            )
+            .await
+            .unwrap();
+        });
+
+        for name in [
+            "unrelated.invalid",
+            "api123.execute-api.us-east-1.amazonaws.com",
+        ] {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let name = name.try_into().unwrap();
+            let error =
+                tokio::time::timeout(Duration::from_secs(2), connector.connect(name, stream))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    error
+                        .get_ref()
+                        .and_then(|error| error.downcast_ref::<tokio_rustls::rustls::Error>()),
+                    Some(tokio_rustls::rustls::Error::AlertReceived(
+                        tokio_rustls::rustls::AlertDescription::UnrecognisedName
+                    ))
+                ),
+                "{error:?}"
+            );
+        }
+        let stream = TcpStream::connect(address).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            connector.connect("localhost".try_into().unwrap(), stream),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn endpoint_hostname_accepts_only_single_label_local_api_aliases() {
+        assert!(endpoint_hostname_matches("localhost", "aws.localhost"));
+        assert!(endpoint_hostname_matches(
+            "000000000000.localhost",
+            "aws.localhost"
+        ));
+        assert!(!endpoint_hostname_matches(
+            "account.localhost",
+            "aws.localhost"
+        ));
+        assert!(!endpoint_hostname_matches(
+            "000000000000.localhost.evil",
+            "aws.localhost"
+        ));
+        assert!(!endpoint_hostname_matches(
+            "localhost",
+            "custom.example.test"
+        ));
+        assert!(endpoint_hostname_matches(
+            "api123.execute-api.localhost",
+            "aws.localhost"
+        ));
+        for host in [
+            "execute-api.localhost",
+            "localhost.evil",
+            "api123.execute-api.us-east-1.amazonaws.localhost.evil",
+            "a.b.execute-api.us-east-1.amazonaws.localhost",
+            "api123.execute-api.bad.amazonaws.localhost",
+            "a.b.execute-api.localhost",
+            "api123.execute-api.localhost.evil",
+            "api123.execute-api.amazonaws.com",
+        ] {
+            assert!(!endpoint_hostname_matches(host, "aws.localhost"), "{host}");
+        }
+        assert!(!endpoint_hostname_matches(
+            "api123.execute-api.localhost",
+            "custom.example.test"
+        ));
+        assert!(endpoint_hostname_matches(
+            "api123.execute-api.us-east-1.amazonaws.localhost",
+            "aws.localhost"
+        ));
+        assert!(endpoint_hostname_matches(
+            "api123.execute-api.eu-central-1.amazonaws.localhost",
+            "aws.localhost"
+        ));
+        assert!(endpoint_hostname_matches(
+            "api123.execute-api.us-west-2.custom.example.test",
+            "custom.example.test"
+        ));
+        assert!(!endpoint_hostname_matches(
+            "api123.execute-api.us-west-2.custom.example.test.evil",
+            "custom.example.test"
+        ));
+    }
+
+    #[tokio::test]
+    async fn disabled_plain_http_closes_before_client_timeout() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                DomainListener::new(tcp, None).with_plain_http(false),
+                axum::Router::new().route("/", axum::routing::get(|| async { "ok" })),
+            )
+            .await
+            .unwrap();
+        });
+        let result = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await;
+        server.abort();
+        let error = result.unwrap_err();
+        assert!(!error.is_timeout(), "{error}");
+    }
 
     #[test]
     fn http2_authority_is_normalized_and_conflicting_host_is_rejected() {

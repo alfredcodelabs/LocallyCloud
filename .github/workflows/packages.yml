@@ -42,6 +42,7 @@ jobs:
           PROPOSED_TAG: ${{ inputs.release_tag }}
         run: |
           bash scripts/check-package-version.sh
+          python3 scripts/tests/test-ci-install-apt-packages.py
           python3 scripts/tests/test-release-packaging.py
           # Branches and tags validate all release tags already on this commit.
           bash scripts/check-release-version.sh
@@ -66,11 +67,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install the dependency auditor
+      - name: Install declared Rust toolchain
         env:
           RUST_VERSION: ${{ needs.version.outputs.rust }}
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: Restore dependency auditor cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: packages-v1
+          key: ubuntu-24.04-${{ runner.arch }}-rust-${{ needs.version.outputs.rust }}-audit-0.23.0
+          cmd-format: rustup run ${{ needs.version.outputs.rust }} {0}
+          cache-targets: 'false'
+          cache-all-crates: 'true'
+          save-if: ${{ github.event_name == 'push' && github.ref_type == 'branch' && (github.ref_name == 'develop' || github.ref_name == 'main') }}
+      - name: Install the dependency auditor
+        env:
+          RUST_VERSION: ${{ needs.version.outputs.rust }}
+        run: |
           cargo +"$RUST_VERSION" install --locked cargo-audit@0.23.0
       - name: Audit the server and optional worker
         run: bash scripts/check-dependencies.sh
@@ -82,7 +96,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           package-manager-cache: false
@@ -117,10 +131,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       RUST_TEST_THREADS: '2'
     steps:
-      - name: Install build dependencies
+      - name: Install build and test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates curl git cmake clang libclang-dev pkg-config python3
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git cmake clang libclang-dev pkg-config python3 jq
+          jq --version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -131,6 +146,22 @@ jobs:
           curl --fail --show-error --silent --location https://sh.rustup.rs -o /tmp/rustup-init.sh
           bash /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --component rustfmt --component clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Restore Debian Rust dependencies and tools
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: packages-v1
+          key: debian-13-${{ matrix.arch }}-rust-${{ needs.version.outputs.rust }}-sqlite-${{ hashFiles('packaging/debian/build-deb.sh') }}
+          # Cache Cargo dependencies, excluding packages, SQLite staging and test state.
+          cache-targets: 'false'
+          cache-directories: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+          cache-all-crates: 'true'
+          save-if: ${{ github.event_name == 'push' && github.ref_type == 'branch' && (github.ref_name == 'develop' || github.ref_name == 'main') }}
       - name: Install license and SBOM tools
         run: |
           cargo install --locked cargo-about@0.8.4
@@ -154,13 +185,31 @@ jobs:
           package="target/debian-package/dist/locallycloud_$(bash scripts/package-version.sh debian)_${{ matrix.arch }}.deb"
           [[ "$(dpkg-deb -f "$package" Version)" == "$(bash scripts/package-version.sh debian)" ]]
           dpkg -i "$package"
-      - name: Test and lint the workspace with packaged SQLite
+      - name: Lint the workspace with packaged SQLite
         run: |
           export SQLITE3_LIB_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/lib"
           export SQLITE3_INCLUDE_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/include"
           export SQLITE3_STATIC=1
-          cargo test --workspace --locked
           cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: Test the workspace with packaged SQLite
+        run: |
+          export SQLITE3_LIB_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/lib"
+          export SQLITE3_INCLUDE_DIR="$GITHUB_WORKSPACE/target/debian-package/sqlite-3.54.1-${{ matrix.arch }}/include"
+          export SQLITE3_STATIC=1
+          log="$(mktemp "$RUNNER_TEMP/debian-workspace-tests.XXXXXX")"
+          if cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          {
+            echo '### Debian workspace test failures (${{ matrix.arch }})'
+            echo
+            echo '```text'
+            grep -Em 40 '^test .* \.\.\. FAILED$|^error:|^  process didn.t exit successfully:' "$log" || tail -n 20 "$log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: package-extenddb-${{ matrix.arch == 'amd64' && 'x86_64' || 'arm64' }}
@@ -313,7 +362,7 @@ jobs:
           if-no-files-found: error
 
   extenddb:
-    needs: [version, dependency-audit]
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -323,19 +372,25 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    # Use one clean, glibc 2.39 build environment for both architectures.
+    container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config clang libclang-dev perl python3
+        run: >-
+          bash scripts/ci-install-apt-packages.sh
+          build-essential ca-certificates curl git cmake pkg-config clang libclang-dev perl python3
       - name: Install declared Rust toolchain and license scanner
         env:
           RUST_VERSION: ${{ needs.version.outputs.rust }}
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
-          rustup override set "$RUST_VERSION"
+          curl --fail --show-error --silent --location https://sh.rustup.rs -o "$RUNNER_TEMP/extenddb-rustup-init.sh"
+          bash "$RUNNER_TEMP/extenddb-rustup-init.sh" -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           cargo install --locked cargo-about@0.8.4
           cargo install --locked cargo-cyclonedx@0.5.10
       - name: Build and verify the optional component

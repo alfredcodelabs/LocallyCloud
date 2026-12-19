@@ -8,6 +8,115 @@ use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Weak;
 
+// https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-cross-account.html
+#[tokio::test]
+async fn cross_account_put_events_persists_receiver_work_and_original_account() {
+    let state_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-state");
+    tokio::fs::create_dir_all(&state_root).await.unwrap();
+    let (_root, db, store) = tokio::task::spawn_blocking(move || {
+        let root = tempfile::tempdir_in(state_root).unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = Arc::new(StateDb::open(root.path().join("events.sqlite3")).unwrap());
+        let store = Arc::new(EbStore::with_state_and_crypto(db.clone(), None).unwrap());
+        (root, db, store)
+    })
+    .await
+    .unwrap();
+    let service = EventsService::new(
+        store.clone(),
+        Weak::new(),
+        Arc::new(SystemClock),
+        Arc::new(CurlHttpClient::default()),
+    );
+    let sender = RequestContext {
+        account: "111111111111",
+        region: "us-east-1",
+        request_id: "send",
+    };
+    let receiver = RequestContext {
+        account: "222222222222",
+        region: "us-west-2",
+        request_id: "receive",
+    };
+    for ctx in [&sender, &receiver] {
+        let bus = service
+            .dispatch("CreateEventBus", ctx, &json!({"Name":"shared"}))
+            .await
+            .unwrap();
+        service
+            .dispatch(
+                "CreateArchive",
+                ctx,
+                &json!({
+                    "ArchiveName":"history", "EventSourceArn":bus["EventBusArn"]
+                }),
+            )
+            .await
+            .unwrap();
+        service.dispatch("PutRule", ctx, &json!({
+            "Name":"matching", "EventBusName":"shared", "EventPattern":"{\"account\":[\"111111111111\"]}"
+        })).await.unwrap();
+    }
+    let response = service
+        .dispatch(
+            "PutEvents",
+            &sender,
+            &json!({"Entries":[{
+                "Source":"app.orders", "DetailType":"created", "Detail":"{\"order\":42}",
+                "EventBusName":"arn:aws:events:us-west-2:222222222222:event-bus/shared"
+            }]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["FailedEntryCount"], 0);
+    let pending = store.pending_fanouts().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].account, receiver.account);
+    assert_eq!(pending[0].region, receiver.region);
+    assert_eq!(pending[0].event["account"], sender.account);
+    assert_eq!(pending[0].event["detail"]["order"], 42);
+    assert_eq!(pending[0].rules.len(), 1);
+    assert!(pending[0].rules[0].arn.contains(":222222222222:rule/"));
+    let missing = service
+        .dispatch(
+            "PutEvents",
+            &sender,
+            &json!({"Entries":[{
+                "Source":"app.orders", "DetailType":"created", "Detail":"{}",
+                "EventBusName":"arn:aws:events:us-west-2:333333333333:event-bus/shared"
+            }]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing["FailedEntryCount"], 0);
+    assert_eq!(store.pending_fanouts().await.unwrap().len(), 1);
+    drop(service);
+    drop(store);
+    let restored =
+        tokio::task::spawn_blocking(move || EbStore::with_state_and_crypto(db, None).unwrap())
+            .await
+            .unwrap();
+    let pending = restored.pending_fanouts().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].account, receiver.account);
+    assert_eq!(pending[0].event["account"], sender.account);
+    for (ctx, expected) in [(&sender, 0), (&receiver, 1)] {
+        assert_eq!(
+            restored
+                .archive_count(
+                    ctx.account,
+                    ctx.region,
+                    "history",
+                    time::OffsetDateTime::now_utc()
+                )
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn connection_and_destination_restore_without_plaintext_secrets() {
     let root = tempfile::tempdir().unwrap();
@@ -204,6 +313,7 @@ async fn acknowledged_rule_and_pending_fanout_survive_reopen() {
         .clone();
     store
         .enqueue_fanout(PendingFanout {
+            forwarded: Some(true),
             accepted_at: None,
             id: "pending".into(),
             account: ctx.account.into(),
@@ -222,6 +332,7 @@ async fn acknowledged_rule_and_pending_fanout_survive_reopen() {
         .contains_key("persistent"));
     let pending = reopened.pending_fanouts().await.unwrap();
     assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].forwarded, Some(true));
     assert_eq!(pending[0].rules[0].name, "persistent");
 }
 
@@ -255,6 +366,7 @@ async fn archive_rows_and_replay_snapshot_survive_reopen_and_archive_deletion() 
     let first = json!({"id":"first","source":"test"});
     let second = json!({"id":"second","source":"test"});
     let accepted = PendingFanout {
+        forwarded: Some(true),
         accepted_at: None,
         id: "first".into(),
         account: account.into(),
@@ -268,6 +380,7 @@ async fn archive_rows_and_replay_snapshot_survive_reopen_and_archive_deletion() 
             vec![(
                 "source".into(),
                 ArchivedEvent {
+                    forwarded: Some(true),
                     event: first.clone(),
                     time: now,
                 },
@@ -321,6 +434,15 @@ async fn archive_rows_and_replay_snapshot_survive_reopen_and_archive_deletion() 
         .await
         .archives
         .is_empty());
+    assert_eq!(
+        reopened
+            .load_replay_item(account, region, "copy", 0)
+            .await
+            .unwrap()
+            .unwrap()
+            .forwarded,
+        None
+    );
     let pending = reopened.pending_replays().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].3, 1);
@@ -329,14 +451,16 @@ async fn archive_rows_and_replay_snapshot_survive_reopen_and_archive_deletion() 
         reopened
             .load_replay_item(account, region, "copy", 0)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|item| item.event),
         Some(json!({"id":"first","source":"test","replay-name":"copy"}))
     );
     assert_eq!(
         reopened
             .load_replay_item(account, region, "copy", 1)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|item| item.event),
         Some(json!({"id":"second","source":"test","replay-name":"copy"}))
     );
     assert_eq!(pending[0].2.state, "RUNNING");
@@ -363,6 +487,7 @@ async fn invalid_archive_reference_rolls_back_event_outbox() {
     let db = Arc::new(StateDb::open(root.path().join("state.sqlite3")).unwrap());
     let store = EbStore::with_state(db.clone()).unwrap();
     let fanout = PendingFanout {
+        forwarded: Some(false),
         accepted_at: None,
         id: "x".into(),
         account: "a".into(),
@@ -376,6 +501,7 @@ async fn invalid_archive_reference_rolls_back_event_outbox() {
             vec![(
                 "missing".into(),
                 ArchivedEvent {
+                    forwarded: Some(false),
                     event: json!({"id":"x"}),
                     time: OffsetDateTime::now_utc(),
                 }
@@ -427,6 +553,7 @@ async fn large_archive_replay_uses_sql_snapshot_without_loading_events_at_startu
         let mut insert = tx.prepare("INSERT INTO events_archived_events(account,region,archive_name,time_ns,payload) VALUES(?1,?2,?3,?4,?5)").unwrap();
         for ordinal in 0..2_000 {
             let payload = serde_json::to_vec(&ArchivedEvent {
+                forwarded: Some(true),
                 event: json!({"id":ordinal,"detail":{"blob":"x".repeat(256)}}),
                 time: now,
             })
@@ -475,6 +602,15 @@ async fn large_archive_replay_uses_sql_snapshot_without_loading_events_at_startu
             .unwrap(),
         2_000
     );
+    assert_eq!(
+        reopened
+            .load_replay_item(account, region, "bulk-copy", 1999)
+            .await
+            .unwrap()
+            .unwrap()
+            .forwarded,
+        Some(true)
+    );
     let pending = reopened.pending_replays().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!((pending[0].3, pending[0].4), (0, 2_000));
@@ -483,7 +619,8 @@ async fn large_archive_replay_uses_sql_snapshot_without_loading_events_at_startu
             .load_replay_item(account, region, "bulk-copy", 1_999)
             .await
             .unwrap()
-            .unwrap()["id"],
+            .unwrap()
+            .event["id"],
         1_999
     );
 }

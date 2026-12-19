@@ -104,6 +104,7 @@ mod tests {
     fn pages_keep_a_contiguous_prefix_and_reject_cross_scope_tokens() {
         let mut q = Query {
             documents: Default::default(),
+            resolved_ssm: Default::default(),
             params: Default::default(),
         };
         let rows = || ["c", "a", "b"].map(|key| (key.to_owned(), format!("<{key}/>")));

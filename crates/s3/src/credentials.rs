@@ -382,7 +382,7 @@ mod tests {
                 request_id: "owned-query".into(),
             }
         };
-        let old_url = crate::presign::presign_local_put_with_sources(
+        let old_url = crate::presign::presign_local_put(
             "https://owned.localhost:4566",
             "/bucket/callback",
             "us-east-1",
@@ -392,17 +392,13 @@ mod tests {
         .await
         .unwrap();
         let old = make_request(old_url);
-        assert!(crate::presign::validate_url_with_sources(&old, &sources)
-            .await
-            .is_ok());
+        assert!(crate::presign::validate_url(&old, &sources).await.is_ok());
         tokio::fs::write(&replacement, profile("locallycloud", "new-secret"))
             .await
             .unwrap();
         tokio::fs::rename(&replacement, &path).await.unwrap();
-        assert!(crate::presign::validate_url_with_sources(&old, &sources)
-            .await
-            .is_err());
-        let new_url = crate::presign::presign_local_put_with_sources(
+        assert!(crate::presign::validate_url(&old, &sources).await.is_err());
+        let new_url = crate::presign::presign_local_put(
             "https://owned.localhost:4566",
             "/bucket/callback",
             "us-east-1",
@@ -412,7 +408,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            crate::presign::validate_url_with_sources(&make_request(new_url), &sources)
+            crate::presign::validate_url(&make_request(new_url), &sources)
                 .await
                 .is_ok()
         );

@@ -43,9 +43,6 @@ pub(crate) fn authorize_iam_invoke(
         .ok_or(AuthorizationError::Unavailable)?;
     let (request_identity, delegated_identity) =
         authenticate_request(evaluator.as_ref(), original, "execute-api")?;
-    if request_identity.account_id != owner {
-        return Err(AuthorizationError::Denied);
-    }
     evaluator.authorize_resource_policy(
         AuthorizationRequest {
             request_identity: request_identity.clone(),

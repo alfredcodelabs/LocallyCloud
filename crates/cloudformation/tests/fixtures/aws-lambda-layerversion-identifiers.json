@@ -1,0 +1,7 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-lambda-layerversion.json",
+  "retrievedAt": "2026-12-10",
+  "schemaSha256": "28aca4a39404a0855b84e75ddb7f55b656a04eb3a6ee9eb978174e70ec9c0e15",
+  "typeName": "AWS::Lambda::LayerVersion",
+  "primaryIdentifier": ["/properties/LayerVersionArn"]
+}

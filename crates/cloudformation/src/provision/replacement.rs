@@ -12,7 +12,63 @@ struct Rule {
     create_only: &'static [(&'static str, Option<&'static str>)],
 }
 
-const RULES: [Rule; 16] = [
+const RULES: &[Rule] = &[
+    Rule {
+        resource_type: super::amplify::BRANCH,
+        name: None,
+        create_only: &[("/AppId", None), ("/BranchName", None)],
+    },
+    Rule {
+        resource_type: super::amplifygen3::APP,
+        name: Some("/AppName"),
+        create_only: &[
+            ("/AppName", None),
+            ("/SourceConfig/GitHubSource/ProductionBranch", None),
+            ("/SourceConfig/GitLabSource/ProductionBranch", None),
+        ],
+    },
+    Rule {
+        resource_type: super::amplifygen3::ENVIRONMENT,
+        name: None,
+        create_only: &[("/AppName", None), ("/EnvironmentName", None)],
+    },
+    Rule {
+        resource_type: "AWS::Lambda::Function",
+        name: Some("/FunctionName"),
+        create_only: &[("/FunctionName", None), ("/PackageType", Some("Zip"))],
+    },
+    Rule {
+        resource_type: "AWS::Lambda::LayerVersion",
+        name: None,
+        create_only: &[
+            ("/LayerName", None),
+            ("/Content", None),
+            ("/Description", None),
+            ("/CompatibleArchitectures", None),
+            ("/CompatibleRuntimes", None),
+            ("/LicenseInfo", None),
+        ],
+    },
+    Rule {
+        resource_type: "AWS::Lambda::LayerVersionPermission",
+        name: None,
+        create_only: &[
+            ("/LayerVersionArn", None),
+            ("/Action", None),
+            ("/Principal", None),
+            ("/OrganizationId", None),
+        ],
+    },
+    Rule {
+        resource_type: "AWS::SSM::Parameter",
+        name: Some("/Name"),
+        create_only: &[("/Name", None)],
+    },
+    Rule {
+        resource_type: "AWS::Athena::WorkGroup",
+        name: Some("/Name"),
+        create_only: &[("/Name", None)],
+    },
     Rule {
         resource_type: "AWS::SQS::Queue",
         name: Some("/QueueName"),
@@ -34,6 +90,25 @@ const RULES: [Rule; 16] = [
         ],
     },
     Rule {
+        resource_type: "AWS::Events::Endpoint",
+        name: Some("/Name"),
+        create_only: &[("/Name", None)],
+    },
+    Rule {
+        resource_type: "AWS::S3::MultiRegionAccessPoint",
+        name: Some("/Name"),
+        create_only: &[
+            ("/Name", None),
+            ("/Regions", None),
+            ("/PublicAccessBlockConfiguration", None),
+        ],
+    },
+    Rule {
+        resource_type: "AWS::S3::MultiRegionAccessPointPolicy",
+        name: Some("/MrapName"),
+        create_only: &[("/MrapName", None)],
+    },
+    Rule {
         resource_type: "AWS::Events::Rule",
         name: Some("/Name"),
         create_only: &[("/Name", None), ("/EventBusName", Some("default"))],
@@ -42,6 +117,14 @@ const RULES: [Rule; 16] = [
         resource_type: "AWS::Events::EventBus",
         name: Some("/Name"),
         create_only: &[("/Name", None), ("/EventSourceName", None)],
+    },
+    Rule {
+        resource_type: super::event_bus_policy::RESOURCE_TYPE,
+        name: None,
+        create_only: &[
+            ("/EventBusName", Some(super::event_bus_policy::DEFAULT_BUS)),
+            ("/StatementId", None),
+        ],
     },
     Rule {
         resource_type: "AWS::Pipes::Pipe",
@@ -92,9 +175,19 @@ const RULES: [Rule; 16] = [
         create_only: &[("/AlarmName", None)],
     },
     Rule {
+        resource_type: super::log_subscription::RESOURCE_TYPE,
+        name: None,
+        create_only: &[("/FilterName", None), ("/LogGroupName", None)],
+    },
+    Rule {
         resource_type: "AWS::ApiGateway::Authorizer",
         name: None,
         create_only: &[("/RestApiId", None)],
+    },
+    Rule {
+        resource_type: "AWS::ApiGatewayV2::Authorizer",
+        name: None,
+        create_only: &[("/ApiId", None)],
     },
     Rule {
         resource_type: "AWS::EC2::SecurityGroupIngress",
@@ -155,6 +248,33 @@ fn effective(props: &Value, pointer: &str, default: Option<&str>) -> Option<Valu
         .or_else(|| default.map(Value::from))
 }
 
+pub(crate) fn same_physical_resource(
+    resource_type: &str,
+    prior_id: &str,
+    prior_properties: Option<&Value>,
+    next_id: &str,
+    next_properties: Option<&Value>,
+) -> bool {
+    prior_id == next_id
+        && (resource_type != super::log_subscription::RESOURCE_TYPE
+            || prior_properties
+                .and_then(|props| props.get("LogGroupName"))
+                .zip(next_properties.and_then(|props| props.get("LogGroupName")))
+                .is_none_or(|(prior, next)| prior == next))
+}
+
+pub(crate) fn changes_create_only_properties(
+    resource_type: &str,
+    previous: &Value,
+    props: &Value,
+) -> bool {
+    rule(resource_type).is_some_and(|rule| {
+        rule.create_only.iter().any(|(pointer, default)| {
+            effective(previous, pointer, *default) != effective(props, pointer, *default)
+        })
+    })
+}
+
 impl Provisioner {
     /// `Some` when a create-only property changed: a forward update creates the replacement;
     /// a rollback has nothing to undo because the stack still owns the previous resource.
@@ -168,14 +288,21 @@ impl Provisioner {
         replacement: Replacement,
     ) -> Option<Result<ResolvedResource, CfnError>> {
         let rule = rule(resource_type)?;
-        let changed = rule.create_only.iter().any(|(pointer, default)| {
-            effective(previous, pointer, *default) != effective(props, pointer, *default)
-        });
-        if !changed {
+        if !changes_create_only_properties(resource_type, previous, props) {
             return None;
         }
         if matches!(replacement, Replacement::Rollback) {
             return Some(Ok(current.clone()));
+        }
+        if resource_type == super::log_subscription::RESOURCE_TYPE
+            && props.get("LogGroupName") == previous.get("LogGroupName")
+            && super::log_subscription::filter_name(
+                &self.stack_name(),
+                logical_id,
+                props.get("FilterName").and_then(Value::as_str),
+            ) == current.ref_value
+        {
+            return None;
         }
         let kept_name = rule.name.and_then(|pointer| {
             props
@@ -192,5 +319,30 @@ impl Provisioner {
             self.provision(logical_id, &self.stack_name(), resource_type, props)
                 .await,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amplify_replacements_match_the_public_schemas() {
+        for fixture in [
+            include_str!("../../tests/fixtures/aws-amplify-branch-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplifygen3-app-identifiers.json"),
+            include_str!("../../tests/fixtures/aws-amplifygen3-environment-identifiers.json"),
+        ] {
+            let schema: Value = serde_json::from_str(fixture).unwrap();
+            let kind = schema["typeName"].as_str().unwrap();
+            let properties: Vec<_> = rule(kind)
+                .unwrap()
+                .create_only
+                .iter()
+                .map(|(pointer, _)| format!("/properties{pointer}"))
+                .collect();
+            assert_eq!(json!(properties), schema["createOnlyProperties"]);
+            assert!(defers_replacement(kind));
+        }
     }
 }

@@ -132,7 +132,8 @@ fn segments(path: &str) -> Vec<Segment> {
 }
 
 /// Apply `InputPath` when supplied as a path string. `None` means the field is absent.
-pub fn apply_input_path(input: &Value, input_path: Option<&str>) -> Result<Value, AslError> {
+#[cfg(test)]
+fn apply_input_path(input: &Value, input_path: Option<&str>) -> Result<Value, AslError> {
     match input_path {
         None => Ok(input.clone()),
         Some(path) => Ok(get_path(input, path).unwrap_or(Value::Object(Map::new()))),
@@ -152,14 +153,6 @@ pub fn apply_input_path_value(
     }
 }
 
-/// Apply `OutputPath` when supplied as a path string. `None` means the field is absent.
-pub fn apply_output_path(output: &Value, output_path: Option<&str>) -> Result<Value, AslError> {
-    match output_path {
-        None => Ok(output.clone()),
-        Some(path) => Ok(get_path(output, path).unwrap_or(Value::Null)),
-    }
-}
-
 /// Apply `OutputPath` while preserving the distinction between an absent field and JSON null.
 pub fn apply_output_path_value(
     output: &Value,
@@ -174,7 +167,8 @@ pub fn apply_output_path_value(
 }
 
 /// Apply `ResultPath`: `None` → result replaces input ($); explicit `null` → discard result.
-pub fn apply_result_path(input: &Value, result: Value, result_path: Option<Option<&str>>) -> Value {
+#[cfg(test)]
+fn apply_result_path(input: &Value, result: Value, result_path: Option<Option<&str>>) -> Value {
     apply_result_path_checked(input, result, result_path).unwrap_or_else(|_| input.clone())
 }
 

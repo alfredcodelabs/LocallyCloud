@@ -39,6 +39,8 @@ libc = "0.2"
 futures-util = "0.3"
 
 [dev-dependencies]
+aws-sigv4.workspace = true
+aws-credential-types.workspace = true
 locallycloud = { path = "../server", default-features = false }
 reqwest.workspace = true
 locallycloud-iam-sts.workspace = true

@@ -22,6 +22,10 @@ struct SavedStream {
     destination: DestinationConfig,
     role_caller: Option<SavedIdentity>,
     retry_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_s3_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_s3_key: Option<String>,
     delivery_attempts: u8,
     terminal_failure: bool,
     #[serde(default)]
@@ -58,6 +62,8 @@ impl SavedStream {
                 arn: caller.arn.clone(),
             }),
             retry_token: stream.retry_token.map(|token| token.to_string()),
+            batch_s3_prefix: stream.batch_s3_prefix.clone(),
+            batch_s3_key: stream.batch_s3_key.clone(),
             delivery_attempts: stream.delivery_attempts,
             terminal_failure: stream.terminal_failure,
             phase: stream.phase,
@@ -134,6 +140,8 @@ impl SavedStream {
                 .retry_token
                 .map(|token| Uuid::parse_str(&token))
                 .transpose()?,
+            batch_s3_prefix: self.batch_s3_prefix,
+            batch_s3_key: self.batch_s3_key,
             in_flight: None,
             delivery_attempts: self.delivery_attempts,
             retry_at: self.retry_due_ms.map(StartedAt::restore_deadline),
@@ -245,6 +253,20 @@ pub(super) fn load(state: &StateDb) -> Result<HashMap<StreamKey, DeliveryStream>
     }
     for (key, stream) in &mut streams {
         let mut migrated = false;
+        if stream.is_direct_s3() && stream.terminal_failure {
+            // Legacy DirectPut S3 streams stopped permanently after six attempts.
+            // Preserve their retained rows and token so a repaired bucket can recover.
+            migrated = true;
+            stream.terminal_failure = false;
+            stream.retry_at = None;
+        }
+        if !stream.retained.is_empty()
+            && stream.iceberg_policy().is_none()
+            && stream.batch_s3_prefix.is_none()
+        {
+            migrated = true;
+            stream.batch_s3_prefix = Some(stream.destination.prefix.clone());
+        }
         // Legacy state has no acceptance clock; start one conservative interval on restore.
         if !stream.pending.is_empty() && stream.pending_since.is_none() {
             migrated = true;
@@ -256,7 +278,7 @@ pub(super) fn load(state: &StateDb) -> Result<HashMap<StreamKey, DeliveryStream>
         if !stream.retained.is_empty()
             && stream.retry_started.is_none()
             && stream.delivery_attempts > 0
-            && stream.iceberg_policy().is_some()
+            && (stream.is_direct_s3() || stream.iceberg_policy().is_some())
         {
             migrated = true;
             stream.retry_started = Some(
@@ -288,6 +310,18 @@ fn save_config(
          ON CONFLICT(account,region,name) DO UPDATE SET config=excluded.config",
         params![key.scope.account_id, key.scope.region, key.name, config],
     )?;
+    Ok(())
+}
+
+fn delete_routing_plan(
+    connection: &Connection,
+    key: &StreamKey,
+    token: Uuid,
+) -> Result<(), FirehoseError> {
+    connection.execute(
+        "DELETE FROM firehose_routing_plans WHERE account=?1 AND region=?2 AND name=?3 AND token=?4",
+        params![key.scope.account_id, key.scope.region, key.name, token.to_string()],
+    ).map_err(|_| FirehoseError::Persistence)?;
     Ok(())
 }
 
@@ -374,6 +408,32 @@ impl Inner {
         tx.commit().map_err(|_| FirehoseError::Persistence)
     }
 
+    pub(super) fn persist_expiry(
+        &self,
+        key: &StreamKey,
+        stream: &DeliveryStream,
+        token: Uuid,
+        count: usize,
+    ) -> Result<(), FirehoseError> {
+        let Some(state) = &self.state else {
+            return Ok(());
+        };
+        let mut connection = state.connection().map_err(|_| FirehoseError::Persistence)?;
+        let tx = connection
+            .transaction()
+            .map_err(|_| FirehoseError::Persistence)?;
+        let changed = tx.execute(
+            "DELETE FROM firehose_records WHERE account=?1 AND region=?2 AND name=?3 AND state IN ('retained','inflight') AND token=?4",
+            params![key.scope.account_id, key.scope.region, key.name, token.to_string()],
+        ).map_err(|_| FirehoseError::Persistence)?;
+        if changed != count {
+            return Err(FirehoseError::Persistence);
+        }
+        delete_routing_plan(&tx, key, token)?;
+        save_config(&tx, key, stream).map_err(|_| FirehoseError::Persistence)?;
+        tx.commit().map_err(|_| FirehoseError::Persistence)
+    }
+
     /// A downstream ACK and Kinesis checkpoint commit atomically with removal of delivered rows.
     pub(super) fn persist_complete(
         &self,
@@ -401,9 +461,7 @@ impl Inner {
             return Err(FirehoseError::Persistence);
         }
         if delivered {
-            tx.execute("DELETE FROM firehose_routing_plans WHERE account=?1 AND region=?2 AND name=?3 AND token=?4",
-                params![key.scope.account_id,key.scope.region,key.name,token.to_string()])
-                .map_err(|_|FirehoseError::Persistence)?;
+            delete_routing_plan(&tx, key, token)?;
         }
         save_config(&tx, key, stream).map_err(|_| FirehoseError::Persistence)?;
         tx.commit().map_err(|_| FirehoseError::Persistence)

@@ -60,6 +60,9 @@ pub(super) async fn restore_updated(
     };
     if resource_type == "AWS::KinesisFirehose::DeliveryStream"
         && applied_properties == previous_properties
+        && previous_properties
+            .get("IcebergDestinationConfiguration")
+            .is_some()
     {
         return provisioner
             .restore_firehose_buffering(logical_id, current, previous_properties)
@@ -325,9 +328,22 @@ impl CfnHandler {
                 Ok(restored) => {
                     resource.physical_id = restored.ref_value.clone();
                     resource.attributes = restored.attributes;
-                    resource
-                        .pending_cleanup
-                        .retain(|retired| retired.physical_id != restored.ref_value);
+                    let restored_properties = match &action {
+                        ReconcileAction::Updated {
+                            previous_properties,
+                            ..
+                        } => Some(previous_properties),
+                        ReconcileAction::Created { .. } => None,
+                    };
+                    resource.pending_cleanup.retain(|retired| {
+                        !same_physical_resource(
+                            &resource.resource_type,
+                            &retired.physical_id,
+                            Some(&retired.properties),
+                            &restored.ref_value,
+                            restored_properties,
+                        )
+                    });
                     if let ReconcileAction::Updated {
                         previous_lifecycle,
                         previous_properties,

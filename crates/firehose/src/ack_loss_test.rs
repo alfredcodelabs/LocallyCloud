@@ -243,6 +243,9 @@ async fn committed_glue_update_with_lost_ack_retries_once_without_duplicate_rows
     let records = vec![br#"{"id":7,"payload":"once","order_id":"order-001","total":"90071992547409.93","ordered_at":"2026-10-03T16:00:00Z","order_date":"2026-10-03","paid":true}"#.to_vec()];
     let context = || Context {
         dispatcher: &dispatcher,
+        dispatch_timeout: std::time::Duration::from_secs(
+            crate::FirehoseConfig::default().s3_dispatch_timeout_secs,
+        ),
         account: ACCOUNT,
         region: REGION,
         bucket: BUCKET,

@@ -24,10 +24,10 @@ for your architecture, then install it with your package manager:
 
 ```sh
 # Debian 13 / Ubuntu 24.04 or 26.04 (example: amd64)
-sudo apt install ./locallycloud_0.1.4-1_amd64.deb
+sudo apt install ./locallycloud_VERSION-1_amd64.deb
 
 # Arch Linux (example: x86_64)
-sudo pacman -U ./locallycloud-0.1.4-1-x86_64.pkg.tar.zst
+sudo pacman -U ./locallycloud-VERSION-1-x86_64.pkg.tar.zst
 ```
 
 Use the filename you downloaded. **Run LocallyCloud as your regular user, without
@@ -62,13 +62,13 @@ For an installed Debian, Arch, or user-only executable, run `locallycloud` inste
 In another terminal:
 
 ```sh
-localcloud_ca_file="${LOCALLYCLOUD_STATE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/state.sqlite3}.ca.pem"
-curl --cacert "$localcloud_ca_file" -fsS https://aws.localhost:4566/_locallycloud/health
+curl -fsS http://127.0.0.1:4566/_locallycloud/health
 ```
 
-The default AWS endpoint is `https://aws.localhost:4566`. Open the dashboard at [https://aws.localhost:4566/_locallycloud/ui](https://aws.localhost:4566/_locallycloud/ui), or inspect registered services at `https://aws.localhost:4566/_locallycloud/status`.
+Open the [dashboard](http://127.0.0.1:4566/_locallycloud/ui) or check registered
+services at `http://127.0.0.1:4566/_locallycloud/status`.
 
-The server generates its local CA automatically and prints the public CA file path. Trust that CA in your browser to open the dashboard. See [HTTPS setup](docs/SETUP.md#https-for-aws-clients) for SDK trust and DNS troubleshooting.
+For HTTPS, trust the generated local CA once. See [HTTPS setup](docs/SETUP.md#https-for-aws-clients).
 
 ### 3. Configure the AWS profile once
 
@@ -78,8 +78,7 @@ In that second terminal, save local test credentials, the region, and the endpoi
 aws configure set aws_access_key_id test --profile locallycloud
 aws configure set aws_secret_access_key test --profile locallycloud
 aws configure set region us-east-1 --profile locallycloud
-aws configure set endpoint_url https://aws.localhost:4566 --profile locallycloud
-aws configure set ca_bundle "$localcloud_ca_file" --profile locallycloud
+aws configure set endpoint_url http://127.0.0.1:4566 --profile locallycloud
 aws --profile locallycloud sts get-caller-identity
 ```
 
@@ -109,9 +108,16 @@ One local endpoint for your AWS workflows.
 | ⚡ Compute | 📦 Storage & data | 🔀 Events & workflows |
 | --- | --- | --- |
 | Lambda · ECS/Fargate · EC2 | S3 · DynamoDB · RDS | SQS · SNS · SES · EventBridge |
-| ECR | Kinesis · Firehose | Step Functions |
+| ECR | Kinesis · Firehose · Glue · Athena | Step Functions |
 
 **[Explore all services and compatibility →](docs/SERVICES.md)**
+
+### Multiple accounts on one endpoint
+
+Use separate local credentials for each account while sharing one emulator and
+state database. Test supported cross-account roles, event delivery, layer sharing,
+parameter/secret reads and shared subnets with strict IAM. See
+[multi-account setup and service limits](docs/SERVICES.md#multiple-accounts).
 
 ### Email with SES
 
@@ -129,6 +135,7 @@ and the [settings reference](docs/SETUP.md#configuration).
 
 - [Setup and configuration](docs/SETUP.md): installation, AWS profiles, variables and uninstallation.
 - [Lambda runtimes](docs/LAMBDA.md): install, update, rollback and shared memory budget.
+- [Billing](docs/FINOPS.md) for cost estimates and forecasts.
 - [SES email](docs/SES.md): local capture, optional Resend delivery and supported AWS operations.
 - [Threat modeling](docs/THREAT_MODELING.md): OWASP threat models generated from your deployed stacks, with an agent companion.
 - [Available services](docs/SERVICES.md): compatibility, persistence and principal limits.
@@ -154,8 +161,7 @@ Work on one service with `cargo test -j 4 -p locallycloud-ssm --locked`. Test th
 HTTP transport and dashboard with `cargo test -j 4 -p locallycloud --no-default-features --lib --test dashboard_strict_iam --locked`.
 The default `services` feature builds the complete emulator. Scenarios that combine
 CloudFormation with Firehose or Step Functions with Analytics live in
-`crates/server/tests/` and run with the workspace suite. Analytics and Firehose
-still need Iceberg's full Parquet dependency tree; their supported formats are unchanged.
+`crates/server/tests/` and run with the workspace suite.
 
 The HTTP front door, dashboard assets and compression build script live in
 `crates/server/`. Shared dispatch, service contracts, architecture read ports and

@@ -1,6 +1,7 @@
 use axum::body::to_bytes;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Uri};
+use locallycloud_core::integration::arn::Arn;
 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
 use locallycloud_core::integration::correlation::CorrelationContext;
 use locallycloud_core::integration::delivery::{
@@ -26,6 +27,10 @@ pub struct DeliveryFailure;
 pub(crate) const UNSCALED_RETRY_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
 /// Longest retry backoff, in retry-clock seconds.
 const MAX_BACKOFF_RETRY_SECONDS: u32 = 3600;
+pub(crate) const EVENT_BUS_FORWARDING_HEADER: &str = "x-locallycloud-eventbridge-forwarding";
+pub(crate) const FORWARDED_EVENT_FIELD: &str = "LocallyCloudForwardedEvent";
+const MAX_EVENT_BUS_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_SQS_QUEUE_NAME_BYTES: usize = 80;
 /// Fixed backoff for deliveries without a retry clock (internal re-dispatch).
 const UNCLOCKED_BACKOFF_INITIAL: std::time::Duration = std::time::Duration::from_millis(25);
 const UNCLOCKED_BACKOFF_MAXIMUM: std::time::Duration = std::time::Duration::from_millis(800);
@@ -50,6 +55,47 @@ impl DeliveryRequest {
     pub(crate) fn retry_clock_second(&self) -> std::time::Duration {
         self.retry_second.unwrap_or(UNSCALED_RETRY_SECOND)
     }
+
+    pub(crate) fn dead_letter_request(&self, region: &str) -> Option<Self> {
+        let arn = self.dead_letter_arn.as_deref()?;
+        let rule = self.source_service == "events";
+        if rule && !valid_rule_dead_letter_arn(arn, region) {
+            return None;
+        }
+        Some(Self {
+            source_service: self.source_service,
+            source_arn: self.source_arn.clone(),
+            arn: arn.into(),
+            payload: self.payload.clone(),
+            // A rule's DLQ grants SendMessage to events.amazonaws.com separately
+            // from the permissions used for the original invocation.
+            role_arn: if rule { None } else { self.role_arn.clone() },
+            sqs_parameters: None,
+            target_parameters: None,
+            retry: RetryPolicy {
+                maximum_attempts: 0,
+                maximum_age_seconds: None,
+            },
+            dead_letter_arn: None,
+            scheduled_at: None,
+            retry_second: None,
+        })
+    }
+}
+
+pub(crate) fn valid_rule_dead_letter_arn(value: &str, region: &str) -> bool {
+    Arn::parse(value).is_ok_and(|arn| {
+        arn.service == "sqs"
+            && arn.region == region
+            && arn.has_valid_account()
+            && !arn.resource.is_empty()
+            && arn.resource.len() <= MAX_SQS_QUEUE_NAME_BYTES
+            && arn
+                .resource
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            && arn.to_arn_string() == value
+    })
 }
 
 impl From<(&Target, String)> for DeliveryRequest {
@@ -77,8 +123,9 @@ pub(crate) fn authorize_role_execution(
     source_arn: Option<&str>,
     action: &str,
     resource: &str,
-    account: &str,
+    scope: (&str, &str),
 ) -> bool {
+    let (account, execution_region) = scope;
     let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
         return true;
     };
@@ -93,6 +140,7 @@ pub(crate) fn authorize_role_execution(
             );
     };
     let request = ServiceRoleAuthorizationRequest {
+        execution_region: Some(execution_region.into()),
         delegated_caller: None,
         caller_context: Default::default(),
         source_arn: source_arn.map(str::to_string),
@@ -107,7 +155,7 @@ pub(crate) fn authorize_role_execution(
         resource: resource.into(),
     };
     match action {
-        "lambda:InvokeFunction" | "sqs:SendMessage" => {
+        "lambda:InvokeFunction" | "sqs:SendMessage" | "events:PutEvents" => {
             evaluator.authorize_service_role_trust(request)
         }
         _ => evaluator.authorize_service_role_execution(request),
@@ -120,6 +168,7 @@ fn authorize_target(
     request: &DeliveryRequest,
     mode: InvocationMode,
     account: &str,
+    execution_region: &str,
 ) -> bool {
     let action = match (arn_service(&request.arn), mode) {
         (Some("lambda"), _) => "lambda:InvokeFunction",
@@ -140,7 +189,7 @@ fn authorize_target(
         request.source_arn.as_deref(),
         action,
         &request.arn,
-        account,
+        (account, execution_region),
     )
 }
 
@@ -172,7 +221,13 @@ pub(crate) async fn deliver_logs(
     correlation: CorrelationContext,
 ) -> Result<(), ()> {
     if request.role_arn.is_some()
-        && !authorize_target(registry, request, InvocationMode::AsyncTarget, account)
+        && !authorize_target(
+            registry,
+            request,
+            InvocationMode::AsyncTarget,
+            account,
+            region,
+        )
     {
         return Err(());
     }
@@ -203,7 +258,13 @@ pub(crate) async fn deliver_logs(
                 break;
             }
             let result = tokio::time::timeout(remaining, async {
-                if !authorize_target(registry, request, InvocationMode::AsyncTarget, account) {
+                if !authorize_target(
+                    registry,
+                    request,
+                    InvocationMode::AsyncTarget,
+                    account,
+                    region,
+                ) {
                     return Err(SinkError::Rejected("execution role denied".into()));
                 }
                 let sink = registry
@@ -268,23 +329,7 @@ pub(crate) async fn deliver_logs(
     if delivered {
         return Ok(());
     }
-    if let Some(dlq) = &request.dead_letter_arn {
-        let dlq_request = DeliveryRequest {
-            source_service: request.source_service,
-            source_arn: request.source_arn.clone(),
-            arn: dlq.clone(),
-            payload: request.payload.clone(),
-            role_arn: request.role_arn.clone(),
-            sqs_parameters: None,
-            target_parameters: None,
-            retry: RetryPolicy {
-                maximum_attempts: 0,
-                maximum_age_seconds: None,
-            },
-            dead_letter_arn: None,
-            scheduled_at: None,
-            retry_second: None,
-        };
+    if let Some(dlq_request) = request.dead_letter_request(region) {
         let _ = deliver(registry, &dlq_request, region, account).await;
     }
     Err(())
@@ -317,17 +362,37 @@ pub async fn deliver(
             .map(|_| ());
     }
     let dispatcher = registry.internal_dispatcher().ok_or(DeliveryFailure)?;
-    let engine = DeliveryEngine::new(dispatcher);
+    let engine = DeliveryEngine::new(dispatcher).with_source_arn(request.source_arn.as_deref());
+    let mut correlation = None;
     let result = if event_expired(request, OffsetDateTime::now_utc()) {
         Err(())
     } else {
-        match target_call(request, region, account, InvocationMode::AsyncTarget) {
+        let call = target_call(request, region, account, InvocationMode::AsyncTarget);
+        if request.dead_letter_arn.is_some() {
+            correlation = call.as_ref().ok().map(|call| call.correlation.clone());
+        }
+        match call {
+            Ok(call) if arn_service(&request.arn) == Some("events") => {
+                let delivery = deliver_event_bus(&engine, registry, request, region, account, call);
+                tokio::time::timeout(remaining_age_or_max(request), delivery)
+                    .await
+                    .map_err(|_| ())
+                    .and_then(|result| result)
+            }
             Ok(call) => {
                 let policy = delivery_policy(request);
                 let delivery = engine.deliver_async_checked_with_backoff(
                     call,
                     &policy,
-                    || authorize_target(registry, request, InvocationMode::AsyncTarget, account),
+                    || {
+                        authorize_target(
+                            registry,
+                            request,
+                            InvocationMode::AsyncTarget,
+                            account,
+                            region,
+                        )
+                    },
                     retry_backoff(request),
                 );
                 if let Some(remaining) = remaining_age(request) {
@@ -347,38 +412,50 @@ pub async fn deliver(
     }
 
     // DeliveryEngine only reports the failure; EventBridge owns one explicit DLQ attempt.
-    if let Some(dlq) = &request.dead_letter_arn {
-        let dlq_request = DeliveryRequest {
-            source_service: request.source_service,
-            source_arn: request.source_arn.clone(),
-            arn: dlq.clone(),
-            payload: request.payload.clone(),
-            role_arn: request.role_arn.clone(),
-            sqs_parameters: None,
-            target_parameters: None,
-            retry: RetryPolicy {
-                maximum_attempts: 0,
-                maximum_age_seconds: None,
-            },
-            dead_letter_arn: None,
-            scheduled_at: None,
-            retry_second: None,
-        };
-        let call = target_call(&dlq_request, region, account, InvocationMode::AsyncTarget)
+    if let Some(dlq_request) = request.dead_letter_request(region) {
+        let mut call = target_call(&dlq_request, region, account, InvocationMode::AsyncTarget)
             .map_err(|_| DeliveryFailure)?;
-        if engine
+        if let Some(correlation) = correlation {
+            call.correlation = correlation.child();
+        }
+        let flow_id = call.correlation.flow_id.clone();
+        let result = engine
             .deliver_async_checked(
                 call,
                 &AsyncDeliveryPolicy {
                     max_attempts: 1,
                     on_failure: None,
                 },
-                || authorize_target(registry, &dlq_request, InvocationMode::AsyncTarget, account),
+                || {
+                    authorize_target(
+                        registry,
+                        &dlq_request,
+                        InvocationMode::AsyncTarget,
+                        account,
+                        region,
+                    )
+                },
             )
-            .await
-            .is_ok()
-        {
-            return Ok(());
+            .await;
+        match result {
+            Ok(()) => {
+                tracing::info!(
+                    service = request.source_service,
+                    %flow_id,
+                    cause_code = "dead_letter_delivered",
+                    "Failed target invocation delivered to its dead-letter queue"
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    service = request.source_service,
+                    %flow_id,
+                    cause_code = "dead_letter_delivery_failed",
+                    status = error.last_status,
+                    "Failed target invocation could not be delivered to its dead-letter queue"
+                );
+            }
         }
     }
     Err(DeliveryFailure)
@@ -434,10 +511,17 @@ pub async fn deliver_sync(
     account: &str,
 ) -> Result<Value, DeliveryFailure> {
     let dispatcher = registry.internal_dispatcher().ok_or(DeliveryFailure)?;
-    if !authorize_target(registry, request, InvocationMode::SyncEnrichment, account) {
+    if !authorize_target(
+        registry,
+        request,
+        InvocationMode::SyncEnrichment,
+        account,
+        region,
+    ) {
         return Err(DeliveryFailure);
     }
     let response = DeliveryEngine::new(dispatcher)
+        .with_source_arn(request.source_arn.as_deref())
         .deliver_sync(
             target_call(request, region, account, InvocationMode::SyncEnrichment)
                 .map_err(|_| DeliveryFailure)?,
@@ -450,6 +534,79 @@ pub async fn deliver_sync(
         .await
         .map_err(|_| DeliveryFailure)?;
     sync_output(request, &bytes).map_err(|_| DeliveryFailure)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EventBusOutcome {
+    Delivered,
+    Retry,
+    Rejected,
+}
+
+fn event_bus_outcome(status: u16, bytes: &[u8]) -> EventBusOutcome {
+    if status == 429 || (500..600).contains(&status) {
+        return EventBusOutcome::Retry;
+    }
+    if !(200..300).contains(&status) {
+        return EventBusOutcome::Rejected;
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(bytes) else {
+        return EventBusOutcome::Rejected;
+    };
+    if body.get("FailedEntryCount").and_then(Value::as_u64) == Some(0) {
+        return EventBusOutcome::Delivered;
+    }
+    match body
+        .get("Entries")
+        .and_then(Value::as_array)
+        .and_then(|entries| entries.first())
+        .and_then(|entry| entry.get("ErrorCode"))
+        .and_then(Value::as_str)
+    {
+        Some("InternalFailure" | "ThrottlingException") => EventBusOutcome::Retry,
+        _ => EventBusOutcome::Rejected,
+    }
+}
+
+async fn deliver_event_bus(
+    engine: &DeliveryEngine,
+    registry: &ServiceRegistry,
+    request: &DeliveryRequest,
+    region: &str,
+    account: &str,
+    initial: CrossServiceCall,
+) -> Result<(), ()> {
+    let mut call = Some(initial);
+    let attempts = request.retry.maximum_attempts.saturating_add(1);
+    for attempt in 0..attempts {
+        if !authorize_target(
+            registry,
+            request,
+            InvocationMode::AsyncTarget,
+            account,
+            region,
+        ) {
+            return Err(());
+        }
+        let next = match call.take() {
+            Some(call) => call,
+            None => target_call(request, region, account, InvocationMode::AsyncTarget)?,
+        };
+        let response = engine.deliver_sync(next).await;
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body(), MAX_EVENT_BUS_RESPONSE_BYTES)
+            .await
+            .map_err(|_| ())?;
+        match event_bus_outcome(status, &bytes) {
+            EventBusOutcome::Delivered => return Ok(()),
+            EventBusOutcome::Rejected => return Err(()),
+            EventBusOutcome::Retry if attempt + 1 < attempts => {
+                tokio::time::sleep(retry_backoff(request).delay(attempt + 1)).await
+            }
+            EventBusOutcome::Retry => return Err(()),
+        }
+    }
+    Err(())
 }
 
 fn sync_output(request: &DeliveryRequest, bytes: &[u8]) -> Result<Value, ()> {
@@ -605,13 +762,41 @@ fn target_call(
             )?
         }
         "events" => {
-            let bus = resource.strip_prefix("event-bus/").ok_or(())?;
-            json_call(
+            if parts.get(3).copied() != Some(region)
+                || (request.source_service != "events" && parts.get(4).copied() != Some(account))
+            {
+                return Err(());
+            }
+            resource.strip_prefix("event-bus/").ok_or(())?;
+            let mut body = json!({"Entries": [event_bus_entry(request, &request.arn)?]});
+            if request.source_service == "events" {
+                if request.source_arn.is_none()
+                    || (parts.get(4).copied() != Some(account) && request.role_arn.is_none())
+                {
+                    return Err(());
+                }
+                body[FORWARDED_EVENT_FIELD] =
+                    serde_json::from_str::<Value>(&request.payload).map_err(|_| ())?;
+            }
+            let (method, uri, mut headers, body, service) = json_call(
                 "AWSEvents.PutEvents",
-                json!({"Entries": [event_bus_entry(request, bus)?]}),
+                body,
                 "application/x-amz-json-1.1",
                 "events",
-            )?
+            )?;
+            if request.source_service == "events" {
+                headers.insert(EVENT_BUS_FORWARDING_HEADER, HeaderValue::from_static("1"));
+                headers.insert(
+                    "x-locallycloud-source-arn",
+                    HeaderValue::from_str(request.source_arn.as_deref().ok_or(())?)
+                        .map_err(|_| ())?,
+                );
+                headers.insert(
+                    "x-locallycloud-source-account",
+                    HeaderValue::from_str(account).map_err(|_| ())?,
+                );
+            }
+            (method, uri, headers, body, service)
         }
         _ => return Err(()),
     };
@@ -771,6 +956,24 @@ fn percent(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn event_bus_entry_errors_are_not_http_successes() {
+        assert_eq!(
+            event_bus_outcome(200, br#"{"FailedEntryCount":0}"#),
+            EventBusOutcome::Delivered
+        );
+        for (code, expected) in [
+            ("AccessDeniedException", EventBusOutcome::Rejected),
+            ("NotAuthorizedForSourceException", EventBusOutcome::Rejected),
+            ("InternalFailure", EventBusOutcome::Retry),
+            ("ThrottlingException", EventBusOutcome::Retry),
+        ] {
+            let body = json!({"FailedEntryCount":1,"Entries":[{"ErrorCode":code}]}).to_string();
+            assert_eq!(event_bus_outcome(200, body.as_bytes()), expected);
+        }
+        assert_eq!(event_bus_outcome(503, b""), EventBusOutcome::Retry);
+        assert_eq!(event_bus_outcome(200, b"{}"), EventBusOutcome::Rejected);
+    }
 
     fn request(arn: &str, payload: Value) -> DeliveryRequest {
         DeliveryRequest {
@@ -789,6 +992,75 @@ mod tests {
             scheduled_at: None,
             retry_second: None,
         }
+    }
+
+    #[test]
+    fn legacy_invalid_rule_dead_letter_arn_is_never_dispatched() {
+        let mut request = request(
+            "arn:aws:sqs:us-east-1:000000000000:ingestion",
+            json!({"ledgerId":"one"}),
+        );
+        for invalid in [
+            "arn:aws:sns:us-east-1:000000000000:failures",
+            "arn:aws:sqs:us-west-2:000000000000:failures",
+            "arn:aws:sqs:us-east-1:000000000000:failures.fifo",
+        ] {
+            request.dead_letter_arn = Some(invalid.into());
+            assert!(request.dead_letter_request("us-east-1").is_none());
+        }
+        let valid_cross_account = "arn:aws:sqs:us-east-1:111111111111:failures";
+        request.dead_letter_arn = Some(valid_cross_account.into());
+        assert_eq!(
+            request.dead_letter_request("us-east-1").unwrap().arn,
+            valid_cross_account
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_rule_target_and_dead_letter_delivery_share_the_same_flow() {
+        use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+        use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct QueueRecorder(Mutex<Vec<(String, String)>>);
+
+        #[async_trait::async_trait]
+        impl NativeHandler for QueueRecorder {
+            async fn handle(&self, request: ServiceRequest) -> axum::response::Response {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let url = body["QueueUrl"].as_str().unwrap();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((url.into(), request.request_id));
+                let status = if url.ends_with("/dlq") { 200 } else { 400 };
+                http::Response::builder()
+                    .status(status)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }
+        }
+
+        let registry = ServiceRegistry::with_known_services();
+        let recorder = Arc::new(QueueRecorder::default());
+        registry.register_native(
+            ServiceName::new("sqs"),
+            ServiceMetadata::new(AwsProtocol::Json10, Some("AmazonSQS")),
+            recorder.clone(),
+        );
+        crate::register(&registry);
+        let request = request("arn:aws:sqs:us-east-1:000000000000:ingestion", json!({}));
+        assert!(deliver(&registry, &request, "us-east-1", "000000000000")
+            .await
+            .is_ok());
+        let calls = recorder.0.lock().unwrap();
+        let [(target, target_flow), (dlq, dlq_flow)] = calls.as_slice() else {
+            panic!("expected one target attempt and one dead-letter attempt: {calls:?}");
+        };
+        assert!(target.ends_with("/ingestion"));
+        assert!(dlq.ends_with("/dlq"));
+        assert_eq!(target_flow, dlq_flow);
     }
 
     #[test]
@@ -870,6 +1142,7 @@ mod tests {
                 &request(arn, json!({})),
                 InvocationMode::AsyncTarget,
                 "000000000000",
+                "us-east-1",
             ));
         }
         for arn in [
@@ -884,6 +1157,7 @@ mod tests {
                 &request(arn, json!({})),
                 InvocationMode::AsyncTarget,
                 "000000000000",
+                "us-east-1",
             ));
         }
         let mut scheduler = request("arn:aws:sqs:us-east-1:000000000000:q", json!({}));
@@ -893,6 +1167,7 @@ mod tests {
             &scheduler,
             InvocationMode::AsyncTarget,
             "000000000000",
+            "us-east-1",
         ));
     }
 
@@ -973,10 +1248,12 @@ mod tests {
             "time": "2024-01-02T03:04:05Z",
             "id": "ignored"
         });
-        let request = request(
+        let mut request = request(
             "arn:aws:events:us-east-1:000000000000:event-bus/downstream",
-            envelope,
+            envelope.clone(),
         );
+        request.source_arn = Some("arn:aws:events:us-east-1:000000000000:rule/upstream".into());
+        request.role_arn = Some("arn:aws:iam::000000000000:role/events".into());
         let call = target_call(
             &request,
             "us-east-1",
@@ -986,6 +1263,9 @@ mod tests {
         .unwrap();
         let body: Value = serde_json::from_slice(&call.body).unwrap();
         let entry = &body["Entries"][0];
+        assert_eq!(body[FORWARDED_EVENT_FIELD], envelope);
+        assert_eq!(entry["EventBusName"], request.arn);
+        assert_eq!(call.headers[EVENT_BUS_FORWARDING_HEADER], "1");
         assert_eq!(entry["Source"], "app.orders");
         assert_eq!(entry["DetailType"], "Created");
         assert_eq!(
@@ -994,6 +1274,29 @@ mod tests {
         );
         assert_eq!(entry["Resources"], json!(["arn:one"]));
         assert_eq!(entry["Time"], "2024-01-02T03:04:05Z");
+    }
+
+    #[test]
+    fn unsupported_foreign_bus_targets_cannot_resolve_to_a_local_same_name_bus() {
+        for arn in [
+            "arn:aws:events:us-east-1:222222222222:event-bus/shared",
+            "arn:aws:events:us-west-2:111111111111:event-bus/shared",
+        ] {
+            let request = request(
+                arn,
+                json!({
+                    "source":"app.orders", "detail-type":"created", "detail":{},
+                    "resources":[], "time":"2024-01-02T03:04:05Z"
+                }),
+            );
+            assert!(target_call(
+                &request,
+                "us-east-1",
+                "111111111111",
+                InvocationMode::AsyncTarget
+            )
+            .is_err());
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! bounded by the function timeout. The environment is ephemeral (stopped after the invoke);
 //! warm pooling and snapshot reuse layer on top later (task 12).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -107,6 +107,34 @@ fn vpc_endpoint_error(
     )
     .render(protocol)
     .into_response()
+}
+
+/// Requests that reach the endpoint on its default HTTPS port name the endpoint host
+/// without a port. They are dispatched as requests to the canonical endpoint authority,
+/// which is the host that SigV4 and presigned URLs issued to the guest were signed for.
+fn default_port_router(router: Router, authority: http::uri::Authority) -> Router {
+    router.layer(axum::middleware::map_request(
+        move |mut request: Request| {
+            let authority = authority.clone();
+            async move {
+                let default_port_host = request
+                    .headers()
+                    .get(http::header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|host| host.parse::<http::uri::Authority>().ok())
+                    .is_some_and(|host| {
+                        host.host().eq_ignore_ascii_case(authority.host())
+                            && matches!(host.port_u16(), None | Some(GUEST_DEFAULT_HTTPS_PORT))
+                    });
+                if default_port_host {
+                    if let Ok(value) = http::HeaderValue::from_str(authority.as_str()) {
+                        request.headers_mut().insert(http::header::HOST, value);
+                    }
+                }
+                request
+            }
+        },
+    ))
 }
 
 fn proxy_router(
@@ -434,12 +462,17 @@ fn unix_ms() -> i64 {
 const ROOTFS_BUILDING: &[u8] = b"locallycloud-rootfs-v1 building\n";
 const ROOTFS_STARTING: &[u8] = b"locallycloud-rootfs-v1 starting\n";
 const ROOTFS_RUNNING: &[u8] = b"locallycloud-rootfs-v1 running\n";
+const GUEST_DEFAULT_HTTPS_PORT: u16 = 443;
 const VPC_WAIT_SCRIPT: &str = r#"#!/bin/bash
 set -eu
 for ((attempt=0; attempt<500; attempt++)); do
     if [[ -e /tmp/locallycloud-vpc-ready ]] &&
        (: > "/dev/tcp/127.0.0.1/$LOCALLYCLOUD_VPC_RUNTIME_PORT") 2>/dev/null &&
        (: > "/dev/tcp/127.0.0.1/$LOCALLYCLOUD_VPC_AWS_PORT") 2>/dev/null; then
+        if [[ "${LOCALLYCLOUD_GUEST_HOME:-}" == unset ]]; then
+            unset HOME
+        fi
+        unset LOCALLYCLOUD_GUEST_HOME LOCALLYCLOUD_VPC_RUNTIME_PORT LOCALLYCLOUD_VPC_AWS_PORT
         exec "$@"
     fi
     /bin/sleep 0.02
@@ -447,6 +480,16 @@ done
 printf 'LocallyCloud VPC endpoint readiness timed out\n' >&2
 exit 111
 "#;
+
+/// AWS does not define `HOME` for Lambda functions (not in the runtime environment variable
+/// list, and DuckDB on `nodejs22.x` reports "Can't find the home directory at ''"). The OCI
+/// runtime fills a missing `HOME` from the guest `/etc/passwd`, so the guest wrapper removes
+/// it unless the function or its image defines one.
+fn mark_guest_home_unset(env: &mut BTreeMap<String, String>) {
+    if !env.contains_key("HOME") {
+        env.insert("LOCALLYCLOUD_GUEST_HOME".into(), "unset".into());
+    }
+}
 
 fn flock(file: &File, flags: libc::c_int) -> io::Result<()> {
     loop {
@@ -522,7 +565,6 @@ pub struct Executor {
     registry: Weak<ServiceRegistry>,
     /// Aggregates vended `AWS/Lambda` metrics; flushed lazily to Monitoring.
     metrics: LambdaMetrics,
-    install_host_runtime: bool,
     runtime_packs: Option<Arc<crate::runtime_pack::RuntimePacks>>,
     environment_runtime_packs: DashMap<String, Arc<crate::runtime_pack::RuntimePack>>,
     /// Unpacked container images of Image package functions, by manifest digest.
@@ -901,7 +943,6 @@ impl Executor {
             destination_router: None,
             registry: Weak::new(),
             metrics: LambdaMetrics::new(Weak::new()),
-            install_host_runtime: false,
             log_state: DashMap::new(),
             owned_envs: DashMap::new(),
             environment_functions: DashMap::new(),
@@ -996,17 +1037,9 @@ impl Executor {
         self
     }
 
-    /// Install a host-provided managed runtime into OCI rootfses. In-process test backends do
-    /// not need this payload and leave the option disabled.
-    pub fn with_host_managed_runtime(mut self) -> Self {
-        self.install_host_runtime = true;
-        self
-    }
-
     /// Official filesystems are imported explicitly; invocation never downloads artifacts.
     pub fn with_official_runtime_packs(mut self, directory: PathBuf) -> Self {
         self.runtime_packs = Some(Arc::new(crate::runtime_pack::RuntimePacks::new(directory)));
-        self.install_host_runtime = false;
         self
     }
 
@@ -1522,6 +1555,19 @@ impl Executor {
         let Some(registry) = self.registry.upgrade() else {
             return Ok(());
         };
+        if let Some(observer) = registry.usage.get() {
+            if result.request_id.is_some() && result.billed_duration_ms > 0 {
+                observer.lambda(locallycloud_core::metering::LambdaUsage {
+                    account,
+                    region,
+                    function: &func.function_name,
+                    arm: func.architectures.first().is_some_and(|v| v == "arm64"),
+                    memory_mb: func.memory_size,
+                    billed_ms: result.billed_duration_ms,
+                    failed: matches!(result.outcome, Outcome::Error { .. }),
+                });
+            }
+        }
         let sink = registry
             .log_sink(&ServiceName::new("logs"))
             .ok_or_else(|| LambdaError::InternalError("CloudWatch Logs is unavailable".into()))?;
@@ -2171,11 +2217,13 @@ impl Executor {
                 }
                 Some(
                     packs
-                        .load(
+                        .load_colocated(
                             func.runtime
                                 .as_deref()
                                 .ok_or("ZIP function runtime missing")?,
                             host,
+                            &self.rootfs_root,
+                            &self.rootfs_root.with_file_name("runtime-pack-mirrors"),
                         )
                         .await?,
                 )
@@ -2200,25 +2248,20 @@ impl Executor {
         let mut layer_dirs = Vec::with_capacity(func.layers.len());
         let layer_result: Result<(), String> = (|| {
             for arn in &func.layers {
-                let parts: Vec<&str> = arn.split(':').collect();
-                let name = parts
-                    .get(6)
-                    .ok_or_else(|| format!("invalid layer ARN: {arn}"))?;
-                let version = parts
-                    .get(7)
-                    .ok_or_else(|| format!("invalid layer ARN: {arn}"))?
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid layer ARN: {arn}"))?;
+                let reference = crate::layer_policy::LayerReference::parse(arn, region)
+                    .map_err(|error| error.to_string())?;
+                let name = &reference.name;
+                let version = reference.version;
                 let layer = self
                     .layers
-                    .get_version_for_execution(account, region, name, version)
+                    .get_version_for_execution(&reference.owner, region, name, version)
                     .ok_or_else(|| format!("layer version unavailable: {arn}"))?;
                 let extracted = self
                     .code_store
                     .store_zip(
                         account,
                         region,
-                        &format!("layer-{name}-{version}"),
+                        &format!("layer-{}-{name}-{version}", reference.owner),
                         &layer.code_zip,
                     )
                     .map_err(|error| error.to_string())?;
@@ -2293,22 +2336,21 @@ impl Executor {
         };
         // Official runtime packs and container images run the same isolated guest launch.
         let official = pack.is_some() || image_process.is_some();
-        if self.install_host_runtime && image_process.is_none() {
-            let cache_root = self.rootfs_root.with_file_name("runtime-cache");
-            if let Err(error) = crate::rootfs::install_managed_runtime_with_cache(
-                &rootfs.path,
-                func.runtime.as_deref(),
-                &cache_root,
-            )
-            .await
-            {
-                self.cleanup_owned_rootfs(&env_key);
-                return Err(error.to_string());
-            }
-        }
 
         let vpc_launch = if let Some(vpc) = &func.vpc_config {
             let prepared = (|| -> Result<_, String> {
+                let configured = vpc
+                    .lease
+                    .as_ref()
+                    .ok_or("Lambda VPC configuration has no retained network dependencies")?;
+                if configured.vpc_id != vpc.vpc_id
+                    || configured.subnet_ids != vpc.subnet_ids
+                    || configured.security_group_ids != vpc.security_group_ids
+                {
+                    return Err(
+                        "Lambda VPC configuration does not match its retained dependencies".into(),
+                    );
+                }
                 let ec2 = self
                     .ec2
                     .lock()
@@ -2320,7 +2362,7 @@ impl Executor {
                     .first()
                     .ok_or("Lambda VPC needs at least one subnet")?;
                 let lease = ec2
-                    .reserve_task_network(
+                    .reserve_existing_task_network(
                         account,
                         region,
                         subnet_id,
@@ -2526,6 +2568,9 @@ impl Executor {
             address
         };
         crate::exec_env::insert_xray_daemon_env(&mut env_map, xray_endpoint);
+        if official || vpc_launch.is_some() {
+            mark_guest_home_unset(&mut env_map);
+        }
         let mut command = rootfs.entrypoint.clone();
         if official && vpc_launch.is_none() {
             let runtime_port = loopback_port(&format!("http://{}", self.runtime_api_base))?;
@@ -2728,9 +2773,15 @@ impl Executor {
                 self.cleanup_owned_rootfs(&env_key);
                 return Err("official runtime guest listener ports must be distinct".into());
             }
-            let (_, mut listeners) = match self
+            // AWS endpoints listen on the default HTTPS port, and helpers such as
+            // `cfn-response` send to it regardless of the port in the URL they were given.
+            let mut ports = vec![runtime_port, aws_port];
+            if !ports.contains(&GUEST_DEFAULT_HTTPS_PORT) {
+                ports.push(GUEST_DEFAULT_HTTPS_PORT);
+            }
+            let (_, listeners) = match self
                 .runtime
-                .start_task_isolated_with_loopback(&env_key, &spec, &[runtime_port, aws_port])
+                .start_task_isolated_with_loopback(&env_key, &spec, &ports)
                 .await
             {
                 Ok(value) => value,
@@ -2739,30 +2790,40 @@ impl Executor {
                     return Err(format!("official runtime guest start failed: {error}"));
                 }
             };
-            let aws_listener = listeners.pop().ok_or("guest AWS listener missing")?;
+            let mut listeners = listeners.into_iter();
             let runtime_listener = listeners
-                .pop()
+                .next()
                 .ok_or("guest Runtime API listener missing")?;
             let app =
                 crate::runtime_api_server::environment_router(self.broker.clone(), env_key.clone());
-            self.vpc_proxies.insert(
-                env_key.clone(),
-                vec![
-                    tokio::spawn(async move {
-                        let _ = axum::serve(runtime_listener, app).await;
-                    }),
-                    tls.spawn(
-                        aws_listener,
-                        proxy_router(
-                            self.aws_endpoint_url.clone(),
-                            None,
-                            None,
-                            Some(self.registry.clone()),
-                        ),
-                        self.aws_endpoint_url.starts_with("http://"),
-                    ),
-                ],
-            );
+            let mut proxies = vec![tokio::spawn(async move {
+                let _ = axum::serve(runtime_listener, app).await;
+            })];
+            let endpoint_authority = self
+                .aws_endpoint_url
+                .parse::<Uri>()
+                .ok()
+                .and_then(|uri| uri.authority().cloned())
+                .ok_or("invalid guest endpoint authority")?;
+            for (index, aws_listener) in listeners.enumerate() {
+                let router = proxy_router(
+                    self.aws_endpoint_url.clone(),
+                    None,
+                    None,
+                    Some(self.registry.clone()),
+                );
+                let router = if index == 0 {
+                    router
+                } else {
+                    default_port_router(router, endpoint_authority.clone())
+                };
+                proxies.push(tls.clone().spawn(
+                    aws_listener,
+                    router,
+                    self.aws_endpoint_url.starts_with("http://"),
+                ));
+            }
+            self.vpc_proxies.insert(env_key.clone(), proxies);
             let (dns_udp, dns_tcp) = match self.runtime.bind_isolated_dns(&env_key).await {
                 Ok(sockets) => sockets,
                 Err(error) => {
@@ -3462,8 +3523,98 @@ mod tests {
     use locallycloud_core::integration::metrics::{
         EmitOutcome, MetricObservation, MetricOrigin, MetricSink, MetricUnit,
     };
-    use std::collections::BTreeMap;
     use std::io::Write;
+
+    fn run_guest_wrapper(env: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let dir = std::env::temp_dir().join(format!("lc-guest-wrapper-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = dir.join("ready");
+        std::fs::write(&ready, b"").unwrap();
+        let script = dir.join("vpc-wait");
+        std::fs::write(
+            &script,
+            VPC_WAIT_SCRIPT.replace("/tmp/locallycloud-vpc-ready", &ready.display().to_string()),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let output = std::process::Command::new("/bin/bash")
+            .arg(&script)
+            .arg("/usr/bin/env")
+            .env_clear()
+            .env("HOME", "/root")
+            .env("LOCALLYCLOUD_VPC_RUNTIME_PORT", &port)
+            .env("LOCALLYCLOUD_VPC_AWS_PORT", &port)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn default_port_listener_dispatches_to_the_canonical_endpoint_authority() {
+        use tower::ServiceExt;
+        let authority: http::uri::Authority = "aws.localhost:4566".parse().unwrap();
+        let echo = Router::new().fallback(any(|request: Request| async move {
+            request.headers()[http::header::HOST]
+                .to_str()
+                .unwrap()
+                .to_owned()
+        }));
+        let router = default_port_router(echo, authority);
+        for (sent, received) in [
+            ("aws.localhost", "aws.localhost:4566"),
+            ("AWS.localhost:443", "aws.localhost:4566"),
+            ("aws.localhost:4566", "aws.localhost:4566"),
+            ("aws.localhost:8443", "aws.localhost:8443"),
+            ("other.localhost", "other.localhost"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .uri("/bucket/key")
+                        .header(http::header::HOST, sent)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body, received.as_bytes(), "{sent}");
+        }
+    }
+
+    #[test]
+    fn guest_wrapper_drops_runtime_home_and_internal_variables() {
+        let mut env = BTreeMap::new();
+        mark_guest_home_unset(&mut env);
+        let marker: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let guest = run_guest_wrapper(&marker);
+        assert!(!guest.contains_key("HOME"), "{guest:?}");
+        assert!(
+            guest.keys().all(|name| !name.starts_with("LOCALLYCLOUD_")),
+            "{guest:?}"
+        );
+    }
+
+    #[test]
+    fn guest_wrapper_keeps_home_defined_by_the_function() {
+        let mut env = BTreeMap::from([("HOME".to_owned(), "/tmp".to_owned())]);
+        mark_guest_home_unset(&mut env);
+        assert!(!env.contains_key("LOCALLYCLOUD_GUEST_HOME"));
+        let guest = run_guest_wrapper(&[("HOME", "/tmp")]);
+        assert_eq!(guest.get("HOME").map(String::as_str), Some("/tmp"));
+    }
 
     #[tokio::test]
     async fn vpc_endpoint_errors_follow_registered_service_protocol() {
@@ -3613,6 +3764,7 @@ mod tests {
         ReportError,
         Hang,
         ReturnV2,
+        ReturnDeadline,
         /// Spend 300 ms in Init (like a slow import), then echo.
         SlowInit,
         /// Report `/init/error` with captured Init output and exit.
@@ -3731,6 +3883,13 @@ mod tests {
                         .to_str()
                         .unwrap()
                         .to_string();
+                    let deadline = next
+                        .headers()
+                        .get("Lambda-Runtime-Deadline-Ms")
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string();
                     let event = next.text().await.unwrap();
                     match behavior {
                         GuestBehavior::EchoUppercaseLen
@@ -3778,6 +3937,16 @@ mod tests {
                         GuestBehavior::Hang => {
                             // Never respond; the executor's timeout must fire.
                             tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                        GuestBehavior::ReturnDeadline => {
+                            client
+                                .post(format!(
+                                    "http://{api}/2018-06-01/runtime/invocation/{rid}/response"
+                                ))
+                                .body(deadline)
+                                .send()
+                                .await
+                                .unwrap();
                         }
                         GuestBehavior::ReturnV2 => {
                             let _ = client
@@ -4646,6 +4815,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_layer_materialization_uses_owner_version_after_deletion() {
+        use base64::Engine as _;
+        let broker = Arc::new(InvocationBroker::new());
+        let layers = Arc::new(LayerStore::new());
+        for (owner, files) in [
+            (
+                "111111111111",
+                vec![
+                    ("owner.txt", b"old".as_slice()),
+                    ("owner.txt", b"owner-v2".as_slice()),
+                ],
+            ),
+            (
+                "222222222222",
+                vec![("second.txt", b"second-owner".as_slice())],
+            ),
+            (
+                "000000000000",
+                vec![
+                    ("owner.txt", b"local-collision".as_slice()),
+                    ("owner.txt", b"local-v2-collision".as_slice()),
+                ],
+            ),
+        ] {
+            for (file, bytes) in files {
+                let archive = zip_with(&[(file, bytes)]);
+                crate::control_plane::publish_layer_version(&layers, "us-east-1", owner, "shared", &serde_json::json!({
+                    "Content":{"ZipFile":base64::engine::general_purpose::STANDARD.encode(archive)}
+                })).unwrap();
+            }
+        }
+        // Configured layers survive deletion; the ARN still selects their original owner.
+        assert!(layers.delete_version("111111111111", "us-east-1", "shared", 2));
+        let exec = build_executor(broker, GuestBehavior::EchoUppercaseLen)
+            .await
+            .with_layer_store(layers);
+        let mut f = func("nodejs22.x", 10, zip_with(&[("index.js", b"x")]));
+        f.layers = vec![
+            "arn:aws:lambda:us-east-1:111111111111:layer:shared:2".into(),
+            "arn:aws:lambda:us-east-1:222222222222:layer:shared:1".into(),
+        ];
+        let result = exec
+            .invoke_sync("000000000000", "us-east-1", &f, b"{}".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Success(b"{\"len\":2}".to_vec()));
+        let rootfs = tokio::fs::read_dir(&exec.rootfs_root)
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            tokio::fs::read(rootfs.join("opt/owner.txt")).await.unwrap(),
+            b"owner-v2"
+        );
+        assert_eq!(
+            tokio::fs::read(rootfs.join("opt/second.txt"))
+                .await
+                .unwrap(),
+            b"second-owner"
+        );
+        exec.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn sync_invoke_runs_guest_and_returns_response() {
         let broker = Arc::new(InvocationBroker::new());
         let exec = build_executor(broker, GuestBehavior::EchoUppercaseLen).await;
@@ -4660,6 +4897,33 @@ mod tests {
             .unwrap();
         // The guest reported the event length (7 bytes).
         assert_eq!(res.outcome, Outcome::Success(b"{\"len\":7}".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn thirty_minute_timeout_reaches_runtime_deadline_and_completes() {
+        let broker = Arc::new(InvocationBroker::new());
+        let exec = build_executor(broker.clone(), GuestBehavior::ReturnDeadline).await;
+        let f = func("nodejs22.x", 1800, zip_with(&[("index.js", b"x")]));
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let result = exec
+            .invoke_sync("000000000000", "us-east-1", &f, b"{}".to_vec())
+            .await
+            .unwrap();
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let Outcome::Success(payload) = result.outcome else {
+            panic!("expected success");
+        };
+        let deadline: i64 = std::str::from_utf8(&payload).unwrap().parse().unwrap();
+        assert!(deadline >= before + 1_800_000);
+        assert!(deadline <= after + 1_800_000);
+        assert_eq!(broker.inflight_count(), 0);
+        exec.shutdown().await;
     }
 
     #[tokio::test]
@@ -5794,6 +6058,7 @@ mod tests {
                 code_zip: buf,
                 compatible_runtimes: Vec::new(),
                 compatible_architectures: Vec::new(),
+                license_info: None,
             },
         );
         f.layers = vec![format!(

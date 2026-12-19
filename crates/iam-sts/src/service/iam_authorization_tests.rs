@@ -966,3 +966,93 @@ fn instance_profile_details_and_tag_listing_preserve_tags_while_resource_lists_o
         Some("yes")
     );
 }
+
+#[tokio::test]
+async fn workload_prefix_and_dependent_policy_permissions_reject_without_side_effects() {
+    let state = fixture();
+    let handler = IamHandler {
+        state: state.clone(),
+    };
+    let response = handler
+        .handle(request(
+            "Action=CreateWorkloadIdentityProvider&ProviderName=payments&Scheme=NONE",
+        ))
+        .await;
+    assert_eq!(response.status(), 200);
+    let provider = format!("arn:aws:iam::{ACCOUNT}:workload-identity-provider/payments");
+    let policy = r#"{"Statement":{"Effect":"Allow","Principal":{"Service":"pods.eks.amazonaws.com"},"Action":"sts:IssueWorkloadIdentityContext"}}"#;
+    deny(
+        &state,
+        "iam:PutWorkloadIdentityTemplateAttestationPolicy",
+        "*",
+        json!({}),
+    );
+    let q=format!("Action=CreateWorkloadIdentityTemplate&Name=checkout&WorkloadIdentityProviderArn={provider}&PathPrefix=payments&PathPattern=eks/{{aws:WorkloadAttestation/aws/eks/Namespace}}&AttestationPolicy={policy}");
+    let response = handler.handle(request(&q)).await;
+    assert_eq!(response.status(), 403);
+    assert!(state
+        .store
+        .records
+        .read()
+        .unwrap()
+        .workload_templates
+        .is_empty());
+    state
+        .store
+        .update_user(ACCOUNT, "locallycloud-bootstrap", |user| {
+            user.inline_policies.remove("test-deny");
+        });
+    let response = handler.handle(request(&q)).await;
+    assert_eq!(response.status(), 200);
+    deny(
+        &state,
+        "iam:GetWorkloadIdentityTemplate",
+        "*",
+        json!({"StringEquals":{"iam:WorkloadIdentityPathPrefix":"payments"}}),
+    );
+    let q=format!("Action=GetWorkloadIdentityTemplate&WorkloadIdentityTemplateArn=arn:aws:iam::{ACCOUNT}:workload-identity-template/checkout");
+    assert_eq!(handler.handle(request(&q)).await.status(), 403);
+}
+
+#[tokio::test]
+async fn service_linked_role_creation_honors_aws_service_name_condition() {
+    let state = fixture();
+    let handler = IamHandler {
+        state: state.clone(),
+    };
+    deny(
+        &state,
+        "iam:CreateServiceLinkedRole",
+        "*",
+        json!({"StringEquals":{"iam:AWSServiceName":"ops.athena.amazonaws.com"}}),
+    );
+    assert_eq!(
+        handler
+            .handle(request(
+                "Action=CreateServiceLinkedRole&AWSServiceName=ops.athena.amazonaws.com"
+            ))
+            .await
+            .status(),
+        403
+    );
+    assert!(!state
+        .service_linked_role_exists(ACCOUNT, "ops.athena.amazonaws.com")
+        .unwrap());
+    state
+        .store
+        .update_user(ACCOUNT, "locallycloud-bootstrap", |user| {
+            user.inline_policies.remove("test-deny");
+        });
+    assert_eq!(
+        handler
+            .handle(request(
+                "Action=CreateServiceLinkedRole&AWSServiceName=ops.athena.amazonaws.com"
+            ))
+            .await
+            .status(),
+        200
+    );
+    assert!(state
+        .service_linked_role_exists(ACCOUNT, "ops.athena.amazonaws.com")
+        .unwrap());
+}

@@ -1,6 +1,7 @@
 //! Lambda control-plane errors mapped to the AWS REST-JSON error shape.
 
 use locallycloud_core::error_mapping::AwsError;
+use locallycloud_core::integration::authorization::Refusal;
 use locallycloud_core::registry::AwsProtocol;
 
 /// A Lambda API error. Rendered as REST-JSON (`{"Message": ...}` body +
@@ -13,6 +14,8 @@ pub enum LambdaError {
     ResourceNotFound(String),
     #[error("{0}")]
     ResourceConflict(String),
+    #[error("{0}")]
+    PreconditionFailed(String),
     #[error("{0}")]
     InvalidParameterValue(String),
     #[error("{0}")]
@@ -31,14 +34,30 @@ pub enum LambdaError {
     LocalCapacityExceeded(String),
     #[error("{0}")]
     NotImplemented(String),
+    #[error("{0}")]
+    UnsupportedOperation(String),
+}
+
+const UNEXPLAINED_DENIAL: &str = "User is not authorized to perform this Lambda operation";
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for LambdaError {
+    fn from(refusal: Refusal) -> Self {
+        LambdaError::AccessDenied(refusal.message_or(UNEXPLAINED_DENIAL))
+    }
 }
 
 impl LambdaError {
+    pub(crate) fn unexplained_denial() -> Self {
+        LambdaError::AccessDenied(UNEXPLAINED_DENIAL.into())
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             LambdaError::AccessDenied(_) => "AccessDeniedException",
             LambdaError::ResourceNotFound(_) => "ResourceNotFoundException",
             LambdaError::ResourceConflict(_) => "ResourceConflictException",
+            LambdaError::PreconditionFailed(_) => "PreconditionFailedException",
             LambdaError::InvalidParameterValue(_) => "InvalidParameterValueException",
             LambdaError::InvalidRequestContent(_) => "InvalidRequestContentException",
             LambdaError::CodeStorageExceeded(_) => "CodeStorageExceededException",
@@ -48,6 +67,7 @@ impl LambdaError {
             LambdaError::InternalError(_) => "ServiceException",
             LambdaError::LocalCapacityExceeded(_) => "TooManyRequestsException",
             LambdaError::NotImplemented(_) => "NotImplementedException",
+            LambdaError::UnsupportedOperation(_) => "UnsupportedOperation",
         }
     }
 
@@ -56,6 +76,7 @@ impl LambdaError {
             LambdaError::AccessDenied(_) => 403,
             LambdaError::ResourceNotFound(_) => 404,
             LambdaError::ResourceConflict(_) => 409,
+            LambdaError::PreconditionFailed(_) => 412,
             LambdaError::InvalidParameterValue(_) => 400,
             LambdaError::InvalidRequestContent(_) => 400,
             LambdaError::CodeStorageExceeded(_) => 400,
@@ -65,6 +86,7 @@ impl LambdaError {
             LambdaError::InternalError(_) => 500,
             LambdaError::LocalCapacityExceeded(_) => 429,
             LambdaError::NotImplemented(_) => 501,
+            LambdaError::UnsupportedOperation(_) => 400,
         }
     }
 

@@ -174,6 +174,29 @@ async fn cfn_method_responses_reach_real_sync_workflow_on_create_and_update() {
             .unwrap(),
         shutdown: Some(shutdown),
     };
+    for hostname in [
+        "probe.execute-api.localhost",
+        "probe.execute-api.us-east-1.amazonaws.localhost",
+    ] {
+        for path in ["/_locallycloud/status", "/_localstack/health"] {
+            let response = fixture
+                .client
+                .get(format!("{}{path}", fixture.endpoint))
+                .header("host", hostname)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 404, "{hostname}{path}");
+        }
+    }
+    let invalid_host = fixture
+        .client
+        .get(format!("{}/_locallycloud/status", fixture.endpoint))
+        .header("host", "probe.execute-api.localhost:invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_host.status(), 400);
     fixture
         .cfn(
             "CreateStack",

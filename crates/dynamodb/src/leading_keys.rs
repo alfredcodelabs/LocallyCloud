@@ -17,6 +17,22 @@ const SCHEMA_MISMATCH: &str = "The provided key element does not match the schem
 /// Partition key attribute of a table, or of the index a Query reads.
 #[async_trait]
 pub(crate) trait PartitionKeys: Send + Sync {
+    async fn global_member(
+        &self,
+        _request: &ServiceRequest,
+        _table: &str,
+    ) -> Result<bool, DdbError> {
+        Ok(false)
+    }
+
+    async fn resource_policy(
+        &self,
+        _request: &ServiceRequest,
+        _table: &str,
+    ) -> Result<Option<String>, DdbError> {
+        Ok(None)
+    }
+
     async fn partition_key(
         &self,
         request: &ServiceRequest,
@@ -27,6 +43,40 @@ pub(crate) trait PartitionKeys: Send + Sync {
 
 #[async_trait]
 impl PartitionKeys for TableStore {
+    async fn global_member(&self, request: &ServiceRequest, table: &str) -> Result<bool, DdbError> {
+        let Some(table) = self.get(&request.account_id, &request.region, table) else {
+            return Ok(false);
+        };
+        let member = !table.read().await.def.replica_members.is_empty();
+        Ok(member)
+    }
+
+    async fn resource_policy(
+        &self,
+        request: &ServiceRequest,
+        table: &str,
+    ) -> Result<Option<String>, DdbError> {
+        let prefix = format!(
+            "arn:aws:dynamodb:{}:{}:table/",
+            request.region, request.account_id
+        );
+        let table = if table.starts_with("arn:") {
+            table.strip_prefix(&prefix).ok_or_else(|| {
+                DdbError::UnsupportedOperation(
+                    "Cross-account or cross-Region table access is not supported".into(),
+                )
+            })?
+        } else {
+            table
+        };
+        let table = table.split('/').next().unwrap_or(table);
+        let Some(stored) = self.get(&request.account_id, &request.region, table) else {
+            return Ok(None);
+        };
+        let policy = stored.read().await.resource_policy.clone();
+        Ok(policy)
+    }
+
     async fn partition_key(
         &self,
         request: &ServiceRequest,

@@ -14,8 +14,6 @@ use crate::{
     ops::{kms_call, kms_error, Ctx},
 };
 
-/// Budget for one internal KMS call made on behalf of an S3 request.
-pub(crate) const KMS_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a cached S3 Bucket Key data key is reused before KMS is asked again.
 const BUCKET_KEY_TTL: Duration = Duration::from_secs(300);
 
@@ -98,7 +96,7 @@ async fn validate_cached(
                 encryption_context: context.clone(),
                 action,
             },
-            KMS_CALL_TIMEOUT,
+            ctx.kms_call_timeout,
         )
         .await;
     match (action, result) {
@@ -137,7 +135,7 @@ pub(crate) async fn for_write(
                 number_of_bytes: 32,
                 encryption_context: context.clone(),
             },
-            KMS_CALL_TIMEOUT,
+            ctx.kms_call_timeout,
         )
         .await
         .map_err(kms_error)?;
@@ -175,7 +173,7 @@ pub(crate) async fn for_read(
                 ciphertext: SensitiveBytes::new(wrapped.to_vec()),
                 encryption_context: context.clone(),
             },
-            KMS_CALL_TIMEOUT,
+            ctx.kms_call_timeout,
         )
         .await
         .map_err(kms_error)?;
@@ -368,6 +366,7 @@ mod tests {
             }),
             delegated_identity: None,
             strict_external: false,
+            kms_call_timeout: crate::S3Config::default().kms_call_timeout(),
         };
         let context = BTreeMap::from([("aws:s3:arn".into(), "arn:aws:s3:::bucket".into())]);
         let first = for_write(&ctx, "bucket", "key", &context).await.unwrap();

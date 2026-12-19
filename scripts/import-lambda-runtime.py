@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect and import pinned upstream Lambda and PostgreSQL images without a container daemon."""
+"""Inspect and import upstream execution images without a container daemon."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -24,6 +24,15 @@ import uuid
 REGISTRY = "https://public.ecr.aws"
 REPOSITORY = "lambda/nodejs"
 BLOBS = None
+AMPLIFY_BACKEND_REPOSITORY = "k2e6k2x7/local"
+# The OCI runtime supplies these devices inside the guest.
+RUNTIME_DEVICES = {
+    PurePosixPath("dev/console"): (5, 1),
+    PurePosixPath("dev/null"): (1, 3),
+    PurePosixPath("dev/random"): (1, 8),
+    PurePosixPath("dev/urandom"): (1, 9),
+    PurePosixPath("dev/zero"): (1, 5),
+}
 RUNTIME_PATTERNS = {
     "lambda/nodejs": r"nodejs([1-9][0-9]?)\.x",
     "lambda/python": r"python(3\.[0-9]{1,2})",
@@ -31,6 +40,7 @@ RUNTIME_PATTERNS = {
     "lambda/dotnet": r"dotnet([1-9][0-9]?)",
     "lambda/provided": r"provided\.(al2|al2023)",
     "docker/library/postgres": r"postgres(16|17|18)",
+    AMPLIFY_BACKEND_REPOSITORY: r"amplifygen3-backend",
 }
 ACCEPT = ", ".join((
     "application/vnd.oci.image.index.v1+json",
@@ -177,11 +187,16 @@ class BoundedReader(io.RawIOBase):
 
 class ImageRoot:
     """Resolve guest-root absolute links without ever following them into the host."""
-    def __init__(self, root):
+    def __init__(self, root, *, runtime_devices=False):
         self.root = root
         self.entries = 0
         self.expanded = 0
         self.directory_modes = {}
+        self.runtime_devices = runtime_devices
+
+    def supplied_by_runtime(self, name, entry):
+        return (self.runtime_devices and entry.ischr() and entry.size == 0
+                and RUNTIME_DEVICES.get(name) == (entry.devmajor, entry.devminor))
 
     def path(self, name, follow_final=True):
         pending = list(member_path(name).parts)
@@ -229,6 +244,8 @@ class ImageRoot:
                     self.entries += 1
                     if self.entries > max_entries or entry.size > budget:
                         raise ValueError("Archive entry budget exceeded")
+                    if self.supplied_by_runtime(name, entry):
+                        continue
                     if not (entry.isdir() or entry.isfile() or entry.issym() or entry.islnk()
                             or name.name.startswith(".wh.")):
                         raise ValueError("Special archive node is unsupported")
@@ -257,7 +274,7 @@ class ImageRoot:
             with tarfile.open(fileobj=BoundedReader(source, budget), mode="r|") as archive:
                 for entry in archive:
                     name = PurePosixPath(".") if entry.name == "" and entry.isdir() else member_path(entry.name)
-                    if name.name.startswith(".wh.") or not name.parts:
+                    if name.name.startswith(".wh.") or not name.parts or self.supplied_by_runtime(name, entry):
                         continue
                     if entry.isdir():
                         destination = self.path(str(name))
@@ -315,7 +332,7 @@ def download_and_extract(max_compressed, max_expanded, max_entries):
         raise ValueError("Rootfs already exists; refusing to overwrite it")
     stage = WORK / ("rootfs-stage-" + uuid.uuid4().hex)
     stage.mkdir(mode=0o700)
-    root = ImageRoot(stage)
+    root = ImageRoot(stage, runtime_devices=REPOSITORY == AMPLIFY_BACKEND_REPOSITORY)
     started = time.monotonic()
     try:
         for layer in info["layers"]:
@@ -387,6 +404,8 @@ def check_updates():
     architecture = {"x86_64": "amd64", "arm64": "arm64"}.get(manifest["architecture"])
     if not match or not architecture:
         raise ValueError("Installed pack has an invalid official runtime identity")
+    if not match.lastindex:
+        raise ValueError("Check reviewed updates through locallycloud runtime check-updates")
     reference = match.group(1) + ("-bookworm" if REPOSITORY == "docker/library/postgres" else "")
     current, _, _ = resolve_image(reference, architecture, manifest["runtime"])
     return {"runtime": manifest["runtime"], "architecture": manifest["architecture"],

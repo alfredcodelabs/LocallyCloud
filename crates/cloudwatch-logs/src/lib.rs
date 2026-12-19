@@ -4,6 +4,7 @@ mod config;
 pub use config::LogsConfig;
 
 mod clock;
+mod destinations;
 mod emf;
 mod error;
 mod events;
@@ -24,6 +25,7 @@ mod service;
 mod store;
 mod streams;
 mod subscription_delivery;
+mod subscription_target;
 mod subscriptions;
 
 use std::sync::{Arc, Weak};

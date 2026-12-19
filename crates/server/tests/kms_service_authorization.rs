@@ -13,7 +13,6 @@ use locallycloud_iam_sts::sts::SessionStore;
 use locallycloud_state::StateDb;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -21,6 +20,9 @@ use std::time::Duration;
 const ACCOUNT: &str = "000000000000";
 const ADMIN: &str = "AKIAADMIN000000000001";
 const ACTOR: &str = "AKIAACTOR000000000001";
+
+#[path = "kms_service_authorization/cross_account.rs"]
+mod cross_account;
 
 struct Directory(PathBuf);
 impl Drop for Directory {
@@ -48,8 +50,6 @@ impl Fixture {
             "locallycloud-kms-authorization-{}",
             uuid::Uuid::new_v4()
         ));
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         let db = Arc::new(StateDb::open(directory.join("state.sqlite3")).unwrap());
         let registry = ServiceRegistry::with_known_services();
         let iam = Arc::new(IamStore::new());
@@ -124,11 +124,27 @@ impl Fixture {
         body: Value,
         extra_headers: http::HeaderMap,
     ) -> (u16, Value) {
+        self.call_in(ACCOUNT, key, service, operation, body, extra_headers)
+            .await
+    }
+
+    async fn call_in(
+        &self,
+        account: &str,
+        key: &str,
+        service: &str,
+        operation: &str,
+        body: Value,
+        extra_headers: http::HeaderMap,
+    ) -> (u16, Value) {
         let prefix = match service {
+            "events" => "AWSEvents",
             "ssm" => "AmazonSSM",
             "sqs" => "AmazonSQS",
             "states" => "AWSStepFunctions",
             "kms" => "TrentService",
+            "kinesis" => "Kinesis_20131202",
+            "logs" => "Logs_20140328",
             "secretsmanager" => "secretsmanager",
             _ => unreachable!(),
         };
@@ -168,7 +184,7 @@ impl Fixture {
                 headers,
                 body: body.to_string().into(),
                 region: "us-east-1".into(),
-                account_id: ACCOUNT.into(),
+                account_id: account.into(),
                 request_id: "kms-authorization-test".into(),
             })
             .await;
@@ -212,6 +228,247 @@ impl Fixture {
         let created = self.ok(ADMIN, "kms", "CreateKey", json!({"Policy":json!({"Statement":{"Effect":"Allow","Principal":{"AWS":principals},"Action":"kms:*","Resource":"*"}}).to_string()})).await;
         created["KeyMetadata"]["KeyId"].as_str().unwrap().into()
     }
+}
+
+// https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/SubscriptionFilters.html
+#[tokio::test]
+async fn log_subscription_assumes_scoped_role_and_delivers_gzip_to_kinesis() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use locallycloud_iam_sts::model::IamRole;
+    use std::io::Read;
+
+    let fixture = Fixture::new();
+    locallycloud_cloudwatch_logs::register(&fixture.registry).unwrap();
+    locallycloud_kinesis::register(&fixture.registry);
+    let stream_arn = format!("arn:aws:kinesis:us-east-1:{ACCOUNT}:stream/log-events");
+    let role_arn = format!("arn:aws:iam::{ACCOUNT}:role/log-subscription");
+    let group_arn = format!("arn:aws:logs:us-east-1:{ACCOUNT}:log-group:forwarded");
+    assert!(matches!(fixture.iam.create_role(ACCOUNT, IamRole {
+        role_name: "log-subscription".into(),
+        role_id: "AROALOGSUBSCRIPTION".into(),
+        arn: role_arn.clone(),
+        path: "/".into(),
+        create_date: "2026-01-01T00:00:00Z".into(),
+        assume_role_policy_document: json!({"Statement":{"Effect":"Allow","Principal":{"Service":"logs.amazonaws.com"},"Action":"sts:AssumeRole","Condition":{"ArnEquals":{"aws:SourceArn":group_arn}}}}).to_string(),
+        description: None,
+        max_session_duration: 3600,
+        permission_boundary: None,
+        tags: BTreeMap::new(),
+        attached_policies: Vec::new(),
+        inline_policies: BTreeMap::from([("delivery".into(), json!({"Statement":{"Effect":"Allow","Action":"kinesis:PutRecord","Resource":stream_arn}}).to_string())]),
+    }), locallycloud_iam_sts::store::Created::Inserted(_)));
+    fixture
+        .ok(
+            ADMIN,
+            "kinesis",
+            "CreateStream",
+            json!({"StreamName":"log-events","ShardCount":1}),
+        )
+        .await;
+    fixture
+        .ok(
+            ADMIN,
+            "logs",
+            "CreateLogGroup",
+            json!({"logGroupName":"forwarded"}),
+        )
+        .await;
+    fixture
+        .ok(
+            ADMIN,
+            "logs",
+            "CreateLogGroup",
+            json!({"logGroupName":"different"}),
+        )
+        .await;
+    fixture
+        .ok(
+            ADMIN,
+            "logs",
+            "CreateLogStream",
+            json!({"logGroupName":"forwarded","logStreamName":"application"}),
+        )
+        .await;
+    let filter = json!({"logGroupName":"forwarded","filterName":"destination","filterPattern":"ERROR","destinationArn":stream_arn,"roleArn":role_arn});
+    fixture.actor_policy(
+        json!([{"Effect":"Allow","Action":"logs:PutSubscriptionFilter","Resource":"*"}]),
+    );
+    let (status, denial) = fixture
+        .call(ACTOR, "logs", "PutSubscriptionFilter", filter.clone())
+        .await;
+    assert_eq!(status, 400, "{denial}");
+    assert_eq!(denial["__type"], "AccessDeniedException");
+    fixture.actor_policy(json!([
+        {"Effect":"Allow","Action":"logs:PutSubscriptionFilter","Resource":"*"},
+        {"Effect":"Allow","Action":"iam:PassRole","Resource":role_arn,"Condition":{"StringEquals":{"iam:PassedToService":"logs.amazonaws.com"}}}
+    ]));
+    let mut unrelated = filter.clone();
+    unrelated["logGroupName"] = json!("different");
+    let (status, denial) = fixture
+        .call(ACTOR, "logs", "PutSubscriptionFilter", unrelated)
+        .await;
+    assert_eq!(status, 400, "{denial}");
+    assert_eq!(denial["__type"], "AccessDeniedException");
+    fixture
+        .ok(ACTOR, "logs", "PutSubscriptionFilter", filter)
+        .await;
+    let description = fixture
+        .ok(
+            ADMIN,
+            "logs",
+            "DescribeSubscriptionFilters",
+            json!({"logGroupName":"forwarded"}),
+        )
+        .await;
+    assert_eq!(description["subscriptionFilters"][0]["roleArn"], role_arn);
+
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    fixture.ok(ADMIN,"logs","PutLogEvents",json!({"logGroupName":"forwarded","logStreamName":"application","logEvents":[{"timestamp":timestamp,"message":"INFO ignored"},{"timestamp":timestamp,"message":"ERROR subscribed"}]})).await;
+    let shards = fixture
+        .ok(
+            ADMIN,
+            "kinesis",
+            "ListShards",
+            json!({"StreamName":"log-events"}),
+        )
+        .await;
+    let iterator = fixture.ok(ADMIN,"kinesis","GetShardIterator",json!({"StreamName":"log-events","ShardId":shards["Shards"][0]["ShardId"],"ShardIteratorType":"TRIM_HORIZON"})).await;
+    let mut cursor = iterator["ShardIterator"].as_str().unwrap().to_owned();
+    let data = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let records = fixture
+                .ok(
+                    ADMIN,
+                    "kinesis",
+                    "GetRecords",
+                    json!({"ShardIterator":cursor}),
+                )
+                .await;
+            if let Some(data) = records["Records"][0]["Data"].as_str() {
+                break STANDARD.decode(data).unwrap();
+            }
+            cursor = records["NextShardIterator"].as_str().unwrap().to_owned();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut decoded = String::new();
+    flate2::read::GzDecoder::new(data.as_slice())
+        .read_to_string(&mut decoded)
+        .unwrap();
+    let payload: Value = serde_json::from_str(&decoded).unwrap();
+    assert_eq!(payload["messageType"], "DATA_MESSAGE");
+    assert_eq!(payload["logGroup"], "forwarded");
+    assert_eq!(payload["logEvents"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["logEvents"][0]["message"], "ERROR subscribed");
+}
+
+// https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-targets.html
+// https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-rule-dlq.html
+// https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-key-management.html
+#[tokio::test]
+async fn eventbridge_delivers_to_encrypted_queue_or_its_independently_authorized_dlq() {
+    use locallycloud_iam_sts::model::IamRole;
+
+    let fixture = Fixture::new();
+    locallycloud_eventbridge::register(&fixture.registry);
+    let allowed_rule = format!("arn:aws:events:us-east-1:{ACCOUNT}:rule/allowed");
+    let denied_rule = format!("arn:aws:events:us-east-1:{ACCOUNT}:rule/denied");
+    let bad_role_rule = format!("arn:aws:events:us-east-1:{ACCOUNT}:rule/bad-role");
+    let mut queues = Vec::new();
+    for (queue, granted_rules) in [
+        ("rule-target", vec![allowed_rule.as_str()]),
+        (
+            "rule-dlq",
+            vec![denied_rule.as_str(), bad_role_rule.as_str()],
+        ),
+    ] {
+        let key = fixture.key(false).await;
+        let alias = format!("alias/{queue}");
+        fixture
+            .ok(
+                ADMIN,
+                "kms",
+                "CreateAlias",
+                json!({"AliasName":alias,"TargetKeyId":key}),
+            )
+            .await;
+        fixture.ok(ADMIN, "kms", "PutKeyPolicy", json!({"KeyId":key,"Policy":json!({"Statement":[
+            {"Effect":"Allow","Principal":{"AWS":format!("arn:aws:iam::{ACCOUNT}:user/admin")},"Action":"kms:*","Resource":"*"},
+            {"Effect":"Allow","Principal":{"Service":"events.amazonaws.com"},"Action":["kms:GenerateDataKey","kms:Decrypt"],"Resource":"*","Condition":{"ArnEquals":{"aws:SourceArn":granted_rules},"StringEquals":{"aws:SourceAccount":ACCOUNT}}}
+        ]}).to_string()})).await;
+        let arn = format!("arn:aws:sqs:us-east-1:{ACCOUNT}:{queue}");
+        let queue = fixture.ok(ADMIN, "sqs", "CreateQueue", json!({"QueueName":queue,"Attributes":{"KmsMasterKeyId":alias,"Policy":json!({"Statement":{"Effect":"Allow","Principal":{"Service":"events.amazonaws.com"},"Action":"sqs:SendMessage","Resource":arn,"Condition":{"ArnEquals":{"aws:SourceArn":[allowed_rule,denied_rule,bad_role_rule]}}}}).to_string()}})).await;
+        queues.push((arn, queue["QueueUrl"].as_str().unwrap().to_owned()));
+    }
+    let [(target, target_url), (dlq, dlq_url)] = queues.as_slice() else {
+        panic!("expected a target and a DLQ");
+    };
+    let role_arn = format!("arn:aws:iam::{ACCOUNT}:role/target-sender");
+    fixture.iam.create_role(
+        ACCOUNT,
+        IamRole {
+            role_name: "target-sender".into(),
+            role_id: "AROATARGETSENDER".into(),
+            arn: role_arn.clone(),
+            path: "/".into(),
+            create_date: "2026-01-01T00:00:00Z".into(),
+            assume_role_policy_document: json!({"Statement":{"Effect":"Allow","Principal":{"Service":"events.amazonaws.com"},"Action":"sts:AssumeRole"}}).to_string(),
+            description: None,
+            max_session_duration: 3600,
+            tags: BTreeMap::new(),
+            attached_policies: Vec::new(),
+            inline_policies: BTreeMap::from([(
+                "send-to-target".into(),
+                json!({"Statement":{"Effect":"Allow","Action":"sqs:SendMessage","Resource":target}}).to_string(),
+            )]),
+            permission_boundary: None,
+        },
+    );
+    for (name, url) in [
+        ("allowed", target_url),
+        ("denied", dlq_url),
+        ("bad-role", dlq_url),
+    ] {
+        fixture.ok(ADMIN, "events", "PutRule", json!({"Name":name,"EventPattern":json!({"source":[format!("example.{name}")]}).to_string()})).await;
+        let mut definition = json!({"Id":"target","Arn":target,"DeadLetterConfig":{"Arn":dlq},"RetryPolicy":{"MaximumRetryAttempts":0}});
+        if name == "bad-role" {
+            definition["RoleArn"] = json!(role_arn);
+        }
+        let configured = fixture
+            .ok(
+                ADMIN,
+                "events",
+                "PutTargets",
+                json!({"Rule":name,"Targets":[definition]}),
+            )
+            .await;
+        assert_eq!(configured["FailedEntryCount"], 0);
+        let published = fixture.ok(ADMIN, "events", "PutEvents", json!({"Entries":[{"Source":format!("example.{name}"),"DetailType":"test","Detail":json!({"case":name}).to_string()}]})).await;
+        assert_eq!(published["FailedEntryCount"], 0);
+        let message = fixture
+            .ok(
+                ADMIN,
+                "sqs",
+                "ReceiveMessage",
+                json!({"QueueUrl":url,"WaitTimeSeconds":2}),
+            )
+            .await;
+        let payload: Value =
+            serde_json::from_str(message["Messages"][0]["Body"].as_str().expect(name)).unwrap();
+        assert_eq!(payload["detail"]["case"], name);
+    }
+    let target = fixture
+        .ok(
+            ADMIN,
+            "sqs",
+            "GetQueueAttributes",
+            json!({"QueueUrl":target_url,"AttributeNames":["ApproximateNumberOfMessages"]}),
+        )
+        .await;
+    assert_eq!(target["Attributes"]["ApproximateNumberOfMessages"], "0");
 }
 
 #[tokio::test]

@@ -129,7 +129,7 @@ fn summary(scope: &Scope, name: &str, stream: &Stream) -> Value {
         "StreamModeDetails": {"StreamMode": "PROVISIONED"},
         "RetentionPeriodHours": stream.retention_hours,
         "OpenShardCount": stream.shards.len(), "ConsumerCount": 0,
-        "MaxRecordSizeInKiB": 1024,
+        "MaxRecordSizeInKiB": MAX_RECORD_KIB,
         "EncryptionType": "NONE", "EnhancedMonitoring": [{"ShardLevelMetrics": []}]
     })
 }

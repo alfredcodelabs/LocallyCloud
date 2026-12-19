@@ -31,6 +31,9 @@ pub(super) enum FailureCode {
     GlueAccessDenied,
     #[serde(rename = "S3.AccessDenied")]
     S3AccessDenied,
+    S3KmsDisabled,
+    S3KmsInvalidState,
+    S3KmsNotFound,
 }
 
 impl FailureCode {
@@ -47,6 +50,9 @@ impl FailureCode {
             Self::NoSuchTable => "Iceberg.NoSuchTable",
             Self::GlueAccessDenied => "Glue.AccessDenied",
             Self::S3AccessDenied => "S3.AccessDenied",
+            Self::S3KmsDisabled => "S3.KMS.DisabledException",
+            Self::S3KmsInvalidState => "S3.KMS.KMSInvalidStateException",
+            Self::S3KmsNotFound => "S3.KMS.NotFoundException",
         }
     }
 
@@ -59,7 +65,11 @@ impl FailureCode {
             Self::S3NotAcknowledged => ("s3_write_not_acknowledged", 503),
             Self::KinesisAccessDenied => ("kinesis_access_denied", 403),
             Self::GlueAccessDenied | Self::S3AccessDenied => (self.code(), 403),
-            Self::MetadataExtractionFailed | Self::NoSuchTable => (self.code(), 400),
+            Self::MetadataExtractionFailed
+            | Self::NoSuchTable
+            | Self::S3KmsDisabled
+            | Self::S3KmsInvalidState
+            | Self::S3KmsNotFound => (self.code(), 400),
             Self::InternalError => ("delivery_internal_failure", 500),
         }
     }
@@ -81,6 +91,9 @@ impl FailureCode {
             Self::NoSuchTable => "The configured Iceberg destination table does not exist",
             Self::GlueAccessDenied => "Access to the configured Glue catalog was denied",
             Self::S3AccessDenied => "Access to the configured S3 destination was denied",
+            Self::S3KmsDisabled => "The configured S3 encryption key is disabled",
+            Self::S3KmsInvalidState => "The configured S3 encryption key cannot be used",
+            Self::S3KmsNotFound => "The configured S3 encryption key does not exist",
         }
     }
 }
@@ -178,10 +191,27 @@ pub(super) fn backup_configuration(
 }
 
 pub(super) fn backoff(attempt: u8, maximum: Duration) -> Duration {
-    Duration::from_secs(1_u64 << attempt.saturating_sub(1).min(5)).min(maximum)
+    Duration::from_secs(
+        1_u64
+            .checked_shl(u32::from(attempt.saturating_sub(1)))
+            .unwrap_or(u64::MAX),
+    )
+    .min(maximum)
 }
 
 impl DeliveryStream {
+    pub(super) fn reset_batch(&mut self) {
+        self.phase = DeliveryPhase::Primary;
+        self.primary_failure = FailureCode::InternalError;
+        self.backup_attempts = 0;
+        self.delivery_attempts = 0;
+        self.retry_started = None;
+        self.retry_at = None;
+        self.retry_token = None;
+        self.batch_s3_prefix = None;
+        self.batch_s3_key = None;
+    }
+
     pub(super) fn exhaust_primary_at(&mut self, now: Instant, buffered_bytes: usize) {
         self.phase = if self.destination.error_backup.is_some() {
             DeliveryPhase::Backup
@@ -226,6 +256,7 @@ impl Inner {
             .ok_or(FailureCode::InternalError)?;
         evaluator
             .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+                execution_region: Some(batch.key.scope.region.clone()),
                 delegated_caller: None,
                 caller_context: Default::default(),
                 source_arn: None,
@@ -261,7 +292,7 @@ impl Inner {
                 body.push(b'\n');
             }
             let token = if batch.destination.routing.is_some() {
-                routing::backup_token(batch.token, &prefix)
+                routing::prefix_token(batch.token, &prefix)
             } else {
                 batch.token
             };
@@ -274,9 +305,10 @@ impl Inner {
     pub(super) async fn log_delivery_error(&self, batch: &Batch, failure: FailureCode) {
         // FailedDataOnly routes both failure legs to DestinationDelivery.
         let options = batch.destination.logging.as_ref();
-        let message = match batch.phase {
-            DeliveryPhase::Primary => "Local Iceberg delivery failed; the batch remains owned until delivery or backup acknowledgement",
-            DeliveryPhase::Backup => "Local S3 error backup failed; the batch remains retained",
+        let message = match (batch.phase, batch.destination.iceberg.is_some()) {
+            (DeliveryPhase::Primary, true) => "Local Iceberg delivery failed; the batch remains owned until delivery or backup acknowledgement",
+            (DeliveryPhase::Primary, false) => "Local S3 delivery failed; the batch remains available for delivery retries",
+            (DeliveryPhase::Backup, _) => "Local S3 error backup failed; the batch remains retained",
         };
         let Some(options) = options.filter(|o| o.enabled) else {
             return;
@@ -306,7 +338,7 @@ impl Inner {
             return;
         };
         let message=json!({"deliveryStreamARN":batch.key.scope.stream_arn(&batch.key.name),
-            "deliveryStreamVersionId":1,"destination":batch.destination.bucket_arn,"errorCode":failure.code(),"message":message}).to_string();
+            "deliveryStreamVersionId":batch.version,"destination":batch.destination.bucket_arn,"errorCode":failure.code(),"message":message}).to_string();
         let context = ProducerContext {
             source_arn: None,
             source_service: "firehose".into(),
@@ -318,7 +350,7 @@ impl Inner {
             loop_depth: 0,
         };
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(self.config.error_log_timeout_secs),
             sink.append(
                 LogScope::new(&batch.key.scope.account_id, &batch.key.scope.region),
                 StreamRef {
@@ -340,6 +372,27 @@ impl Inner {
                 &batch.token.to_string(),
                 "log_write_not_acknowledged",
                 503,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod backoff_budget_tests {
+    use super::*;
+    #[test]
+    fn retry_growth_obeys_configured_cap_without_overflow() {
+        for (attempt, maximum, expected) in [
+            (1, 30, 1),
+            (5, 30, 16),
+            (6, 30, 30),
+            (7, 120, 64),
+            (8, 120, 120),
+            (255, 3600, 3600),
+        ] {
+            assert_eq!(
+                backoff(attempt, Duration::from_secs(maximum)),
+                Duration::from_secs(expected)
             );
         }
     }

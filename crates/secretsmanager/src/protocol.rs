@@ -8,6 +8,35 @@ pub(crate) const TARGET_PREFIX: &str = "secretsmanager";
 pub(crate) const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 pub(crate) const MAX_REQUEST_BODY: usize = 128 * 1024;
 
+#[derive(Clone, Copy, Deserialize)]
+pub(crate) enum Operation {
+    CreateSecret,
+    PutSecretValue,
+    GetSecretValue,
+    BatchGetSecretValue,
+    UpdateSecret,
+    UpdateSecretVersionStage,
+    ListSecretVersionIds,
+    DeleteSecret,
+    RestoreSecret,
+    DescribeSecret,
+    ListSecrets,
+    TagResource,
+    UntagResource,
+    GetResourcePolicy,
+    PutResourcePolicy,
+    DeleteResourcePolicy,
+    RotateSecret,
+    CancelRotateSecret,
+}
+
+pub(crate) fn parsed_operation(headers: &HeaderMap) -> Result<Operation, SecretsError> {
+    Operation::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(operation(headers)?),
+    )
+    .map_err(|_| SecretsError::UnknownOperation)
+}
+
 pub(crate) fn validate_content_type(headers: &HeaderMap) -> Result<(), SecretsError> {
     let media_type = headers
         .get(http::header::CONTENT_TYPE)
@@ -73,6 +102,16 @@ pub(crate) struct GetSecretValueRequest {
     pub(crate) version_stage: Option<String>,
 }
 
+/// https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_BatchGetSecretValue.html
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(crate) struct BatchGetSecretValueRequest {
+    pub(crate) secret_id_list: Option<Vec<String>>,
+    pub(crate) filters: Option<Vec<crate::filters::FilterInput>>,
+    pub(crate) max_results: Option<u32>,
+    pub(crate) next_token: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub(crate) struct UpdateSecretRequest {
@@ -120,7 +159,7 @@ pub(crate) struct SecretIdRequest {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub(crate) struct ListSecretsRequest {
     pub(crate) include_planned_deletion: Option<bool>,
-    pub(crate) filters: Option<serde_json::Value>,
+    pub(crate) filters: Option<Vec<crate::filters::FilterInput>>,
     pub(crate) max_results: Option<u32>,
     pub(crate) next_token: Option<String>,
     pub(crate) sort_order: Option<String>,

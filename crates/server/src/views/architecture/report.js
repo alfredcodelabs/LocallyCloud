@@ -63,6 +63,36 @@ function unverified(items, language) {
     .sort((a, b) => b.elements - a.elements || a.control.localeCompare(b.control));
 }
 
+/** Context may overlap across views. Never add these counts to stack totals. */
+function boundaries(model, findings) {
+  const nodes = new Set(model.nodes.filter(n => !["NOT_RECORDED", "CONDITIONAL_NOT_RECORDED", "DELETE_COMPLETE"].includes(n.status)).map(n => n.id));
+  const flows = new Map(model.edges.filter(e => e.kind !== "dependency").map(e => [e.id, e]));
+  return model.views.filter(v => v.boundary).map(v => {
+    const members = new Set(v.nodeIds.filter(id => nodes.has(id)));
+    const targets = new Set([...members].map(id => "n:" + id));
+    let configured = 0, proposed = 0;
+    for (const id of v.boundary.flowIds) {
+      const edge = flows.get(id);
+      if (edge && members.has(edge.from) && members.has(edge.to)) {
+        targets.add("e:" + id);
+        if (edge.kind === "configured") { configured++; } else { proposed++; }
+      }
+    }
+    const related = model.threats.filter(f => targets.has(f.target));
+    const pending = related.filter(f => f.status === "open" || f.needsReview);
+    const decisions = related.filter(f =>
+      f.methodology === "STRIDE" && f.status !== "open" && !f.needsReview);
+    return {
+      id: v.id, name: v.name, ...v.boundary, nodeIds: v.nodeIds,
+      configured, proposed, pendingIds: pending.map(f => f.id),
+      missing: v.nodeIds.length - members.size + v.boundary.flowIds.length - configured - proposed,
+      gaps: findings.filter(f => targets.has(f.element.target)).length,
+      decidedCategories: [...new Set(decisions.map(f => f.category))],
+      evidenceCount: decisions.filter(f => f.verification === "recorded" && f.evidence).length,
+    };
+  });
+}
+
 /** The report for every element of `model`, independent of saved views and of the diagram. */
 export function build(model, language = "en") {
   const items = A.assess(model);
@@ -95,6 +125,7 @@ export function build(model, language = "en") {
       declared: items.filter((i) => i.state === "declared").length,
     },
     findings,
+    boundaries: boundaries(model, findings),
     unverified: unverified(items, language),
   };
 }
@@ -139,9 +170,19 @@ export function markdown(report, { t, severity, category, status }) {
       }),
     ),
     "",
-    `## ${cell(t("arReportFindings"))}`,
-    "",
   ];
+  if (report.boundaries.length) {
+    lines.push(`## ${cell(t("arBoundaries"))}`, "", cell(t("arBoundaryNote")), "");
+    for (const b of report.boundaries) {
+      lines.push(`### ${cell(b.stage)} · ${cell(b.name)}`, "",
+        cell(b.crossing), "", cell(b.actor + " · " + b.data), "",
+        ...(b.context ? [cell(b.context), ""] : []),
+        cell(t("arBoundaryPending", { count: b.pendingIds.length })), "", cell(b.control),
+        "", cell(b.owner + " · " + b.source), "", cell(t("arBoundaryCounts", b)),
+        "", cell(t("arStrideDecisions", { count: b.decidedCategories.length, evidence: b.evidenceCount })), "");
+    }
+  }
+  lines.push(`## ${cell(t("arReportFindings"))}`, "");
   if (report.findings.length) {
     lines.push(
       row([
@@ -182,4 +223,12 @@ export function markdown(report, { t, severity, category, status }) {
     lines.push(cell(t("arReportNone")));
   }
   return lines.join("\n") + "\n";
+}
+
+/** Keep accepted gaps in the report, but prioritize only decisions still due. */
+export function priority(findings, threats) {
+  const stale = new Set(threats.filter((f) => f.needsReview).map((f) => JSON.stringify([f.target, f.catalogId])));
+  return findings.find((f) =>
+    !f.decision || f.decision === "open" || stale.has(JSON.stringify([f.element.target, f.rule])),
+  );
 }

@@ -86,8 +86,8 @@ impl Ec2Handler {
         };
         let xml = internet_gateway_xml(&gateway);
         let mut states = self.scopes.lock().unwrap();
-        let scope = states.entry(key.clone()).or_default();
         self.persist(&key, &[Change::put("igw", &gateway.id, &gateway)?])?;
+        let scope = states.entry(key.clone()).or_default();
         scope.internet_gateways.insert(gateway.id.clone(), gateway);
         Ok(format!("<internetGateway>{xml}</internetGateway>"))
     }
@@ -107,19 +107,39 @@ impl Ec2Handler {
         )?;
         let ids = input.indexed("InternetGatewayId")?;
         let filters = input.filters()?;
-        let state = self.scopes.lock().unwrap();
-        let scope = state.get(&key);
+        let state = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let visible = self.visible_vpcs_by_owner(&key.0, &key.1, &state)?;
+        let mut available = BTreeMap::new();
+        for (network_key, vpcs) in visible {
+            if let Some(scope) = state.get(&network_key) {
+                available.extend(
+                    scope
+                        .internet_gateways
+                        .iter()
+                        .filter(|(_, gateway)| {
+                            network_key.0 == key.0
+                                || gateway
+                                    .vpc_id
+                                    .as_ref()
+                                    .is_some_and(|vpc| vpcs.contains(vpc))
+                        })
+                        .map(|(id, gateway)| (id.clone(), gateway)),
+                );
+            }
+        }
         for id in &ids {
-            if !scope.is_some_and(|s| s.internet_gateways.contains_key(id)) {
+            if !available.contains_key(id) {
                 return Err(Ec2Error::new(
                     "InvalidInternetGatewayID.NotFound",
                     format!("The internet gateway ID '{id}' does not exist"),
                 ));
             }
         }
-        let body = scope
-            .into_iter()
-            .flat_map(|s| s.internet_gateways.values())
+        let body = available
+            .into_values()
             .filter(|g| {
                 (ids.is_empty() || ids.contains(&g.id))
                     && filters.iter().all(|(name, values)| match name.as_str() {
@@ -148,7 +168,12 @@ impl Ec2Handler {
         let id = input.required("InternetGatewayId")?;
         let vpc_id = input.required("VpcId")?;
         let mut states = self.scopes.lock().unwrap();
-        let scope = states.entry(key.clone()).or_default();
+        let scope = states.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidVpcID.NotFound",
+                format!("The vpc ID '{vpc_id}' does not exist"),
+            )
+        })?;
         if !scope.vpcs.contains_key(vpc_id) {
             return Err(Ec2Error::new(
                 "InvalidVpcID.NotFound",
@@ -193,7 +218,12 @@ impl Ec2Handler {
         let id = input.required("InternetGatewayId")?;
         let vpc_id = input.required("VpcId")?;
         let mut states = self.scopes.lock().unwrap();
-        let scope = states.entry(key.clone()).or_default();
+        let scope = states.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidInternetGatewayID.NotFound",
+                format!("The internet gateway ID '{id}' does not exist"),
+            )
+        })?;
         let gateway = scope.internet_gateways.get(id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidInternetGatewayID.NotFound",
@@ -233,7 +263,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("InternetGatewayId")?;
         let mut states = self.scopes.lock().unwrap();
-        let scope = states.entry(key.clone()).or_default();
+        let scope = states.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidInternetGatewayID.NotFound",
+                format!("The internet gateway ID '{id}' does not exist"),
+            )
+        })?;
         let gateway = scope.internet_gateways.get(id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidInternetGatewayID.NotFound",
@@ -425,7 +460,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("AllocationId")?;
         let mut states = self.scopes.lock().unwrap();
-        let scope = states.entry(key.clone()).or_default();
+        let scope = states.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidAllocationID.NotFound",
+                format!("The allocation ID '{id}' does not exist"),
+            )
+        })?;
         let eip = scope.elastic_ips.get(id).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidAllocationID.NotFound",
@@ -492,7 +532,8 @@ impl Ec2Handler {
             .map(|(name, value)| (name.clone(), value[0].clone()))
             .collect::<BTreeMap<_, _>>();
         let mut states = self.scopes.lock().unwrap();
-        let scope = states.entry(key.clone()).or_default();
+        let empty_scope = ScopeState::default();
+        let scope = states.get(&key).unwrap_or(&empty_scope);
         if let Some(token) = token {
             if let Some((previous, id)) = scope.nat_gateway_tokens.get(token) {
                 if previous != &params {
@@ -562,26 +603,14 @@ impl Ec2Handler {
                     "The Elastic IP is already associated",
                 ));
             }
-            let private_ip = subnet
-                .cidr
-                .hosts()
-                .skip(3)
-                .find(|ip| {
-                    !scope
-                        .network_interfaces
-                        .values()
-                        .any(|eni| eni.subnet_id == subnet_id && eni.private_ip == *ip)
-                        && !scope.nat_gateways.values().any(|nat| {
-                            nat.subnet_id.as_deref() == Some(subnet_id)
-                                && nat.private_ip == Some(*ip)
-                        })
-                })
-                .ok_or_else(|| {
-                    Ec2Error::new(
-                        "InsufficientFreeAddressesInSubnet",
-                        "The subnet has no free addresses",
-                    )
-                })?;
+            let private_ip =
+                first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))
+                    .ok_or_else(|| {
+                        Ec2Error::new(
+                            "InsufficientFreeAddressesInSubnet",
+                            "The subnet has no free addresses",
+                        )
+                    })?;
             (
                 subnet.vpc_id.clone(),
                 Some(subnet_id.to_owned()),
@@ -616,6 +645,9 @@ impl Ec2Handler {
                 &(params.clone(), gateway.id.clone()),
             )?);
         }
+        let scope = states
+            .get_mut(&key)
+            .ok_or_else(|| Ec2Error::new("InternalError", "EC2 topology unavailable"))?;
         self.persist(&key, &changes)?;
         if let Some(address) = address {
             scope
@@ -683,7 +715,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("NatGatewayId")?;
         let mut states = self.scopes.lock().unwrap();
-        let scope = states.entry(key.clone()).or_default();
+        let scope = states.get_mut(&key).ok_or_else(|| {
+            Ec2Error::new(
+                "NatGatewayNotFound",
+                format!("The NAT gateway ID '{id}' does not exist"),
+            )
+        })?;
         if !scope.nat_gateways.contains_key(id) {
             return Err(Ec2Error::new(
                 "NatGatewayNotFound",

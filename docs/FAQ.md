@@ -79,6 +79,14 @@ credentials without `--profile`. See [profile setup](SETUP.md#local-aws-profile)
 
 The quick start uses local `test` credentials with the default permissive IAM mode. Real AWS credentials are not needed for that setup. Strict IAM testing uses locally configured bootstrap credentials and roles; see [Tool compatibility](SERVICES.md#tool-compatibility).
 
+### Can several accounts use the same emulator?
+
+Yes. Provision distinct local credentials and select them through AWS profiles,
+all pointing to the same endpoint and state database. A new stack does not create
+a new account, and the server's default account does not override verified caller
+credentials. Enable strict IAM to test the supported permissions and SCPs. See
+[multiple accounts](SERVICES.md#multiple-accounts) for setup and sharing limits.
+
 ### Why does a command ignore the profile endpoint?
 
 An explicit endpoint, environment variable or service-specific setting may override
@@ -103,14 +111,18 @@ for scope and versions; support is not complete for every tool feature.
 No. Services implement subsets of AWS behavior. Review the [service overview](SERVICES.md) and verify the operations your application needs. Inspect registered services with:
 
 ```sh
-curl --cacert "${LOCALLYCLOUD_STATE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/state.sqlite3}.ca.pem" -fsS https://aws.localhost:4566/_locallycloud/status
+curl --cacert "${LOCALLYCLOUD_STATE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/locallycloud/state.sqlite3}.ca.pem" -fsS https://127.0.0.1:4566/_locallycloud/status
 ```
 
 The status distinguishes native handlers from proxied services. A proxied service depends on the configured external fallback backend; its name appearing in the registry does not mean LocallyCloud implements it natively.
 
 ### How do I sign up and sign in Cognito users locally?
 
-LocallyCloud does not send email or SMS. To receive confirmation codes, start the emulator with `LOCALLYCLOUD_COGNITO_MAILBOX_DIR` set to an absolute directory owned by your user with mode `0700`; each code is written there as a JSON file. Supported flows:
+For a local mailbox, set `LOCALLYCLOUD_COGNITO_MAILBOX_DIR` to an absolute
+directory owned by your user with mode `0700`. Each confirmation code is written
+there as a JSON file. User pools configured with `EmailSendingAccount=DEVELOPER`
+can send sign-up confirmation through [native SES](SES.md#cloudformation-and-cognito).
+The supported sign-up and password flows include the following.
 
 - `SignUp` → `ConfirmSignUp` with the code from the mailbox (or `AdminConfirmSignUp`) → `InitiateAuth` with `USER_PASSWORD_AUTH`.
 - `AdminCreateUser` with a temporary password and `MessageAction=SUPPRESS` → `AdminInitiateAuth` with `ADMIN_USER_PASSWORD_AUTH` → `AdminRespondToAuthChallenge` for `NEW_PASSWORD_REQUIRED`. With `InitiateAuth`, answer with `RespondToAuthChallenge`.
@@ -119,7 +131,11 @@ Current limitations: `AdminCreateUser` without `MessageAction=SUPPRESS` is rejec
 
 ### Can I test multi-region recovery or load?
 
-DynamoDB Global Tables MREC supports eventual replication. Local ARC, Region Switch, and Route 53 support implemented manual recovery workflows. Automatic failure detection and recovery without data loss are not implemented. Load testing can expose application bottlenecks, but results reflect your host rather than AWS quotas, scale, or performance.
+DynamoDB Global Tables MREC supports eventual replication. EventBridge global
+endpoints select a Region using an ARC-backed Route 53 health check. The [native
+endpoint setup](SERVICES.md#eventbridge-global-endpoints) describes how to switch
+the routing control and test failover. ARC and Region Switch also support manual
+recovery workflows. [Load tests](THROTTLING.md) measure your workstation's behavior.
 
 ## Troubleshooting
 
@@ -181,27 +197,29 @@ Persistence varies by service and operation. Preserve the state directory and th
 
 These survive a restart with the same database and master key:
 
-- S3 buckets and objects, DynamoDB tables and items, SQS queues and messages, SNS topics and subscriptions.
-- EventBridge buses, rules, Scheduler, Pipes, and Schemas; Step Functions definitions and history.
+- S3 buckets, objects and Multi-Region Access Points, including routes and operation
+  records. DynamoDB tables and items, SQS queues and messages, SNS topics and subscriptions.
+- EventBridge buses, rules, global endpoints, Scheduler, Pipes, and Schemas.
+  Step Functions definitions and history.
 - Lambda code, configuration, versions, layers, and event source mappings.
 - IAM identities and valid STS sessions, KMS keys, SSM parameters, Secrets Manager secrets.
 - CloudWatch Logs, CloudWatch metric alarms, Kinesis streams, Firehose delivery streams.
 - API Gateway configuration and custom domains, imported ACM certificates and keys, and pending ACM certificate requests.
 - SES identities, captured messages and pending deliveries; see [delivery and restart behavior](SES.md#acceptance-retries-and-restart).
-- CloudTrail trail configuration and logging state; Region Switch plans and saved executions.
+- CloudTrail trail configuration and logging state. ARC topology and routing state,
+  Route 53 health checks, and Region Switch plans and saved executions.
 - CloudFormation stacks, change sets, and deleted-stack history.
 - RDS instances, clusters, and snapshots, stored with their PostgreSQL data directories.
-- Glue catalog databases and tables.
+- Glue catalog databases and tables, and Athena workgroups and query history.
+  See [Athena query and result storage](SERVICES.md#athena-and-duckdb).
 - ECR repositories and stored images, EC2/VPC topology, ECS clusters/task definitions/services, and ALB configuration.
+- WAF v2 IP sets, web ACLs, and their API Gateway stage associations, so a protected stage stays protected.
 
 Interrupted Step Functions executions become `ABORTED`; they are not automatically replayed. ECS desired services reconcile with new processes and rebuilt network leases; interrupted standalone tasks are not replayed. EC2 instances that were not terminated restore as stopped, retaining their configured primary ENI and private IP. Use `StartInstances` with one instance ID per request to start them explicitly; `StopInstances` is not implemented. ALB listeners and target health are rebuilt.
 
-Cognito user pools, Route 53, CloudFront, WAF v2, X-Ray, Athena, and ARC topology
-and routing controls remain process-local. CloudTrail event history and its
-undelivered event queue also remain in memory. Recreate or reconcile these after
-a restart before using resources that depend on them. A restored Region Switch
-plan can replay a saved execution, but a new execution needs its ARC controls
-recreated first; see [Region Switch limits](SERVICES.md#arc-region-switch-plans).
+Cognito user pools, Route 53 hosted zones and DNS records, CloudFront, X-Ray,
+and CloudTrail event history and undelivered events remain process-local.
+Recreate resources or reconcile their dependents after restarting.
 
 S3 metadata from earlier versions is migrated automatically on startup. Earlier binaries cannot read the upgraded state. This metadata upgrade is separate from the explicit migration of legacy plaintext object bodies.
 
@@ -216,6 +234,16 @@ before upgrading: older binaries cannot read the upgraded execution format.
 Updated ECR repository metadata also uses a new authenticated format. Legacy
 repositories restore automatically; older binaries cannot read records written
 by the updated emulator and cannot silently ignore their repository policies.
+
+S3 object files and ECR layers live beside the database in
+`<state-db>.s3-blobs-v2/` and `<state-db>.ecr-blobs-v1/`. For a consistent backup,
+stop the emulator and copy the state directory with the original master key.
+Include the RDS and ExtendDB data directories for the services you use, including
+any paths outside that directory.
+
+New ECR layers are encrypted files. Layers pushed by earlier versions stay in the
+database and remain readable; older binaries cannot read layers pushed by the
+updated emulator.
 
 ### How can I tell whether the server is reachable?
 

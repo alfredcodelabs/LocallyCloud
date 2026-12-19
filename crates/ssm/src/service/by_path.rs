@@ -2,6 +2,10 @@ use super::*;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
+const MAX_PATH_PAGE_SIZE: usize = 10;
+const MAX_PATH_CURSOR_BYTES: usize = 16_384;
+const PATH_CURSOR_TTL_SECONDS: f64 = 3600.0;
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct Request {
@@ -173,8 +177,8 @@ impl SsmHandler {
             &scope.parameter_arn(&input.path),
             BTreeMap::from([("ssm:recursive".into(), vec![input.recursive.to_string()])]),
         )?;
-        let limit = input.max_results.unwrap_or(10);
-        if !(1..=10).contains(&limit) {
+        let limit = input.max_results.unwrap_or(MAX_PATH_PAGE_SIZE);
+        if !(1..=MAX_PATH_PAGE_SIZE).contains(&limit) {
             return Err(SsmError::Validation);
         }
         if input.parameter_filters.len() > 10 {
@@ -203,7 +207,7 @@ impl SsmHandler {
         let query = serde_json::to_string(&input).map_err(|_| SsmError::Internal)?;
         let context = ["ssm-path-token", &scope.account_id, &scope.region];
         let last = if let Some(token) = token {
-            if token.len() > 16384 {
+            if token.len() > MAX_PATH_CURSOR_BYTES {
                 return Err(SsmError::InvalidNextToken);
             }
             let bytes = URL_SAFE_NO_PAD
@@ -269,7 +273,7 @@ impl SsmHandler {
             let cursor = Cursor {
                 query,
                 last: names[limit - 1].clone(),
-                expires: now_epoch()? + 3600.0,
+                expires: now_epoch()? + PATH_CURSOR_TTL_SECONDS,
             };
             let bytes = self
                 .path_tokens

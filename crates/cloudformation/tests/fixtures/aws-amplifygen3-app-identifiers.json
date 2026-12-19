@@ -1,0 +1,19 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-amplifygen3-app.json",
+  "retrievedAt": "2026-12-15",
+  "schemaSha256": "3192b79cb4019aa3854b4420973c33cae30a0474c754e29c370e6bec763360ea",
+  "typeName": "AWS::AmplifyGen3::App",
+  "primaryIdentifier": [
+    "/properties/AppArn"
+  ],
+  "additionalIdentifiers": [
+    [
+      "/properties/AppName"
+    ]
+  ],
+  "createOnlyProperties": [
+    "/properties/AppName",
+    "/properties/SourceConfig/GitHubSource/ProductionBranch",
+    "/properties/SourceConfig/GitLabSource/ProductionBranch"
+  ]
+}

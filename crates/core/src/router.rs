@@ -41,6 +41,8 @@ pub struct RouteInput<'a> {
     pub x_amz_target: Option<&'a str>,
     pub host: Option<&'a str>,
     pub path: &'a str,
+    /// Query string without `?`; a Query-protocol `GET` carries its `Action` here.
+    pub query: Option<&'a str>,
     pub body: &'a [u8],
 }
 
@@ -143,7 +145,9 @@ pub fn resolve_with_endpoint(
             return Ok(decide(registry, name, ResolutionSource::RestJsonPath));
         }
     }
-    if let Some(action) = read_action_field(input.body) {
+    if let Some(action) = read_action_field(input.body)
+        .or_else(|| input.query.and_then(|q| read_action_field(q.as_bytes())))
+    {
         if let Some(name) = registry.lookup_by_action(&action) {
             return Ok(decide(registry, name, ResolutionSource::ActionField));
         }
@@ -185,7 +189,22 @@ pub fn extract_service_from_credential_scope(
     x_amz_credential: Option<&str>,
 ) -> Option<ServiceName> {
     if let Some(auth) = authorization {
-        if auth.contains("AWS4-HMAC-SHA256") {
+        if auth.starts_with("AWS4-ECDSA-P256-SHA256 ") {
+            let credential = credential_value(auth)?;
+            let parts: Vec<_> = credential.split('/').collect();
+            return match parts.as_slice() {
+                [key, date, service, "aws4_request"]
+                    if !key.is_empty()
+                        && date.len() == 8
+                        && date.bytes().all(|b| b.is_ascii_digit())
+                        && !service.is_empty() =>
+                {
+                    Some(ServiceName::new(*service))
+                }
+                _ => None,
+            };
+        }
+        if auth.starts_with("AWS4-HMAC-SHA256 ") {
             if let Some(cred) = credential_value(auth) {
                 if let Some(name) = parse_scope(cred) {
                     return Some(name);
@@ -338,12 +357,16 @@ pub fn permits_method(decision: &RoutingDecision, method: &http::Method) -> bool
 /// Lambda's REST control plane (`/2015-03-31/functions…`, `/2015-03-31/event-source-mappings…`)
 /// for unsigned callers such as the built-in dashboard. Signed requests resolve by scope first.
 fn lambda_control_plane_path(path: &str) -> bool {
-    ["/2015-03-31/functions", "/2015-03-31/event-source-mappings"]
-        .iter()
-        .any(|prefix| {
-            path.strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+    [
+        "/2015-03-31/functions",
+        "/2015-03-31/event-source-mappings",
+        "/2018-10-31/layers",
+    ]
+    .iter()
+    .any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 /// Local CloudFront viewer domain. Distribution ownership is checked by the Native handler.
@@ -440,6 +463,7 @@ mod tests {
             x_amz_target: None,
             host: Some("127.0.0.1:4566"),
             path: "/v2/team/app/manifests/latest",
+            query: None,
             body: b"",
         };
         assert!(resolve(&reg, &input).is_err());
@@ -480,6 +504,7 @@ mod tests {
             x_amz_target: None,
             host: Some("aws.localhost:4566"),
             path: "/v2/",
+            query: None,
             body: b"",
         };
         assert_eq!(
@@ -542,6 +567,7 @@ mod tests {
             x_amz_target: None,
             host: Some("d123.cloudfront.localhost:4566"),
             path: "/asset.txt",
+            query: None,
             body: b"",
         };
         let decision = resolve(&reg, &input).unwrap();
@@ -570,6 +596,7 @@ mod tests {
             x_amz_target: None,
             host: Some("localhost:4566"),
             path: "/us-east-1_example/.well-known/jwks.json",
+            query: None,
             body: b"",
         };
         let decision = resolve(&reg, &input).unwrap();
@@ -601,6 +628,9 @@ mod tests {
             "/2015-03-31/functions/",
             "/2015-03-31/functions/demo/configuration",
             "/2015-03-31/event-source-mappings/",
+            "/2018-10-31/layers",
+            "/2018-10-31/layers/shared/versions/1",
+            "/2018-10-31/layers/shared/versions/1/content",
         ] {
             let input = RouteInput {
                 authorization: None,
@@ -608,6 +638,7 @@ mod tests {
                 x_amz_target: None,
                 host: Some("localhost:4566"),
                 path,
+                query: None,
                 body: b"",
             };
             let decision = resolve(&reg, &input).unwrap();
@@ -622,6 +653,7 @@ mod tests {
                 x_amz_target: None,
                 host: Some("localhost:4566"),
                 path: "/2015-03-31/functions/demo/invocations",
+                query: None,
                 body: b"",
             },
         )
@@ -633,6 +665,7 @@ mod tests {
         assert!(!permits_method(&unsigned, &http::Method::DELETE));
         assert!(!lambda_control_plane_path("/2015-03-31/functionsx"));
         assert!(!lambda_control_plane_path("/2015-03-31/"));
+        assert!(!lambda_control_plane_path("/2018-10-31/layers-extra"));
         // A signed request keeps its credential scope even on a Lambda-looking path.
         let signed = RouteInput {
             authorization: Some(
@@ -642,6 +675,7 @@ mod tests {
             x_amz_target: None,
             host: Some("localhost:4566"),
             path: "/2015-03-31/functions",
+            query: None,
             body: b"",
         };
         assert_eq!(
@@ -660,6 +694,7 @@ mod tests {
             x_amz_target: None,
             host: None,
             path: "/",
+            query: None,
             body: b"",
         };
         let d = resolve(&reg, &input).unwrap();
@@ -709,6 +744,7 @@ mod tests {
             x_amz_target: Some("DynamoDB_20120810.GetItem"),
             host: None,
             path: "/",
+            query: None,
             body: b"",
         };
         let d = resolve(&reg, &input).unwrap();
@@ -726,6 +762,7 @@ mod tests {
             x_amz_target: Some("DynamoDBStreams_20120810.ListStreams"),
             host: None,
             path: "/",
+            query: None,
             body: b"",
         };
         let decision = resolve(&reg, &input).unwrap();
@@ -742,6 +779,7 @@ mod tests {
             x_amz_target: Some("AWSStepFunctions.StartExecution"),
             host: None,
             path: "/",
+            query: None,
             body: b"",
         };
         let d = resolve(&reg, &input).unwrap();
@@ -764,6 +802,7 @@ mod tests {
             x_amz_target: None,
             host: None,
             path: "/",
+            query: None,
             body: b"",
         };
         let d = resolve(&reg, &input).unwrap();
@@ -780,6 +819,7 @@ mod tests {
             x_amz_target: None,
             host: None,
             path: "/",
+            query: None,
             body: b"",
         };
         let d = resolve(&reg, &input).unwrap();
@@ -802,6 +842,7 @@ mod tests {
             x_amz_target: None,
             host: Some("abc123.execute-api.us-east-1.amazonaws.com"),
             path: "/prod/items",
+            query: None,
             body: b"",
         };
         let d = resolve(&reg, &input).unwrap();
@@ -823,7 +864,30 @@ mod tests {
             x_amz_target: None,
             host: None,
             path: "/",
+            query: None,
             body: b"Action=Publish&TopicArn=arn:aws:sns:us-east-1:000000000000:t",
+        };
+        let d = resolve(&reg, &input).unwrap();
+        assert_eq!(d.service_name, ServiceName::new("sns"));
+        assert_eq!(d.resolution_source, ResolutionSource::ActionField);
+    }
+
+    #[test]
+    fn query_action_routes_unsigned_get_links() {
+        let reg = ServiceRegistry::new();
+        let mut meta = ServiceMetadata::new(AwsProtocol::Query, None);
+        meta.known_actions = vec!["ConfirmSubscription".to_string()];
+        reg.register_proxied(ServiceName::new("sns"), meta);
+        let input = RouteInput {
+            authorization: None,
+            x_amz_credential: None,
+            x_amz_target: None,
+            host: None,
+            path: "/",
+            query: Some(
+                "Action=ConfirmSubscription&TopicArn=arn:aws:sns:us-east-1:000000000000:t&Token=x",
+            ),
+            body: b"",
         };
         let d = resolve(&reg, &input).unwrap();
         assert_eq!(d.service_name, ServiceName::new("sns"));
@@ -846,6 +910,7 @@ mod tests {
             x_amz_target: None,
             host: None,
             path: "/",
+            query: None,
             body: b"",
         };
         assert_eq!(resolve(&reg, &input), Err(Unresolved));
@@ -864,6 +929,7 @@ mod tests {
             x_amz_target: None,
             host: Some("localhost:4566"),
             path: "/v2/email/outbound-emails",
+            query: None,
             body: b"{}",
         };
         let decision = resolve(&registry, &input).unwrap();

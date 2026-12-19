@@ -10,8 +10,8 @@ use locallycloud_core::integration::authorization::AuthorizationRequest;
 use locallycloud_core::integration::identity::CallerIdentity;
 use locallycloud_core::integration::kms::{
     KmsAuthorizeCachedKeyRequest, KmsCallContext, KmsDataKeyAction, KmsDecryptRequest,
-    KmsGenerateDataKeyRequest, KmsInternalError, KmsServiceKey, KmsValidateKeyRequest,
-    SensitiveBytes,
+    KmsGenerateDataKeyRequest, KmsInternalError, KmsReplicationGrantRequest, KmsServiceKey,
+    KmsValidateKeyRequest, SensitiveBytes,
 };
 use locallycloud_core::integration::{InternalDispatcher, RequestIdentity};
 use locallycloud_state::StateCipher;
@@ -200,7 +200,7 @@ impl TableKeys {
         self.call_context(
             scope,
             &wrapped.key_arn,
-            KmsDataKeyAction::Decrypt,
+            KmsDataKeyAction::Decrypt.as_str(),
             request_id,
             identity,
             delegated,
@@ -223,6 +223,9 @@ impl TableKeys {
             region: scope.region.clone(),
             request_id: request_id.into(),
             caller_arn: self.caller(scope, &identity, &delegated)?,
+            grant_principal_id: None,
+            replication_grant_id: None,
+            source: None,
             iam_policy_allowed: false,
             iam_policy_denied: false,
         };
@@ -239,7 +242,7 @@ impl TableKeys {
         let call = self.call_context(
             scope,
             &resolved.key_arn,
-            KmsDataKeyAction::Generate,
+            KmsDataKeyAction::Generate.as_str(),
             request_id,
             identity,
             delegated,
@@ -251,7 +254,7 @@ impl TableKeys {
         &self,
         scope: &TableKeyScope,
         key_arn: &str,
-        action: KmsDataKeyAction,
+        action: &str,
         request_id: &str,
         identity: RequestIdentity,
         delegated: Option<CallerIdentity>,
@@ -287,11 +290,20 @@ impl TableKeys {
         if let Some(caller) = &caller {
             context.insert("aws:principalarn".into(), vec![caller.clone()]);
         }
+        let grant_principal_id = if action == KmsDataKeyAction::Decrypt.as_str() {
+            self.dispatcher
+                .kms_grant_principal_id(&identity, delegated.as_ref())
+        } else {
+            None
+        };
+        if action == "kms:CreateGrant" {
+            context.insert("kms:grantisforawsresource".into(), vec!["true".into()]);
+        }
         let authorization = AuthorizationRequest {
             request_identity: identity,
             delegated_identity: delegated,
             source_service: "dynamodb".into(),
-            action: action.as_str().into(),
+            action: action.into(),
             resource: key_arn.into(),
             context,
         };
@@ -305,9 +317,68 @@ impl TableKeys {
             region: scope.region.clone(),
             request_id: request_id.into(),
             caller_arn: caller,
+            grant_principal_id,
+            replication_grant_id: None,
+            source: None,
             iam_policy_allowed: self.dispatcher.identity_policy_allows(authorization),
             iam_policy_denied: denied,
         })
+    }
+
+    pub(crate) async fn create_replication_grant(
+        &self,
+        scope: &TableKeyScope,
+        key_arn: &str,
+        request_id: &str,
+        identity: RequestIdentity,
+        delegated: Option<CallerIdentity>,
+    ) -> Result<String, KmsInternalError> {
+        let call = self.call_context(
+            scope,
+            key_arn,
+            "kms:CreateGrant",
+            request_id,
+            identity,
+            delegated,
+        )?;
+        self.dispatcher
+            .kms_create_replication_grant_bounded(
+                KmsReplicationGrantRequest {
+                    call,
+                    key_id: key_arn.into(),
+                    table_name: scope.table.clone(),
+                    storage_id: scope.storage_id,
+                },
+                self.timeout,
+            )
+            .await
+    }
+
+    pub(crate) fn replication_context(
+        &self,
+        scope: &TableKeyScope,
+        key_arn: &str,
+        grant_id: &str,
+    ) -> Result<KmsCallContext, KmsInternalError> {
+        let role_arn =
+            locallycloud_core::integration::dynamodb::replication_role_arn(scope.account());
+        let mut call = self.call_context(
+            scope,
+            key_arn,
+            KmsDataKeyAction::Decrypt.as_str(),
+            "dynamodb-replication",
+            RequestIdentity {
+                account_id: scope.account().into(),
+                access_key_id: None,
+                arn: None,
+            },
+            Some(CallerIdentity::AssumedRole {
+                role_arn,
+                session_name: "DynamoDBReplication".into(),
+            }),
+        )?;
+        call.replication_grant_id = Some(grant_id.into());
+        Ok(call)
     }
 
     fn caller(

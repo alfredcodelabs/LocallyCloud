@@ -1,7 +1,10 @@
-//! Amazon ARC routing controls. Configuration and cluster calls share one in-memory state.
+//! Amazon ARC routing controls. Configuration and cluster calls share one resource store.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+mod persistence;
+use persistence::Entry;
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -14,6 +17,13 @@ use uuid::Uuid;
 
 const CONFIG: &str = "route53-recovery-control-config";
 const CLUSTER: &str = "route53-recovery-cluster";
+const CLUSTER_TARGET_PREFIX: &str = "ToggleCustomerAPI";
+const MAX_RESOURCE_NAME_BYTES: usize = 64;
+const MAX_ROUTING_CONTROL_UPDATES: usize = 10;
+const MIN_ASSERTED_CONTROLS: usize = 2;
+const SUPPORTED_ASSERTION_THRESHOLD: u64 = 1;
+// Local request safeguard, separate from ARC resource quotas.
+const MAX_REQUEST_BYTES: usize = 128 * 1024;
 const REGIONS: [&str; 5] = [
     "us-east-1",
     "us-west-2",
@@ -30,6 +40,7 @@ struct State {
     rules: BTreeMap<String, Rule>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Cluster {
     account: String,
     name: String,
@@ -37,6 +48,7 @@ struct Cluster {
     default_panel: String,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Panel {
     account: String,
     cluster: String,
@@ -45,6 +57,7 @@ struct Panel {
     is_default: bool,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Control {
     account: String,
     panel: String,
@@ -53,6 +66,7 @@ struct Control {
     on: bool,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Rule {
     account: String,
     panel: String,
@@ -65,6 +79,8 @@ struct Rule {
 #[derive(Default)]
 pub struct ArcService {
     state: Mutex<State>,
+    commit_gate: Mutex<()>,
+    database: Option<Arc<locallycloud_state::StateDb>>,
 }
 
 impl ArcService {
@@ -78,8 +94,7 @@ impl ArcService {
             .split(':')
             .nth(4)
             .ok_or("Invalid routing control ARN")?;
-        let mut state = self.state.lock().map_err(|_| "ARC state is unavailable")?;
-        update(&mut state, account, &[(routing_control_arn.to_owned(), on)])
+        self.apply_updates(account, &[(routing_control_arn.to_owned(), on)])
             .map_err(|error| error.message)
     }
 
@@ -93,11 +108,52 @@ impl ArcService {
             .map(|c| c.on)
     }
 
+    fn publish<'a>(
+        &'a self,
+        state: MutexGuard<'a, State>,
+        entries: Vec<Entry>,
+    ) -> Result<MutexGuard<'a, State>, Error> {
+        drop(state);
+        if let Some(database) = &self.database {
+            persistence::save(database, &entries)?;
+        }
+        let mut state = self.state.lock().map_err(|_| Error::internal())?;
+        for entry in entries {
+            entry.publish(&mut state);
+        }
+        Ok(state)
+    }
+
+    fn apply_updates(&self, account: &str, updates: &[(String, bool)]) -> Result<(), Error> {
+        let _commit = self.commit_gate.lock().map_err(|_| Error::internal())?;
+        let state = self.state.lock().map_err(|_| Error::internal())?;
+        validate_update(&state, account, updates)?;
+        let entries = updates
+            .iter()
+            .map(|(arn, on)| {
+                let mut control = state
+                    .controls
+                    .get(arn)
+                    .ok_or_else(Error::not_found)?
+                    .clone();
+                control.on = *on;
+                Ok(Entry::Control(control))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        drop(self.publish(state, entries)?);
+        Ok(())
+    }
+
     fn handle_config(&self, request: ServiceRequest) -> Result<Value, Error> {
         let path = request.uri.path();
         let method = &request.method;
         let body = parse_body(&request)?;
-        let mut state = self.state.lock().map_err(|_| Error::internal())?;
+        let _commit = if *method == Method::GET {
+            None
+        } else {
+            Some(self.commit_gate.lock().map_err(|_| Error::internal())?)
+        };
+        let state = self.state.lock().map_err(|_| Error::internal())?;
         let account = request.account_id.as_str();
         match (method, path) {
             (&Method::POST, "/cluster") => {
@@ -116,25 +172,23 @@ impl ArcService {
                     "arn:aws:route53-recovery-control::{account}:controlpanel/{}",
                     Uuid::new_v4().simple()
                 );
-                state.panels.insert(
-                    panel.clone(),
-                    Panel {
-                        account: account.into(),
-                        cluster: arn.clone(),
-                        name: "DefaultControlPanel".into(),
-                        arn: panel.clone(),
-                        is_default: true,
-                    },
-                );
-                state.clusters.insert(
-                    arn.clone(),
-                    Cluster {
-                        account: account.into(),
-                        name: name.into(),
-                        arn: arn.clone(),
-                        default_panel: panel,
-                    },
-                );
+                let panel_resource = Panel {
+                    account: account.into(),
+                    cluster: arn.clone(),
+                    name: "DefaultControlPanel".into(),
+                    arn: panel.clone(),
+                    is_default: true,
+                };
+                let cluster = Cluster {
+                    account: account.into(),
+                    name: name.into(),
+                    arn: arn.clone(),
+                    default_panel: panel,
+                };
+                let state = self.publish(
+                    state,
+                    vec![Entry::Panel(panel_resource), Entry::Cluster(cluster)],
+                )?;
                 Ok(json!({"Cluster": cluster_json(state.clusters.get(&arn).unwrap())}))
             }
             (&Method::GET, "/cluster") => Ok(
@@ -162,16 +216,14 @@ impl ArcService {
                     "arn:aws:route53-recovery-control::{account}:controlpanel/{}",
                     Uuid::new_v4().simple()
                 );
-                state.panels.insert(
-                    arn.clone(),
-                    Panel {
-                        account: account.into(),
-                        cluster: cluster.into(),
-                        name: name.into(),
-                        arn: arn.clone(),
-                        is_default: false,
-                    },
-                );
+                let resource = Panel {
+                    account: account.into(),
+                    cluster: cluster.into(),
+                    name: name.into(),
+                    arn: arn.clone(),
+                    is_default: false,
+                };
+                let state = self.publish(state, vec![Entry::Panel(resource)])?;
                 Ok(json!({"ControlPanel": panel_json(state.panels.get(&arn).unwrap(), &state)}))
             }
             (&Method::POST, "/routingcontrol") => {
@@ -204,16 +256,14 @@ impl ArcService {
                     return Err(Error::conflict("Routing control name already exists"));
                 }
                 let arn = format!("{panel}/routingcontrol/{}", Uuid::new_v4().simple());
-                state.controls.insert(
-                    arn.clone(),
-                    Control {
-                        account: account.into(),
-                        panel: panel.into(),
-                        name: name.into(),
-                        arn: arn.clone(),
-                        on: false,
-                    },
-                );
+                let resource = Control {
+                    account: account.into(),
+                    panel: panel.into(),
+                    name: name.into(),
+                    arn: arn.clone(),
+                    on: false,
+                };
+                let state = self.publish(state, vec![Entry::Control(resource)])?;
                 Ok(json!({"RoutingControl": control_json(state.controls.get(&arn).unwrap())}))
             }
             (&Method::POST, "/safetyrule") => {
@@ -233,14 +283,15 @@ impl ArcService {
                     .get("RuleConfig")
                     .ok_or_else(|| Error::invalid("RuleConfig is required"))?;
                 if config.get("Type").and_then(Value::as_str) != Some("ATLEAST")
-                    || config.get("Threshold").and_then(Value::as_u64) != Some(1)
+                    || config.get("Threshold").and_then(Value::as_u64)
+                        != Some(SUPPORTED_ASSERTION_THRESHOLD)
                     || config
                         .get("Inverted")
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                 {
                     return Err(Error::invalid(
-                        "Only ATLEAST 1 assertion rules are supported",
+                        format!("Only ATLEAST {SUPPORTED_ASSERTION_THRESHOLD} assertion rules are supported"),
                     ));
                 }
                 let asserted = rule
@@ -254,7 +305,7 @@ impl ArcService {
                             .ok_or_else(|| Error::invalid("Invalid asserted control"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                if asserted.len() < 2
+                if asserted.len() < MIN_ASSERTED_CONTROLS
                     || asserted.iter().collect::<BTreeSet<_>>().len() != asserted.len()
                     || asserted.iter().any(|arn| {
                         !state
@@ -275,16 +326,14 @@ impl ArcService {
                     return Err(Error::conflict("Safety rule name already exists"));
                 }
                 let arn = format!("{panel}/safetyrule/{}", Uuid::new_v4().simple());
-                state.rules.insert(
-                    arn.clone(),
-                    Rule {
-                        account: account.into(),
-                        panel: panel.into(),
-                        name: name.into(),
-                        arn: arn.clone(),
-                        asserted,
-                    },
-                );
+                let resource = Rule {
+                    account: account.into(),
+                    panel: panel.into(),
+                    name: name.into(),
+                    arn: arn.clone(),
+                    asserted,
+                };
+                let state = self.publish(state, vec![Entry::Rule(resource)])?;
                 Ok(json!({"AssertionRule": rule_json(state.rules.get(&arn).unwrap())}))
             }
             _ => {
@@ -327,14 +376,18 @@ impl ArcService {
             .headers
             .get("x-amz-target")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("ToggleCustomerAPI."))
+            .and_then(|target| {
+                target
+                    .strip_prefix(CLUSTER_TARGET_PREFIX)?
+                    .strip_prefix('.')
+            })
             .ok_or_else(|| Error::invalid("Invalid X-Amz-Target"))?;
         let body = parse_body(&request)?;
-        let mut state = self.state.lock().map_err(|_| Error::internal())?;
         let account = request.account_id.as_str();
         match target {
             "GetRoutingControlState" => {
                 let arn = required(&body, "RoutingControlArn")?;
+                let state = self.state.lock().map_err(|_| Error::internal())?;
                 let control = state
                     .controls
                     .get(arn)
@@ -347,7 +400,7 @@ impl ArcService {
             "UpdateRoutingControlState" => {
                 let arn = required(&body, "RoutingControlArn")?;
                 let on = parse_state(required(&body, "RoutingControlState")?)?;
-                update(&mut state, account, &[(arn.to_owned(), on)])?;
+                self.apply_updates(account, &[(arn.to_owned(), on)])?;
                 Ok(json!({}))
             }
             "UpdateRoutingControlStates" => {
@@ -357,8 +410,10 @@ impl ArcService {
                     .ok_or_else(|| {
                         Error::invalid("UpdateRoutingControlStateEntries is required")
                     })?;
-                if entries.is_empty() || entries.len() > 10 {
-                    return Err(Error::invalid("Expected 1 to 10 routing control updates"));
+                if entries.is_empty() || entries.len() > MAX_ROUTING_CONTROL_UPDATES {
+                    return Err(Error::invalid(format!(
+                        "Expected 1 to {MAX_ROUTING_CONTROL_UPDATES} routing control updates"
+                    )));
                 }
                 let updates = entries
                     .iter()
@@ -369,7 +424,7 @@ impl ArcService {
                         ))
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
-                update(&mut state, account, &updates)?;
+                self.apply_updates(account, &updates)?;
                 Ok(json!({}))
             }
             _ => Err(Error::invalid("Unsupported ARC cluster operation")),
@@ -377,7 +432,7 @@ impl ArcService {
     }
 }
 
-fn update(state: &mut State, account: &str, updates: &[(String, bool)]) -> Result<(), Error> {
+fn validate_update(state: &State, account: &str, updates: &[(String, bool)]) -> Result<(), Error> {
     let mut seen = BTreeSet::new();
     for (arn, _) in updates {
         if !seen.insert(arn) {
@@ -406,9 +461,6 @@ fn update(state: &mut State, account: &str, updates: &[(String, bool)]) -> Resul
             ));
         }
     }
-    for (arn, on) in updates {
-        state.controls.get_mut(arn).unwrap().on = *on;
-    }
     Ok(())
 }
 
@@ -428,7 +480,7 @@ fn parse_state(value: &str) -> Result<bool, Error> {
 }
 
 fn parse_body(request: &ServiceRequest) -> Result<Value, Error> {
-    if request.body.len() > 128 * 1024 {
+    if request.body.len() > MAX_REQUEST_BYTES {
         return Err(Error::invalid("Request body is too large"));
     }
     if request.body.is_empty() {
@@ -452,7 +504,10 @@ fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
 }
 
 fn valid_name(name: &str) -> Result<(), Error> {
-    if name.len() > 64 || !name.is_ascii() || name.chars().any(char::is_whitespace) {
+    if name.len() > MAX_RESOURCE_NAME_BYTES
+        || !name.is_ascii()
+        || name.chars().any(char::is_whitespace)
+    {
         return Err(Error::invalid("Invalid resource name"));
     }
     Ok(())
@@ -471,7 +526,7 @@ fn control_json(c: &Control) -> Value {
 }
 
 fn rule_json(r: &Rule) -> Value {
-    json!({"SafetyRuleArn": r.arn, "ControlPanelArn": r.panel, "Name": r.name, "Status": "DEPLOYED", "Owner": r.account, "AssertedControls": r.asserted, "RuleConfig": {"Type": "ATLEAST", "Threshold": 1, "Inverted": false}, "WaitPeriodMs": 0})
+    json!({"SafetyRuleArn": r.arn, "ControlPanelArn": r.panel, "Name": r.name, "Status": "DEPLOYED", "Owner": r.account, "AssertedControls": r.asserted, "RuleConfig": {"Type": "ATLEAST", "Threshold": SUPPORTED_ASSERTION_THRESHOLD, "Inverted": false}, "WaitPeriodMs": 0})
 }
 
 #[derive(Debug)]
@@ -540,20 +595,61 @@ struct Handler {
 }
 #[async_trait]
 impl NativeHandler for Handler {
+    async fn has_global_resources(&self, account: &str) -> Result<bool, &'static str> {
+        let state = self
+            .service
+            .state
+            .lock()
+            .map_err(|_| "ARC inventory unavailable")?;
+        Ok(state
+            .clusters
+            .values()
+            .any(|value| value.account == account)
+            || state.panels.values().any(|value| value.account == account)
+            || state
+                .controls
+                .values()
+                .any(|value| value.account == account)
+            || state.rules.values().any(|value| value.account == account))
+    }
+
     async fn handle(&self, request: ServiceRequest) -> Response {
-        response(
-            if self.config {
-                self.service.handle_config(request)
+        let service = self.service.clone();
+        let config = self.config;
+        let result = tokio::task::spawn_blocking(move || {
+            if config {
+                service.handle_config(request)
             } else {
-                self.service.handle_cluster(request)
-            },
-            self.config,
-        )
+                service.handle_cluster(request)
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(Error::internal()));
+        response(result, config)
     }
 }
 
 pub fn register(registry: &Arc<ServiceRegistry>) -> Arc<ArcService> {
     let service = ArcService::new();
+    register_service(registry, service)
+}
+
+pub fn register_with_state(
+    registry: &Arc<ServiceRegistry>,
+    database: Arc<locallycloud_state::StateDb>,
+) -> Result<Arc<ArcService>, String> {
+    let state = persistence::restore(&database)?;
+    Ok(register_service(
+        registry,
+        Arc::new(ArcService {
+            state: Mutex::new(state),
+            database: Some(database),
+            commit_gate: Mutex::new(()),
+        }),
+    ))
+}
+
+fn register_service(registry: &Arc<ServiceRegistry>, service: Arc<ArcService>) -> Arc<ArcService> {
     registry.register_native(
         ServiceName::new(CONFIG),
         ServiceMetadata::new(AwsProtocol::RestJson, None),
@@ -564,7 +660,7 @@ pub fn register(registry: &Arc<ServiceRegistry>) -> Arc<ArcService> {
     );
     registry.register_native(
         ServiceName::new(CLUSTER),
-        ServiceMetadata::new(AwsProtocol::Json10, Some("ToggleCustomerAPI")),
+        ServiceMetadata::new(AwsProtocol::Json10, Some(CLUSTER_TARGET_PREFIX)),
         Arc::new(Handler {
             service: service.clone(),
             config: false,
@@ -598,6 +694,172 @@ mod tests {
             account_id: account.into(),
             request_id: "test".into(),
         }
+    }
+
+    fn durable_fixture() -> (
+        std::path::PathBuf,
+        Arc<locallycloud_state::StateDb>,
+        Arc<ArcService>,
+    ) {
+        let root = std::env::temp_dir().join(format!("lc-arc-durable-{}", Uuid::new_v4()));
+        let database =
+            Arc::new(locallycloud_state::StateDb::open(root.join("state.sqlite3")).unwrap());
+        let registry = Arc::new(ServiceRegistry::new());
+        let service = register_with_state(&registry, database.clone()).unwrap();
+        (root, database, service)
+    }
+
+    fn durable_control(service: &ArcService) -> String {
+        let cluster = service
+            .handle_config(req(
+                "111111111111",
+                Method::POST,
+                "/cluster",
+                json!({"ClusterName":"durable"}),
+                None,
+            ))
+            .unwrap()["Cluster"]["ClusterArn"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        service
+            .handle_config(req(
+                "111111111111",
+                Method::POST,
+                "/routingcontrol",
+                json!({"ClusterArn":cluster,"RoutingControlName":"primary"}),
+                None,
+            ))
+            .unwrap()["RoutingControl"]["RoutingControlArn"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn durable_updates_restore_and_failed_commits_do_not_publish() {
+        let (root, database, service) = durable_fixture();
+        let arn = durable_control(&service);
+        service.set_state(&arn, true).unwrap();
+        let (cluster, panel) = {
+            let state = service.state.lock().unwrap();
+            let panel = state.controls[&arn].panel.clone();
+            (state.panels[&panel].cluster.clone(), panel)
+        };
+        let second = service.handle_config(req("111111111111", Method::POST, "/routingcontrol", json!({"ClusterArn":cluster,"ControlPanelArn":panel,"RoutingControlName":"secondary"}), None)).unwrap()["RoutingControl"]["RoutingControlArn"].as_str().unwrap().to_owned();
+        service.handle_config(req("111111111111", Method::POST, "/safetyrule", json!({"AssertionRule":{"ControlPanelArn":panel,"Name":"durable-one-on","AssertedControls":[arn,second],"RuleConfig":{"Type":"ATLEAST","Threshold":1}}}), None)).unwrap();
+        let restored =
+            register_with_state(&Arc::new(ServiceRegistry::new()), database.clone()).unwrap();
+        assert_eq!(restored.is_on(&arn), Some(true));
+        assert!(restored
+            .set_state(&arn, false)
+            .unwrap_err()
+            .contains("Safety assertion"));
+        restored
+            .apply_updates(
+                "111111111111",
+                &[(arn.clone(), false), (second.clone(), true)],
+            )
+            .unwrap();
+        restored
+            .apply_updates(
+                "111111111111",
+                &[(arn.clone(), true), (second.clone(), false)],
+            )
+            .unwrap();
+        database.connection().unwrap().execute_batch("CREATE TRIGGER reject_arc BEFORE UPDATE ON arc_resources BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
+        assert!(restored
+            .apply_updates(
+                "111111111111",
+                &[(arn.clone(), false), (second.clone(), true)]
+            )
+            .is_err());
+        assert_eq!(restored.is_on(&arn), Some(true));
+        assert!(restored
+            .apply_updates("222222222222", &[(arn.clone(), false)])
+            .is_err());
+        let again =
+            register_with_state(&Arc::new(ServiceRegistry::new()), database.clone()).unwrap();
+        assert_eq!(again.is_on(&arn), Some(true));
+        assert_eq!(again.is_on(&second), Some(false));
+        assert!(again
+            .set_state(&arn, false)
+            .unwrap_err()
+            .contains("Safety assertion"));
+        drop(again);
+        drop(restored);
+        drop(service);
+        drop(database);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cluster_and_default_panel_commit_atomically_and_retry_after_failure() {
+        let (root, database, service) = durable_fixture();
+        database.connection().unwrap().execute_batch("CREATE TRIGGER reject_cluster BEFORE INSERT ON arc_resources WHEN NEW.arn LIKE '%:cluster/%' BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
+        assert!(service
+            .handle_config(req(
+                "111111111111",
+                Method::POST,
+                "/cluster",
+                json!({"ClusterName":"durable"}),
+                None
+            ))
+            .is_err());
+        assert!(service.state.lock().unwrap().panels.is_empty());
+        assert!(service.state.lock().unwrap().clusters.is_empty());
+        let count: i64 = database
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM arc_resources", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        database
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_cluster")
+            .unwrap();
+        durable_control(&service);
+        drop(service);
+        drop(database);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn health_reads_progress_while_a_durable_writer_waits_on_sqlite() {
+        let (root, database, service) = durable_fixture();
+        let arn = durable_control(&service);
+        let blocker = database.connection().unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let writing = service.clone();
+        let key = arn.clone();
+        let writer = std::thread::spawn(move || writing.set_state(&key, true));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while service.commit_gate.try_lock().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer did not enter mutation gate"
+            );
+            std::thread::yield_now();
+        }
+        let reading = service.clone();
+        let key = arn.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || sender.send(reading.is_on(&key)).unwrap());
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            Some(false)
+        );
+        reader.join().unwrap();
+        blocker.execute_batch("ROLLBACK").unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(service.is_on(&arn), Some(true));
+        drop(blocker);
+        drop(service);
+        drop(database);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

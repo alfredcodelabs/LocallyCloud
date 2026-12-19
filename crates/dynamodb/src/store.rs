@@ -108,8 +108,30 @@ pub struct StreamRecord {
     pub view_type: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReplicaIdentity {
+    pub account: String,
+    pub region: String,
+    pub name: String,
+}
+
+impl ReplicaIdentity {
+    pub fn arn(&self) -> String {
+        format!(
+            "arn:aws:dynamodb:{}:{}:table/{}",
+            self.region, self.account, self.name
+        )
+    }
+}
+
+fn protection_default() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableDefinition {
+    #[serde(default)]
+    pub deletion_protection_enabled: bool,
     #[serde(default)]
     pub sse_type: Option<String>,
     pub name: String,
@@ -125,7 +147,19 @@ pub struct TableDefinition {
     pub stream_spec: Option<StreamSpecification>,
     pub creation_date: String,
     pub status: String,        // ACTIVE
-    pub replicas: Vec<String>, // MREC regions, including this region
+    pub replicas: Vec<String>, // Legacy same-account MREC regions, including this region.
+    #[serde(default)]
+    pub replica_members: Vec<ReplicaIdentity>,
+    #[serde(default)]
+    pub replication_unauthorized: Vec<String>,
+    #[serde(default)]
+    pub settings_replication_mode: Option<String>,
+    #[serde(default)]
+    pub global_table_source_arn: Option<String>,
+    #[serde(default = "protection_default")]
+    pub disassociation_protection_enabled: bool,
+    #[serde(default)]
+    pub last_replica_source_time: f64,
 }
 
 impl TableDefinition {
@@ -218,6 +252,11 @@ pub struct ExportJob {
     pub s3_bucket: Option<String>,
 }
 
+/// Local payload safeguards for the multi-account replication outbox, not AWS quotas.
+pub(crate) const MAX_MULTI_ACCOUNT_PENDING_RECORDS: usize = 4096;
+pub(crate) const MAX_MULTI_ACCOUNT_PENDING_BYTES: usize = 16 * 1024 * 1024;
+const MAINTENANCE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Longest sleep before re-checking a far TTL deadline; also bounds `Instant` arithmetic.
 const TTL_MAX_SLEEP: Duration = Duration::from_secs(3600);
 /// AWS idempotency window of a transaction `ClientRequestToken` (10 minutes).
@@ -250,6 +289,8 @@ fn ttl_instant(deadline_secs: f64) -> tokio::time::Instant {
 
 /// Live table state behind a per-table lock.
 pub struct TableData {
+    pub(crate) cmk: Option<crate::native_encryption::NativeKey>,
+    pub(crate) data_cipher: Option<Arc<StateCipher>>,
     pub def: TableDefinition,
     pub(crate) write_window: crate::capacity::WriteWindow,
     persist_id: String,
@@ -259,6 +300,8 @@ pub struct TableData {
     #[cfg(test)]
     pub(crate) query_entries_visited: std::sync::atomic::AtomicUsize,
     pub tags: BTreeMap<String, String>,
+    pub resource_policy: Option<String>,
+    pub policy_revision: Option<String>,
     pub ttl_attribute: Option<String>,
     pub pitr_enabled: bool,
     /// Ordered change records when a stream is enabled (oldest first).
@@ -273,11 +316,16 @@ pub struct TableData {
     pub exports: Vec<ExportJob>,
     pub replica_versions: BTreeMap<StoredKey, (u128, String)>,
     pub replica_pending: Vec<(StoredKey, Option<Item>, (u128, String))>,
+    pub(crate) sealed_replica_pending: Option<String>,
     pub dirty_keys: std::collections::BTreeSet<StoredKey>,
-    stream_persisted: usize,
+    pub(crate) stream_persisted: usize,
 }
 
 impl TableData {
+    pub(crate) fn has_replica_pending(&self) -> bool {
+        self.sealed_replica_pending.is_some() || !self.replica_pending.is_empty()
+    }
+
     /// Create table state with empty items/streams.
     pub fn new(
         def: TableDefinition,
@@ -286,6 +334,8 @@ impl TableData {
         pitr_enabled: bool,
     ) -> Self {
         TableData {
+            cmk: None,
+            data_cipher: None,
             def,
             persist_id: uuid::Uuid::new_v4().to_string(),
             persisted: false,
@@ -293,6 +343,8 @@ impl TableData {
             #[cfg(test)]
             query_entries_visited: Default::default(),
             tags,
+            resource_policy: None,
+            policy_revision: None,
             ttl_attribute,
             pitr_enabled,
             stream_records: Vec::new(),
@@ -302,6 +354,7 @@ impl TableData {
             exports: Vec::new(),
             replica_versions: BTreeMap::new(),
             replica_pending: Vec::new(),
+            sealed_replica_pending: None,
             dirty_keys: std::collections::BTreeSet::new(),
             stream_persisted: 0,
             write_window: Default::default(),
@@ -360,10 +413,69 @@ impl TableData {
         self.emit_change(old, new, false);
     }
 
+    /// Admit the complete post-write outbox before item, stream or capacity effects.
+    pub(crate) fn validate_replica_changes<'a>(
+        &'a self,
+        changes: impl IntoIterator<Item = (&'a StoredKey, Option<&'a Item>)>,
+    ) -> Result<(), DdbError> {
+        if self.def.replica_members.is_empty()
+            && (self.cmk.is_none() || self.def.replicas.is_empty())
+        {
+            return Ok(());
+        }
+        let scalar_size = |value: &KeyScalar| match value {
+            KeyScalar::S(value) | KeyScalar::N(value) => value.len(),
+            KeyScalar::B(value) => value.len(),
+        };
+        let record_bytes = |key: &StoredKey, item: Option<&Item>, origin: &str| {
+            scalar_size(&key.partition)
+                + key.sort.as_ref().map_or(0, scalar_size)
+                + item.map_or(0, crate::value::item_size)
+                + std::mem::size_of::<u128>()
+                + origin.len()
+        };
+        if self.def.replica_members.is_empty() {
+            let mut count = self.replica_pending.len();
+            let mut bytes = self
+                .replica_pending
+                .iter()
+                .map(|(key, item, (_, origin))| record_bytes(key, item.as_ref(), origin))
+                .fold(0usize, usize::saturating_add);
+            for (key, item) in changes {
+                count = count.saturating_add(1);
+                bytes = bytes.saturating_add(record_bytes(key, item, &self.def.arn));
+            }
+            if count > MAX_MULTI_ACCOUNT_PENDING_RECORDS || bytes > MAX_MULTI_ACCOUNT_PENDING_BYTES
+            {
+                return Err(DdbError::LimitExceeded(
+                    "DynamoDB encrypted replication outbox is full".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let mut pending = self
+            .replica_pending
+            .iter()
+            .map(|(key, item, (_, origin))| (key, record_bytes(key, item.as_ref(), origin)))
+            .collect::<BTreeMap<_, _>>();
+        for (key, item) in changes {
+            pending.insert(key, record_bytes(key, item, &self.def.arn));
+        }
+        if pending.len() > MAX_MULTI_ACCOUNT_PENDING_RECORDS
+            || pending
+                .values()
+                .try_fold(0_usize, |sum, bytes| sum.checked_add(*bytes))
+                .is_none_or(|bytes| bytes > MAX_MULTI_ACCOUNT_PENDING_BYTES)
+        {
+            return Err(DdbError::UnsupportedOperation(format!("Native multi-account replication outbox is limited to {MAX_MULTI_ACCOUNT_PENDING_RECORDS} pending keys and {MAX_MULTI_ACCOUNT_PENDING_BYTES} payload bytes; restore replication permissions or wait for delivery before writing")));
+        }
+        Ok(())
+    }
+
     /// A delete of an absent key still needs a tombstone for concurrent MREC writes.
     pub fn record_replica_change(&mut self, key: StoredKey, item: Option<Item>) {
         self.dirty_keys.insert(key.clone());
-        if self.def.replicas.is_empty() {
+        if self.def.replicas.is_empty() && self.def.replica_members.is_empty() {
             return;
         }
         let region = self
@@ -378,8 +490,17 @@ impl TableData {
             .map(|time| time.as_nanos())
             .unwrap_or_default();
         let previous = self.replica_versions.get(&key).map(|v| v.0).unwrap_or(0);
-        let version = (now.max(previous + 1), region);
+        let origin = if self.def.replica_members.is_empty() {
+            region
+        } else {
+            self.def.arn.clone()
+        };
+        let version = (now.max(previous.saturating_add(1)), origin);
         self.replica_versions.insert(key.clone(), version.clone());
+        if !self.def.replica_members.is_empty() {
+            self.replica_pending
+                .retain(|(pending, _, _)| pending != &key);
+        }
         self.replica_pending.push((key, item, version));
     }
 
@@ -476,7 +597,7 @@ pub struct TxnOutcome {
 
 /// Table access registers persistence candidates at the mutation boundary.
 pub struct StoredTable {
-    data: Arc<RwLock<TableData>>,
+    pub(crate) data: Arc<RwLock<TableData>>,
     key: ScopedKey,
     pending: Arc<DashSet<ScopedKey>>,
 }
@@ -492,6 +613,23 @@ impl StoredTable {
 
     pub async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, TableData> {
         self.data.read().await
+    }
+
+    pub(crate) fn try_read(&self) -> Result<tokio::sync::RwLockReadGuard<'_, TableData>, DdbError> {
+        self.data
+            .try_read()
+            .map_err(|_| DdbError::ResourceInUse("Table is busy; retry the operation".into()))
+    }
+
+    pub(crate) fn try_write(
+        &self,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, TableData>, DdbError> {
+        let guard = self
+            .data
+            .try_write()
+            .map_err(|_| DdbError::ResourceInUse("Table is busy; retry the operation".into()))?;
+        self.pending.insert(self.key.clone());
+        Ok(guard)
     }
 
     pub async fn write(&self) -> tokio::sync::RwLockWriteGuard<'_, TableData> {
@@ -510,6 +648,7 @@ impl StoredTable {
 /// Region/account-scoped table store.
 #[derive(Default)]
 pub struct TableStore {
+    pub(crate) kms_config: crate::DynamoDbConfig,
     tables: DashMap<ScopedKey, Arc<StoredTable>>,
     pending_tables: Arc<DashSet<ScopedKey>>,
     maintenance_tables: DashSet<ScopedKey>,
@@ -555,6 +694,7 @@ impl TableStore {
         config.validate().map_err(DdbError::Internal)?;
         let mut store = Self::default();
         store.capacity.enabled = config.simulate_write_limits;
+        store.kms_config = config;
         Ok(store)
     }
 
@@ -656,6 +796,19 @@ impl TableStore {
                 )?;
                 let saved: PersistedTable =
                     serde_json::from_str(&metadata).map_err(persist_error)?;
+                if (saved.cmk.is_some() && !saved.replica_pending.is_empty())
+                    || (saved.cmk.is_none() && saved.sealed_replica_pending.is_some())
+                    || saved.cmk.as_ref().is_some_and(|key| {
+                        key.scope.account() != account
+                            || key.scope.region() != region
+                            || key.scope.table_name() != name
+                            || saved.def.sse_type.as_deref() != Some("KMS")
+                    })
+                {
+                    return Err(DdbError::Internal(
+                        "Encrypted table identity is invalid".into(),
+                    ));
+                }
                 let key = (account, region, name);
                 store.tables.insert(
                     key.clone(),
@@ -683,6 +836,12 @@ impl TableStore {
             .map_err(persist_error)?;
         for row in rows {
             let (account, region, name, key, item) = row.map_err(persist_error)?;
+            if store
+                .get(&account, &region, &name)
+                .is_some_and(|table| table.data.try_read().is_ok_and(|data| data.cmk.is_some()))
+            {
+                continue;
+            }
             let item = crate::recovery::decode_item(
                 store.cipher.as_deref(),
                 &[&account, &region, &name],
@@ -715,26 +874,25 @@ impl TableStore {
                 .map_err(persist_error)?;
             for row in rows {
                 let (account, region, name, record, sequence) = row.map_err(persist_error)?;
-                let record = crate::recovery::decode(
+                let Some(table) = store.get(&account, &region, &name) else {
+                    continue;
+                };
+                let mut guard = table
+                    .data
+                    .try_write()
+                    .expect("newly loaded table has no readers");
+                if guard.cmk.is_some() {
+                    // The same KMS authorization that opens table items opens the stream.
+                    continue;
+                }
+                let record = crate::recovery::decode_stream(
                     store.cipher.as_deref(),
-                    &[
-                        "dynamodb-stream",
-                        &account,
-                        &region,
-                        &name,
-                        &sequence.to_string(),
-                    ],
+                    &[&account, &region, &name],
+                    sequence,
                     &record,
                 )?;
-                let record = serde_json::from_str(&record).map_err(persist_error)?;
-                if let Some(table) = store.get(&account, &region, &name) {
-                    let mut guard = table
-                        .data
-                        .try_write()
-                        .expect("newly loaded table has no readers");
-                    guard.stream_records.push(record);
-                    guard.stream_persisted += 1;
-                }
+                guard.stream_records.push(record);
+                guard.stream_persisted += 1;
             }
         }
         {
@@ -900,6 +1058,16 @@ impl TableStore {
             .map_err(persist_error)?;
         for (account, region, table) in &locked {
             let name = &table.def.name;
+            if table.cmk.is_some()
+                && table.data_cipher.is_none()
+                && (!table.dirty_keys.is_empty()
+                    || table.stream_records.len() > table.stream_persisted)
+            {
+                return Err(DdbError::Internal(
+                    "Encrypted table key is not available".into(),
+                ));
+            }
+            let data_cipher = table.data_cipher.as_deref().or(self.cipher.as_deref());
             if !table.persisted {
                 // A new incarnation must not inherit the previous table's child rows.
                 transaction
@@ -910,7 +1078,8 @@ impl TableStore {
                     .map_err(persist_error)?;
             }
             let metadata =
-                serde_json::to_string(&PersistedTable::from_data(table)).map_err(persist_error)?;
+                serde_json::to_string(&PersistedTable::from_data(table, account, region)?)
+                    .map_err(persist_error)?;
             let metadata = crate::recovery::encode(
                 self.cipher.as_deref(),
                 table.def.sse_type.is_some(),
@@ -926,23 +1095,17 @@ impl TableStore {
                 .map_err(persist_error)?;
             for record in table.stream_records.iter().skip(table.stream_persisted) {
                 let sequence: i64 = record.sequence_number.parse().map_err(persist_error)?;
-                let encoded = serde_json::to_string(record).map_err(persist_error)?;
-                let encoded = crate::recovery::encode(
-                    self.cipher.as_deref(),
+                let encoded = crate::recovery::encode_stream(
+                    data_cipher,
                     table.def.sse_type.is_some(),
-                    &[
-                        "dynamodb-stream",
-                        account,
-                        region,
-                        name,
-                        &sequence.to_string(),
-                    ],
-                    &encoded,
+                    &[account, region, name],
+                    sequence,
+                    record,
                 )?;
                 transaction.execute("INSERT INTO dynamodb_stream_records(account,region,name,sequence,record) VALUES(?1,?2,?3,?4,?5)",
                     params![account,region,name,sequence,encoded]).map_err(persist_error)?;
             }
-            crate::recovery::record(&transaction, account, region, table, self.cipher.as_deref())?;
+            crate::recovery::record(&transaction, account, region, table, data_cipher)?;
             for key in &table.dirty_keys {
                 let encoded_key = serde_json::to_string(key).map_err(persist_error)?;
                 if let Some(version) = table.replica_versions.get(key) {
@@ -953,7 +1116,7 @@ impl TableStore {
                 }
                 if let Some(item) = table.items.get(key) {
                     let encoded_item = crate::recovery::encode_item(
-                        self.cipher.as_deref(),
+                        data_cipher,
                         table.def.sse_type.is_some(),
                         &[account, region, name],
                         &encoded_key,
@@ -1112,7 +1275,7 @@ impl TableStore {
     }
 
     fn track_maintenance(&self, key: &ScopedKey, data: &TableData) {
-        if !data.replica_pending.is_empty() || !data.kinesis_pending.is_empty() {
+        if data.has_replica_pending() || !data.kinesis_pending.is_empty() {
             self.maintenance_tables.insert(key.clone());
         } else {
             self.maintenance_tables.remove(key);
@@ -1172,11 +1335,18 @@ impl TableStore {
         self.track_ttl(key, data);
     }
 
+    pub(crate) fn defer_ttl_retry(&self, key: &ScopedKey, now_secs: f64) {
+        self.ttl_deadlines.insert(
+            key.clone(),
+            now_secs + MAINTENANCE_RETRY_INTERVAL.as_secs_f64(),
+        );
+    }
+
     pub(crate) fn maintenance_deadline(
         &self,
         last_run: tokio::time::Instant,
     ) -> Option<tokio::time::Instant> {
-        let retry = last_run + Duration::from_millis(100);
+        let retry = last_run + MAINTENANCE_RETRY_INTERVAL;
         if self.has_uncommitted() {
             return Some(retry);
         }
@@ -1258,6 +1428,7 @@ mod tests {
 
     fn simple_def(name: &str) -> TableDefinition {
         TableDefinition {
+            deletion_protection_enabled: false,
             sse_type: None,
             name: name.to_string(),
             arn: format!("arn:aws:dynamodb:us-east-1:0:table/{name}"),
@@ -1278,11 +1449,28 @@ mod tests {
             creation_date: "now".into(),
             status: "ACTIVE".into(),
             replicas: vec![],
+            replica_members: vec![],
+            replication_unauthorized: vec![],
+            settings_replication_mode: None,
+            global_table_source_arn: None,
+            disassociation_protection_enabled: true,
+            last_replica_source_time: 0.0,
         }
     }
 
     fn data(def: TableDefinition) -> TableData {
         TableData::new(def, BTreeMap::new(), None, false)
+    }
+
+    #[test]
+    fn older_table_definitions_default_to_unprotected() {
+        let mut stored = serde_json::to_value(simple_def("legacy")).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("deletion_protection_enabled");
+        let definition: TableDefinition = serde_json::from_value(stored).unwrap();
+        assert!(!definition.deletion_protection_enabled);
     }
 
     #[test]
@@ -1800,10 +1988,16 @@ mod tests {
 
 #[derive(Serialize, Deserialize)]
 struct PersistedTable {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cmk: Option<crate::native_encryption::NativeKey>,
     def: TableDefinition,
     #[serde(default)]
     persist_id: String,
     tags: BTreeMap<String, String>,
+    #[serde(default)]
+    resource_policy: Option<String>,
+    #[serde(default)]
+    policy_revision: Option<String>,
     ttl_attribute: Option<String>,
     pitr_enabled: bool,
     stream_seq: u64,
@@ -1811,6 +2005,8 @@ struct PersistedTable {
     kinesis_pending: Vec<(String, StreamRecord)>,
     exports: Vec<ExportJob>,
     replica_pending: Vec<(StoredKey, Option<Item>, (u128, String))>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed_replica_pending: Option<String>,
 }
 
 impl PersistedTable {
@@ -1822,24 +2018,45 @@ impl PersistedTable {
         }
     }
 
-    fn from_data(data: &TableData) -> Self {
-        Self {
+    fn from_data(data: &TableData, account: &str, region: &str) -> Result<Self, DdbError> {
+        let (replica_pending, sealed_replica_pending) = if data.cmk.is_some() {
+            let sealed = if data.replica_pending.is_empty() {
+                data.sealed_replica_pending.clone()
+            } else {
+                Some(crate::recovery::encode(
+                    data.data_cipher.as_deref(),
+                    true,
+                    &["dynamodb-replica-outbox", account, region, &data.def.name],
+                    &serde_json::to_string(&data.replica_pending).map_err(persist_error)?,
+                )?)
+            };
+            (Vec::new(), sealed)
+        } else {
+            (data.replica_pending.clone(), None)
+        };
+        Ok(Self {
+            cmk: data.cmk.clone(),
             def: data.def.clone(),
             persist_id: data.persist_id.clone(),
             tags: data.tags.clone(),
+            resource_policy: data.resource_policy.clone(),
+            policy_revision: data.policy_revision.clone(),
             ttl_attribute: data.ttl_attribute.clone(),
             pitr_enabled: data.pitr_enabled,
             stream_seq: data.stream_seq,
             kinesis_destinations: data.kinesis_destinations.clone(),
             kinesis_pending: data.kinesis_pending.clone(),
             exports: data.exports.clone(),
-            replica_pending: data.replica_pending.clone(),
-        }
+            replica_pending,
+            sealed_replica_pending,
+        })
     }
 
     fn into_data(self) -> TableData {
         let persist_id = self.identity();
         TableData {
+            cmk: self.cmk,
+            data_cipher: None,
             def: self.def,
             persist_id,
             persisted: true,
@@ -1847,6 +2064,8 @@ impl PersistedTable {
             #[cfg(test)]
             query_entries_visited: Default::default(),
             tags: self.tags,
+            resource_policy: self.resource_policy,
+            policy_revision: self.policy_revision,
             ttl_attribute: self.ttl_attribute,
             pitr_enabled: self.pitr_enabled,
             stream_records: Vec::new(),
@@ -1856,6 +2075,7 @@ impl PersistedTable {
             exports: self.exports,
             replica_versions: BTreeMap::new(),
             replica_pending: self.replica_pending,
+            sealed_replica_pending: self.sealed_replica_pending,
             dirty_keys: Default::default(),
             stream_persisted: 0,
             write_window: Default::default(),
@@ -1887,6 +2107,8 @@ pub(crate) fn migration_table(
         "def",
         "persist_id",
         "tags",
+        "resource_policy",
+        "policy_revision",
         "ttl_attribute",
         "pitr_enabled",
         "stream_seq",
@@ -1894,6 +2116,7 @@ pub(crate) fn migration_table(
         "kinesis_pending",
         "exports",
         "replica_pending",
+        "sealed_replica_pending",
     ];
     let object = value.as_object().ok_or_else(invalid)?;
     let definition_fields = [
@@ -1911,6 +2134,12 @@ pub(crate) fn migration_table(
         "creation_date",
         "status",
         "replicas",
+        "replica_members",
+        "replication_unauthorized",
+        "settings_replication_mode",
+        "global_table_source_arn",
+        "disassociation_protection_enabled",
+        "last_replica_source_time",
     ];
     let definition = object
         .get("def")

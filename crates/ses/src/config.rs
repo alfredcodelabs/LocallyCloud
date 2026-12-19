@@ -24,6 +24,9 @@ impl Provider {
 pub struct SesConfig {
     pub provider: Provider,
     pub auto_verify_identities: bool,
+    pub connect_timeout_secs: u64,
+    pub delivery_poll_interval_secs: u64,
+    pub state_error_retry_secs: u64,
     pub request_timeout_secs: u64,
     pub max_concurrency: usize,
     pub max_pending_messages: usize,
@@ -34,6 +37,9 @@ impl Default for SesConfig {
         Self {
             provider: Provider::Capture,
             auto_verify_identities: false,
+            connect_timeout_secs: 5,
+            delivery_poll_interval_secs: 1,
+            state_error_retry_secs: 5,
             request_timeout_secs: 30,
             max_concurrency: 2,
             max_pending_messages: 1000,
@@ -61,11 +67,30 @@ impl SesConfig {
                 }
             };
         }
-        if let Some(value) = get("LOCALLYCLOUD_SES_REQUEST_TIMEOUT_SECS") {
-            self.request_timeout_secs = value
-                .to_str()
-                .and_then(|v| v.parse().ok())
-                .ok_or("LOCALLYCLOUD_SES_REQUEST_TIMEOUT_SECS must be an integer")?;
+        for (name, target) in [
+            (
+                "LOCALLYCLOUD_SES_CONNECT_TIMEOUT_SECS",
+                &mut self.connect_timeout_secs,
+            ),
+            (
+                "LOCALLYCLOUD_SES_DELIVERY_POLL_INTERVAL_SECS",
+                &mut self.delivery_poll_interval_secs,
+            ),
+            (
+                "LOCALLYCLOUD_SES_STATE_ERROR_RETRY_SECS",
+                &mut self.state_error_retry_secs,
+            ),
+            (
+                "LOCALLYCLOUD_SES_REQUEST_TIMEOUT_SECS",
+                &mut self.request_timeout_secs,
+            ),
+        ] {
+            if let Some(value) = get(name) {
+                *target = value
+                    .to_str()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| format!("{name} must be an integer"))?;
+            }
         }
         for (name, target) in [
             (
@@ -92,8 +117,21 @@ impl SesConfig {
         Ok(self)
     }
     pub fn validate(&self) -> Result<(), String> {
-        if !(1..=300).contains(&self.request_timeout_secs)
-            || !(1..=16).contains(&self.max_concurrency)
+        const MAX_SECONDS: u64 = 300;
+        for (name, value) in [
+            ("connect_timeout_secs", self.connect_timeout_secs),
+            (
+                "delivery_poll_interval_secs",
+                self.delivery_poll_interval_secs,
+            ),
+            ("state_error_retry_secs", self.state_error_retry_secs),
+            ("request_timeout_secs", self.request_timeout_secs),
+        ] {
+            if !(1..=MAX_SECONDS).contains(&value) {
+                return Err(format!("ses.{name} must be between 1 and {MAX_SECONDS}"));
+            }
+        }
+        if !(1..=16).contains(&self.max_concurrency)
             || !(1..=100_000).contains(&self.max_pending_messages)
             || !(1024..=1024 * 1024 * 1024).contains(&self.max_pending_bytes)
         {

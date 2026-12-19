@@ -63,8 +63,17 @@ pub struct StartupConfig {
     pub sns: SnsConfig,
     pub kinesis: KinesisConfig,
     pub firehose: FirehoseConfig,
+    pub ssm: locallycloud_ssm::SsmConfig,
+    pub secretsmanager: locallycloud_secretsmanager::SecretsManagerConfig,
+    pub kms: locallycloud_kms::KmsConfig,
+    pub monitoring: locallycloud_cloudwatch_monitoring::MonitoringConfig,
     pub cognito: CognitoConfig,
+    pub rds_data: locallycloud_rds_data::RdsDataRuntimeConfig,
+    pub cloudtrail: locallycloud_cloudtrail::CloudTrailConfig,
     pub logs: LogsConfig,
+    pub rds: locallycloud_rds::ResolvedRdsConfig,
+    pub route53: locallycloud_route53::Route53Config,
+    pub ecr: locallycloud_ecr::EcrConfig,
 }
 
 pub struct StateConfig {
@@ -138,8 +147,17 @@ struct FileConfig {
     sns: SnsConfig,
     kinesis: KinesisConfig,
     firehose: FirehoseConfig,
+    ssm: locallycloud_ssm::SsmConfig,
+    secretsmanager: locallycloud_secretsmanager::SecretsManagerConfig,
+    kms: locallycloud_kms::KmsConfig,
+    monitoring: locallycloud_cloudwatch_monitoring::MonitoringConfig,
     cognito: CognitoConfig,
+    rds_data: locallycloud_rds_data::RdsDataRuntimeConfig,
+    cloudtrail: locallycloud_cloudtrail::CloudTrailConfig,
     logs: LogsConfig,
+    rds: locallycloud_rds::RdsConfig,
+    route53: locallycloud_route53::Route53Config,
+    ecr: locallycloud_ecr::EcrConfig,
 }
 
 fn invalid(setting: &str) -> StartupError {
@@ -233,8 +251,34 @@ impl StartupConfig {
             .firehose
             .resolve_with(get)
             .map_err(StartupError::Invalid)?;
+        let ssm = document
+            .ssm
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let secretsmanager = document
+            .secretsmanager
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let kms = document
+            .kms
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        kms.validate_bind(common.listen_addr)
+            .map_err(StartupError::Invalid)?;
+        let monitoring = document
+            .monitoring
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
         let cognito = document
             .cognito
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let rds_data = document
+            .rds_data
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let cloudtrail = document
+            .cloudtrail
             .resolve_with(get)
             .map_err(StartupError::Invalid)?;
         let logs = document
@@ -277,6 +321,29 @@ impl StartupConfig {
         let iam_credentials = IamCredentials::from_lookup(&common.account_id, iam, get)
             .map_err(|error| StartupError::Invalid(error.to_string()))?;
         let current_dir = std::env::current_dir()?;
+        let ecr = document
+            .ecr
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        let route53 = document
+            .route53
+            .resolve_with(get)
+            .map_err(StartupError::Invalid)?;
+        // The RDS directory follows either form of an explicit SQLite override.
+        let rds_lookup = |name: &str| {
+            get(name).or_else(|| match name {
+                "LOCALLYCLOUD_STATE_DB" => document
+                    .state
+                    .path
+                    .as_ref()
+                    .map(|path| path.as_os_str().to_owned()),
+                _ => None,
+            })
+        };
+        let rds = document
+            .rds
+            .resolve_with(&rds_lookup, &current_dir)
+            .map_err(StartupError::Invalid)?;
         let lambda = document
             .lambda
             .resolve_with(get, &current_dir)
@@ -292,6 +359,14 @@ impl StartupConfig {
                 .and_then(|value| value.parse().ok())
                 .ok_or_else(|| invalid("LOCALLYCLOUD_CLOUDFORMATION_OPERATION_CAPACITY"))?;
         }
+        if let Some(value) = get("LOCALLYCLOUD_CLOUDFORMATION_CUSTOM_RESOURCE_POLL_INTERVAL_MS") {
+            cloudformation.custom_resource_poll_interval_ms = value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| {
+                    invalid("LOCALLYCLOUD_CLOUDFORMATION_CUSTOM_RESOURCE_POLL_INTERVAL_MS")
+                })?;
+        }
         cloudformation.validate().map_err(StartupError::Invalid)?;
         let mut apigateway = document.apigateway;
         for (name, target) in [
@@ -306,6 +381,10 @@ impl StartupConfig {
             (
                 "LOCALLYCLOUD_APIGATEWAY_HTTP_IDLE_TIMEOUT_SECS",
                 &mut apigateway.http_idle_timeout_secs,
+            ),
+            (
+                "LOCALLYCLOUD_APIGATEWAY_WEBSOCKET_SEND_TIMEOUT_MS",
+                &mut apigateway.websocket_send_timeout_ms,
             ),
             (
                 "LOCALLYCLOUD_APIGATEWAY_WEBSOCKET_OUTBOUND_CHANNEL_CAPACITY",
@@ -364,8 +443,17 @@ impl StartupConfig {
             sns,
             kinesis,
             firehose,
+            ssm,
+            secretsmanager,
+            kms,
+            monitoring,
             cognito,
+            rds_data,
+            cloudtrail,
             logs,
+            rds,
+            route53,
+            ecr,
         })
     }
 }

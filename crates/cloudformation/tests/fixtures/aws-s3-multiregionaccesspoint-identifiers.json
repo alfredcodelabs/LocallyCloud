@@ -1,0 +1,9 @@
+{
+  "source": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip#aws-s3-multiregionaccesspoint.json",
+  "retrievedAt": "2026-12-12",
+  "schemaSha256": "1c32a8003a0201a17376d28c311b0caa48162016ca9559e5d35c4ee38a8a071a",
+  "typeName": "AWS::S3::MultiRegionAccessPoint",
+  "primaryIdentifier": [
+    "/properties/Name"
+  ]
+}

@@ -431,6 +431,7 @@ fn inspect_snapshot_with_binding(
             ),
             (
                 !data.def.replicas.is_empty()
+                    || !data.def.replica_members.is_empty()
                     || !data.replica_pending.is_empty()
                     || replication_versions > 0,
                 BlockingFeature::GlobalReplication,
@@ -440,7 +441,12 @@ fn inspect_snapshot_with_binding(
                 BlockingFeature::KinesisDestinations,
             ),
             (!data.exports.is_empty(), BlockingFeature::ExportMetadata),
-            (unknown, BlockingFeature::UnknownMetadata),
+            (
+                unknown
+                    || data.resource_policy.is_some()
+                    || data.def.settings_replication_mode.is_some(),
+                BlockingFeature::UnknownMetadata,
+            ),
             (data.def.status != "ACTIVE", BlockingFeature::TableNotActive),
         ] {
             if present {

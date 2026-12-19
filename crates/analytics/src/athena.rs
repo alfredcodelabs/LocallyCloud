@@ -11,7 +11,9 @@ use dashmap::DashMap;
 use http::{HeaderMap, HeaderValue, Method, Uri};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::authorization::{AuthorizationError, AuthorizationRequest};
+use locallycloud_core::integration::authorization::{
+    AuthorizationError, AuthorizationRequest, Refusal,
+};
 use locallycloud_core::integration::identity::{trusted_role, CallerIdentity, IdentityPropagator};
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceName, ServiceRegistry};
@@ -26,20 +28,39 @@ use uuid::Uuid;
 
 use crate::state::Scope;
 
+mod dml;
 mod duckdb;
 mod flat;
+pub(crate) mod history;
+#[cfg(test)]
+mod history_tests;
+mod parameters;
+#[cfg(test)]
+mod partitioned_dml_test;
 mod sql;
+mod unload;
+#[cfg(test)]
+mod unload_tests;
+pub(crate) mod workgroups;
 pub use duckdb::DuckDbEngine;
 use duckdb::IcebergQueryEngine;
 use sql::{
-    apply_predicates, sum_result, Predicate, Projection, QueryResult, ResultColumn, SqlParser,
+    apply_limit, apply_predicates, sum_result, Predicate, Projection, QueryResult, ResultColumn,
+    SqlParser,
 };
 
 pub(crate) const TARGET_PREFIX: &str = "AmazonAthena";
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const SCAN_LIMIT: u64 = 64 * 1024 * 1024;
+const MAX_S3_LIST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const JSON_INPUT_FORMAT: &str = "org.apache.hadoop.mapred.TextInputFormat";
 const JSON_SERDE: &str = "org.openx.data.jsonserde.JsonSerDe";
+const MIN_CLIENT_REQUEST_TOKEN: usize = 32;
+const MAX_CLIENT_REQUEST_TOKEN: usize = 128;
+const MAX_QUERY_STRING_BYTES: usize = 262_144;
+const MIN_EXECUTION_PARAMETERS: usize = 1;
+const MIN_EXECUTION_PARAMETER_LENGTH: usize = 1;
+const MAX_EXECUTION_PARAMETER_LENGTH: usize = 1024;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct QueryKey {
@@ -56,18 +77,22 @@ struct TokenKey {
 #[derive(Clone)]
 struct TokenEntry {
     query_id: String,
-    spec: QuerySpec,
+    spec: String,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct QuerySpec {
     query_string: String,
     context: Option<QueryExecutionContext>,
     result_configuration: ResultConfiguration,
     work_group: Option<String>,
+    engine: workgroups::Engine,
+    selected_engine: String,
+    managed_results: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum QueryState {
     Queued,
     Running,
@@ -98,21 +123,36 @@ struct AthenaCaller {
     delegated_identity: Option<CallerIdentity>,
 }
 
-impl AthenaCaller {
-    fn attach(&self, headers: &mut HeaderMap, service: &str) {
-        if let Some(identity) = &self.delegated_identity {
+fn attach_dispatch_identity(
+    headers: &mut HeaderMap,
+    caller: Option<&AthenaCaller>,
+    region: &str,
+    service: &str,
+) -> Result<(), http::header::InvalidHeaderValue> {
+    let delegated = caller.and_then(|caller| caller.delegated_identity.as_ref());
+    let access_key = match delegated {
+        Some(identity) => {
             IdentityPropagator::attach(headers, identity);
-        } else if let Some(access_key_id) = &self.request_identity.access_key_id {
-            if let Ok(value) = HeaderValue::from_str(&format!(
-                "AWS4-HMAC-SHA256 Credential={access_key_id}/19700101/us-east-1/{service}/aws4_request"
-            )) {
-                headers.insert(http::header::AUTHORIZATION, value);
-            }
+            None
         }
-    }
+        None => caller.and_then(|caller| caller.request_identity.access_key_id.as_deref()),
+    };
+    let access_key = access_key.unwrap_or("locallycloud");
+    headers.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!(
+            "AWS4-HMAC-SHA256 Credential={access_key}/19700101/{region}/{service}/aws4_request"
+        ))?,
+    );
+    Ok(())
 }
 
+#[derive(Clone)]
 struct QueryRecord {
+    lazy_result: bool,
+    mutation: QueryMutation,
+    lifecycle: Arc<Mutex<()>>,
+    persistence: Option<history::QueryPersistence>,
     id: String,
     spec: QuerySpec,
     effective_output_location: S3Location,
@@ -126,27 +166,85 @@ struct QueryRecord {
     caller: Option<AthenaCaller>,
 }
 
+#[derive(Clone)]
+enum QueryMutation {
+    None,
+    Publishing(Option<IcebergPublication>),
+    Committed(u64),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IcebergPublication {
+    database: String,
+    table: String,
+    metadata_location: String,
+    updated: u64,
+    scanned: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    receipt_required: bool,
+}
+
+impl QueryMutation {
+    fn update_count(&self) -> Option<u64> {
+        match self {
+            Self::None | Self::Publishing(_) => None,
+            Self::Committed(count) => Some(*count),
+        }
+    }
+
+    fn is_publishing(&self) -> bool {
+        matches!(self, Self::Publishing(_))
+    }
+
+    fn intent(&self) -> Option<&IcebergPublication> {
+        match self {
+            Self::Publishing(intent) => intent.as_ref(),
+            Self::None | Self::Committed(_) => None,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct AthenaHandler {
+    pub(crate) state: Arc<crate::state::AnalyticsState>,
     query_engine: Option<Arc<dyn IcebergQueryEngine>>,
     registry: Weak<ServiceRegistry>,
     queries: Arc<DashMap<QueryKey, Arc<Mutex<QueryRecord>>>>,
     tokens: Arc<DashMap<TokenKey, TokenEntry>>,
+    lifecycle: Arc<Mutex<()>>,
 }
 
 impl AthenaHandler {
+    #[cfg(test)]
     pub(crate) fn new(registry: Weak<ServiceRegistry>) -> Self {
         Self::with_query_engine(registry, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_query_engine(
         registry: Weak<ServiceRegistry>,
         query_engine: Option<Arc<DuckDbEngine>>,
     ) -> Self {
+        Self::with_state(
+            Arc::new(crate::state::AnalyticsState::new()),
+            registry,
+            query_engine,
+        )
+    }
+
+    pub(crate) fn with_state(
+        state: Arc<crate::state::AnalyticsState>,
+        registry: Weak<ServiceRegistry>,
+        query_engine: Option<Arc<DuckDbEngine>>,
+    ) -> Self {
         Self {
+            queries: Arc::clone(&state.query_history.queries),
+            tokens: Arc::clone(&state.query_history.tokens),
+            lifecycle: Arc::clone(&state.query_history.lifecycle),
+            state,
             query_engine: query_engine.map(|engine| engine as Arc<dyn IcebergQueryEngine>),
             registry,
-            queries: Arc::new(DashMap::new()),
-            tokens: Arc::new(DashMap::new()),
         }
     }
 
@@ -162,12 +260,67 @@ impl AthenaHandler {
         validate_content_type(&request.headers)?;
         let operation = target(&request.headers)?;
         let caller = self.authorize(request, operation)?;
+        let scope = Scope::new(&request.account_id, &request.region);
+        if matches!(
+            operation,
+            "CreateWorkGroup" | "UpdateWorkGroup" | "StartQueryExecution"
+        ) {
+            let state = Arc::clone(&self.state);
+            let role_scope = scope.clone();
+            let role_operation = operation.to_owned();
+            let body = request.body.clone();
+            let required = tokio::task::spawn_blocking(move || {
+                workgroups::requires_service_role(&state, &role_scope, &role_operation, &body)
+            })
+            .await
+            .map_err(|_| AthenaError::Internal)??;
+            if required {
+                self.ensure_service_linked_role(&scope, caller.as_ref())
+                    .await?;
+            }
+        }
+        if matches!(
+            operation,
+            "CreateWorkGroup"
+                | "GetWorkGroup"
+                | "UpdateWorkGroup"
+                | "DeleteWorkGroup"
+                | "ListWorkGroups"
+                | "ListEngineVersions"
+        ) {
+            let handler = self.clone();
+            let scope = Scope::new(&request.account_id, &request.region);
+            let operation = operation.to_owned();
+            let body = request.body.clone();
+            return tokio::task::spawn_blocking(move || {
+                let _gate = handler
+                    .lifecycle
+                    .lock()
+                    .map_err(|_| AthenaError::Internal)?;
+                if operation == "DeleteWorkGroup" {
+                    return handler.delete_workgroup(&scope, &body);
+                }
+                workgroups::operation(&handler.state, &scope, &operation, &body)
+            })
+            .await
+            .map_err(|_| AthenaError::Internal)?;
+        }
         match operation {
             "StartQueryExecution" => {
                 self.start_query_execution(decode(&request.body)?, request, caller)
+                    .await
             }
             "GetQueryExecution" => self.get_query_execution(decode(&request.body)?, request),
-            "StopQueryExecution" => self.stop_query_execution(decode(&request.body)?, request),
+            "StopQueryExecution" => {
+                let handler = self.clone();
+                let input = decode(&request.body)?;
+                tokio::task::spawn_blocking(move || handler.stop_query_execution(input, &scope))
+                    .await
+                    .map_err(|_| AthenaError::Internal)?
+            }
+            "GetQueryResultStream" => Err(AthenaError::Unsupported(
+                "GetQueryResultStream (Arrow streaming) is not supported by native Athena".into(),
+            )),
             "GetQueryResults" => {
                 self.get_query_results(decode(&request.body)?, request, caller.as_ref())
                     .await
@@ -176,6 +329,47 @@ impl AthenaHandler {
                 "The requested Athena operation is not supported".into(),
             )),
         }
+    }
+
+    async fn ensure_service_linked_role(
+        &self,
+        scope: &Scope,
+        caller: Option<&AthenaCaller>,
+    ) -> Result<(), AthenaError> {
+        const SERVICE: &str = "ops.athena.amazonaws.com";
+        let registry = self.registry.upgrade().ok_or(AthenaError::Internal)?;
+        let evaluator = registry
+            .authorization_evaluator(&ServiceName::new("iam"))
+            .ok_or(AthenaError::Internal)?;
+        if evaluator
+            .service_linked_role_exists(scope.account_id(), SERVICE)
+            .map_err(|_| AthenaError::Internal)?
+        {
+            return Ok(());
+        }
+        let dispatcher = registry
+            .internal_dispatcher()
+            .ok_or(AthenaError::Internal)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        attach_dispatch_identity(&mut headers, caller, scope.region(), "iam")
+            .map_err(|_| AthenaError::Internal)?;
+        let response = dispatcher.dispatch_scoped(&Method::POST,&Uri::from_static("/"),&headers,Bytes::from_static(b"Action=CreateServiceLinkedRole&Version=2010-05-08&AWSServiceName=ops.athena.amazonaws.com"),&Uuid::new_v4().to_string(),scope.account_id(),scope.region()).await;
+        let status = response.status();
+        if status.is_success()
+            || evaluator
+                .service_linked_role_exists(scope.account_id(), SERVICE)
+                .map_err(|_| AthenaError::Internal)?
+        {
+            return Ok(());
+        }
+        if matches!(status.as_u16(), 400 | 401 | 403) {
+            return Err(AthenaError::ModeledInvalidRequest { message:"Cannot create the Athena service-linked role. Grant iam:CreateServiceLinkedRole for ops.athena.amazonaws.com or ask an administrator to create the role.".into(), code:"SLR_CREATION_ACCESS_DENIED" });
+        }
+        Err(AthenaError::Internal)
     }
 
     fn authorize(
@@ -196,10 +390,12 @@ impl AthenaHandler {
         let access_key_id = if delegated_identity.is_some() {
             None
         } else {
-            if request
-                .headers
-                .get("x-locallycloud-verified-external-sigv4")
-                != Some(&HeaderValue::from_static("1"))
+            if ![
+                "x-locallycloud-verified-external-sigv4",
+                "x-locallycloud-verified-internal-scope",
+            ]
+            .iter()
+            .any(|header| request.headers.get(*header) == Some(&HeaderValue::from_static("1")))
             {
                 return Err(AthenaError::AccessDenied);
             }
@@ -220,34 +416,105 @@ impl AthenaHandler {
             },
             delegated_identity,
         };
+        let input: Value = if request.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&request.body)
+                .map_err(|_| AthenaError::InvalidRequest("Request body is invalid".into()))?
+        };
+        let work_group = input
+            .get("WorkGroup")
+            .or_else(|| input.get("Name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                let id = input.get("QueryExecutionId")?.as_str()?;
+                let query = self.query(&request.account_id, &request.region, id).ok()?;
+                let query = query.lock().ok()?;
+                Some(
+                    query
+                        .spec
+                        .work_group
+                        .clone()
+                        .unwrap_or_else(|| workgroups::PRIMARY.into()),
+                )
+            })
+            .unwrap_or_else(|| workgroups::PRIMARY.into());
+        let resource = if matches!(operation, "ListEngineVersions" | "ListWorkGroups") {
+            "*".into()
+        } else {
+            format!(
+                "arn:aws:athena:{}:{}:workgroup/{work_group}",
+                request.region, request.account_id
+            )
+        };
         evaluator
-            .authorize(AuthorizationRequest {
+            .authorize_explained(AuthorizationRequest {
                 request_identity: caller.request_identity.clone(),
                 delegated_identity: caller.delegated_identity.clone(),
                 source_service: "athena".into(),
                 action: format!("athena:{operation}"),
-                resource: format!(
-                    "arn:aws:athena:{}:{}:workgroup/primary",
-                    request.region, request.account_id
-                ),
+                resource,
                 context: Default::default(),
             })
-            .map_err(|_| AthenaError::AccessDenied)?;
+            .map_err(AthenaError::from)?;
         Ok(Some(caller))
     }
 
-    fn start_query_execution(
+    async fn start_query_execution(
         &self,
         input: StartQueryExecutionRequest,
         request: &ServiceRequest,
         caller: Option<AthenaCaller>,
     ) -> Result<Value, AthenaError> {
-        validate_start(&input)?;
+        let handler = self.clone();
         let scope = Scope::new(&request.account_id, &request.region);
+        tokio::task::spawn_blocking(move || {
+            let _gate = handler
+                .lifecycle
+                .lock()
+                .map_err(|_| AthenaError::Internal)?;
+            handler.start_query_blocking(input, scope, caller)
+        })
+        .await
+        .map_err(|_| AthenaError::Internal)?
+    }
+
+    fn start_query_blocking(
+        &self,
+        mut input: StartQueryExecutionRequest,
+        scope: Scope,
+        caller: Option<AthenaCaller>,
+    ) -> Result<Value, AthenaError> {
+        validate_start(&input)?;
+        let token_spec = serde_json::to_string(&input).map_err(|_| AthenaError::Internal)?;
+        let workgroup = workgroups::resolve(
+            &self.state,
+            &scope,
+            input.work_group.as_deref().unwrap_or(workgroups::PRIMARY),
+        )?;
+        let (engine, managed_results) = workgroups::select(&workgroup, &mut input)?;
+        let selected_engine = input
+            .engine_version
+            .clone()
+            .unwrap_or_else(|| workgroup.selected_engine().into());
+        let query_string = parameters::bind(
+            &input.query_string,
+            input.execution_parameters.as_deref().unwrap_or(&[]),
+            engine,
+        )?;
         let spec = QuerySpec {
-            query_string: input.query_string,
+            engine,
+            selected_engine,
+            managed_results,
+            query_string,
             context: input.query_execution_context,
-            result_configuration: input.result_configuration,
+            result_configuration: ResultConfiguration {
+                output_location: input
+                    .result_configuration
+                    .and_then(|config| config.output_location)
+                    .unwrap_or_default(),
+            },
             work_group: input.work_group,
         };
 
@@ -259,7 +526,7 @@ impl AthenaHandler {
             match self.tokens.entry(token_key) {
                 Entry::Occupied(entry) => {
                     let prior = entry.get();
-                    if prior.spec != spec {
+                    if prior.spec != token_spec {
                         return Err(AthenaError::InvalidRequest(
                             "ClientRequestToken was reused with different query parameters".into(),
                         ));
@@ -267,18 +534,88 @@ impl AthenaHandler {
                     return Ok(json!({ "QueryExecutionId": prior.query_id }));
                 }
                 Entry::Vacant(entry) => {
-                    let query_id = self.insert_query(scope, spec.clone(), caller.clone())?;
+                    let query_id = self.insert_query(
+                        scope,
+                        spec.clone(),
+                        caller.clone(),
+                        Some((&entry.key().token, &token_spec)),
+                    )?;
                     entry.insert(TokenEntry {
                         query_id: query_id.clone(),
-                        spec,
+                        spec: token_spec,
                     });
                     return Ok(json!({ "QueryExecutionId": query_id }));
                 }
             }
         }
 
-        let query_id = self.insert_query(scope, spec, caller)?;
+        let query_id = self.insert_query(scope, spec, caller, None)?;
         Ok(json!({ "QueryExecutionId": query_id }))
+    }
+
+    fn delete_workgroup(&self, scope: &Scope, body: &[u8]) -> Result<Value, AthenaError> {
+        let (name, recursive) = workgroups::deletion(body)?;
+        let mut has_queries = false;
+        for entry in self
+            .queries
+            .iter()
+            .filter(|entry| entry.key().scope == *scope)
+        {
+            let query = entry.value().lock().map_err(|_| AthenaError::Internal)?;
+            let belongs_to_group = query
+                .spec
+                .work_group
+                .as_deref()
+                .unwrap_or(workgroups::PRIMARY)
+                == name;
+            if belongs_to_group && query.mutation.is_publishing() {
+                return Err(AthenaError::InvalidRequest(
+                    "A query is publishing Iceberg changes in this workgroup".into(),
+                ));
+            }
+            has_queries |= belongs_to_group;
+        }
+        if has_queries && !recursive {
+            return Err(AthenaError::InvalidRequest(
+                "WorkGroup is not empty. Set RecursiveDeleteOption to delete its contents.".into(),
+            ));
+        }
+        let output = workgroups::operation(&self.state, scope, "DeleteWorkGroup", body)?;
+        if recursive {
+            self.queries.retain(|key, query| {
+                if key.scope != *scope {
+                    return true;
+                }
+                let Ok(mut query) = query.lock() else {
+                    return true;
+                };
+                if query
+                    .spec
+                    .work_group
+                    .as_deref()
+                    .unwrap_or(workgroups::PRIMARY)
+                    != name
+                {
+                    return true;
+                }
+                if query.state.is_active() {
+                    query.state = QueryState::Cancelled;
+                    query.completion_time = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .ok()
+                        .map(|time| time.as_secs_f64());
+                }
+                false
+            });
+            self.tokens.retain(|key, token| {
+                key.scope != *scope
+                    || self.queries.contains_key(&QueryKey {
+                        scope: scope.clone(),
+                        id: token.query_id.clone(),
+                    })
+            });
+        }
+        Ok(output)
     }
 
     fn insert_query(
@@ -286,15 +623,37 @@ impl AthenaHandler {
         scope: Scope,
         spec: QuerySpec,
         caller: Option<AthenaCaller>,
+        token: Option<(&str, &str)>,
     ) -> Result<String, AthenaError> {
         let id = Uuid::new_v4().to_string();
-        let output = parse_s3_location(&spec.result_configuration.output_location)
-            .map_err(|_| AthenaError::Internal)?;
+        let output = if spec.managed_results {
+            S3Location {
+                bucket: String::new(),
+                key: String::new(),
+            }
+        } else {
+            parse_s3_location(&spec.result_configuration.output_location)
+                .map_err(|_| AthenaError::Internal)?
+        };
         let effective_output_location = S3Location {
             bucket: output.bucket,
-            key: output_key(&output.key, &id),
+            key: if unload::is_unload(&spec.query_string) {
+                unload::manifest_key(&output.key, &id)
+            } else {
+                output_key(&output.key, &id)
+            },
         };
         let record = Arc::new(Mutex::new(QueryRecord {
+            lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: self.lifecycle.clone(),
+            persistence: self.state.persistence.as_ref().map(|store| {
+                history::QueryPersistence::new(
+                    Arc::clone(store),
+                    scope.clone(),
+                    Arc::clone(&self.lifecycle),
+                )
+            }),
             id: id.clone(),
             spec,
             effective_output_location,
@@ -307,6 +666,14 @@ impl AthenaHandler {
             result_token: Uuid::new_v4().to_string(),
             caller,
         }));
+        {
+            let query = record.lock().map_err(|_| AthenaError::Internal)?;
+            if let Some(persistence) = &query.persistence {
+                persistence
+                    .insert(&query, token)
+                    .map_err(|_| AthenaError::Internal)?;
+            }
+        }
         self.queries.insert(
             QueryKey {
                 scope: scope.clone(),
@@ -344,10 +711,12 @@ impl AthenaHandler {
         }
         let context = serde_json::to_value(record.spec.context.clone().unwrap_or_default())
             .map_err(|_| AthenaError::Internal)?;
-        let result_configuration = json!({
-            "OutputLocation": record.effective_output_location.uri()
-        });
-        Ok(json!({
+        let result_configuration = if record.spec.managed_results {
+            json!({})
+        } else {
+            json!({ "OutputLocation": record.effective_output_location.uri() })
+        };
+        let mut response = json!({
             "QueryExecution": {
                 "QueryExecutionId": record.id,
                 "Query": record.spec.query_string,
@@ -356,27 +725,42 @@ impl AthenaHandler {
                 "ResultConfiguration": result_configuration,
                 "Status": Value::Object(status),
                 "Statistics": { "DataScannedInBytes": record.scanned_bytes },
-                "WorkGroup": record.spec.work_group.as_deref().unwrap_or("primary")
+                "WorkGroup": record.spec.work_group.as_deref().unwrap_or("primary"),
+                "EngineVersion": { "SelectedEngineVersion": record.spec.selected_engine, "EffectiveEngineVersion": record.spec.engine.name() },
+                "ManagedQueryResultsConfiguration": { "Enabled": record.spec.managed_results }
             }
-        }))
+        });
+        if unload::is_unload(&record.spec.query_string) {
+            response["QueryExecution"]["SubstatementType"] = json!("UNLOAD");
+            if record.state == QueryState::Succeeded && !record.spec.managed_results {
+                response["QueryExecution"]["Statistics"]["DataManifestLocation"] =
+                    json!(record.effective_output_location.uri());
+            }
+        }
+        Ok(response)
     }
 
     fn stop_query_execution(
         &self,
         input: QueryExecutionRequest,
-        request: &ServiceRequest,
+        scope: &Scope,
     ) -> Result<Value, AthenaError> {
         let record = self.query(
-            &request.account_id,
-            &request.region,
+            scope.account_id(),
+            scope.region(),
             &input.query_execution_id,
         )?;
-        let mut record = record.lock().map_err(|_| AthenaError::Internal)?;
-        if record.state.is_active() {
-            record.state = QueryState::Cancelled;
-            record.completion_time = Some(now_epoch()?);
-            record.reason = Some("Query was cancelled by StopQueryExecution".into());
-        }
+        let completed = now_epoch()?;
+        commit_query(
+            &record,
+            |query| query.state.is_active() && !query.mutation.is_publishing(),
+            move |query| {
+                query.state = QueryState::Cancelled;
+                query.completion_time = Some(completed);
+                query.reason = Some("Query was cancelled by StopQueryExecution".into());
+            },
+        )
+        .map_err(|_| AthenaError::Internal)?;
         Ok(json!({}))
     }
 
@@ -387,13 +771,7 @@ impl AthenaHandler {
         caller: Option<&AthenaCaller>,
     ) -> Result<Value, AthenaError> {
         match input.query_result_type.as_deref() {
-            None | Some("DATA_ROWS") => {}
-            Some("DATA_MANIFEST") => {
-                return Err(AthenaError::ModeledInvalidRequest {
-                    message: format!("Manifest files are only available for INSERT, CTAS (CREATE TABLE AS SELECT), and UNLOAD queries. query {} does not generate a manifest file.", input.query_execution_id),
-                    code: "RESULT_NOT_FOUND",
-                });
-            }
+            None | Some("DATA_ROWS" | "DATA_MANIFEST") => {}
             Some(_) => {
                 return Err(AthenaError::ModeledInvalidRequest {
                     message: "1 validation error detected: Value at 'queryResultType' failed to satisfy constraint: Member must satisfy enum value set: [DATA_MANIFEST, DATA_ROWS]".into(),
@@ -418,7 +796,65 @@ impl AthenaHandler {
             &request.region,
             &input.query_execution_id,
         )?;
-        let (columns, bucket, key, result_token) = {
+        let manifest = input.query_result_type.as_deref() == Some("DATA_MANIFEST");
+        let is_unload = {
+            let query = record.lock().map_err(|_| AthenaError::Internal)?;
+            unload::is_unload(&query.spec.query_string)
+        };
+        if manifest && !is_unload {
+            return Err(AthenaError::ModeledInvalidRequest {
+                message: format!("Manifest files are only available for INSERT, CTAS (CREATE TABLE AS SELECT), and UNLOAD queries. query {} does not generate a manifest file.", input.query_execution_id),
+                code: "RESULT_NOT_FOUND",
+            });
+        }
+        if is_unload && !manifest {
+            return Err(AthenaError::Unsupported(
+                "Native UNLOAD results require QueryResultType DATA_MANIFEST".into(),
+            ));
+        }
+        let lazy = {
+            let query = record.lock().map_err(|_| AthenaError::Internal)?;
+            if query.state == QueryState::Succeeded
+                && query.spec.managed_results
+                && query.lazy_result
+            {
+                Some(query.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(query) = lazy {
+            let result_token = query.result_token.clone();
+            let update_count = query.mutation.update_count().unwrap_or_default();
+            let result = tokio::task::spawn_blocking(move || {
+                query
+                    .persistence
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("query persistence unavailable"))?
+                    .load_result(&query)
+            })
+            .await
+            .map_err(|_| AthenaError::Internal)?
+            .map_err(|_| AthenaError::Internal)?
+            .ok_or_else(|| AthenaError::ModeledInvalidRequest {
+                message: "Could not find results".into(),
+                code: "RESULT_NOT_FOUND",
+            })?;
+            let columns = result.columns.iter().map(ResultColumn::metadata).collect();
+            return result_page(
+                &input,
+                if manifest {
+                    result.rows.get(1..).ok_or(AthenaError::Internal)?
+                } else {
+                    &result.rows
+                },
+                columns,
+                &result_token,
+                max_results as usize,
+                update_count,
+            );
+        }
+        let (columns, bucket, key, result_token, update_count) = {
             let record = record.lock().map_err(|_| AthenaError::Internal)?;
             if record.state != QueryState::Succeeded {
                 return Err(AthenaError::InvalidRequest(
@@ -426,15 +862,32 @@ impl AthenaHandler {
                 ));
             }
             let result = record.result.as_ref().ok_or(AthenaError::Internal)?;
+            let columns = result
+                .columns
+                .iter()
+                .map(ResultColumn::metadata)
+                .collect::<Vec<_>>();
+            let update_count = record.mutation.update_count().unwrap_or_default();
+            if record.spec.managed_results {
+                return result_page(
+                    &input,
+                    if manifest {
+                        result.rows.get(1..).ok_or(AthenaError::Internal)?
+                    } else {
+                        &result.rows
+                    },
+                    columns,
+                    &record.result_token,
+                    max_results as usize,
+                    update_count,
+                );
+            }
             (
-                result
-                    .columns
-                    .iter()
-                    .map(ResultColumn::metadata)
-                    .collect::<Vec<_>>(),
+                columns,
                 record.effective_output_location.bucket.clone(),
                 record.effective_output_location.key.clone(),
                 record.result_token.clone(),
+                update_count,
             )
         };
         let uri = format!(
@@ -485,46 +938,14 @@ impl AthenaHandler {
         // The existing S3 read retains reader identity and IAM/KMS checks.
         let rows =
             sql::result_csv_rows(&body, columns.len()).map_err(AthenaError::InvalidRequest)?;
-        let invalid_token = || AthenaError::ModeledInvalidRequest {
-            message: format!(
-                "Malformed nextPageToken {}",
-                input.next_token.as_deref().unwrap_or("")
-            ),
-            code: "INVALID_INPUT",
-        };
-        let start = match input.next_token.as_deref() {
-            None => 0,
-            Some(token) if token == result_token => 1,
-            Some(token) => token
-                .strip_prefix(&format!("{result_token}:"))
-                .and_then(|offset| offset.parse::<usize>().ok())
-                .filter(|offset| *offset > 0 && *offset <= rows.len())
-                .ok_or_else(invalid_token)?,
-        };
-        if start > rows.len() {
-            return Err(invalid_token());
-        }
-        let end = start.saturating_add(max_results as usize).min(rows.len());
-        let page = rows[start..end]
-            .iter()
-            .map(|row| {
-                json!({
-                    "Data": row.iter().map(|value| match value {
-                        Some(value) => json!({"VarCharValue": value}),
-                        None => json!({}),
-                    }).collect::<Vec<_>>()
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut output = json!({
-            "ResultSet": {"ResultSetMetadata": {"ColumnInfo": columns}, "Rows": page},
-            "UpdateCount": 0
-        });
-        // AWS may emit a cursor after a full final page; a shorter page terminates.
-        if end - start == max_results as usize {
-            output["NextToken"] = format!("{result_token}:{end}").into();
-        }
-        Ok(output)
+        result_page(
+            &input,
+            &rows,
+            columns,
+            &result_token,
+            max_results as usize,
+            update_count,
+        )
     }
 
     fn query(
@@ -546,8 +967,79 @@ impl AthenaHandler {
     }
 }
 
+fn result_page(
+    input: &GetQueryResultsRequest,
+    rows: &[Vec<Option<String>>],
+    columns: Vec<Value>,
+    result_token: &str,
+    max_results: usize,
+    update_count: u64,
+) -> Result<Value, AthenaError> {
+    let invalid_token = || AthenaError::ModeledInvalidRequest {
+        message: format!(
+            "Malformed nextPageToken {}",
+            input.next_token.as_deref().unwrap_or("")
+        ),
+        code: "INVALID_INPUT",
+    };
+    let start = match input.next_token.as_deref() {
+        None => 0,
+        Some(token) if token == result_token => 1,
+        Some(token) => token
+            .strip_prefix(&format!("{result_token}:"))
+            .and_then(|offset| offset.parse::<usize>().ok())
+            .filter(|offset| *offset > 0 && *offset <= rows.len())
+            .ok_or_else(invalid_token)?,
+    };
+    if start > rows.len() {
+        return Err(invalid_token());
+    }
+    let end = start.saturating_add(max_results).min(rows.len());
+    let page = rows[start..end]
+        .iter()
+        .map(|row| {
+            json!({
+                "Data": row.iter().map(|value| match value {
+                    Some(value) => json!({"VarCharValue": value}),
+                    None => json!({}),
+                }).collect::<Vec<_>>()
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut output = json!({
+        "ResultSet": {"ResultSetMetadata": {"ColumnInfo": columns}, "Rows": page},
+        "UpdateCount": update_count
+    });
+    // AWS may emit a cursor after a full final page; a shorter page terminates.
+    if end - start == max_results {
+        output["NextToken"] = format!("{result_token}:{end}").into();
+    }
+    Ok(output)
+}
+
 #[async_trait]
 impl NativeHandler for AthenaHandler {
+    async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
+        let state = self.state.clone();
+        let account = account.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let groups = state
+                .workgroups
+                .lock()
+                .map_err(|_| "Athena inventory unavailable")?;
+            Ok(groups
+                .iter()
+                .filter(|(scope, groups)| {
+                    scope.account_id() == account
+                        && groups.keys().any(|name| name != workgroups::PRIMARY)
+                })
+                .map(|(scope, _)| scope.region().to_owned())
+                .collect())
+        })
+        .await
+        .map_err(|_| "Athena inventory worker failed")?
+    }
+
     async fn handle(&self, request: ServiceRequest) -> Response {
         match self.process(&request).await {
             Ok(value) => Response::builder()
@@ -579,20 +1071,49 @@ impl NativeHandler for AthenaHandler {
 #[derive(Debug)]
 enum AthenaError {
     InvalidRequest(String),
-    ModeledInvalidRequest { message: String, code: &'static str },
+    ModeledInvalidRequest {
+        message: String,
+        code: &'static str,
+    },
     AccessDenied,
+    /// A same-account IAM denial with the AWS explanation.
+    AccessDeniedExplained(String),
     Internal,
+    Unsupported(String),
+}
+
+const ATHENA_ACCESS_DENIED: &str = "AccessDeniedException";
+const ATHENA_UNEXPLAINED_DENIAL: &str = "Access denied";
+/// Athena reports AccessDeniedException with HTTP 400.
+const ATHENA_ACCESS_DENIED_STATUS: u16 = 400;
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for AthenaError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.denial {
+            Some(denial) => AthenaError::AccessDeniedExplained(denial.message()),
+            None => AthenaError::AccessDenied,
+        }
+    }
 }
 
 impl From<AthenaError> for AwsError {
     fn from(error: AthenaError) -> Self {
         match error {
+            AthenaError::Unsupported(message) => {
+                AwsError::new("UnsupportedOperation", message, 400)
+            }
             AthenaError::ModeledInvalidRequest { message, .. }
             | AthenaError::InvalidRequest(message) => {
                 AwsError::new("InvalidRequestException", message, 400)
             }
-            AthenaError::AccessDenied => {
-                AwsError::new("AccessDeniedException", "Access denied", 400)
+            AthenaError::AccessDenied => AwsError::new(
+                ATHENA_ACCESS_DENIED,
+                ATHENA_UNEXPLAINED_DENIAL,
+                ATHENA_ACCESS_DENIED_STATUS,
+            ),
+            AthenaError::AccessDeniedExplained(message) => {
+                AwsError::new(ATHENA_ACCESS_DENIED, message, ATHENA_ACCESS_DENIED_STATUS)
             }
             AthenaError::Internal => AwsError::new(
                 "InternalServerException",
@@ -616,14 +1137,24 @@ struct ResultConfiguration {
     output_location: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct QueryResultConfiguration {
+    output_location: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
 struct StartQueryExecutionRequest {
     query_string: String,
     client_request_token: Option<String>,
     query_execution_context: Option<QueryExecutionContext>,
-    result_configuration: ResultConfiguration,
+    result_configuration: Option<QueryResultConfiguration>,
     work_group: Option<String>,
+    engine_version: Option<String>,
+    execution_parameters: Option<Vec<String>>,
+    #[serde(flatten)]
+    unsupported: std::collections::BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -642,28 +1173,53 @@ struct GetQueryResultsRequest {
 }
 
 fn validate_start(input: &StartQueryExecutionRequest) -> Result<(), AthenaError> {
-    if input.query_string.is_empty() || input.query_string.len() > 262_144 {
+    for (field, value) in &input.unsupported {
+        if !matches!(
+            field.as_str(),
+            "EngineConfiguration" | "ResultReuseConfiguration"
+        ) {
+            return Err(AthenaError::InvalidRequest(
+                "Request body contains an unknown field".into(),
+            ));
+        }
+        let inactive_reuse = field == "ResultReuseConfiguration"
+            && value == &json!({"ResultReuseByAgeConfiguration":{"Enabled":false}});
+        if !value.is_null() && value != &json!({}) && value != &json!([]) && !inactive_reuse {
+            return Err(AthenaError::Unsupported(format!(
+                "{field} is not supported by native Athena"
+            )));
+        }
+    }
+    if input.query_string.is_empty() || input.query_string.len() > MAX_QUERY_STRING_BYTES {
+        return Err(AthenaError::InvalidRequest(format!(
+            "QueryString must contain 1 to {MAX_QUERY_STRING_BYTES} UTF-8 bytes"
+        )));
+    }
+    if input.client_request_token.as_ref().is_some_and(|token| {
+        !(MIN_CLIENT_REQUEST_TOKEN..=MAX_CLIENT_REQUEST_TOKEN).contains(&token.chars().count())
+    }) {
         return Err(AthenaError::InvalidRequest(
-            "QueryString must contain 1 to 262144 UTF-8 bytes".into(),
+            format!("ClientRequestToken must contain {MIN_CLIENT_REQUEST_TOKEN} to {MAX_CLIENT_REQUEST_TOKEN} characters"),
         ));
     }
-    if input
-        .client_request_token
-        .as_ref()
-        .is_some_and(|token| token.is_empty())
-    {
-        return Err(AthenaError::InvalidRequest(
-            "ClientRequestToken must not be empty".into(),
-        ));
-    }
-    if input
-        .work_group
-        .as_deref()
-        .is_some_and(|work_group| work_group != "primary")
-    {
-        return Err(AthenaError::InvalidRequest(
-            "Only the primary work group is supported".into(),
-        ));
+    if let Some(parameters) = &input.execution_parameters {
+        if parameters.len() < MIN_EXECUTION_PARAMETERS {
+            return Err(AthenaError::InvalidRequest(format!(
+                "ExecutionParameters must contain at least {MIN_EXECUTION_PARAMETERS} value"
+            )));
+        }
+        for parameter in parameters {
+            let length = parameter
+                .chars()
+                .take(MAX_EXECUTION_PARAMETER_LENGTH + 1)
+                .count();
+            if !(MIN_EXECUTION_PARAMETER_LENGTH..=MAX_EXECUTION_PARAMETER_LENGTH).contains(&length)
+            {
+                return Err(AthenaError::InvalidRequest(format!(
+                    "ExecutionParameters values must contain {MIN_EXECUTION_PARAMETER_LENGTH} to {MAX_EXECUTION_PARAMETER_LENGTH} characters"
+                )));
+            }
+        }
     }
     if let Some(context) = &input.query_execution_context {
         if context
@@ -685,9 +1241,15 @@ fn validate_start(input: &StartQueryExecutionRequest) -> Result<(), AthenaError>
             ));
         }
     }
-    parse_s3_location(&input.result_configuration.output_location).map_err(|reason| {
-        AthenaError::InvalidRequest(format!("OutputLocation is invalid: {reason}"))
-    })?;
+    if let Some(location) = input
+        .result_configuration
+        .as_ref()
+        .and_then(|config| config.output_location.as_deref())
+    {
+        parse_s3_location(location).map_err(|reason| {
+            AthenaError::InvalidRequest(format!("OutputLocation is invalid: {reason}"))
+        })?;
+    }
     Ok(())
 }
 
@@ -718,8 +1280,63 @@ fn target(headers: &HeaderMap) -> Result<&str, AthenaError> {
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, AthenaError> {
-    serde_json::from_slice(body)
+    let mut value: Value = serde_json::from_slice(body)
+        .map_err(|_| AthenaError::InvalidRequest("Request body is invalid".into()))?;
+    reject_result_features(&mut value)?;
+    serde_json::from_value(value)
         .map_err(|_| AthenaError::InvalidRequest("Request body is invalid".into()))
+}
+
+fn reject_result_features(value: &mut Value) -> Result<(), AthenaError> {
+    for parent in [None, Some("Configuration"), Some("ConfigurationUpdates")] {
+        let config = match parent {
+            None => &mut *value,
+            Some(name) => match value.get_mut(name) {
+                Some(config) => config,
+                None => continue,
+            },
+        };
+        for field in ["ResultConfiguration", "ResultConfigurationUpdates"] {
+            if let Some(result) = config.get_mut(field).and_then(Value::as_object_mut) {
+                for unsupported in [
+                    "EncryptionConfiguration",
+                    "AclConfiguration",
+                    "ExpectedBucketOwner",
+                ] {
+                    if let Some(setting) = result.remove(unsupported) {
+                        if !empty_setting(&setting) {
+                            return Err(AthenaError::Unsupported(format!(
+                                "{field}.{unsupported} is not supported by native Athena"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        for field in [
+            "ManagedQueryResultsConfiguration",
+            "ManagedQueryResultsConfigurationUpdates",
+        ] {
+            if let Some(result) = config.get_mut(field).and_then(Value::as_object_mut) {
+                if let Some(setting) = result.remove("EncryptionConfiguration") {
+                    if !empty_setting(&setting) {
+                        return Err(AthenaError::Unsupported(format!(
+                            "{field}.EncryptionConfiguration is not supported by native Athena"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn empty_setting(value: &Value) -> bool {
+    value.is_null()
+        || value == &Value::Bool(false)
+        || value == &json!({})
+        || value == &json!([])
+        || value == ""
 }
 
 fn now_epoch() -> Result<f64, AthenaError> {
@@ -814,27 +1431,155 @@ fn require_iam(
         })
 }
 
+const QUERY_STORAGE_FAILURE: &str = "Athena query state could not be saved";
+
+#[derive(Debug)]
+enum QueryCommitError {
+    Unavailable,
+    Storage,
+}
+
+fn commit_query<F>(
+    record: &Arc<Mutex<QueryRecord>>,
+    eligible: fn(&QueryRecord) -> bool,
+    update: F,
+) -> Result<bool, QueryCommitError>
+where
+    F: FnOnce(&mut QueryRecord),
+{
+    let lifecycle = record
+        .lock()
+        .map_err(|_| QueryCommitError::Unavailable)?
+        .lifecycle
+        .clone();
+    let _gate = lifecycle
+        .lock()
+        .map_err(|_| QueryCommitError::Unavailable)?;
+    let persistence = record
+        .lock()
+        .map_err(|_| QueryCommitError::Unavailable)?
+        .persistence
+        .clone();
+    let Some(persistence) = persistence else {
+        let mut query = record.lock().map_err(|_| QueryCommitError::Unavailable)?;
+        if !eligible(&query) {
+            return Ok(false);
+        }
+        update(&mut query);
+        return Ok(true);
+    };
+    let mut candidate = {
+        let query = record.lock().map_err(|_| QueryCommitError::Unavailable)?;
+        if !eligible(&query) {
+            return Ok(false);
+        }
+        query.clone()
+    };
+    update(&mut candidate);
+    if !persistence
+        .update(&candidate)
+        .map_err(|_| QueryCommitError::Storage)?
+    {
+        return Ok(false);
+    }
+    if candidate.state == QueryState::Succeeded {
+        if let Some(result) = &mut candidate.result {
+            result.rows.truncate(1);
+        }
+        candidate.lazy_result = candidate.spec.managed_results;
+    }
+    *record.lock().map_err(|_| QueryCommitError::Unavailable)? = candidate;
+    Ok(true)
+}
+
+async fn commit_query_async<F>(
+    record: &Arc<Mutex<QueryRecord>>,
+    eligible: fn(&QueryRecord) -> bool,
+    update: F,
+) -> Result<bool, QueryCommitError>
+where
+    F: FnOnce(&mut QueryRecord) + Send + 'static,
+{
+    let record = Arc::clone(record);
+    tokio::task::spawn_blocking(move || commit_query(&record, eligible, update))
+        .await
+        .map_err(|_| QueryCommitError::Unavailable)?
+}
+
+async fn fail_query(record: &Arc<Mutex<QueryRecord>>, reason: String, scanned: u64) {
+    let completed = now_epoch().ok();
+    let result = commit_query_async(
+        record,
+        |query| query.state.is_active(),
+        move |query| {
+            query.state = QueryState::Failed;
+            query.mutation = QueryMutation::None;
+            query.completion_time = completed;
+            query.reason = Some(reason);
+            query.scanned_bytes = scanned;
+            query.result = None;
+            query.lazy_result = false;
+        },
+    )
+    .await;
+    if result.is_err() {
+        let record = Arc::clone(record);
+        let _ = tokio::task::spawn_blocking(move || {
+            let lifecycle = match record.lock() {
+                Ok(query) => query.lifecycle.clone(),
+                Err(_) => return,
+            };
+            let _gate = lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Ok(mut query) = record.lock() {
+                if query.state.is_active() {
+                    query.state = QueryState::Failed;
+                    query.mutation = QueryMutation::None;
+                    query.completion_time = completed;
+                    query.reason = Some(QUERY_STORAGE_FAILURE.into());
+                    query.scanned_bytes = scanned;
+                    query.result = None;
+                    query.lazy_result = false;
+                }
+            }
+        })
+        .await;
+    }
+}
+
 async fn run_query(
     registry: Weak<ServiceRegistry>,
     scope: Scope,
     record: Arc<Mutex<QueryRecord>>,
     engine: Option<Arc<dyn IcebergQueryEngine>>,
 ) {
-    let (spec, effective_output_location, caller) = {
-        let Ok(mut query) = record.lock() else {
-            return;
-        };
-        if query.state != QueryState::Queued {
+    match commit_query_async(
+        &record,
+        |query| query.state == QueryState::Queued,
+        |query| {
+            query.state = QueryState::Running;
+        },
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(_) => {
+            fail_query(&record, QUERY_STORAGE_FAILURE.into(), 0).await;
             return;
         }
-        query.state = QueryState::Running;
+    }
+    let (spec, effective_output_location, caller) = {
+        let Ok(query) = record.lock() else {
+            return;
+        };
         (
             query.spec.clone(),
             query.effective_output_location.clone(),
             query.caller.clone(),
         )
     };
-
     match execute_query(
         &registry,
         &scope,
@@ -846,23 +1591,10 @@ async fn run_query(
     )
     .await
     {
-        Ok(()) => {}
+        Ok(()) | Err(WorkerFailure::Cancelled) => {}
         Err(WorkerFailure::Failed {
             reason, scanned, ..
-        }) => {
-            if let Ok(mut query) = record.lock() {
-                if query.state == QueryState::Running {
-                    query.state = QueryState::Failed;
-                    query.completion_time = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .ok()
-                        .map(|duration| duration.as_secs_f64());
-                    query.reason = Some(reason);
-                    query.scanned_bytes = scanned;
-                }
-            }
-        }
-        Err(WorkerFailure::Cancelled) => {}
+        }) => fail_query(&record, reason, scanned).await,
     }
 }
 
@@ -875,58 +1607,183 @@ async fn execute_query(
     effective_output_location: &S3Location,
     engine: Option<&dyn IcebergQueryEngine>,
 ) -> Result<(), WorkerFailure> {
-    let (result, scanned) = read_query(registry, scope, caller, record, spec, engine).await?;
+    let access = || duckdb::QueryAccess {
+        registry,
+        scope,
+        caller,
+        record,
+    };
+    let unload =
+        unload::parse(&spec.query_string).map_err(|reason| WorkerFailure::failed(reason, 0))?;
+    let is_unload = unload.is_some();
+    let mut mutation = None;
+    let (result, scanned) = match unload {
+        Some(query) => unload::execute(query, access(), spec, engine).await?,
+        None if matches!(
+            sql::statement_keyword(&spec.query_string).as_str(),
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE"
+        ) =>
+        {
+            let engine = engine.ok_or_else(|| {
+                WorkerFailure::failed(
+                    "Iceberg writes require the DuckDB engine. Configure LOCALLYCLOUD_DUCKDB_BIN",
+                    0,
+                )
+            })?;
+            let prepared = dml::prepare(
+                access(),
+                &spec.query_string,
+                spec.context
+                    .as_ref()
+                    .and_then(|context| context.database.as_deref()),
+                engine,
+            )
+            .await?;
+            let result = QueryResult::count("rows".into(), prepared.updated);
+            let scanned = prepared.scanned;
+            mutation = Some(prepared);
+            (result, scanned)
+        }
+        None => read_query(registry, scope, caller, record, spec, engine).await?,
+    };
     ensure_running(record)?;
-    let csv = result.csv();
+    let csv = if is_unload {
+        QueryResult {
+            columns: result.columns.clone(),
+            rows: result.rows.iter().skip(1).cloned().collect(),
+        }
+        .csv()
+    } else {
+        result.csv()
+    };
     if csv.len() > MAX_RESULT_BYTES {
         return Err(WorkerFailure::failed(
             "Query exceeded the 64 MiB result limit",
             scanned,
         ));
     }
-    put_object(
-        registry,
-        scope,
-        caller,
-        &effective_output_location.bucket,
-        &effective_output_location.key,
-        Bytes::from(csv.into_bytes()),
-        scanned,
-    )
-    .await?;
-
-    let cancelled = {
-        let mut query = record
-            .lock()
-            .map_err(|_| WorkerFailure::failed("Athena query state is unavailable", scanned))?;
-        match query.state {
-            QueryState::Running => {
-                query.state = QueryState::Succeeded;
-                query.completion_time = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .map(|duration| duration.as_secs_f64());
-                query.scanned_bytes = scanned;
-                query.result = Some(result);
-                false
-            }
-            QueryState::Cancelled => true,
-            _ => return Err(WorkerFailure::Cancelled),
-        }
-    };
-    if cancelled {
-        let _ = delete_object(
+    let publication_started_at = now_epoch()
+        .map_err(|_| WorkerFailure::failed("Athena query clock is unavailable", scanned))?;
+    if !spec.managed_results {
+        put_object(
             registry,
             scope,
             caller,
             &effective_output_location.bucket,
             &effective_output_location.key,
+            Bytes::from(csv.into_bytes()),
             scanned,
         )
+        .await?;
+    } else {
+        drop(csv);
+    }
+
+    let mut completed_mutation = QueryMutation::None;
+    if let Some(prepared) = mutation {
+        let modified_rows = prepared.updated;
+        let intent = prepared
+            .intent()
+            .map(|(database, table, metadata_location)| IcebergPublication {
+                database: database.to_owned(),
+                table: table.to_owned(),
+                metadata_location: metadata_location.to_owned(),
+                updated: modified_rows,
+                scanned,
+                receipt_required: true,
+            });
+        let publishing = commit_query_async(
+            record,
+            |query| query.state == QueryState::Running,
+            move |query| query.mutation = QueryMutation::Publishing(intent),
+        )
         .await;
-        return Err(WorkerFailure::Cancelled);
+        let publication = match publishing {
+            Ok(true) => prepared.publish(access()).await,
+            Ok(false) => Err(WorkerFailure::Cancelled),
+            Err(_) => Err(WorkerFailure::failed(QUERY_STORAGE_FAILURE, scanned)),
+        };
+        if let Err(error) = publication {
+            if !spec.managed_results {
+                remove_failed_query_result(access(), effective_output_location, scanned).await;
+            }
+            return Err(error);
+        }
+        completed_mutation = QueryMutation::Committed(modified_rows);
+    }
+    let completed = now_epoch().unwrap_or(publication_started_at);
+    // A published Iceberg version cannot be rolled back if Athena history fails afterward.
+    let catalog_result = completed_mutation.update_count().map(|_| result.clone());
+    let history_mutation = completed_mutation.clone();
+    let committed = commit_query_async(
+        record,
+        |query| query.state == QueryState::Running,
+        move |query| {
+            query.state = QueryState::Succeeded;
+            query.mutation = history_mutation;
+            query.completion_time = Some(completed);
+            query.scanned_bytes = scanned;
+            query.result = Some(result);
+            query.lazy_result = false;
+        },
+    )
+    .await;
+    if !matches!(committed, Ok(true)) {
+        if let Some(result) = catalog_result {
+            if let Ok(mut query) = record.lock() {
+                query.state = QueryState::Succeeded;
+                query.mutation = completed_mutation;
+                query.completion_time = Some(completed);
+                query.scanned_bytes = scanned;
+                query.result = Some(result);
+                query.lazy_result = false;
+                locallycloud_core::observability::log_service_error(
+                    "athena",
+                    Some("StartQueryExecution"),
+                    &query.id,
+                    "query_history_write_failed_after_iceberg_commit",
+                    500,
+                );
+            }
+            return Ok(());
+        }
+        if !spec.managed_results && !matches!(committed, Err(QueryCommitError::Unavailable)) {
+            remove_failed_query_result(access(), effective_output_location, scanned).await;
+        }
+        return match committed {
+            Ok(_) => Err(WorkerFailure::Cancelled),
+            Err(_) => Err(WorkerFailure::failed(QUERY_STORAGE_FAILURE, scanned)),
+        };
     }
     Ok(())
+}
+
+async fn remove_failed_query_result(
+    access: duckdb::QueryAccess<'_>,
+    output: &S3Location,
+    scanned: u64,
+) {
+    if delete_object(
+        access.registry,
+        access.scope,
+        access.caller,
+        &output.bucket,
+        &output.key,
+        scanned,
+    )
+    .await
+    .is_err()
+    {
+        if let Ok(query) = access.record.lock() {
+            locallycloud_core::observability::log_service_error(
+                "athena",
+                Some("StartQueryExecution"),
+                &query.id,
+                "failed_query_result_cleanup",
+                500,
+            );
+        }
+    }
 }
 
 async fn read_query(
@@ -937,22 +1794,51 @@ async fn read_query(
     spec: &QuerySpec,
     engine: Option<&dyn IcebergQueryEngine>,
 ) -> Result<(QueryResult, u64), WorkerFailure> {
+    let keyword = sql::statement_keyword(&spec.query_string);
+    if matches!(
+        keyword.as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "ALTER" | "DROP" | "TRUNCATE"
+    ) {
+        return Err(WorkerFailure::failed(
+            format!("{keyword} is not supported in this Athena query context"),
+            0,
+        ));
+    }
+    if spec.engine == workgroups::Engine::DuckDB {
+        return match engine { Some(engine) => engine.query_sql(duckdb::QueryAccess { registry, scope, caller, record }, &spec.query_string, spec.context.as_ref().and_then(|context| context.database.as_deref())).await, None => Err(WorkerFailure::failed("DuckDB engine is not configured; install the official DuckDB CLI and extensions and configure LOCALLYCLOUD_DUCKDB_BIN", 0)) };
+    }
     if let Ok(Some(result)) = SqlParser::new(&spec.query_string).constant() {
         return Ok((result, 0));
     }
-    let mut parsed = match SqlParser::new(&spec.query_string).parse() {
+    let parsed = match SqlParser::new(&spec.query_string).parse() {
         Ok(parsed) => parsed,
-        Err(reason) => {
+        Err(_) => {
             return match engine {
                 Some(engine) => engine.query_sql(
                     duckdb::QueryAccess { registry, scope, caller, record },
                     &spec.query_string,
                     spec.context.as_ref().and_then(|c| c.database.as_deref()),
                 ).await,
-                None => Err(WorkerFailure::failed(format!("Unsupported SQL: {reason}; built-in Athena supports single-table SELECT with simple predicates"), 0)),
+                None => Err(WorkerFailure::failed("The built-in Athena engine could not parse this query. For broader SELECT queries, configure LOCALLYCLOUD_DUCKDB_BIN", 0)),
             };
         }
     };
+    let limit = parsed.limit;
+    let (mut result, scanned) =
+        read_table_query(registry, scope, caller, record, spec, engine, parsed).await?;
+    apply_limit(&mut result, limit);
+    Ok((result, scanned))
+}
+
+async fn read_table_query(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    record: &Arc<Mutex<QueryRecord>>,
+    spec: &QuerySpec,
+    engine: Option<&dyn IcebergQueryEngine>,
+    mut parsed: sql::ParsedQuery,
+) -> Result<(QueryResult, u64), WorkerFailure> {
     let database = parsed
         .database
         .clone()
@@ -1247,6 +2133,8 @@ async fn iceberg_snapshot_objects(
 
 const MAX_RESULT_ROWS: usize = 100_000;
 const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+const ICEBERG_DELETE_ENGINE_REQUIRED: &str =
+    "Iceberg delete manifests require DuckDB for row-level merge-on-read; configure LOCALLYCLOUD_DUCKDB_BIN";
 
 async fn iceberg_rows(
     registry: &Weak<ServiceRegistry>,
@@ -1276,11 +2164,20 @@ async fn iceberg_rows(
             WorkerFailure::failed("Iceberg manifest list record is invalid", scanned)
         })?;
         let content = avro_integer(avro_field(&item, "content", scanned)?, scanned)?;
-        if content != 0 {
-            return Err(WorkerFailure::failed(
-                "Iceberg delete or unknown manifest is unsupported",
-                scanned,
-            ));
+        match content {
+            0 => {}
+            1 => {
+                return Err(WorkerFailure::failed(
+                    ICEBERG_DELETE_ENGINE_REQUIRED,
+                    scanned,
+                ))
+            }
+            _ => {
+                return Err(WorkerFailure::failed(
+                    "Iceberg manifest content is invalid",
+                    scanned,
+                ));
+            }
         }
         let path = avro_string(avro_field(&item, "manifest_path", scanned)?, scanned)?;
         let location = parse_s3_location(path)
@@ -1716,6 +2613,12 @@ fn parquet_typed_rows(
                 (&"varchar", ParquetField::Str(value)) => Some(value.clone()),
                 (&"integer", ParquetField::Int(value)) => Some(value.to_string()),
                 (&"boolean", ParquetField::Bool(value)) => Some(value.to_string()),
+                (&"double", ParquetField::Double(value)) if value.is_finite() => {
+                    Some(value.to_string())
+                }
+                (&"float", ParquetField::Float(value)) if value.is_finite() => {
+                    Some(value.to_string())
+                }
                 (&"date", ParquetField::Date(value)) => Some(
                     time::Date::from_julian_day(
                         value.checked_add(2_440_588).ok_or("date out of range")?,
@@ -1774,7 +2677,7 @@ fn count_manifest_list(body: &[u8], scanned: u64) -> Result<u64, WorkerFailure> 
             0 => {}
             1 => {
                 return Err(WorkerFailure::failed(
-                    "Iceberg delete manifests require row-level merge-on-read support",
+                    ICEBERG_DELETE_ENGINE_REQUIRED,
                     scanned,
                 ))
             }
@@ -1860,7 +2763,7 @@ async fn jsonl_count(
     let mut scanned = 0u64;
     for key in keys {
         ensure_running(record)?;
-        if !key.starts_with(&location.key) {
+        if !visible_table_object(&location, &key) {
             continue;
         }
         let body = get_object(registry, scope, caller, &location.bucket, &key, scanned).await?;
@@ -2013,35 +2916,7 @@ fn table_location(table: &GlueTableOutput) -> Result<S3Location, WorkerFailure> 
         .as_ref()
         .and_then(Value::as_object)
         .ok_or_else(|| WorkerFailure::failed("Glue table is missing StorageDescriptor", 0))?;
-    let input_format = descriptor
-        .get("InputFormat")
-        .and_then(Value::as_str)
-        .ok_or_else(|| WorkerFailure::failed("Glue table is missing InputFormat", 0))?;
-    if input_format != JSON_INPUT_FORMAT {
-        return Err(WorkerFailure::failed(
-            format!("Unsupported Glue InputFormat {input_format}"),
-            0,
-        ));
-    }
-    let serde = descriptor
-        .get("SerdeInfo")
-        .and_then(Value::as_object)
-        .and_then(|value| value.get("SerializationLibrary"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            WorkerFailure::failed("Glue table is missing SerdeInfo.SerializationLibrary", 0)
-        })?;
-    if !matches!(
-        serde,
-        JSON_SERDE
-            | "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
-            | "org.apache.hadoop.hive.serde2.OpenCSVSerde"
-    ) {
-        return Err(WorkerFailure::failed(
-            format!("Unsupported Glue serialization library {serde}"),
-            0,
-        ));
-    }
+    flat::format(descriptor)?;
     let location = descriptor
         .get("Location")
         .and_then(Value::as_str)
@@ -2075,7 +2950,7 @@ fn update_scanned(record: &Arc<Mutex<QueryRecord>>, scanned: u64) -> Result<(), 
     Ok(())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
 struct S3Location {
     bucket: String,
     key: String,
@@ -2101,32 +2976,31 @@ fn parse_s3_location(value: &str) -> Result<S3Location, String> {
     })
 }
 
+/// S3 general purpose bucket naming rules.
+const BUCKET_NAME_LENGTH: std::ops::RangeInclusive<usize> = 3..=63;
+const RESERVED_BUCKET_PREFIXES: [&str; 3] = ["xn--", "sthree-", "amzn-s3-demo-"];
+const RESERVED_BUCKET_SUFFIXES: [&str; 2] = ["-s3alias", "--ol-s3"];
+const FORBIDDEN_BUCKET_SEQUENCES: [&str; 3] = ["..", ".-", "-."];
+
 fn valid_bucket_name(name: &str) -> bool {
-    let length = name.len();
-    if !(3..=63).contains(&length)
-        || !name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
-        })
-    {
-        return false;
-    }
-    let first = name.as_bytes()[0];
-    let last = name.as_bytes()[length - 1];
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit())
-        || !(last.is_ascii_lowercase() || last.is_ascii_digit())
-        || name.contains("..")
-        || name.contains(".-")
-        || name.contains("-.")
-        || looks_like_ipv4(name)
-        || ["xn--", "sthree-", "amzn-s3-demo-"]
+    let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let bytes = name.as_bytes();
+    BUCKET_NAME_LENGTH.contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| alphanumeric(byte) || matches!(byte, b'.' | b'-'))
+        && bytes.first().is_some_and(alphanumeric)
+        && bytes.last().is_some_and(alphanumeric)
+        && !FORBIDDEN_BUCKET_SEQUENCES
+            .iter()
+            .any(|sequence| name.contains(sequence))
+        && !looks_like_ipv4(name)
+        && !RESERVED_BUCKET_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
-        || name.ends_with("-s3alias")
-        || name.ends_with("--ol-s3")
-    {
-        return false;
-    }
-    true
+        && !RESERVED_BUCKET_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
 }
 
 fn looks_like_ipv4(name: &str) -> bool {
@@ -2144,6 +3018,17 @@ fn output_key(prefix: &str, query_id: &str) -> String {
     }
 }
 
+// https://docs.aws.amazon.com/athena/latest/ug/other-notable-limitations.html
+fn visible_table_object(location: &S3Location, key: &str) -> bool {
+    let Some(relative) = key.strip_prefix(&location.key) else {
+        return false;
+    };
+    !key.ends_with('/')
+        && !relative
+            .split('/')
+            .any(|name| name.starts_with('_') || name.starts_with('.'))
+}
+
 async fn list_objects(
     registry: &Weak<ServiceRegistry>,
     scope: &Scope,
@@ -2153,41 +3038,8 @@ async fn list_objects(
     let mut keys = Vec::new();
     let mut token: Option<String> = None;
     loop {
-        let mut uri = format!(
-            "/{}?list-type=2&prefix={}",
-            percent_encode(&location.bucket, false),
-            percent_encode(&location.key, false)
-        );
-        if let Some(token) = &token {
-            uri.push_str("&continuation-token=");
-            uri.push_str(&percent_encode(token, false));
-        }
-        let uri: Uri = uri
-            .parse()
-            .map_err(|_| WorkerFailure::failed("S3 list URI is invalid", 0))?;
-        let response = s3_request(
-            registry,
-            scope,
-            caller,
-            "s3:ListBucket",
-            format!("arn:aws:s3:::{}", location.bucket),
-            Method::GET,
-            uri,
-            HeaderMap::new(),
-            Bytes::new(),
-        )
-        .await?;
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .map_err(|_| WorkerFailure::failed("Failed to read S3 ListObjectsV2 response", 0))?;
-        if !status.is_success() {
-            return Err(WorkerFailure::failed(
-                format!("S3 ListObjectsV2 failed with status {status}"),
-                0,
-            ));
-        }
-        let page = parse_list_objects(&body)?;
+        let page =
+            list_objects_page(registry, scope, caller, location, token.as_deref(), None).await?;
         keys.extend(
             page.keys
                 .into_iter()
@@ -2208,6 +3060,68 @@ async fn list_objects(
         token = Some(next);
     }
     Ok(keys)
+}
+
+async fn list_objects_page(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    location: &S3Location,
+    token: Option<&str>,
+    max_keys: Option<usize>,
+) -> Result<ListPage, WorkerFailure> {
+    let mut uri = format!(
+        "/{}?list-type=2&prefix={}",
+        percent_encode(&location.bucket, false),
+        percent_encode(&location.key, false)
+    );
+    if let Some(max_keys) = max_keys {
+        uri.push_str(&format!("&max-keys={max_keys}"));
+    }
+    if let Some(token) = token {
+        uri.push_str("&continuation-token=");
+        uri.push_str(&percent_encode(token, false));
+    }
+    let uri: Uri = uri
+        .parse()
+        .map_err(|_| WorkerFailure::failed("S3 list URI is invalid", 0))?;
+    let response = s3_request(
+        registry,
+        scope,
+        caller,
+        "s3:ListBucket",
+        format!("arn:aws:s3:::{}", location.bucket),
+        Method::GET,
+        uri,
+        HeaderMap::new(),
+        Bytes::new(),
+    )
+    .await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), MAX_S3_LIST_RESPONSE_BYTES)
+        .await
+        .map_err(|_| WorkerFailure::failed("Failed to read S3 ListObjectsV2 response", 0))?;
+    if !status.is_success() {
+        return Err(WorkerFailure::failed(
+            format!("S3 ListObjectsV2 failed with status {status}"),
+            0,
+        ));
+    }
+    parse_list_objects(&body)
+}
+
+async fn destination_is_empty(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    location: &S3Location,
+) -> Result<bool, WorkerFailure> {
+    Ok(
+        list_objects_page(registry, scope, caller, location, None, Some(1))
+            .await?
+            .keys
+            .is_empty(),
+    )
 }
 
 async fn get_object(
@@ -2342,6 +3256,50 @@ async fn glue_json_request<T: DeserializeOwned>(
     operation: &str,
     body: Value,
 ) -> Result<T, WorkerFailure> {
+    let response =
+        glue_json_response(registry, scope, caller, operation, &body, HeaderMap::new()).await?;
+    let status = response.status();
+    let response_body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .map_err(|_| WorkerFailure::failed("Glue response exceeded the supported limit", 0))?;
+    if !status.is_success() {
+        if operation == "GetTable"
+            && serde_json::from_slice::<Value>(&response_body)
+                .ok()
+                .and_then(|error| {
+                    error["__type"]
+                        .as_str()
+                        .map(|name| name.rsplit('#').next() == Some("EntityNotFoundException"))
+                })
+                == Some(true)
+        {
+            if let (Some(database), Some(table)) =
+                (body["DatabaseName"].as_str(), body["Name"].as_str())
+            {
+                return Err(WorkerFailure::failed(
+                    format!(
+                        "TABLE_NOT_FOUND: Table 'awsdatacatalog.{database}.{table}' does not exist"
+                    ),
+                    0,
+                ));
+            }
+        }
+        return Err(WorkerFailure::failed(
+            format!("Glue {operation} failed with status {status}"),
+            0,
+        ));
+    }
+    serde_json::from_slice(&response_body)
+        .map_err(|_| WorkerFailure::failed(format!("Glue {operation} response is malformed"), 0))
+}
+
+fn authorize_glue_request(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    operation: &str,
+    body: &Value,
+) -> Result<(), WorkerFailure> {
     let root = format!("arn:aws:glue:{}:{}:", scope.region(), scope.account_id());
     let database = body
         .get("DatabaseName")
@@ -2350,6 +3308,7 @@ async fn glue_json_request<T: DeserializeOwned>(
     let table = body
         .get("TableName")
         .or_else(|| body.get("Name"))
+        .or_else(|| body.get("TableInput").and_then(|input| input.get("Name")))
         .and_then(Value::as_str);
     require_iam(
         registry,
@@ -2372,7 +3331,7 @@ async fn glue_json_request<T: DeserializeOwned>(
                 0,
             )?;
         }
-        "GetTable" | "GetPartitions" => {
+        "GetTable" | "GetPartitions" | "UpdateTable" => {
             let database = database
                 .ok_or_else(|| WorkerFailure::failed("Glue database name is missing", 0))?;
             let table =
@@ -2396,13 +3355,24 @@ async fn glue_json_request<T: DeserializeOwned>(
         }
         _ => {}
     }
+    Ok(())
+}
+
+async fn glue_json_response(
+    registry: &Weak<ServiceRegistry>,
+    scope: &Scope,
+    caller: Option<&AthenaCaller>,
+    operation: &str,
+    body: &Value,
+    mut headers: HeaderMap,
+) -> Result<Response, WorkerFailure> {
+    authorize_glue_request(registry, scope, caller, operation, body)?;
     let registry = registry
         .upgrade()
         .ok_or_else(|| WorkerFailure::failed("Service registry is unavailable", 0))?;
     let dispatcher = registry
         .internal_dispatcher()
         .ok_or_else(|| WorkerFailure::failed("Internal dispatcher is unavailable", 0))?;
-    let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/x-amz-json-1.1"),
@@ -2412,22 +3382,15 @@ async fn glue_json_request<T: DeserializeOwned>(
         HeaderValue::from_str(&format!("AWSGlue.{operation}"))
             .map_err(|_| WorkerFailure::failed("Glue operation target is invalid", 0))?,
     );
-    headers.insert(
-        "authorization",
-        HeaderValue::from_static(
-            "AWS4-HMAC-SHA256 Credential=locallycloud/19700101/us-east-1/glue/aws4_request",
-        ),
-    );
-    if let Some(caller) = caller {
-        caller.attach(&mut headers, "glue");
-    }
-    let request_body = serde_json::to_vec(&body)
+    attach_dispatch_identity(&mut headers, caller, scope.region(), "glue")
+        .map_err(|_| WorkerFailure::failed("Invalid Glue dispatch scope", 0))?;
+    let request_body = serde_json::to_vec(body)
         .map(Bytes::from)
         .map_err(|_| WorkerFailure::failed("Failed to serialize Glue request", 0))?;
     let uri: Uri = "/"
         .parse()
         .map_err(|_| WorkerFailure::failed("Glue request URI is invalid", 0))?;
-    let response = dispatcher
+    Ok(dispatcher
         .dispatch_scoped(
             &Method::POST,
             &uri,
@@ -2437,19 +3400,7 @@ async fn glue_json_request<T: DeserializeOwned>(
             scope.account_id(),
             scope.region(),
         )
-        .await;
-    let status = response.status();
-    let response_body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .map_err(|_| WorkerFailure::failed("Glue response exceeded the supported limit", 0))?;
-    if !status.is_success() {
-        return Err(WorkerFailure::failed(
-            format!("Glue {operation} failed with status {status}"),
-            0,
-        ));
-    }
-    serde_json::from_slice(&response_body)
-        .map_err(|_| WorkerFailure::failed(format!("Glue {operation} response is malformed"), 0))
+        .await)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2471,15 +3422,8 @@ async fn s3_request(
     let dispatcher = registry
         .internal_dispatcher()
         .ok_or_else(|| WorkerFailure::failed("Internal dispatcher is unavailable", 0))?;
-    headers.insert(
-        "authorization",
-        HeaderValue::from_static(
-            "AWS4-HMAC-SHA256 Credential=locallycloud/19700101/us-east-1/s3/aws4_request",
-        ),
-    );
-    if let Some(caller) = caller {
-        caller.attach(&mut headers, "s3");
-    }
+    attach_dispatch_identity(&mut headers, caller, scope.region(), "s3")
+        .map_err(|_| WorkerFailure::failed("Invalid S3 dispatch scope", 0))?;
     let request_id = Uuid::new_v4().to_string();
     Ok(dispatcher
         .dispatch_scoped(
@@ -2611,8 +3555,35 @@ mod tests {
     use crate::glue::{GlueHandler, TARGET_PREFIX as GLUE_TARGET_PREFIX};
     use crate::state::AnalyticsState;
 
-    const ACCOUNT_ID: &str = "000000000000";
-    const REGION: &str = "us-east-1";
+    pub(super) const ACCOUNT_ID: &str = "000000000000";
+    pub(super) const REGION: &str = "us-east-1";
+
+    #[test]
+    fn bucket_names_follow_s3_general_purpose_rules() {
+        for name in ["abc", "my-bucket.logs", "1bucket9", &"a".repeat(63)] {
+            assert!(valid_bucket_name(name), "{name} should be valid");
+        }
+        for name in [
+            "",
+            "ab",
+            &"a".repeat(64),
+            "My-bucket",
+            "bucket_name",
+            "-bucket",
+            "bucket.",
+            "a..b",
+            "a.-b",
+            "a-.b",
+            "192.168.5.4",
+            "xn--bucket",
+            "sthree-bucket",
+            "amzn-s3-demo-bucket",
+            "bucket-s3alias",
+            "bucket--ol-s3",
+        ] {
+            assert!(!valid_bucket_name(name), "{name} should be invalid");
+        }
+    }
 
     #[test]
     fn missing_iam_evaluator_does_not_downgrade_authenticated_query() {
@@ -2642,7 +3613,7 @@ mod tests {
         ));
     }
 
-    struct StrictAuthorization {
+    pub(super) struct StrictAuthorization {
         calls: Mutex<Vec<AuthorizationRequest>>,
     }
 
@@ -2680,7 +3651,7 @@ mod tests {
         }
     }
 
-    fn strict_registry() -> (Arc<ServiceRegistry>, Arc<StrictAuthorization>) {
+    pub(super) fn strict_registry() -> (Arc<ServiceRegistry>, Arc<StrictAuthorization>) {
         let (registry, _) = analytics_registry();
         let evaluator = Arc::new(StrictAuthorization {
             calls: Mutex::new(Vec::new()),
@@ -2807,7 +3778,7 @@ mod tests {
             .iter()
             .all(|call| call.delegated_identity == caller.delegated_identity));
         let mut headers = HeaderMap::new();
-        caller.attach(&mut headers, "s3");
+        attach_dispatch_identity(&mut headers, Some(&caller), scope.region(), "s3").unwrap();
         assert_eq!(
             headers[locallycloud_core::integration::identity::PRINCIPAL_HEADER],
             "arn:aws:iam::000000000000:role/reader/sfn"
@@ -2848,16 +3819,50 @@ mod tests {
         assert_eq!(evaluator.calls.lock().unwrap()[0].delegated_identity, None);
         for service in ["s3", "glue"] {
             let mut headers = HeaderMap::new();
-            caller.attach(&mut headers, service);
+            attach_dispatch_identity(&mut headers, Some(&caller), "eu-west-1", service).unwrap();
             assert_eq!(
                 headers.get(locallycloud_core::integration::identity::PRINCIPAL_HEADER),
                 None
             );
             assert_eq!(
                 headers[http::header::AUTHORIZATION],
-                format!("AWS4-HMAC-SHA256 Credential=AKIAREADER/19700101/us-east-1/{service}/aws4_request")
+                format!("AWS4-HMAC-SHA256 Credential=AKIAREADER/19700101/eu-west-1/{service}/aws4_request")
             );
         }
+    }
+
+    #[test]
+    fn execution_parameters_validate_request_lengths() {
+        let valid: StartQueryExecutionRequest = serde_json::from_value(json!({
+            "QueryString": "SELECT ?",
+            "ExecutionParameters": ["'x'"]
+        }))
+        .unwrap();
+        assert_eq!(valid.execution_parameters, Some(vec!["'x'".to_string()]));
+        assert!(validate_start(&valid).is_ok());
+
+        let empty: StartQueryExecutionRequest = serde_json::from_value(json!({
+            "QueryString": "SELECT ?",
+            "ExecutionParameters": [""]
+        }))
+        .unwrap();
+        assert!(validate_start(&empty).is_err());
+        for parameters in [
+            json!([]),
+            json!(["x".repeat(MAX_EXECUTION_PARAMETER_LENGTH + 1)]),
+        ] {
+            let invalid: StartQueryExecutionRequest = serde_json::from_value(json!({
+                "QueryString": "SELECT ?", "ExecutionParameters": parameters
+            }))
+            .unwrap();
+            assert!(validate_start(&invalid).is_err());
+        }
+        let boundary: StartQueryExecutionRequest = serde_json::from_value(json!({
+            "QueryString": "SELECT ?",
+            "ExecutionParameters": ["x".repeat(MAX_EXECUTION_PARAMETER_LENGTH)]
+        }))
+        .unwrap();
+        assert!(validate_start(&boundary).is_ok());
     }
 
     #[test]
@@ -2890,6 +3895,10 @@ mod tests {
                 id: "result".into(),
             },
             Arc::new(Mutex::new(QueryRecord {
+                lazy_result: false,
+                mutation: QueryMutation::None,
+                lifecycle: Arc::default(),
+                persistence: None,
                 id: "result".into(),
                 spec: QuerySpec {
                     query_string: "SELECT id FROM data".into(),
@@ -2898,6 +3907,9 @@ mod tests {
                         output_location: "s3://data/results/".into(),
                     },
                     work_group: None,
+                    engine: workgroups::Engine::V3,
+                    selected_engine: "Athena engine version 3".into(),
+                    managed_results: false,
                 },
                 effective_output_location: S3Location {
                     bucket: "data".into(),
@@ -3094,7 +4106,7 @@ mod tests {
         handler
     }
 
-    struct GlueTraceEntry {
+    pub(super) struct GlueTraceEntry {
         operation: String,
         account_id: String,
         region: String,
@@ -3102,7 +4114,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct GlueTrace {
+    pub(super) struct GlueTrace {
         entries: Mutex<Vec<GlueTraceEntry>>,
     }
 
@@ -3136,7 +4148,7 @@ mod tests {
         }
     }
 
-    fn analytics_registry() -> (Arc<ServiceRegistry>, Arc<GlueTrace>) {
+    pub(super) fn analytics_registry() -> (Arc<ServiceRegistry>, Arc<GlueTrace>) {
         let registry = ServiceRegistry::with_known_services();
         let trace = Arc::new(GlueTrace::default());
         let handler: Arc<dyn NativeHandler> = Arc::new(TracedGlueHandler {
@@ -3161,7 +4173,7 @@ mod tests {
         (registry, trace)
     }
 
-    async fn seed_glue_catalog(registry: &Arc<ServiceRegistry>, scope: &Scope) {
+    pub(super) async fn seed_glue_catalog(registry: &Arc<ServiceRegistry>, scope: &Scope) {
         let weak = Arc::downgrade(registry);
         let database: Result<Value, WorkerFailure> = glue_json_request(
             &weak,
@@ -3232,7 +4244,7 @@ mod tests {
         );
         assert!(matches!(
             count_manifest_list(&manifest_fixture(1, 0, 0, 2), 0),
-            Err(WorkerFailure::Failed { reason, .. }) if reason.contains("delete manifests")
+            Err(WorkerFailure::Failed { reason, .. }) if reason.contains("LOCALLYCLOUD_DUCKDB_BIN")
         ));
         assert!(matches!(
             count_manifest_list(&manifest_fixture(-1, 0, 0, 0), 0),
@@ -3316,6 +4328,10 @@ mod tests {
                 id: id.clone(),
             },
             Arc::new(Mutex::new(QueryRecord {
+                lazy_result: false,
+                mutation: QueryMutation::None,
+                lifecycle: Arc::default(),
+                persistence: None,
                 id: id.clone(),
                 spec: QuerySpec {
                     query_string: "SELECT id, payload FROM events".into(),
@@ -3324,6 +4340,9 @@ mod tests {
                         output_location: "s3://analytics-data/results/".into(),
                     },
                     work_group: None,
+                    engine: workgroups::Engine::V3,
+                    selected_engine: "Athena engine version 3".into(),
+                    managed_results: false,
                 },
                 effective_output_location: S3Location {
                     bucket: "analytics-data".into(),
@@ -3507,6 +4526,44 @@ mod tests {
                 "SELECT SUM(id) AS total FROM analytics_db.csv_items",
                 vec![vec![Some("total".into())], vec![Some("3".into())]],
             ),
+            // LIMIT constrains aggregate output, never the rows being aggregated.
+            // https://docs.aws.amazon.com/athena/latest/ug/select.html
+            (
+                "SELECT COUNT(*) AS total FROM analytics_db.csv_items LIMIT 1",
+                vec![vec![Some("total".into())], vec![Some("2".into())]],
+            ),
+            (
+                "SELECT SUM(id) AS total FROM analytics_db.csv_items LIMIT 1",
+                vec![vec![Some("total".into())], vec![Some("3".into())]],
+            ),
+            (
+                "SELECT COUNT(*) AS total FROM analytics_db.csv_items LIMIT 0",
+                vec![vec![Some("total".into())]],
+            ),
+            (
+                "SELECT SUM(id) AS total FROM analytics_db.csv_items LIMIT 0",
+                vec![vec![Some("total".into())]],
+            ),
+            (
+                "SELECT COUNT(*) AS total FROM analytics_db.json_items LIMIT 0",
+                vec![vec![Some("total".into())]],
+            ),
+            (
+                "SELECT value FROM analytics_db.csv_items WHERE id BETWEEN 2 AND 2 LIMIT 1",
+                vec![vec![Some("value".into())], vec![Some("world".into())]],
+            ),
+            (
+                "SELECT value FROM analytics_db.csv_items WHERE id BETWEEN 2 AND 1",
+                vec![vec![Some("value".into())]],
+            ),
+            (
+                "SELECT 1 AS proof LIMIT 0",
+                vec![vec![Some("proof".into())]],
+            ),
+            (
+                "SELECT COUNT(*) AS total FROM analytics_db.csv_items LIMIT ALL",
+                vec![vec![Some("total".into())], vec![Some("2".into())]],
+            ),
             (oversized_projection.as_str(), Vec::new()),
         ]
         .into_iter()
@@ -3519,12 +4576,19 @@ mod tests {
                     output_location: "s3://analytics-data/results/".into(),
                 },
                 work_group: None,
+                engine: workgroups::Engine::V3,
+                selected_engine: "Athena engine version 3".into(),
+                managed_results: false,
             };
             let output = S3Location {
                 bucket: "analytics-data".into(),
                 key: format!("results/text-{index}.csv"),
             };
             let record = Arc::new(Mutex::new(QueryRecord {
+                lazy_result: false,
+                mutation: QueryMutation::None,
+                lifecycle: Arc::default(),
+                persistence: None,
                 id: format!("text-{index}"),
                 spec: spec.clone(),
                 effective_output_location: output.clone(),
@@ -3644,6 +4708,10 @@ mod tests {
             "public Glue Iceberg CreateTable must succeed"
         );
         let record = Arc::new(Mutex::new(QueryRecord {
+            lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: Arc::default(),
+            persistence: None,
             id: "query-iceberg".into(),
             spec: QuerySpec {
                 query_string: "SELECT COUNT(*) AS n FROM iceberg_events".into(),
@@ -3655,6 +4723,9 @@ mod tests {
                     output_location: "s3://analytics-data/results/".into(),
                 },
                 work_group: None,
+                engine: workgroups::Engine::V3,
+                selected_engine: "Athena engine version 3".into(),
+                managed_results: false,
             },
             effective_output_location: S3Location {
                 bucket: "analytics-data".into(),
@@ -3688,6 +4759,19 @@ mod tests {
         .expect("public S3 result");
         assert_eq!(&result[..], b"\"n\"\n\"5\"\n");
         assert_eq!(record.lock().unwrap().state, QueryState::Succeeded);
+        record.lock().unwrap().state = QueryState::Running;
+        for (limit, expected_rows) in [(1, 2), (0, 1)] {
+            let mut limited = spec.clone();
+            limited.query_string.push_str(&format!(" LIMIT {limit}"));
+            let (result, _) = read_query(&weak, &scope, None, &record, &limited, None)
+                .await
+                .unwrap();
+            assert_eq!(result.rows.len(), expected_rows);
+            if limit == 1 {
+                assert_eq!(result.rows[1][0].as_deref(), Some("5"));
+            }
+        }
+        record.lock().unwrap().state = QueryState::Succeeded;
         let handler = AthenaHandler::new(weak.clone());
         handler.queries.insert(
             QueryKey {
@@ -3859,5 +4943,663 @@ mod tests {
         assert_eq!(entries[0].operation, "GetDatabase");
         assert_eq!(entries[0].account_id, ACCOUNT_ID);
         assert_eq!(entries[0].region, "eu-west-1");
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    struct ServiceRoleFixture {
+        exists: std::sync::atomic::AtomicBool,
+        allowed: bool,
+        creates: std::sync::atomic::AtomicUsize,
+    }
+    impl locallycloud_core::integration::authorization::AuthorizationEvaluator for ServiceRoleFixture {
+        fn authorize(&self, _: AuthorizationRequest) -> Result<(), AuthorizationError> {
+            Ok(())
+        }
+        fn service_linked_role_exists(
+            &self,
+            account: &str,
+            service: &str,
+        ) -> Result<bool, AuthorizationError> {
+            assert_eq!(account, tests::ACCOUNT_ID);
+            assert_eq!(service, "ops.athena.amazonaws.com");
+            Ok(self.exists.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+    #[async_trait]
+    impl NativeHandler for ServiceRoleFixture {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            assert_eq!(request.account_id, tests::ACCOUNT_ID);
+            assert_eq!(request.body,Bytes::from_static(b"Action=CreateServiceLinkedRole&Version=2010-05-08&AWSServiceName=ops.athena.amazonaws.com"));
+            assert!(request.headers[http::header::AUTHORIZATION]
+                .to_str()
+                .unwrap()
+                .contains("Credential=AKIAREADER/"));
+            self.creates
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.allowed {
+                self.exists.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Response::builder()
+                .status(if self.allowed { 200 } else { 403 })
+                .body(Body::empty())
+                .unwrap()
+        }
+    }
+    #[tokio::test]
+    async fn service_role_creation_preserves_caller_and_existing_role_needs_no_creation_grant() {
+        // https://docs.aws.amazon.com/athena/latest/ug/duckdb-permissions.html
+        for (exists, allowed, success, creates) in [
+            (false, true, true, 1),
+            (false, false, false, 1),
+            (true, false, true, 0),
+        ] {
+            let (registry, _) = tests::analytics_registry();
+            let fixture = Arc::new(ServiceRoleFixture {
+                exists: std::sync::atomic::AtomicBool::new(exists),
+                allowed,
+                creates: std::sync::atomic::AtomicUsize::new(0),
+            });
+            registry.register_native_with_authorization_evaluator(
+                ServiceName::new("iam"),
+                locallycloud_core::registry::ServiceMetadata::new(AwsProtocol::Query, None),
+                fixture.clone(),
+                fixture.clone(),
+            );
+            let handler = AthenaHandler::new(Arc::downgrade(&registry));
+            let caller = AthenaCaller {
+                request_identity: RequestIdentity {
+                    account_id: tests::ACCOUNT_ID.into(),
+                    access_key_id: Some("AKIAREADER".into()),
+                    arn: None,
+                },
+                delegated_identity: None,
+            };
+            let result = handler
+                .ensure_service_linked_role(
+                    &Scope::new(tests::ACCOUNT_ID, tests::REGION),
+                    Some(&caller),
+                )
+                .await;
+            assert_eq!(result.is_ok(), success, "exists={exists} allowed={allowed}");
+            if !success {
+                assert!(matches!(
+                    result,
+                    Err(AthenaError::ModeledInvalidRequest {
+                        code: "SLR_CREATION_ACCESS_DENIED",
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(
+                fixture.creates.load(std::sync::atomic::Ordering::SeqCst),
+                creates
+            );
+            let bad = json!({"Name":"bad/name","Configuration":{"EngineVersion":{"SelectedEngineVersion":"DuckDB"}}});
+            let mut request = ServiceRequest {
+                method: Method::POST,
+                uri: Uri::from_static("/"),
+                headers: HeaderMap::new(),
+                body: Bytes::from(bad.to_string()),
+                region: tests::REGION.into(),
+                account_id: tests::ACCOUNT_ID.into(),
+                request_id: "invalid-before-side-effect".into(),
+            };
+            request.headers.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static(CONTENT_TYPE),
+            );
+            request.headers.insert(
+                "x-amz-target",
+                HeaderValue::from_static("AmazonAthena.CreateWorkGroup"),
+            );
+            assert!(handler.process(&request).await.is_err());
+            assert_eq!(
+                fixture.creates.load(std::sync::atomic::Ordering::SeqCst),
+                creates
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocked_workgroup_persistence_does_not_block_async_preflight() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+        let (registry, _) = tests::analytics_registry();
+        let handler = AthenaHandler::new(Arc::downgrade(&registry));
+        let state = handler.state.clone();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holding = tokio::task::spawn_blocking(move || {
+            let _guard = state.workgroups.lock().unwrap();
+            held_tx.send(()).unwrap();
+            // The timeout bounds a regression; correctness depends on release ordering, not elapsed time.
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .is_ok()
+        });
+        held_rx.await.unwrap();
+        let mut request = ServiceRequest {
+            method: Method::POST,
+            uri: Uri::from_static("/"),
+            headers: HeaderMap::new(),
+            body: Bytes::from(json!({"Name":"contended"}).to_string()),
+            region: tests::REGION.into(),
+            account_id: tests::ACCOUNT_ID.into(),
+            request_id: "async-contention".into(),
+        };
+        request.headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(CONTENT_TYPE),
+        );
+        request.headers.insert(
+            "x-amz-target",
+            HeaderValue::from_static("AmazonAthena.CreateWorkGroup"),
+        );
+        let mut operation = Box::pin(handler.process(&request));
+        let pending = poll_fn(|cx| Poll::Ready(operation.as_mut().poll(cx).is_pending())).await;
+        assert!(pending);
+        assert!(
+            release_tx.send(()).is_ok(),
+            "preflight blocked the runtime until the lock-holder timed out"
+        );
+        assert!(holding.await.unwrap());
+        operation.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duckdb_selection_cannot_silently_fall_back_to_builtin_constants() {
+        let (registry, _) = tests::analytics_registry();
+        let fixture = Arc::new(ServiceRoleFixture {
+            exists: std::sync::atomic::AtomicBool::new(true),
+            allowed: false,
+            creates: std::sync::atomic::AtomicUsize::new(0),
+        });
+        registry.register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            locallycloud_core::registry::ServiceMetadata::new(AwsProtocol::Query, None),
+            fixture.clone(),
+            fixture,
+        );
+        let handler = AthenaHandler::new(Arc::downgrade(&registry));
+        let mut request=ServiceRequest {method:Method::POST,uri:Uri::from_static("/"),headers:HeaderMap::new(),body:Bytes::from(json!({"Name":"preview","Configuration":{"EngineVersion":{"SelectedEngineVersion":"DuckDB"}}}).to_string()),region:tests::REGION.into(),account_id:tests::ACCOUNT_ID.into(),request_id:"engine-selection".into()};
+        request.headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(CONTENT_TYPE),
+        );
+        request.headers.insert(
+            "x-amz-target",
+            HeaderValue::from_static("AmazonAthena.CreateWorkGroup"),
+        );
+        handler.process(&request).await.unwrap();
+        request.headers.insert(
+            "x-amz-target",
+            HeaderValue::from_static("AmazonAthena.StartQueryExecution"),
+        );
+        request.body = Bytes::from(
+            json!({"QueryString":"SELECT 42 AS proof","WorkGroup":"preview"}).to_string(),
+        );
+        let started = handler.process(&request).await.unwrap();
+        let id = started["QueryExecutionId"].as_str().unwrap();
+        for _ in 0..100 {
+            let execution = handler
+                .get_query_execution(
+                    QueryExecutionRequest {
+                        query_execution_id: id.into(),
+                    },
+                    &request,
+                )
+                .unwrap();
+            if execution["QueryExecution"]["Status"]["State"] == "FAILED" {
+                assert!(execution["QueryExecution"]["Status"]["StateChangeReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("DuckDB engine is not configured"));
+                assert_eq!(
+                    execution["QueryExecution"]["EngineVersion"]["EffectiveEngineVersion"],
+                    "DuckDB"
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("DuckDB query did not terminate with the missing component error");
+    }
+
+    #[test]
+    fn token_limits_and_unimplemented_result_fields_reject_before_effects() {
+        for (length, valid) in [(31, false), (32, true), (128, true), (129, false)] {
+            let input: StartQueryExecutionRequest = decode(
+                json!({"QueryString":"SELECT 1","ClientRequestToken":"t".repeat(length)})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(validate_start(&input).is_ok(), valid);
+        }
+        for (field, setting) in [
+            (
+                "EncryptionConfiguration",
+                json!({"EncryptionOption":"SSE_KMS","KmsKey":"key"}),
+            ),
+            (
+                "AclConfiguration",
+                json!({"S3AclOption":"BUCKET_OWNER_FULL_CONTROL"}),
+            ),
+            ("ExpectedBucketOwner", json!("111111111111")),
+        ] {
+            let error = decode::<StartQueryExecutionRequest>(
+                json!({"QueryString":"SELECT 1","ResultConfiguration":{field:setting}})
+                    .to_string()
+                    .as_bytes(),
+            );
+            assert!(
+                matches!(error,Err(AthenaError::Unsupported(message)) if message.contains(field))
+            );
+        }
+        let error=decode::<Value>(json!({"Configuration":{"ManagedQueryResultsConfiguration":{"Enabled":true,"EncryptionConfiguration":{"KmsKey":"key"}}}}).to_string().as_bytes());
+        assert!(
+            matches!(error,Err(AthenaError::Unsupported(message)) if message.contains("EncryptionConfiguration"))
+        );
+    }
+
+    #[tokio::test]
+    async fn core_attested_non_role_calls_keep_identity_and_untrusted_headers_cannot_grant_access()
+    {
+        let (registry, _) = tests::strict_registry();
+        let handler = Arc::new(AthenaHandler::new(Arc::downgrade(&registry)));
+        registry.register_native(
+            ServiceName::new("athena"),
+            locallycloud_core::registry::ServiceMetadata::new(
+                AwsProtocol::Json11,
+                Some(TARGET_PREFIX),
+            ),
+            handler.clone(),
+        );
+        let dispatcher = registry.internal_dispatcher().unwrap();
+        for (key, name, expected) in [
+            ("AKIAREADER", "allowed", true),
+            ("AKIADENIED", "denied", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static(CONTENT_TYPE),
+            );
+            headers.insert(
+                "x-amz-target",
+                HeaderValue::from_static("AmazonAthena.CreateWorkGroup"),
+            );
+            headers.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!(
+                    "AWS4-HMAC-SHA256 Credential={key}/19700101/us-east-1/athena/aws4_request"
+                ))
+                .unwrap(),
+            );
+            let response = dispatcher
+                .dispatch_scoped(
+                    &Method::POST,
+                    &Uri::from_static("/"),
+                    &headers,
+                    Bytes::from(json!({"Name":name}).to_string()),
+                    "internal-caller",
+                    tests::ACCOUNT_ID,
+                    tests::REGION,
+                )
+                .await;
+            assert_eq!(response.status().is_success(), expected);
+            assert_eq!(
+                workgroups::resolve(
+                    &handler.state,
+                    &Scope::new(tests::ACCOUNT_ID, tests::REGION),
+                    name
+                )
+                .is_ok(),
+                expected
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(CONTENT_TYPE),
+        );
+        headers.insert(
+            "x-amz-target",
+            HeaderValue::from_static("AmazonAthena.CreateWorkGroup"),
+        );
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static(
+                "AWS4-HMAC-SHA256 Credential=AKIADENIED/19700101/us-east-1/athena/aws4_request",
+            ),
+        );
+        headers.insert(
+            "x-locallycloud-verified-internal-scope",
+            HeaderValue::from_static("1"),
+        );
+        let response = dispatcher
+            .dispatch(
+                &Method::POST,
+                &Uri::from_static("/"),
+                &headers,
+                Bytes::from(json!({"Name":"forged"}).to_string()),
+                "untrusted-caller",
+            )
+            .await;
+        assert!(!response.status().is_success());
+        assert!(workgroups::resolve(
+            &handler.state,
+            &Scope::new(tests::ACCOUNT_ID, tests::REGION),
+            "forged"
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn recursive_delete_removes_query_history_tokens_and_cancels_owned_work() {
+        let (registry, _) = tests::analytics_registry();
+        let handler = AthenaHandler::new(Arc::downgrade(&registry));
+        let scope = Scope::new(tests::ACCOUNT_ID, tests::REGION);
+        let mut request=ServiceRequest {method:Method::POST,uri:Uri::from_static("/"),headers:HeaderMap::new(),body:Bytes::from(json!({"Name":"cleanup","Configuration":{"ManagedQueryResultsConfiguration":{"Enabled":true}}}).to_string()),region:tests::REGION.into(),account_id:tests::ACCOUNT_ID.into(),request_id:"recursive-delete".into()};
+        request.headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(CONTENT_TYPE),
+        );
+        request.headers.insert(
+            "x-amz-target",
+            HeaderValue::from_static("AmazonAthena.CreateWorkGroup"),
+        );
+        handler.process(&request).await.unwrap();
+        assert_eq!(
+            handler.resource_regions(tests::ACCOUNT_ID).await.unwrap(),
+            [tests::REGION]
+        );
+        assert!(handler
+            .resource_regions("999999999999")
+            .await
+            .unwrap()
+            .is_empty());
+        let query = json!({"QueryString":"SELECT 42 AS proof","WorkGroup":"cleanup","ClientRequestToken":"t".repeat(MIN_CLIENT_REQUEST_TOKEN)});
+        request.headers.insert(
+            "x-amz-target",
+            HeaderValue::from_static("AmazonAthena.StartQueryExecution"),
+        );
+        request.body = Bytes::from(query.to_string());
+        let first = handler.process(&request).await.unwrap();
+        let id = first["QueryExecutionId"].as_str().unwrap();
+        let retired = handler.query(tests::ACCOUNT_ID, tests::REGION, id).unwrap();
+        for _ in 0..100 {
+            if retired.lock().unwrap().state == QueryState::Succeeded {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(retired.lock().unwrap().state, QueryState::Succeeded);
+        request.headers.insert(
+            "x-amz-target",
+            HeaderValue::from_static("AmazonAthena.DeleteWorkGroup"),
+        );
+        request.body = Bytes::from(json!({"WorkGroup":"cleanup"}).to_string());
+        assert!(handler.process(&request).await.is_err());
+        assert!(handler.query(tests::ACCOUNT_ID, tests::REGION, id).is_ok());
+        assert!(workgroups::resolve(&handler.state, &scope, "cleanup").is_ok());
+        retired.lock().unwrap().state = QueryState::Running;
+        request.body =
+            Bytes::from(json!({"WorkGroup":"cleanup","RecursiveDeleteOption":true}).to_string());
+        handler.process(&request).await.unwrap();
+        assert_eq!(retired.lock().unwrap().state, QueryState::Cancelled);
+        assert!(handler.query(tests::ACCOUNT_ID, tests::REGION, id).is_err());
+        assert!(handler.tokens.is_empty());
+        assert!(workgroups::resolve(&handler.state, &scope, "cleanup").is_err());
+        request.headers.insert(
+            "x-amz-target",
+            HeaderValue::from_static("AmazonAthena.ListWorkGroups"),
+        );
+        request.body = Bytes::from_static(b"{}");
+        handler.process(&request).await.unwrap();
+        assert!(handler
+            .resource_regions(tests::ACCOUNT_ID)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicitly installed official DuckDB CLI and matching avro/iceberg extensions"]
+    async fn duckdb_executes_flat_glue_sql_and_managed_results() {
+        let executable = std::env::var_os("LOCALLYCLOUD_TEST_DUCKDB_BIN")
+            .expect("set LOCALLYCLOUD_TEST_DUCKDB_BIN");
+        let extensions = std::env::var_os("LOCALLYCLOUD_TEST_DUCKDB_EXTENSIONS_DIR")
+            .expect("set LOCALLYCLOUD_TEST_DUCKDB_EXTENSIONS_DIR");
+        let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-state")
+            .join(format!("athena-preview-{}", Uuid::new_v4()));
+        let (registry, _) = tests::analytics_registry();
+        locallycloud_s3::register(&registry);
+        let scope = Scope::new(tests::ACCOUNT_ID, tests::REGION);
+        let weak = Arc::downgrade(&registry);
+        let created = s3_request(
+            &weak,
+            &scope,
+            None,
+            "s3:CreateBucket",
+            "arn:aws:s3:::analytics-data".into(),
+            Method::PUT,
+            "/analytics-data".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert!(created.status().is_success());
+        tests::seed_glue_catalog(&registry, &scope).await;
+        let _:Value=glue_json_request(&weak,&scope,None,"CreateTable",json!({"CatalogId":scope.account_id(),"DatabaseName":"analytics_db","TableInput":{"Name":"flat_items","StorageDescriptor":{"Columns":[{"Name":"id","Type":"int"},{"Name":"label","Type":"string"}],"Location":"s3://analytics-data/flat-items/","InputFormat":JSON_INPUT_FORMAT,"SerdeInfo":{"SerializationLibrary":JSON_SERDE}}}})).await.unwrap();
+        put_object(&weak,&scope,None,"analytics-data","flat-items/data",Bytes::from_static(b"{\"id\":1,\"label\":\"a\"}\n{\"id\":2,\"label\":\"a\"}\n{\"id\":3,\"label\":\"b\"}\n{\"id\":4,\"label\":\"\"}\n{\"id\":5,\"label\":null}\n"),0).await.unwrap();
+        let handler = AthenaHandler::with_query_engine(
+            weak.clone(),
+            Some(Arc::new(DuckDbEngine::new(
+                executable.into(),
+                extensions.into(),
+                work.clone(),
+            ))),
+        );
+        let spec=QuerySpec { query_string:"SELECT label, SUM(id) AS total FROM analytics_db.flat_items GROUP BY ALL ORDER BY label".into(), context:None,result_configuration:ResultConfiguration{output_location:String::new()},work_group:Some("preview".into()),engine:workgroups::Engine::DuckDB,selected_engine:"DuckDB".into(),managed_results:true };
+        let record = Arc::new(Mutex::new(QueryRecord {
+            lazy_result: false,
+            mutation: QueryMutation::None,
+            lifecycle: Arc::default(),
+            persistence: None,
+            id: "preview-query".into(),
+            spec: spec.clone(),
+            effective_output_location: S3Location {
+                bucket: String::new(),
+                key: String::new(),
+            },
+            state: QueryState::Running,
+            submission_time: 0.0,
+            completion_time: None,
+            reason: None,
+            scanned_bytes: 0,
+            result: None,
+            result_token: "preview-results".into(),
+            caller: None,
+        }));
+        execute_query(
+            &weak,
+            &scope,
+            None,
+            &record,
+            &spec,
+            &S3Location {
+                bucket: String::new(),
+                key: String::new(),
+            },
+            handler.query_engine.as_deref(),
+        )
+        .await
+        .unwrap();
+        let actual = record.lock().unwrap().result.as_ref().unwrap().rows.clone();
+        assert_eq!(
+            actual,
+            vec![
+                vec![Some("label".into()), Some("total".into())],
+                vec![Some("".into()), Some("4".into())],
+                vec![Some("a".into()), Some("3".into())],
+                vec![Some("b".into()), Some("3".into())],
+                vec![None, Some("5".into())]
+            ]
+        );
+        handler.queries.insert(
+            QueryKey {
+                scope: scope.clone(),
+                id: "preview-query".into(),
+            },
+            record,
+        );
+        let request = ServiceRequest {
+            method: Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            region: scope.region().into(),
+            account_id: scope.account_id().into(),
+            request_id: "preview-request".into(),
+        };
+        let results = handler
+            .get_query_results(
+                GetQueryResultsRequest {
+                    query_result_type: None,
+                    query_execution_id: "preview-query".into(),
+                    max_results: Some(10),
+                    next_token: None,
+                },
+                &request,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            results["ResultSet"]["Rows"][1]["Data"][0]["VarCharValue"],
+            ""
+        );
+        handler
+            .query(&request.account_id, &request.region, "preview-query")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .state = QueryState::Running;
+        let cte = "WITH base AS (SELECT id, label, row_number() OVER (PARTITION BY label ORDER BY id DESC) AS rn FROM analytics_db.flat_items) SELECT id, label FROM base WHERE rn = 1 ORDER BY id";
+        let access = duckdb::QueryAccess {
+            registry: &weak,
+            scope: &scope,
+            caller: None,
+            record: &handler
+                .query(&request.account_id, &request.region, "preview-query")
+                .unwrap(),
+        };
+        let (deduplicated, _) = handler
+            .query_engine
+            .as_ref()
+            .unwrap()
+            .query_sql(access, cte, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            deduplicated.rows,
+            vec![
+                vec![Some("id".into()), Some("label".into())],
+                vec![Some("2".into()), Some("a".into())],
+                vec![Some("3".into()), Some("b".into())],
+                vec![Some("4".into()), Some("".into())],
+                vec![Some("5".into()), None],
+            ]
+        );
+        let mut unload_spec = spec.clone();
+        unload_spec.query_string = format!("UNLOAD ({cte}) TO 's3://analytics-data/dedup/' WITH (format='PARQUET', compression='SNAPPY')");
+        let record = handler
+            .query(&request.account_id, &request.region, "preview-query")
+            .unwrap();
+        record.lock().unwrap().spec = unload_spec.clone();
+        execute_query(
+            &weak,
+            &scope,
+            None,
+            &record,
+            &unload_spec,
+            &S3Location {
+                bucket: String::new(),
+                key: String::new(),
+            },
+            handler.query_engine.as_deref(),
+        )
+        .await
+        .unwrap();
+        let uri = record.lock().unwrap().result.as_ref().unwrap().rows[1][0]
+            .clone()
+            .unwrap();
+        let output = parse_s3_location(&uri).unwrap();
+        let body = get_object(&weak, &scope, None, &output.bucket, &output.key, 0)
+            .await
+            .unwrap();
+        let verification = work.join("verify.parquet");
+        tokio::fs::write(&verification, body).await.unwrap();
+        let inspected = tokio::process::Command::new(std::env::var_os("LOCALLYCLOUD_TEST_DUCKDB_BIN").unwrap())
+            .args(["-no-init","-json","-c", &format!("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SELECT * FROM read_parquet('{}') ORDER BY id;", verification.to_str().unwrap().replace('\'', "''"))])
+            .output().await.unwrap();
+        assert!(
+            inspected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&inspected.stderr)
+        );
+        let actual: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+        assert_eq!(
+            actual,
+            json!([{"id":2,"label":"a"},{"id":3,"label":"b"},{"id":4,"label":""},{"id":5,"label":null}])
+        );
+        let _: Value = glue_json_request(&weak,&scope,None,"CreateTable",json!({"CatalogId":scope.account_id(),"DatabaseName":"analytics_db","TableInput":{
+            "Name":"dedup_hive","StorageDescriptor":{"Columns":[{"Name":"id","Type":"int"},{"Name":"label","Type":"string"}],"Location":"s3://analytics-data/dedup/",
+            "InputFormat":flat::PARQUET_INPUT_FORMAT,"SerdeInfo":{"SerializationLibrary":flat::PARQUET_SERDE}}
+        }})).await.unwrap();
+        record.lock().unwrap().state = QueryState::Running;
+        let (hive, _) = handler
+            .query_engine
+            .as_ref()
+            .unwrap()
+            .query_sql(
+                duckdb::QueryAccess {
+                    registry: &weak,
+                    scope: &scope,
+                    caller: None,
+                    record: &record,
+                },
+                &cte.replace("flat_items", "dedup_hive"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hive.rows, deduplicated.rows);
+        let error = handler
+            .query_engine
+            .as_ref()
+            .unwrap()
+            .query_sql(
+                duckdb::QueryAccess {
+                    registry: &weak,
+                    scope: &scope,
+                    caller: None,
+                    record: &handler
+                        .query(&request.account_id, &request.region, "preview-query")
+                        .unwrap(),
+                },
+                "SELECT * FROM read_csv('/etc/passwd')",
+                None,
+            )
+            .await;
+        assert!(error.is_err());
+        drop(handler);
+        tokio::fs::remove_dir_all(work).await.unwrap();
     }
 }

@@ -22,7 +22,21 @@ impl LambdaHandler {
         let name = target.name().to_string();
         let persistence = self.persistence.lock().unwrap().clone();
         let Some(persistence) = persistence else {
+            if function_state_events::StateEvent::is_lifecycle(req) {
+                self.state_events.ensure_memory_capacity()?;
+            }
+            let before = self
+                .store
+                .get(account, region, &name)
+                .map(|function| function.to_configuration_json());
             let response = self.route(req).await?;
+            self.state_events
+                .enqueue_memory(function_state_events::StateEvent::from_result(
+                    req,
+                    &response,
+                    before.as_ref(),
+                ));
+            self.state_events.kick(None, self.registry.clone());
             if target.is_function() {
                 self.sync_reserved(account, region, &name);
             }
@@ -34,6 +48,8 @@ impl LambdaHandler {
             && req.uri.path().trim_matches('/').split('/').count() == 3
         {
             let response = self.route(req).await?;
+            self.state_events
+                .kick(Some(persistence), self.registry.clone());
             self.concurrency
                 .clear_reserved(&function_arn(region, account, &name));
             return Ok(response);
@@ -52,6 +68,10 @@ impl LambdaHandler {
             staged.layers = Arc::new(self.layers.stage_one(account, region, &name));
         }
         let response = staged.route(req).await?;
+        let events = function_state_events::StateEvent::from_result(req, &response, None);
+        let worker_persistence = persistence.clone();
+        let state_events = self.state_events.clone();
+        let registry = self.registry.clone();
         let original_store = self.store.clone();
         let original_layers = self.layers.clone();
         let concurrency = self.concurrency.clone();
@@ -63,13 +83,16 @@ impl LambdaHandler {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             if is_function {
-                persistence.commit_function(
+                persistence.commit_function_with_events(
                     &original_store,
                     &staged.store,
                     &account,
                     &region,
                     &committed_name,
+                    &events,
                 )?;
+                // The commit worker outlives a disconnected request; start delivery there.
+                state_events.kick(Some(worker_persistence), registry);
                 let arn = function_arn(&region, &account, &committed_name);
                 match original_store.get_reserved_concurrency(&account, &region, &committed_name) {
                     Some(Some(value)) => concurrency.set_reserved(&arn, value),
@@ -131,6 +154,13 @@ fn metadata_target(req: &ServiceRequest) -> Result<Option<MetadataTarget>, Lambd
                 &req.region,
             )?)))
         }
+        // A dry run only validates: no metadata transaction, commit or lifecycle event.
+        ["2015-03-31", "functions", _, "code"]
+            if req.method == Method::PUT
+                && crate::control_plane::dry_run(&parse_json(&req.body)?)? =>
+        {
+            Ok(None)
+        }
         [_, "functions", name, ..] => Ok(Some(MetadataTarget::Function(resolve_function_name(
             &percent_decode_path(name),
             &req.region,
@@ -146,7 +176,16 @@ fn metadata_target(req: &ServiceRequest) -> Result<Option<MetadataTarget>, Lambd
                 )?)))
             }
         }
-        ["2018-10-31", "layers", name, ..] => Ok(Some(MetadataTarget::Layer((*name).into()))),
+        ["2018-10-31", "layers", name, ..] => {
+            let reference = crate::layer_policy::LayerReference::from_path(
+                name,
+                "1",
+                &req.region,
+                &req.account_id,
+            )?;
+            reference.require_owner(&req.account_id)?;
+            Ok(Some(MetadataTarget::Layer(reference.name)))
+        }
         _ => Ok(None),
     }
 }

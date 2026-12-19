@@ -3,8 +3,12 @@
 //! Supports persisted S3 trail lifecycle and bounded delivery of the management operations
 //! captured below. Data-event selectors, organization trails and log digests are unavailable.
 
+mod config;
 mod trails;
 
+pub use config::CloudTrailConfig;
+
+use locallycloud_core::integration::authorization::Refusal;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,6 +28,9 @@ use uuid::Uuid;
 const MAX_BODY: usize = 128 * 1024;
 const MAX_HISTORY_PER_SCOPE: usize = 10_000;
 const MAX_TOKENS: usize = 256;
+const MAX_LOOKUP_RESULTS: u64 = 50;
+const MAX_LOOKUP_ATTRIBUTE_BYTES: usize = 2000;
+const MAX_LOOKUP_TOKEN_BYTES: usize = 128;
 const HISTORY_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 const TOKEN_AGE: Duration = Duration::from_secs(15 * 60);
 
@@ -37,6 +44,13 @@ struct AuditEvent {
     name: String,
     source: String,
     error_code: Option<String>,
+}
+
+enum LookupAttribute<'a> {
+    Name(&'a str),
+    Source(&'a str),
+    Id(&'a str),
+    ReadOnly(bool),
 }
 
 struct Page {
@@ -70,9 +84,18 @@ impl CloudTrailService {
         registry: std::sync::Weak<locallycloud_core::registry::ServiceRegistry>,
         db: Arc<locallycloud_state::StateDb>,
     ) -> Result<Arc<Self>, String> {
+        Self::with_state_and_config(registry, db, CloudTrailConfig::default())
+    }
+
+    pub fn with_state_and_config(
+        registry: std::sync::Weak<locallycloud_core::registry::ServiceRegistry>,
+        db: Arc<locallycloud_state::StateDb>,
+        config: CloudTrailConfig,
+    ) -> Result<Arc<Self>, String> {
+        config.validate()?;
         Ok(Arc::new(Self {
             state: Mutex::new(State::default()),
-            trails: trails::Trails::with_state(registry, db)?,
+            trails: trails::Trails::with_state(registry, db, config)?,
         }))
     }
 
@@ -97,18 +120,16 @@ impl CloudTrailService {
                 "Insights event history is unavailable",
             ));
         }
-        let max = match body.get("MaxResults") {
-            None => 50,
-            Some(value) => value
-                .as_u64()
-                .filter(|count| (1..=50).contains(count))
-                .ok_or_else(|| {
-                    Error::new(
-                        "InvalidMaxResultsException",
-                        "MaxResults must be between 1 and 50",
-                    )
-                })? as usize,
-        };
+        let max = body
+            .get("MaxResults")
+            .map_or(Some(MAX_LOOKUP_RESULTS), Value::as_u64)
+            .filter(|count| (1..=MAX_LOOKUP_RESULTS).contains(count))
+            .ok_or_else(|| {
+                Error::new(
+                    "InvalidMaxResultsException",
+                    format!("MaxResults must be between 1 and {MAX_LOOKUP_RESULTS}"),
+                )
+            })? as usize;
         let start = parse_time(body.get("StartTime"))?;
         let end = parse_time(body.get("EndTime"))?;
         if start.zip(end).is_some_and(|(start, end)| start > end) {
@@ -132,16 +153,16 @@ impl CloudTrailService {
                     .get("AttributeValue")
                     .and_then(Value::as_str)
                     .ok_or_else(invalid_attribute)?;
-                if value.is_empty() || value.len() > 2000 {
+                if value.is_empty() || value.len() > MAX_LOOKUP_ATTRIBUTE_BYTES {
                     return Err(invalid_attribute());
                 }
                 match key {
-                    "EventName" | "EventSource" | "EventId" | "ReadOnly" => {
-                        if key == "ReadOnly" && value != "true" && value != "false" {
-                            return Err(invalid_attribute());
-                        }
-                        Some((key.to_string(), value.to_string()))
-                    }
+                    "EventName" => Some(LookupAttribute::Name(value)),
+                    "EventSource" => Some(LookupAttribute::Source(value)),
+                    "EventId" => Some(LookupAttribute::Id(value)),
+                    "ReadOnly" => Some(LookupAttribute::ReadOnly(
+                        value.parse().map_err(|_| invalid_attribute())?,
+                    )),
                     _ => {
                         return Err(Error::new(
                             "UnsupportedOperationException",
@@ -162,7 +183,7 @@ impl CloudTrailService {
         let (events, offset) = if let Some(token) = body.get("NextToken") {
             let token = token
                 .as_str()
-                .filter(|token| token.len() <= 128)
+                .filter(|token| token.len() <= MAX_LOOKUP_TOKEN_BYTES)
                 .ok_or_else(invalid_token)?;
             let page = state.pages.get(token).ok_or_else(invalid_token)?;
             if page.scope != scope || page.query != query {
@@ -179,15 +200,12 @@ impl CloudTrailService {
                 .filter(|event| event.time >= cutoff)
                 .filter(|event| start.is_none_or(|time| epoch(event.time) >= time))
                 .filter(|event| end.is_none_or(|time| epoch(event.time) <= time))
-                .filter(|event| match attribute.as_ref() {
+                .filter(|event| match attribute {
                     None => true,
-                    Some((key, value)) => match key.as_str() {
-                        "EventName" => &event.name == value,
-                        "EventSource" => &event.source == value,
-                        "EventId" => &event.id == value,
-                        "ReadOnly" => value == "false",
-                        _ => false,
-                    },
+                    Some(LookupAttribute::Name(value)) => event.name == value,
+                    Some(LookupAttribute::Source(value)) => event.source == value,
+                    Some(LookupAttribute::Id(value)) => event.id == value,
+                    Some(LookupAttribute::ReadOnly(value)) => !value,
                 })
                 .cloned()
                 .collect();
@@ -375,11 +393,26 @@ fn render_event(event: &AuditEvent) -> Value {
 #[derive(Debug)]
 struct Error {
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
+}
+const ACCESS_DENIED: &str = "AccessDeniedException";
+const UNEXPLAINED_DENIAL: &str = "CloudTrail operation is not authorized";
+
+/// AWS explains same-account IAM denials; other refusals keep the generic message.
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            code: ACCESS_DENIED,
+            message: refusal.message_or(UNEXPLAINED_DENIAL).into(),
+        }
+    }
 }
 impl Error {
-    fn new(code: &'static str, message: &'static str) -> Self {
-        Self { code, message }
+    fn new(code: &'static str, message: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
     }
     fn internal() -> Self {
         Self::new(
@@ -390,7 +423,7 @@ impl Error {
     fn render(self, request_id: &str) -> Response {
         let status = if self.code == "CloudTrailServiceException" {
             500
-        } else if self.code == "AccessDeniedException" {
+        } else if self.code == ACCESS_DENIED {
             403
         } else {
             400

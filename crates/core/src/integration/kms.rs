@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Contract version understood by the registry and internal callers.
-pub const KMS_INTERNAL_API_VERSION: u16 = 7;
+pub const KMS_INTERNAL_API_VERSION: u16 = 9;
 
 #[derive(Clone, Copy)]
 pub enum KmsDataKeyAction {
@@ -37,10 +37,48 @@ pub struct KmsCallContext {
     pub region: String,
     pub request_id: String,
     pub caller_arn: Option<String>,
+    /// Stable IAM identity derived from authenticated operator or delegated role scope.
+    pub grant_principal_id: Option<String>,
+    /// An exact service-created grant bound to one DynamoDB table incarnation.
+    pub replication_grant_id: Option<String>,
+    /// Resource identity of an attested AWS service producer, when supplied by that producer.
+    pub source: Option<KmsServiceSource>,
     /// True only when the stored IAM identity policy explicitly permits this operation.
     pub iam_policy_allowed: bool,
     /// Explicit IAM deny or an unresolved/boundary-limited identity; cannot be overridden by key policy.
     pub iam_policy_denied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KmsServiceSource {
+    pub arn: String,
+    pub account_id: String,
+}
+
+impl KmsServiceSource {
+    fn from_request(request: &crate::handler::ServiceRequest, principal: &str) -> Option<Self> {
+        let arn = request
+            .headers
+            .get("x-locallycloud-source-arn")?
+            .to_str()
+            .ok()?;
+        let account_id = request
+            .headers
+            .get("x-locallycloud-source-account")?
+            .to_str()
+            .ok()?;
+        let source = super::arn::Arn::parse(arn).ok()?;
+        if account_id != request.account_id
+            || source.account_id != account_id
+            || principal.strip_suffix(".amazonaws.com") != Some(source.service.as_str())
+        {
+            return None;
+        }
+        Some(Self {
+            arn: arn.into(),
+            account_id: account_id.into(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +211,13 @@ pub struct KmsValidateKeyOutput {
     pub key_arn: String,
 }
 
+pub struct KmsReplicationGrantRequest {
+    pub call: KmsCallContext,
+    pub key_id: String,
+    pub table_name: String,
+    pub storage_id: uuid::Uuid,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum KmsInternalError {
     #[error("KMS internal capability is unavailable")]
@@ -205,6 +250,12 @@ pub trait KmsInternalApi: Send + Sync {
     ) -> Result<(), KmsInternalError> {
         Err(KmsInternalError::Unavailable)
     }
+    fn create_replication_grant(
+        &self,
+        _request: KmsReplicationGrantRequest,
+    ) -> Result<String, KmsInternalError> {
+        Err(KmsInternalError::Unavailable)
+    }
     fn version(&self) -> u16 {
         KMS_INTERNAL_API_VERSION
     }
@@ -225,6 +276,31 @@ pub trait KmsInternalApi: Send + Sync {
 }
 
 impl super::InternalDispatcher {
+    pub fn kms_grant_principal_id(
+        &self,
+        identity: &super::RequestIdentity,
+        delegated: Option<&super::identity::CallerIdentity>,
+    ) -> Option<String> {
+        let evaluator = self
+            .registry
+            .upgrade()?
+            .authorization_evaluator(&crate::registry::ServiceName::new("iam"))?;
+        match delegated {
+            Some(super::identity::CallerIdentity::AssumedRole { role_arn, .. }) => {
+                evaluator.iam_principal_id(role_arn)
+            }
+            Some(super::identity::CallerIdentity::ServicePrincipal { .. }) => None,
+            _ => {
+                let caller = evaluator.resolve_caller_metadata(identity).ok()??;
+                let (principal_id, _) = caller
+                    .user_id
+                    .split_once(':')
+                    .unwrap_or((&caller.user_id, ""));
+                Some(principal_id.to_owned())
+            }
+        }
+    }
+
     /// Resolve the concrete key and preserve the authenticated caller for a native KMS hop.
     /// Identity permission is evidence for key-policy delegation, never a substitute for it.
     pub async fn kms_call_context(
@@ -283,6 +359,14 @@ impl super::InternalDispatcher {
             region: request.region.clone(),
             request_id: request.request_id.clone(),
             caller_arn,
+            grant_principal_id: if action == "kms:Decrypt" && service_principal.is_none() {
+                self.kms_grant_principal_id(&identity, delegated_identity.as_ref())
+            } else {
+                None
+            },
+            replication_grant_id: None,
+            source: service_principal
+                .and_then(|principal| KmsServiceSource::from_request(request, principal)),
             iam_policy_allowed: false,
             iam_policy_denied: false,
         };

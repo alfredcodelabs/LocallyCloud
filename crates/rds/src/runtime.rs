@@ -26,7 +26,7 @@ impl PostgresRuntime {
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
-    #[error("PostgreSQL runtime unavailable: install PostgreSQL 16 or later from your distribution (the newest it provides) or set LOCALLYCLOUD_PG_BIN_DIR to a bin directory containing initdb, pg_ctl, postgres, psql and pg_basebackup")]
+    #[error("PostgreSQL runtime unavailable: install PostgreSQL {minimum} or later from your distribution (the newest it provides) or set LOCALLYCLOUD_PG_BIN_DIR to a bin directory containing initdb, pg_ctl, postgres, psql and pg_basebackup", minimum = MIN_MAJOR)]
     Missing,
     #[error("PostgreSQL toolchain in {directory} is incomplete: missing {tool}")]
     Incomplete {
@@ -62,14 +62,15 @@ pub async fn resolve(
     path: Option<&OsStr>,
     distribution_roots: &[PathBuf],
 ) -> Result<PostgresRuntime, RuntimeError> {
+    let timeout = crate::RdsRuntimeConfig::default().tool_check_timeout();
     if let Some(directory) = explicit {
-        return validate(directory).await;
+        return validate(directory, timeout).await;
     }
 
     if let Some(path) = path {
         for directory in std::env::split_paths(path) {
             if directory.join("postgres").is_file() {
-                if let Ok(runtime) = validate(&directory).await {
+                if let Ok(runtime) = validate(&directory, timeout).await {
                     return Ok(runtime);
                 }
             }
@@ -77,7 +78,7 @@ pub async fn resolve(
     }
 
     for directory in distribution_candidates(distribution_roots) {
-        if let Ok(runtime) = validate(&directory).await {
+        if let Ok(runtime) = validate(&directory, timeout).await {
             return Ok(runtime);
         }
     }
@@ -110,7 +111,10 @@ pub async fn resolve_from_env() -> Result<PostgresRuntime, RuntimeError> {
     resolve(explicit.as_deref(), path.as_deref(), &roots).await
 }
 
-async fn validate(directory: &Path) -> Result<PostgresRuntime, RuntimeError> {
+pub(crate) async fn validate(
+    directory: &Path,
+    timeout: Duration,
+) -> Result<PostgresRuntime, RuntimeError> {
     let mut common_version: Option<String> = None;
     for tool in TOOLS {
         let binary = directory.join(tool);
@@ -121,7 +125,7 @@ async fn validate(directory: &Path) -> Result<PostgresRuntime, RuntimeError> {
             });
         }
         let output = tokio::time::timeout(
-            Duration::from_secs(5),
+            timeout,
             Command::new(&binary)
                 .kill_on_drop(true)
                 .arg("--version")
@@ -131,7 +135,10 @@ async fn validate(directory: &Path) -> Result<PostgresRuntime, RuntimeError> {
         .map_err(|_| RuntimeError::Execution {
             directory: directory.to_path_buf(),
             tool,
-            reason: "version check timed out after 5 seconds".to_owned(),
+            reason: format!(
+                "version check timed out after {} seconds",
+                timeout.as_secs()
+            ),
         })?
         .map_err(|error| RuntimeError::Execution {
             directory: directory.to_path_buf(),
