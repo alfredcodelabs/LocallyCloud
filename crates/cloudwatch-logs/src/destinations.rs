@@ -2,7 +2,9 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use locallycloud_core::handler::ServiceRequest;
 use locallycloud_core::integration::arn::Arn;
-use locallycloud_core::integration::authorization::{verified_caller, AuthorizationRequest};
+use locallycloud_core::integration::authorization::{
+    verified_caller, AuthorizationError, AuthorizationRequest,
+};
 use locallycloud_core::integration::request_context::verified_request_context;
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,7 @@ use crate::error::LogsError;
 use crate::model::{GroupKey, ScopeKey};
 use crate::persistence::{remove, row};
 use crate::store::LogsStore;
-use crate::subscription_target::{Destination, StreamDestination};
+use crate::subscription_target::{authorize_role, source_arn, Destination, StreamDestination};
 
 const MAX_NAME_BYTES: usize = 512;
 const MAX_PAGE_SIZE: usize = 50;
@@ -22,6 +24,7 @@ const MAX_TOKEN_BYTES: usize = 8192;
 const MAX_POLICY_BYTES: usize = 5120;
 const ROW_KIND: &str = "destination";
 const SUBSCRIBE_ACTION: &str = "logs:PutSubscriptionFilter";
+const SENDER_ROLE_ACTION: &str = "logs:PutLogEvents";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct DestinationRef {
@@ -29,10 +32,12 @@ pub(crate) struct DestinationRef {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sender_role_arn: Option<String>,
 }
 
 impl DestinationRef {
-    pub(crate) fn from_arn(arn: Arn) -> Result<Self, LogsError> {
+    pub(crate) fn from_arn(arn: Arn, sender_role_arn: Option<String>) -> Result<Self, LogsError> {
         let name = arn
             .resource
             .strip_prefix("destination:")
@@ -45,6 +50,7 @@ impl DestinationRef {
             scope: ScopeKey::new(&arn.account_id, &arn.region),
             name: name.into(),
             generation: None,
+            sender_role_arn,
         })
     }
 
@@ -56,6 +62,7 @@ impl DestinationRef {
             scope,
             name,
             generation: None,
+            sender_role_arn: None,
         })
     }
 
@@ -304,6 +311,7 @@ pub(crate) fn describe(
     let mut last = None;
     for ((_, name), destination) in matches.by_ref().take(limit) {
         let reference = DestinationRef {
+            sender_role_arn: None,
             scope: scope.clone(),
             name: name.clone(),
             generation: None,
@@ -337,6 +345,7 @@ pub(crate) fn authorize_subscription(
     store: &LogsStore,
     registry: &ServiceRegistry,
     reference: &mut DestinationRef,
+    group: &GroupKey,
     request: &ServiceRequest,
 ) -> Result<(), LogsError> {
     let denied = || LogsError::AccessDenied("Caller cannot subscribe to this destination".into());
@@ -359,6 +368,31 @@ pub(crate) fn authorize_subscription(
             &reference.scope.account_id,
         )
         .map_err(|_| denied())?;
+    if let Some(role_arn) = reference.sender_role_arn.as_deref() {
+        // AWS validates the sender role against the source log group. The recipient's
+        // destination role still owns delivery to the target stream.
+        // https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CreateSubscriptionFilter-IAMrole.html
+        let source = source_arn(&group.scope, &group.name);
+        authorize_role(
+            registry,
+            &group.scope,
+            &source,
+            role_arn,
+            SENDER_ROLE_ACTION,
+            &format!("{source}:*"),
+            Some(request),
+        )
+        .map_err(|error| match error {
+            AuthorizationError::Denied | AuthorizationError::InvalidRequest => {
+                LogsError::AccessDenied(
+                    "The sender role cannot be assigned to this subscription".into(),
+                )
+            }
+            AuthorizationError::Internal | AuthorizationError::Unavailable => {
+                LogsError::OperationUnavailable("Sender role authorization is unavailable".into())
+            }
+        })?;
+    }
     reference.generation = Some(destination.generation);
     Ok(())
 }

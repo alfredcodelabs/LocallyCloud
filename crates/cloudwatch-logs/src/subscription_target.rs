@@ -89,12 +89,10 @@ impl Destination {
             return Err(invalid_destination());
         }
         if arn.service == "logs" && arn.account_id != scope.account_id {
-            if role.is_some() {
-                return Err(LogsError::InvalidParameter(
-                    "roleArn is not supported for this logical destination".into(),
-                ));
+            if let Some(role_arn) = role.as_deref() {
+                validate_role_arn(role_arn, scope)?;
             }
-            return crate::destinations::DestinationRef::from_arn(arn).map(Self::Logical);
+            return crate::destinations::DestinationRef::from_arn(arn, role).map(Self::Logical);
         }
         if arn.account_id != scope.account_id {
             return Err(invalid_destination());
@@ -125,24 +123,7 @@ impl Destination {
                 "roleArn is required for a stream destination".into(),
             )),
             (Some(kind), Some(role_arn)) => {
-                let prefix = format!("arn:aws:iam::{}:role/", scope.account_id);
-                if role_arn.len() > MAX_ROLE_ARN_BYTES
-                    || !role_arn.strip_prefix(&prefix).is_some_and(|path| {
-                        !path.is_empty()
-                            && !path.ends_with('/')
-                            && path.bytes().all(|b| {
-                                b.is_ascii_alphanumeric()
-                                    || matches!(
-                                        b,
-                                        b'_' | b'-' | b'/' | b'+' | b'=' | b',' | b'.' | b'@'
-                                    )
-                            })
-                    })
-                {
-                    return Err(LogsError::InvalidParameter(
-                        "roleArn must identify a role in this account".into(),
-                    ));
-                }
+                validate_role_arn(&role_arn, scope)?;
                 Ok(Self::Stream(StreamDestination {
                     kind,
                     arn: value.into(),
@@ -155,7 +136,8 @@ impl Destination {
 
     pub(crate) fn role_arn(&self) -> Option<&str> {
         match self {
-            Self::Lambda(_) | Self::Logical(_) => None,
+            Self::Lambda(_) => None,
+            Self::Logical(reference) => reference.sender_role_arn.as_deref(),
             Self::Stream(stream) => Some(&stream.role_arn),
         }
     }
@@ -170,6 +152,25 @@ impl Destination {
             Self::Logical(_) => FIREHOSE_RECORD_BYTES,
         }
     }
+}
+
+fn validate_role_arn(role_arn: &str, scope: &ScopeKey) -> Result<(), LogsError> {
+    let prefix = format!("arn:aws:iam::{}:role/", scope.account_id);
+    if role_arn.len() > MAX_ROLE_ARN_BYTES
+        || !role_arn.strip_prefix(&prefix).is_some_and(|path| {
+            !path.is_empty()
+                && !path.ends_with('/')
+                && path.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'-' | b'/' | b'+' | b'=' | b',' | b'.' | b'@')
+                })
+        })
+    {
+        return Err(LogsError::InvalidParameter(
+            "roleArn must identify a role in this account".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn invalid_destination() -> LogsError {
@@ -245,34 +246,15 @@ impl StreamDestination {
         source: &str,
         operator: Option<&ServiceRequest>,
     ) -> Result<(), AuthorizationError> {
-        let evaluator = registry
-            .authorization_evaluator(&ServiceName::new("iam"))
-            .ok_or(AuthorizationError::Unavailable)?;
-        let mut authorization = ServiceRoleAuthorizationRequest {
-            execution_region: Some(owner.region.clone()),
-            role_arn: self.role_arn.clone(),
-            source_arn: Some(source.into()),
-            service_principal: LOGS_PRINCIPAL.into(),
-            action: self.kind.action().into(),
-            resource: self.arn.clone(),
-            caller: RequestIdentity {
-                account_id: owner.account_id.clone(),
-                access_key_id: None,
-                arn: None,
-            },
-            caller_context: Default::default(),
-            delegated_caller: None,
-        };
-        if let Some(request) = operator {
-            if evaluator.strict_sigv4_required() {
-                (authorization.caller, authorization.delegated_caller) =
-                    verified_caller(evaluator.as_ref(), request)?;
-                authorization.caller_context = verified_request_context(request);
-            }
-            evaluator.authorize_service_role(authorization)
-        } else {
-            evaluator.authorize_service_role_execution(authorization)
-        }
+        authorize_role(
+            registry,
+            owner,
+            source,
+            &self.role_arn,
+            self.kind.action(),
+            &self.arn,
+            operator,
+        )
     }
 
     pub(crate) fn call(
@@ -357,6 +339,45 @@ impl StreamDestination {
     }
 }
 
+pub(crate) fn authorize_role(
+    registry: &ServiceRegistry,
+    owner: &ScopeKey,
+    source: &str,
+    role_arn: &str,
+    action: &str,
+    resource: &str,
+    operator: Option<&ServiceRequest>,
+) -> Result<(), AuthorizationError> {
+    let evaluator = registry
+        .authorization_evaluator(&ServiceName::new("iam"))
+        .ok_or(AuthorizationError::Unavailable)?;
+    let mut authorization = ServiceRoleAuthorizationRequest {
+        execution_region: Some(owner.region.clone()),
+        role_arn: role_arn.into(),
+        source_arn: Some(source.into()),
+        service_principal: LOGS_PRINCIPAL.into(),
+        action: action.into(),
+        resource: resource.into(),
+        caller: RequestIdentity {
+            account_id: owner.account_id.clone(),
+            access_key_id: None,
+            arn: None,
+        },
+        caller_context: Default::default(),
+        delegated_caller: None,
+    };
+    if let Some(request) = operator {
+        if evaluator.strict_sigv4_required() {
+            (authorization.caller, authorization.delegated_caller) =
+                verified_caller(evaluator.as_ref(), request)?;
+            authorization.caller_context = verified_request_context(request);
+        }
+        evaluator.authorize_service_role(authorization)
+    } else {
+        evaluator.authorize_service_role_execution(authorization)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,6 +397,42 @@ mod tests {
         })).unwrap();
         assert!(matches!(delivery.destination, Destination::Lambda(ref name) if name == "worker"));
         assert!(!delivery.random_distribution);
+    }
+
+    #[test]
+    fn logical_destination_keeps_only_a_sender_account_role() {
+        let sender = ScopeKey::new("111122223333", "us-east-1");
+        let arn = "arn:aws:logs:us-east-1:444455556666:destination:receiver";
+        let sender_role = "arn:aws:iam::111122223333:role/log-validation";
+        let recipient_role = "arn:aws:iam::444455556666:role/log-delivery";
+        assert!(matches!(
+            Destination::parse(arn, Some(recipient_role.into()), &sender),
+            Err(LogsError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            Destination::parse(
+                "arn:aws:lambda:us-east-1:111122223333:function:worker",
+                Some(sender_role.into()),
+                &sender,
+            ),
+            Err(LogsError::InvalidParameter(_))
+        ));
+        let destination = Destination::parse(arn, Some(sender_role.into()), &sender).unwrap();
+        let row = serde_json::to_value(destination).unwrap();
+        let restored: Destination = serde_json::from_value(row).unwrap();
+        assert_eq!(restored.role_arn(), Some(sender_role));
+        assert!(matches!(
+            restored,
+            Destination::Logical(reference) if reference.arn() == arn
+        ));
+
+        let legacy: Destination = serde_json::from_value(json!({
+            "scope": {"account_id":"444455556666","region":"us-east-1"},
+            "name": "receiver"
+        }))
+        .unwrap();
+        assert!(matches!(&legacy, Destination::Logical(_)));
+        assert!(legacy.role_arn().is_none());
     }
 
     #[test]

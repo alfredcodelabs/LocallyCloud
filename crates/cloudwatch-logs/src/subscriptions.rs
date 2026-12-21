@@ -60,23 +60,26 @@ pub(crate) async fn put(
     }
     let mut destination = Destination::parse(&request.destination_arn, request.role_arn, &scope)?;
     let pattern = Arc::new(FilterPattern::compile(Some(&request.filter_pattern))?);
+    let group = GroupKey {
+        scope,
+        name: request.log_group_name,
+    };
 
     match &mut destination {
         Destination::Lambda(function_name) => {
-            validate_lambda(registry, &scope, &request.log_group_name, function_name).await?;
+            validate_lambda(registry, &group.scope, &group.name, function_name).await?;
         }
         Destination::Stream(stream) => {
-            stream.validate(registry, &scope, &request.log_group_name, operator)?;
+            stream.validate(registry, &group.scope, &group.name, operator)?;
         }
         Destination::Logical(reference) => {
-            crate::destinations::authorize_subscription(store, registry, reference, operator)?;
+            crate::destinations::authorize_subscription(
+                store, registry, reference, &group, operator,
+            )?;
         }
     }
     store.put_subscription_filter(
-        &GroupKey {
-            scope,
-            name: request.log_group_name,
-        },
+        &group,
         SubscriptionFilter {
             name: request.filter_name,
             pattern_text: request.filter_pattern,

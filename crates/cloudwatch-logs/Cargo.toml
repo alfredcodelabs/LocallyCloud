@@ -20,7 +20,7 @@ base64.workspace = true
 flate2.workspace = true
 hmac.workspace = true
 sha2.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 tokio.workspace = true
 regex = "=1.13.1"

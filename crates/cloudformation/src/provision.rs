@@ -79,6 +79,9 @@ enum GlobalTableChange {
     Stream(Value),
 }
 
+const REPLICA_SSE_FIELD: &str = "SSESpecification";
+const LEGACY_REPLICA_SSE_FIELD: &str = "ReplicaSSESpecification";
+
 /// Built-in resource types supported by this provisioner; custom types are checked separately.
 pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     amplify::APP,
@@ -2503,7 +2506,8 @@ impl Provisioner {
                     "Region",
                     "Tags",
                     "PointInTimeRecoverySpecification",
-                    "ReplicaSSESpecification",
+                    REPLICA_SSE_FIELD,
+                    LEGACY_REPLICA_SSE_FIELD,
                 ],
             )?;
             dynamodb_tags(logical_id, entry)?;
@@ -7974,12 +7978,19 @@ fn dynamodb_known_object_fields(
 }
 
 fn dynamodb_replica_key<'a>(props: &'a Value, region: &str) -> Option<&'a Value> {
-    props
+    let replica = props
         .get("Replicas")?
         .as_array()?
         .iter()
-        .find(|replica| replica.get("Region").and_then(Value::as_str) == Some(region))?
-        .pointer("/ReplicaSSESpecification/KMSMasterKeyId")
+        .find(|replica| replica.get("Region").and_then(Value::as_str) == Some(region))?;
+    let (_, specification) = dynamodb_replica_sse_field(replica)?;
+    specification.get("KMSMasterKeyId")
+}
+
+fn dynamodb_replica_sse_field(replica: &Value) -> Option<(&'static str, &Value)> {
+    [REPLICA_SSE_FIELD, LEGACY_REPLICA_SSE_FIELD]
+        .into_iter()
+        .find_map(|field| replica.get(field).map(|value| (field, value)))
 }
 
 fn validate_dynamodb_replica_encryption(
@@ -7987,22 +7998,22 @@ fn validate_dynamodb_replica_encryption(
     replica: &Value,
     allow_regional_key: bool,
 ) -> Result<(), CfnError> {
-    if replica.get("SSESpecification").is_some() {
-        return Err(CfnError::Unsupported(format!(
-            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].SSESpecification"
-        )));
-    }
-    let Some(specification) = replica.get("ReplicaSSESpecification") else {
+    let Some((field, specification)) = dynamodb_replica_sse_field(replica) else {
         return Ok(());
     };
+    let property = format!("Replicas[].{field}");
     if !allow_regional_key {
         return Err(CfnError::Unsupported(format!(
-            "AWS::DynamoDB::GlobalTable {logical_id} does not support Replicas[].ReplicaSSESpecification for multi-account replication"
+            "AWS::DynamoDB::GlobalTable {logical_id} does not support {property} for multi-account replication"
         )));
     }
-    let property = "Replicas[].ReplicaSSESpecification";
-    dynamodb_known_object_fields(logical_id, property, specification, &["KMSMasterKeyId"])?;
-    dynamodb_required_string(logical_id, specification, "KMSMasterKeyId", property)?;
+    if field == REPLICA_SSE_FIELD && replica.get(LEGACY_REPLICA_SSE_FIELD).is_some() {
+        return Err(CfnError::Validation(format!(
+            "AWS::DynamoDB::GlobalTable {logical_id} cannot specify {property} and Replicas[].{LEGACY_REPLICA_SSE_FIELD} on the same replica"
+        )));
+    }
+    dynamodb_known_object_fields(logical_id, &property, specification, &["KMSMasterKeyId"])?;
+    dynamodb_required_string(logical_id, specification, "KMSMasterKeyId", &property)?;
     Ok(())
 }
 
@@ -10595,7 +10606,7 @@ mod tests {
         p.update_dynamodb_table("Table", &current, &previous, &props)
             .await
             .unwrap();
-        let calls = recorder.0.lock().unwrap();
+        let calls = recorder.0.lock().unwrap().clone();
         let reset = calls
             .iter()
             .rev()
@@ -10605,6 +10616,50 @@ mod tests {
         let mut global = previous;
         global["Replicas"] = json!([{"Region":"us-east-1"}]);
         assert!(p.global_table_properties("Global", &global).is_err());
+
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-dynamodb-globaltable-replicaspecification.html
+        global["SSESpecification"] = json!({"SSEEnabled":true,"SSEType":"KMS"});
+        global["StreamSpecification"] = json!({"StreamViewType":"NEW_AND_OLD_IMAGES"});
+        global["Replicas"][0][REPLICA_SSE_FIELD] = json!({"KMSMasterKeyId":"alias/primary"});
+        let current = p
+            .dynamodb_global_table("Global", "stack", &global)
+            .await
+            .unwrap();
+        let mut replicated = global.clone();
+        replicated["Replicas"].as_array_mut().unwrap().push(json!({
+            "Region":"us-west-2",
+            "SSESpecification":{"KMSMasterKeyId":"alias/secondary"}
+        }));
+        p.update_dynamodb_global_table(
+            "Global",
+            &current,
+            &global,
+            &replicated,
+            Replacement::Update(ResourcePolicy::Delete),
+        )
+        .await
+        .unwrap();
+        let calls = recorder.0.lock().unwrap();
+        let metadata = &calls
+            .iter()
+            .rev()
+            .find(|(op, _)| op == "DynamoDB_20120810.CreateTable")
+            .unwrap()
+            .1;
+        assert_eq!(
+            metadata["SSESpecification"]["KMSMasterKeyId"],
+            "alias/primary"
+        );
+        let update = &calls
+            .iter()
+            .rev()
+            .find(|(op, _)| op == "DynamoDB_20120810.UpdateTable")
+            .unwrap()
+            .1;
+        assert_eq!(
+            update["ReplicaUpdates"],
+            json!([{"Create":{"RegionName":"us-west-2","KMSMasterKeyId":"alias/secondary"}}])
+        );
     }
 
     #[tokio::test]
@@ -11909,13 +11964,6 @@ mod tests {
         with_replica_key["Replicas"][1]["SSESpecification"] =
             json!({"KMSMasterKeyId":"alias/replica-key"});
         assert!(matches!(
-            provisioner.global_table_change("Orders", &with_recovery, &with_replica_key),
-            Err(CfnError::Unsupported(message)) if message.contains("Replicas[].SSESpecification")
-        ));
-        let mut with_replica_key = with_recovery.clone();
-        with_replica_key["Replicas"][1]["ReplicaSSESpecification"] =
-            json!({"KMSMasterKeyId":"alias/replica-key"});
-        assert!(matches!(
             provisioner.global_table_properties("Orders", &with_replica_key),
             Err(CfnError::Validation(message)) if message.contains("requires a KMS key for every replica")
         ));
@@ -11929,6 +11977,20 @@ mod tests {
             encrypted["SSESpecification"]["KMSMasterKeyId"],
             "alias/stack-key"
         );
+        let mut canonical = with_replica_key.clone();
+        let primary = canonical["Replicas"][0].as_object_mut().unwrap();
+        let legacy = primary.remove(LEGACY_REPLICA_SSE_FIELD).unwrap();
+        primary.insert(REPLICA_SSE_FIELD.into(), legacy);
+        assert!(matches!(
+            provisioner.global_table_change("Orders", &with_replica_key, &canonical),
+            Ok(GlobalTableChange::ReplicaSettings)
+        ));
+        canonical["Replicas"][0][LEGACY_REPLICA_SSE_FIELD] =
+            json!({"KMSMasterKeyId":"alias/conflicting-key"});
+        assert!(matches!(
+            provisioner.global_table_properties("Orders", &canonical),
+            Err(CfnError::Validation(message)) if message.contains("on the same replica")
+        ));
         let mut regional = with_replica_key;
         regional["Replicas"] = json!([{
             "Region": "us-east-1",
