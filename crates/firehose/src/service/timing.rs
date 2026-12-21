@@ -409,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn extended_s3_prefix_update_keeps_the_object_key_of_a_replayed_batch() {
+    fn extended_s3_update_keeps_the_object_key_of_a_replayed_batch() {
         let root =
             std::env::temp_dir().join(format!("locallycloud-firehose-prefix-{}", Uuid::new_v4()));
         let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
@@ -426,6 +426,9 @@ mod tests {
         original.destination.iceberg = None;
         original.destination.iceberg_delivery = None;
         original.destination.prefix = "before/!{timestamp:yyyy-MM-dd}/".into();
+        let old_key = "arn:aws:kms:us-east-1:000000000000:alias/old";
+        let new_key = "arn:aws:kms:us-east-1:000000000000:alias/new";
+        original.destination.s3_kms_key = Some(old_key.into());
         handler.inner.persist_create(&key, &original).unwrap();
         handler
             .inner
@@ -445,25 +448,53 @@ mod tests {
         assert!(first_key.contains(&format!("/{}-1-", key.name)));
         assert!(first_key.ends_with(&token.to_string()));
         assert!(!first_key.contains("!{"));
-        let update = |version: &str, prefix: &str| {
+        // https://docs.aws.amazon.com/cli/latest/reference/firehose/update-destination.html
+        let update = |version: &str, configuration: Value| {
             decode::<UpdateDestinationRequest>(
                 &serde_json::to_vec(&json!({
                     "DeliveryStreamName":key.name,
                     "DestinationId":DESTINATION_ID,
                     "CurrentDeliveryStreamVersionId":version,
-                    "ExtendedS3DestinationUpdate":{"Prefix":prefix}
+                    "ExtendedS3DestinationUpdate":configuration
                 }))
                 .unwrap(),
             )
             .unwrap()
         };
+        let rotate = json!({
+            "Prefix":"after/!{timestamp:yyyy-MM-dd}/",
+            "EncryptionConfiguration":{"KMSEncryptionConfig":{"AWSKMSKeyARN":new_key}}
+        });
         handler
-            .update_destination(update("1", "after/!{timestamp:yyyy-MM-dd}/"), &scope)
+            .update_destination(update("1", rotate.clone()), &scope)
             .unwrap();
+        assert_eq!(batch.destination.s3_kms_key.as_deref(), Some(old_key));
+        assert!(matches!(
+            handler.update_destination(update("1", rotate), &scope),
+            Err(FirehoseError::ConcurrentModification)
+        ));
+        assert!(matches!(
+            handler.update_destination(
+                update("2", json!({"EncryptionConfiguration":{
+                    "KMSEncryptionConfig":{"AWSKMSKeyARN":"arn:aws:kms:us-west-2:000000000000:alias/remote"}
+                }})),
+                &scope,
+            ),
+            Err(FirehoseError::InvalidArgument(_))
+        ));
         let connection = state.connection().unwrap();
         connection.execute_batch("CREATE TRIGGER fail_prefix_update BEFORE UPDATE ON firehose_streams BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
         assert!(matches!(
-            handler.update_destination(update("2", "uncommitted/"), &scope),
+            handler.update_destination(
+                update(
+                    "2",
+                    json!({
+                        "Prefix":"uncommitted/",
+                        "EncryptionConfiguration":{"NoEncryptionConfig":"NoEncryption"}
+                    })
+                ),
+                &scope,
+            ),
             Err(FirehoseError::Persistence)
         ));
         connection
@@ -474,6 +505,7 @@ mod tests {
             let stream = streams.get_mut(&key).unwrap();
             assert_eq!(stream.destination.prefix, "after/!{timestamp:yyyy-MM-dd}/");
             assert_eq!(stream.version, 2);
+            assert_eq!(stream.destination.s3_kms_key.as_deref(), Some(new_key));
             handler
                 .inner
                 .append_pending(&key, stream, vec![b"queued".to_vec()])
@@ -488,6 +520,7 @@ mod tests {
         assert_eq!(replay.token, token);
         assert_eq!(replay.records, [b"claimed".to_vec()]);
         assert_eq!(replay.s3_object_key(), first_key);
+        assert_eq!(replay.destination.s3_kms_key.as_deref(), Some(new_key));
         handler.inner.complete_batch_at(replay, true, flush);
         let next = handler.inner.take_batches_at(flush).pop().unwrap();
         assert_eq!(next.records, [b"queued".to_vec()]);
@@ -495,6 +528,30 @@ mod tests {
         assert!(next.s3_object_key().contains(&format!("/{}-2-", key.name)));
         assert!(!next.s3_object_key().contains("!{"));
         assert_ne!(next.token, token);
+        assert_eq!(next.destination.s3_kms_key.as_deref(), Some(new_key));
+        handler
+            .update_destination(update("2", json!({"Prefix":"unchanged-key/"})), &scope)
+            .unwrap();
+        assert_eq!(
+            persistence::load(&state).unwrap()[&key]
+                .destination
+                .s3_kms_key
+                .as_deref(),
+            Some(new_key)
+        );
+        handler
+            .update_destination(
+                update(
+                    "3",
+                    json!({"EncryptionConfiguration":{"NoEncryptionConfig":"NoEncryption"}}),
+                ),
+                &scope,
+            )
+            .unwrap();
+        assert!(persistence::load(&state).unwrap()[&key]
+            .destination
+            .s3_kms_key
+            .is_none());
         drop(handle);
         drop(handler);
         drop(state);

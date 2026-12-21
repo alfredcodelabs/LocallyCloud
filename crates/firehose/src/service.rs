@@ -420,6 +420,9 @@ impl FirehoseHandler {
                         partitioning::validate_static_prefix(&destination.prefix)?;
                     }
                 }
+                if let Some(encryption) = update.encryption_configuration {
+                    encryption.apply_to(scope, &mut destination.s3_kms_key)?;
+                }
             }
             (Some(_), None, None) | (None, Some(_), Some(_)) => {
                 return Err(unsupported("Changing the delivery stream destination type"));
@@ -2674,13 +2677,14 @@ struct UpdateDestinationRequest {
     current_delivery_stream_version_id: String,
     destination_id: String,
     iceberg_destination_update: Option<IcebergBufferingUpdate>,
-    extended_s3_destination_update: Option<ExtendedS3PrefixUpdate>,
+    extended_s3_destination_update: Option<ExtendedS3Update>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct ExtendedS3PrefixUpdate {
+struct ExtendedS3Update {
     prefix: Option<String>,
+    encryption_configuration: Option<s3_encryption::S3EncryptionConfiguration>,
     #[serde(flatten)]
     unsupported_fields: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -2768,10 +2772,10 @@ impl DestinationConfig {
         )?;
         let bucket = validate_bucket_arn(&config.bucket_arn)?;
         validate_role_arn(&config.role_arn, &scope.account_id)?;
-        let s3_kms_key = match config.encryption_configuration {
-            Some(encryption) => encryption.kms_key(scope)?,
-            None => None,
-        };
+        let mut s3_kms_key = None;
+        if let Some(encryption) = config.encryption_configuration {
+            encryption.apply_to(scope, &mut s3_kms_key)?;
+        }
         let logging = config.cloud_watch_logging_options;
         if let Some(options) = &logging {
             options.validate()?;

@@ -26,14 +26,22 @@ struct S3KmsEncryption {
 }
 
 impl S3EncryptionConfiguration {
-    pub(super) fn kms_key(self, scope: &Scope) -> Result<Option<String>, FirehoseError> {
+    pub(super) fn apply_to(
+        self,
+        scope: &Scope,
+        key: &mut Option<String>,
+    ) -> Result<(), FirehoseError> {
         match (self.kms, self.no_encryption_config) {
-            (None, _) => Ok(None),
-            (Some(_), Some(_)) => Err(FirehoseError::InvalidArgument(
-                "EncryptionConfiguration must select one encryption mode".into(),
-            )),
-            (Some(kms), None) => validate_key(kms.key_arn, scope).map(Some),
+            (None, None) => {}
+            (None, Some(NoS3Encryption::NoEncryption)) => *key = None,
+            (Some(kms), None) => *key = Some(validate_key(kms.key_arn, scope)?),
+            (Some(_), Some(_)) => {
+                return Err(FirehoseError::InvalidArgument(
+                    "EncryptionConfiguration must select one encryption mode".into(),
+                ));
+            }
         }
+        Ok(())
     }
 }
 
@@ -80,9 +88,11 @@ mod tests {
         };
         let key = "arn:aws:kms:us-east-1:000000000000:alias/firehose";
         let select = |request| {
+            let mut configured = None;
             serde_json::from_value::<S3EncryptionConfiguration>(request)
                 .unwrap()
-                .kms_key(&scope)
+                .apply_to(&scope, &mut configured)?;
+            Ok::<_, FirehoseError>(configured)
         };
         assert_eq!(
             select(json!({"KMSEncryptionConfig":{"AWSKMSKeyARN":key}})).unwrap(),
