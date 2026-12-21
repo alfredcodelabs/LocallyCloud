@@ -864,8 +864,30 @@ impl KmsService {
         if replication_grant.is_some() && !replication_allowed {
             return false;
         }
+        let permissive_sqs_root = if call.caller_arn.is_none()
+            && call.source.is_none()
+            && call.source_service == "sqs"
+            && &call.account_id == owner_account
+            && replication_grant.is_none()
+            && matches!(action, "kms:GenerateDataKey" | "kms:Decrypt")
+        {
+            let account_root = format!("arn:aws:iam::{owner_account}:root");
+            // Saving the default account delegation must preserve local SQS access. Any
+            // key-policy Deny keeps this fallback disabled for unresolved credentials.
+            (key.policy.has_default_account_delegation(&account_root)
+                && self
+                    .registry
+                    .upgrade()
+                    .and_then(|registry| registry.internal_dispatcher())
+                    .is_some_and(|dispatcher| !dispatcher.strict_sigv4_required()))
+            .then_some(account_root)
+        } else {
+            None
+        };
         key.policy.allows_with_grant(
-            call.caller_arn.as_deref(),
+            call.caller_arn
+                .as_deref()
+                .or(permissive_sqs_root.as_deref()),
             action,
             owner_account,
             call.iam_policy_allowed,

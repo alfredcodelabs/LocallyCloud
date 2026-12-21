@@ -536,6 +536,40 @@ impl LambdaHandler {
         .map_err(LambdaError::InvalidParameterValue)
     }
 
+    async fn delete_function_request(
+        executor: Option<Arc<Executor>>,
+        store: Arc<FunctionStore>,
+        req: &ServiceRequest,
+        name: &str,
+    ) -> Result<(u16, Option<Value>), LambdaError> {
+        let qualified_query = req
+            .uri
+            .query()
+            .into_iter()
+            .flat_map(|query| query.split('&'))
+            .any(|pair| {
+                percent_decode_query(pair.split_once('=').map_or(pair, |(key, _)| key))
+                    == "Qualifier"
+            });
+        if qualified_query || crate::model::function_qualifier(&percent_decode_path(name)).is_some()
+        {
+            return Err(LambdaError::NotImplemented(
+                "Deleting a qualified Lambda function is not supported".into(),
+            ));
+        }
+        if let Some(executor) = executor {
+            executor
+                .delete_function_resources(&store, &req.region, &req.account_id, name)
+                .await
+        } else {
+            let (region, account, name) =
+                (req.region.clone(), req.account_id.clone(), name.to_owned());
+            tokio::task::spawn_blocking(move || delete_function(&store, &region, &account, &name))
+                .await
+                .map_err(crate::persistence::state_error)?
+        }
+    }
+
     async fn route(&self, req: &ServiceRequest) -> Result<(u16, Option<Value>), LambdaError> {
         let path = req.uri.path().trim_matches('/').to_string();
         let segments: Vec<&str> = if path.is_empty() {
@@ -574,25 +608,6 @@ impl LambdaHandler {
                     }
                 }
                 qualifier
-            }
-            (["2015-03-31", "functions", name], &Method::DELETE) => {
-                let qualified_query = req
-                    .uri
-                    .query()
-                    .into_iter()
-                    .flat_map(|query| query.split('&'))
-                    .any(|pair| {
-                        percent_decode_query(pair.split_once('=').map_or(pair, |(key, _)| key))
-                            == "Qualifier"
-                    });
-                if qualified_query
-                    || crate::model::function_qualifier(&percent_decode_path(name)).is_some()
-                {
-                    return Err(LambdaError::NotImplemented(
-                        "Deleting a qualified Lambda function is not supported".into(),
-                    ));
-                }
-                None
             }
             _ => None,
         };
@@ -651,14 +666,6 @@ impl LambdaHandler {
             },
             ["2015-03-31", "functions", name] => match req.method {
                 Method::GET => get_function(&self.store, region, account, name),
-                Method::DELETE => {
-                    if let Some(exec) = &self.executor {
-                        exec.delete_function_resources(&self.store, region, account, name)
-                            .await
-                    } else {
-                        delete_function(&self.store, region, account, name)
-                    }
-                }
                 _ => Err(unsupported()),
             },
             ["2015-03-31", "functions", name, "policy"] => match req.method {

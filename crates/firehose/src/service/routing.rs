@@ -712,7 +712,12 @@ impl Inner {
         let inner = self.clone();
         let key = batch.key.clone();
         let token = batch.token;
+        let generation = batch.generation;
         tokio::task::spawn_blocking(move || {
+            let streams = inner.streams.lock().map_err(|_| FailureCode::InternalError)?;
+            if !streams.get(&key).is_some_and(|stream| stream.owns_batch(generation, token)) {
+                return Err(FailureCode::InternalError);
+            }
             if let Some(state) = &inner.state {
                 let bytes = serde_json::to_string(&plan).map_err(|_| FailureCode::InternalError)?;
                 if bytes.len() > MAX_ROUTING_BYTES { return Err(FailureCode::InternalError); }
@@ -728,17 +733,37 @@ impl Inner {
         }).await.map_err(|_| FailureCode::InternalError)?
     }
 
+    async fn load_batch_routing_plan(
+        self: &Arc<Self>,
+        batch: &Batch,
+    ) -> Result<Option<Plan>, FailureCode> {
+        let inner = self.clone();
+        let key = batch.key.clone();
+        let token = batch.token;
+        let generation = batch.generation;
+        tokio::task::spawn_blocking(move || {
+            let streams = inner
+                .streams
+                .lock()
+                .map_err(|_| FailureCode::InternalError)?;
+            if !streams
+                .get(&key)
+                .is_some_and(|stream| stream.owns_batch(generation, token))
+            {
+                return Err(FailureCode::InternalError);
+            }
+            inner.load_routing_plan(&key, token)
+        })
+        .await
+        .map_err(|_| FailureCode::InternalError)?
+    }
+
     async fn routing_plan(
         self: &Arc<Self>,
         batch: &Batch,
         config: &RoutingConfiguration,
     ) -> Result<Plan, FailureCode> {
-        let inner = self.clone();
-        let key = batch.key.clone();
-        let token = batch.token;
-        let cached = tokio::task::spawn_blocking(move || inner.load_routing_plan(&key, token))
-            .await
-            .map_err(|_| FailureCode::InternalError)??;
+        let cached = self.load_batch_routing_plan(batch).await?;
         if let Some(plan) = cached {
             return if plan.validate(config, batch.records.len()) {
                 Ok(plan)
@@ -849,12 +874,7 @@ impl Inner {
                 (0..batch.records.len()).collect(),
             )]));
         };
-        let inner = self.clone();
-        let key = batch.key.clone();
-        let token = batch.token;
-        let plan = tokio::task::spawn_blocking(move || inner.load_routing_plan(&key, token))
-            .await
-            .map_err(|_| FailureCode::InternalError)??;
+        let plan = self.load_batch_routing_plan(batch).await?;
         let Some(plan) = plan else {
             return Ok(BTreeMap::from([(
                 backup
@@ -1133,23 +1153,19 @@ mod tests {
             },
             name: "routing".into(),
         };
-        let stream = sample_stream(destination());
+        let mut stream = sample_stream(destination());
         handler.inner.persist_create(&key, &stream).unwrap();
-        let batch = Batch {
-            s3_key: None,
-            phase: DeliveryPhase::Primary,
-            primary_failure: FailureCode::InternalError,
-            first_attempt: true,
-            key: key.clone(),
-            generation: stream.generation,
-            version: stream.version,
-            token: Uuid::new_v4(),
-            destination: stream.destination.clone(),
-            role_caller: None,
-            records: vec![vec![0; 1024 * 1024], b"{}".to_vec(), b"{}".to_vec()],
-            legacy_kinesis_s3: false,
-            started_ms: None,
-        };
+        handler
+            .inner
+            .append_pending(
+                &key,
+                &mut stream,
+                vec![vec![0; 1024 * 1024], b"{}".to_vec(), b"{}".to_vec()],
+            )
+            .unwrap();
+        handler.inner.streams.lock().unwrap().insert(key, stream);
+        let now = Instant::now() + Duration::from_secs(900);
+        let batch = handler.inner.take_batches_at(now).pop().unwrap();
         let mut plan = Plan::build(
             &config(),
             vec![
@@ -1170,13 +1186,15 @@ mod tests {
         drop(state);
         let reopened = Arc::new(StateDb::open(path.clone()).unwrap());
         let (restored, _) = FirehoseHandler::with_state(Weak::new(), reopened).unwrap();
+        let retry = restored.inner.take_batches_at(now).pop().unwrap();
+        assert_eq!(retry.token, batch.token);
         let plan = restored
             .inner
             .load_routing_plan(&batch.key, batch.token)
             .unwrap()
             .unwrap();
         assert!(plan.groups[0].delivered);
-        let groups = restored.inner.backup_groups(&batch).await.unwrap();
+        let groups = restored.inner.backup_groups(&retry).await.unwrap();
         assert_eq!(groups.get("errors/global/"), Some(&vec![2]));
         assert_eq!(groups.get("errors/sap/"), Some(&vec![1]));
         assert!(!groups.contains_key("errors/present/"));
@@ -1200,6 +1218,92 @@ mod tests {
             Some(Duration::from_secs(300))
         );
         drop(restored);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_inflight_stream_discards_journal_before_same_name_recreation() {
+        let root =
+            std::env::temp_dir().join(format!("locallycloud-firehose-routing-{}", Uuid::new_v4()));
+        let state = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+        let (handler, _) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        let key = StreamKey::new(
+            &Scope {
+                account_id: "000000000000".into(),
+                region: "us-east-1".into(),
+            },
+            "routing",
+        );
+        let mut stream = sample_stream(destination());
+        handler.inner.persist_create(&key, &stream).unwrap();
+        handler
+            .inner
+            .append_pending(&key, &mut stream, vec![b"old".to_vec()])
+            .unwrap();
+        handler
+            .inner
+            .streams
+            .lock()
+            .unwrap()
+            .insert(key.clone(), stream);
+        let now = Instant::now() + Duration::from_secs(900);
+        let old = handler.inner.take_batches_at(now).pop().unwrap();
+        let token = old.token;
+        let plan = Plan::build(&config(), vec![Value::Null], token, 1);
+        handler
+            .inner
+            .remember_routing_plan(&old, plan.clone())
+            .await
+            .unwrap();
+        handler
+            .delete_delivery_stream(
+                DeleteDeliveryStreamRequest {
+                    delivery_stream_name: key.name.clone(),
+                    _allow_force_delete: None,
+                },
+                &key.scope,
+                "delete",
+            )
+            .unwrap();
+        assert!(*old.cancelled.borrow());
+        assert!(handler
+            .inner
+            .load_routing_plan(&key, token)
+            .unwrap()
+            .is_none());
+
+        let mut replacement = sample_stream(destination());
+        let generation = replacement.generation;
+        handler.inner.persist_create(&key, &replacement).unwrap();
+        handler
+            .inner
+            .append_pending(&key, &mut replacement, vec![b"new".to_vec()])
+            .unwrap();
+        handler
+            .inner
+            .streams
+            .lock()
+            .unwrap()
+            .insert(key.clone(), replacement);
+        assert!(handler
+            .inner
+            .remember_routing_plan(&old, plan)
+            .await
+            .is_err());
+        handler.inner.complete_batch_at(old, false, now);
+        drop(handler);
+        let (restored, _) = FirehoseHandler::with_state(Weak::new(), state.clone()).unwrap();
+        assert!(restored
+            .inner
+            .load_routing_plan(&key, token)
+            .unwrap()
+            .is_none());
+        let new = restored.inner.take_batches_at(now).pop().unwrap();
+        assert_eq!(new.generation, generation);
+        assert_ne!(new.token, token);
+        assert_eq!(new.records, [b"new".to_vec()]);
+        drop(restored);
+        drop(state);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 

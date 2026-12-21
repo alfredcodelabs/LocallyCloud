@@ -21,7 +21,7 @@ use locallycloud_state::StateDb;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -179,6 +179,14 @@ struct DeliveryStream {
 }
 
 impl DeliveryStream {
+    fn owns_batch(&self, generation: Uuid, token: Uuid) -> bool {
+        self.generation == generation
+            && self
+                .in_flight
+                .as_ref()
+                .is_some_and(|batch| batch.token == token)
+    }
+
     /// Called under the streams lock; failed persistence must return both queues to the original.
     fn take_for_update(&mut self) -> Self {
         let pending = std::mem::take(&mut self.pending);
@@ -196,6 +204,7 @@ struct InFlight {
     token: Uuid,
     records: usize,
     bytes: usize,
+    cancelled: watch::Sender<bool>,
 }
 
 struct Batch {
@@ -206,6 +215,7 @@ struct Batch {
     generation: Uuid,
     version: u64,
     token: Uuid,
+    cancelled: watch::Receiver<bool>,
     destination: DestinationConfig,
     s3_key: Option<String>,
     role_caller: Option<RequestIdentity>,
@@ -1095,43 +1105,33 @@ impl FirehoseHandler {
         request_id: &str,
     ) -> Result<Success, FirehoseError> {
         validate_stream_name(&request.delivery_stream_name)?;
-        let force = request.allow_force_delete.unwrap_or(false);
         let key = StreamKey::new(scope, &request.delivery_stream_name);
         let mut streams = self.inner.lock_streams()?;
         let stream = streams.get(&key).ok_or_else(|| stream_not_found(scope))?;
-        if force {
-            if !stream.terminal_failure || stream.in_flight.is_some() {
-                return Err(unsupported(
-                    "AllowForceDelete requires exhausted delivery retries",
-                ));
-            }
-            let (discarded_records, discarded_bytes) = buffered_usage(stream);
+        let mut plans = self
+            .inner
+            .routing_plans
+            .lock()
+            .map_err(|_| FirehoseError::Internal)?;
+        let (discarded_records, discarded_bytes) = buffered_usage(stream);
+        self.inner.persist_delete(&key)?;
+        if let Some(flight) = &stream.in_flight {
+            flight.cancelled.send_replace(true);
+        }
+        streams.remove(&key);
+        plans.retain(|(stream, _), _| stream != &key);
+        if discarded_records != 0 {
             tracing::warn!(
                 service = "firehose",
                 operation = "DeleteDeliveryStream",
                 request_id,
-                cause_code = "retained_records_discarded",
+                cause_code = "buffered_records_discarded",
                 discarded_records,
                 discarded_bytes,
-                "Force-deleted terminal Firehose stream and discarded in-memory records"
+                "Deleted Firehose stream with buffered records"
             );
-            self.inner.persist_delete(&key)?;
-            streams.remove(&key);
-            return Ok(Success::Json(json!({})));
         }
-        if !stream.pending.is_empty() || !stream.retained.is_empty() || stream.in_flight.is_some() {
-            return Err(FirehoseError::ResourceInUse(
-                "The delivery stream still has undelivered records".into(),
-            ));
-        }
-        self.inner.persist_delete(&key)?;
-        streams.remove(&key);
-        self.inner
-            .routing_plans
-            .lock()
-            .map_err(|_| FirehoseError::Internal)?
-            .retain(|(stream, _), _| stream != &key);
-        Ok(Success::Json(json!({})))
+        Ok(Success::Empty)
     }
 
     fn retry_delivery_stream(
@@ -1388,6 +1388,9 @@ impl Inner {
                     break;
                 }
                 for batch in batches {
+                    if *batch.cancelled.borrow() {
+                        continue;
+                    }
                     let authorization = match &batch.role_caller {
                         None => Ok(()),
                         Some(caller) if batch.phase == DeliveryPhase::Backup => {
@@ -1415,12 +1418,17 @@ impl Inner {
                         }
                         continue;
                     }
-                    let outcome = match authorization {
-                        Err(failure) => Err(failure),
-                        Ok(()) => match batch.phase {
-                            DeliveryPhase::Primary => self.deliver_batch(&batch).await,
-                            DeliveryPhase::Backup => self.deliver_error_backup(&batch).await,
-                        },
+                    let mut cancelled = batch.cancelled.clone();
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancelled.wait_for(|value| *value) => continue,
+                        outcome = async {
+                            authorization?;
+                            match batch.phase {
+                                DeliveryPhase::Primary => self.deliver_batch(&batch).await,
+                                DeliveryPhase::Backup => self.deliver_error_backup(&batch).await,
+                            }
+                        } => outcome,
                     };
                     let observed_at = Instant::now();
                     if let Err(failure) = outcome {
@@ -2006,10 +2014,12 @@ impl Inner {
                 } else {
                     stream.pending.drain(..).collect::<Vec<_>>()
                 };
+                let (cancel, cancelled) = watch::channel(false);
                 stream.in_flight = Some(InFlight {
                     token,
                     records: records.len(),
                     bytes: records.iter().map(Vec::len).sum(),
+                    cancelled: cancel,
                 });
                 let legacy_kinesis_s3 = stream.source.is_some()
                     && stream.iceberg_policy().is_none()
@@ -2022,6 +2032,7 @@ impl Inner {
                     generation: stream.generation,
                     version: stream.version,
                     token,
+                    cancelled,
                     destination,
                     s3_key: stream.batch_s3_key.clone(),
                     role_caller: stream.role_caller.clone(),
@@ -2094,9 +2105,7 @@ impl Inner {
         let Some(stream) = streams.get_mut(&batch.key) else {
             return;
         };
-        if stream.generation != batch.generation
-            || stream.in_flight.as_ref().map(|flight| flight.token) != Some(batch.token)
-        {
+        if !stream.owns_batch(batch.generation, batch.token) {
             return;
         }
         let count = batch.records.len();
@@ -2311,9 +2320,7 @@ impl Inner {
         let Some(stream) = streams.get_mut(&batch.key) else {
             return;
         };
-        if stream.generation != batch.generation
-            || stream.in_flight.as_ref().map(|value| value.token) != Some(batch.token)
-        {
+        if !stream.owns_batch(batch.generation, batch.token) {
             return;
         }
         let count = batch.records.len();
@@ -2708,7 +2715,10 @@ struct RecordInput {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct DeleteDeliveryStreamRequest {
     delivery_stream_name: String,
-    allow_force_delete: Option<bool>,
+    // This option controls customer-managed KMS grants for stream encryption,
+    // which the service doesn't create.
+    #[serde(rename = "AllowForceDelete")]
+    _allow_force_delete: Option<bool>,
 }
 
 impl DestinationConfig {
@@ -3408,7 +3418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_stream_requires_force_delete_and_returns_standard_shape() {
+    async fn terminal_delivery_does_not_block_stream_deletion() {
         let (handler, _) = FirehoseHandler::new(Weak::new());
         let scope = Scope {
             account_id: "000000000000".into(),
@@ -3459,25 +3469,14 @@ mod tests {
                 encryption: None,
             },
         );
-        assert!(matches!(
-            handler
-                .process(&request(
-                    "DeleteDeliveryStream",
-                    json!({"DeliveryStreamName":"events"}),
-                ))
-                .await,
-            Err(FirehoseError::ResourceInUse(_))
-        ));
-        assert!(handler.inner.lock_streams().unwrap().contains_key(&key));
         let deleted = handler
             .process(&request(
                 "DeleteDeliveryStream",
-                json!({"DeliveryStreamName":"events","AllowForceDelete":true}),
+                json!({"DeliveryStreamName":"events"}),
             ))
             .await
-            .unwrap()
-            .into_value();
-        assert_eq!(deleted, json!({}));
+            .unwrap();
+        assert!(matches!(deleted, Success::Empty));
         assert!(!handler.inner.lock_streams().unwrap().contains_key(&key));
     }
 

@@ -1,4 +1,7 @@
 use super::*;
+use locallycloud_core::integration::kms::{
+    KmsDecryptRequest, KmsGenerateDataKeyRequest, SensitiveBytes,
+};
 use locallycloud_core::integration::InternalDispatcher;
 use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
 use locallycloud_iam_sts::enforcement::EnforcementMode;
@@ -13,7 +16,7 @@ const USER: &str = "policy-admin";
 const ACCESS_KEY: &str = "AKIAPOLICYADMIN000001";
 
 struct Fixture {
-    _registry: Arc<ServiceRegistry>,
+    registry: Arc<ServiceRegistry>,
     store: Arc<IamStore>,
     sessions: Arc<SessionStore>,
     handler: Arc<KmsHandler>,
@@ -21,6 +24,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(mode: EnforcementMode) -> Self {
+        Self::with_db(mode, test_db())
+    }
+
+    fn with_db(mode: EnforcementMode, db: Arc<StateDb>) -> Self {
         let registry = ServiceRegistry::with_known_services();
         let store = Arc::new(IamStore::new());
         store.create_user(
@@ -65,9 +72,9 @@ impl Fixture {
             "us-east-1".into(),
             ACCOUNT.into(),
         )));
-        let handler = test_handler(&registry, test_db());
+        let handler = test_handler(&registry, db);
         Self {
-            _registry: registry,
+            registry,
             store,
             sessions,
             handler,
@@ -126,6 +133,137 @@ impl Fixture {
 
 fn key_policy(principal: &str, actions: Value) -> Value {
     json!({"Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":{"AWS":principal},"Action":actions,"Resource":"*"}})
+}
+
+#[tokio::test]
+async fn local_sqs_data_keys_keep_default_delegation_after_saving_key_policy() {
+    const LIMIT: Duration = Duration::from_secs(3);
+    let db = test_db();
+    let mut fixture = Fixture::with_db(EnforcementMode::Permissive, db.clone());
+    let (status, created) = fixture.call("unregistered", "CreateKey", json!({})).await;
+    assert_eq!(status, 200, "{created}");
+    let key = created["KeyMetadata"]["Arn"].as_str().unwrap();
+    let default_policy = fixture.policy(key);
+    let mut event_policy = default_policy.clone();
+    event_policy["Statement"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "Effect":"Allow", "Principal":{"Service":"events.amazonaws.com"},
+            "Action":["kms:GenerateDataKey", "kms:Decrypt"], "Resource":"*"
+        }));
+
+    let queue_arn = format!("arn:aws:sqs:us-east-1:{ACCOUNT}:policy-roundtrip");
+    let context = BTreeMap::from([("aws:sqs:queuearn".into(), queue_arn)]);
+    let request = |access_key: &str, account_id: &str| {
+        let authorization = format!("AWS4-HMAC-SHA256 Credential={access_key}/20261104/us-east-1/sqs/aws4_request, SignedHeaders=host;x-amz-date, Signature=test");
+        ServiceRequest {
+            method: http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: http::HeaderMap::from_iter([(
+                http::header::AUTHORIZATION,
+                authorization.parse().unwrap(),
+            )]),
+            body: Default::default(),
+            region: "us-east-1".into(),
+            account_id: account_id.into(),
+            request_id: "policy-roundtrip".into(),
+        }
+    };
+    let dispatcher = fixture.registry.internal_dispatcher().unwrap();
+    let generate =
+        async |endpoint: &InternalDispatcher, request: &ServiceRequest, service: &str| {
+            let (call, key_id) = endpoint
+                .kms_call_context(
+                    request,
+                    service,
+                    "kms:GenerateDataKey",
+                    key,
+                    &context,
+                    LIMIT,
+                )
+                .await?;
+            endpoint
+                .kms_generate_data_key_bounded(
+                    KmsGenerateDataKeyRequest {
+                        call,
+                        key_id,
+                        number_of_bytes: 32,
+                        encryption_context: context.clone(),
+                    },
+                    LIMIT,
+                )
+                .await
+        };
+    let local = request("unregistered", ACCOUNT);
+    let before = generate(&dispatcher, &local, "sqs").await.unwrap();
+    for policy in [&default_policy, &event_policy] {
+        let (status, result) = fixture
+            .call(
+                "unregistered",
+                "PutKeyPolicy",
+                json!({"KeyId":key,"Policy":policy.to_string()}),
+            )
+            .await;
+        assert_eq!(status, 200, "{result}");
+        // Reload the KMS handler to prove the written policy retains these semantics.
+        fixture.handler = test_handler(&fixture.registry, db.clone());
+        assert_eq!(&fixture.policy(key), policy);
+        assert!(generate(&dispatcher, &local, "sqs").await.is_ok());
+
+        let (call, key_id) = dispatcher
+            .kms_call_context(&local, "sqs", "kms:Decrypt", key, &context, LIMIT)
+            .await
+            .unwrap();
+        let decrypted = dispatcher
+            .kms_decrypt_bounded(
+                KmsDecryptRequest {
+                    call,
+                    key_id: Some(key_id),
+                    ciphertext: SensitiveBytes::new(before.ciphertext.as_slice().to_vec()),
+                    encryption_context: context.clone(),
+                },
+                LIMIT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(decrypted.plaintext.as_slice(), before.plaintext.as_slice());
+    }
+
+    let strict = Fixture::with_db(EnforcementMode::Strict, db);
+    let strict_dispatcher = strict.registry.internal_dispatcher().unwrap();
+    assert!(matches!(
+        generate(&strict_dispatcher, &local, "sqs").await,
+        Err(KmsInternalError::AccessDenied)
+    ));
+    assert!(matches!(
+        generate(&dispatcher, &request("unregistered", "111111111111"), "sqs").await,
+        Err(KmsInternalError::AccessDenied)
+    ));
+    assert!(matches!(
+        generate(&dispatcher, &local, "s3").await,
+        Err(KmsInternalError::AccessDenied)
+    ));
+
+    let mut denied_policy = event_policy;
+    denied_policy["Statement"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "Effect":"Deny", "Principal":"*", "Action":"kms:GenerateDataKey", "Resource":"*"
+        }));
+    let (status, result) = fixture
+        .call(
+            "unregistered",
+            "PutKeyPolicy",
+            json!({"KeyId":key,"Policy":denied_policy.to_string()}),
+        )
+        .await;
+    assert_eq!(status, 200, "{result}");
+    assert!(matches!(
+        generate(&dispatcher, &local, "sqs").await,
+        Err(KmsInternalError::AccessDenied)
+    ));
 }
 
 #[tokio::test]

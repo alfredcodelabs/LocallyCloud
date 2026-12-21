@@ -21,6 +21,41 @@ impl LambdaHandler {
         let (account, region) = (&req.account_id, &req.region);
         let name = target.name().to_string();
         let persistence = self.persistence.lock().unwrap().clone();
+        if let MetadataTarget::FunctionDeletion { path_name, .. } = target {
+            let before = if persistence.is_none() {
+                self.state_events.ensure_memory_capacity()?;
+                self.store
+                    .get(account, region, &name)
+                    .map(|function| function.to_configuration_json())
+            } else {
+                None
+            };
+            let request = req.clone();
+            let executor = self.executor.clone();
+            let store = self.store.clone();
+            let state_events = self.state_events.clone();
+            let registry = self.registry.clone();
+            let concurrency = self.concurrency.clone();
+            let arn = function_arn(region, account, &name);
+            // Keep metadata serialized and start outbox delivery even if the request disconnects.
+            return tokio::spawn(async move {
+                let _guard = guard;
+                let response =
+                    Self::delete_function_request(executor, store, &request, &path_name).await?;
+                if persistence.is_none() {
+                    state_events.enqueue_memory(function_state_events::StateEvent::from_result(
+                        &request,
+                        &response,
+                        before.as_ref(),
+                    ));
+                }
+                state_events.kick(persistence, registry);
+                concurrency.clear_reserved(&arn);
+                Ok(response)
+            })
+            .await
+            .map_err(crate::persistence::state_error)?;
+        }
         let Some(persistence) = persistence else {
             if function_state_events::StateEvent::is_lifecycle(req) {
                 self.state_events.ensure_memory_capacity()?;
@@ -42,18 +77,6 @@ impl LambdaHandler {
             }
             return Ok(response);
         };
-        // Deletion commits under Executor's existing admission/cleanup guard.
-        if target.is_function()
-            && req.method == Method::DELETE
-            && req.uri.path().trim_matches('/').split('/').count() == 3
-        {
-            let response = self.route(req).await?;
-            self.state_events
-                .kick(Some(persistence), self.registry.clone());
-            self.concurrency
-                .clear_reserved(&function_arn(region, account, &name));
-            return Ok(response);
-        }
         let mut staged =
             LambdaHandler::with_config_parts(self.registry.clone(), None, self.concurrency_config);
         // Admission reads the original scope; staged changes become visible only after commit.
@@ -123,12 +146,14 @@ impl LambdaHandler {
 
 enum MetadataTarget {
     Function(String),
+    FunctionDeletion { name: String, path_name: String },
     Layer(String),
 }
 impl MetadataTarget {
     fn name(&self) -> &str {
         match self {
             Self::Function(name) | Self::Layer(name) => name,
+            Self::FunctionDeletion { name, .. } => name,
         }
     }
     fn is_function(&self) -> bool {
@@ -160,6 +185,12 @@ fn metadata_target(req: &ServiceRequest) -> Result<Option<MetadataTarget>, Lambd
                 && crate::control_plane::dry_run(&parse_json(&req.body)?)? =>
         {
             Ok(None)
+        }
+        ["2015-03-31", "functions", path_name] if req.method == Method::DELETE => {
+            Ok(Some(MetadataTarget::FunctionDeletion {
+                name: resolve_function_name(&percent_decode_path(path_name), &req.region)?,
+                path_name: (*path_name).to_owned(),
+            }))
         }
         [_, "functions", name, ..] => Ok(Some(MetadataTarget::Function(resolve_function_name(
             &percent_decode_path(name),

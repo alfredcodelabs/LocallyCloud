@@ -5,7 +5,7 @@ use crate::{
     model::{FunctionKey, FunctionStore, LayerKey, LayerStore},
 };
 use locallycloud_state::{StateCipher, StateDb};
-use rusqlite::params;
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -179,7 +179,20 @@ impl LambdaPersistence {
         name: &str,
     ) -> Result<(), LambdaError> {
         let mut connection = self.db.connection().map_err(state_error)?;
-        let transaction = connection.transaction().map_err(state_error)?;
+        self.delete_function_on(&mut connection, account, region, name)
+    }
+
+    pub(super) fn delete_function_on(
+        &self,
+        connection: &mut Connection,
+        account: &str,
+        region: &str,
+        name: &str,
+    ) -> Result<(), LambdaError> {
+        // Reserve the WAL writer before reading the record used to build the outbox event.
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(state_error)?;
         let payload: Vec<u8> = transaction.query_row("SELECT payload FROM lambda_entities WHERE account=?1 AND region=?2 AND kind='function' AND name=?3", params![account,region,name], |row| row.get(0)).map_err(state_error)?;
         let plain = self
             .cipher

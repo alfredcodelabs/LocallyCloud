@@ -14,6 +14,7 @@ pub(crate) struct KeyPolicy {
 #[derive(Clone)]
 struct Statement {
     deny: bool,
+    aws_principal: bool,
     principals: Vec<String>,
     actions: Vec<String>,
     resources: Vec<String>,
@@ -137,6 +138,7 @@ impl KeyPolicy {
             }
             statements.push(Statement {
                 deny,
+                aws_principal: principal.get("AWS").is_some(),
                 principals,
                 actions,
                 resources,
@@ -151,6 +153,16 @@ impl KeyPolicy {
 
     pub(crate) fn raw(&self) -> &str {
         &self.raw
+    }
+
+    pub(crate) fn has_default_account_delegation(&self, account_root: &str) -> bool {
+        !self.statements.iter().any(|statement| statement.deny)
+            && self.statements.iter().any(|statement| {
+                statement.aws_principal
+                    && statement.principals.iter().any(|p| p == account_root)
+                    && statement.actions.iter().any(|action| action == "kms:*")
+                    && statement.conditions.is_empty()
+            })
     }
 
     #[cfg(test)]
@@ -337,6 +349,24 @@ fn strings(value: &Value) -> Result<Vec<String>, KmsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_account_delegation_requires_unconditional_owner_root_policy() {
+        let account = "000000000000";
+        let root = format!("arn:aws:iam::{account}:root");
+        assert!(KeyPolicy::default_for(account).has_default_account_delegation(&root));
+
+        for statement in [
+            serde_json::json!({"Effect":"Allow","Principal":{"AWS":root},"Action":"kms:GenerateDataKey","Resource":"*"}),
+            serde_json::json!({"Effect":"Allow","Principal":{"AWS":root},"Action":"kms:*","Resource":"*","Condition":{"StringEquals":{"kms:CallerAccount":account}}}),
+            serde_json::json!({"Effect":"Allow","Principal":{"Service":root},"Action":"kms:*","Resource":"*"}),
+            serde_json::json!({"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:root"},"Action":"kms:*","Resource":"*"}),
+        ] {
+            let policy =
+                KeyPolicy::parse(serde_json::json!({"Statement": statement}).to_string()).unwrap();
+            assert!(!policy.has_default_account_delegation(&root), "{statement}");
+        }
+    }
 
     #[test]
     fn unsupported_resource_arns_cannot_be_accepted_then_ignored() {

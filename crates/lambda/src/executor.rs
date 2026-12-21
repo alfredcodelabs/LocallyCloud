@@ -580,7 +580,7 @@ pub struct Executor {
     memory_reservations: Arc<Mutex<HashMap<String, u64>>>,
     stopping: DashMap<String, Arc<tokio::sync::Mutex<bool>>>,
     closed: AtomicBool,
-    invocations: tokio::sync::RwLock<()>,
+    invocations: Arc<tokio::sync::RwLock<()>>,
     reaper_gate: tokio::sync::Mutex<()>,
     /// Warm pools keyed by `"<arn>:<version>"`; each generation changes on invalidation.
     warm: DashMap<String, Mutex<WarmPool>>,
@@ -950,7 +950,7 @@ impl Executor {
             memory_reservations: Arc::new(Mutex::new(HashMap::new())),
             stopping: DashMap::new(),
             closed: AtomicBool::new(false),
-            invocations: tokio::sync::RwLock::new(()),
+            invocations: Arc::new(tokio::sync::RwLock::new(())),
             reaper_gate: tokio::sync::Mutex::new(()),
             warm: DashMap::new(),
             warm_gate: Mutex::new(()),
@@ -3273,14 +3273,14 @@ impl Executor {
     }
 
     pub(crate) async fn delete_function_resources(
-        &self,
-        store: &FunctionStore,
+        self: &Arc<Self>,
+        store: &Arc<FunctionStore>,
         region: &str,
         account: &str,
         name: &str,
     ) -> Result<(u16, Option<serde_json::Value>), LambdaError> {
         // ponytail: deletion pauses admission globally; per-function gates only if throughput needs it.
-        let _drained = self.invocations.write().await;
+        let drained = self.invocations.clone().write_owned().await;
         let resolved = crate::model::resolve_function_name(name, region)?;
         let arn = crate::model::function_arn(region, account, &resolved);
         self.invalidate_function_warm(&arn).await;
@@ -3303,11 +3303,21 @@ impl Executor {
                 remaining.join(", ")
             )));
         }
-        self.code_store.remove(account, region, &resolved)?;
-        let result = crate::control_plane::delete_function(store, region, account, name)?;
-        let pool_prefix = format!("{arn}:");
-        self.warm.retain(|key, _| !key.starts_with(&pool_prefix));
-        Ok(result)
+        let executor = self.clone();
+        let store = store.clone();
+        let (region, account, name) = (region.to_owned(), account.to_owned(), name.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let _drained = drained;
+            executor.code_store.remove(&account, &region, &resolved)?;
+            let result = crate::control_plane::delete_function(&store, &region, &account, &name)?;
+            let pool_prefix = format!("{arn}:");
+            executor
+                .warm
+                .retain(|key, _| !key.starts_with(&pool_prefix));
+            Ok(result)
+        })
+        .await
+        .map_err(crate::persistence::state_error)?
     }
 
     /// Invalidate every published version and $LATEST when a function is deleted.

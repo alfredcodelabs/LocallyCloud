@@ -629,23 +629,42 @@ mod tests {
             .unwrap();
         let first = persistence.next_state_event().unwrap().unwrap();
         assert_eq!(first.detail_type, "Event Function Version Activated");
-        persistence.acknowledge_state_event(&first.id).unwrap();
         db.connection().unwrap().execute_batch("CREATE TRIGGER reject_delete BEFORE DELETE ON lambda_entities BEGIN SELECT RAISE(ABORT, 'test rejection'); END;").unwrap();
         assert!(persistence
             .delete_function("123456789012", "eu-west-1", "orders")
             .is_err());
-        assert!(persistence.next_state_event().unwrap().is_none());
-        db.connection()
-            .unwrap()
+        let mut connection = db.connection().unwrap();
+        let pending: i64 = connection
+            .query_row("SELECT COUNT(*) FROM lambda_state_events", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 1);
+        connection
             .execute_batch("DROP TRIGGER reject_delete;")
             .unwrap();
-        persistence
-            .delete_function("123456789012", "eu-west-1", "orders")
+        let acknowledgement = db.connection().unwrap();
+        acknowledgement.execute_batch("BEGIN IMMEDIATE").unwrap();
+        remove(&acknowledgement, &first.id).unwrap();
+
+        // Commit the acknowledgement when deletion requests the WAL writer. A deferred
+        // transaction has already read the old snapshot and cannot upgrade its lock.
+        connection
+            .busy_handler(Some(move |attempt| {
+                attempt == 0 && acknowledgement.execute_batch("COMMIT").is_ok()
+            }))
             .unwrap();
+        persistence
+            .delete_function_on(&mut connection, "123456789012", "eu-west-1", "orders")
+            .unwrap();
+        assert!(persistence
+            .delete_function("123456789012", "eu-west-1", "orders")
+            .is_err());
         assert_eq!(
             persistence.next_state_event().unwrap().unwrap().detail_type,
             "Event Function Version Deleted"
         );
+        drop(connection);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -697,7 +716,7 @@ mod tests {
         handler.handle(req).await
     }
 
-    async fn received_event(registry: &Arc<ServiceRegistry>, queue: &str) -> Value {
+    async fn receive_event(registry: &Arc<ServiceRegistry>, queue: &str) -> Value {
         let response = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let result = json_call(
@@ -719,9 +738,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response["source"], "aws.lambda");
-        assert_eq!(response["detail-type"], "Event Function Version Activated");
         assert_eq!(response["region"], "eu-west-1");
         assert_eq!(response["account"], "123456789012");
+        response
+    }
+
+    async fn received_event(registry: &Arc<ServiceRegistry>, queue: &str) -> Value {
+        let response = receive_event(registry, queue).await;
+        assert_eq!(response["detail-type"], "Event Function Version Activated");
         assert_eq!(
             response["resources"],
             json!(["arn:aws:lambda:eu-west-1:123456789012:function:orders:$LATEST"])
@@ -849,39 +873,58 @@ mod tests {
         let queue = configure_target(&registry).await;
         let handler = Arc::new(LambdaHandler::with_parts(Arc::downgrade(&registry), None));
         handler.initialize_state(db.clone(), persistence).unwrap();
-        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let lock_db = db.clone();
-        let locker = tokio::task::spawn_blocking(move || {
-            let mut connection = lock_db.connection().unwrap();
-            let transaction = connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            locked_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            transaction.commit().unwrap();
-        });
-        locked_rx.await.unwrap();
-        let caller = handler.clone();
-        let request = tokio::spawn(async move { create_via_handler(&caller).await });
-        // With the write transaction held, the synchronous inline-ZIP route reaches its
-        // commit worker and yields while retaining the metadata admission gate.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while handler.metadata_gate.try_lock().is_ok() {
-                tokio::task::yield_now().await;
+        for deleting in [false, true] {
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let lock_db = db.clone();
+            let locker = tokio::task::spawn_blocking(move || {
+                let mut connection = lock_db.connection().unwrap();
+                let transaction = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                transaction.commit().unwrap();
+            });
+            locked_rx.await.unwrap();
+            let caller = handler.clone();
+            let pending = tokio::spawn(async move {
+                if deleting {
+                    caller
+                        .handle(request(Method::DELETE, "/2015-03-31/functions/orders"))
+                        .await
+                } else {
+                    create_via_handler(&caller).await
+                }
+            });
+            // The request yields to its commit worker while retaining metadata admission.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while handler.metadata_gate.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            pending.abort();
+            assert!(pending.await.unwrap_err().is_cancelled());
+            assert!(handler.metadata_gate.try_lock().is_err());
+            release_tx.send(()).unwrap();
+            locker.await.unwrap();
+            if deleting {
+                let event = receive_event(&registry, &queue).await;
+                assert_eq!(event["detail-type"], "Event Function Version Deleted");
+                assert_eq!(event["detail"]["action"], "DeleteFunction");
+            } else {
+                received_event(&registry, &queue).await;
             }
-        })
-        .await
-        .unwrap();
-        request.abort();
-        let _ = request.await;
-        release_tx.send(()).unwrap();
-        locker.await.unwrap();
-        received_event(&registry, &queue).await;
-        assert!(handler
-            .store
-            .get("123456789012", "eu-west-1", "orders")
-            .is_some());
+            assert_eq!(
+                handler
+                    .store
+                    .get("123456789012", "eu-west-1", "orders")
+                    .is_some(),
+                !deleting
+            );
+        }
         handler.state_events.shutdown().await;
         tokio::fs::remove_dir_all(root).await.unwrap();
     }

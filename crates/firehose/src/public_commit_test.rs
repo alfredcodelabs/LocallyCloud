@@ -68,7 +68,7 @@ impl WireServer {
         }
     }
 
-    async fn send(&self, target: &str, body: Value) -> (reqwest::StatusCode, Value) {
+    async fn send_response(&self, target: &str, body: Value) -> reqwest::Response {
         let service = match target.split('.').next().unwrap() {
             "Firehose_20150804" => "firehose",
             "AWSGlue" => "glue",
@@ -76,8 +76,7 @@ impl WireServer {
             "Logs_20140328" => "logs",
             _ => panic!("unknown test service"),
         };
-        let response = self
-            .client
+        self.client
             .post(&self.base)
             .header("x-amz-target", target)
             .header("content-type", "application/x-amz-json-1.1")
@@ -90,7 +89,11 @@ impl WireServer {
             .json(&body)
             .send()
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn send(&self, target: &str, body: Value) -> (reqwest::StatusCode, Value) {
+        let response = self.send_response(target, body).await;
         let status = response.status();
         let bytes = response.bytes().await.unwrap();
         let value = if bytes.is_empty() {
@@ -269,24 +272,12 @@ impl WireServer {
         .unwrap();
     }
 
-    async fn drain_delete(&self, name: &str) {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let (status, value) = self
-                    .send(
-                        "Firehose_20150804.DeleteDeliveryStream",
-                        json!({"DeliveryStreamName":name}),
-                    )
-                    .await;
-                if status.is_success() {
-                    break;
-                }
-                assert_eq!(value["__type"], "ResourceInUseException");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+    async fn delete_stream(&self, name: &str) {
+        self.call(
+            "Firehose_20150804.DeleteDeliveryStream",
+            json!({"DeliveryStreamName":name}),
+        )
+        .await;
     }
 
     async fn stop(self) {
@@ -370,7 +361,7 @@ async fn http_accounting_ledger_schema_delivers_all_33_columns_to_athena() {
     wire.call("Firehose_20150804.PutRecord", json!({"DeliveryStreamName":"ledger","Record":{
         "Data":base64::engine::general_purpose::STANDARD.encode(Value::Object(record).to_string())
     }})).await;
-    wire.drain_delete("ledger").await;
+    wire.delete_stream("ledger").await;
     let id = wire.call("AmazonAthena.StartQueryExecution", json!({
         "QueryString":"SELECT * FROM lake.ledger", "QueryExecutionContext":{"Database":"lake"},
         "ResultConfiguration":{"OutputLocation":"s3://ack-loss-lake/results/"}
@@ -460,7 +451,7 @@ async fn http_iceberg_schema_width_bounds_return_specific_errors() {
             assert_eq!(missing["__type"], "ResourceNotFoundException");
         } else {
             assert!(status.is_success(), "{count}: {result}");
-            wire.drain_delete(&name).await;
+            wire.delete_stream(&name).await;
         }
     }
     wire.stop().await;
@@ -565,7 +556,7 @@ async fn http_update_destination_preserves_identity_queues_and_omitted_configura
         .await;
     wire.wait_rows(&[(0, "row-0".into()), (1, "row-1".into())])
         .await;
-    wire.drain_delete("update-buffer").await;
+    wire.delete_stream("update-buffer").await;
     wire.stop().await;
 }
 
@@ -633,8 +624,8 @@ async fn http_firehose_workers_retry_real_catalog_conflict_and_preserve_both_bat
         (2, "row-2".into()),
     ];
     first.wait_rows(&expected).await;
-    first.drain_delete("writer-a").await;
-    second.drain_delete("writer-b").await;
+    first.delete_stream("writer-a").await;
+    second.delete_stream("writer-b").await;
     assert_eq!(*gate.versions.lock().unwrap(), ["2", "2"]);
     assert_eq!(gate.conflicts.load(Ordering::Acquire), 1);
     let table = first.table().await;
@@ -704,7 +695,7 @@ async fn http_ingestion_recovers_each_publication_fault_without_partial_snapshot
             held.release.notify_one();
             let expected = [(0, "row-0".into()), (1, "row-1".into())];
             wire.wait_rows(&expected).await;
-            wire.drain_delete("fault-stream").await;
+            wire.delete_stream("fault-stream").await;
             let table = wire.table().await;
             let (metadata, physical) =
                 read_physical_rows(async |uri| wire.get(uri).await, pointer(&table)).await;
@@ -735,14 +726,28 @@ async fn http_buffering_is_per_stream_and_timer_flushes_without_more_ingestion()
         ["IcebergDestinationDescription"];
     assert_eq!(destination["BufferingHints"]["IntervalInSeconds"], 900);
     assert_eq!(destination["RetryOptions"]["DurationInSeconds"], 300);
-    let (status, value) = wire
-        .send(
-            "Firehose_20150804.DeleteDeliveryStream",
-            json!({"DeliveryStreamName":"slow"}),
-        )
-        .await;
-    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
-    assert_eq!(value["__type"], "ResourceInUseException");
+    for force in [false, true] {
+        let response = wire
+            .send_response(
+                "Firehose_20150804.DeleteDeliveryStream",
+                json!({"DeliveryStreamName":"slow","AllowForceDelete":force}),
+            )
+            .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(response.bytes().await.unwrap().is_empty());
+        let (status, value) = wire
+            .send(
+                "Firehose_20150804.DescribeDeliveryStream",
+                json!({"DeliveryStreamName":"slow"}),
+            )
+            .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(value["__type"], "ResourceNotFoundException");
+        if !force {
+            wire.create_stream_with_policy("slow", 900, 300).await;
+            wire.put("slow", 4, false).await;
+        }
+    }
     wire.create_stream_with_policy("timer", 1, 300).await;
     let before = std::time::Instant::now();
     wire.put("timer", 3, false).await;
@@ -753,8 +758,8 @@ async fn http_buffering_is_per_stream_and_timer_flushes_without_more_ingestion()
     ])
     .await;
     assert!(before.elapsed() >= Duration::from_secs(1));
-    wire.drain_delete("fast").await;
-    wire.drain_delete("timer").await;
+    wire.delete_stream("fast").await;
+    wire.delete_stream("timer").await;
     wire.stop().await;
 }
 
@@ -802,7 +807,7 @@ async fn http_zero_retry_duration_retains_failure_and_explicit_retry_preserves_r
     .await;
     wire.wait_rows(&[(0, "row-0".into()), (1, "row-1".into())])
         .await;
-    wire.drain_delete("no-retry").await;
+    wire.delete_stream("no-retry").await;
     let table = wire.table().await;
     let (metadata, rows) =
         read_physical_rows(async |uri| wire.get(uri).await, pointer(&table)).await;
@@ -964,7 +969,7 @@ async fn http_backup_ack_loss_retries_only_backup_and_logs_are_sanitized() {
             serde_json::from_str(logs["events"][0]["message"].as_str().unwrap()).unwrap();
         assert_eq!(event["errorCode"], "InternalError");
     }
-    wire.drain_delete("backup").await;
+    wire.delete_stream("backup").await;
     wire.stop().await;
 }
 
@@ -1014,7 +1019,7 @@ async fn http_backup_validation_and_log_failure_do_not_fake_delivery() {
     wire.wait_backup("missing-logs").await;
     assert_eq!(wire.rows().await, [(0, "row-0".into())]);
     assert_eq!(wire.backup_keys().await.len(), 1);
-    wire.drain_delete("missing-logs").await;
+    wire.delete_stream("missing-logs").await;
     wire.stop().await;
 }
 
@@ -1086,7 +1091,7 @@ async fn http_disabled_logging_emits_no_events_and_unsafe_prefixes_create_no_str
         .call("Firehose_20150804.ListDeliveryStreams", json!({}))
         .await;
     assert_eq!(streams["DeliveryStreamNames"], json!(["disabled-logs"]));
-    wire.drain_delete("disabled-logs").await;
+    wire.delete_stream("disabled-logs").await;
     wire.stop().await;
 }
 
@@ -1181,7 +1186,7 @@ async fn http_exhausted_backup_retains_bytes_and_manual_retry_does_not_reenter_i
         serde_json::from_slice::<Value>(&bytes).unwrap(),
         json!({"id":1,"payload":"row-1"})
     );
-    wire.drain_delete("blocked-backup").await;
+    wire.delete_stream("blocked-backup").await;
     wire.stop().await;
 }
 
@@ -1256,7 +1261,7 @@ async fn http_missing_table_code_reaches_backup_without_becoming_backup_failure(
     assert!(!logs
         .to_string()
         .contains("DO_NOT_LOG_RECORD_OR_CREDENTIALS"));
-    wire.drain_delete("missing-table").await;
+    wire.delete_stream("missing-table").await;
     wire.stop().await;
 }
 
@@ -1348,7 +1353,7 @@ async fn http_glue_error_classification_uses_status_and_modeled_type() {
             serde_json::from_slice(&wire.get(&format!("s3://ack-loss-lake/{}", keys[0])).await)
                 .unwrap();
         assert_eq!(envelope["errorCode"], expected);
-        wire.drain_delete("unknown-failure").await;
+        wire.delete_stream("unknown-failure").await;
         wire.stop().await;
     }
 }
@@ -1488,7 +1493,7 @@ async fn http_observed_access_denials_keep_primary_and_backup_causes_separate() 
         assert!(!logs.to_string().contains("DO_NOT_LOG_BACKEND_SECRET"));
         assert!(!envelope.to_string().contains("DO_NOT_LOG_BACKEND_SECRET"));
         assert_eq!(wire.rows().await, [(0, "row-0".into())]);
-        wire.drain_delete("denied").await;
+        wire.delete_stream("denied").await;
         wire.stop().await;
     }
 }
@@ -1526,7 +1531,7 @@ async fn http_preflight_denial_does_not_create_a_stream() {
         );
         wire.call("Firehose_20150804.CreateDeliveryStream", config)
             .await;
-        wire.drain_delete("preflight-denied").await;
+        wire.delete_stream("preflight-denied").await;
         wire.stop().await;
     }
 }
@@ -1717,7 +1722,7 @@ async fn http_role_rejections_consume_retry_budget_without_dispatching_denied_wo
         })
         .await
         .unwrap();
-        wire.drain_delete("control").await;
+        wire.delete_stream("control").await;
         wire.call(
             "Logs_20140328.CreateLogGroup",
             json!({"logGroupName":"/test/roles"}),
@@ -1805,7 +1810,7 @@ async fn http_role_rejections_consume_retry_budget_without_dispatching_denied_wo
             wire.rows().await,
             [(0, "row-0".into()), (1, "row-1".into())]
         );
-        wire.drain_delete("revoked").await;
+        wire.delete_stream("revoked").await;
         wire.stop().await;
     }
 }
@@ -1909,7 +1914,7 @@ async fn http_iceberg_and_backup_propagate_separate_execution_roles() {
         wire.rows().await,
         [(0, "row-0".into()), (1, "row-1".into())]
     );
-    wire.drain_delete("delegated").await;
+    wire.delete_stream("delegated").await;
     wire.stop().await;
 }
 
