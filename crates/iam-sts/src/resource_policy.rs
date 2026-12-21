@@ -16,17 +16,44 @@ enum Principal {
 }
 
 pub(crate) fn parse(document: &str) -> Result<Vec<ResourceStatement>, ResourcePolicyError> {
-    parse_with_options(document, true)
+    parse_with_scope(document, PolicyScope::Resource)
 }
 
 pub(crate) fn parse_trust(document: &str) -> Result<Vec<ResourceStatement>, ResourcePolicyError> {
-    parse_with_options(document, false)
+    parse_with_scope(document, PolicyScope::Trust)
 }
 
-fn parse_with_options(
+pub(crate) fn parse_oam_sink(
     document: &str,
-    resource_required: bool,
 ) -> Result<Vec<ResourceStatement>, ResourcePolicyError> {
+    parse_with_scope(document, PolicyScope::OamSink)
+}
+
+pub(crate) const OAM_RESOURCE_TYPES: &str = "oam:resourcetypes";
+
+#[derive(PartialEq, Eq)]
+enum PolicyScope {
+    Resource,
+    Trust,
+    OamSink,
+}
+
+fn oam_sink_condition(operator: &str, key: &str) -> bool {
+    // https://docs.aws.amazon.com/service-authorization/latest/reference/list_oam.html
+    match key {
+        OAM_RESOURCE_TYPES => matches!(operator, "ForAllValues:StringEquals" | "Null"),
+        "aws:resourceaccount" | "aws:tagkeys" => true,
+        _ => ["aws:requesttag/", "aws:resourcetag/"]
+            .into_iter()
+            .any(|prefix| key.strip_prefix(prefix).is_some_and(|tag| !tag.is_empty())),
+    }
+}
+
+fn parse_with_scope(
+    document: &str,
+    scope: PolicyScope,
+) -> Result<Vec<ResourceStatement>, ResourcePolicyError> {
+    let resource_required = scope != PolicyScope::Trust;
     let malformed = |message: String| ResourcePolicyError::Malformed(message);
     let root: Value = serde_json::from_str(document).map_err(|e| malformed(e.to_string()))?;
     let object = root
@@ -157,8 +184,11 @@ fn parse_with_options(
                     return Err(malformed("Bool and Null require true or false".into()));
                 }
             }
-            for keys in statement.conditions.values() {
+            for (operator, keys) in &statement.conditions {
                 for key in keys.keys() {
+                    if scope == PolicyScope::OamSink && oam_sink_condition(operator, key) {
+                        continue;
+                    }
                     if !matches!(
                         key.as_str(),
                         "aws:sourceidentity"

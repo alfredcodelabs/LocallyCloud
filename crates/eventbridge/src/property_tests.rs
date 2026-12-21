@@ -981,6 +981,18 @@ async fn compatibility_json11_and_rest_json_routes_headers_success_and_errors() 
     )
     .await;
     assert_eq!(group["Name"], "compat");
+    assert!(group["Arn"]
+        .as_str()
+        .unwrap()
+        .ends_with(":schedule-group/compat"));
+    assert!(group["CreationDate"].is_i64());
+    assert!(group["LastModificationDate"].is_i64());
+    let default_group = call_ok(
+        &scheduler,
+        request(Method::GET, "/schedule-groups/default", json!({})),
+    )
+    .await;
+    assert_eq!(default_group, json!({"Name":"default","State":"ACTIVE"}));
     let missing = scheduler
         .handle(request(Method::GET, "/schedule-groups/missing", json!({})))
         .await;

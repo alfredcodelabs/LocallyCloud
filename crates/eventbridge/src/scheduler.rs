@@ -19,6 +19,7 @@ use crate::schedule::{self, Clock, ScheduleExpr};
 use crate::store::EbStore;
 
 const MAX_PAGE_SIZE: u64 = 100;
+const GROUP_ACTIVE_STATE: &str = "ACTIVE";
 
 pub struct SchedulerService {
     pub store: Arc<EbStore>,
@@ -142,7 +143,7 @@ fn group(body: &Value) -> String {
     body.get("GroupName")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .unwrap_or("default")
+        .unwrap_or(ScheduleGroup::DEFAULT_NAME)
         .to_string()
 }
 
@@ -569,6 +570,10 @@ impl SchedulerService {
         let group = state.schedule_groups.get(group_name).ok_or_else(|| {
             SchedulerError::ResourceNotFound(format!("Schedule group {group_name} does not exist"))
         })?;
+        if group.name == ScheduleGroup::DEFAULT_NAME {
+            // AWS omits the ARN and timestamps for the implicit group in GetScheduleGroup.
+            return Ok(json!({"Name":group.name,"State":GROUP_ACTIVE_STATE}));
+        }
         Ok(group_json(group))
     }
 
@@ -579,7 +584,7 @@ impl SchedulerService {
         region: &str,
     ) -> Result<Value, SchedulerError> {
         let group_name = name(path_name, "schedule group")?;
-        if group_name == "default" {
+        if group_name == ScheduleGroup::DEFAULT_NAME {
             return Err(SchedulerError::Validation(
                 "the default schedule group cannot be deleted".into(),
             ));
@@ -727,7 +732,7 @@ fn parse_scheduler_tags(body: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 fn group_json(group: &ScheduleGroup) -> Value {
-    json!({"Name":group.name,"Arn":group.arn,"State":"ACTIVE","CreationDate":group.created_at.unix_timestamp(),"LastModificationDate":group.modified_at.unix_timestamp()})
+    json!({"Name":group.name,"Arn":group.arn,"State":GROUP_ACTIVE_STATE,"CreationDate":group.created_at.unix_timestamp(),"LastModificationDate":group.modified_at.unix_timestamp()})
 }
 fn schedule_summary(schedule: &Schedule) -> Value {
     json!({"Name":schedule.name,"Arn":schedule.arn,"GroupName":schedule.group,"State":schedule.state,"Target":{"Arn":schedule.target.get("Arn").cloned().unwrap_or(Value::Null)}})

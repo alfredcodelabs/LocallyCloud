@@ -259,7 +259,8 @@ impl IamStsState {
                     },
                 }
             }
-            "ListUsers"
+            "GetAccountSummary"
+            | "ListUsers"
             | "ListGroups"
             | "ListRoles"
             | "ListPolicies"

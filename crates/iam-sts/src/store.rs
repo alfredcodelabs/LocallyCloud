@@ -36,6 +36,14 @@ pub(crate) struct IamRecords {
     pub workload_templates: BTreeMap<Key, crate::workload_identity::Template>,
     pub workload_deletions: BTreeMap<Key, crate::workload_identity::Deletion>,
 }
+
+pub(crate) struct AccountUsage {
+    pub users: usize,
+    pub groups: usize,
+    pub roles: usize,
+    pub policies: usize,
+    pub instance_profiles: usize,
+}
 impl IamRecords {
     fn select(&self, scope: &ResourceScope) -> Self {
         fn selected<T: Clone>(map: &BTreeMap<Key, T>, keys: &BTreeSet<Key>) -> BTreeMap<Key, T> {
@@ -277,6 +285,31 @@ impl IamStore {
             .chain(records.workload_providers.keys())
             .chain(records.workload_templates.keys())
             .any(|key| key.0 == account)
+    }
+
+    pub(crate) fn account_usage(&self, account: &str) -> Result<AccountUsage, IamStsError> {
+        fn in_account<'a, T>(
+            resources: &'a BTreeMap<Key, T>,
+            account: &'a str,
+        ) -> impl Iterator<Item = &'a T> {
+            resources
+                .range(key(account, "")..)
+                .take_while(move |(key, _)| key.0 == account)
+                .map(|(_, resource)| resource)
+        }
+
+        let records = self.records.read().map_err(|_| {
+            IamStsError::InternalFailure("IAM account summary is unavailable".into())
+        })?;
+        Ok(AccountUsage {
+            users: in_account(&records.users, account).count(),
+            groups: in_account(&records.groups, account).count(),
+            roles: in_account(&records.roles, account).count(),
+            policies: in_account(&records.policies, account)
+                .filter(|policy| !policy.is_aws_managed)
+                .count(),
+            instance_profiles: in_account(&records.instance_profiles, account).count(),
+        })
     }
     pub fn create_user(&self, account: &str, resource: IamUser) -> Created<IamUser> {
         let mut records = self.records.write().unwrap();

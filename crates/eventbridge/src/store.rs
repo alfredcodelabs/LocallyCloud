@@ -149,16 +149,19 @@ impl EbStore {
                     },
                 );
             }
-            if !guard.schedule_groups.contains_key("default") {
+            if !guard
+                .schedule_groups
+                .contains_key(ScheduleGroup::DEFAULT_NAME)
+            {
                 let now = OffsetDateTime::now_utc();
                 guard.schedule_groups.insert(
-                    "default".into(),
+                    ScheduleGroup::DEFAULT_NAME.into(),
                     ScheduleGroup {
-                        name: "default".into(),
+                        name: ScheduleGroup::DEFAULT_NAME.into(),
                         arn: EbArn::ScheduleGroup {
                             region: region.into(),
                             account: account.into(),
-                            name: "default".into(),
+                            name: ScheduleGroup::DEFAULT_NAME.into(),
                         }
                         .to_string(),
                         created_at: now,

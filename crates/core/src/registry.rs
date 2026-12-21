@@ -276,6 +276,8 @@ impl ServiceRegistry {
             ("glue", Json11, Some("AWSGlue")),
             ("athena", Json11, Some("AmazonAthena")),
             ("cloudtrail", Json11, Some("CloudTrail_20131101")),
+            ("appconfig", RestJson, None),
+            ("oam", RestJson, None),
             ("xray", RestJson, None),
             ("route53", RestXml, None),
             ("wafv2", Json11, Some("AWSWAF_20190729")),

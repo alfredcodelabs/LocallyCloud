@@ -55,6 +55,8 @@ services = [
     "dep:locallycloud-acm",
     "dep:locallycloud-cloudfront",
     "dep:locallycloud-amplify",
+    "dep:locallycloud-appconfig",
+    "dep:locallycloud-oam",
     "dep:locallycloud-architecture",
 ]
 
@@ -99,6 +101,8 @@ locallycloud-cognito = { workspace = true, optional = true }
 locallycloud-acm = { workspace = true, optional = true }
 locallycloud-cloudfront = { workspace = true, optional = true }
 locallycloud-amplify = { workspace = true, optional = true }
+locallycloud-appconfig = { workspace = true, optional = true }
+locallycloud-oam = { workspace = true, optional = true }
 locallycloud-architecture = { workspace = true, optional = true }
 locallycloud-finops = { workspace = true, optional = true }
 tokio.workspace = true

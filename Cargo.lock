@@ -2686,6 +2686,7 @@ dependencies = [
  "locallycloud-amplify",
  "locallycloud-analytics",
  "locallycloud-apigateway",
+ "locallycloud-appconfig",
  "locallycloud-arc",
  "locallycloud-architecture",
  "locallycloud-cloudformation",
@@ -2708,6 +2709,7 @@ dependencies = [
  "locallycloud-kinesis",
  "locallycloud-kms",
  "locallycloud-lambda",
+ "locallycloud-oam",
  "locallycloud-organizations",
  "locallycloud-ram",
  "locallycloud-rds",
@@ -2846,6 +2848,27 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "locallycloud-appconfig"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "form_urlencoded",
+ "http",
+ "locallycloud-core",
+ "locallycloud-state",
+ "percent-encoding",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
  "uuid",
 ]
 
@@ -3368,6 +3391,23 @@ dependencies = [
  "uuid",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "locallycloud-oam"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "http",
+ "locallycloud-core",
+ "locallycloud-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

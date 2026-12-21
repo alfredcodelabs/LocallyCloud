@@ -132,6 +132,10 @@ pub struct ScheduleGroup {
     pub tags: BTreeMap<String, String>,
 }
 
+impl ScheduleGroup {
+    pub(crate) const DEFAULT_NAME: &'static str = "default";
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum ScheduleState {

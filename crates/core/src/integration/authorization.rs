@@ -273,6 +273,12 @@ pub trait AuthorizationEvaluator: Send + Sync {
         ))
     }
 
+    fn validate_oam_sink_policy(&self, _document: &str) -> Result<(), ResourcePolicyError> {
+        Err(ResourcePolicyError::Unsupported(
+            "OAM sink policies unavailable".into(),
+        ))
+    }
+
     /// Parse SCP syntax with the same engine that will enforce the document.
     /// Organizations calls this before committing policy content.
     fn validate_service_control_policy(&self, _document: &str) -> Result<(), ResourcePolicyError> {

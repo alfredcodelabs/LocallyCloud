@@ -636,6 +636,10 @@ impl AuthorizationEvaluator for IamStsState {
         crate::resource_policy::parse(document).map(|_| ())
     }
 
+    fn validate_oam_sink_policy(&self, document: &str) -> Result<(), ResourcePolicyError> {
+        crate::resource_policy::parse_oam_sink(document).map(|_| ())
+    }
+
     fn evaluate_anonymous_resource_policy(
         &self,
         mut request: ResourcePolicyEvaluationRequest,
@@ -757,9 +761,32 @@ impl AuthorizationEvaluator for IamStsState {
         owner_account: &str,
     ) -> Result<(), Refusal> {
         use crate::policy::{denial_reason, evaluate, Decision, EvalRequest, PolicyDocument};
-        use locallycloud_core::integration::identity::CallerIdentity;
+        use locallycloud_core::integration::{arn::Arn, identity::CallerIdentity};
         if request.action.is_empty() || request.resource.is_empty() || owner_account.is_empty() {
             return Err(AuthorizationError::InvalidRequest.into());
+        }
+        let oam_sink = request.source_service == "oam"
+            && matches!(request.action.as_str(), "oam:CreateLink" | "oam:UpdateLink");
+        if oam_sink {
+            let sink =
+                Arn::parse(&request.resource).map_err(|_| AuthorizationError::InvalidRequest)?;
+            let valid_sink = sink.service == "oam"
+                && sink.account_id == owner_account
+                && sink
+                    .resource
+                    .strip_prefix("sink/")
+                    .is_some_and(|id| !id.is_empty());
+            // ForAllValues otherwise evaluates true for an absent or empty set.
+            let mut resource_types = request.context.iter().filter_map(|(key, values)| {
+                key.eq_ignore_ascii_case(crate::resource_policy::OAM_RESOURCE_TYPES)
+                    .then_some(values)
+            });
+            let has_resource_types = resource_types.next().is_some_and(|values| {
+                !values.is_empty() && values.iter().all(|value| !value.is_empty())
+            });
+            if !valid_sink || !has_resource_types || resource_types.next().is_some() {
+                return Err(AuthorizationError::InvalidRequest.into());
+            }
         }
         crate::enforcement::strip_principal_attributes(&mut request.context);
         let account = request.request_identity.account_id.clone();
@@ -873,9 +900,12 @@ impl AuthorizationEvaluator for IamStsState {
         let mut direct_allow = false;
         let mut principal_arn_session_allow = false;
         if let Some(document) = document {
-            for item in
-                crate::resource_policy::parse(document).map_err(|_| AuthorizationError::Denied)?
-            {
+            let statements = if oam_sink {
+                crate::resource_policy::parse_oam_sink(document)
+            } else {
+                crate::resource_policy::parse(document)
+            };
+            for item in statements.map_err(|_| AuthorizationError::Denied)? {
                 let Some(direct) =
                     item.principal_match(&account, arn.as_deref(), service.as_deref())
                 else {
@@ -1441,6 +1471,7 @@ fn dispatch_iam_store(store: &IamStore, account: &str, action: &str, q: &QueryRe
     }
 
     match action {
+        "GetAccountSummary" => iam::get_account_summary(store, account),
         // Users
         "CreateUser" => iam::create_user(store, account, q),
         "GetUser" => iam::get_user(store, account, q),

@@ -930,6 +930,22 @@ async fn main() {
         tracing::error!(%error, "failed to register Secrets Manager");
         std::process::exit(4);
     }
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        initialize_persistent_service("appconfig", move || {
+            locallycloud_appconfig::register_with_state(&registry, state)
+        })
+        .await;
+    }
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        initialize_persistent_service("oam", move || {
+            locallycloud_oam::register_with_state(&registry, state)
+        })
+        .await;
+    }
     let iceberg_query_engine = std::env::var_os("LOCALLYCLOUD_DUCKDB_BIN").map(|executable| {
         let home = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)

@@ -831,6 +831,37 @@ async fn aws_template_validation_rejects_empty_resources_and_unknown_intrinsics_
 }
 
 #[tokio::test]
+async fn validate_template_sam_reports_the_transform_capability() {
+    let f = Fixture::new();
+    // Read-only AWS ValidateTemplate observations in us-east-1 on 2026-12-21.
+    for (field, code) in [
+        ("InlineCode", "def handler(event, context): return {}"),
+        ("CodeUri", "s3://sample-artifacts/function.zip"),
+    ] {
+        let template = serde_json::json!({
+            "Transform": crate::sam::TRANSFORM_NAME,
+            "Resources": {"Worker": {
+                "Type": "AWS::Serverless::Function",
+                "Properties": {"Runtime": "python3.13", "Handler": "index.handler", (field): code}
+            }}
+        });
+        let xml = f.ok("ValidateTemplate", &[body(&template)]).await;
+        assert!(
+            xml.contains("<Capabilities><member>CAPABILITY_AUTO_EXPAND</member></Capabilities>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("<DeclaredTransforms>"), "{xml}");
+        let summary = f.ok("GetTemplateSummary", &[body(&template)]).await;
+        assert!(
+            summary.contains("<Capabilities><member>CAPABILITY_IAM</member></Capabilities>"),
+            "{summary}"
+        );
+        assert!(summary.contains("<DeclaredTransforms>"), "{summary}");
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn validate_template_counts_unicode_characters_at_the_measured_aws_boundary() {
     let f = Fixture::new();
     for symbol in ["x", "é", "😀"] {

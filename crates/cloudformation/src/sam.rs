@@ -4,6 +4,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::CfnError;
 
+pub(crate) const TRANSFORM_NAME: &str = "AWS::Serverless-2016-10-31";
+
 #[path = "sam/authorizers.rs"]
 mod authorizers;
 #[path = "sam/policies.rs"]
@@ -410,8 +412,8 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
     let Some(transform) = raw.get("Transform") else {
         return Ok(());
     };
-    if transform != "AWS::Serverless-2016-10-31" {
-        return Err(unsupported("only AWS::Serverless-2016-10-31 is supported"));
+    if transform != TRANSFORM_NAME {
+        return Err(unsupported(format!("only {TRANSFORM_NAME} is supported")));
     }
     apply_globals(raw)?;
     let parameters = raw.get("Parameters").cloned();
@@ -504,6 +506,7 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                     p,
                     &[
                         "CodeUri",
+                        "InlineCode",
                         "PackageType",
                         "ImageUri",
                         "ImageConfig",
@@ -589,12 +592,23 @@ fn transform_inner(raw: &mut Value) -> Result<(), CfnError> {
                 }
                 let package = crate::function_package::FunctionPackage::parse(&props)?;
                 let code = match package {
-                    crate::function_package::FunctionPackage::Zip => {
-                        let uri = p
-                            .get("CodeUri")
-                            .ok_or_else(|| unsupported(format!("{id} requires CodeUri")))?;
-                        code_uri(uri)?
-                    }
+                    crate::function_package::FunctionPackage::Zip => match p
+                        .get("InlineCode")
+                        .filter(|source| !source.is_null())
+                    {
+                        Some(source) if source.is_string() || intrinsic(source) => {
+                            json!({"ZipFile": source})
+                        }
+                        Some(_) => {
+                            return Err(unsupported(format!("{id} InlineCode must be a string")));
+                        }
+                        None => {
+                            let uri = p.get("CodeUri").ok_or_else(|| {
+                                unsupported(format!("{id} requires InlineCode or CodeUri"))
+                            })?;
+                            code_uri(uri)?
+                        }
+                    },
                     crate::function_package::FunctionPackage::Image => {
                         let uri = p
                             .get("ImageUri")

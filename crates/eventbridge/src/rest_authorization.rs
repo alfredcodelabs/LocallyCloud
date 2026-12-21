@@ -11,6 +11,8 @@ use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 use serde_json::Value;
 
+use crate::model::ScheduleGroup;
+
 pub(super) fn check(
     registry: &Weak<ServiceRegistry>,
     request: &ServiceRequest,
@@ -88,7 +90,7 @@ pub(super) fn check(
                     .get("GroupName")
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
-                    .unwrap_or("default");
+                    .unwrap_or(ScheduleGroup::DEFAULT_NAME);
                 format!(
                     "arn:aws:scheduler:{}:{}:schedule/{group}/{}",
                     request.region,
@@ -169,7 +171,7 @@ pub(super) fn check(
                         request.account_id,
                         body.get("GroupName")
                             .and_then(Value::as_str)
-                            .unwrap_or("default")
+                            .unwrap_or(ScheduleGroup::DEFAULT_NAME)
                     )
                 } else {
                     resource

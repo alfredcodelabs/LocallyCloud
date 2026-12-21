@@ -44,6 +44,26 @@ impl Input {
         )
     }
 
+    pub(super) fn instance_tags(&self) -> Result<BTreeMap<String, String>, Ec2Error> {
+        let mut allowed = vec![
+            "Action",
+            "Version",
+            "DryRun",
+            "ImageId",
+            "InstanceType",
+            "MinCount",
+            "MaxCount",
+            "SubnetId",
+            "ClientToken",
+        ];
+        allowed.extend(self.fields.keys().filter_map(|key| {
+            (indexed_key(key, "SecurityGroupId").is_some()
+                || indexed_key(key, "SecurityGroup").is_some())
+            .then_some(key.as_str())
+        }));
+        self.resource_tags("instance", &allowed)
+    }
+
     pub(super) fn resource_tags(
         &self,
         resource_type: &str,

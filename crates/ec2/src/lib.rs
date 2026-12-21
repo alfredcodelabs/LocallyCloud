@@ -34,6 +34,7 @@ pub mod guest_dns;
 mod nat;
 pub mod private_api;
 mod private_tcp;
+mod regions;
 mod start_instances;
 pub use private_tcp::{PrivateConnectionTarget, PrivateTargetOwner};
 mod security_group_egress;
@@ -174,6 +175,8 @@ struct Instance {
     spec: InstanceSpec,
     eni_id: String,
     state: InstanceState,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
     #[serde(skip)]
     endpoint: Option<SocketAddr>,
 }
@@ -2254,26 +2257,7 @@ impl Ec2Handler {
         req: &ServiceRequest,
         input: &Input,
     ) -> Result<PreparedInstance, Ec2Error> {
-        for key in input.fields.keys() {
-            if [
-                "Action",
-                "Version",
-                "DryRun",
-                "ImageId",
-                "InstanceType",
-                "MinCount",
-                "MaxCount",
-                "SubnetId",
-                "ClientToken",
-            ]
-            .contains(&key.as_str())
-                || indexed_key(key, "SecurityGroupId").is_some()
-                || indexed_key(key, "SecurityGroup").is_some()
-            {
-                continue;
-            }
-            return Err(Ec2Error::unsupported(key));
-        }
+        let tags = input.instance_tags()?;
         input.dry_run()?;
         let image = input.required("ImageId")?;
         let kind = input.required("InstanceType")?;
@@ -2447,6 +2431,7 @@ impl Ec2Handler {
                 spec: spec.clone(),
                 eni_id: eni_id.clone(),
                 state: InstanceState::Pending,
+                tags,
                 endpoint: None,
             };
             let mut changes = vec![
@@ -2608,7 +2593,7 @@ impl Ec2Handler {
         req: &ServiceRequest,
         input: &Input,
     ) -> Result<String, Ec2Error> {
-        input.allow_describe(
+        input.allow_describe_with_members(
             "InstanceId",
             &[
                 "instance-id",
@@ -2617,10 +2602,13 @@ impl Ec2Handler {
                 "private-ip-address",
                 "subnet-id",
                 "vpc-id",
+                "tag-key",
             ],
+            &["MaxResults", "NextToken"],
         )?;
         let ids = input.indexed("InstanceId")?;
         let filters = input.filters()?;
+        let page = InstancePage::parse(req, input, !ids.is_empty())?;
         if let Some(runtime) = &self.runtime {
             let running = {
                 let state = self
@@ -2653,7 +2641,13 @@ impl Ec2Handler {
             "InvalidInstanceID.NotFound",
         )?;
         let mut body = String::new();
+        let mut emitted = 0;
+        let mut last = None;
+        let mut next_token = String::new();
         for (id, key) in selected {
+            if page.after.is_some_and(|after| id.as_str() <= after) {
+                continue;
+            }
             let Some(scope) = state.get(&key) else {
                 continue;
             };
@@ -2669,12 +2663,25 @@ impl Ec2Handler {
                 "private-ip-address" => values.contains(&instance.spec.private_ip.to_string()),
                 "subnet-id" => values.contains(&instance.spec.subnet_id),
                 "vpc-id" => values.contains(&instance.spec.vpc_id),
-                _ => false,
+                name => security_group_tags::tag_filter(&instance.tags, name, values),
             }) {
-                body.push_str(&format!("<item><reservationId>r-{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet></item>", escape(&instance.spec.instance_id[2..]), escape(&req.account_id), instance_xml(instance, scope)));
+                if let Some(last) = last.filter(|_| emitted == page.limit) {
+                    next_token = format!(
+                        "<nextToken>{}{}</nextToken>",
+                        escape(&page.prefix),
+                        escape(last)
+                    );
+                    break;
+                }
+                let reservation = id.strip_prefix("i-").unwrap_or(&id);
+                body.push_str(&format!("<item><reservationId>r-{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet></item>", escape(reservation), escape(&req.account_id), instance_xml(instance, scope)));
+                emitted += 1;
+                last = Some(instance.spec.instance_id.as_str());
             }
         }
-        Ok(format!("<reservationSet>{body}</reservationSet>"))
+        Ok(format!(
+            "<reservationSet>{body}</reservationSet>{next_token}"
+        ))
     }
 
     async fn terminate_instances(
@@ -3002,7 +3009,7 @@ fn instance_xml(instance: &Instance, scope: &ScopeState) -> String {
             )
         })
         .collect::<String>();
-    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId><groupSet>{groups}</groupSet><networkInterfaceSet><item><networkInterfaceId>{}</networkInterfaceId><privateIpAddress>{}</privateIpAddress><status>in-use</status></item></networkInterfaceSet><tagSet/>", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), escape(&instance.eni_id), spec.private_ip)
+    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId><groupSet>{groups}</groupSet><networkInterfaceSet><item><networkInterfaceId>{}</networkInterfaceId><privateIpAddress>{}</privateIpAddress><status>in-use</status></item></networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), escape(&instance.eni_id), spec.private_ip, tags_xml(&instance.tags))
 }
 
 async fn probe_instance(runtime: &dyn InstanceRuntime, spec: &InstanceSpec) -> bool {
@@ -3191,6 +3198,7 @@ impl NativeHandler for Ec2Handler {
             "RunInstances" => self.run_instances(&request, &input).await,
             "StartInstances" => self.start_instances(&request, &input).await,
             "DescribeInstances" => self.describe_instances(&request, &input).await,
+            "DescribeRegions" => regions::describe(&input),
             "TerminateInstances" => self.terminate_instances(&request, &input).await,
             _ => {
                 let handler = self.clone();
@@ -3247,6 +3255,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "RunInstances",
         "StartInstances",
         "DescribeInstances",
+        "DescribeRegions",
         "TerminateInstances",
         "CreateVpc",
         "DescribeVpcs",
@@ -3301,6 +3310,69 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         handler.clone(),
     );
     handler
+}
+
+struct InstancePage<'a> {
+    limit: usize,
+    prefix: String,
+    after: Option<&'a str>,
+}
+
+impl<'a> InstancePage<'a> {
+    // EC2 Query pagination uses this range for DescribeInstances.
+    // https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-pagination.html
+    const MIN_RESULTS: usize = 5;
+    const MAX_RESULTS: usize = 1_000;
+
+    fn parse(req: &ServiceRequest, input: &'a Input, explicit_ids: bool) -> Result<Self, Ec2Error> {
+        let size = input.one("MaxResults")?;
+        let token = input.one("NextToken")?;
+        if explicit_ids && (size.is_some() || token.is_some()) {
+            return Err(Ec2Error::new(
+                "InvalidParameterCombination",
+                "Pagination cannot be combined with instance IDs",
+            ));
+        }
+        let limit = match (size, token) {
+            (Some(size), _) => size
+                .parse::<usize>()
+                .ok()
+                .filter(|size| (Self::MIN_RESULTS..=Self::MAX_RESULTS).contains(size))
+                .ok_or_else(|| {
+                    Ec2Error::new(
+                        "InvalidParameterValue",
+                        format!(
+                            "MaxResults must be between {} and {}",
+                            Self::MIN_RESULTS,
+                            Self::MAX_RESULTS
+                        ),
+                    )
+                })?,
+            (None, Some(_)) => Self::MAX_RESULTS,
+            (None, None) => usize::MAX,
+        };
+        let prefix = format!("instances:{}:{}:", req.account_id, req.region);
+        let after = token
+            .map(|value| {
+                value
+                    .strip_prefix(&prefix)
+                    .and_then(|id| {
+                        id.strip_prefix("i-")
+                            .filter(|suffix| {
+                                matches!(suffix.len(), 8 | 17)
+                                    && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            })
+                            .map(|_| id)
+                    })
+                    .ok_or_else(|| Ec2Error::new("InvalidNextToken", "Invalid pagination token"))
+            })
+            .transpose()?;
+        Ok(Self {
+            limit,
+            prefix,
+            after,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -3423,8 +3495,18 @@ impl Input {
         Ok(())
     }
     fn allow_describe(&self, id_prefix: &str, filters: &[&str]) -> Result<(), Ec2Error> {
+        self.allow_describe_with_members(id_prefix, filters, &[])
+    }
+
+    fn allow_describe_with_members(
+        &self,
+        id_prefix: &str,
+        filters: &[&str],
+        additional: &[&str],
+    ) -> Result<(), Ec2Error> {
         for key in self.fields.keys() {
             if ["Action", "Version", "DryRun"].contains(&key.as_str())
+                || additional.contains(&key.as_str())
                 || indexed_key(key, id_prefix).is_some()
             {
                 continue;
@@ -5651,6 +5733,85 @@ mod tests {
         )
         .await;
         (vpc, subnet, id(&body, "groupId"))
+    }
+
+    #[tokio::test]
+    async fn describe_instances_paginates_filtered_tags_and_rejects_foreign_cursors() {
+        let h = Ec2Handler::with_instance_runtime(mock_runtime(false).await);
+        let (_, subnet, _) = instance_network(&h).await;
+        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=Name&TagSpecification.1.Tag.1.Value=");
+        let mut expected = Vec::new();
+        for name in [
+            "match", "match", "match", "other", "match", "match", "match",
+        ] {
+            let (status, body) = call(&h, "111", "us-east-1", &format!("{launch}{name}")).await;
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains(&format!("<value>{name}</value>")));
+            if name == "match" {
+                expected.push(id(&body, "instanceId"));
+            }
+        }
+        expected.sort();
+        let describe =
+            "Action=DescribeInstances&Filter.1.Name=tag%3AName&Filter.1.Value.1=match&MaxResults=5";
+        let (status, first) = call(&h, "111", "us-east-1", describe).await;
+        assert_eq!(status, 200, "{first}");
+        assert_eq!(first.matches("<instanceId>").count(), 5);
+        for id in &expected[..5] {
+            assert!(first.contains(id));
+        }
+        let next = id(&first, "nextToken");
+        let request = format!("{describe}&NextToken={next}");
+        let (status, last) = call(&h, "111", "us-east-1", &request).await;
+        assert_eq!(status, 200, "{last}");
+        assert_eq!(last.matches("<instanceId>").count(), 1);
+        assert_eq!(id(&last, "instanceId"), expected[5]);
+        assert!(!last.contains("<nextToken>"));
+        for (account, region) in [("222", "us-east-1"), ("111", "us-east-2")] {
+            let (status, error) = call(&h, account, region, &request).await;
+            assert_eq!(status, 400);
+            assert!(error.contains("<Code>InvalidNextToken</Code>"));
+        }
+        let empty = describe.replace("Value.1=match", "Value.1=absent");
+        let (status, body) = call(&h, "111", "us-east-1", &empty).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<reservationSet></reservationSet>"));
+    }
+
+    #[tokio::test]
+    async fn describe_regions_supports_named_regions_and_opt_in_filter() {
+        let h = Ec2Handler::default();
+        let (status, body) = call(
+            &h,
+            "111",
+            "us-east-2",
+            "Action=DescribeRegions&RegionName.1=us-east-1",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body.matches("<regionName>").count(), 1);
+        assert_eq!(id(&body, "regionName"), "us-east-1");
+        assert_eq!(id(&body, "regionEndpoint"), "ec2.us-east-1.amazonaws.com");
+        assert_eq!(id(&body, "optInStatus"), "opt-in-not-required");
+
+        let filter =
+            "Action=DescribeRegions&Filter.1.Name=opt-in-status&Filter.1.Value.1=not-opted-in";
+        let (_, default) = call(&h, "111", "us-east-1", filter).await;
+        assert!(default.contains("<regionInfo></regionInfo>"));
+        let (status, all) =
+            call(&h, "111", "us-east-1", &format!("{filter}&AllRegions=true")).await;
+        assert_eq!(status, 200, "{all}");
+        assert!(all.contains("<regionName>af-south-1</regionName>"));
+        assert!(!all.contains("<regionName>us-east-1</regionName>"));
+        let (status, body) = call(
+            &h,
+            "111",
+            "us-east-1",
+            "Action=DescribeRegions&RegionName.1=us-test-99",
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("<Code>InvalidParameterValue</Code>"));
     }
 
     #[tokio::test]

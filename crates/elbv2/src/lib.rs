@@ -28,6 +28,7 @@ const XMLNS: &str = "http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/";
 const VERSION: &str = "2015-12-01";
 const MAX_BODY: usize = 128 * 1024;
 const MAX_TARGETS: usize = 16;
+const MAX_NAME_LENGTH: usize = 32;
 #[cfg(test)]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -1064,6 +1065,15 @@ impl Elbv2Handler {
         if !names.is_empty() && !arns.is_empty() {
             return Err(Error::invalid("Specify names or ARNs, not both"));
         }
+        if names
+            .iter()
+            .any(|name| name.is_empty() || name.len() > MAX_NAME_LENGTH)
+        {
+            return Err(Error::new(
+                "ValidationError",
+                "Invalid load balancer name length",
+            ));
+        }
         let size = page_size(q)?;
         let marker = page_marker(q, "lb:")?;
         let state = self.albs.lock().map_err(|_| Error::internal())?;
@@ -2059,7 +2069,7 @@ struct TargetInput {
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 32
+        && name.len() <= MAX_NAME_LENGTH
         && !name.starts_with('-')
         && !name.ends_with('-')
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
@@ -2613,6 +2623,22 @@ mod tests {
 
     const CREATE: &str = "Action=CreateTargetGroup&Version=2015-12-01&Name=web&Protocol=HTTP&Port=8080&VpcId=vpc-12345678&TargetType=ip";
     const DESCRIBE: &str = "Action=DescribeTargetGroups&Version=2015-12-01";
+
+    #[tokio::test]
+    async fn describe_load_balancers_distinguishes_invalid_length_from_missing_name() {
+        let handler = Elbv2Handler::new();
+        for (length, code) in [
+            (MAX_NAME_LENGTH, "LoadBalancerNotFound"),
+            (MAX_NAME_LENGTH + 1, "ValidationError"),
+        ] {
+            let name = "a".repeat(length);
+            let query =
+                format!("Action=DescribeLoadBalancers&Version={VERSION}&Names.member.1={name}");
+            let (status, body) = run(&handler, &query, "111111111111", "us-east-1").await;
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains(&format!("<Code>{code}</Code>")), "{body}");
+        }
+    }
 
     #[tokio::test]
     async fn target_group_create_describe_idempotence_and_delete() {

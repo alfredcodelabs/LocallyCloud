@@ -91,6 +91,7 @@ impl Ec2Handler {
             "CreateVpc" => input.vpc_tags()?,
             "CreateSubnet" => input.subnet_tags()?,
             "CreateSecurityGroup" => input.security_group_tags()?,
+            "RunInstances" => input.instance_tags()?,
             _ => BTreeMap::new(),
         };
         if !tags.is_empty() {
@@ -311,6 +312,11 @@ impl Ec2Handler {
                                 .get(id)
                                 .filter(|value| value.owner == request.account_id)
                                 .map(|value| &value.tags),
+                            "instance" => scope
+                                .instances
+                                .get(id)
+                                .filter(|value| value.owner == request.account_id)
+                                .map(|value| &value.tags),
                             _ => None,
                         }
                     });
@@ -328,6 +334,7 @@ impl Ec2Handler {
             let (resource_kind, id_kind) = match action {
                 "CreateVpc" => ("vpc", "vpc"),
                 "CreateSubnet" => ("subnet", "subnet"),
+                "RunInstances" => ("instance", "i"),
                 _ => ("security-group", "sg"),
             };
             evaluator

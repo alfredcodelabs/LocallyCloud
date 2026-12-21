@@ -4,8 +4,8 @@
 
 LocallyCloud serves these AWS APIs on one endpoint. Check
 `/_locallycloud/status` for native handlers and services that use the optional
-fallback backend. Without a healthy fallback, proxied services such as OAM
-return a protocol-shaped `UnsupportedOperation` error.
+fallback backend. Without a healthy fallback, proxied services return a
+protocol-shaped `UnsupportedOperation` error.
 
 | Area | Services and APIs |
 | --- | --- |
@@ -16,7 +16,7 @@ return a protocol-shaped `UnsupportedOperation` error.
 | 🔀 Events and workflows | EventBridge Events, Scheduler, Pipes, and Schemas; Step Functions |
 | 🌊 Streaming and data | Kinesis Data Streams, Data Firehose, Glue, Athena, RDS, RDS Data API |
 | 🔐 Identity and security | IAM, STS, KMS, Systems Manager, Secrets Manager, Cognito User Pools, Certificate Manager, WAF v2 |
-| 🔎 Infrastructure and observability | CloudFormation, Organizations, Resource Access Manager (RAM), CloudWatch Logs and Metrics, CloudTrail, X-Ray |
+| 🔎 Infrastructure and observability | CloudFormation, Organizations, Resource Access Manager (RAM), CloudWatch Logs and Metrics, CloudTrail, X-Ray, AppConfig applications, OAM sink and link management |
 | Cost estimates | [Billing](FINOPS.md), selected Cost Explorer and Pricing Calculator reads |
 | 🔄 Recovery | ARC configuration and routing controls, manual Region Switch |
 
@@ -29,9 +29,14 @@ return a protocol-shaped `UnsupportedOperation` error.
 | Serverless Framework | Selected workflows through `serverless-localstack`. |
 | AWS SAM CLI 1.175.0 | ZIP and prebuilt ECR deployments, updates and cleanup. For image functions, see the [SAM setup](LAMBDA.md#container-image-functions). |
 
-SAM supports S3-packaged `CodeUri`, literal `PackageType: Image`, and supported
+SAM supports inline ZIP source, S3-packaged `CodeUri`, literal `PackageType: Image`, and supported
 `Globals.Function` defaults. Keep `Globals.HttpApi` empty or omit it. Compatibility
 includes selected `LOCALSTACK_*` aliases and `/_localstack/health`.
+
+AppConfig supports application management and tags. Configuration deployment and
+retrieval are outside its native coverage. OAM manages sinks, sink policies and
+links. Cross-account links require verified IAM credentials. Telemetry sharing
+requires a separate integration.
 
 IAM defaults to permissive mode. Use [strict IAM credentials](SETUP.md#strict-iam-credentials)
 to test supported identity policies, resource policies, permissions boundaries, SCPs

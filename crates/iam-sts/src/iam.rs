@@ -40,6 +40,35 @@ fn members(items: impl IntoIterator<Item = String>) -> String {
     items.into_iter().collect()
 }
 
+pub fn get_account_summary(store: &IamStore, account: &str) -> OpResult {
+    // https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html
+    const USERS_QUOTA: usize = 5_000;
+    const GROUPS_QUOTA: usize = 300;
+    const ROLES_QUOTA: usize = 1_000;
+    const POLICIES_QUOTA: usize = 1_500;
+    const INSTANCE_PROFILES_QUOTA: usize = 1_000;
+
+    let usage = store.account_usage(account)?;
+    let entries: String = [
+        ("Users", usage.users),
+        ("UsersQuota", USERS_QUOTA),
+        ("Groups", usage.groups),
+        ("GroupsQuota", GROUPS_QUOTA),
+        ("Roles", usage.roles),
+        ("RolesQuota", ROLES_QUOTA),
+        ("Policies", usage.policies),
+        ("PoliciesQuota", POLICIES_QUOTA),
+        ("InstanceProfiles", usage.instance_profiles),
+        ("InstanceProfilesQuota", INSTANCE_PROFILES_QUOTA),
+        ("AccessKeysPerUserQuota", MAX_ACCESS_KEYS),
+        ("VersionsPerPolicyQuota", MAX_POLICY_VERSIONS),
+    ]
+    .into_iter()
+    .map(|(key, value)| format!("<entry><key>{key}</key><value>{value}</value></entry>"))
+    .collect();
+    Ok(format!("<SummaryMap>{entries}</SummaryMap>"))
+}
+
 // ============================ Users ============================================
 
 pub fn create_user(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult {

@@ -61,6 +61,47 @@ fn deny(state: &IamStsState, action: &str, resource: &str, condition: serde_json
     });
 }
 
+#[tokio::test]
+async fn account_summary_reports_scoped_usage_and_requires_permission() {
+    let state = fixture();
+    iam::seed_aws_managed_policies(&state.store);
+    dispatch_iam(
+        &state,
+        "111111111111",
+        "CreateRole",
+        &QueryRequest::parse(
+            format!("RoleName=unrelated&AssumeRolePolicyDocument={TRUST}").as_bytes(),
+        ),
+    )
+    .unwrap();
+    let handler = IamHandler {
+        state: state.clone(),
+    };
+    let summary_request = "Action=GetAccountSummary&Version=2010-05-08";
+    let response = handler.handle(request(summary_request)).await;
+    assert_eq!(response.status(), 200);
+    let body = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.contains("<GetAccountSummaryResult><SummaryMap>"));
+    for (key, value) in [
+        ("Users", 2),
+        ("Groups", 1),
+        ("Roles", 1),
+        ("Policies", 1),
+        ("InstanceProfiles", 1),
+        ("RolesQuota", 1_000),
+    ] {
+        assert!(body.contains(&format!(
+            "<entry><key>{key}</key><value>{value}</value></entry>"
+        )));
+    }
+    deny(&state, "iam:GetAccountSummary", "*", json!({}));
+    let response = handler.handle(request(summary_request)).await;
+    assert_eq!(response.status(), 403);
+}
+
 #[test]
 fn every_supported_scoped_action_uses_its_sar_resource_even_with_a_nonroot_path() {
     let state = fixture();
