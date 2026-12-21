@@ -2786,7 +2786,7 @@ mod tests {
         let boundary_arn = format!("arn:aws:iam::{account}:policy/limits");
         store.insert_policy(account, crate::model::IamPolicy {
             policy_name: "limits".into(), policy_id: "ANPA".into(), arn: boundary_arn.clone(),
-            path: "/".into(), create_date: now_iso8601(), default_version_id: "v1".into(),
+            path: "/".into(), create_date: now_iso8601(), update_date: None, is_attachable: None, default_version_id: "v1".into(),
             versions: vec![crate::model::PolicyVersion { version_id: "v1".into(), document: r#"{"Statement":{"Effect":"Allow","Action":"s3:ListBucket","Resource":"*"}}"#.into(), is_default: true, create_date: now_iso8601() }],
             attachment_count: 0, description: None, tags: BTreeMap::new(), is_aws_managed: false,
         });

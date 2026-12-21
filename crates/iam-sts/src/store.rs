@@ -666,6 +666,16 @@ impl IamStore {
             .entry(key(account, &policy.arn))
             .or_insert(policy);
     }
+
+    /// A bundled AWS snapshot supersedes the previously bundled document on startup.
+    /// Account-owned attachments refer to the ARN in separate records.
+    pub(crate) fn replace_aws_managed_snapshot(&self, policy: IamPolicy) {
+        self.records
+            .write()
+            .unwrap()
+            .policies
+            .insert(key("aws", &policy.arn), policy);
+    }
 }
 #[cfg(test)]
 mod tests {

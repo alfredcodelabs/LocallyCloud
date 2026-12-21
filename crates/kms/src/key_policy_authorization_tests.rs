@@ -785,6 +785,8 @@ async fn direct_role_key_grants_respect_implicit_session_and_boundary_limits() {
             arn: boundary.clone(),
             path: "/".into(),
             create_date: "2026-01-01T00:00:00Z".into(),
+            update_date: None,
+            is_attachable: None,
             default_version_id: "v1".into(),
             versions: vec![PolicyVersion {
                 version_id: "v1".into(),

@@ -507,6 +507,8 @@ pub fn create_policy(store: &IamStore, account: &str, q: &QueryRequest) -> OpRes
         arn: arn.clone(),
         path,
         create_date: now.clone(),
+        update_date: None,
+        is_attachable: None,
         default_version_id: "v1".to_string(),
         versions: vec![PolicyVersion {
             version_id: "v1".to_string(),
@@ -546,12 +548,14 @@ pub fn list_policies(store: &IamStore, account: &str, q: &QueryRequest) -> OpRes
         }
     };
     let prefix = q.get("PathPrefix");
-    let mut policies: Vec<IamPolicy> = store
-        .list_policies(account)
-        .into_iter()
-        .filter(|p| want_aws.map(|w| p.is_aws_managed == w).unwrap_or(true))
-        .filter(|p| matches_prefix(&p.path, prefix))
-        .collect();
+    let mut policies = Vec::new();
+    if want_aws != Some(true) {
+        policies.extend(store.list_policies(account));
+    }
+    if want_aws != Some(false) {
+        policies.extend(store.list_policies("aws"));
+    }
+    policies.retain(|p| matches_prefix(&p.path, prefix));
     policies.sort_by(|a, b| a.policy_name.cmp(&b.policy_name));
     let body = members(policies.iter().map(|p| p.member_xml()));
     Ok(format!(
@@ -621,28 +625,25 @@ pub fn create_policy_version(store: &IamStore, account: &str, q: &QueryRequest) 
         .unwrap_or(0)
         + 1;
     let version_id = format!("v{next}");
-    let now = now_iso8601();
-    let mut result = None;
-    store.update_policy(account, arn, |p| {
+    let version = PolicyVersion {
+        version_id,
+        document,
+        is_default: set_default,
+        create_date: now_iso8601(),
+    };
+    let result = version.xml();
+    if !store.update_policy(account, arn, |policy| {
         if set_default {
-            for v in &mut p.versions {
-                v.is_default = false;
+            for previous in &mut policy.versions {
+                previous.is_default = false;
             }
-            p.default_version_id = version_id.clone();
+            policy.default_version_id.clone_from(&version.version_id);
         }
-        let version = PolicyVersion {
-            version_id: version_id.clone(),
-            document: document.clone(),
-            is_default: set_default,
-            create_date: now.clone(),
-        };
-        result = Some(version.xml());
-        p.versions.push(version);
-    });
-    Ok(format!(
-        "<PolicyVersion>{}</PolicyVersion>",
-        strip_member(&result.unwrap_or_default())
-    ))
+        policy.versions.push(version);
+    }) {
+        return Err(no_such_entity("policy"));
+    }
+    Ok(result)
 }
 
 pub fn get_policy_version(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult {
@@ -654,16 +655,13 @@ pub fn get_policy_version(store: &IamStore, account: &str, q: &QueryRequest) -> 
         .iter()
         .find(|v| v.version_id == version_id)
         .ok_or_else(|| no_such_entity("policy version"))?;
-    Ok(format!(
-        "<PolicyVersion>{}</PolicyVersion>",
-        strip_member(&version.xml())
-    ))
+    Ok(version.xml())
 }
 
 pub fn list_policy_versions(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult {
     let arn = q.require("PolicyArn")?;
     let policy = lookup_policy(store, account, arn)?;
-    let body = members(policy.versions.iter().map(|v| v.xml()));
+    let body = members(policy.versions.iter().map(PolicyVersion::member_xml));
     Ok(format!(
         "<Versions>{body}</Versions><IsTruncated>false</IsTruncated>"
     ))
@@ -703,14 +701,6 @@ pub fn delete_policy_version(store: &IamStore, account: &str, q: &QueryRequest) 
         p.versions.retain(|v| v.version_id != version_id)
     });
     Ok(String::new())
-}
-
-/// Strip the leading `<member>`/trailing `</member>` a [`PolicyVersion::xml`] adds, for use
-/// inside a `<PolicyVersion>` element.
-fn strip_member(xml: &str) -> String {
-    xml.trim_start_matches("<member>")
-        .trim_end_matches("</member>")
-        .to_string()
 }
 
 /// Seed the read-only AWS-managed policy catalog under `arn:aws:iam::aws:policy` (account
@@ -775,6 +765,8 @@ pub fn seed_aws_managed_policies(store: &IamStore) {
                 arn: arn.clone(),
                 path: path.to_string(),
                 create_date: now.clone(),
+                update_date: None,
+                is_attachable: None,
                 default_version_id: version.to_string(),
                 versions: vec![PolicyVersion {
                     version_id: version.to_string(),
@@ -789,6 +781,30 @@ pub fn seed_aws_managed_policies(store: &IamStore) {
             },
         );
     }
+    // Snapshot from IAM GetPolicy and GetPolicyVersion, published at
+    // https://docs.aws.amazon.com/aws-managed-policy/latest/reference/ReadOnlyAccess.html.
+    const VERSION: &str = "v193";
+    const UPDATED_AT: &str = "2026-12-09T14:47:06Z";
+    store.replace_aws_managed_snapshot(IamPolicy {
+        policy_name: "ReadOnlyAccess".into(),
+        policy_id: "ANPAILL3HVNFSB6DCOWYQ".into(),
+        arn: "arn:aws:iam::aws:policy/ReadOnlyAccess".into(),
+        path: "/".into(),
+        create_date: "2015-02-06T18:39:48Z".into(),
+        update_date: Some(UPDATED_AT.into()),
+        is_attachable: Some(true),
+        default_version_id: VERSION.into(),
+        versions: vec![PolicyVersion {
+            version_id: VERSION.into(),
+            document: include_str!("managed_policies/ReadOnlyAccess-v193.json").into(),
+            is_default: true,
+            create_date: UPDATED_AT.into(),
+        }],
+        attachment_count: 0,
+        description: Some("Provides read-only access to AWS services and resources.".into()),
+        tags: BTreeMap::new(),
+        is_aws_managed: true,
+    });
 }
 
 // ============================ Attachments & inline =============================
@@ -1509,6 +1525,65 @@ fn principal_policy_documents(
 #[cfg(test)]
 mod managed_policy_tests {
     use super::*;
+
+    #[test]
+    fn aws_read_only_snapshot_is_listed_and_preserves_session_mode_conditions() {
+        const ARN: &str = "arn:aws:iam::aws:policy/ReadOnlyAccess";
+        const ACCOUNT: &str = "111122223333";
+        let store = IamStore::new();
+        seed_aws_managed_policies(&store);
+        let encoded_arn = crate::model::urlencode_doc(ARN);
+        let request = QueryRequest::parse(format!("PolicyArn={encoded_arn}").as_bytes());
+        let metadata = get_policy(&store, ACCOUNT, &request).unwrap();
+        assert!(metadata.contains("<DefaultVersionId>v193</DefaultVersionId>"));
+        assert!(metadata.contains("<IsAttachable>true</IsAttachable>"));
+        let listed = |scope| {
+            list_policies(
+                &store,
+                ACCOUNT,
+                &QueryRequest::parse(format!("Scope={scope}").as_bytes()),
+            )
+            .unwrap()
+        };
+        assert!(listed("AWS").contains(ARN));
+        assert!(listed("All").contains(ARN));
+        assert!(!listed("Local").contains(ARN));
+        let versions = list_policy_versions(&store, ACCOUNT, &request).unwrap();
+        assert!(versions.contains("<IsDefaultVersion>true</IsDefaultVersion>"));
+        assert!(!versions.contains("<Document>"));
+        let snapshot = store.get_policy("aws", ARN).unwrap();
+        let document =
+            PolicyDocument::parse(&snapshot.default_version().unwrap().document).unwrap();
+        let decide = |action: &str, session_mode: Option<&str>| {
+            let context = session_mode
+                .map(|mode| BTreeMap::from([("s3express:sessionmode".into(), vec![mode.into()])]))
+                .unwrap_or_default();
+            evaluate(
+                std::slice::from_ref(&document),
+                None,
+                None,
+                &EvalRequest {
+                    action: action.into(),
+                    resource: "*".into(),
+                    context,
+                },
+            )
+        };
+        assert_eq!(decide("sqs:ListQueues", None), Decision::Allowed);
+        assert_eq!(decide("sqs:CreateQueue", None), Decision::ImplicitDeny);
+        assert_eq!(
+            decide("s3express:CreateSession", Some("ReadOnly")),
+            Decision::Allowed
+        );
+        assert_eq!(
+            decide("s3express:CreateSession", Some("ReadWrite")),
+            Decision::ImplicitDeny
+        );
+        assert_eq!(
+            decide("s3express:CreateSession", None),
+            Decision::ImplicitDeny
+        );
+    }
 
     #[test]
     fn lambda_basic_role_grants_logs_but_not_dynamodb_writes() {

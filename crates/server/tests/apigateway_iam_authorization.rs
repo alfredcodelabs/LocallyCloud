@@ -575,6 +575,8 @@ async fn identity_grant_cannot_escape_permissions_boundary() {
             arn: arn.clone(),
             path: "/".into(),
             create_date: "2026-01-01T00:00:00Z".into(),
+            update_date: None,
+            is_attachable: None,
             default_version_id: "v1".into(),
             versions: vec![PolicyVersion {
                 version_id: "v1".into(),

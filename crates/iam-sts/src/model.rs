@@ -165,6 +165,10 @@ pub struct IamPolicy {
     pub arn: String,
     pub path: String,
     pub create_date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_attachable: Option<bool>,
     pub default_version_id: String,
     pub versions: Vec<PolicyVersion>,
     pub attachment_count: u32,
@@ -180,8 +184,17 @@ impl IamPolicy {
             .as_ref()
             .map(|d| text_el("Description", d))
             .unwrap_or_default();
+        let update_date = self
+            .update_date
+            .as_deref()
+            .map(|date| text_el("UpdateDate", date))
+            .unwrap_or_default();
+        let is_attachable = self
+            .is_attachable
+            .map(|value| format!("<IsAttachable>{value}</IsAttachable>"))
+            .unwrap_or_default();
         format!(
-            "{}{}{}{}<DefaultVersionId>{}</DefaultVersionId><AttachmentCount>{}</AttachmentCount>{}{}{}",
+            "{}{}{}{}<DefaultVersionId>{}</DefaultVersionId><AttachmentCount>{}</AttachmentCount>{}{}{update_date}{is_attachable}{}",
             text_el("PolicyName", &self.policy_name),
             text_el("PolicyId", &self.policy_id),
             text_el("Arn", &self.arn),
@@ -216,14 +229,25 @@ pub struct PolicyVersion {
 }
 
 impl PolicyVersion {
-    pub fn xml(&self) -> String {
+    fn fields(&self) -> String {
         format!(
-            "<member><Document>{}</Document>{}<IsDefaultVersion>{}</IsDefaultVersion>{}</member>",
-            xml_escape(&urlencode_doc(&self.document)),
+            "{}<IsDefaultVersion>{}</IsDefaultVersion>{}",
             text_el("VersionId", &self.version_id),
             self.is_default,
             text_el("CreateDate", &self.create_date),
         )
+    }
+
+    pub fn xml(&self) -> String {
+        format!(
+            "<PolicyVersion>{}{}</PolicyVersion>",
+            text_el("Document", &urlencode_doc(&self.document)),
+            self.fields()
+        )
+    }
+
+    pub fn member_xml(&self) -> String {
+        format!("<member>{}</member>", self.fields())
     }
 }
 
