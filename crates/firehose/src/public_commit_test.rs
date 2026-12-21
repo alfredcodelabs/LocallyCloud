@@ -345,6 +345,8 @@ async fn http_accounting_ledger_schema_delivers_all_33_columns_to_athena() {
         ["DestinationTableName"] = json!("ledger");
     wire.call("Firehose_20150804.CreateDeliveryStream", config)
         .await;
+    let ledger = json!({"DatabaseName":"lake","Name":"ledger"});
+    let initial_metadata = wire.call("AWSGlue.GetTable", ledger.clone()).await;
     let record = columns
         .iter()
         .map(|(name, kind)| {
@@ -361,6 +363,18 @@ async fn http_accounting_ledger_schema_delivers_all_33_columns_to_athena() {
     wire.call("Firehose_20150804.PutRecord", json!({"DeliveryStreamName":"ledger","Record":{
         "Data":base64::engine::general_purpose::STANDARD.encode(Value::Object(record).to_string())
     }})).await;
+    // Deleting an active stream can discard pending records. Wait for Glue to publish the commit.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let committed = wire.call("AWSGlue.GetTable", ledger.clone()).await;
+            if pointer(&committed) != pointer(&initial_metadata) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Firehose did not commit the ledger record");
     wire.delete_stream("ledger").await;
     let id = wire.call("AmazonAthena.StartQueryExecution", json!({
         "QueryString":"SELECT * FROM lake.ledger", "QueryExecutionContext":{"Database":"lake"},

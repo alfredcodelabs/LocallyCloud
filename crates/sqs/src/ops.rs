@@ -883,6 +883,12 @@ fn expire_messages(
 fn computed_attributes(q: &GuardedQueue, state: &QueueState) -> BTreeMap<String, String> {
     let (visible, not_visible, delayed) = message_counts(state, Instant::now());
     let mut attrs = state.attributes.clone();
+    if !q.fifo {
+        attrs.remove("FifoQueue");
+    }
+    if queue_key_id(state).is_some() {
+        attrs.insert("SqsManagedSseEnabled".into(), "false".into());
+    }
     attrs.insert("QueueArn".into(), q.arn.to_arn());
     attrs.insert("ApproximateNumberOfMessages".into(), visible.to_string());
     attrs.insert(
@@ -931,6 +937,12 @@ pub async fn get_queue_attributes(ctx: &Ctx<'_>, v: &Value) -> Result<Value, Sqs
                 .collect()
         })
         .unwrap_or_else(|| vec!["All".to_string()]);
+    // https://docs.aws.amazon.com/cli/latest/reference/sqs/get-queue-attributes.html
+    if !q.fifo && requested.iter().any(|name| name == "FifoQueue") {
+        return Err(SqsError::InvalidAttributeName(
+            "FifoQueue is only valid for FIFO queues".into(),
+        ));
+    }
     ctx.store
         .with_queue_state(&q, move |store, q, state| {
             expire_messages(store, q, state)?;

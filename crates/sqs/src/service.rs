@@ -2320,6 +2320,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_attribute_reads_respect_queue_type_and_encryption_mode() {
+        let h = SqsHandler::new();
+        let (status, standard) = call(
+            &h,
+            "CreateQueue",
+            json!({"QueueName":"standard","Attributes":{"KmsMasterKeyId":"alias/queue"}}),
+        )
+        .await;
+        assert_eq!(status, 200, "{standard}");
+        let url = &standard["QueueUrl"];
+        let (status, error) = call(
+            &h,
+            "GetQueueAttributes",
+            json!({"QueueUrl":url,"AttributeNames":["VisibilityTimeout","FifoQueue"]}),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(error["__type"], "com.amazonaws.sqs#InvalidAttributeName");
+
+        let (status, result) = call(
+            &h,
+            "GetQueueAttributes",
+            json!({"QueueUrl":url,"AttributeNames":["KmsMasterKeyId","SqsManagedSseEnabled"]}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            result["Attributes"],
+            json!({"KmsMasterKeyId":"alias/queue","SqsManagedSseEnabled":"false"})
+        );
+        let (status, fifo) = call(&h, "CreateQueue", json!({"QueueName":"parity.fifo"})).await;
+        assert_eq!(status, 200, "{fifo}");
+        let (status, result) = call(
+            &h,
+            "GetQueueAttributes",
+            json!({"QueueUrl":fifo["QueueUrl"],"AttributeNames":["FifoQueue"]}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(result["Attributes"]["FifoQueue"], "true");
+    }
+
+    #[tokio::test]
     async fn fifo_requires_group_and_dedups() {
         let h = SqsHandler::new();
         let (_, cv) = call(

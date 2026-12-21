@@ -1981,6 +1981,60 @@ mod tests {
         assert!(body["Messages"].as_array().is_none_or(Vec::is_empty));
     }
     #[tokio::test]
+    async fn describe_state_machine_metadata_only_keeps_metadata_and_redacts_definition() {
+        let reg = registry();
+        let h = handler(&reg, "states");
+        let arn = create_sm(
+            &h,
+            "describe-metadata",
+            json!({"StartAt":"Done","States":{"Done":{"Type":"Succeed"}}}),
+        )
+        .await;
+        let original = sfn(&h, "DescribeStateMachine", json!({"stateMachineArn":arn})).await;
+        assert_ne!(original["definition"], "{}");
+        let metadata = sfn(
+            &h,
+            "DescribeStateMachine",
+            json!({"stateMachineArn":arn,"includedData":"METADATA_ONLY"}),
+        )
+        .await;
+        let mut expected = original.clone();
+        expected["definition"] = json!("{}");
+        assert_eq!(metadata, expected);
+        assert_eq!(
+            sfn(
+                &h,
+                "DescribeStateMachine",
+                json!({"stateMachineArn":arn,"includedData":"ALL_DATA"}),
+            )
+            .await,
+            original
+        );
+        let version = sfn(
+            &h,
+            "PublishStateMachineVersion",
+            json!({"stateMachineArn":arn}),
+        )
+        .await;
+        let version_arn = &version["stateMachineVersionArn"];
+        let alias = sfn(
+            &h,
+            "CreateStateMachineAlias",
+            json!({"name":"prod","routingConfiguration":[{"stateMachineVersionArn":version_arn,"weight":100}]}),
+        )
+        .await;
+        for qualified_arn in [version_arn, &alias["stateMachineAliasArn"]] {
+            let metadata = sfn(
+                &h,
+                "DescribeStateMachine",
+                json!({"stateMachineArn":qualified_arn,"includedData":"METADATA_ONLY"}),
+            )
+            .await;
+            assert_eq!(metadata["definition"], "{}");
+        }
+    }
+
+    #[tokio::test]
     async fn deletion_waits_for_standard_transition_and_rejects_new_executions() {
         let reg = registry();
         let h = handler(&reg, "states");

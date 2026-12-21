@@ -644,7 +644,17 @@ pub async fn describe_table(ctx: &Ctx<'_>, req: &Value) -> Result<Value, DdbErro
     let name = req_str(req, "TableName")?;
     let table = get_table(ctx, name).await?;
     let guard = table.read().await;
-    Ok(json!({ "Table": describe(&guard.def, guard.items.len()) }))
+    let mut description = describe(&guard.def, guard.items.len());
+    // For same-account global tables, DescribeTable lists the other replica regions.
+    if guard.def.replica_members.is_empty() {
+        if let Some(replicas) = description
+            .get_mut("Replicas")
+            .and_then(Value::as_array_mut)
+        {
+            replicas.retain(|replica| replica["RegionName"].as_str() != Some(ctx.region));
+        }
+    }
+    Ok(json!({ "Table": description }))
 }
 
 /// Resolve the short table name from a table ARN (`arn:...:table/<name>`).
@@ -3656,6 +3666,15 @@ mod global_table_tests {
                 .len(),
             2
         );
+        for (ctx, peer) in [(&east, west.region), (&west, east.region)] {
+            let description = describe_table(ctx, &json!({"TableName":"events"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                description["Table"]["Replicas"],
+                json!([{"RegionName":peer,"ReplicaStatus":"ACTIVE"}])
+            );
+        }
         assert!(get_item(
             &west,
             &json!({"TableName":"events","Key":{"pk":{"S":"one"}}})

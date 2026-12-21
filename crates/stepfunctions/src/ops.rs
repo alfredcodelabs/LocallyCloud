@@ -308,6 +308,19 @@ pub async fn create_state_machine(ctx: &Ctx<'_>, v: &Value) -> Result<Value, Sfn
 
 pub async fn describe_state_machine(ctx: &Ctx<'_>, v: &Value) -> Result<Value, SfnError> {
     let arn = req_str(v, "stateMachineArn")?;
+    // https://docs.aws.amazon.com/step-functions/latest/apireference/API_DescribeStateMachine.html
+    let mode = v.get("includedData").filter(|value| !value.is_null());
+    let metadata_only = match mode.map(Value::as_str) {
+        None | Some(Some("ALL_DATA")) => false,
+        Some(Some("METADATA_ONLY")) => true,
+        Some(_) => {
+            return Err(SfnError::Validation(
+                "includedData must be ALL_DATA or METADATA_ONLY".into(),
+            ))
+        }
+    };
+    let included_definition =
+        |definition: &str| json!(if metadata_only { "{}" } else { definition });
     let target = parse_sm_target(ctx, arn)?;
     let handle = ctx
         .store
@@ -322,7 +335,7 @@ pub async fn describe_state_machine(ctx: &Ctx<'_>, v: &Value) -> Result<Value, S
         let mut response = json!({
             "stateMachineArn": version.arn,
             "name": rec.name,
-            "definition": version.definition,
+            "definition": included_definition(&version.definition),
             "roleArn": version.role_arn,
             "type": rec.type_,
             "creationDate": version.creation_date,
@@ -352,7 +365,7 @@ pub async fn describe_state_machine(ctx: &Ctx<'_>, v: &Value) -> Result<Value, S
         return Ok(json!({
             "stateMachineArn": alias.arn,
             "name": rec.name,
-            "definition": version.definition,
+            "definition": included_definition(&version.definition),
             "roleArn": version.role_arn,
             "type": rec.type_,
             "creationDate": alias.creation_date,
@@ -364,7 +377,7 @@ pub async fn describe_state_machine(ctx: &Ctx<'_>, v: &Value) -> Result<Value, S
     let mut response = json!({
         "stateMachineArn": rec.arn,
         "name": rec.name,
-        "definition": rec.definition,
+        "definition": included_definition(&rec.definition),
         "roleArn": rec.role_arn,
         "type": rec.type_,
         "creationDate": rec.creation_epoch,
