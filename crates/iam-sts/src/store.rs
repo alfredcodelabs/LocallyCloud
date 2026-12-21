@@ -27,6 +27,8 @@ fn key(account: &str, name: &str) -> Key {
 #[derive(Clone, Default)]
 pub(crate) struct IamRecords {
     pub bootstrap_initialized: BTreeSet<String>,
+    pub account_password_policies:
+        BTreeMap<Key, crate::account_password_policy::AccountPasswordPolicy>,
     pub users: BTreeMap<Key, IamUser>,
     pub groups: BTreeMap<Key, IamGroup>,
     pub roles: BTreeMap<Key, IamRole>,
@@ -53,6 +55,10 @@ impl IamRecords {
         }
         Self {
             bootstrap_initialized: BTreeSet::new(),
+            account_password_policies: selected(
+                &self.account_password_policies,
+                &scope.account_password_policies,
+            ),
             users: selected(&self.users, &scope.users),
             groups: selected(&self.groups, &scope.groups),
             roles: selected(&self.roles, &scope.roles),
@@ -76,6 +82,10 @@ impl IamRecords {
                 .keys()
                 .all(|key| scope.workload_deletions.contains(key))
             && self.bootstrap_initialized.is_empty()
+            && self
+                .account_password_policies
+                .keys()
+                .all(|key| scope.account_password_policies.contains(key))
             && self.users.keys().all(|key| scope.users.contains(key))
             && self.groups.keys().all(|key| scope.groups.contains(key))
             && self.roles.keys().all(|key| scope.roles.contains(key))
@@ -106,6 +116,11 @@ impl IamRecords {
             &mut self.workload_deletions,
             scope.workload_deletions,
             after.workload_deletions,
+        );
+        publish(
+            &mut self.account_password_policies,
+            scope.account_password_policies,
+            after.account_password_policies,
         );
         publish(&mut self.users, scope.users, after.users);
         publish(&mut self.groups, scope.groups, after.groups);
@@ -282,6 +297,7 @@ impl IamStore {
             .chain(records.roles.keys())
             .chain(records.policies.keys())
             .chain(records.instance_profiles.keys())
+            .chain(records.account_password_policies.keys())
             .chain(records.workload_providers.keys())
             .chain(records.workload_templates.keys())
             .any(|key| key.0 == account)

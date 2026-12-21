@@ -7,6 +7,7 @@ type Keys = BTreeSet<(String, String)>;
 
 #[derive(Default)]
 pub(crate) struct ResourceScope {
+    pub account_password_policies: Keys,
     pub users: Keys,
     pub groups: Keys,
     pub roles: Keys,
@@ -32,6 +33,11 @@ impl ResourceScope {
             }
         };
         match action {
+            "UpdateAccountPasswordPolicy" | "DeleteAccountPasswordPolicy" => {
+                scope
+                    .account_password_policies
+                    .insert(crate::account_password_policy::resource_key(account));
+            }
             "CreateUser"
             | "DeleteUser"
             | "UpdateUser"

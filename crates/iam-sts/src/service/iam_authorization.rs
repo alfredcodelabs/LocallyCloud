@@ -260,6 +260,9 @@ impl IamStsState {
                 }
             }
             "GetAccountSummary"
+            | "GetAccountPasswordPolicy"
+            | "UpdateAccountPasswordPolicy"
+            | "DeleteAccountPasswordPolicy"
             | "ListUsers"
             | "ListGroups"
             | "ListRoles"

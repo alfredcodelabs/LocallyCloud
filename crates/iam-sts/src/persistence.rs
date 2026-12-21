@@ -146,6 +146,11 @@ impl IamPersistence {
                 "workload-deletion" => {
                     resources.workload_deletions.insert(key, decode(&plain)?);
                 }
+                crate::account_password_policy::RESOURCE_KIND => {
+                    resources
+                        .account_password_policies
+                        .insert(key, decode(&plain)?);
+                }
                 "instance-profile" => {
                     resources.instance_profiles.insert(key, decode(&plain)?);
                 }
@@ -269,6 +274,11 @@ fn rows(records: &IamRecords) -> Result<Rows, IamStsError> {
     add(&mut rows, "group", &records.groups)?;
     add(&mut rows, "role", &records.roles)?;
     add(&mut rows, "policy", &records.policies)?;
+    add(
+        &mut rows,
+        crate::account_password_policy::RESOURCE_KIND,
+        &records.account_password_policies,
+    )?;
     add(&mut rows, "instance-profile", &records.instance_profiles)?;
     add(&mut rows, "workload-provider", &records.workload_providers)?;
     add(&mut rows, "workload-template", &records.workload_templates)?;

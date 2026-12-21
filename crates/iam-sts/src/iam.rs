@@ -48,8 +48,10 @@ pub fn get_account_summary(store: &IamStore, account: &str) -> OpResult {
     const POLICIES_QUOTA: usize = 1_500;
     const INSTANCE_PROFILES_QUOTA: usize = 1_000;
 
+    const ROOT_MFA_DISABLED: usize = 0;
     let usage = store.account_usage(account)?;
     let entries: String = [
+        ("AccountMFAEnabled", ROOT_MFA_DISABLED),
         ("Users", usage.users),
         ("UsersQuota", USERS_QUOTA),
         ("Groups", usage.groups),

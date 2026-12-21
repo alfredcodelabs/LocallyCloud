@@ -1481,6 +1481,9 @@ fn dispatch_iam_store(store: &IamStore, account: &str, action: &str, q: &QueryRe
 
     match action {
         "GetAccountSummary" => iam::get_account_summary(store, account),
+        "GetAccountPasswordPolicy" => crate::account_password_policy::get(store, account),
+        "UpdateAccountPasswordPolicy" => crate::account_password_policy::update(store, account, q),
+        "DeleteAccountPasswordPolicy" => crate::account_password_policy::delete(store, account),
         // Users
         "CreateUser" => iam::create_user(store, account, q),
         "GetUser" => iam::get_user(store, account, q),

@@ -85,22 +85,23 @@ impl Persistence {
             }
         }
         for ((account, region, _), arn) in &state.associations {
-            if !state
-                .webacls
-                .iter()
-                .any(|((a, r, _), acl)| a == account && r == region && &acl.arn == arn)
-            {
+            if !state.webacls.iter().any(|((a, r, _), acl)| {
+                a == account && r == region && Scope::Regional.owns(&acl.arn) && &acl.arn == arn
+            }) {
                 return Err(WafError::internal());
             }
         }
         for ((account, region, _), acl) in &state.webacls {
+            let scope = if Scope::CloudFront.owns(&acl.arn) {
+                Scope::CloudFront
+            } else {
+                Scope::Regional
+            };
             for rule in &acl.rules {
                 if let Statement::IpSet(arn) = &rule.statement {
-                    if !state
-                        .ipsets
-                        .iter()
-                        .any(|((a, r, _), set)| a == account && r == region && &set.arn == arn)
-                    {
+                    if !state.ipsets.iter().any(|((a, r, _), set)| {
+                        a == account && r == region && scope.owns(&set.arn) && &set.arn == arn
+                    }) {
                         return Err(WafError::internal());
                     }
                 }

@@ -280,6 +280,7 @@ impl ServiceRegistry {
             ("oam", RestJson, None),
             ("xray", RestJson, None),
             ("route53", RestXml, None),
+            ("guardduty", RestJson, None),
             ("wafv2", Json11, Some("AWSWAF_20190729")),
             (
                 "cognito-idp",

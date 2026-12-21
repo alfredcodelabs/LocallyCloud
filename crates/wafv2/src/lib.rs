@@ -1,6 +1,7 @@
-//! REGIONAL WAFv2 control plane and a typed API Gateway evaluation boundary.
-//! Unsupported scopes, statements, actions, and association targets fail before mutation.
+//! WAFv2 control plane for regional and CloudFront resources.
+//! Request evaluation is limited to regional API Gateway associations.
 
+mod managed_rules;
 mod persistence;
 use locallycloud_state::{StateCipher, StateDb};
 use persistence::Persistence;
@@ -16,6 +17,7 @@ use axum::response::Response;
 use base64::Engine;
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+use locallycloud_core::integration::arn::Arn;
 use locallycloud_core::registry::{AwsProtocol, ServiceRegistry};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -27,6 +29,56 @@ const MAX_RULES: usize = 100;
 const MAX_LIST_RESULTS: u64 = 100;
 const MAX_ADDRESSES: usize = 10_000;
 const MAX_BYTE_MATCH_SEARCH_BYTES: usize = 200;
+const CLOUDFRONT_SCOPE_REGION: &str = "us-east-1";
+const SCOPE_VALUE_FIELD: &str = "SCOPE_VALUE";
+const INVALID_SCOPE_REASON: &str = "The scope is not valid.";
+// https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-string-match.html
+const ANCHORED_BYTE_MATCH_WCU: u64 = 2;
+const SCANNING_BYTE_MATCH_WCU: u64 = 10;
+// https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-ipset-match.html
+const IP_SET_REFERENCE_WCU: u64 = 1;
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Regional,
+    CloudFront,
+}
+
+impl Scope {
+    fn parse(req: &ServiceRequest, body: &Map<String, Value>) -> Result<Self, WafError> {
+        match string(body, "Scope")? {
+            "REGIONAL" => Ok(Self::Regional),
+            "CLOUDFRONT" if req.region == CLOUDFRONT_SCOPE_REGION => Ok(Self::CloudFront),
+            "CLOUDFRONT" => Err(WafError::invalid_scope("CLOUDFRONT")),
+            "GLOBAL" => Err(WafError::invalid_scope("GLOBAL")),
+            _ => Err(WafError::validation("Scope must be REGIONAL or CLOUDFRONT")),
+        }
+    }
+
+    fn namespace(self) -> &'static str {
+        match self {
+            Self::Regional => "regional",
+            Self::CloudFront => "global",
+        }
+    }
+
+    fn owns(self, arn: &str) -> bool {
+        arn.splitn(6, ':')
+            .nth(5)
+            .and_then(|resource| resource.split_once('/'))
+            .is_some_and(|(namespace, _)| namespace == self.namespace())
+    }
+
+    fn arn(self, req: &ServiceRequest, kind: &str, name: &str, id: &str) -> String {
+        Arn::for_resource(
+            "wafv2",
+            &req.region,
+            &req.account_id,
+            &format!("{}/{kind}/{name}/{id}", self.namespace()),
+        )
+        .to_arn_string()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WafDecision {
@@ -113,6 +165,7 @@ enum Statement {
 #[derive(Clone, Serialize, Deserialize)]
 enum Field {
     UriPath,
+    Method,
     Header(String),
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -275,6 +328,8 @@ impl WafHandler {
             "UpdateWebACL" => self.update_webacl(req, body),
             "DeleteWebACL" => self.delete_webacl(req, body),
             "ListWebACLs" => self.list_webacls(req, body),
+            "CheckCapacity" => self.check_capacity(req, body),
+            "ListAvailableManagedRuleGroups" => managed_rules::list(req, body),
             "AssociateWebACL" => self.associate_webacl(req, body),
             "DisassociateWebACL" => self.disassociate_webacl(req, body),
             "GetWebACLForResource" => self.get_webacl_for_resource(req, body),
@@ -298,7 +353,7 @@ impl WafHandler {
                 "Description",
             ],
         )?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let name = name(body)?;
         let version = string(body, "IPAddressVersion")?;
         if version != "IPV4" && version != "IPV6" {
@@ -308,7 +363,10 @@ impl WafHandler {
         let description = optional_string(body, "Description", 256)?;
         let mut state = self.write().ok_or_else(WafError::internal)?;
         if state.ipsets.iter().any(|((account, region, _), item)| {
-            account == &req.account_id && region == &req.region && item.name == name
+            account == &req.account_id
+                && region == &req.region
+                && scope.owns(&item.arn)
+                && item.name == name
         }) {
             return Err(WafError::duplicate());
         }
@@ -316,7 +374,7 @@ impl WafHandler {
             return Err(WafError::limit());
         }
         let id = Uuid::new_v4().to_string();
-        let arn = arn(req, "ipset", name, &id);
+        let arn = scope.arn(req, "ipset", name, &id);
         let set = IpSet {
             id: id.clone(),
             name: name.into(),
@@ -339,14 +397,14 @@ impl WafHandler {
         body: &Map<String, Value>,
     ) -> Result<Value, WafError> {
         fields(body, &["Name", "Scope", "Id"])?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let id = string(body, "Id")?;
         let name = name(body)?;
         let state = self.state.lock().map_err(|_| WafError::internal())?;
         let set = state
             .ipsets
             .get(&key(req, id))
-            .filter(|set| set.name == name)
+            .filter(|set| scope.owns(&set.arn) && set.name == name)
             .ok_or_else(WafError::not_found)?;
         Ok(json!({"IPSet": ip_full(set), "LockToken": set.lock}))
     }
@@ -367,7 +425,7 @@ impl WafHandler {
                 "Description",
             ],
         )?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let id = string(body, "Id")?;
         let name = name(body)?;
         let lock = string(body, "LockToken")?;
@@ -375,7 +433,7 @@ impl WafHandler {
         let set = state
             .ipsets
             .get(&key(req, id))
-            .filter(|set| set.name == name)
+            .filter(|set| scope.owns(&set.arn) && set.name == name)
             .ok_or_else(WafError::not_found)?;
         if lock != set.lock {
             return Err(WafError::stale());
@@ -399,7 +457,7 @@ impl WafHandler {
         body: &Map<String, Value>,
     ) -> Result<Value, WafError> {
         fields(body, &["Name", "Scope", "Id", "LockToken"])?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let id = string(body, "Id")?;
         let name = name(body)?;
         let lock = string(body, "LockToken")?;
@@ -407,7 +465,7 @@ impl WafHandler {
         let set = state
             .ipsets
             .get(&key(req, id))
-            .filter(|set| set.name == name)
+            .filter(|set| scope.owns(&set.arn) && set.name == name)
             .ok_or_else(WafError::not_found)?;
         if lock != set.lock {
             return Err(WafError::stale());
@@ -433,7 +491,7 @@ impl WafHandler {
         body: &Map<String, Value>,
     ) -> Result<Value, WafError> {
         fields(body, &["Scope", "Limit", "NextMarker"])?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let limit = list_limit(body)?;
         if body.contains_key("NextMarker") {
             return Err(WafError::unsupported());
@@ -442,7 +500,9 @@ impl WafHandler {
         let mut items: Vec<Value> = state
             .ipsets
             .iter()
-            .filter(|((account, region, _), _)| account == &req.account_id && region == &req.region)
+            .filter(|((account, region, _), set)| {
+                account == &req.account_id && region == &req.region && scope.owns(&set.arn)
+            })
             .map(|(_, set)| ip_summary(set))
             .collect();
         items.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
@@ -468,16 +528,19 @@ impl WafHandler {
                 "Description",
             ],
         )?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let name = name(body)?;
         let default = action(body.get("DefaultAction"))?;
         let visibility = visibility(body.get("VisibilityConfig"))?;
         let rules = parse_rules(body.get("Rules"))?;
         let description = optional_string(body, "Description", 256)?;
         let mut state = self.write().ok_or_else(WafError::internal)?;
-        validate_references(&state, req, &rules)?;
+        validate_references(&state, req, scope, &rules)?;
         if state.webacls.iter().any(|((account, region, _), item)| {
-            account == &req.account_id && region == &req.region && item.name == name
+            account == &req.account_id
+                && region == &req.region
+                && scope.owns(&item.arn)
+                && item.name == name
         }) {
             return Err(WafError::duplicate());
         }
@@ -489,7 +552,7 @@ impl WafHandler {
             id: id.clone(),
             name: name.into(),
             description,
-            arn: arn(req, "webacl", name, &id),
+            arn: scope.arn(req, "webacl", name, &id),
             lock: token(),
             default,
             rules,
@@ -507,14 +570,14 @@ impl WafHandler {
         body: &Map<String, Value>,
     ) -> Result<Value, WafError> {
         fields(body, &["Name", "Scope", "Id"])?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let id = string(body, "Id")?;
         let name = name(body)?;
         let state = self.state.lock().map_err(|_| WafError::internal())?;
         let acl = state
             .webacls
             .get(&key(req, id))
-            .filter(|acl| acl.name == name)
+            .filter(|acl| scope.owns(&acl.arn) && acl.name == name)
             .ok_or_else(WafError::not_found)?;
         Ok(json!({"WebACL": web_full(acl), "LockToken": acl.lock}))
     }
@@ -537,7 +600,7 @@ impl WafHandler {
                 "Description",
             ],
         )?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let id = string(body, "Id")?;
         let name = name(body)?;
         let lock = string(body, "LockToken")?;
@@ -546,11 +609,11 @@ impl WafHandler {
         let rules = parse_rules(body.get("Rules"))?;
         let description = optional_string(body, "Description", 256)?;
         let mut state = self.write().ok_or_else(WafError::internal)?;
-        validate_references(&state, req, &rules)?;
+        validate_references(&state, req, scope, &rules)?;
         let acl = state
             .webacls
             .get(&key(req, id))
-            .filter(|acl| acl.name == name)
+            .filter(|acl| scope.owns(&acl.arn) && acl.name == name)
             .ok_or_else(WafError::not_found)?;
         if lock != acl.lock {
             return Err(WafError::stale());
@@ -573,7 +636,7 @@ impl WafHandler {
         body: &Map<String, Value>,
     ) -> Result<Value, WafError> {
         fields(body, &["Name", "Scope", "Id", "LockToken"])?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let id = string(body, "Id")?;
         let name = name(body)?;
         let lock = string(body, "LockToken")?;
@@ -581,7 +644,7 @@ impl WafHandler {
         let acl = state
             .webacls
             .get(&key(req, id))
-            .filter(|acl| acl.name == name)
+            .filter(|acl| scope.owns(&acl.arn) && acl.name == name)
             .ok_or_else(WafError::not_found)?;
         if lock != acl.lock {
             return Err(WafError::stale());
@@ -606,7 +669,7 @@ impl WafHandler {
         body: &Map<String, Value>,
     ) -> Result<Value, WafError> {
         fields(body, &["Scope", "Limit", "NextMarker"])?;
-        regional(body)?;
+        let scope = Scope::parse(req, body)?;
         let limit = list_limit(body)?;
         if body.contains_key("NextMarker") {
             return Err(WafError::unsupported());
@@ -615,7 +678,9 @@ impl WafHandler {
         let mut items: Vec<Value> = state
             .webacls
             .iter()
-            .filter(|((account, region, _), _)| account == &req.account_id && region == &req.region)
+            .filter(|((account, region, _), acl)| {
+                account == &req.account_id && region == &req.region && scope.owns(&acl.arn)
+            })
             .map(|(_, acl)| web_summary(acl))
             .collect();
         items.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
@@ -625,6 +690,19 @@ impl WafHandler {
         Ok(json!({"WebACLs": items}))
     }
 
+    fn check_capacity(
+        &self,
+        req: &ServiceRequest,
+        body: &Map<String, Value>,
+    ) -> Result<Value, WafError> {
+        fields(body, &["Scope", "Rules"])?;
+        let scope = Scope::parse(req, body)?;
+        let rules = parse_rules(Some(body.get("Rules").ok_or_else(WafError::invalid)?))?;
+        let state = self.snapshot().ok_or_else(WafError::internal)?;
+        validate_references(&state, req, scope, &rules)?;
+        Ok(json!({"Capacity": capacity(&rules)}))
+    }
+
     fn associate_webacl(
         &self,
         req: &ServiceRequest,
@@ -632,6 +710,9 @@ impl WafHandler {
     ) -> Result<Value, WafError> {
         fields(body, &["WebACLArn", "ResourceArn"])?;
         let acl_arn = string(body, "WebACLArn")?;
+        if !Scope::Regional.owns(acl_arn) {
+            return Err(WafError::invalid());
+        }
         let resource = string(body, "ResourceArn")?;
         stage_arn(req, resource)?;
         let resolver = self
@@ -704,6 +785,9 @@ impl WafHandler {
     ) -> Result<Value, WafError> {
         fields(body, &["WebACLArn", "ResourceType"])?;
         let arn = string(body, "WebACLArn")?;
+        if !Scope::Regional.owns(arn) {
+            return Err(WafError::invalid());
+        }
         if body.get("ResourceType").and_then(Value::as_str) != Some("API_GATEWAY") {
             return Err(WafError::unsupported());
         }
@@ -884,13 +968,19 @@ fn authorization_resource(
     body: &Map<String, Value>,
 ) -> Option<String> {
     let text = |name: &str| body.get(name).and_then(Value::as_str).unwrap_or("*");
-    let named = |kind: &str, id: &str| arn(req, kind, text("Name"), id);
+    let named = |kind: &str, id: &str| {
+        Scope::parse(req, body)
+            .map(|scope| scope.arn(req, kind, text("Name"), id))
+            .unwrap_or_else(|_| "*".into())
+    };
     Some(match operation {
         "CreateIPSet" => named("ipset", "*"),
         "GetIPSet" | "UpdateIPSet" | "DeleteIPSet" => named("ipset", text("Id")),
         "CreateWebACL" => named("webacl", "*"),
         "GetWebACL" | "UpdateWebACL" | "DeleteWebACL" => named("webacl", text("Id")),
-        "ListIPSets" | "ListWebACLs" => "*".into(),
+        "ListIPSets" | "ListWebACLs" | "CheckCapacity" | "ListAvailableManagedRuleGroups" => {
+            "*".into()
+        }
         "AssociateWebACL" | "ListResourcesForWebACL" => text("WebACLArn").into(),
         "DisassociateWebACL" | "GetWebACLForResource" => text("ResourceArn").into(),
         _ => return None,
@@ -902,13 +992,6 @@ fn fields(body: &Map<String, Value>, accepted: &[&str]) -> Result<(), WafError> 
         return Err(WafError::unsupported());
     }
     Ok(())
-}
-fn regional(body: &Map<String, Value>) -> Result<(), WafError> {
-    if body.get("Scope").and_then(Value::as_str) == Some("REGIONAL") {
-        Ok(())
-    } else {
-        Err(WafError::unsupported())
-    }
 }
 fn string<'a>(body: &'a Map<String, Value>, name: &str) -> Result<&'a str, WafError> {
     body.get(name)
@@ -946,12 +1029,6 @@ fn token() -> String {
 fn key(req: &ServiceRequest, id: &str) -> (String, String, String) {
     (req.account_id.clone(), req.region.clone(), id.into())
 }
-fn arn(req: &ServiceRequest, kind: &str, name: &str, id: &str) -> String {
-    format!(
-        "arn:aws:wafv2:{}:{}:regional/{kind}/{name}/{id}",
-        req.region, req.account_id
-    )
-}
 fn ip_summary(set: &IpSet) -> Value {
     let mut value = json!({"ARN": set.arn, "Id": set.id, "LockToken": set.lock, "Name": set.name});
     if let Some(description) = &set.description {
@@ -977,6 +1054,7 @@ fn web_full(acl: &WebAcl) -> Value {
     let rules: Vec<Value> = acl.rules.iter().map(|rule| rule.wire.clone()).collect();
     let mut value = json!({"ARN": acl.arn, "Id": acl.id, "Name": acl.name,
     "DefaultAction": action_wire(acl.default), "Rules": rules, "VisibilityConfig": acl.visibility,
+    "Capacity": capacity(&acl.rules),
     });
     if let Some(description) = &acl.description {
         value["Description"] = json!(description);
@@ -1163,44 +1241,32 @@ fn parse_statement(value: Option<&Value>) -> Result<Statement, WafError> {
         if field.len() != 1 {
             return Err(WafError::invalid());
         }
-        let field = if field
-            .get("UriPath")
-            .and_then(Value::as_object)
-            .is_some_and(Map::is_empty)
-        {
-            Field::UriPath
-        } else if let Some(header) = field.get("SingleHeader").and_then(Value::as_object) {
-            if header.len() != 1 {
-                return Err(WafError::invalid());
+        let (field_name, field_value) = field.iter().next().ok_or_else(WafError::invalid)?;
+        let component = field_value.as_object().ok_or_else(WafError::invalid)?;
+        let field = match field_name.as_str() {
+            "UriPath" if component.is_empty() => Field::UriPath,
+            "Method" if component.is_empty() => Field::Method,
+            "SingleHeader" if component.len() == 1 => {
+                let name = string(component, "Name")?.to_ascii_lowercase();
+                if !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                {
+                    return Err(WafError::invalid());
+                }
+                Field::Header(name)
             }
-            let name = string(header, "Name")?.to_ascii_lowercase();
-            if !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            {
-                return Err(WafError::invalid());
-            }
-            Field::Header(name)
-        } else {
-            return Err(WafError::unsupported());
+            "UriPath" | "Method" | "SingleHeader" => return Err(WafError::invalid()),
+            _ => return Err(WafError::unsupported()),
         };
-        let transforms = spec
-            .get("TextTransformations")
-            .and_then(Value::as_array)
-            .ok_or_else(WafError::invalid)?;
-        if !matches!(transforms.as_slice(), [transform] if
-            transform.as_object().is_some_and(|fields| fields.len() == 2)
-            && transform.get("Priority").and_then(Value::as_u64) == Some(0)
-            && transform.get("Type").and_then(Value::as_str) == Some("NONE"))
-        {
-            return Err(WafError::unsupported());
-        }
+        validate_transformations(spec.get("TextTransformations"))?;
         let position = match string(spec, "PositionalConstraint")? {
             "EXACTLY" => Position::Exact,
             "STARTS_WITH" => Position::StartsWith,
             "ENDS_WITH" => Position::EndsWith,
             "CONTAINS" => Position::Contains,
-            _ => return Err(WafError::unsupported()),
+            "CONTAINS_WORD" => return Err(WafError::unsupported()),
+            _ => return Err(WafError::validation("Invalid PositionalConstraint")),
         };
         return Ok(Statement::ByteMatch {
             field,
@@ -1210,15 +1276,96 @@ fn parse_statement(value: Option<&Value>) -> Result<Statement, WafError> {
     }
     Err(WafError::unsupported())
 }
+
+fn validate_transformations(value: Option<&Value>) -> Result<(), WafError> {
+    let transformations = value
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .ok_or_else(WafError::invalid)?;
+    let mut priorities = HashSet::new();
+    let mut supported = transformations.len() == 1;
+    for transform in transformations {
+        let transform = transform.as_object().ok_or_else(WafError::invalid)?;
+        fields(transform, &["Priority", "Type"])?;
+        let priority = transform
+            .get("Priority")
+            .and_then(Value::as_i64)
+            .and_then(|priority| i32::try_from(priority).ok())
+            .filter(|priority| *priority >= 0)
+            .ok_or_else(WafError::invalid)?;
+        if !priorities.insert(priority) {
+            return Err(WafError::invalid());
+        }
+        match string(transform, "Type")? {
+            "NONE" => {}
+            // TextTransformationType from the AWS WAF Smithy model.
+            "BASE64_DECODE"
+            | "BASE64_DECODE_EXT"
+            | "CMD_LINE"
+            | "CMD_LINE_UNIX"
+            | "CMD_LINE_WIN"
+            | "COMPRESS_WHITE_SPACE"
+            | "CSS_DECODE"
+            | "ESCAPE_SEQ_DECODE"
+            | "HEX_DECODE"
+            | "HTML_ENTITY_DECODE"
+            | "JS_DECODE"
+            | "JS_DECODE_EXT"
+            | "LOWERCASE"
+            | "MD5"
+            | "NORMALIZE_PATH"
+            | "NORMALIZE_PATH_WIN"
+            | "REMOVE_COMMENTS_CHAR"
+            | "REMOVE_NULLS"
+            | "REMOVE_WHITESPACE"
+            | "REPLACE_COMMENTS"
+            | "REPLACE_NULLS"
+            | "SHA256"
+            | "SQL_HEX_DECODE"
+            | "TRIM"
+            | "TRIM_LEFT"
+            | "TRIM_RIGHT"
+            | "UPPERCASE"
+            | "URL_DECODE"
+            | "URL_DECODE_UNI"
+            | "UTF8_TO_UNICODE" => supported = false,
+            _ => return Err(WafError::validation("Unknown text transformation type")),
+        }
+    }
+    if !supported {
+        return Err(WafError::unsupported());
+    }
+    Ok(())
+}
+
+fn capacity(rules: &[Rule]) -> u64 {
+    rules
+        .iter()
+        .map(|rule| match &rule.statement {
+            Statement::IpSet(_) => IP_SET_REFERENCE_WCU,
+            Statement::ByteMatch { position, .. } => match position {
+                Position::Exact | Position::StartsWith | Position::EndsWith => {
+                    ANCHORED_BYTE_MATCH_WCU
+                }
+                Position::Contains => SCANNING_BYTE_MATCH_WCU,
+            },
+        })
+        .sum()
+}
+
 fn validate_references(
     state: &State,
     req: &ServiceRequest,
+    scope: Scope,
     rules: &[Rule],
 ) -> Result<(), WafError> {
     for rule in rules {
         if let Statement::IpSet(arn) = &rule.statement {
             if !state.ipsets.iter().any(|((account, region, _), set)| {
-                account == &req.account_id && region == &req.region && &set.arn == arn
+                account == &req.account_id
+                    && region == &req.region
+                    && scope.owns(&set.arn)
+                    && &set.arn == arn
             }) {
                 return Err(WafError::not_found());
             }
@@ -1251,6 +1398,7 @@ fn rule_matches(
         } => {
             let data: &[u8] = match field {
                 Field::UriPath => req.uri_path.as_bytes(),
+                Field::Method => req.method.as_bytes(),
                 Field::Header(name) => req
                     .headers
                     .get(name.as_str())
@@ -1295,6 +1443,7 @@ struct WafError {
     code: &'static str,
     message: std::borrow::Cow<'static, str>,
     status: u16,
+    invalid_scope: Option<&'static str>,
 }
 const ACCESS_DENIED: &str = "AccessDeniedException";
 const UNEXPLAINED_DENIAL: &str = "Not authorized for this WAFV2 operation";
@@ -1308,6 +1457,7 @@ impl From<locallycloud_core::integration::authorization::Refusal> for WafError {
             code: ACCESS_DENIED,
             message: refusal.message_or(UNEXPLAINED_DENIAL).into(),
             status: ACCESS_DENIED_STATUS,
+            invalid_scope: None,
         }
     }
 }
@@ -1317,10 +1467,22 @@ impl WafError {
             code,
             message: message.into(),
             status,
+            invalid_scope: None,
         }
     }
     fn invalid() -> Self {
         Self::new("WAFInvalidParameterException", "Invalid WAF parameter", 400)
+    }
+    fn validation(message: &'static str) -> Self {
+        Self::new("ValidationException", message, 400)
+    }
+    fn invalid_scope(parameter: &'static str) -> Self {
+        let mut error = Self::invalid();
+        error.message = format!(
+            "Error reason: {INVALID_SCOPE_REASON}, field: {SCOPE_VALUE_FIELD}, parameter: {parameter}"
+        ).into();
+        error.invalid_scope = Some(parameter);
+        error
     }
     fn unsupported() -> Self {
         Self::new(
@@ -1367,10 +1529,18 @@ impl WafError {
         Self::new("WAFInternalErrorException", "WAF state is unavailable", 500)
     }
     fn render(self, request_id: &str) -> Response {
-        AwsError::new(self.code, self.message, self.status)
+        let mut response = AwsError::new(self.code, self.message, self.status)
             .with_request_id(request_id)
-            .render(AwsProtocol::Json11)
-            .into_response()
+            .render(AwsProtocol::Json11);
+        if let Some(parameter) = self.invalid_scope {
+            if let Ok(mut body) = serde_json::from_str::<Value>(&response.body) {
+                body["Field"] = json!(SCOPE_VALUE_FIELD);
+                body["Parameter"] = json!(parameter);
+                body["Reason"] = json!(INVALID_SCOPE_REASON);
+                response.body = body.to_string();
+            }
+        }
+        response.into_response()
     }
 }
 
@@ -1452,6 +1622,84 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn check_capacity_prices_supported_rules_and_refuses_other_transformations() {
+        let waf = WafHandler::new();
+        // Homelab CheckCapacity probe: an exact HTTP method match with NONE costs 2 WCUs.
+        let mut body = json!({"Scope":"CLOUDFRONT","Rules":[{
+            "Name":"method", "Priority":0,"Action":{"Block":{}},"VisibilityConfig":visibility(),
+            "Statement":{"ByteMatchStatement":{"SearchString":"R0VU","PositionalConstraint":"EXACTLY",
+                "FieldToMatch":{"Method":{}},"TextTransformations":[{"Priority":0,"Type":"NONE"}]}}
+        }]});
+        assert_eq!(
+            call(&waf, "CheckCapacity", body.clone(), false).await,
+            (200, json!({"Capacity": 2}))
+        );
+        let statement = &mut body["Rules"][0]["Statement"]["ByteMatchStatement"];
+        statement["PositionalConstraint"] = json!("CONTAINS");
+        assert_eq!(
+            call(&waf, "CheckCapacity", body.clone(), false).await,
+            (200, json!({"Capacity": 10}))
+        );
+        let path = "/Rules/0/Statement/ByteMatchStatement/TextTransformations/0/Type";
+        for (transform, error) in [
+            ("NONEXISTENT", "ValidationException"),
+            ("LOWERCASE", "WAFInvalidOperationException"),
+        ] {
+            *body.pointer_mut(path).unwrap() = json!(transform);
+            let (status, response) = call(&waf, "CheckCapacity", body.clone(), false).await;
+            assert_eq!(status, 400);
+            assert_eq!(response["__type"], error);
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_rule_catalog_pages_in_both_scopes() {
+        let waf = WafHandler::new();
+        // The published first-party groups are offered for both supported scopes.
+        let (status, all) = call(
+            &waf,
+            "ListAvailableManagedRuleGroups",
+            json!({"Scope":"REGIONAL"}),
+            false,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let groups = all["ManagedRuleGroups"].as_array().unwrap();
+        assert!(groups.iter().any(|group| group["Name"]
+            == "AWSManagedRulesAmazonIpReputationList"
+            && group["VendorName"] == "AWS"
+            && group["VersioningSupported"] == false));
+        let (status, first) = call(
+            &waf,
+            "ListAvailableManagedRuleGroups",
+            json!({"Scope":"CLOUDFRONT","Limit":1}),
+            false,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(first["ManagedRuleGroups"], json!(groups[..1]));
+        let (status, rest) = call(
+            &waf,
+            "ListAvailableManagedRuleGroups",
+            json!({"Scope":"CLOUDFRONT","NextMarker":first["NextMarker"]}),
+            false,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(rest["ManagedRuleGroups"], json!(groups[1..]));
+        assert!(rest.get("NextMarker").is_none());
+        let (status, restart) = call(
+            &waf,
+            "ListAvailableManagedRuleGroups",
+            json!({"Scope":"CLOUDFRONT","Limit":1,"NextMarker":"unknown"}),
+            false,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(restart, first);
     }
 
     #[tokio::test]
@@ -1557,7 +1805,15 @@ mod tests {
                 &object(json!({"Name":"test-ip","Scope":"REGIONAL","Id":id}))
             )
             .is_err());
-        assert!(waf.create_ipset(&req, &object(json!({"Name":"other","Scope":"CLOUDFRONT","IPAddressVersion":"IPV4","Addresses":[]}))).is_err());
+        assert_eq!(
+            waf.create_ipset(
+                &request("111111111111", "us-west-2"),
+                &object(json!({"Name":"other","Scope":"CLOUDFRONT","IPAddressVersion":"IPV4","Addresses":[]})),
+            )
+            .unwrap_err()
+            .code,
+            "WAFInvalidParameterException"
+        );
     }
 
     #[test]

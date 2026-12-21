@@ -3,6 +3,7 @@
 //! Implements IAM and STS as two `Native` Query-protocol services registered in the Core
 //! `ServiceRegistry`. IAM and STS responses and errors are XML only (never JSON).
 
+mod account_password_policy;
 pub mod arn;
 pub mod config;
 pub mod enforcement;

@@ -15,6 +15,7 @@ use crate::{CognitoError, TARGET_PREFIX};
 
 mod auth;
 mod email;
+mod mfa;
 
 const MAX_BODY: usize = 128 * 1024;
 const TOKEN_LIFETIME: i64 = 3600;
@@ -178,6 +179,8 @@ impl CognitoHandler {
         match operation {
             "CreateUserPool" => self.create_pool(request, input).await,
             "DescribeUserPool" => self.describe_pool(request, input),
+            "GetUserPoolMfaConfig" => self.get_pool_mfa_config(request, input),
+            "SetUserPoolMfaConfig" => self.set_pool_mfa_config(request, input),
             "ListUserPools" => self.list_pools(request, input),
             "DeleteUserPool" => self.delete_pool(request, input),
             "CreateUserPoolClient" => self.create_client(request, input),
@@ -208,8 +211,31 @@ impl CognitoHandler {
     ) -> Result<Value, CognitoError> {
         allowed(
             input,
-            &["PoolName", "AutoVerifiedAttributes", "EmailConfiguration"],
+            &[
+                "PoolName",
+                "AutoVerifiedAttributes",
+                "EmailConfiguration",
+                mfa::MFA_CONFIGURATION,
+                mfa::SMS_CONFIGURATION,
+                mfa::SMS_AUTHENTICATION_MESSAGE,
+            ],
         )?;
+        mfa::validate_mode(input)?;
+        mfa::reject_unimplemented_settings(input, &[mfa::SMS_CONFIGURATION])?;
+        match input
+            .get(mfa::SMS_AUTHENTICATION_MESSAGE)
+            .and_then(Value::as_str)
+        {
+            None if input.contains_key(mfa::SMS_AUTHENTICATION_MESSAGE) => {
+                return Err(CognitoError::InvalidParameter);
+            }
+            Some(message) if !message.is_empty() => {
+                return Err(CognitoError::UnsupportedProperty(
+                    mfa::SMS_AUTHENTICATION_MESSAGE,
+                ));
+            }
+            _ => {}
+        }
         let email = email::EmailSettings::parse(input.get("EmailConfiguration"), request)?;
         let auto_verify_email = match input.get("AutoVerifiedAttributes") {
             None => false,
@@ -903,6 +929,7 @@ fn pool_view(pool: &Pool) -> Value {
     let mut value = json!({
         "Id": pool.id, "Name": pool.name, "Arn": pool.arn,
         "Status": "Enabled", "CreationDate": pool.created,
+        mfa::MFA_CONFIGURATION: mfa::MFA_OFF,
         "LastModifiedDate": pool.created, "EstimatedNumberOfUsers": pool.users.len(),
         "Policies": {"PasswordPolicy": {"MinimumLength": 8, "RequireUppercase": true, "RequireLowercase": true, "RequireNumbers": true, "RequireSymbols": true}},
         "AutoVerifiedAttributes": if pool.auto_verify_email { vec!["email"] } else { vec![] },

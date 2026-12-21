@@ -471,19 +471,45 @@ mod tests {
             session_name: "producer".into(),
         };
         IdentityPropagator::attach(&mut request.headers, &role);
-        assert!(matches!(
-            handler.process(&request).await,
-            Err(CognitoError::AccessDenied)
-        ));
+        for operation in [
+            "AdminConfirmSignUp",
+            "GetUserPoolMfaConfig",
+            "SetUserPoolMfaConfig",
+        ] {
+            request.headers.insert(
+                "x-amz-target",
+                format!("{TARGET_PREFIX}.{operation}").parse().unwrap(),
+            );
+            let response = handler.handle(request.clone()).await;
+            assert_eq!(response.status(), 403);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["__type"],
+                "AccessDeniedException"
+            );
+        }
         {
             let requests = calls.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].delegated_identity, Some(role));
-            assert_eq!(requests[0].action, "cognito-idp:AdminConfirmSignUp");
             assert_eq!(
-                requests[0].resource,
-                "arn:aws:cognito-idp:us-east-1:000000000000:userpool/us-east-1_test"
+                requests
+                    .iter()
+                    .map(|request| request.action.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "cognito-idp:AdminConfirmSignUp",
+                    "cognito-idp:GetUserPoolMfaConfig",
+                    "cognito-idp:SetUserPoolMfaConfig"
+                ]
             );
+            for request in requests.iter() {
+                assert_eq!(request.delegated_identity.as_ref(), Some(&role));
+                assert_eq!(
+                    request.resource,
+                    "arn:aws:cognito-idp:us-east-1:000000000000:userpool/us-east-1_test"
+                );
+            }
         }
         let dispatcher = InternalDispatcher::new(
             registry,
@@ -536,7 +562,7 @@ mod tests {
             serde_json::from_slice::<Value>(&body).unwrap()["__type"],
             "NotAuthorizedException"
         );
-        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

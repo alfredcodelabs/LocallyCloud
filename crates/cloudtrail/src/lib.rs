@@ -381,6 +381,8 @@ fn management_operation(outcome: &DispatchOutcome) -> Option<EventSource> {
         (
             "iam",
             "CreateUser"
+            | "UpdateAccountPasswordPolicy"
+            | "DeleteAccountPasswordPolicy"
             | "UpdateUser"
             | "DeleteUser"
             | "TagUser"

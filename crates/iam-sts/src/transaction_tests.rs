@@ -346,3 +346,55 @@ fn inventory_size_does_not_expand_staging_and_escaping_changes_fail_closed() {
     assert_eq!(before, f.rows());
     assert_eq!(f.store.list_users("111111111111").len(), 1000);
 }
+
+#[test]
+fn account_password_policy_replaces_defaults_and_survives_restart() {
+    let f = Fixture::new();
+    let get = |store| {
+        dispatch_iam_store(
+            store,
+            ACCOUNT,
+            "GetAccountPasswordPolicy",
+            &QueryRequest::parse(b""),
+        )
+    };
+    let update = |parameters| call(&f.store, "UpdateAccountPasswordPolicy", parameters);
+    assert!(matches!(get(&f.store), Err(IamStsError::NoSuchEntity(_))));
+    update(&[
+        ("MinimumPasswordLength", "14"),
+        ("RequireSymbols", "true"),
+        ("MaxPasswordAge", "90"),
+    ])
+    .unwrap();
+
+    let restored = f.restored();
+    let xml = get(&restored).unwrap();
+    assert!(xml.contains("<MinimumPasswordLength>14</MinimumPasswordLength>"));
+    assert!(xml.contains("<RequireSymbols>true</RequireSymbols>"));
+    assert!(xml.contains("<ExpirePasswords>true</ExpirePasswords>"));
+    assert!(matches!(
+        crate::account_password_policy::get(&restored, "111111111111"),
+        Err(IamStsError::NoSuchEntity(_))
+    ));
+    assert!(matches!(
+        update(&[("MaxPasswordAge", "0")]),
+        Err(IamStsError::ValidationError(_))
+    ));
+    assert_eq!(get(&f.store).unwrap(), xml);
+
+    update(&[]).unwrap();
+    let defaults = get(&f.store).unwrap();
+    assert!(defaults.contains("<MinimumPasswordLength>6</MinimumPasswordLength>"));
+    assert!(defaults.contains("<RequireSymbols>false</RequireSymbols>"));
+    assert!(defaults.contains("<ExpirePasswords>false</ExpirePasswords>"));
+    assert!(!defaults.contains("<MaxPasswordAge>"));
+    call(&f.store, "DeleteAccountPasswordPolicy", &[]).unwrap();
+    assert!(matches!(
+        get(&f.restored()),
+        Err(IamStsError::NoSuchEntity(_))
+    ));
+    assert!(matches!(
+        call(&f.store, "DeleteAccountPasswordPolicy", &[]),
+        Err(IamStsError::NoSuchEntity(_))
+    ));
+}

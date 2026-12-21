@@ -1,0 +1,22 @@
+[package]
+name = "locallycloud-guardduty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native GuardDuty detector management control plane"
+
+[dependencies]
+locallycloud-core.workspace = true
+locallycloud-state.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+http.workspace = true
+form_urlencoded.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+uuid.workspace = true

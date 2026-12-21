@@ -57,7 +57,7 @@ pub fn service_icon(service: &str) -> Option<&'static str> {
         "secretsmanager" => Some("secretsmanager"),
         "sns" => Some("sns"),
         "ssm" | "appconfig" => Some("ssm"),
-        "wafv2" => Some("wafv2"),
+        "wafv2" | "guardduty" => Some("wafv2"),
         "xray" => Some("xray"),
         _ => None,
     }

@@ -50,6 +50,7 @@ services = [
     "dep:locallycloud-route53",
     "dep:locallycloud-arc",
     "dep:locallycloud-region-switch",
+    "dep:locallycloud-guardduty",
     "dep:locallycloud-wafv2",
     "dep:locallycloud-cognito",
     "dep:locallycloud-acm",
@@ -96,6 +97,7 @@ locallycloud-cloudtrail = { workspace = true, optional = true }
 locallycloud-route53 = { workspace = true, optional = true }
 locallycloud-arc = { workspace = true, optional = true }
 locallycloud-region-switch = { workspace = true, optional = true }
+locallycloud-guardduty = { workspace = true, optional = true }
 locallycloud-wafv2 = { workspace = true, optional = true }
 locallycloud-cognito = { workspace = true, optional = true }
 locallycloud-acm = { workspace = true, optional = true }

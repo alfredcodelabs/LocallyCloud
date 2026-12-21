@@ -44,6 +44,7 @@ members = [
     "crates/route53",
     "crates/arc",
     "crates/region-switch",
+    "crates/guardduty",
     "crates/wafv2",
     "crates/cognito",
     "crates/acm",
@@ -164,6 +165,7 @@ locallycloud-cloudtrail = { path = "crates/cloudtrail" }
 locallycloud-route53 = { path = "crates/route53" }
 locallycloud-arc = { path = "crates/arc" }
 locallycloud-region-switch = { path = "crates/region-switch" }
+locallycloud-guardduty = { path = "crates/guardduty" }
 locallycloud-wafv2 = { path = "crates/wafv2" }
 locallycloud-cognito = { path = "crates/cognito" }
 locallycloud-acm = { path = "crates/acm" }

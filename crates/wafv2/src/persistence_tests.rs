@@ -30,6 +30,99 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn cloudfront_resources_remain_isolated_and_cannot_protect_regional_stages() {
+    let fixture = Fixture::new();
+    let waf = fixture.handler();
+    let req = request("111111111111", "us-east-1");
+    let ipset = |scope| {
+        waf.create_ipset(
+            &req,
+            &object(
+                json!({"Name":"shared","Scope":scope,"IPAddressVersion":"IPV4","Addresses":[]}),
+            ),
+        )
+        .unwrap()["Summary"]
+            .clone()
+    };
+    let regional = ipset("REGIONAL");
+    let global = ipset("CLOUDFRONT");
+    assert!(global["ARN"]
+        .as_str()
+        .unwrap()
+        .starts_with("arn:aws:wafv2:us-east-1:111111111111:global/ipset/shared/"));
+    let mut acl = object(
+        json!({"Name":"shared","Scope":"CLOUDFRONT","DefaultAction":{"Allow":{}},
+            "VisibilityConfig":visibility(),"Rules":[{
+                "Name":"blocked","Priority":0,"Action":{"Block":{}},"VisibilityConfig":visibility(),
+                "Statement":{"IPSetReferenceStatement":{"ARN":regional["ARN"]}}
+            }]
+        }),
+    );
+    assert_eq!(
+        waf.create_webacl(&req, &acl).unwrap_err().code,
+        "WAFNonexistentItemException"
+    );
+    acl.get_mut("Rules").unwrap()[0]["Statement"]["IPSetReferenceStatement"]["ARN"] =
+        global["ARN"].clone();
+    let capacity_input = object(json!({"Scope":"CLOUDFRONT","Rules":acl["Rules"]}));
+    assert_eq!(
+        waf.check_capacity(&req, &capacity_input).unwrap(),
+        json!({"Capacity":1})
+    );
+    let cloudfront_acl = waf.create_webacl(&req, &acl).unwrap()["Summary"].clone();
+    assert!(cloudfront_acl["ARN"]
+        .as_str()
+        .unwrap()
+        .starts_with("arn:aws:wafv2:us-east-1:111111111111:global/webacl/shared/"));
+    drop(waf);
+
+    let waf = fixture.handler();
+    let regional_scope = object(json!({"Scope":"REGIONAL"}));
+    let global_scope = object(json!({"Scope":"CLOUDFRONT"}));
+    assert_eq!(
+        waf.list_ipsets(&req, &regional_scope).unwrap()["IPSets"],
+        json!([regional])
+    );
+    assert_eq!(
+        waf.list_ipsets(&req, &global_scope).unwrap()["IPSets"],
+        json!([global])
+    );
+    assert_eq!(
+        waf.list_webacls(&req, &regional_scope).unwrap()["WebACLs"],
+        json!([])
+    );
+    assert_eq!(
+        waf.list_webacls(&req, &global_scope).unwrap()["WebACLs"],
+        json!([cloudfront_acl])
+    );
+    assert_eq!(
+        waf.list_webacls(&request("111111111111", "eu-west-1"), &global_scope)
+            .unwrap_err()
+            .code,
+        "WAFInvalidParameterException"
+    );
+    assert_eq!(
+        waf.get_webacl(
+            &req,
+            &object(json!({"Scope":"REGIONAL","Name":"shared","Id":cloudfront_acl["Id"]}))
+        )
+        .unwrap_err()
+        .code,
+        "WAFNonexistentItemException"
+    );
+    let stage = "arn:aws:apigateway:us-east-1::/restapis/abc/stages/prod";
+    assert_eq!(
+        waf.associate_webacl(
+            &req,
+            &object(json!({"WebACLArn":cloudfront_acl["ARN"],"ResourceArn":stage})),
+        )
+        .unwrap_err()
+        .code,
+        "WAFInvalidParameterException"
+    );
+}
+
+#[test]
 fn restored_rules_locks_and_associations_keep_blocking_and_failed_commit_preserves_them() {
     let f = Fixture::new();
     let req = request("111111111111", "us-east-1");

@@ -18,6 +18,7 @@ pub(crate) enum CognitoError {
     /// A same-account IAM denial with the AWS explanation.
     AccessDeniedExplained(String),
     Unsupported,
+    UnsupportedProperty(&'static str),
     UnknownOperation,
     Internal,
 }
@@ -83,6 +84,13 @@ impl CognitoError {
                 "Cognito operation or property is not supported",
                 400,
             ),
+            Self::UnsupportedProperty(property) => {
+                return AwsError::new(
+                    "UnsupportedOperationException",
+                    format!("Cognito configuration for {property} is not supported"),
+                    400,
+                );
+            }
             Self::UnknownOperation => (
                 "UnknownOperationException",
                 "Unknown Cognito operation",
@@ -99,6 +107,8 @@ pub(crate) fn operation_name(value: &str) -> Option<&'static str> {
     const OPERATIONS: &[&str] = &[
         "CreateUserPool",
         "DescribeUserPool",
+        "GetUserPoolMfaConfig",
+        "SetUserPoolMfaConfig",
         "ListUserPools",
         "DeleteUserPool",
         "CreateUserPoolClient",

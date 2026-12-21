@@ -2705,6 +2705,7 @@ dependencies = [
  "locallycloud-eventbridge",
  "locallycloud-finops",
  "locallycloud-firehose",
+ "locallycloud-guardduty",
  "locallycloud-iam-sts",
  "locallycloud-kinesis",
  "locallycloud-kms",
@@ -3286,6 +3287,24 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "locallycloud-guardduty"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "form_urlencoded",
+ "http",
+ "locallycloud-core",
+ "locallycloud-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
  "uuid",
 ]
 
