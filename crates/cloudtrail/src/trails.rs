@@ -992,6 +992,7 @@ async fn run_actor(
                         t.logging
                             && t.account == event.account
                             && (t.multi_region || t.region == event.region)
+                            && (!event.source.is_global() || t.include_global)
                             && t.selectors.iter().any(|s| {
                                 s["IncludeManagementEvents"] != false
                                     && s["ReadWriteType"] != "ReadOnly"

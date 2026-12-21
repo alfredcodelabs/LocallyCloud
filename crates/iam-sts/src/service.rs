@@ -1389,12 +1389,21 @@ impl NativeHandler for IamHandler {
             })
         };
         match result {
-            Ok(body) => xml_response(&response_envelope(
-                &action,
-                IAM_XMLNS,
-                &body,
-                &request.request_id,
-            )),
+            Ok(body) => {
+                let mut response = xml_response(&response_envelope(
+                    &action,
+                    IAM_XMLNS,
+                    &body,
+                    &request.request_id,
+                ));
+                response
+                    .extensions_mut()
+                    .insert(locallycloud_core::audit::QueryCompletion {
+                        action,
+                        error_code: None,
+                    });
+                response
+            }
             Err(e) => e.into_response(&request.request_id, IAM_XMLNS, Some(action.as_str())),
         }
     }

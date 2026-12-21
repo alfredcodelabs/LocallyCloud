@@ -16,7 +16,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Uri};
 use tokio::sync::Semaphore;
 
-use crate::audit::DispatchOutcome;
+use crate::audit::{DispatchOutcome, QueryCompletion};
 use crate::error_mapping::{AwsError, RenderedError};
 use crate::handler::{PrivateApiIngress, ServiceRequest};
 use crate::observability::log_routing_decision;
@@ -1248,7 +1248,25 @@ impl InternalDispatcher {
                 registry.activity.record(&outcome, resource);
             }
             if decision.service_name.as_str() != "cloudtrail" {
-                registry.emit_completion(outcome);
+                let mut audit_outcome = outcome;
+                if decision.service_name.as_str() == "iam" {
+                    // The native IAM parser owns the action. Routing hints and a refusal
+                    // before the handler do not establish which operation ran.
+                    audit_outcome.operation = "Unknown".into();
+                    if let Some(completion) = response.extensions().get::<QueryCompletion>() {
+                        if !completion.action.is_empty()
+                            && completion.action.len() <= 80
+                            && completion
+                                .action
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric())
+                        {
+                            audit_outcome.operation.clone_from(&completion.action);
+                            audit_outcome.error_code = completion.error_code.map(str::to_owned);
+                        }
+                    }
+                }
+                registry.emit_completion(audit_outcome);
             }
         }
         response

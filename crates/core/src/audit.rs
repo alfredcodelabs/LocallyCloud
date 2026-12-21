@@ -23,6 +23,14 @@ pub struct DispatchOutcome {
     pub error_code: Option<String>,
 }
 
+/// Result metadata from a decoded native AWS Query operation. This stays on the
+/// response extensions and carries no request values or error message.
+#[derive(Clone)]
+pub struct QueryCompletion {
+    pub action: String,
+    pub error_code: Option<&'static str>,
+}
+
 /// Called after the handler/proxy has produced its response. Implementations must be bounded
 /// and must never depend on the originating response body or block for I/O.
 pub trait CompletionObserver: Send + Sync {

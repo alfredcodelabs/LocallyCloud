@@ -25,6 +25,11 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+// IAM is a global service. CloudTrail records its events in the commercial
+// partition's home region, independent of the caller's configured region.
+// https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-concepts.html
+const IAM_EVENT_REGION: &str = "us-east-1";
+
 const MAX_BODY: usize = 128 * 1024;
 const MAX_HISTORY_PER_SCOPE: usize = 10_000;
 const MAX_TOKENS: usize = 256;
@@ -42,7 +47,7 @@ struct AuditEvent {
     account: String,
     region: String,
     name: String,
-    source: String,
+    source: EventSource,
     error_code: Option<String>,
 }
 
@@ -203,7 +208,7 @@ impl CloudTrailService {
                 .filter(|event| match attribute {
                     None => true,
                     Some(LookupAttribute::Name(value)) => event.name == value,
-                    Some(LookupAttribute::Source(value)) => event.source == value,
+                    Some(LookupAttribute::Source(value)) => event.source.name() == value,
                     Some(LookupAttribute::Id(value)) => event.id == value,
                     Some(LookupAttribute::ReadOnly(value)) => !value,
                 })
@@ -238,7 +243,7 @@ impl CloudTrailService {
 
 impl CompletionObserver for CloudTrailService {
     fn observe(&self, outcome: DispatchOutcome) {
-        let Some((source, name)) = management_operation(&outcome) else {
+        let Some(source) = management_operation(&outcome) else {
             return;
         };
         if outcome.account_id.len() > 64 || outcome.region.len() > 64 {
@@ -249,18 +254,20 @@ impl CompletionObserver for CloudTrailService {
             request_id: outcome.request_id,
             time: outcome.completed_at,
             account: outcome.account_id.clone(),
-            region: outcome.region.clone(),
-            name: name.to_string(),
-            source: source.to_string(),
+            region: if source.is_global() {
+                IAM_EVENT_REGION.into()
+            } else {
+                outcome.region
+            },
+            name: outcome.operation,
+            source,
             error_code: outcome.error_code,
         };
+        let scope = (outcome.account_id, event.region.clone());
         self.trails.observe(event.clone());
         // A poisoned or contended observer must never alter the originating response.
         if let Ok(mut state) = self.state.lock() {
-            let events = state
-                .history
-                .entry((outcome.account_id, outcome.region))
-                .or_default();
+            let events = state.history.entry(scope).or_default();
             events.push_back(event.clone());
             while events.len() > MAX_HISTORY_PER_SCOPE {
                 events.pop_front();
@@ -345,13 +352,83 @@ fn epoch(time: SystemTime) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn management_operation(outcome: &DispatchOutcome) -> Option<(&'static str, &'static str)> {
+#[derive(Clone, Copy)]
+enum EventSource {
+    Iam,
+    Sqs,
+}
+
+impl EventSource {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Iam => "iam.amazonaws.com",
+            Self::Sqs => "sqs.amazonaws.com",
+        }
+    }
+
+    fn is_global(self) -> bool {
+        matches!(self, Self::Iam)
+    }
+}
+
+fn management_operation(outcome: &DispatchOutcome) -> Option<EventSource> {
     match (outcome.service.as_str(), outcome.operation.as_str()) {
-        ("sqs", "CreateQueue") => Some(("sqs.amazonaws.com", "CreateQueue")),
-        ("sqs", "DeleteQueue") => Some(("sqs.amazonaws.com", "DeleteQueue")),
-        ("sqs", "SetQueueAttributes") => Some(("sqs.amazonaws.com", "SetQueueAttributes")),
-        ("sqs", "AddPermission") => Some(("sqs.amazonaws.com", "AddPermission")),
-        ("sqs", "RemovePermission") => Some(("sqs.amazonaws.com", "RemovePermission")),
+        (
+            "sqs",
+            "CreateQueue" | "DeleteQueue" | "SetQueueAttributes" | "AddPermission"
+            | "RemovePermission",
+        ) => Some(EventSource::Sqs),
+        (
+            "iam",
+            "CreateUser"
+            | "UpdateUser"
+            | "DeleteUser"
+            | "TagUser"
+            | "UntagUser"
+            | "CreateGroup"
+            | "DeleteGroup"
+            | "AddUserToGroup"
+            | "RemoveUserFromGroup"
+            | "CreateRole"
+            | "UpdateRole"
+            | "UpdateAssumeRolePolicy"
+            | "DeleteRole"
+            | "CreateServiceLinkedRole"
+            | "TagRole"
+            | "UntagRole"
+            | "CreatePolicy"
+            | "DeletePolicy"
+            | "TagPolicy"
+            | "UntagPolicy"
+            | "CreatePolicyVersion"
+            | "SetDefaultPolicyVersion"
+            | "DeletePolicyVersion"
+            | "AttachUserPolicy"
+            | "DetachUserPolicy"
+            | "AttachGroupPolicy"
+            | "DetachGroupPolicy"
+            | "AttachRolePolicy"
+            | "DetachRolePolicy"
+            | "PutUserPolicy"
+            | "DeleteUserPolicy"
+            | "PutGroupPolicy"
+            | "DeleteGroupPolicy"
+            | "PutRolePolicy"
+            | "DeleteRolePolicy"
+            | "PutUserPermissionsBoundary"
+            | "DeleteUserPermissionsBoundary"
+            | "PutRolePermissionsBoundary"
+            | "DeleteRolePermissionsBoundary"
+            | "CreateAccessKey"
+            | "UpdateAccessKey"
+            | "DeleteAccessKey"
+            | "CreateInstanceProfile"
+            | "DeleteInstanceProfile"
+            | "TagInstanceProfile"
+            | "UntagInstanceProfile"
+            | "AddRoleToInstanceProfile"
+            | "RemoveRoleFromInstanceProfile",
+        ) => Some(EventSource::Iam),
         _ => None,
     }
 }
@@ -364,7 +441,7 @@ fn render_event(event: &AuditEvent) -> Value {
         "eventVersion": "1.11",
         "userIdentity": { "type": "AWSAccount", "accountId": event.account },
         "eventTime": date,
-        "eventSource": event.source,
+        "eventSource": event.source.name(),
         "eventName": event.name,
         "awsRegion": event.region,
         "requestParameters": Value::Null,
@@ -382,7 +459,7 @@ fn render_event(event: &AuditEvent) -> Value {
     json!({
         "EventId": event.id,
         "EventName": event.name,
-        "EventSource": event.source,
+        "EventSource": event.source.name(),
         "EventTime": epoch(event.time),
         "ReadOnly": "false",
         "Resources": [],
@@ -749,6 +826,43 @@ mod tests {
         assert!(detail.get("requestParameters").unwrap().is_null());
         assert!(detail.get("responseElements").unwrap().is_null());
         assert!(detail.to_string().len() < 2048);
+    }
+
+    #[test]
+    fn iam_writes_are_global_and_do_not_record_request_or_response_secrets() {
+        let service = CloudTrailService::new();
+        let home = request("111111111111", IAM_EVENT_REGION);
+        let member = request("111111111111", "eu-west-1");
+        let other = request("222222222222", IAM_EVENT_REGION);
+        let iam = |name, error| DispatchOutcome {
+            service: "iam".into(),
+            protocol: AwsProtocol::Query,
+            ..outcome("111111111111", "eu-west-1", name, error)
+        };
+        service.observe(iam("CreateUser", None));
+        service.observe(iam("CreateAccessKey", Some("AccessDenied")));
+        service.observe(iam("GetUser", None));
+        let selectors = json!({"LookupAttributes":[{"AttributeKey":"EventSource","AttributeValue":"iam.amazonaws.com"}]});
+        let selectors = selectors.as_object().unwrap();
+        let history = service.lookup(&home, selectors).unwrap();
+        let events = history["Events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        let denied = events
+            .iter()
+            .find(|event| event["EventName"] == "CreateAccessKey")
+            .unwrap();
+        let detail: Value =
+            serde_json::from_str(denied["CloudTrailEvent"].as_str().unwrap()).unwrap();
+        assert_eq!(detail["errorCode"], "AccessDenied");
+        assert_eq!(detail["awsRegion"], IAM_EVENT_REGION);
+        assert_eq!(detail["requestParameters"], Value::Null);
+        assert_eq!(detail["responseElements"], Value::Null);
+        for scope in [&member, &other] {
+            assert_eq!(
+                service.lookup(scope, selectors).unwrap()["Events"],
+                json!([])
+            );
+        }
     }
 
     #[test]

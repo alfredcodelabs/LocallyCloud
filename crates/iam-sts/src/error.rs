@@ -4,6 +4,7 @@
 //! (`<ErrorResponse><Error><Type>/<Code>/<Message></Error><RequestId></ErrorResponse>`)
 //! with the AWS-faithful HTTP status, so strict SDK error deserialization succeeds.
 
+use locallycloud_core::audit::QueryCompletion;
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::registry::AwsProtocol;
 
@@ -113,11 +114,18 @@ impl IamStsError {
             self.code(),
             self.http_status(),
         );
-        AwsError::new(self.code(), self.to_string(), self.http_status())
+        let mut response = AwsError::new(self.code(), self.to_string(), self.http_status())
             .with_request_id(request_id.to_string())
             .with_xml_namespace(xmlns)
             .render(AwsProtocol::Query)
-            .into_response()
+            .into_response();
+        if let Some(action) = operation.filter(|_| xmlns == crate::query::IAM_XMLNS) {
+            response.extensions_mut().insert(QueryCompletion {
+                action: action.into(),
+                error_code: Some(self.code()),
+            });
+        }
+        response
     }
 }
 
