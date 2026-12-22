@@ -11,6 +11,7 @@ mod store;
 use std::sync::Arc;
 
 use locallycloud_core::handler::NativeHandler;
+use locallycloud_core::integration::secretsmanager::RdsManagedSecrets;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
 use crate::service::SecretsManagerHandler;
@@ -31,16 +32,16 @@ pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
     state: Arc<locallycloud_state::StateDb>,
 ) -> Result<(), String> {
-    register_with_state_and_config(registry, state, SecretsManagerConfig::default())
+    register_with_state_and_config(registry, state, SecretsManagerConfig::default()).map(|_| ())
 }
 
 pub fn register_with_state_and_config(
     registry: &Arc<ServiceRegistry>,
     state: Arc<locallycloud_state::StateDb>,
     config: SecretsManagerConfig,
-) -> Result<(), String> {
+) -> Result<Arc<dyn RdsManagedSecrets>, String> {
     config.validate()?;
-    let handler: Arc<dyn NativeHandler> = Arc::new(
+    let handler = Arc::new(
         SecretsManagerHandler::with_state(Arc::downgrade(registry), state)
             .map_err(|error| format!("Secrets Manager state: {error:?}"))?
             .with_config(config),
@@ -48,7 +49,7 @@ pub fn register_with_state_and_config(
     registry.register_native(
         ServiceName::new("secretsmanager"),
         ServiceMetadata::new(AwsProtocol::Json11, Some(protocol::TARGET_PREFIX)),
-        handler,
+        handler.clone(),
     );
-    Ok(())
+    Ok(handler)
 }

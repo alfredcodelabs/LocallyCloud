@@ -222,10 +222,25 @@ pub(crate) struct RotationState {
     pub(crate) last_rotated_date: Option<f64>,
 }
 
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum SecretOwner {
+    Rds { ownership_token: String },
+}
+
+impl SecretOwner {
+    pub(crate) fn service(&self) -> &'static str {
+        match self {
+            Self::Rds { .. } => "rds",
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SecretRecord {
     pub(crate) arn: String,
     pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner: Option<SecretOwner>,
     pub(crate) description: Option<String>,
     pub(crate) kms_key_id: Option<String>,
     pub(crate) created_date: f64,
@@ -238,6 +253,16 @@ pub(crate) struct SecretRecord {
     pub(crate) rotation: Option<RotationState>,
     pub(crate) versions: BTreeMap<String, SecretVersion>,
     pub(crate) stage_index: BTreeMap<String, String>,
+}
+
+impl SecretRecord {
+    pub(crate) fn require_customer_managed(&self) -> Result<(), crate::error::SecretsError> {
+        if self.owner.is_some() {
+            Err(crate::error::SecretsError::ServiceManaged)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub(crate) fn serialize_binary<S>(bytes: &SensitiveBytes, serializer: S) -> Result<S::Ok, S::Error>

@@ -466,6 +466,7 @@ mod batch;
 mod helpers;
 mod mutations;
 mod password;
+mod rds;
 mod reads;
 mod rotation;
 use helpers::*;

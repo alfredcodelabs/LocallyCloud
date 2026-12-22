@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -11,12 +11,15 @@ use axum::body::Body;
 use axum::response::Response;
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::secretsmanager::{RdsManagedSecretError, RdsManagedSecrets};
+use locallycloud_core::integration::{identity, request_context, RequestIdentity};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 use locallycloud_ec2::{Ec2Handler, TaskNetworkLease};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 
 use crate::runtime::{self, PostgresRuntime};
 use crate::version::EngineVersion;
@@ -60,6 +63,36 @@ struct Instance {
     dbi_resource_id: String,
     #[serde(default = "enabled")]
     auto_minor_version_upgrade: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master_user_secret: Option<ManagedPassword>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ManagedPassword {
+    ownership_token: String,
+    state: ManagedPasswordState,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum ManagedPasswordState {
+    Provisioning(Option<MasterUserSecret>),
+    Active(MasterUserSecret),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct MasterUserSecret {
+    arn: String,
+    kms_key_id: Option<String>,
+}
+
+enum MasterPasswordInput {
+    Provided(String),
+    Managed(Arc<dyn RdsManagedSecrets>),
+}
+
+enum ManagedPasswordOperation {
+    Create { managed: bool },
+    Delete,
 }
 
 fn enabled() -> bool {
@@ -145,7 +178,9 @@ pub struct RdsHandler {
     subnet_groups: Mutex<HashMap<Key, DbSubnetGroup>>,
     network_leases: Arc<Mutex<HashMap<Key, TaskNetworkLease>>>,
     ec2: RwLock<Option<Arc<Ec2Handler>>>,
-    jobs: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    managed_secrets: Option<Arc<dyn RdsManagedSecrets>>,
+    registry: Weak<ServiceRegistry>,
+    jobs: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl RdsHandler {
@@ -356,7 +391,9 @@ impl RdsHandler {
             subnet_groups: Mutex::new(subnet_groups),
             network_leases: Arc::new(Mutex::new(HashMap::new())),
             ec2: RwLock::new(None),
-            jobs: Mutex::new(Vec::new()),
+            managed_secrets: None,
+            registry: Weak::new(),
+            jobs: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -374,6 +411,119 @@ impl RdsHandler {
         self.engine.ensure_recovered().await
     }
 
+    pub async fn recover_managed_passwords(&self) -> Result<(), String> {
+        let Some(secrets) = &self.managed_secrets else {
+            return Ok(());
+        };
+        let interrupted = self
+            .instances
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, instance)| {
+                instance.status == "failed"
+                    && matches!(
+                        instance
+                            .master_user_secret
+                            .as_ref()
+                            .map(|secret| &secret.state),
+                        Some(ManagedPasswordState::Provisioning(_))
+                    )
+            })
+            .map(|(key, instance)| (key.clone(), instance.clone()))
+            .collect::<Vec<_>>();
+        let mut recovery = Ok(());
+        for (key, mut instance) in interrupted {
+            let directory = self.directory(&instance);
+            if remove_managed_password(secrets.as_ref(), &mut instance)
+                .await
+                .is_err()
+                || persist(&directory, &instance).await.is_err()
+            {
+                recovery = Err("Could not recover an interrupted RDS managed secret".to_owned());
+            } else {
+                self.instances.lock().await.insert(key, instance);
+            }
+        }
+        recovery
+    }
+
+    fn master_password_input(&self, input: &Input) -> Result<MasterPasswordInput, Error> {
+        let manage = input.get("ManageMasterUserPassword");
+        let supplied = input.get("MasterUserPassword");
+        if input.get("MasterUserSecretKmsKeyId").is_some() {
+            return Err(Error::unsupported("MasterUserSecretKmsKeyId"));
+        }
+        match (manage, supplied) {
+            (Some("true"), Some(_)) => Err(Error::new(
+                "InvalidParameterCombination",
+                "MasterUserPassword cannot be specified when ManageMasterUserPassword is true",
+                400,
+            )),
+            (Some("true"), None) => self
+                .managed_secrets
+                .clone()
+                .map(MasterPasswordInput::Managed)
+                .ok_or_else(|| Error::unsupported("ManageMasterUserPassword")),
+            (None | Some("false"), Some(password)) if !password.contains(['\n', '\r']) => {
+                Ok(MasterPasswordInput::Provided(password.to_owned()))
+            }
+            (None | Some("false"), Some(_)) => {
+                Err(Error::invalid("MasterUserPassword contains a newline"))
+            }
+            (None | Some("false"), None) => Err(Error::invalid("Missing MasterUserPassword")),
+            (Some(_), _) => Err(Error::invalid(
+                "ManageMasterUserPassword must be true or false",
+            )),
+        }
+    }
+
+    fn authorize_managed_password_operation(
+        &self,
+        request: &ServiceRequest,
+        id: &str,
+        operation: ManagedPasswordOperation,
+    ) -> Result<(), Error> {
+        let dispatcher = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.internal_dispatcher())
+            .ok_or_else(|| Error::internal("RDS authorization is unavailable"))?;
+        let mut context = request_context::verified_request_context(request);
+        context.insert(
+            "aws:ResourceAccount".to_owned(),
+            vec![request.account_id.clone()],
+        );
+        let action = match operation {
+            ManagedPasswordOperation::Create { managed } => {
+                context.insert(
+                    "rds:ManageMasterUserPassword".to_owned(),
+                    vec![managed.to_string()],
+                );
+                "rds:CreateDBInstance"
+            }
+            ManagedPasswordOperation::Delete => "rds:DeleteDBInstance",
+        };
+        dispatcher
+            .authorize_explained(AuthorizationRequest {
+                request_identity: RequestIdentity {
+                    account_id: request.account_id.clone(),
+                    access_key_id: request
+                        .headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(RequestIdentity::access_key_from_authorization),
+                    arn: None,
+                },
+                delegated_identity: identity::trusted_role(request),
+                source_service: "rds".to_owned(),
+                action: action.to_owned(),
+                resource: instance_arn(&request.region, &request.account_id, id),
+                context,
+            })
+            .map_err(|refusal| Error::new("AccessDenied", refusal.message_or("Access denied"), 403))
+    }
+
     async fn resolve_runtime(&self) -> Result<DatabaseRuntime, String> {
         #[cfg(test)]
         if let Some(runtime) = &self.host_override {
@@ -388,9 +538,9 @@ impl RdsHandler {
         Ok(DatabaseRuntime::Oci(self.engine.clone()))
     }
 
-    async fn spawn_job(&self, job: impl std::future::Future<Output = ()> + Send + 'static) {
+    fn spawn_job(&self, job: impl std::future::Future<Output = ()> + Send + 'static) {
         let root_lease = self.root_lease.clone();
-        let mut jobs = self.jobs.lock().await;
+        let mut jobs = self.jobs.lock().expect("RDS jobs lock");
         jobs.retain(|job| !job.is_finished());
         jobs.push(tokio::spawn(async move {
             let _root_lease = root_lease;
@@ -821,6 +971,7 @@ impl RdsHandler {
         req: &ServiceRequest,
         input: &Input,
     ) -> Result<String, Error> {
+        reject_managed_password_options(input)?;
         let auto_upgrade = auto_minor_version_upgrade(input)?.unwrap_or(true);
         let id = input.required("DBInstanceIdentifier")?;
         validate_id(id)?;
@@ -965,6 +1116,7 @@ impl RdsHandler {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: auto_upgrade,
+            master_user_secret: None,
         };
         let directory = self.directory(&instance);
         {
@@ -1040,8 +1192,7 @@ impl RdsHandler {
                 }
             }
             state.lock().await.insert(key, completed);
-        })
-        .await;
+        });
         Ok(response)
     }
 
@@ -1072,9 +1223,14 @@ impl RdsHandler {
         }
         let username = input.required("MasterUsername")?;
         validate_user(username)?;
-        let password = input.required("MasterUserPassword")?;
-        if password.contains(['\n', '\r']) {
-            return Err(Error::invalid("MasterUserPassword contains a newline"));
+        let password = self.master_password_input(input)?;
+        let managed = matches!(password, MasterPasswordInput::Managed(_));
+        if self.managed_secrets.is_some() {
+            self.authorize_managed_password_operation(
+                req,
+                id,
+                ManagedPasswordOperation::Create { managed },
+            )?;
         }
         let db_name = input.get("DBName").unwrap_or("postgres");
         validate_user(db_name)?;
@@ -1203,85 +1359,147 @@ impl RdsHandler {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: auto_upgrade,
+            master_user_secret: managed.then(|| ManagedPassword {
+                ownership_token: uuid::Uuid::new_v4().to_string(),
+                state: ManagedPasswordState::Provisioning(None),
+            }),
         };
-        {
-            let mut state = self.instances.lock().await;
-            if state.contains_key(&key) {
-                return Err(Error::new(
-                    "DBInstanceAlreadyExists",
-                    "DB instance already exists",
-                    400,
-                ));
-            }
-            state.insert(key.clone(), instance.clone());
-        }
         let directory = self.directory(&instance);
-        if let Err(error) = tokio::fs::create_dir_all(&directory).await {
-            self.instances.lock().await.remove(&key);
-            return Err(Error::internal(error.to_string()));
-        }
-        if let Err(reason) = persist(&directory, &instance).await {
-            self.instances.lock().await.remove(&key);
-            let _ = tokio::fs::remove_dir_all(&directory).await;
-            return Err(Error::internal(reason));
-        }
-        if let Some(lease) = lease {
-            if !lease.set_dns_name(&rds_hostname(&instance)) {
-                self.instances.lock().await.remove(&key);
-                let _ = tokio::fs::remove_dir_all(&directory).await;
-                return Err(Error::internal("Unable to register RDS private DNS"));
-            }
-            self.network_leases.lock().await.insert(key.clone(), lease);
-        }
         let network_leases = self.network_leases.clone();
         let state = self.instances.clone();
-        let response = format!("<DBInstance>{}</DBInstance>", instance_xml(&instance));
-        let password = password.to_owned();
+        let managed_secrets = self.managed_secrets.clone();
+        let request = req.clone();
+        let (respond, response) = oneshot::channel();
         self.spawn_job(async move {
-            let result = provision(&runtime, &directory, &instance, &password).await;
-            let mut completed = instance;
-            match result {
-                Ok(()) => {
-                    let published = if let Some(vpc) = &completed.vpc {
-                        let backend = SocketAddr::from(([127, 0, 0, 1], completed.port));
-                        network_leases
-                            .lock()
-                            .await
-                            .get(&key)
-                            .is_some_and(|lease| lease.set_endpoint(vpc.client_port, backend))
-                    } else {
-                        true
-                    };
-                    if !published {
-                        let _ = stop_instance(&runtime, &directory).await;
-                        completed.status = "failed".to_owned();
-                        completed.error = Some("Unable to publish private RDS endpoint".to_owned());
-                        let _ = persist(&directory, &completed).await;
-                    } else {
-                        completed.status = "available".to_owned();
-                        if let Err(reason) = persist(&directory, &completed).await {
-                            let _ = stop_instance(&runtime, &directory).await;
-                            completed.status = "failed".to_owned();
-                            completed.error =
-                                Some(format!("Unable to persist instance metadata: {reason}"));
-                            let _ = persist(&directory, &completed).await;
+            let mut instance = instance;
+            {
+                let mut state = state.lock().await;
+                if state.contains_key(&key) {
+                    let _ = respond.send(Err(Error::new(
+                        "DBInstanceAlreadyExists",
+                        "DB instance already exists",
+                        400,
+                    )));
+                    return;
+                }
+                state.insert(key.clone(), instance.clone());
+            }
+            let prepared = async {
+                tokio::fs::create_dir_all(&directory)
+                    .await
+                    .map_err(|error| Error::internal(error.to_string()))?;
+                persist(&directory, &instance)
+                    .await
+                    .map_err(Error::internal)?;
+                if let Some(lease) = lease {
+                    if !lease.set_dns_name(&rds_hostname(&instance)) {
+                        return Err(Error::internal("Unable to register RDS private DNS"));
+                    }
+                    network_leases.lock().await.insert(key.clone(), lease);
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = prepared {
+                let _ = tokio::fs::remove_dir_all(&directory).await;
+                state.lock().await.remove(&key);
+                let _ = respond.send(Err(error));
+                return;
+            }
+            let password = match password {
+                MasterPasswordInput::Provided(password) => password,
+                MasterPasswordInput::Managed(secrets) => {
+                    let ownership = instance
+                        .master_user_secret
+                        .as_mut()
+                        .expect("managed secret intent");
+                    match secrets
+                        .create(
+                            &request,
+                            &instance.dbi_resource_id,
+                            &ownership.ownership_token,
+                            &instance.username,
+                        )
+                        .await
+                    {
+                        Ok(secret) => {
+                            ownership.state =
+                                ManagedPasswordState::Provisioning(Some(MasterUserSecret {
+                                    arn: secret.arn,
+                                    kms_key_id: secret.kms_key_id,
+                                }));
+                            state.lock().await.insert(key.clone(), instance.clone());
+                            secret.password
+                        }
+                        Err(error) => {
+                            network_leases.lock().await.remove(&key);
+                            let cleanup = remove_managed_password(secrets.as_ref(), &mut instance)
+                                .await
+                                .is_ok();
+                            if cleanup && tokio::fs::remove_dir_all(&directory).await.is_ok() {
+                                state.lock().await.remove(&key);
+                            } else {
+                                instance.status = "failed".to_owned();
+                                let _ = persist(&directory, &instance).await;
+                                state.lock().await.insert(key, instance);
+                            }
+                            let _ = respond.send(Err(Error::managed_secret(error)));
+                            return;
                         }
                     }
                 }
+            };
+            let _ = respond.send(Ok(format!(
+                "<DBInstance>{}</DBInstance>",
+                instance_xml(&instance)
+            )));
+            drop(request);
+            let result = async {
+                provision(&runtime, &directory, &instance, &password).await?;
+                if let Some(vpc) = &instance.vpc {
+                    let backend = SocketAddr::from(([127, 0, 0, 1], instance.port));
+                    let published = network_leases
+                        .lock()
+                        .await
+                        .get(&key)
+                        .is_some_and(|lease| lease.set_endpoint(vpc.client_port, backend));
+                    if !published {
+                        return Err("Unable to publish private RDS endpoint".to_owned());
+                    }
+                }
+                let mut ready = instance.clone();
+                ready.status = "available".to_owned();
+                if let Some(managed) = &mut ready.master_user_secret {
+                    if let ManagedPasswordState::Provisioning(Some(secret)) = &managed.state {
+                        managed.state = ManagedPasswordState::Active(secret.clone());
+                    }
+                }
+                persist(&directory, &ready)
+                    .await
+                    .map_err(|reason| format!("Unable to persist instance metadata: {reason}"))?;
+                Ok(ready)
+            }
+            .await;
+            drop(password);
+            let completed = match result {
+                Ok(ready) => ready,
                 Err(reason) => {
                     let _ = stop_instance(&runtime, &directory).await;
-                    completed.status = "failed".to_owned();
-                    completed.error = Some(reason);
-                    let _ = persist(&directory, &completed).await;
+                    network_leases.lock().await.remove(&key);
+                    if let Some(secrets) = managed_secrets {
+                        let _ = remove_managed_password(secrets.as_ref(), &mut instance).await;
+                    }
+                    instance.status = "failed".to_owned();
+                    instance.error = Some(reason);
+                    let _ = persist(&directory, &instance).await;
+                    instance
                 }
-            }
-            if completed.status == "failed" {
-                network_leases.lock().await.remove(&key);
-            }
+            };
             state.lock().await.insert(key, completed);
-        })
-        .await;
-        Ok(response)
+        });
+        response.await.map_err(|_| {
+            Error::internal("DB instance provisioning stopped before accepting the request")
+        })?
     }
 
     async fn create_replica(&self, req: &ServiceRequest, input: &Input) -> Result<String, Error> {
@@ -1332,6 +1550,11 @@ impl RdsHandler {
                 "InvalidDBInstanceState",
                 "Source must be an available writer",
                 400,
+            ));
+        }
+        if preparing_source.master_user_secret.is_some() {
+            return Err(Error::unsupported(
+                "Read replica of an instance with a managed master password",
             ));
         }
         let requested =
@@ -1410,8 +1633,7 @@ impl RdsHandler {
                 }
             }
             state.lock().await.insert(key, completed);
-        })
-        .await;
+        });
         Ok(response)
     }
 
@@ -1598,7 +1820,8 @@ impl RdsHandler {
         if input.get("SkipFinalSnapshot") != Some("true") {
             return Err(Error::invalid("SkipFinalSnapshot=true is required"));
         }
-        let instance = {
+        let runtime = self.resolve_runtime().await;
+        let (instance, runtime) = {
             let mut state = self.instances.lock().await;
             if state.values().any(|replica| {
                 replica.account == req.account_id
@@ -1615,6 +1838,13 @@ impl RdsHandler {
             let current = state
                 .get_mut(&key)
                 .ok_or_else(|| Error::new("DBInstanceNotFound", "DB instance not found", 404))?;
+            if current.master_user_secret.is_some() {
+                self.authorize_managed_password_operation(
+                    req,
+                    id,
+                    ManagedPasswordOperation::Delete,
+                )?;
+            }
             if current.status != "available" && current.status != "failed" {
                 return Err(Error::new(
                     "InvalidDBInstanceState",
@@ -1622,32 +1852,18 @@ impl RdsHandler {
                     400,
                 ));
             }
+            let runtime = runtime.map_err(Error::runtime_unavailable)?;
             let original = current.clone();
             current.status = "deleting".to_owned();
-            original
-        };
-        let runtime = match self.resolve_runtime().await {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                self.instances.lock().await.insert(key.clone(), instance);
-                return Err(Error::runtime_unavailable(error));
-            }
+            (original, runtime)
         };
         let directory = self.directory(&instance);
-        let data = directory.join("data");
-        if let Err(reason) = stop_instance(&runtime, &directory).await {
-            self.instances.lock().await.insert(key.clone(), instance);
-            return Err(Error::internal(format!(
-                "Unable to stop PostgreSQL safely: {reason}"
-            )));
-        }
-        if let Err(reason) = runtime.quiesce(&directory).await {
-            self.instances.lock().await.insert(key.clone(), instance);
-            return Err(Error::internal(format!(
-                "RDS tool cleanup is not confirmed; data retained: {reason}"
-            )));
-        }
         if let Some(cluster_id) = &instance.cluster_id {
+            if let Err(error) = stop_for_delete(&runtime, &directory).await {
+                self.instances.lock().await.insert(key, instance);
+                return Err(error);
+            }
+            let data = directory.join("data");
             let result: Result<(), String> = async {
                 let cluster_key = (
                     instance.account.clone(),
@@ -1706,23 +1922,68 @@ impl RdsHandler {
                 })
             ));
         }
-        if let Err(error) = tokio::fs::remove_dir_all(&directory).await {
-            let mut failed = instance.clone();
-            failed.status = "failed".to_owned();
-            failed.error = Some(format!("Unable to remove DB instance directory: {error}"));
-            self.instances.lock().await.insert(key.clone(), failed);
-            return Err(Error::internal(error.to_string()));
-        }
-        self.instances.lock().await.remove(&key);
-        self.network_leases.lock().await.remove(&key);
-        let _ = cleanup_socket_dir(&instance).await;
-        Ok(format!(
-            "<DBInstance>{}</DBInstance>",
-            instance_xml(&Instance {
-                status: "deleting".to_owned(),
-                ..instance
-            })
-        ))
+        let instances = self.instances.clone();
+        let network_leases = self.network_leases.clone();
+        let managed_secrets = self.managed_secrets.clone();
+        let (respond, response) = oneshot::channel();
+        self.spawn_job(async move {
+            let result = async {
+                let mut instance = instance;
+                if let Err(error) = stop_for_delete(&runtime, &directory).await {
+                    instances.lock().await.insert(key, instance);
+                    return Err(error);
+                }
+                if let Some(managed) = &instance.master_user_secret {
+                    let mut deleting = instance.clone();
+                    deleting.status = "deleting".to_owned();
+                    if let Err(error) = persist(&directory, &deleting).await {
+                        instances.lock().await.insert(key, instance);
+                        return Err(Error::internal(error));
+                    }
+                    let result = match &managed_secrets {
+                        Some(secrets) => {
+                            secrets
+                                .delete(
+                                    &instance.account,
+                                    &instance.region,
+                                    &instance.dbi_resource_id,
+                                    &managed.ownership_token,
+                                )
+                                .await
+                        }
+                        None => Err(RdsManagedSecretError::Internal),
+                    };
+                    if let Err(error) = result {
+                        instance.status = "failed".to_owned();
+                        let _ = persist(&directory, &instance).await;
+                        instances.lock().await.insert(key, instance);
+                        return Err(Error::managed_secret(error));
+                    }
+                }
+                if let Err(error) = tokio::fs::remove_dir_all(&directory).await {
+                    let mut failed = instance.clone();
+                    failed.status = "failed".to_owned();
+                    failed.error = Some(format!("Unable to remove DB instance directory: {error}"));
+                    instances.lock().await.insert(key.clone(), failed);
+                    return Err(Error::internal(error.to_string()));
+                }
+                instances.lock().await.remove(&key);
+                network_leases.lock().await.remove(&key);
+                let _ = cleanup_socket_dir(&instance).await;
+                Ok(format!(
+                    "<DBInstance>{}</DBInstance>",
+                    instance_xml(&Instance {
+                        status: "deleting".to_owned(),
+                        ..instance
+                    })
+                ))
+            }
+            .await;
+            let _ = respond.send(result);
+        });
+        response
+            .await
+            .map_err(|_| Error::internal("DB instance deletion was interrupted"))?
     }
 
     async fn create_snapshot(&self, req: &ServiceRequest, input: &Input) -> Result<String, Error> {
@@ -1835,8 +2096,7 @@ impl RdsHandler {
             .to_owned();
             let _ = persist(&source_dir, &source_status).await;
             instances.lock().await.insert(source_key, source_status);
-        })
-        .await;
+        });
         Ok(response)
     }
 
@@ -1916,6 +2176,7 @@ impl RdsHandler {
     }
 
     async fn restore_snapshot(&self, req: &ServiceRequest, input: &Input) -> Result<String, Error> {
+        reject_managed_password_options(input)?;
         let id = input.required("DBInstanceIdentifier")?;
         validate_id(id)?;
         let snapshot_id = input.required("DBSnapshotIdentifier")?;
@@ -1980,6 +2241,7 @@ impl RdsHandler {
         instance.port = free_port().await.map_err(Error::internal)?;
         instance.status = "restoring".to_owned();
         instance.error = None;
+        instance.master_user_secret = None;
         {
             let mut instances = self.instances.lock().await;
             if instances.contains_key(&key) {
@@ -2061,12 +2323,15 @@ impl RdsHandler {
             if let Some(current) = snapshots.lock().await.get_mut(&snapshot_key) {
                 current.status = "available".to_owned();
             }
-        })
-        .await;
+        });
         Ok(response)
     }
 
     async fn modify(&self, req: &ServiceRequest, input: &Input) -> Result<String, Error> {
+        if input.get("ManageMasterUserPassword").is_some() {
+            return Err(Error::unsupported("ManageMasterUserPassword"));
+        }
+        reject_managed_password_options(input)?;
         let id = input.required("DBInstanceIdentifier")?;
         let key = (req.account_id.clone(), req.region.clone(), id.to_owned());
         let original = self
@@ -2158,7 +2423,7 @@ impl RdsHandler {
     }
 
     pub async fn shutdown(&self) {
-        let jobs = std::mem::take(&mut *self.jobs.lock().await);
+        let jobs = std::mem::take(&mut *self.jobs.lock().expect("RDS jobs lock"));
         for job in &jobs {
             job.abort();
         }
@@ -2322,16 +2587,20 @@ impl NativeHandler for RdsHandler {
 }
 
 pub fn register(
-    registry: &ServiceRegistry,
+    registry: &Arc<ServiceRegistry>,
     config: crate::ResolvedRdsConfig,
     runtime_packs: PathBuf,
+    managed_secrets: Arc<dyn RdsManagedSecrets>,
 ) -> Result<Arc<RdsHandler>, locallycloud_state::StateError> {
-    let handler = Arc::new(RdsHandler::with_runtime_configuration(
+    let mut handler = RdsHandler::with_runtime_configuration(
         config.data_dir,
         config.pg_bin_dir,
         runtime_packs,
         config.runtime,
-    )?);
+    )?;
+    handler.managed_secrets = Some(managed_secrets);
+    handler.registry = Arc::downgrade(registry);
+    let handler = Arc::new(handler);
     let mut metadata = ServiceMetadata::new(AwsProtocol::Query, None);
     metadata.known_actions = [
         "CreateDBCluster",
@@ -2783,6 +3052,17 @@ async fn remove_stopped_data(runtime: &DatabaseRuntime, directory: &Path) -> Res
     }
 }
 
+async fn stop_for_delete(runtime: &DatabaseRuntime, directory: &Path) -> Result<(), Error> {
+    stop_instance(runtime, directory)
+        .await
+        .map_err(|reason| Error::internal(format!("Unable to stop PostgreSQL safely: {reason}")))?;
+    runtime.quiesce(directory).await.map_err(|reason| {
+        Error::internal(format!(
+            "RDS tool cleanup is not confirmed; data retained: {reason}"
+        ))
+    })
+}
+
 async fn sql_command(
     runtime: &DatabaseRuntime,
     instance: &Instance,
@@ -2860,6 +3140,24 @@ async fn persist(directory: &Path, instance: &Instance) -> Result<(), String> {
     tokio::fs::rename(temp, directory.join("meta.json"))
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn remove_managed_password(
+    secrets: &dyn RdsManagedSecrets,
+    instance: &mut Instance,
+) -> Result<(), RdsManagedSecretError> {
+    if let Some(managed) = &instance.master_user_secret {
+        secrets
+            .delete(
+                &instance.account,
+                &instance.region,
+                &instance.dbi_resource_id,
+                &managed.ownership_token,
+            )
+            .await?;
+        instance.master_user_secret = None;
+    }
+    Ok(())
 }
 
 async fn free_port() -> Result<u16, String> {
@@ -3135,10 +3433,12 @@ fn instance_xml(instance: &Instance) -> String {
         instance.auto_minor_version_upgrade
     ));
     xml.push_str(&format!(
-        "<DBInstanceArn>arn:aws:rds:{}:{}:db:{}</DBInstanceArn>",
-        escape(&instance.region),
-        escape(&instance.account),
-        escape(&instance.id)
+        "<DBInstanceArn>{}</DBInstanceArn>",
+        escape(&instance_arn(
+            &instance.region,
+            &instance.account,
+            &instance.id
+        ))
     ));
     if let Some(source) = &instance.replica_source {
         xml.push_str(&format!(
@@ -3146,7 +3446,27 @@ fn instance_xml(instance: &Instance) -> String {
             escape(source)
         ));
     }
+    if let Some(managed) = &instance.master_user_secret {
+        let (status, secret) = match &managed.state {
+            ManagedPasswordState::Provisioning(secret) => ("creating", secret.as_ref()),
+            ManagedPasswordState::Active(secret) => ("active", Some(secret)),
+        };
+        xml.push_str(&format!(
+            "<MasterUserSecret><SecretStatus>{status}</SecretStatus>"
+        ));
+        if let Some(secret) = secret {
+            xml.push_str(&format!("<SecretArn>{}</SecretArn>", escape(&secret.arn)));
+            if let Some(key_id) = &secret.kms_key_id {
+                xml.push_str(&format!("<KmsKeyId>{}</KmsKeyId>", escape(key_id)));
+            }
+        }
+        xml.push_str("</MasterUserSecret>");
+    }
     xml
+}
+
+fn instance_arn(region: &str, account: &str, id: &str) -> String {
+    format!("arn:aws:rds:{region}:{account}:db:{id}")
 }
 
 fn escape(value: &str) -> String {
@@ -3256,6 +3576,20 @@ impl Input {
     }
 }
 
+fn reject_managed_password_options(input: &Input) -> Result<(), Error> {
+    for field in ["ManageMasterUserPassword", "RotateMasterUserPassword"] {
+        if let Some(value) = input.get(field) {
+            if value != "false" {
+                return Err(Error::unsupported(field));
+            }
+        }
+    }
+    if input.get("MasterUserSecretKmsKeyId").is_some() {
+        return Err(Error::unsupported("MasterUserSecretKmsKeyId"));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct Error {
     code: &'static str,
@@ -3263,6 +3597,32 @@ struct Error {
     status: u16,
 }
 impl Error {
+    fn unsupported(field: &str) -> Self {
+        Self::new(
+            "UnsupportedOperation",
+            format!("{field} is unsupported"),
+            400,
+        )
+    }
+
+    fn managed_secret(error: RdsManagedSecretError) -> Self {
+        match error {
+            RdsManagedSecretError::AccessDenied => Self::new(
+                "AccessDenied",
+                "Access to create the RDS managed secret was denied",
+                403,
+            ),
+            RdsManagedSecretError::KmsKeyNotAccessible => Self::new(
+                "KMSKeyNotAccessibleFault",
+                "Cannot access the Secrets Manager KMS key",
+                400,
+            ),
+            RdsManagedSecretError::Internal => {
+                Self::internal("Could not manage the RDS master user secret")
+            }
+        }
+    }
+
     fn new(code: &'static str, message: impl Into<String>, status: u16) -> Self {
         Self {
             code,
@@ -3506,6 +3866,7 @@ mod process_status_tests {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
+            master_user_secret: None,
         };
         let key = (
             instance.account.clone(),
@@ -3582,12 +3943,10 @@ mod ownership_tests {
             .unwrap()
             .unwrap();
         let (release, wait) = tokio::sync::oneshot::channel::<()>();
-        owner
-            .spawn_job(async move {
-                wait.await.unwrap();
-            })
-            .await;
-        let job = owner.jobs.lock().await.pop().unwrap();
+        owner.spawn_job(async move {
+            wait.await.unwrap();
+        });
+        let job = owner.jobs.lock().unwrap().pop().unwrap();
         drop(owner);
         let opening = root.clone();
         assert!(
@@ -3630,6 +3989,7 @@ mod ownership_tests {
                 socket_token: new_socket_token(),
                 dbi_resource_id: new_dbi_resource_id(),
                 auto_minor_version_upgrade: true,
+                master_user_secret: None,
             },
             status: "creating".into(),
             error: None,
@@ -4071,6 +4431,7 @@ mod vpc_tests {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
+            master_user_secret: None,
         };
         let socket = prepare_socket_dir(&instance).await.unwrap();
         assert!(socket.as_os_str().len() < 80);
@@ -4232,6 +4593,7 @@ mod inventory_tests {
                 socket_token: new_socket_token(),
                 dbi_resource_id: new_dbi_resource_id(),
                 auto_minor_version_upgrade: true,
+                master_user_secret: None,
             },
             status: "failed".into(),
             error: Some("backup interrupted".into()),
@@ -4312,7 +4674,7 @@ mod inventory_tests {
 }
 
 #[cfg(test)]
-mod auto_minor_version_upgrade_tests {
+mod instance_configuration_tests {
     use super::*;
     use axum::body::to_bytes;
 
@@ -4335,6 +4697,7 @@ mod auto_minor_version_upgrade_tests {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
+            master_user_secret: None,
         }
     }
 
@@ -4349,6 +4712,85 @@ mod auto_minor_version_upgrade_tests {
         assert!(restored.auto_minor_version_upgrade);
         assert!(instance_xml(&restored)
             .contains("<AutoMinorVersionUpgrade>true</AutoMinorVersionUpgrade>"));
+    }
+
+    #[derive(Default)]
+    struct ManagedSecretDeletes(Mutex<Vec<(String, String, String, String)>>);
+
+    #[async_trait]
+    impl RdsManagedSecrets for ManagedSecretDeletes {
+        async fn create(
+            &self,
+            _: &ServiceRequest,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<
+            locallycloud_core::integration::secretsmanager::RdsCreatedSecret,
+            RdsManagedSecretError,
+        > {
+            panic!("recovery must never create a credential");
+        }
+
+        async fn delete(
+            &self,
+            account: &str,
+            region: &str,
+            dbi_resource_id: &str,
+            ownership_token: &str,
+        ) -> Result<(), RdsManagedSecretError> {
+            self.0.lock().await.push((
+                account.to_owned(),
+                region.to_owned(),
+                dbi_resource_id.to_owned(),
+                ownership_token.to_owned(),
+            ));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_cleans_only_interrupted_managed_secret_intents() {
+        let root = std::env::temp_dir().join(format!("rds-managed-{}", uuid::Uuid::new_v4()));
+        let handler = RdsHandler::new(root.clone()).unwrap();
+        let mut interrupted = instance();
+        interrupted.status = "creating".into();
+        interrupted.master_user_secret = Some(ManagedPassword {
+            ownership_token: "interrupted".into(),
+            state: ManagedPasswordState::Provisioning(None),
+        });
+        let mut active = instance();
+        active.id = "active".into();
+        active.master_user_secret = Some(ManagedPassword {
+            ownership_token: "active".into(),
+            state: ManagedPasswordState::Active(MasterUserSecret {
+                arn: "active-secret".into(),
+                kms_key_id: None,
+            }),
+        });
+        for record in [&interrupted, &active] {
+            let directory = handler.directory(record);
+            tokio::fs::create_dir_all(&directory).await.unwrap();
+            persist(&directory, record).await.unwrap();
+        }
+        drop(handler);
+
+        let secrets = Arc::new(ManagedSecretDeletes::default());
+        let mut handler = RdsHandler::new(root.clone()).unwrap();
+        handler.managed_secrets = Some(secrets.clone());
+        handler.recover_managed_passwords().await.unwrap();
+        handler.recover_managed_passwords().await.unwrap();
+        assert_eq!(
+            *secrets.0.lock().await,
+            [(
+                interrupted.account,
+                interrupted.region,
+                interrupted.dbi_resource_id,
+                "interrupted".into()
+            )]
+        );
+        drop(handler);
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]

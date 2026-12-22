@@ -9,6 +9,7 @@ pub(crate) enum SecretsError {
     PasswordCharacterTypeExcluded,
     PasswordCharactersExcluded,
     InvalidRequest,
+    ServiceManaged,
     InvalidNextToken,
     InvalidSortBy(String),
     InvalidSortOrder(String),
@@ -101,6 +102,11 @@ impl From<SecretsError> for AwsError {
             SecretsError::InvalidRequest => (
                 "InvalidRequestException",
                 "The request is not valid for the current secret state",
+                400,
+            ),
+            SecretsError::ServiceManaged => (
+                "InvalidRequestException",
+                "The secret is managed by another service, and you must use that service to update it",
                 400,
             ),
             SecretsError::InvalidNextToken => (

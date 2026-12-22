@@ -28,6 +28,7 @@ impl SecretsManagerHandler {
                 let scope = &scope_owned;
                 let version_id = version;
                 let record = active_record_mut(guard)?;
+                record.require_customer_managed()?;
                 let configured_lambda = record
                     .rotation
                     .as_ref()
@@ -90,6 +91,7 @@ impl SecretsManagerHandler {
                 .update(scope.clone(), slot.clone(), move |guard| {
                     let version_id = version;
                     let record = active_record_mut(guard)?;
+                    record.require_customer_managed()?;
                     let rotation = record
                         .rotation
                         .as_mut()
@@ -137,6 +139,7 @@ impl SecretsManagerHandler {
                 .update(scope.clone(), slot.clone(), move |guard| {
                     let version_id = version;
                     let record = active_record_mut(guard)?;
+                    record.require_customer_managed()?;
                     let state_matches = record.rotation.as_ref().is_some_and(|rotation| {
                         rotation.enabled
                             && rotation.occurrence.as_ref().is_some_and(|occurrence| {
@@ -225,6 +228,7 @@ impl SecretsManagerHandler {
         self.store
             .update(scope.clone(), slot, move |guard| {
                 let record = active_record_mut(guard)?;
+                record.require_customer_managed()?;
                 let rotation = record
                     .rotation
                     .as_mut()

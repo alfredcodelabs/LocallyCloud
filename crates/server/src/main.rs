@@ -927,14 +927,15 @@ async fn main() {
         tracing::error!(%error, "failed to register SSM");
         std::process::exit(4);
     }
-    if let Err(error) = locallycloud_secretsmanager::register_with_state_and_config(
+    let managed_secrets = locallycloud_secretsmanager::register_with_state_and_config(
         &registry,
         state.clone(),
         startup.secretsmanager,
-    ) {
+    )
+    .unwrap_or_else(|error| {
         tracing::error!(%error, "failed to register Secrets Manager");
         std::process::exit(4);
-    }
+    });
     {
         let registry = registry.clone();
         let state = state.clone();
@@ -1207,7 +1208,7 @@ async fn main() {
     let rds_config = startup.rds;
     let rds_data_dir = rds_config.data_dir.clone();
     let rds = match tokio::task::spawn_blocking(move || {
-        locallycloud_rds::register(&rds_registry, rds_config, rds_packs)
+        locallycloud_rds::register(&rds_registry, rds_config, rds_packs, managed_secrets)
     })
     .await
     {
@@ -1229,6 +1230,9 @@ async fn main() {
     if let Err(error) = rds.recover_runtime().await {
         tracing::error!(%error,"RDS runtime recovery failed; data retained");
         std::process::exit(4);
+    }
+    if let Err(error) = rds.recover_managed_passwords().await {
+        tracing::warn!(service = "rds", operation = "startup", %error, "RDS managed secret recovery incomplete");
     }
     rds.attach_ec2(ec2.clone()).await;
     let cluster_resolver = {

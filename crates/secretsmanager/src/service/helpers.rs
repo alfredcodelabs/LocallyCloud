@@ -356,6 +356,9 @@ pub(super) fn describe_value(record: &SecretRecord) -> Value {
     let object = response
         .as_object_mut()
         .expect("Secrets Manager describe response is an object");
+    if let Some(owner) = &record.owner {
+        object.insert("OwningService".to_owned(), owner.service().into());
+    }
     if let Some(description) = &record.description {
         object.insert("Description".to_owned(), description.clone().into());
     }

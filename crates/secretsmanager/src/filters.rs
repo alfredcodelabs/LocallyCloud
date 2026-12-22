@@ -122,9 +122,11 @@ impl Filters {
                         .tags
                         .values()
                         .any(|value| value.starts_with(&pattern.text)),
-                    // Native records have no replication or owning-service metadata.
-                    // The current Region is not a substitute for PrimaryRegion.
-                    FilterKey::PrimaryRegion | FilterKey::OwningService => false,
+                    FilterKey::OwningService => record
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.service().starts_with(&pattern.text)),
+                    FilterKey::PrimaryRegion => false,
                     FilterKey::All => std::iter::once(record.name.as_str())
                         .chain(record.description.as_deref())
                         .chain(record.tags.keys().map(String::as_str))

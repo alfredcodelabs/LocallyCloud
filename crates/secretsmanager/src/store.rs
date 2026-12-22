@@ -145,7 +145,7 @@ impl SecretStore {
             .ok_or(SecretsError::Internal)
     }
 
-    async fn update_if<T: Send + 'static>(
+    pub(crate) async fn update_if<T: Send + 'static>(
         self: &Arc<Self>,
         scope: Scope,
         slot: Arc<Mutex<Option<SecretRecord>>>,
@@ -538,6 +538,9 @@ impl SecretStore {
             );
             if let Some(date) = record.last_accessed_date {
                 value.insert("LastAccessedDate".to_owned(), date.into());
+            }
+            if let Some(owner) = &record.owner {
+                value.insert("OwningService".to_owned(), owner.service().into());
             }
             if let Some(description) = &record.description {
                 value.insert("Description".to_owned(), description.clone().into());

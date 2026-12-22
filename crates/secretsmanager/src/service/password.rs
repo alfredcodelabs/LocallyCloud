@@ -50,6 +50,22 @@ struct Output<'a> {
 }
 
 pub(super) fn generate(options: Options) -> Result<Vec<u8>, SecretsError> {
+    let password = generate_value(options)?;
+    super::serialize(Output {
+        random_password: &password,
+    })
+}
+
+// RDS excludes characters it does not accept in master passwords.
+pub(super) fn generate_rds() -> Result<Zeroizing<String>, SecretsError> {
+    const RDS_EXCLUDED_CHARACTERS: &str = r#"/"@"#;
+    generate_value(Options {
+        exclude_characters: RDS_EXCLUDED_CHARACTERS.to_owned(),
+        ..Options::default()
+    })
+}
+
+fn generate_value(options: Options) -> Result<Zeroizing<String>, SecretsError> {
     if !(1..=MAX_LENGTH).contains(&options.password_length)
         || options.exclude_characters.chars().count() > MAX_EXCLUDED_CHARACTERS
     {
@@ -102,7 +118,5 @@ pub(super) fn generate(options: Options) -> Result<Vec<u8>, SecretsError> {
     }
     password.shuffle(&mut rng);
     let password = std::str::from_utf8(&password).map_err(|_| SecretsError::Internal)?;
-    super::serialize(Output {
-        random_password: password,
-    })
+    Ok(Zeroizing::new(password.to_owned()))
 }
