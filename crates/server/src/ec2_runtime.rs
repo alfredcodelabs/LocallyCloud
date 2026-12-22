@@ -15,7 +15,10 @@ use locallycloud_core::integration::ecs::{
     VerifiedContainerInstance,
 };
 use locallycloud_core::registry::ServiceRegistry;
-use locallycloud_ec2::{InstanceLaunchIdentity, InstanceRuntime, InstanceSpec};
+use locallycloud_ec2::{
+    InstanceLaunchIdentity, InstanceRuntime, InstanceSpec, LOCAL_IMAGE_HTTP_ID,
+    LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_PORT,
+};
 use tokio::net::TcpStream;
 
 #[path = "ec2_metadata.rs"]
@@ -250,11 +253,13 @@ impl InstanceRuntime for Ec2OciRuntime {
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
     ) -> Result<(), String> {
-        if spec.image_id != "ami-locallycloud-http"
-            || spec.instance_type != "t3.micro"
-            || spec.guest_port != 8080
+        if spec.image_id != LOCAL_IMAGE_HTTP_ID
+            || spec.instance_type != LOCAL_IMAGE_HTTP_INSTANCE_TYPE
+            || spec.guest_port != LOCAL_IMAGE_HTTP_PORT
         {
-            return Err("Only ami-locallycloud-http on t3.micro port 8080 is supported".into());
+            return Err(format!(
+                "Only {LOCAL_IMAGE_HTTP_ID} on {LOCAL_IMAGE_HTTP_INSTANCE_TYPE} port {LOCAL_IMAGE_HTTP_PORT} is supported"
+            ));
         }
         let configured = self.config.image_rootfs.as_ref().ok_or_else(|| {
             "Configure ec2.image_rootfs or LOCALLYCLOUD_EC2_IMAGE_ROOTFS to run EC2 instances"

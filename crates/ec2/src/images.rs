@@ -1,0 +1,214 @@
+use super::{escape, Ec2Error, Input, ServiceRequest};
+
+pub const LOCAL_IMAGE_HTTP_ID: &str = "ami-locallycloud-http";
+pub const LOCAL_IMAGE_HTTP_INSTANCE_TYPE: &str = "t3.micro";
+pub const LOCAL_IMAGE_HTTP_PORT: u16 = 8080;
+
+const ARCHITECTURE: &str = if cfg!(target_arch = "aarch64") {
+    "arm64"
+} else {
+    "x86_64"
+};
+const STATE: &str = "available";
+const IMAGE_TYPE: &str = "machine";
+const PUBLIC: &str = "false";
+const OWNER_ALIASES: &[&str] = &["self", "amazon", "aws-backup-vault", "aws-marketplace"];
+const INCLUDE_DEPRECATED: &str = "IncludeDeprecated";
+const INCLUDE_DISABLED: &str = "IncludeDisabled";
+
+pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String, Ec2Error> {
+    let attrs = [
+        ("image-id", LOCAL_IMAGE_HTTP_ID),
+        ("name", LOCAL_IMAGE_HTTP_ID),
+        ("architecture", ARCHITECTURE),
+        ("state", STATE),
+        ("image-type", IMAGE_TYPE),
+        ("is-public", PUBLIC),
+        ("owner-id", request.account_id.as_str()),
+    ];
+    let filters = attrs.map(|(key, _)| key);
+    input.validate_describe(
+        &["ImageId", "Owner"],
+        &filters,
+        &[
+            INCLUDE_DEPRECATED,
+            INCLUDE_DISABLED,
+            "MaxResults",
+            "NextToken",
+        ],
+    )?;
+
+    for flag in [INCLUDE_DEPRECATED, INCLUDE_DISABLED] {
+        if !matches!(input.one(flag)?, None | Some("true" | "false")) {
+            return Err(Ec2Error::new(
+                "InvalidParameterValue",
+                format!("{flag} must be true or false"),
+            ));
+        }
+    }
+    if input
+        .one("MaxResults")?
+        .is_some_and(|value| !value.parse::<i32>().is_ok_and(|limit| limit > 0))
+    {
+        return Err(Ec2Error::new(
+            "InvalidParameterValue",
+            "MaxResults must be positive",
+        ));
+    }
+    // The singleton catalog fits on a single page for any valid page size.
+    if input.one("NextToken")?.is_some() {
+        return Err(Ec2Error::new(
+            "InvalidNextToken",
+            "Invalid pagination token",
+        ));
+    }
+
+    let owners = input.indexed("Owner")?;
+    if owners.iter().any(|owner| {
+        !OWNER_ALIASES.contains(&owner.as_str())
+            && !(owner.len() == 12 && owner.bytes().all(|byte| byte.is_ascii_digit()))
+    }) {
+        return Err(Ec2Error::new(
+            "InvalidUserID.Malformed",
+            "Invalid image owner",
+        ));
+    }
+    for id in input.indexed("ImageId")? {
+        if id == LOCAL_IMAGE_HTTP_ID {
+            continue;
+        }
+        let well_formed = id.strip_prefix("ami-").is_some_and(|suffix| {
+            matches!(suffix.len(), 8 | 17) && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        let code = if well_formed {
+            "InvalidAMIID.NotFound"
+        } else {
+            "InvalidAMIID.Malformed"
+        };
+        return Err(Ec2Error::new(code, format!("Invalid AMI ID: {id}")));
+    }
+
+    let owner_matches = owners.is_empty()
+        || owners
+            .iter()
+            .any(|owner| owner == "self" || owner == &request.account_id);
+    let filters_match = input.filters()?.into_iter().all(|(name, values)| {
+        attrs.iter().any(|(key, value)| {
+            *key == name && values.iter().any(|pattern| filter_matches(pattern, value))
+        })
+    });
+    if !(owner_matches && filters_match) {
+        return Ok("<imagesSet/>".into());
+    }
+    Ok(format!(
+        "<imagesSet><item><imageId>{LOCAL_IMAGE_HTTP_ID}</imageId><name>{LOCAL_IMAGE_HTTP_ID}</name>\
+         <imageState>{STATE}</imageState><imageOwnerId>{}</imageOwnerId><isPublic>{PUBLIC}</isPublic>\
+         <architecture>{ARCHITECTURE}</architecture><imageType>{IMAGE_TYPE}</imageType></item></imagesSet>",
+        escape(&request.account_id),
+    ))
+}
+
+// EC2 filters support case-sensitive wildcards and escaping.
+fn filter_matches(pattern: &str, value: &str) -> bool {
+    let mut pattern = pattern.as_bytes();
+    let mut value = value.as_bytes();
+    let mut wildcard = None;
+    loop {
+        match (pattern, value) {
+            ([], []) => return true,
+            ([b'*', rest @ ..], _) => {
+                pattern = rest;
+                wildcard = Some((rest, value));
+            }
+            ([b'?', rest @ ..], [_, tail @ ..]) => {
+                pattern = rest;
+                value = tail;
+            }
+            ([b'\\', literal, rest @ ..], [first, tail @ ..]) if literal == first => {
+                pattern = rest;
+                value = tail;
+            }
+            ([literal, rest @ ..], [first, tail @ ..]) if *literal != b'\\' && literal == first => {
+                pattern = rest;
+                value = tail;
+            }
+            _ => {
+                let Some((suffix, [_, tail @ ..])) = wildcard else {
+                    return false;
+                };
+                pattern = suffix;
+                value = tail;
+                wildcard = Some((suffix, tail));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{tests::call, Ec2Handler};
+
+    const ACCOUNT: &str = "111111111111";
+    const REGION: &str = "us-east-1";
+
+    // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html
+    #[tokio::test]
+    async fn describes_local_image_by_id_owner_and_filters() {
+        let handler = Ec2Handler::default();
+        let query = format!(
+            "Action=DescribeImages&ImageId.1={LOCAL_IMAGE_HTTP_ID}&Owner.1=self&\
+             Filter.1.Name=name&Filter.1.Value.1=ami-locallycloud-h%3Ftp&\
+             Filter.2.Name=architecture&Filter.2.Value.1=other&Filter.2.Value.2={ARCHITECTURE}"
+        );
+        let (status, body) = call(&handler, ACCOUNT, REGION, &query).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(&format!("<imageId>{LOCAL_IMAGE_HTTP_ID}</imageId>")));
+        assert!(body.contains(&format!("<architecture>{ARCHITECTURE}</architecture>")));
+        assert!(body.contains(&format!("<imageOwnerId>{ACCOUNT}</imageOwnerId>")));
+
+        for scope in [
+            "Owner.1=amazon",
+            "Owner.1=222222222222",
+            "Filter.1.Name=name&Filter.1.Value.1=AMI-*",
+            "Filter.1.Name=name&Filter.1.Value.1=ami-locallycloud-%5C*",
+        ] {
+            let (status, body) = call(
+                &handler,
+                ACCOUNT,
+                REGION,
+                &format!("Action=DescribeImages&{scope}"),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains("<imagesSet/>"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_ids_and_invalid_queries() {
+        let handler = Ec2Handler::default();
+        for (query, code) in [
+            ("ImageId.1=ami-0123456789abcdef0", "InvalidAMIID.NotFound"),
+            ("ImageId.1=not-an-ami", "InvalidAMIID.Malformed"),
+            ("Owner.1=invalid", "InvalidUserID.Malformed"),
+            (
+                "Filter.1.Name=tag%3Atest&Filter.1.Value.1=value",
+                "UnsupportedOperation",
+            ),
+            ("NextToken=stale", "InvalidNextToken"),
+            ("MaxResults=0", "InvalidParameterValue"),
+            ("DryRun=true", "DryRunOperation"),
+        ] {
+            let (status, body) = call(
+                &handler,
+                ACCOUNT,
+                REGION,
+                &format!("Action=DescribeImages&{query}"),
+            )
+            .await;
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains(&format!("<Code>{code}</Code>")), "{body}");
+        }
+    }
+}

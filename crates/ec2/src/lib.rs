@@ -17,6 +17,8 @@ use uuid::Uuid;
 const XMLNS: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
 
 mod dhcp;
+mod images;
+pub use images::{LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_PORT};
 #[cfg(test)]
 mod durability_tests;
 #[cfg(test)]
@@ -2332,10 +2334,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let image = input.required("ImageId")?;
         let kind = input.required("InstanceType")?;
-        if image != "ami-locallycloud-http" || kind != "t3.micro" {
+        if image != LOCAL_IMAGE_HTTP_ID || kind != LOCAL_IMAGE_HTTP_INSTANCE_TYPE {
             return Err(Ec2Error::new(
                 "UnsupportedOperation",
-                "Only ami-locallycloud-http with t3.micro is supported",
+                format!(
+                    "Only {LOCAL_IMAGE_HTTP_ID} with {LOCAL_IMAGE_HTTP_INSTANCE_TYPE} is supported"
+                ),
             ));
         }
         if input.required("MinCount")? != "1" || input.required("MaxCount")? != "1" {
@@ -2490,7 +2494,7 @@ impl Ec2Handler {
                 subnet_id: subnet.id.clone(),
                 private_ip,
                 security_group_ids: ids.clone(),
-                guest_port: 8080,
+                guest_port: LOCAL_IMAGE_HTTP_PORT,
             };
             let eni = NetworkInterface {
                 id: input.resource_id("eni"),
@@ -3361,6 +3365,7 @@ impl NativeHandler for Ec2Handler {
             "RunInstances" => self.run_instances(&request, &input, profile).await,
             "StartInstances" => self.start_instances(&request, &input).await,
             "DescribeInstances" => self.describe_instances(&request, &input).await,
+            "DescribeImages" => images::describe(&request, &input),
             "DescribeRegions" => regions::describe(&input),
             "TerminateInstances" => self.terminate_instances(&request, &input).await,
             _ => {
@@ -3418,6 +3423,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "RunInstances",
         "StartInstances",
         "DescribeInstances",
+        "DescribeImages",
         "DescribeRegions",
         "TerminateInstances",
         "CreateVpc",
@@ -3721,10 +3727,21 @@ impl Input {
         filters: &[&str],
         additional: &[&str],
     ) -> Result<(), Ec2Error> {
+        self.validate_describe(&[id_prefix], filters, additional)
+    }
+
+    fn validate_describe(
+        &self,
+        list_prefixes: &[&str],
+        filters: &[&str],
+        additional: &[&str],
+    ) -> Result<(), Ec2Error> {
         for key in self.fields.keys() {
             if ["Action", "Version", "DryRun"].contains(&key.as_str())
                 || additional.contains(&key.as_str())
-                || indexed_key(key, id_prefix).is_some()
+                || list_prefixes
+                    .iter()
+                    .any(|prefix| indexed_key(key, prefix).is_some())
             {
                 continue;
             }
