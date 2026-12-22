@@ -165,6 +165,31 @@ impl Input {
         )
     }
 
+    pub(super) fn normalize_instance_defaults(&mut self) -> Result<(), Ec2Error> {
+        // The local OCI instance always uses its assigned CPU quota without a
+        // credit balance and has no detailed monitoring. These explicit defaults
+        // are equivalent to omission, including for existing idempotency tokens.
+        // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html
+        const SUPPORTED_DEFAULTS: &[(&str, &str)] = &[
+            ("CreditSpecification.CpuCredits", "unlimited"),
+            ("DisableApiStop", "false"),
+            ("DisableApiTermination", "false"),
+            ("EbsOptimized", "false"),
+            ("HibernationOptions.Configured", "false"),
+            ("Monitoring.Enabled", "false"),
+            ("Placement.Tenancy", "default"),
+        ];
+        for &(field, supported) in SUPPORTED_DEFAULTS {
+            if let Some(requested) = self.one(field)? {
+                if requested != supported {
+                    return Err(Ec2Error::unsupported(field));
+                }
+                self.fields.remove(field);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn instance_tags(&self) -> Result<BTreeMap<String, String>, Ec2Error> {
         let mut allowed = vec![
             "Action",
@@ -175,6 +200,7 @@ impl Input {
             "MinCount",
             "MaxCount",
             "SubnetId",
+            INSTANCE_PLACEMENT_ZONE,
             "ClientToken",
             instance_profile::PROFILE_ARN,
             instance_profile::PROFILE_NAME,

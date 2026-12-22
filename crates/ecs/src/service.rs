@@ -95,6 +95,7 @@ struct State {
 }
 
 const FARGATE: &str = "FARGATE";
+const CONTAINER_EXITED_REASON: &str = "Essential container exited";
 const EC2: &str = "EC2";
 const AWSVPC: &str = "awsvpc";
 const BRIDGE: &str = "bridge";
@@ -278,6 +279,8 @@ struct TaskRecord {
     ec2: Option<Ec2Reservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
+    #[serde(skip)]
+    runtime_completed: bool,
     cluster: String,
     definition: String,
     container: String,
@@ -296,6 +299,13 @@ struct TaskRecord {
     uses_capacity_provider: bool,
     #[serde(skip)]
     replacement_pending: bool,
+}
+
+impl TaskRecord {
+    fn retain_runtime_completion(&mut self, current: &Self) {
+        self.runtime_completed |= current.runtime_completed;
+        self.exit_code = self.exit_code.or(current.exit_code);
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
@@ -1345,6 +1355,7 @@ impl EcsHandler {
         let mut record = TaskRecord {
             ec2: reservation,
             exit_code: None,
+            runtime_completed: false,
             cluster: cluster.clone(),
             definition: definition["taskDefinitionArn"]
                 .as_str()
@@ -1509,13 +1520,29 @@ impl EcsHandler {
             match record {
                 Some(mut record) if record.cluster == cluster => {
                     if record.ec2.is_none() && record.status == "RUNNING" {
-                        // Reconciled below without holding the state lock.
-                        let task_id = arn.rsplit('/').next().unwrap_or("");
-                        let runtime = self.runtime.as_ref().ok_or(EcsError::Internal)?;
-                        if !runtime.running(task_id).await {
-                            // Readback must not mark cleanup complete; the reconciler owns teardown.
-                            record.status = "STOPPED".into();
-                            record.stopped_reason = Some("Essential container exited".into());
+                        let status = self.observe_fargate_runtime(scope, &arn, &record).await?;
+                        record = self
+                            .state
+                            .lock()
+                            .map_err(|_| EcsError::Internal)?
+                            .tasks
+                            .get(&(scope.clone(), arn.clone()))
+                            .cloned()
+                            .ok_or(EcsError::Internal)?;
+                        if record.status == "RUNNING" {
+                            match status {
+                                TaskRuntimeStatus::Running => {}
+                                TaskRuntimeStatus::CleanupPending => {
+                                    record.status = "STOPPING".into()
+                                }
+                                TaskRuntimeStatus::Stopped { exit_code } => {
+                                    record.status = "STOPPED".into();
+                                    record.exit_code = exit_code.or(record.exit_code);
+                                    record
+                                        .stopped_reason
+                                        .get_or_insert_with(|| CONTAINER_EXITED_REASON.into());
+                                }
+                            }
                         }
                     }
                     tasks.push(task_value(&arn, scope, &record));
@@ -1525,6 +1552,41 @@ impl EcsHandler {
         }
         Ok(json!({"tasks":tasks,"failures":failures}))
     }
+
+    // A terminal observation can race with StopTask or service reconciliation.
+    // Merge only runtime metadata into the current record.
+    async fn observe_fargate_runtime(
+        &self,
+        scope: &Scope,
+        arn: &str,
+        record: &TaskRecord,
+    ) -> Result<TaskRuntimeStatus, EcsError> {
+        if record.runtime_completed {
+            return Ok(TaskRuntimeStatus::Stopped {
+                exit_code: record.exit_code,
+            });
+        }
+        let (_, task_id) = arn.rsplit_once('/').ok_or(EcsError::Internal)?;
+        let runtime = self.runtime.as_ref().ok_or(EcsError::Internal)?;
+        let status = runtime.status(task_id).await;
+        if let TaskRuntimeStatus::Stopped { exit_code } = status {
+            let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            let task = state
+                .tasks
+                .get_mut(&(scope.clone(), arn.to_owned()))
+                .ok_or(EcsError::Internal)?;
+            task.runtime_completed = true;
+            task.exit_code = task.exit_code.or(exit_code);
+            // Services still need to deregister their target and finish draining.
+            if task.service_name.is_none() && task.status == "RUNNING" {
+                task.status = "STOPPED".into();
+                task.stopped_reason
+                    .get_or_insert_with(|| CONTAINER_EXITED_REASON.into());
+            }
+        }
+        Ok(status)
+    }
+
     async fn stop_task(&self, input: StopTask, scope: &Scope) -> Result<Value, EcsError> {
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
         let arn = if input.task.starts_with("arn:") {
@@ -1593,11 +1655,13 @@ impl EcsHandler {
                 record.status = "STOPPING".into();
                 record.drain_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(delay));
-                self.state
-                    .lock()
-                    .map_err(|_| EcsError::Internal)?
+                let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+                let current = state
                     .tasks
-                    .insert((scope.clone(), arn.clone()), record.clone());
+                    .get_mut(&(scope.clone(), arn.clone()))
+                    .ok_or(EcsError::Internal)?;
+                record.retain_runtime_completion(current);
+                *current = record.clone();
             }
             if record
                 .drain_until
@@ -1606,20 +1670,24 @@ impl EcsHandler {
                 return Ok(json!({"task":task_value(&arn,scope,&record)}));
             }
         }
-        if record.status != "STOPPED" {
+        if record.status != "STOPPED" && !record.runtime_completed {
             let mut stopping = record.clone();
             stopping.status = "STOPPING".into();
-            self.state
-                .lock()
-                .map_err(|_| EcsError::Internal)?
-                .tasks
-                .insert((scope.clone(), arn.clone()), stopping.clone());
+            {
+                let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+                let current = state
+                    .tasks
+                    .get_mut(&(scope.clone(), arn.clone()))
+                    .ok_or(EcsError::Internal)?;
+                stopping.retain_runtime_completion(current);
+                *current = stopping.clone();
+            }
             let task_id = arn.rsplit('/').next().unwrap_or("");
             let runtime = self.runtime.as_ref().ok_or(EcsError::Internal)?;
-            let result = if record.ec2.is_some() {
-                runtime.stop_status(task_id).await
+            let result = if stopping.runtime_completed {
+                Ok(stopping.exit_code)
             } else {
-                runtime.stop(task_id).await.map(|()| None)
+                runtime.stop_status(task_id).await
             };
             match result {
                 Ok(exit_code) => record.exit_code = record.exit_code.or(exit_code),
@@ -1634,11 +1702,13 @@ impl EcsHandler {
                             Some(format!("Cleanup pending for {task_id}: {error}"));
                         EcsError::Client(error)
                     };
-                    self.state
-                        .lock()
-                        .map_err(|_| EcsError::Internal)?
+                    let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+                    let current = state
                         .tasks
-                        .insert((scope.clone(), arn.clone()), stopping);
+                        .get_mut(&(scope.clone(), arn.clone()))
+                        .ok_or(EcsError::Internal)?;
+                    stopping.retain_runtime_completion(current);
+                    *current = stopping;
                     return Err(refusal);
                 }
             }
@@ -1665,9 +1735,12 @@ impl EcsHandler {
         }
         {
             let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
-            state
+            let current = state
                 .tasks
-                .insert((scope.clone(), arn.clone()), record.clone());
+                .get_mut(&(scope.clone(), arn.clone()))
+                .ok_or(EcsError::Internal)?;
+            record.retain_runtime_completion(current);
+            *current = record.clone();
             for service in state.services.values_mut() {
                 service.tasks.retain(|task| task != &arn);
             }
@@ -2382,7 +2455,10 @@ impl EcsHandler {
                     TaskRuntimeStatus::CleanupPending => false,
                 }
             } else {
-                runtime.running(task_id).await
+                matches!(
+                    self.observe_fargate_runtime(scope, &arn, &record).await?,
+                    TaskRuntimeStatus::Running
+                )
             };
             if !running {
                 self.stop_task(
@@ -2393,7 +2469,7 @@ impl EcsHandler {
                             if unhealthy {
                                 "Task failed ELB health checks"
                             } else {
-                                "Essential container exited"
+                                CONTAINER_EXITED_REASON
                             }
                             .into(),
                         ),
@@ -3129,11 +3205,11 @@ fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
     }
     if let Some(reservation) = &record.ec2 {
         value["containerInstanceArn"] = json!(reservation.placement.container_instance_arn);
-        if let Some(exit_code) = record.exit_code {
-            value["containers"][0]["exitCode"] = json!(exit_code);
-        }
     } else {
         value["platformVersion"] = json!("1.4.0");
+    }
+    if let Some(exit_code) = record.exit_code {
+        value["containers"][0]["exitCode"] = json!(exit_code);
     }
     if record.uses_capacity_provider {
         value["capacityProviderName"] = json!(FARGATE);

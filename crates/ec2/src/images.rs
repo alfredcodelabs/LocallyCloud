@@ -3,8 +3,10 @@ use super::{escape, Ec2Error, Input, ServiceRequest};
 pub const LOCAL_IMAGE_HTTP_ID: &str = "ami-locallycloud-http";
 pub const LOCAL_IMAGE_HTTP_INSTANCE_TYPE: &str = "t3.micro";
 pub const LOCAL_IMAGE_HTTP_PORT: u16 = 8080;
+pub const LOCAL_IMAGE_HTTP_VCPUS: u32 = 2;
+pub const LOCAL_IMAGE_HTTP_MEMORY_MIB: u32 = 1024;
 
-const ARCHITECTURE: &str = if cfg!(target_arch = "aarch64") {
+pub(super) const ARCHITECTURE: &str = if cfg!(target_arch = "aarch64") {
     "arm64"
 } else {
     "x86_64"
@@ -109,7 +111,7 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
 }
 
 // EC2 filters support case-sensitive wildcards and escaping.
-fn filter_matches(pattern: &str, value: &str) -> bool {
+pub(super) fn filter_matches(pattern: &str, value: &str) -> bool {
     let mut pattern = pattern.as_bytes();
     let mut value = value.as_bytes();
     let mut wildcard = None;

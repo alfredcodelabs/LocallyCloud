@@ -11,6 +11,8 @@ struct Runtime {
     roles_enabled: bool,
     logs_enabled: bool,
     fail_start: AtomicBool,
+    completion: Mutex<BTreeMap<String, TaskRuntimeStatus>>,
+    stops: Mutex<BTreeMap<String, Option<i32>>>,
 }
 #[async_trait]
 impl TaskRuntime for Runtime {
@@ -49,6 +51,25 @@ impl TaskRuntime for Runtime {
     }
     async fn running(&self, task: &str) -> bool {
         self.live.lock().unwrap().contains(task)
+    }
+    async fn status(&self, task: &str) -> TaskRuntimeStatus {
+        if let Some(status) = self.completion.lock().unwrap().remove(task) {
+            return status;
+        }
+        if self.running(task).await {
+            TaskRuntimeStatus::Running
+        } else {
+            TaskRuntimeStatus::Stopped { exit_code: None }
+        }
+    }
+    async fn stop_status(&self, task: &str) -> Result<Option<i32>, String> {
+        self.stop(task).await?;
+        Ok(self
+            .stops
+            .lock()
+            .unwrap()
+            .insert(task.into(), None)
+            .flatten())
     }
 }
 #[derive(Default)]
@@ -149,6 +170,103 @@ fn scope() -> Scope {
 }
 fn input() -> Value {
     json!({"cluster":"web","serviceName":"web","taskDefinition":"web","launchType":"FARGATE","desiredCount":1,"networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}},"loadBalancers":[{"targetGroupArn":"arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/web/1234","containerName":"app","containerPort":8080}]})
+}
+
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_Container.html
+#[tokio::test]
+async fn fargate_exit_codes_survive_readback_and_stop_without_reaping_twice() {
+    let (handler, runtime, _) = fixture();
+    let run = json!({"cluster":"web","taskDefinition":"web","launchType":"FARGATE",
+        "networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}});
+    let start = || async {
+        handler
+            .process_async(&wire_request("RunTask", run.clone()))
+            .await
+            .unwrap()["tasks"][0]["taskArn"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let arn = start().await;
+    let (_, id) = arn.rsplit_once('/').unwrap();
+    runtime
+        .completion
+        .lock()
+        .unwrap()
+        .insert(id.into(), TaskRuntimeStatus::CleanupPending);
+    let describe = || wire_request("DescribeTasks", json!({"cluster":"web","tasks":[arn]}));
+    let pending = handler.process_async(&describe()).await.unwrap();
+    assert_eq!(pending["tasks"][0]["lastStatus"], "STOPPING");
+    assert!(pending["tasks"][0]["containers"][0]
+        .get("exitCode")
+        .is_none());
+
+    runtime.live.lock().unwrap().remove(id);
+    runtime.completion.lock().unwrap().insert(
+        id.into(),
+        TaskRuntimeStatus::Stopped {
+            exit_code: Some(17),
+        },
+    );
+    for _ in 0..2 {
+        let response = handler.process_async(&describe()).await.unwrap();
+        assert_eq!(response["tasks"][0]["lastStatus"], "STOPPED");
+        assert_eq!(response["tasks"][0]["containers"][0]["exitCode"], 17);
+    }
+    let response = handler
+        .process_async(&wire_request(
+            "StopTask",
+            json!({"cluster":"web","task":arn}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response["task"]["containers"][0]["exitCode"], 17);
+    assert!(runtime.stops.lock().unwrap().is_empty());
+
+    let arn = start().await;
+    let (_, id) = arn.rsplit_once('/').unwrap();
+    runtime.stops.lock().unwrap().insert(id.into(), Some(137));
+    let response = handler
+        .process_async(&wire_request(
+            "StopTask",
+            json!({"cluster":"web","task":arn}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response["task"]["containers"][0]["exitCode"], 137);
+}
+
+#[tokio::test]
+async fn fargate_readback_preserves_exit_code_during_service_replacement() {
+    let (handler, runtime, query) = fixture();
+    handler
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
+        .await
+        .unwrap();
+    let id = runtime.live.lock().unwrap().iter().next().unwrap().clone();
+    runtime.live.lock().unwrap().remove(&id);
+    runtime.completion.lock().unwrap().insert(
+        id.clone(),
+        TaskRuntimeStatus::Stopped {
+            exit_code: Some(42),
+        },
+    );
+    let describe = || wire_request("DescribeTasks", json!({"cluster":"web","tasks":[id]}));
+    let discovered = handler.process_async(&describe()).await.unwrap();
+    assert_eq!(discovered["tasks"][0]["containers"][0]["exitCode"], 42);
+    assert!(*query.registered.lock().unwrap());
+
+    handler
+        .reconcile_service(&(scope(), "web".into(), "web".into()))
+        .await
+        .unwrap();
+    let response = handler.process_async(&describe()).await.unwrap();
+    assert_eq!(response["tasks"][0]["containers"][0]["exitCode"], 42);
+    assert!(*query.registered.lock().unwrap());
+    let live = runtime.live.lock().unwrap();
+    assert_eq!(live.len(), 1);
+    assert!(!live.contains(&id));
+    assert!(!runtime.stops.lock().unwrap().contains_key(&id));
 }
 #[tokio::test]
 async fn failed_registration_rolls_back_even_after_remote_commit() {

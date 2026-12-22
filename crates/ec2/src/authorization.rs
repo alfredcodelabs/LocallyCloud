@@ -42,6 +42,7 @@ impl Ec2Handler {
             input.planned_ids.insert(kind.into(), resource_id(kind));
         }
         if action == "RunInstances" {
+            input.normalize_instance_defaults()?;
             input.planned_ids.insert("eni".into(), resource_id("eni"));
         }
         let selector = if action == "RunInstances" {
@@ -174,7 +175,12 @@ impl Ec2Handler {
                     .map(|value| value.vpc_id.clone())
             });
         }
-        if action.starts_with("Describe") || action.starts_with("List") {
+        if action == "DescribeInstanceAttribute" {
+            resources.push(arn(
+                "instance",
+                instance_describe::attribute_instance_id(input)?,
+            ));
+        } else if action.starts_with("Describe") || action.starts_with("List") {
             resources.push("*".into());
         } else {
             match action {
@@ -498,6 +504,48 @@ mod tests {
     use locallycloud_core::integration::identity::{CallerIdentity, PRINCIPAL_HEADER};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[test]
+    fn instance_defaults_match_omission_and_reject_other_modes() {
+        let handler = Ec2Handler::default();
+        let defaults = request("Action=RunInstances");
+        let explicit = request(concat!(
+            "Action=RunInstances&CreditSpecification.CpuCredits=unlimited",
+            "&DisableApiStop=false&DisableApiTermination=false",
+            "&EbsOptimized=false&HibernationOptions.Configured=false&Monitoring.Enabled=false",
+        ));
+        let mut omitted_input = Input::parse(&defaults).unwrap();
+        let mut explicit_input = Input::parse(&explicit).unwrap();
+        handler
+            .authorize_input(&defaults, &mut omitted_input)
+            .unwrap();
+        handler
+            .authorize_input(&explicit, &mut explicit_input)
+            .unwrap();
+        assert_eq!(
+            explicit_input.eni_idempotency_params(),
+            omitted_input.eni_idempotency_params(),
+        );
+
+        for flag in [
+            "CreditSpecification.CpuCredits=standard",
+            "DisableApiStop=true",
+            "DisableApiTermination=true",
+            "EbsOptimized=true",
+            "HibernationOptions.Configured=true",
+            "Monitoring.Enabled=true",
+        ] {
+            let req = request(&format!("Action=RunInstances&{flag}"));
+            let mut input = Input::parse(&req).unwrap();
+            assert!(matches!(
+                handler.authorize_input(&req, &mut input),
+                Err(Ec2Error {
+                    code: "UnsupportedOperation",
+                    ..
+                })
+            ));
+        }
+    }
+
     struct Policy {
         allowed: Mutex<Vec<(String, String)>>,
         require_role: AtomicBool,
@@ -669,6 +717,35 @@ mod tests {
             200
         );
         assert_eq!(policy.calls.lock().unwrap().last().unwrap().resource, "*");
+    }
+
+    #[tokio::test]
+    async fn instance_attribute_authorizes_the_requested_instance() {
+        let registry = Arc::new(ServiceRegistry::new());
+        let mut handler =
+            Ec2Handler::with_instance_runtime(crate::tests::mock_runtime(false).await);
+        let (_, subnet, _) = crate::tests::instance_network(&handler).await;
+        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}");
+        let (status, body) = crate::tests::call(&handler, "111", "us-east-1", &launch).await;
+        assert_eq!(status, 200, "{body}");
+        let id = crate::tests::id(&body, "instanceId");
+        handler.registry = Some(Arc::downgrade(&registry));
+        let handler = Arc::new(handler);
+        let policy = policy(&registry, handler.clone());
+        let arn = format!("arn:aws:ec2:us-east-1:111:instance/{id}");
+        policy
+            .allowed
+            .lock()
+            .unwrap()
+            .push(("ec2:DescribeInstanceAttribute".into(), arn.clone()));
+        let read =
+            format!("Action=DescribeInstanceAttribute&attribute=disableApiStop&instanceId={id}");
+        assert_eq!(response(&handler, request(&read)).await.0, 200);
+        assert_eq!(policy.calls.lock().unwrap().last().unwrap().resource, arn);
+        let (status, body) = response(&handler, request(&format!("{read}&InstanceId={id}"))).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("<Code>InvalidParameterValue</Code>"));
+        assert_eq!(policy.calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

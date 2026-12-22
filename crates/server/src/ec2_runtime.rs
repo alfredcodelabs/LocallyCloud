@@ -17,7 +17,8 @@ use locallycloud_core::integration::ecs::{
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{
     InstanceLaunchIdentity, InstanceRuntime, InstanceSpec, LOCAL_IMAGE_HTTP_ID,
-    LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_PORT,
+    LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_MEMORY_MIB, LOCAL_IMAGE_HTTP_PORT,
+    LOCAL_IMAGE_HTTP_VCPUS,
 };
 use tokio::net::TcpStream;
 
@@ -25,10 +26,8 @@ use tokio::net::TcpStream;
 mod metadata;
 use metadata::MetadataSetup;
 
-const DEMO_MEMORY_MIB: u32 = 1024;
-const DEMO_VCPU_COUNT: u32 = 2;
 const CPU_UNITS_PER_VCPU: u32 = 1024;
-const DEMO_CPU_UNITS: u32 = DEMO_VCPU_COUNT * CPU_UNITS_PER_VCPU;
+const DEMO_CPU_UNITS: u32 = LOCAL_IMAGE_HTTP_VCPUS * CPU_UNITS_PER_VCPU;
 
 fn configured_path<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -284,8 +283,8 @@ impl InstanceRuntime for Ec2OciRuntime {
             image: rootfs.display().to_string(),
             command: vec!["/bin/httpd".into(), spec.guest_port.to_string()],
             env: Default::default(),
-            memory_mb: DEMO_MEMORY_MIB,
-            vcpu_count: DEMO_VCPU_COUNT,
+            memory_mb: LOCAL_IMAGE_HTTP_MEMORY_MIB,
+            vcpu_count: LOCAL_IMAGE_HTTP_VCPUS,
         };
         let zone = identity.availability_zone.to_owned();
         let setup = Arc::new(MetadataSetup::new(spec, identity, self.registry.clone())?);
@@ -418,7 +417,7 @@ impl ContainerInstanceRuntime for Ec2OciRuntime {
             instance_id,
             boot_id: boot_id.to_owned(),
             cpu_units: DEMO_CPU_UNITS,
-            memory_mib: DEMO_MEMORY_MIB,
+            memory_mib: LOCAL_IMAGE_HTTP_MEMORY_MIB,
         })
     }
 

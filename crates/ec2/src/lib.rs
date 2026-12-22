@@ -15,10 +15,15 @@ use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, Ser
 use uuid::Uuid;
 
 const XMLNS: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
+const INSTANCE_PLACEMENT_ZONE: &str = "Placement.AvailabilityZone";
 
 mod dhcp;
 mod images;
-pub use images::{LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_PORT};
+mod instance_describe;
+pub use images::{
+    LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_MEMORY_MIB,
+    LOCAL_IMAGE_HTTP_PORT, LOCAL_IMAGE_HTTP_VCPUS,
+};
 #[cfg(test)]
 mod durability_tests;
 #[cfg(test)]
@@ -37,6 +42,7 @@ mod instance_profile;
 use instance_profile::InstanceProfileBinding;
 use locallycloud_core::integration::authorization::Ec2InstanceProfile;
 mod security_group_tags;
+mod tag_describe;
 use security_group_tags::tags_xml;
 mod endpoints;
 pub mod guest_dns;
@@ -2360,7 +2366,7 @@ impl Ec2Handler {
         if !input.indexed("SecurityGroup")?.is_empty() {
             return Err(Ec2Error::unsupported("SecurityGroup"));
         }
-        let params = input.eni_idempotency_params();
+        let mut params = input.eni_idempotency_params();
         if self.runtime.is_none() {
             return Err(Ec2Error::new(
                 "UnsupportedOperation",
@@ -2385,6 +2391,16 @@ impl Ec2Handler {
                 .and_then(|scope| scope.subnets.get(subnet_id))
                 .map(|subnet| subnet.zone.clone())
                 .ok_or_else(Self::sharing_unavailable)?;
+            if input
+                .one(INSTANCE_PLACEMENT_ZONE)?
+                .is_some_and(|requested| !requested.is_empty() && requested != zone)
+            {
+                return Err(Ec2Error::new(
+                    "InvalidParameterCombination",
+                    "The requested Availability Zone does not match the subnet",
+                ));
+            }
+            params.remove(INSTANCE_PLACEMENT_ZONE);
             let key = if let Some(raw) = token {
                 let identity = TokenIdentity {
                     account: req.account_id.clone(),
@@ -3174,7 +3190,23 @@ fn instance_xml(instance: &Instance, scope: &ScopeState) -> String {
                 escape(&profile.id)
             )
         });
-    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId><groupSet>{groups}</groupSet>{profile}<networkInterfaceSet><item><networkInterfaceId>{}</networkInterfaceId><privateIpAddress>{}</privateIpAddress><status>in-use</status></item></networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), escape(&instance.eni_id), spec.private_ip, tags_xml(&instance.tags))
+    let interface =
+        scope
+            .network_interfaces
+            .get(&instance.eni_id)
+            .map_or_else(String::new, |eni| {
+                format!(
+                    "<item><networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId>\
+                 <vpcId>{}</vpcId><privateIpAddress>{}</privateIpAddress><status>in-use</status>\
+                 <attachment><deviceIndex>0</deviceIndex><status>attached</status>\
+                 <deleteOnTermination>true</deleteOnTermination></attachment></item>",
+                    escape(&eni.id),
+                    escape(&eni.subnet_id),
+                    escape(&eni.vpc_id),
+                    eni.private_ip
+                )
+            });
+    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId><groupSet>{groups}</groupSet>{profile}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
 }
 
 async fn probe_instance(runtime: &dyn InstanceRuntime, spec: &InstanceSpec) -> bool {
@@ -3365,6 +3397,9 @@ impl NativeHandler for Ec2Handler {
             "RunInstances" => self.run_instances(&request, &input, profile).await,
             "StartInstances" => self.start_instances(&request, &input).await,
             "DescribeInstances" => self.describe_instances(&request, &input).await,
+            "DescribeInstanceAttribute" => self.describe_instance_attribute(&request, &input),
+            "DescribeInstanceTypes" => instance_describe::describe_types(&input),
+            "DescribeTags" => self.describe_tags(&request, &input),
             "DescribeImages" => images::describe(&request, &input),
             "DescribeRegions" => regions::describe(&input),
             "TerminateInstances" => self.terminate_instances(&request, &input).await,
@@ -3423,6 +3458,9 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "RunInstances",
         "StartInstances",
         "DescribeInstances",
+        "DescribeInstanceAttribute",
+        "DescribeInstanceTypes",
+        "DescribeTags",
         "DescribeImages",
         "DescribeRegions",
         "TerminateInstances",
@@ -3697,7 +3735,10 @@ impl Input {
         })
     }
     fn dry_run(&self) -> Result<(), Ec2Error> {
-        match self.one("DryRun")? {
+        Self::check_dry_run(self.one("DryRun")?)
+    }
+    fn check_dry_run(value: Option<&str>) -> Result<(), Ec2Error> {
+        match value {
             None | Some("false") => Ok(()),
             Some("true") => Err(Ec2Error::new(
                 "DryRunOperation",
@@ -6100,13 +6141,20 @@ mod tests {
         let instance = id(&body, "instanceId");
         let ip: Ipv4Addr = id(&body, "privateIpAddress").parse().unwrap();
         assert!(body.contains("<name>running</name>"));
-        assert_eq!(
-            id(
-                &call(&h, "111", "us-east-1", &request).await.1,
-                "instanceId"
-            ),
-            instance
-        );
+        let zone = id(&body, "availabilityZone");
+        for placement in [
+            &request,
+            &format!("{request}&Placement.AvailabilityZone="),
+            &format!("{request}&Placement.AvailabilityZone={zone}"),
+        ] {
+            let (status, body) = call(&h, "111", "us-east-1", placement).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(id(&body, "instanceId"), instance);
+        }
+        let mismatched = format!("{request}&Placement.AvailabilityZone=us-west-2a");
+        let (status, body) = call(&h, "111", "us-east-1", &mismatched).await;
+        assert_eq!(status, 400);
+        assert!(body.contains("<Code>InvalidParameterCombination</Code>"));
         assert!(h
             .resolve_target("111", "us-east-1", &vpc, ip, 8080)
             .is_some());
