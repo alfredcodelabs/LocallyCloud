@@ -1,10 +1,13 @@
 //! Customer-managed AWS Config recorder and delivery channel metadata.
+mod destination;
 mod model;
+
+pub(super) use destination::put_delivery_channel;
 
 use super::{Access, Arn, Error, Operation, Scope, Store, WriteCondition, SERVICE};
 use model::{
-    Channel, ChannelName, ChannelSelector, PutChannel, PutRecorder, Recorder, RecorderName,
-    RecorderSelector, SnapshotChannelName, DEFAULT_NAME, MAX_NAME,
+    Channel, ChannelName, ChannelSelector, PutRecorder, Recorder, RecorderName, RecorderSelector,
+    SnapshotChannelName, DEFAULT_NAME, MAX_NAME,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -12,7 +15,6 @@ use serde_json::{json, Value};
 
 const RECORDER_PATH: &str = "configuration-recorder";
 const SERVICE_LINKED_PREFIX: &str = "AWSConfigurationRecorderFor";
-const MAX_S3_KEY_PREFIX: usize = 1024;
 
 #[derive(Debug)]
 pub(super) enum RecordingError {
@@ -21,6 +23,7 @@ pub(super) enum RecordingError {
     RecordingGroup,
     Role,
     Bucket,
+    BucketRetention,
     KeyPrefix,
     KeyArn,
     TopicArn,
@@ -28,6 +31,7 @@ pub(super) enum RecordingError {
     MissingChannel,
     NoRecorder,
     NoChannel,
+    NoRunningRecorder,
     RecorderLimit,
     ChannelLimit,
 }
@@ -45,7 +49,8 @@ impl RecordingError {
             Self::ChannelName => ("InvalidDeliveryChannelNameException", "Invalid delivery channel name"),
             Self::RecordingGroup => ("InvalidRecordingGroupException", "Invalid recording group"),
             Self::Role => ("InvalidRoleException", "Invalid AWS Config role ARN"),
-            Self::Bucket => ("NoSuchBucketException", "Invalid delivery bucket name"),
+            Self::Bucket => ("NoSuchBucketException", "The specified delivery bucket does not exist"),
+            Self::BucketRetention => ("InsufficientDeliveryPolicyException", "AWS Config cannot use a delivery bucket with default Object Lock retention"),
             Self::KeyPrefix => ("InvalidS3KeyPrefixException", "Invalid delivery bucket key prefix"),
             Self::KeyArn => ("InvalidS3KmsKeyArnException", "Invalid delivery bucket KMS key ARN"),
             Self::TopicArn => ("InvalidSNSTopicARNException", "Invalid delivery SNS topic ARN"),
@@ -53,6 +58,7 @@ impl RecordingError {
             Self::MissingChannel => ("NoSuchDeliveryChannelException", "The delivery channel does not exist"),
             Self::NoRecorder => ("NoAvailableConfigurationRecorderException", "Create a configuration recorder before creating a delivery channel"),
             Self::NoChannel => ("NoAvailableDeliveryChannelException", "Create a delivery channel before starting the configuration recorder"),
+            Self::NoRunningRecorder => ("NoRunningConfigurationRecorderException", "There is no configuration recorder running"),
             Self::RecorderLimit => ("MaxNumberOfConfigurationRecordersExceededException", "Only one customer-managed configuration recorder is allowed per account and Region"),
             Self::ChannelLimit => ("MaxNumberOfDeliveryChannelsExceededException", "Only one delivery channel is allowed per account and Region"),
         };
@@ -315,83 +321,6 @@ fn put_recorder(
         .then(|| json!({"ConfigurationRecorder": recorder})))
 }
 
-impl Channel {
-    fn validate(&self) -> Result<(), Error> {
-        let bucket = self.s3_bucket_name.as_deref().ok_or(Error::Validation)?;
-        if bucket.is_empty()
-            || bucket.bytes().any(|byte| {
-                byte.is_ascii_whitespace()
-                    || byte.is_ascii_control()
-                    || matches!(byte, b'/' | b'\\')
-            })
-        {
-            return Err(RecordingError::Bucket.into());
-        }
-        if self.s3_key_prefix.as_ref().is_some_and(|prefix| {
-            prefix.len() > MAX_S3_KEY_PREFIX || prefix.chars().any(char::is_control)
-        }) {
-            return Err(RecordingError::KeyPrefix.into());
-        }
-        if self.s3_kms_key_arn.as_ref().is_some_and(|input| {
-            Arn::parse(input).map_or(true, |arn| {
-                arn.service != "kms"
-                    || arn.region.is_empty()
-                    || !arn.has_valid_account()
-                    || arn.resource.strip_prefix("key/").is_none_or(str::is_empty)
-            })
-        }) {
-            return Err(RecordingError::KeyArn.into());
-        }
-        if self.sns_topic_arn.as_ref().is_some_and(|input| {
-            Arn::parse(input).map_or(true, |arn| {
-                arn.service != "sns"
-                    || arn.region.is_empty()
-                    || !arn.has_valid_account()
-                    || arn.resource.is_empty()
-            })
-        }) {
-            return Err(RecordingError::TopicArn.into());
-        }
-        Ok(())
-    }
-}
-
-fn put_channel(
-    store: &Store,
-    conn: &Connection,
-    scope: &Scope,
-    mut channel: Channel,
-    condition: WriteCondition,
-) -> Result<Option<Value>, Error> {
-    if !valid_name(&channel.name) {
-        return Err(RecordingError::ChannelName.into());
-    }
-    let existing: Option<Channel> = Slot::Channel.read(store, conn, scope)?;
-    Slot::Channel.check_put(
-        condition,
-        existing.as_ref().map(|item| item.name.as_str()),
-        &channel.name,
-    )?;
-    if let (WriteCondition::Unconditional, Some(existing)) = (condition, existing) {
-        channel.s3_bucket_name = channel.s3_bucket_name.or(existing.s3_bucket_name);
-        channel.s3_key_prefix = channel.s3_key_prefix.or(existing.s3_key_prefix);
-        channel.s3_kms_key_arn = channel.s3_kms_key_arn.or(existing.s3_kms_key_arn);
-        channel.sns_topic_arn = channel.sns_topic_arn.or(existing.sns_topic_arn);
-        channel.config_snapshot_delivery_properties = channel
-            .config_snapshot_delivery_properties
-            .or(existing.config_snapshot_delivery_properties);
-    }
-    channel.validate()?;
-    if Slot::Recorder
-        .read::<Recorder>(store, conn, scope)?
-        .is_none()
-    {
-        return Err(RecordingError::NoRecorder.into());
-    }
-    Slot::Channel.write(store, conn, scope, &channel)?;
-    Ok(None)
-}
-
 pub(super) fn dispatch(
     store: &Store,
     conn: &Connection,
@@ -471,11 +400,6 @@ pub(super) fn dispatch(
             }
             Ok(None)
         }
-        Operation::PutDeliveryChannel => {
-            let input: PutChannel = operation.decode(body)?;
-            access.check(operation, "*", None, [])?;
-            put_channel(store, conn, scope, input.delivery_channel, condition)
-        }
         Operation::DescribeDeliveryChannels | Operation::DescribeDeliveryChannelStatus => {
             let input: ChannelSelector = operation.decode(body)?;
             access.check(operation, "*", None, [])?;
@@ -507,17 +431,23 @@ pub(super) fn dispatch(
                 return Err(Error::Validation);
             }
             access.check(operation, "*", None, [])?;
+            if matches!(operation, Operation::DeliverConfigSnapshot) {
+                return Err(if Slot::Recorder
+                    .read::<Recorder>(store, conn, scope)?
+                    .is_some()
+                {
+                    RecordingError::NoRunningRecorder
+                } else {
+                    RecordingError::NoRecorder
+                }
+                .into());
+            }
             named(
                 Slot::Channel,
                 Slot::Channel.read::<Channel>(store, conn, scope)?,
                 &name,
                 |item| &item.name,
             )?;
-            if matches!(operation, Operation::DeliverConfigSnapshot) {
-                return Err(Error::Unsupported(
-                    "Configuration snapshot delivery is unsupported",
-                ));
-            }
             Slot::Channel.delete(conn, scope)?;
             Ok(None)
         }

@@ -2650,6 +2650,30 @@ impl locallycloud_core::integration::s3::S3DeliveryAuthorizationApi for S3Handle
             .await
             .map_err(|_| Error::Denied)
     }
+
+    async fn delivery_bucket(
+        &self,
+        bucket: &str,
+    ) -> Result<
+        Option<locallycloud_core::integration::s3::S3DeliveryBucket>,
+        locallycloud_core::integration::s3::S3DeliveryAuthorizationError,
+    > {
+        use locallycloud_core::integration::s3::S3DeliveryBucket;
+        if crate::addr::validate_bucket_name(bucket).is_err() {
+            return Ok(None);
+        }
+        let Some((_, state)) = self.store.resource_bucket(bucket) else {
+            return Ok(None);
+        };
+        let state = state.read().await;
+        Ok(Some(S3DeliveryBucket {
+            region: state.region.clone(),
+            default_retention_enabled: state
+                .object_lock
+                .as_ref()
+                .is_some_and(|configuration| configuration.default_retention.is_some()),
+        }))
+    }
 }
 
 pub fn register_with_state(
@@ -2726,6 +2750,50 @@ mod blob_isolation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn service_delivery_metadata_describes_only_native_buckets() {
+        use crate::store::{DefaultRetention, RetentionMode};
+        use locallycloud_core::integration::s3::{S3DeliveryAuthorizationApi, S3DeliveryBucket};
+        let handler = S3Handler::with_registry(Weak::new());
+        let account = "111111111111";
+        let bucket = "config-snapshots";
+        let region = "us-west-2";
+        handler.store.create(account, bucket, region, true).unwrap();
+        let state = handler.store.get(account, bucket).unwrap();
+        assert_eq!(
+            handler.delivery_bucket(bucket).await.unwrap(),
+            Some(S3DeliveryBucket {
+                region: region.into(),
+                default_retention_enabled: false,
+            })
+        );
+        state
+            .write()
+            .await
+            .object_lock
+            .as_mut()
+            .unwrap()
+            .default_retention = Some(DefaultRetention {
+            mode: RetentionMode::Governance,
+            days: Some(1),
+            years: None,
+        });
+        assert_eq!(
+            handler.delivery_bucket(bucket).await.unwrap(),
+            Some(S3DeliveryBucket {
+                region: region.into(),
+                default_retention_enabled: true,
+            })
+        );
+        for bucket in [
+            "missing-snapshots",
+            "https://bucket.example/redirect",
+            "127.0.0.1",
+        ] {
+            assert_eq!(handler.delivery_bucket(bucket).await.unwrap(), None);
+        }
+    }
 
     #[test]
     fn service_delivery_acl_requires_internal_attestation_and_no_other_grants() {

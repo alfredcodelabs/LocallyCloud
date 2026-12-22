@@ -195,7 +195,7 @@ pub(super) struct PutChannel {
     pub(super) delivery_channel: Channel,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Channel {
     #[serde(default = "default_name")]
@@ -216,14 +216,14 @@ fn default_name() -> String {
     DEFAULT_NAME.into()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct SnapshotProperties {
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery_frequency: Option<SnapshotFrequency>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 enum SnapshotFrequency {
     #[serde(rename = "One_Hour")]
     One,

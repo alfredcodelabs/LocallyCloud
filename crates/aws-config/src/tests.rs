@@ -1,4 +1,70 @@
 use super::*;
+use locallycloud_core::integration::s3::{
+    S3DeliveryAuthorizationApi, S3DeliveryAuthorizationError, S3DeliveryAuthorizationRequest,
+    S3DeliveryBucket,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
+
+const FIXTURE_BUCKET: &str = "config-fixture-bucket";
+const REPLACEMENT_BUCKET: &str = "config-fixture-replacement";
+
+#[derive(Default)]
+struct TestBucket {
+    pause_next: AtomicBool,
+    paused: Notify,
+    resume: Notify,
+    replacement_checked: std::sync::atomic::AtomicUsize,
+}
+
+impl TestBucket {
+    fn register(registry: &ServiceRegistry) -> Arc<Self> {
+        let bucket = Arc::new(Self::default());
+        registry.register_native_with_s3_delivery_api(
+            ServiceName::new("s3"),
+            ServiceMetadata::new(AwsProtocol::RestXml, None),
+            bucket.clone(),
+            bucket.clone(),
+        );
+        bucket
+    }
+}
+
+#[async_trait::async_trait]
+impl NativeHandler for TestBucket {
+    async fn handle(&self, _request: ServiceRequest) -> Response {
+        StatusCode::NOT_IMPLEMENTED.into_response()
+    }
+}
+
+#[async_trait::async_trait]
+impl S3DeliveryAuthorizationApi for TestBucket {
+    async fn authorize_delivery(
+        &self,
+        _request: S3DeliveryAuthorizationRequest,
+    ) -> Result<(), S3DeliveryAuthorizationError> {
+        Err(S3DeliveryAuthorizationError::Unavailable)
+    }
+
+    async fn delivery_bucket(
+        &self,
+        bucket: &str,
+    ) -> Result<Option<S3DeliveryBucket>, S3DeliveryAuthorizationError> {
+        if self.pause_next.swap(false, Ordering::SeqCst) {
+            self.paused.notify_one();
+            self.resume.notified().await;
+        }
+        if bucket == REPLACEMENT_BUCKET {
+            self.replacement_checked.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(
+            matches!(bucket, FIXTURE_BUCKET | REPLACEMENT_BUCKET).then(|| S3DeliveryBucket {
+                region: TARGET_REGION.into(),
+                default_retention_enabled: false,
+            }),
+        )
+    }
+}
 
 const OWNER: &str = "111122223333";
 const OTHER: &str = "777788889999";
@@ -365,7 +431,7 @@ fn recorder_input(name: &str, role: &str) -> Value {
 
 fn channel_input() -> Value {
     json!({"DeliveryChannel": {
-        "s3BucketName": "config-fixture-bucket",
+        "s3BucketName": FIXTURE_BUCKET,
         "s3KeyPrefix": "records/",
         "configSnapshotDeliveryProperties": {"deliveryFrequency": "TwentyFour_Hours"}
     }})
@@ -378,6 +444,7 @@ async fn config_metadata_preserves_singletons_across_restarts() {
     use recording::RecordingError;
 
     let fixture = Fixture::new();
+    TestBucket::register(&fixture.registry);
     let handler = fixture.handler();
     let make = |action, body| request(action, OWNER, REGION, body);
     assert!(matches!(
@@ -435,7 +502,7 @@ async fn config_metadata_preserves_singletons_across_restarts() {
     let mut clear = make(
         "PutDeliveryChannel",
         json!({"DeliveryChannel": {
-            "s3BucketName":"config-fixture-bucket"
+            "s3BucketName":FIXTURE_BUCKET
         }}),
     );
     clear
@@ -473,7 +540,7 @@ async fn config_metadata_preserves_singletons_across_restarts() {
         .unwrap();
     assert_eq!(
         actual["DeliveryChannels"],
-        json!([{"name":"default","s3BucketName":"config-fixture-bucket"}])
+        json!([{"name":"default","s3BucketName":FIXTURE_BUCKET}])
     );
     for (account, region) in [(OWNER, TARGET_REGION), (OTHER, REGION)] {
         let scope = handler
@@ -513,7 +580,7 @@ async fn config_metadata_preserves_singletons_across_restarts() {
                 json!({"deliveryChannelName":"default"})
             ))
             .await,
-        Err(Error::Unsupported(_))
+        Err(Error::Recording(RecordingError::NoRunningRecorder))
     ));
 }
 
@@ -600,4 +667,64 @@ async fn recorder_pass_role_denial_leaves_no_metadata() {
         .unwrap()
         .unwrap();
     assert_eq!(result["ConfigurationRecorders"], json!([]));
+}
+
+#[tokio::test]
+async fn partial_channel_update_rechecks_a_concurrent_destination_change() {
+    let fixture = Fixture::new();
+    let bucket = TestBucket::register(&fixture.registry);
+    let handler = Arc::new(fixture.handler());
+    let make = |action, body| request(action, OWNER, REGION, body);
+    handler
+        .handle_operation(make(
+            "PutConfigurationRecorder",
+            recorder_input("default", "recorder"),
+        ))
+        .await
+        .unwrap();
+    handler
+        .handle_operation(make("PutDeliveryChannel", channel_input()))
+        .await
+        .unwrap();
+
+    bucket.pause_next.store(true, Ordering::SeqCst);
+    let partial = tokio::spawn({
+        let handler = handler.clone();
+        async move {
+            handler
+                .handle_operation(make(
+                    "PutDeliveryChannel",
+                    json!({
+                        "DeliveryChannel": {"s3KeyPrefix": "new-prefix"}
+                    }),
+                ))
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), bucket.paused.notified())
+        .await
+        .unwrap();
+    handler
+        .handle_operation(make(
+            "PutDeliveryChannel",
+            json!({
+                "DeliveryChannel": {"s3BucketName": REPLACEMENT_BUCKET}
+            }),
+        ))
+        .await
+        .unwrap();
+    bucket.resume.notify_one();
+    partial.await.unwrap().unwrap();
+
+    assert_eq!(bucket.replacement_checked.load(Ordering::SeqCst), 2);
+    let channels = handler
+        .handle_operation(make("DescribeDeliveryChannels", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        channels["DeliveryChannels"][0]["s3BucketName"],
+        REPLACEMENT_BUCKET
+    );
+    assert_eq!(channels["DeliveryChannels"][0]["s3KeyPrefix"], "new-prefix");
 }

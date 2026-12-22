@@ -33,6 +33,7 @@ struct Handler {
     store: Arc<Store>,
 }
 
+#[derive(Clone)]
 struct Scope {
     account: String,
     region: String,
@@ -446,6 +447,18 @@ impl Handler {
             account: request.account_id,
             region: request.region,
         };
+        if let Operation::PutDeliveryChannel = operation {
+            recording::put_delivery_channel(
+                &registry,
+                self.store.clone(),
+                scope,
+                access,
+                &request.body,
+                condition,
+            )
+            .await?;
+            return Ok(None);
+        }
         self.store
             .clone()
             .execute(operation.writes(), move |store, connection| {
