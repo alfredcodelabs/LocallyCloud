@@ -15,14 +15,16 @@ use crate::transaction::ResourceScope;
 pub(crate) enum LinkedService {
     Athena,
     DynamoDbReplication,
+    Ecs,
     Organizations,
     Ram,
 }
 
 impl LinkedService {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Athena,
         Self::DynamoDbReplication,
+        Self::Ecs,
         Self::Organizations,
         Self::Ram,
     ];
@@ -40,6 +42,7 @@ impl LinkedService {
         match self {
             Self::Athena => crate::workload_identity::ATHENA_SERVICE,
             Self::DynamoDbReplication => REPLICATION_SERVICE_PRINCIPAL,
+            Self::Ecs => "ecs.amazonaws.com",
             Self::Organizations => "organizations.amazonaws.com",
             Self::Ram => "ram.amazonaws.com",
         }
@@ -49,6 +52,7 @@ impl LinkedService {
         match self {
             Self::Athena => crate::workload_identity::ATHENA_ROLE,
             Self::DynamoDbReplication => REPLICATION_ROLE_NAME,
+            Self::Ecs => "AWSServiceRoleForECS",
             Self::Organizations => "AWSServiceRoleForOrganizations",
             Self::Ram => "AWSServiceRoleForResourceAccessManager",
         }
@@ -58,6 +62,7 @@ impl LinkedService {
         match self {
             Self::Athena => None,
             Self::DynamoDbReplication => Some("arn:aws:iam::aws:policy/aws-service-role/DynamoDBReplicationServiceRolePolicy"),
+            Self::Ecs => Some("arn:aws:iam::aws:policy/aws-service-role/AmazonECSServiceRolePolicy"),
             Self::Organizations => Some("arn:aws:iam::aws:policy/aws-service-role/AWSOrganizationsServiceTrustPolicy"),
             Self::Ram => Some("arn:aws:iam::aws:policy/aws-service-role/AWSResourceAccessManagerServiceRolePolicy"),
         }
@@ -188,7 +193,7 @@ impl LinkedService {
     }
 }
 
-pub(crate) fn managed_policies() -> [(&'static str, &'static str, serde_json::Value); 3] {
+pub(crate) fn managed_policies() -> [(&'static str, &'static str, serde_json::Value); 4] {
     // AWS managed policy reference: AWSOrganizationsServiceTrustPolicy (v3) and
     // AWSResourceAccessManagerServiceRolePolicy (v1).
     [
@@ -210,6 +215,24 @@ pub(crate) fn managed_policies() -> [(&'static str, &'static str, serde_json::Va
                      "Action":["iam:CreateServiceLinkedRole"],
                      "Condition":{"StringEquals":{"iam:AWSServiceName":["dynamodb.application-autoscaling.amazonaws.com"]}}}
                 ]
+            }),
+        ),
+        (
+            "AmazonECSServiceRolePolicy",
+            "v24",
+            // Permissions exercised by the native ECS and ALB integration.
+            // https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonECSServiceRolePolicy.html
+            serde_json::json!({
+                "Version":"2012-10-17",
+                "Statement":[{
+                    "Sid":"ECSTaskManagement",
+                    "Effect":"Allow",
+                    "Action":["ec2:DescribeSubnets", "elasticloadbalancing:DescribeTargetGroups",
+                        "elasticloadbalancing:DescribeTargetHealth", "elasticloadbalancing:DescribeTargetGroupAttributes",
+                        "elasticloadbalancing:RegisterTargets",
+                        "elasticloadbalancing:DeregisterTargets"],
+                    "Resource":"*"
+                }]
             }),
         ),
         (

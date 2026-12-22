@@ -96,6 +96,54 @@ fn dynamodb_replication_role_requires_the_scoped_permission_and_reuses_the_ident
 }
 
 #[test]
+fn ecs_service_linked_role_allows_native_target_lifecycle() {
+    let store = Arc::new(IamStore::new());
+    seed(&store);
+    let state = IamStsState::with_mode(
+        store.clone(),
+        Arc::new(SessionStore::new()),
+        EnforcementMode::Strict,
+    );
+    let service = LinkedService::Ecs;
+    state
+        .ensure_service_linked_role(caller(), service.principal())
+        .unwrap();
+    let role = store.get_role(ACCOUNT, service.role_name()).unwrap();
+    assert!(service.valid_role(&role, ACCOUNT));
+    let request = ServiceRoleAuthorizationRequest {
+        execution_region: Some("us-east-1".into()),
+        delegated_caller: None,
+        caller_context: Default::default(),
+        source_arn: None,
+        caller: RequestIdentity {
+            account_id: ACCOUNT.into(),
+            ..Default::default()
+        },
+        role_arn: role.arn,
+        service_principal: service.principal().into(),
+        action: "elasticloadbalancing:RegisterTargets".into(),
+        resource: format!(
+            "arn:aws:elasticloadbalancing:us-east-1:{ACCOUNT}:targetgroup/example/0123456789abcdef"
+        ),
+    };
+    assert_eq!(
+        state.authorize_service_role_execution(request.clone()),
+        Ok(())
+    );
+    assert_eq!(
+        state.authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+            action: "elasticloadbalancing:DeleteTargetGroup".into(),
+            ..request
+        }),
+        Err(AuthorizationError::Denied)
+    );
+    assert!(!crate::service_linked::service_policy_attachment_allowed(
+        service.policy_arn().unwrap(),
+        None
+    ));
+}
+
+#[test]
 fn vpc_linked_roles_require_exact_caller_permission_and_real_managed_policy() {
     let store = Arc::new(IamStore::new());
     seed(&store);
