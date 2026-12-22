@@ -2689,6 +2689,7 @@ dependencies = [
  "locallycloud-appconfig",
  "locallycloud-arc",
  "locallycloud-architecture",
+ "locallycloud-aws-config",
  "locallycloud-cloudformation",
  "locallycloud-cloudfront",
  "locallycloud-cloudtrail",
@@ -2904,6 +2905,24 @@ dependencies = [
  "sha2 0.10.9",
  "time",
  "tokio",
+]
+
+[[package]]
+name = "locallycloud-aws-config"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "http",
+ "locallycloud-core",
+ "locallycloud-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

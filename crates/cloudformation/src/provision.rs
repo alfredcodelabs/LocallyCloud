@@ -26,6 +26,7 @@ use crate::template::{ResolvedResource, ResourcePolicy};
 pub(crate) mod amplify;
 pub(crate) mod amplifygen3;
 mod authorizer;
+pub(crate) mod config_aggregation;
 mod custom_domains;
 mod custom_resources;
 pub(crate) use custom_resources::{is_custom_resource, validate_custom_resource};
@@ -111,6 +112,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::Route53::RecordSet",
     "AWS::S3::Bucket",
     "AWS::S3::BucketPolicy",
+    config_aggregation::RESOURCE_TYPE,
     "AWS::S3::MultiRegionAccessPoint",
     "AWS::S3::MultiRegionAccessPointPolicy",
     "AWS::Kinesis::Stream",
@@ -196,6 +198,9 @@ pub(crate) fn validate_added_resource_properties(
         }
         log_metric_filter::RESOURCE_TYPE => {
             log_metric_filter::validate_metric_filter_properties(logical, resource_type, props)
+        }
+        config_aggregation::RESOURCE_TYPE => {
+            config_aggregation::validate_property_names(logical, props)
         }
         schedule_group::RESOURCE_TYPE => schedule_group::validate_property_names(logical, props),
         dhcp::OPTIONS | dhcp::ASSOCIATION => {
@@ -435,6 +440,10 @@ impl Provisioner {
             }
             "AWS::StepFunctions::StateMachine" => {
                 self.stepfunctions_state_machine(logical_id, stack_name, properties)
+                    .await
+            }
+            config_aggregation::RESOURCE_TYPE => {
+                self.create_config_aggregation_authorization(logical_id, properties)
                     .await
             }
             iam_policy::RESOURCE_TYPE => self.iam_policy(logical_id, properties).await,
@@ -901,6 +910,15 @@ impl Provisioner {
                 self.update_managed_policy(logical_id, current, previous_properties, properties)
                     .await
             }
+            config_aggregation::RESOURCE_TYPE => {
+                self.update_config_aggregation_authorization(
+                    logical_id,
+                    current,
+                    previous_properties,
+                    properties,
+                )
+                .await
+            }
             iam_policy::RESOURCE_TYPE => {
                 self.update_iam_policy(logical_id, previous_properties, properties, current)
                     .await
@@ -1288,6 +1306,10 @@ impl Provisioner {
             }
             "AWS::StepFunctions::StateMachine" => {
                 self.delete_stepfunctions_state_machine(physical_id).await
+            }
+            config_aggregation::RESOURCE_TYPE => {
+                self.delete_config_aggregation_authorization(physical_id, properties)
+                    .await
             }
             iam_policy::RESOURCE_TYPE => self.delete_iam_policy(physical_id, properties).await,
             managed_policy::RESOURCE_TYPE => {

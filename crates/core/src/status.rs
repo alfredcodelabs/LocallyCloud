@@ -38,6 +38,7 @@ pub fn service_icon(service: &str) -> Option<&'static str> {
         "cloudformation" => Some("cloudformation"),
         "cloudfront" => Some("cloudfront"),
         "cloudtrail" => Some("cloudtrail"),
+        "config" => Some("config"),
         "cognito-idp" => Some("cognito-idp"),
         "ec2" => Some("ec2"),
         "ecr" => Some("ecr"),

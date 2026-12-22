@@ -277,6 +277,7 @@ impl ServiceRegistry {
             ("athena", Json11, Some("AmazonAthena")),
             ("cloudtrail", Json11, Some("CloudTrail_20131101")),
             ("appconfig", RestJson, None),
+            ("config", Json11, Some("StarlingDoveService")),
             ("oam", RestJson, None),
             ("xray", RestJson, None),
             ("route53", RestXml, None),
@@ -1070,6 +1071,9 @@ mod tests {
         assert_eq!(svc, Some(ServiceName::new("dynamodb")));
         let sfn = reg.lookup_by_target_prefix("AWSStepFunctions.StartExecution");
         assert_eq!(sfn, Some(ServiceName::new("states")));
+        let config =
+            reg.lookup_by_target_prefix("StarlingDoveService.DescribeAggregationAuthorizations");
+        assert_eq!(config, Some(ServiceName::new("config")));
     }
 
     #[test]

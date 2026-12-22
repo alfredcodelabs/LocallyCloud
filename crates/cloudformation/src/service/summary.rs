@@ -214,6 +214,9 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::SNS::Topic" => &["TopicArn"],
         "AWS::EC2::VPC" => &["VpcId"],
         crate::provision::dhcp::OPTIONS => &["DhcpOptionsId"],
+        crate::provision::config_aggregation::RESOURCE_TYPE => {
+            &["AuthorizedAccountId,AuthorizedAwsRegion"]
+        }
         crate::provision::dhcp::ASSOCIATION => &["DhcpOptionsId,VpcId"],
         _ => &[],
     }
@@ -256,7 +259,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 22, // Additional resource identifiers have schema or observed coverage below.
+            expected.len() + 23, // Additional resource identifiers have schema or observed coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -337,6 +340,17 @@ mod tests {
         assert!(summary.contains(
             "<ResourceIdentifiers><member>DhcpOptionsId,VpcId</member></ResourceIdentifiers>"
         ));
+    }
+
+    #[test]
+    fn config_aggregation_summary_matches_aws_get_template_summary() {
+        let template = Template::parse(
+            r#"{"Resources":{"Auth":{"Type":"AWS::Config::AggregationAuthorization"}}}"#,
+        )
+        .unwrap();
+        let summary = render_template_summary(&template, true);
+        assert!(summary.contains("<ResourceIdentifiers><member>AuthorizedAccountId,AuthorizedAwsRegion</member></ResourceIdentifiers>"));
+        assert!(!summary.contains("<Capabilities>"));
     }
 
     #[test]

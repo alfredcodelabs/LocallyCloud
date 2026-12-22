@@ -1,0 +1,355 @@
+use super::*;
+
+const OWNER: &str = "111122223333";
+const OTHER: &str = "777788889999";
+const AGGREGATOR: &str = "444455556666";
+const REGION: &str = "us-east-1";
+const TARGET_REGION: &str = "us-west-2";
+
+struct Fixture {
+    path: std::path::PathBuf,
+    registry: Arc<ServiceRegistry>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            path: std::env::temp_dir()
+                .join(format!("locallycloud-config-{}", uuid::Uuid::new_v4())),
+            registry: Arc::new(ServiceRegistry::new()),
+        }
+    }
+
+    fn handler(&self) -> Handler {
+        let db = StateDb::open(self.path.join("state.sqlite3")).unwrap();
+        Handler {
+            registry: Arc::downgrade(&self.registry),
+            store: Arc::new(Store::new(Arc::new(db), StateCipher::with_key(&[42; 32])).unwrap()),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn request(action: &str, account: &str, region: &str, body: Value) -> ServiceRequest {
+    ServiceRequest {
+        method: Method::POST,
+        uri: "/".parse().unwrap(),
+        headers: [
+            (
+                header::CONTENT_TYPE,
+                http::HeaderValue::from_static(wire::CONTENT_TYPE),
+            ),
+            (
+                http::HeaderName::from_static("x-amz-target"),
+                format!("{}.{action}", wire::TARGET).parse().unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        body: body.to_string().into(),
+        account_id: account.into(),
+        region: region.into(),
+        request_id: "aws-config-test".into(),
+    }
+}
+
+fn pair() -> Value {
+    json!({"AuthorizedAccountId":AGGREGATOR,"AuthorizedAwsRegion":TARGET_REGION})
+}
+
+#[tokio::test]
+async fn create_only_does_not_adopt_existing_grant_and_direct_put_ignores_new_tags() {
+    let fixture = Fixture::new();
+    let handler = fixture.handler();
+    let mut input = pair();
+    input["Tags"] = json!([{"Key":"owner","Value":"original"}]);
+    let first = handler
+        .handle_operation(request(
+            "PutAggregationAuthorization",
+            OWNER,
+            REGION,
+            input.clone(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let grant = &first["AggregationAuthorization"];
+    let arn = format!(
+        "arn:aws:config:{REGION}:{OWNER}:aggregation-authorization/{AGGREGATOR}/{TARGET_REGION}"
+    );
+    assert_eq!(grant["AggregationAuthorizationArn"], arn);
+    assert!(grant["CreationTime"].is_number());
+    assert!(grant.get("Tags").is_none());
+
+    input["Tags"] = json!([{"Key":"owner","Value":"updated"}]);
+    let mut request_with_precondition =
+        request("PutAggregationAuthorization", OWNER, REGION, input);
+    request_with_precondition
+        .headers
+        .insert(header::IF_NONE_MATCH, http::HeaderValue::from_static("*"));
+    assert_eq!(
+        handler
+            .handle_operation(request_with_precondition.clone())
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    request_with_precondition.headers.insert(
+        "x-locallycloud-verified-internal-scope",
+        http::HeaderValue::from_static("1"),
+    );
+    assert!(matches!(
+        handler.handle_operation(request_with_precondition).await,
+        Err(Error::Exists)
+    ));
+
+    assert!(matches!(
+        handler
+            .handle_operation(request(
+                "TagResource",
+                OTHER,
+                REGION,
+                json!({"ResourceArn":arn,"Tags":[{"Key":"owner","Value":"foreign"}]})
+            ))
+            .await,
+        Err(Error::NotFound)
+    ));
+    let tags = handler
+        .handle_operation(request(
+            "ListTagsForResource",
+            OWNER,
+            REGION,
+            json!({"ResourceArn":arn}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tags["Tags"], json!([{"Key":"owner","Value":"original"}]));
+
+    handler
+        .handle_operation(request(
+            "TagResource",
+            OWNER,
+            REGION,
+            json!({"ResourceArn":arn,"Tags":[{"Key":"owner","Value":"current"}]}),
+        ))
+        .await
+        .unwrap();
+    drop(handler);
+    let handler = fixture.handler();
+    let tags = handler
+        .handle_operation(request(
+            "ListTagsForResource",
+            OWNER,
+            REGION,
+            json!({"ResourceArn":arn}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tags["Tags"], json!([{"Key":"owner","Value":"current"}]));
+    handler
+        .handle_operation(request(
+            "UntagResource",
+            OWNER,
+            REGION,
+            json!({"ResourceArn":arn,"TagKeys":["owner"]}),
+        ))
+        .await
+        .unwrap();
+    let tags = handler
+        .handle_operation(request(
+            "ListTagsForResource",
+            OWNER,
+            REGION,
+            json!({"ResourceArn":arn}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tags["Tags"], json!([]));
+    for _ in 0..2 {
+        let response = handler
+            .handle(request(
+                "DeleteAggregationAuthorization",
+                OWNER,
+                REGION,
+                pair(),
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 32)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn cursor_is_scoped_and_wire_shape_is_strict() {
+    let fixture = Fixture::new();
+    let handler = fixture.handler();
+    for region in ["us-west-2", "us-east-2"] {
+        let mut input = pair();
+        input["AuthorizedAwsRegion"] = json!(region);
+        handler
+            .handle_operation(request("PutAggregationAuthorization", OWNER, REGION, input))
+            .await
+            .unwrap();
+    }
+    let first = handler
+        .handle_operation(request(
+            "DescribeAggregationAuthorizations",
+            OWNER,
+            REGION,
+            json!({"Limit":1}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = &first["NextToken"];
+    assert_eq!(
+        first["AggregationAuthorizations"][0]["AuthorizedAwsRegion"],
+        "us-east-2"
+    );
+    let next = handler
+        .handle_operation(request(
+            "DescribeAggregationAuthorizations",
+            OWNER,
+            REGION,
+            json!({"Limit":1,"NextToken":token}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        next["AggregationAuthorizations"][0]["AuthorizedAwsRegion"],
+        "us-west-2"
+    );
+    assert!(next.get("NextToken").is_none());
+    for (account, region) in [(OTHER, REGION), (OWNER, TARGET_REGION)] {
+        assert!(matches!(
+            handler
+                .handle_operation(request(
+                    "DescribeAggregationAuthorizations",
+                    account,
+                    region,
+                    json!({"NextToken":token})
+                ))
+                .await,
+            Err(Error::InvalidNextToken)
+        ));
+    }
+    assert!(matches!(
+        handler
+            .handle_operation(request(
+                "DescribeAggregationAuthorizations.extra",
+                OWNER,
+                REGION,
+                json!({})
+            ))
+            .await,
+        Err(Error::UnknownOperation)
+    ));
+}
+
+#[tokio::test]
+async fn tagged_creation_requires_tag_permission_before_writing() {
+    use locallycloud_core::integration::authorization::AuthorizationError;
+
+    struct Iam;
+    #[async_trait::async_trait]
+    impl NativeHandler for Iam {
+        async fn handle(&self, _: ServiceRequest) -> Response {
+            StatusCode::NOT_IMPLEMENTED.into_response()
+        }
+    }
+    impl AuthorizationEvaluator for Iam {
+        fn strict_sigv4_required(&self) -> bool {
+            true
+        }
+
+        fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError> {
+            match request.action.as_str() {
+                "config:TagResource" => {
+                    assert_eq!(request.context["aws:TagKeys"], ["owner"]);
+                    Err(AuthorizationError::Denied)
+                }
+                "config:PutAggregationAuthorization" => {
+                    assert_eq!(request.resource, format!("arn:aws:config:{REGION}:{OWNER}:aggregation-authorization/{AGGREGATOR}/{TARGET_REGION}"));
+                    Ok(())
+                }
+                "config:DescribeAggregationAuthorizations" => {
+                    assert_eq!(request.resource, "*");
+                    Ok(())
+                }
+                _ => Err(AuthorizationError::Denied),
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    fixture
+        .registry
+        .register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            Arc::new(Iam),
+            Arc::new(Iam),
+        );
+    let handler = fixture.handler();
+    let signed = |action, body| {
+        let mut signed = request(action, OWNER, REGION, body);
+        signed.headers.insert(
+            "x-locallycloud-verified-external-sigv4",
+            http::HeaderValue::from_static("1"),
+        );
+        signed.headers.insert(
+            header::AUTHORIZATION,
+            http::HeaderValue::from_static(
+                "AWS4-HMAC-SHA256 Credential=fixture/20261221/us-east-1/config/aws4_request",
+            ),
+        );
+        signed
+    };
+
+    let mut tagged = pair();
+    tagged["Tags"] = json!([{"Key":"owner","Value":"fixture"}]);
+    assert!(matches!(
+        handler
+            .handle_operation(signed("PutAggregationAuthorization", tagged))
+            .await,
+        Err(Error::Denied)
+    ));
+    let state = handler
+        .handle_operation(signed("DescribeAggregationAuthorizations", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state["AggregationAuthorizations"], json!([]));
+
+    assert!(matches!(
+        handler
+            .handle_operation(request(
+                "PutAggregationAuthorization",
+                OWNER,
+                REGION,
+                pair()
+            ))
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(handler
+        .handle_operation(signed("PutAggregationAuthorization", pair()))
+        .await
+        .unwrap()
+        .is_some());
+}

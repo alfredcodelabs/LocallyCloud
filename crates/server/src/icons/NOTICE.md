@@ -3,7 +3,7 @@ AWS Architecture Icons
 
 These service icons are the property of Amazon Web Services, Inc.
 Sources: https://awsfundamentals.com/aws-icons (the original DynamoDB, S3, Lambda,
-CloudWatch, Step Functions and SQS SVGs) and https://aws-icons.com/
+CloudWatch, Step Functions, SQS and AWS Config SVGs) and https://aws-icons.com/
 (service SVGs served by https://icon.icepanel.io/AWS/svg/).
 Amplify, Cost Explorer, Organizations, Resource Access Manager, Simple Email
 Service and the Cloud Financial Management category come from the July 2026

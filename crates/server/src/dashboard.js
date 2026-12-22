@@ -182,7 +182,7 @@
     }
     const SERVICE_NAMES = {
       acm: "AWS Certificate Manager", apigatewayv2: "API Gateway V2", "execute-api": "API Gateway · Invoke",
-      "arc-region-switch": "ARC Region Switch", athena: "Athena", cloudfront: "CloudFront", cloudtrail: "CloudTrail",
+      "arc-region-switch": "ARC Region Switch", athena: "Athena", cloudfront: "CloudFront", cloudtrail: "CloudTrail", config: "AWS Config",
       "cognito-idp": "Cognito User Pools", ec2: "EC2", ecr: "ECR", ecs: "ECS", elasticloadbalancing: "Elastic Load Balancing",
       glue: "Glue", iam: "IAM", kinesis: "Kinesis Data Streams", rds: "RDS", "rds-data": "RDS Data API",
       route53: "Route 53", "route53-recovery-cluster": "ARC Recovery Cluster",

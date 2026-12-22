@@ -214,6 +214,14 @@ const RULES: &[Rule] = &[
         create_only: &[("/ApiId", None)],
     },
     Rule {
+        resource_type: super::config_aggregation::RESOURCE_TYPE,
+        name: None,
+        create_only: &[
+            ("/AuthorizedAccountId", None),
+            ("/AuthorizedAwsRegion", None),
+        ],
+    },
+    Rule {
         resource_type: super::dhcp::OPTIONS,
         name: None,
         create_only: &[
@@ -319,6 +327,12 @@ pub(crate) fn changes_create_only_properties(
 ) -> bool {
     rule(resource_type).is_some_and(|rule| {
         rule.create_only.iter().any(|(pointer, default)| {
+            if resource_type == super::config_aggregation::RESOURCE_TYPE
+                && *pointer == "/AuthorizedAccountId"
+            {
+                return super::config_aggregation::authorized_account(previous)
+                    != super::config_aggregation::authorized_account(props);
+            }
             effective(previous, pointer, *default) != effective(props, pointer, *default)
         })
     })

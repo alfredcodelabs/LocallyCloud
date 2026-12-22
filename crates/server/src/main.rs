@@ -941,6 +941,14 @@ async fn main() {
     {
         let registry = registry.clone();
         let state = state.clone();
+        initialize_persistent_service("config", move || {
+            locallycloud_aws_config::register_with_state(&registry, state)
+        })
+        .await;
+    }
+    {
+        let registry = registry.clone();
+        let state = state.clone();
         initialize_persistent_service("oam", move || {
             locallycloud_oam::register_with_state(&registry, state)
         })

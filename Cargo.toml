@@ -51,6 +51,7 @@ members = [
     "crates/cloudfront",
     "crates/amplify",
     "crates/appconfig",
+    "crates/aws-config",
     "crates/oam",
     "crates/architecture",
 ]
@@ -172,6 +173,7 @@ locallycloud-acm = { path = "crates/acm" }
 locallycloud-cloudfront = { path = "crates/cloudfront" }
 locallycloud-amplify = { path = "crates/amplify" }
 locallycloud-appconfig = { path = "crates/appconfig" }
+locallycloud-aws-config = { path = "crates/aws-config" }
 locallycloud-oam = { path = "crates/oam" }
 locallycloud-architecture = { path = "crates/architecture" }
 
