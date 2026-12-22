@@ -342,6 +342,7 @@ impl EcrHandler {
             }
             "DeleteRepository"
             | "ListImages"
+            | "DescribeImages"
             | "BatchDeleteImage"
             | "GetRepositoryPolicy"
             | "SetRepositoryPolicy"

@@ -65,14 +65,14 @@ impl ParameterStore {
         Ok(store)
     }
 
-    fn persist(&self, key: &StoreKey, record: Option<&ParameterRecord>) -> Result<(), SsmError> {
+    fn persist(&self, key: &StoreKey, record: &ParameterRecord) -> Result<(), SsmError> {
         self.persist_with_history(key, record, None)
     }
 
     fn persist_with_history(
         &self,
         key: &StoreKey,
-        record: Option<&ParameterRecord>,
+        record: &ParameterRecord,
         previous: Option<&ParameterVersion>,
     ) -> Result<(), SsmError> {
         let Some(state) = &self.state else {
@@ -85,28 +85,15 @@ impl ParameterStore {
                     *version >= history::oldest_retained(previous.version + 1)
                 });
                 versions.insert(previous.version, previous.clone());
-            } else if record.is_none() {
-                self.historical.remove(key);
             }
             return Ok(());
         };
         let mut db = state.connection().map_err(|_| SsmError::Persistence)?;
         let tx = db.transaction().map_err(|_| SsmError::Persistence)?;
-        match record {
-            Some(record) => {
-                let json = serde_json::to_vec(record).map_err(|_| SsmError::Persistence)?;
-                tx.execute("INSERT INTO ssm_parameters(account_id,region,name,record) VALUES (?1,?2,?3,?4) ON CONFLICT(account_id,region,name) DO UPDATE SET record=excluded.record",
-                    params![key.scope.account_id, key.scope.region, key.name, json]).map_err(|_| SsmError::Persistence)?;
-            }
-            None => {
-                tx.execute(
-                    "DELETE FROM ssm_parameters WHERE account_id=?1 AND region=?2 AND name=?3",
-                    params![key.scope.account_id, key.scope.region, key.name],
-                )
-                .map_err(|_| SsmError::Persistence)?;
-            }
-        }
-        history::persist_versions(&tx, key, record, previous)?;
+        let json = serde_json::to_vec(record).map_err(|_| SsmError::Persistence)?;
+        tx.execute("INSERT INTO ssm_parameters(account_id,region,name,record) VALUES (?1,?2,?3,?4) ON CONFLICT(account_id,region,name) DO UPDATE SET record=excluded.record",
+            params![key.scope.account_id, key.scope.region, key.name, json]).map_err(|_| SsmError::Persistence)?;
+        history::persist_versions(&tx, key, Some(record), previous)?;
         tx.commit().map_err(|_| SsmError::Persistence)
     }
 
@@ -221,7 +208,7 @@ impl ParameterStore {
             }
         };
         let version = record.version;
-        self.persist_with_history(&key, Some(&record), previous.as_ref())?;
+        self.persist_with_history(&key, &record, previous.as_ref())?;
         self.parameters.insert(key, record);
         Ok((version, tier))
     }
@@ -345,7 +332,7 @@ impl ParameterStore {
         if aggregate_bytes > crate::model::MAX_NATIVE_RESOURCE_POLICY_BYTES {
             return Err(SsmError::ResourcePolicyAggregateLimit);
         }
-        self.persist(&key, Some(&record))?;
+        self.persist(&key, &record)?;
         self.parameters.insert(key, record);
         Ok(policy)
     }
@@ -372,7 +359,7 @@ impl ParameterStore {
             return Err(SsmError::ResourcePolicyConflict);
         }
         record.resource_policies.remove(id);
-        self.persist(&key, Some(&record))?;
+        self.persist(&key, &record)?;
         self.parameters.insert(key, record);
         Ok(())
     }
@@ -434,14 +421,55 @@ impl ParameterStore {
     }
 
     pub(crate) fn delete(&self, scope: &Scope, name: &str) -> Result<(), SsmError> {
-        let _serial = self.mutation.lock().map_err(|_| SsmError::Internal)?;
-        let key = StoreKey::new(scope, name);
-        if !self.parameters.contains_key(&key) {
+        let (deleted, _) = self.delete_many(scope, std::iter::once(name), |_, _| Ok(()))?;
+        if deleted.is_empty() {
             return Err(SsmError::ParameterNotFound);
         }
-        self.persist(&key, None)?;
-        self.parameters.remove(&key);
         Ok(())
+    }
+
+    pub(crate) fn delete_many<'a>(
+        &self,
+        scope: &Scope,
+        names: impl Iterator<Item = &'a str>,
+        mut authorize: impl FnMut(&str, BTreeMap<String, String>) -> Result<(), SsmError>,
+    ) -> Result<(Vec<String>, Vec<String>), SsmError> {
+        let _serial = self.mutation.lock().map_err(|_| SsmError::Internal)?;
+        let mut keys = Vec::new();
+        let mut missing = Vec::new();
+        for name in names {
+            let key = StoreKey::new(scope, name);
+            let tags = self.parameters.get(&key).map(|record| record.tags.clone());
+            let exists = tags.is_some();
+            authorize(name, tags.unwrap_or_default())?;
+            if exists {
+                keys.push(key);
+            } else {
+                missing.push(name.to_owned());
+            }
+        }
+        if let Some(state) = self.state.as_ref().filter(|_| !keys.is_empty()) {
+            let mut db = state.connection().map_err(|_| SsmError::Persistence)?;
+            let tx = db.transaction().map_err(|_| SsmError::Persistence)?;
+            for key in &keys {
+                tx.execute(
+                    "DELETE FROM ssm_parameters WHERE account_id=?1 AND region=?2 AND name=?3",
+                    params![scope.account_id, scope.region, key.name],
+                )
+                .map_err(|_| SsmError::Persistence)?;
+                history::persist_versions(&tx, key, None, None)?;
+            }
+            tx.commit().map_err(|_| SsmError::Persistence)?;
+        }
+        let deleted = keys
+            .into_iter()
+            .map(|key| {
+                self.parameters.remove(&key);
+                self.historical.remove(&key);
+                key.name
+            })
+            .collect();
+        Ok((deleted, missing))
     }
 
     pub(crate) fn add_tags(
@@ -462,7 +490,7 @@ impl ParameterStore {
             return Err(SsmError::Validation);
         }
         candidate.tags = replacement;
-        self.persist(&StoreKey::new(scope, name), Some(&candidate))?;
+        self.persist(&StoreKey::new(scope, name), &candidate)?;
         self.parameters
             .insert(StoreKey::new(scope, name), candidate);
         Ok(())
@@ -483,7 +511,7 @@ impl ParameterStore {
         for key in keys {
             candidate.tags.remove(key);
         }
-        self.persist(&StoreKey::new(scope, name), Some(&candidate))?;
+        self.persist(&StoreKey::new(scope, name), &candidate)?;
         self.parameters
             .insert(StoreKey::new(scope, name), candidate);
         Ok(())

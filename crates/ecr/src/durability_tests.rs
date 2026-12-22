@@ -217,6 +217,109 @@ fn manifest(config: &str, config_size: usize, layer: &str, layer_size: usize) ->
 }
 
 #[tokio::test]
+async fn describe_images_groups_tags_and_pages_digests_with_scoped_tokens() {
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let repo = json!({"repositoryName":"team/app"});
+    assert_eq!(
+        control(&handler, "CreateRepository", repo.clone()).await.0,
+        StatusCode::OK
+    );
+    let auth = token(&handler).await;
+    let config = blob(&handler, &auth, b"{}").await;
+    let layer = blob(&handler, &auth, b"layer").await;
+    let tagged = manifest(&config, 2, &layer, 5);
+    let mut untagged: Value = serde_json::from_str(&tagged).unwrap();
+    untagged["annotations"] = json!({"example":"second image"});
+    let untagged = untagged.to_string();
+    let untagged_digest = sha256(untagged.as_bytes());
+    for (reference, body) in [
+        ("latest", tagged.as_str()),
+        ("stable", tagged.as_str()),
+        (&untagged_digest, &untagged),
+    ] {
+        assert_eq!(
+            registry(
+                &handler,
+                &auth,
+                Method::PUT,
+                &format!("/v2/team/app/manifests/{reference}"),
+                body.as_bytes(),
+                Some(OCI_MANIFEST)
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+    }
+    let (_, flagged) = control(
+        &handler,
+        "DescribeImages",
+        json!({"repositoryName":"team/app","filter":{"tagStatus":"TAGGED"}}),
+    )
+    .await;
+    assert_eq!(flagged["imageDetails"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        flagged["imageDetails"][0]["imageTags"],
+        json!(["latest", "stable"])
+    );
+    let (_, first) = control(
+        &handler,
+        "DescribeImages",
+        json!({"repositoryName":"team/app","maxResults":1}),
+    )
+    .await;
+    let cursor = &first["nextToken"];
+    assert!(cursor.is_string());
+    let (_, second) = control(
+        &handler,
+        "DescribeImages",
+        json!({"repositoryName":"team/app","nextToken":cursor,"maxResults":1}),
+    )
+    .await;
+    assert!(second.get("nextToken").is_none());
+    let first_digest = first["imageDetails"][0]["imageDigest"].as_str().unwrap();
+    let second_digest = second["imageDetails"][0]["imageDigest"].as_str().unwrap();
+    assert!(first_digest < second_digest);
+    assert!([first_digest, second_digest].contains(&untagged_digest.as_str()));
+    assert_eq!(control(&handler, "DescribeImages",
+        json!({"repositoryName":"team/app","nextToken":cursor,"filter":{"tagStatus":"UNTAGGED"}})).await.0,
+        StatusCode::BAD_REQUEST);
+    let legacy = StateCipher::with_key(&[7; 32])
+        .seal(
+            &[
+                "ecr",
+                "111111111111",
+                "us-east-1",
+                "team/app",
+                "manifest",
+                &untagged_digest,
+            ],
+            untagged.as_bytes(),
+        )
+        .unwrap();
+    db.database
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE ecr_records SET version=1,payload=?1 WHERE kind='manifest' AND id=?2",
+            rusqlite::params![legacy, untagged_digest],
+        )
+        .unwrap();
+    drop(handler);
+    let handler = db.handler(7).unwrap();
+    let (status, restored) = control(
+        &handler,
+        "DescribeImages",
+        json!({"repositoryName":"team/app","filter":{"tagStatus":"UNTAGGED"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored["imageDetails"][0]["imageDigest"], untagged_digest);
+    assert!(restored["imageDetails"][0].get("imagePushedAt").is_none());
+}
+
+#[tokio::test]
 async fn committed_images_restore_lazily_scoped_and_delete_durably() {
     let db = TestDb::new();
     let handler = db.handler(7).unwrap();
@@ -249,6 +352,31 @@ async fn committed_images_restore_lazily_scoped_and_delete_durably() {
         .status(),
         StatusCode::CREATED
     );
+    let tagged = json!({"repositoryName":"team/app","imageIds":[{"imageTag":"latest"}]});
+    let (status, details) = control(&handler, "DescribeImages", tagged.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let detail = &details["imageDetails"][0];
+    assert_eq!(
+        detail["imageDigest"],
+        crate::registry_v2::sha256(body.as_bytes())
+    );
+    assert_eq!(detail["imageTags"], json!(["latest"]));
+    assert_eq!(detail["imageSizeInBytes"], layer.len());
+    assert_eq!(detail["imageManifestMediaType"], OCI_MANIFEST);
+    assert!(detail["imagePushedAt"]
+        .as_f64()
+        .is_some_and(|timestamp| timestamp > 0.0));
+    let (status, error) = control(
+        &handler,
+        "DescribeImages",
+        json!({"repositoryName":"team/app","imageIds":[{"imageTag":"missing"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error["__type"]
+        .as_str()
+        .unwrap()
+        .ends_with("ImageNotFoundException"));
     let unfinished = start(&handler, &auth).await;
     assert_eq!(
         control(
@@ -264,6 +392,9 @@ async fn committed_images_restore_lazily_scoped_and_delete_durably() {
     drop(handler);
     assert!(db.handler(8).is_err());
     let handler = db.handler(7).unwrap();
+    let (status, restored) = control(&handler, "DescribeImages", tagged).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored, details);
     assert_eq!(
         registry(
             &handler,

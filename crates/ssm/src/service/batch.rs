@@ -1,5 +1,13 @@
-//! Batched reads reuse the single-parameter representation and KMS boundary.
+//! Batched parameter operations reuse the single-parameter store and authorization boundary.
 use super::*;
+const MAX_BATCH_NAMES: usize = 10;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(super) struct DeleteRequest {
+    names: Vec<String>,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub(super) struct Request {
@@ -8,13 +16,49 @@ pub(super) struct Request {
 }
 
 impl SsmHandler {
+    pub(super) async fn delete_parameters(
+        &self,
+        input: DeleteRequest,
+        scope: &Scope,
+        request: &ServiceRequest,
+    ) -> Result<Value, SsmError> {
+        if !(1..=MAX_BATCH_NAMES).contains(&input.names.len()) {
+            return Err(SsmError::Validation);
+        }
+        for name in &input.names {
+            validate_name(name)?;
+        }
+        let names = input.names.into_iter().collect::<BTreeSet<_>>();
+        let (store, registry, scope, request) = (
+            self.store.clone(),
+            self.registry.clone(),
+            scope.clone(),
+            request.clone(),
+        );
+        let (deleted, invalid) = tokio::task::spawn_blocking(move || {
+            store.delete_many(&scope, names.iter().map(String::as_str), |name, tags| {
+                Self::authorize_with_tags(
+                    &registry,
+                    &request,
+                    "ssm:DeleteParameters",
+                    &scope.parameter_arn(name),
+                    BTreeMap::new(),
+                    || tags,
+                )
+            })
+        })
+        .await
+        .map_err(|_| SsmError::Internal)??;
+        Ok(json!({"DeletedParameters":deleted,"InvalidParameters":invalid}))
+    }
+
     pub(super) async fn get_parameters(
         &self,
         input: Request,
         scope: &Scope,
         request: &ServiceRequest,
     ) -> Result<Value, SsmError> {
-        if !(1..=10).contains(&input.names.len()) {
+        if !(1..=MAX_BATCH_NAMES).contains(&input.names.len()) {
             return Err(SsmError::Validation);
         }
         // Validate all request shapes before reading or invoking KMS.

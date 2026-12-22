@@ -14,6 +14,8 @@ use crate::{EcrHandler, Repository};
 const LEGACY_MAX_BLOB: usize = 64 * 1024 * 1024;
 const LEGACY_BLOB_INDEX: u32 = 1;
 const FILE_BLOB_INDEX: u32 = 2;
+const MANIFEST_WITH_TIMESTAMP: u32 = 2;
+const TIMESTAMP_BYTES: usize = std::mem::size_of::<f64>();
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,14 +192,18 @@ impl Persistence {
         digest: &str,
         body: &[u8],
         tag: Option<&str>,
+        pushed_at: f64,
     ) -> Result<(), EcrStateError> {
-        let manifest = self.seal(key, "manifest", digest, body)?;
+        let mut record = Vec::with_capacity(body.len() + TIMESTAMP_BYTES);
+        record.extend_from_slice(&pushed_at.to_le_bytes());
+        record.extend_from_slice(body);
+        let manifest = self.seal(key, "manifest", digest, &record)?;
         let tag_payload = tag
             .map(|tag| self.seal(key, "tag", tag, digest.as_bytes()))
             .transpose()?;
         let mut connection = self.database.connection()?;
         let transaction = connection.transaction()?;
-        transaction.execute("INSERT INTO ecr_records(account,region,repository,kind,id,version,payload) VALUES (?1,?2,?3,'manifest',?4,1,?5) ON CONFLICT(account,region,repository,kind,id) DO UPDATE SET payload=excluded.payload",params![key.account,key.region,key.name,digest,manifest])?;
+        transaction.execute("INSERT INTO ecr_records(account,region,repository,kind,id,version,payload) VALUES (?1,?2,?3,'manifest',?4,?5,?6) ON CONFLICT(account,region,repository,kind,id) DO UPDATE SET version=excluded.version,payload=excluded.payload",params![key.account,key.region,key.name,digest,MANIFEST_WITH_TIMESTAMP,manifest])?;
         if let (Some(tag), Some(payload)) = (tag, tag_payload) {
             transaction.execute("INSERT INTO ecr_records(account,region,repository,kind,id,version,payload) VALUES (?1,?2,?3,'tag',?4,1,?5) ON CONFLICT(account,region,repository,kind,id) DO UPDATE SET payload=excluded.payload",params![key.account,key.region,key.name,tag,payload])?;
         }
@@ -251,7 +257,8 @@ impl Persistence {
                     (kind.as_str(), version),
                     ("repository", 1 | 2)
                         | ("blob-index", LEGACY_BLOB_INDEX | FILE_BLOB_INDEX)
-                        | ("manifest" | "tag", 1)
+                        | ("manifest", 1 | MANIFEST_WITH_TIMESTAMP)
+                        | ("tag", 1)
                 ) || crate::validate_repository_name(&key.name).is_err()
                     || payload.len() > MAX_MANIFEST + 64
                 {
@@ -344,21 +351,30 @@ impl Persistence {
                         handler.registry_v2.restore_blob(&key, id, blob)?;
                     }
                     "manifest" => {
-                        if clear.len() > MAX_MANIFEST || crate::registry_v2::sha256(&clear) != id {
+                        let clear = bytes::Bytes::from(clear);
+                        let (body, pushed_at) = if version == MANIFEST_WITH_TIMESTAMP {
+                            let prefix =
+                                clear.first_chunk::<TIMESTAMP_BYTES>().ok_or_else(invalid)?;
+                            let timestamp = f64::from_le_bytes(*prefix);
+                            if !timestamp.is_finite() || timestamp < 0.0 {
+                                return Err(invalid());
+                            }
+                            (clear.slice(TIMESTAMP_BYTES..), Some(timestamp))
+                        } else {
+                            (clear, None)
+                        };
+                        if body.len() > MAX_MANIFEST || crate::registry_v2::sha256(&body) != id {
                             return Err(invalid());
                         }
-                        let value: serde_json::Value = serde_json::from_slice(&clear)?;
+                        let value: serde_json::Value = serde_json::from_slice(&body)?;
                         let media = match value["mediaType"].as_str() {
                             Some(OCI_MANIFEST) => OCI_MANIFEST,
                             Some(DOCKER_MANIFEST) => DOCKER_MANIFEST,
                             _ => return Err(invalid()),
                         };
-                        handler.registry_v2.restore_manifest(
-                            &key,
-                            id,
-                            bytes::Bytes::from(clear),
-                            media,
-                        )?;
+                        handler
+                            .registry_v2
+                            .restore_manifest(&key, id, body, media, pushed_at)?;
                     }
                     "tag" => {
                         let digest = String::from_utf8(clear)?;

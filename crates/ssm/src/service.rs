@@ -169,6 +169,10 @@ impl SsmHandler {
                 self.delete_parameter(decode(&request.body)?, &scope, request)
                     .await
             }
+            Operation::DeleteParameters => {
+                self.delete_parameters(decode(&request.body)?, &scope, request)
+                    .await
+            }
             Operation::AddTagsToResource => {
                 self.add_tags(decode(&request.body)?, &scope, request).await
             }
@@ -519,7 +523,7 @@ impl SsmHandler {
         resource: &str,
         context: BTreeMap<String, Vec<String>>,
     ) -> Result<(), SsmError> {
-        self.authorize_with_tags(request, action, resource, context, || {
+        Self::authorize_with_tags(&self.registry, request, action, resource, context, || {
             let scope = Scope::new(&request.account_id, &request.region);
             resource
                 .strip_prefix(&scope.parameter_arn(""))
@@ -530,7 +534,7 @@ impl SsmHandler {
     }
 
     fn authorize_with_tags(
-        &self,
+        registry: &Weak<ServiceRegistry>,
         request: &ServiceRequest,
         action: &str,
         resource: &str,
@@ -541,8 +545,7 @@ impl SsmHandler {
             verified_caller, AuthorizationRequest,
         };
         use locallycloud_core::registry::ServiceName;
-        let Some(evaluator) = self
-            .registry
+        let Some(evaluator) = registry
             .upgrade()
             .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")))
         else {
@@ -730,6 +733,85 @@ mod persistence_tests {
             account_id: "000000000000".into(),
             request_id: "test".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn delete_parameters_validates_first_and_rolls_back_the_batch_on_storage_failure() {
+        let registry = ServiceRegistry::with_known_services();
+        let directory = std::env::temp_dir().join(format!("ssm-delete-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(StateDb::open(directory.join("state.sqlite3")).unwrap());
+        let handler = SsmHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
+        for name in ["/batch/a", "/batch/b"] {
+            for value in ["old", "current"] {
+                let result = handler
+                    .handle(request(
+                        "PutParameter",
+                        json!({"Name":name,"Value":value,"Overwrite":true}),
+                    ))
+                    .await;
+                assert_eq!(result.status(), 200);
+            }
+        }
+        let invalid = handler
+            .handle(request(
+                "DeleteParameters",
+                json!({"Names":["/batch/a","arn:invalid"]}),
+            ))
+            .await;
+        assert_eq!(invalid.status(), 400);
+        state
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER block_delete BEFORE DELETE ON ssm_parameters
+             WHEN OLD.name = '/batch/b' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            )
+            .unwrap();
+        let body = json!({"Names":["/batch/b","/batch/missing","/batch/a"]});
+        let response = handler
+            .handle(request("DeleteParameters", body.clone()))
+            .await;
+        assert_eq!(response.status(), 500);
+        drop(handler);
+        let handler = SsmHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
+        assert_eq!(
+            handler
+                .handle(request("GetParameter", json!({"Name":"/batch/a:1"})))
+                .await
+                .status(),
+            200
+        );
+        state
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER block_delete")
+            .unwrap();
+        let response = handler.handle(request("DeleteParameters", body)).await;
+        assert_eq!(response.status(), 200);
+        let result: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(
+            result,
+            json!({"DeletedParameters":["/batch/a","/batch/b"],"InvalidParameters":["/batch/missing"]})
+        );
+        drop(handler);
+        let restarted = SsmHandler::with_state(Arc::downgrade(&registry), state).unwrap();
+        assert_eq!(
+            restarted
+                .handle(request("GetParameter", json!({"Name":"/batch/a"})))
+                .await
+                .status(),
+            400
+        );
+        assert_eq!(
+            restarted
+                .handle(request("GetParameter", json!({"Name":"/batch/a:1"})))
+                .await
+                .status(),
+            400
+        );
+        drop(restarted);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]

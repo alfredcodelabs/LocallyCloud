@@ -21,6 +21,7 @@ pub(crate) enum Operation {
     GetParametersByPath,
     DescribeParameters,
     DeleteParameter,
+    DeleteParameters,
     AddTagsToResource,
     RemoveTagsFromResource,
     ListTagsForResource,

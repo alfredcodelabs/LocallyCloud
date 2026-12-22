@@ -105,10 +105,53 @@ impl BlobSource {
 #[derive(Default)]
 struct Repository {
     blobs: BTreeMap<String, Blob>,
-    manifests: BTreeMap<String, (Bytes, &'static str)>,
+    manifests: BTreeMap<String, Manifest>,
     tags: BTreeMap<String, String>,
     uploads: BTreeMap<String, UploadSlot>,
     immutable_tags: bool,
+}
+
+struct Manifest {
+    body: Bytes,
+    media_type: &'static str,
+    pushed_at: Option<f64>,
+    layer_size: u64,
+    artifact_media_type: Option<String>,
+}
+
+impl Manifest {
+    fn new(
+        body: Bytes,
+        media_type: &'static str,
+        pushed_at: Option<f64>,
+        value: &Value,
+    ) -> Option<Self> {
+        let layer_size = value["layers"]
+            .as_array()?
+            .iter()
+            .try_fold(0u64, |size, layer| {
+                size.checked_add(layer["size"].as_u64()?)
+            })?;
+        let artifact_media_type = value["artifactType"]
+            .as_str()
+            .or_else(|| value["config"]["mediaType"].as_str())
+            .map(str::to_owned);
+        Some(Self {
+            body,
+            media_type,
+            pushed_at,
+            layer_size,
+            artifact_media_type,
+        })
+    }
+}
+
+pub(crate) struct ImageDetailsQuery<'a> {
+    pub(crate) identifiers: &'a [ImageId<'a>],
+    pub(crate) tagged: Option<bool>,
+    pub(crate) active: bool,
+    pub(crate) after: Option<&'a str>,
+    pub(crate) limit: usize,
 }
 #[derive(Clone, Default)]
 pub(crate) struct RegistryV2Handler {
@@ -208,6 +251,7 @@ impl RegistryV2Handler {
         digest: String,
         body: Bytes,
         media: &'static str,
+        pushed_at: Option<f64>,
     ) -> Result<(), EcrStateError> {
         let mut repos = self
             .repos
@@ -220,7 +264,9 @@ impl RegistryV2Handler {
         if !valid_manifest(&value, media, &repo.blobs) {
             return Err(std::io::Error::other("ECR manifest references invalid blob").into());
         }
-        repo.manifests.insert(digest, (body, media));
+        let manifest = Manifest::new(body, media, pushed_at, &value)
+            .ok_or_else(|| std::io::Error::other("ECR manifest metadata is invalid"))?;
+        repo.manifests.insert(digest, manifest);
         Ok(())
     }
 
@@ -469,6 +515,64 @@ impl RegistryV2Handler {
         }
         Some(ids)
     }
+
+    pub(crate) fn image_details(
+        &self,
+        key: &RepoKey,
+        query: ImageDetailsQuery<'_>,
+    ) -> Result<Vec<Value>, EcrImageError> {
+        let repos = self.repos.lock().map_err(|_| EcrImageError::Unavailable)?;
+        let repo = repos.get(key).ok_or(EcrImageError::RepositoryNotFound)?;
+        let mut selected = BTreeSet::new();
+        for id in query.identifiers {
+            let digest = match id {
+                ImageId::Digest(digest) => Some(*digest),
+                ImageId::Tag(tag) => repo.tags.get(*tag).map(String::as_str),
+                ImageId::TaggedDigest { tag, digest } => repo
+                    .tags
+                    .get(*tag)
+                    .filter(|actual| actual.as_str() == *digest)
+                    .map(String::as_str),
+            }
+            .filter(|digest| repo.manifests.contains_key(*digest))
+            .ok_or(EcrImageError::ImageNotFound)?;
+            selected.insert(digest);
+        }
+        if !query.active {
+            return Ok(Vec::new());
+        }
+        let mut tags = BTreeMap::<&str, Vec<&str>>::new();
+        for (tag, digest) in &repo.tags {
+            tags.entry(digest).or_default().push(tag);
+        }
+        Ok(repo.manifests
+            .iter()
+            .filter(|(digest, _)| {
+                (selected.is_empty() || selected.contains(digest.as_str()))
+                    && query.after.is_none_or(|after| digest.as_str() > after)
+                    && query
+                        .tagged
+                        .is_none_or(|tagged| tagged == tags.contains_key(digest.as_str()))
+            })
+            .take(query.limit)
+            .map(|(digest, manifest)| {
+                let mut detail = json!({
+                    "registryId": key.account, "repositoryName": key.name, "imageDigest": digest,
+                    "imageTags": tags.get(digest.as_str()).map_or(&[][..], Vec::as_slice),
+                    "imageSizeInBytes": manifest.layer_size, "imageManifestMediaType": manifest.media_type,
+                    "imageStatus": "ACTIVE",
+                });
+                if let Some(pushed_at) = manifest.pushed_at {
+                    detail["imagePushedAt"] = json!(pushed_at);
+                }
+                if let Some(media_type) = &manifest.artifact_media_type {
+                    detail["artifactMediaType"] = json!(media_type);
+                }
+                detail
+            })
+            .collect())
+    }
+
     pub(crate) fn image_blobs(
         &self,
         account: &str,
@@ -490,8 +594,8 @@ impl RegistryV2Handler {
             } else {
                 repo.tags.get(reference)?
             };
-            let (manifest, _) = repo.manifests.get(digest)?;
-            let value: Value = serde_json::from_slice(manifest).ok()?;
+            let manifest = repo.manifests.get(digest)?;
+            let value: Value = serde_json::from_slice(&manifest.body).ok()?;
             if !execution_blob_budget(&value) {
                 return None;
             }
@@ -550,11 +654,11 @@ impl RegistryV2Handler {
                 EcrImageReference::Digest(digest) => Some(digest),
             }
             .ok_or(EcrImageError::ImageNotFound)?;
-            let (manifest, _) = repo
+            let manifest = repo
                 .manifests
                 .get(digest)
                 .ok_or(EcrImageError::ImageNotFound)?;
-            let value: Value = serde_json::from_slice(manifest).map_err(|_| corrupt())?;
+            let value: Value = serde_json::from_slice(&manifest.body).map_err(|_| corrupt())?;
             let config_type = value["config"]["mediaType"].as_str().unwrap_or_default();
             if !matches!(config_type, OCI_IMAGE_CONFIG | DOCKER_IMAGE_CONFIG) {
                 return Err(EcrImageError::UnsupportedManifest(config_type.to_owned()));
@@ -1018,10 +1122,24 @@ impl RegistryV2Handler {
                         "Repository tag is immutable",
                     );
                 }
+                let pushed_at = repo
+                    .manifests
+                    .get(&digest)
+                    .and_then(|entry| entry.pushed_at)
+                    .unwrap_or_else(crate::now_epoch);
+                let Some(manifest) =
+                    Manifest::new(request.body.clone(), media_type, Some(pushed_at), &manifest)
+                else {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "MANIFEST_INVALID",
+                        "Manifest metadata is invalid",
+                    );
+                };
                 if let Some(persistence) = &self.persistence {
                     let tag = (!reference.starts_with("sha256:")).then_some(reference);
                     if persistence
-                        .save_manifest(&key, &digest, &request.body, tag)
+                        .save_manifest(&key, &digest, &request.body, tag, pushed_at)
                         .is_err()
                     {
                         return error(
@@ -1031,8 +1149,7 @@ impl RegistryV2Handler {
                         );
                     }
                 }
-                repo.manifests
-                    .insert(digest.clone(), (request.body.clone(), media_type));
+                repo.manifests.insert(digest.clone(), manifest);
                 if !reference.starts_with("sha256:") {
                     repo.tags.insert(reference.into(), digest.clone());
                 }
@@ -1053,7 +1170,10 @@ impl RegistryV2Handler {
                 } else {
                     repo.tags.get(reference).map(String::as_str).unwrap_or("")
                 };
-                let Some((body, media_type)) = repo.manifests.get(digest) else {
+                let Some(Manifest {
+                    body, media_type, ..
+                }) = repo.manifests.get(digest)
+                else {
                     return error(
                         StatusCode::NOT_FOUND,
                         "MANIFEST_UNKNOWN",

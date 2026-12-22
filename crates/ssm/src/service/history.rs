@@ -241,7 +241,8 @@ impl SsmHandler {
         action: &str,
     ) -> Result<LabelAuthorization, SsmError> {
         let authorization = self.store.label_authorization(scope, name);
-        self.authorize_with_tags(
+        Self::authorize_with_tags(
+            &self.registry,
             request,
             action,
             &scope.parameter_arn(name),

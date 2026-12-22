@@ -259,7 +259,7 @@ impl ParameterStore {
             }
         };
         if previous != current.labels {
-            self.persist(&key, Some(&current))?;
+            self.persist(&key, &current)?;
             self.parameters.insert(key, current);
         }
         Ok((version, removed))

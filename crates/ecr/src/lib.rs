@@ -406,6 +406,7 @@ impl EcrHandler {
             "DescribeRepositories" => self.describe_repositories(body, region, account),
             "DeleteRepository" => self.delete_repository(body, region, account),
             "ListImages" => self.list_images(body, region, account),
+            "DescribeImages" => self.describe_images(body, region, account),
             "ListTagsForResource" | "TagResource" | "UntagResource" => {
                 self.repository_tags(operation, body, region, account)
             }
@@ -720,6 +721,116 @@ impl EcrHandler {
                 region,
                 &context,
                 &image_cursor(&image_ids[end - 1]),
+            ));
+        }
+        Ok(output)
+    }
+
+    fn describe_images(
+        &self,
+        body: &Map<String, Value>,
+        region: &str,
+        account: &str,
+    ) -> Result<Value, AwsError> {
+        validate_registry_id(body, account)?;
+        let name = required_repository_name(body)?;
+        let max_results = optional_max_results(body, DEFAULT_PAGE_SIZE)?;
+        let identifiers = match body.get("imageIds") {
+            Some(ids) => {
+                if body.contains_key("maxResults") || body.contains_key("nextToken") {
+                    return Err(invalid(
+                        "imageIds cannot be combined with maxResults or nextToken",
+                    ));
+                }
+                let ids = ids
+                    .as_array()
+                    .filter(|ids| (1..=MAX_BATCH_IMAGE_IDS).contains(&ids.len()))
+                    .ok_or_else(|| {
+                        invalid(&format!(
+                            "imageIds must contain between 1 and {MAX_BATCH_IMAGE_IDS} items"
+                        ))
+                    })?;
+                ids.iter()
+                    .map(parse_image_id)
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            None => Vec::new(),
+        };
+        let (tag_status, image_status) = if let Some(filter) = body.get("filter") {
+            let filter = filter
+                .as_object()
+                .ok_or_else(|| invalid("filter must be an object"))?;
+            reject_unknown_fields(filter, &["tagStatus", "imageStatus"], "filter")?;
+            (
+                optional_enum(filter, "tagStatus", &["ANY", "TAGGED", "UNTAGGED"], "ANY")?,
+                optional_enum(
+                    filter,
+                    "imageStatus",
+                    &["ANY", "ACTIVE", "ARCHIVED", "ACTIVATING"],
+                    "ACTIVE",
+                )?,
+            )
+        } else {
+            ("ANY", "ACTIVE")
+        };
+        let context = format!("{name}:{tag_status}:{image_status}");
+        let after = body
+            .get("nextToken")
+            .map(|token| {
+                let token = token
+                    .as_str()
+                    .ok_or_else(|| invalid("nextToken must be a string"))?;
+                let cursor = decode_token(token, "DescribeImages", account, region, &context)?;
+                if !registry_v2::valid_digest(&cursor) {
+                    return Err(invalid("nextToken is invalid or expired"));
+                }
+                Ok(cursor)
+            })
+            .transpose()?;
+        let key = registry_v2::RepoKey {
+            account: account.into(),
+            region: region.into(),
+            name: name.into(),
+        };
+        let mut details = self
+            .registry_v2
+            .image_details(
+                &key,
+                registry_v2::ImageDetailsQuery {
+                    identifiers: &identifiers,
+                    tagged: match tag_status {
+                        "TAGGED" => Some(true),
+                        "UNTAGGED" => Some(false),
+                        _ => None,
+                    },
+                    active: matches!(image_status, "ACTIVE" | "ANY"),
+                    after: after.as_deref(),
+                    limit: max_results + 1,
+                },
+            )
+            .map_err(|error| match error {
+                EcrImageError::RepositoryNotFound => repository_not_found(name, account),
+                EcrImageError::ImageNotFound => {
+                    AwsError::new("ImageNotFoundException", "Requested image not found", 400)
+                }
+                _ => AwsError::new("ServerException", "ECR registry state is unavailable", 500),
+            })?;
+        let more = details.len() > max_results;
+        details.truncate(max_results);
+        let mut output = json!({"imageDetails": details});
+        if more {
+            let cursor = details
+                .last()
+                .and_then(|item| item["imageDigest"].as_str())
+                .ok_or_else(|| {
+                    AwsError::new("ServerException", "ECR image cursor unavailable", 500)
+                })?;
+            output["nextToken"] = json!(encode_token(
+                "DescribeImages",
+                account,
+                region,
+                &context,
+                cursor
             ));
         }
         Ok(output)

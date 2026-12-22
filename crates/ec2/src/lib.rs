@@ -1441,7 +1441,7 @@ impl Ec2Handler {
             "AssociateRouteTable" => self.associate_route_table(key, input),
             "DisassociateRouteTable" => self.disassociate_route_table(key, input),
             "CreateVpcEndpoint" => self.create_vpc_endpoint(key, &req.region, input),
-            "DescribeVpcEndpoints" => self.describe_vpc_endpoints(key, input),
+            "DescribeVpcEndpoints" => self.describe_vpc_endpoints(key, req, input),
             "ModifyVpcEndpoint" => self.modify_vpc_endpoint(key, input),
             "DescribePrefixLists" => self.describe_prefix_lists(&req.region, input),
             "DeleteVpcEndpoints" => self.delete_vpc_endpoints(key, input),
@@ -3486,6 +3486,7 @@ enum QueryPageResource {
     Instances,
     DhcpOptions,
     NetworkInterfaces,
+    VpcEndpoints,
 }
 
 struct QueryPage<'a> {
@@ -3506,21 +3507,31 @@ impl<'a> QueryPage<'a> {
         explicit_ids: bool,
         resource: QueryPageResource,
     ) -> Result<Self, Ec2Error> {
-        let (namespace, id_prefix, pagination_conflict) = match resource {
+        let clamp_maximum = matches!(resource, QueryPageResource::VpcEndpoints);
+        let (namespace, id_prefix, pagination_conflict, minimum) = match resource {
             QueryPageResource::Instances => (
                 "instances",
                 "i-",
                 "Pagination cannot be combined with instance IDs",
+                Self::MIN_RESULTS,
             ),
             QueryPageResource::DhcpOptions => (
                 dhcp::RECORD,
                 "dopt-",
                 "Pagination cannot be combined with DHCP options IDs",
+                Self::MIN_RESULTS,
             ),
             QueryPageResource::NetworkInterfaces => (
                 "network-interfaces",
                 "eni-",
                 "Pagination cannot be combined with network interface IDs",
+                Self::MIN_RESULTS,
+            ),
+            QueryPageResource::VpcEndpoints => (
+                "vpc-endpoints",
+                "vpce-",
+                "Pagination cannot be combined with VPC endpoint IDs",
+                1,
             ),
         };
         let size = input.one("MaxResults")?;
@@ -3535,13 +3546,20 @@ impl<'a> QueryPage<'a> {
             (Some(size), _) => size
                 .parse::<usize>()
                 .ok()
-                .filter(|size| (Self::MIN_RESULTS..=Self::MAX_RESULTS).contains(size))
+                .map(|size| {
+                    if clamp_maximum {
+                        size.min(Self::MAX_RESULTS)
+                    } else {
+                        size
+                    }
+                })
+                .filter(|size| (minimum..=Self::MAX_RESULTS).contains(size))
                 .ok_or_else(|| {
                     Ec2Error::new(
                         "InvalidParameterValue",
                         format!(
                             "MaxResults must be between {} and {}",
-                            Self::MIN_RESULTS,
+                            minimum,
                             Self::MAX_RESULTS
                         ),
                     )

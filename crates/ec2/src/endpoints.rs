@@ -24,6 +24,7 @@ pub(super) enum EndpointKind {
     Interface,
 }
 
+const AVAILABLE_ENDPOINT_STATE: &str = "available";
 const DEFAULT_ENDPOINT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"*","Resource":"*"}]}"#;
 
 fn default_endpoint_policy() -> String {
@@ -826,20 +827,34 @@ impl Ec2Handler {
     pub(super) fn describe_vpc_endpoints(
         &self,
         key: (String, String),
+        request: &ServiceRequest,
         input: &Input,
     ) -> Result<String, Ec2Error> {
-        input.allow_describe(
+        input.allow_describe_with_members(
             "VpcEndpointId",
             &[
                 "vpc-endpoint-id",
                 "vpc-id",
                 "service-name",
                 "vpc-endpoint-type",
+                "service-region",
+                "ip-address-type",
+                "vpc-endpoint-state",
             ],
+            &["MaxResults", "NextToken"],
         )?;
         let ids = input.indexed("VpcEndpointId")?;
         let filters = input.filters()?;
-        let state = self.scopes.lock().unwrap();
+        let page = QueryPage::parse(
+            request,
+            input,
+            !ids.is_empty(),
+            QueryPageResource::VpcEndpoints,
+        )?;
+        let state = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
         let scope = state.get(&key);
         let endpoints = if ids.is_empty() {
             scope
@@ -859,27 +874,44 @@ impl Ec2Handler {
                 .collect::<Result<Vec<_>, _>>()?
         };
         let empty_scope = ScopeState::default();
-        let body = endpoints
-            .into_iter()
-            .filter(|ep| {
-                filters.iter().all(|(name, values)| match name.as_str() {
+        let mut endpoints = endpoints.into_iter().filter(|ep| {
+            page.after.is_none_or(|cursor| ep.id.as_str() > cursor)
+                && filters.iter().all(|(name, values)| match name.as_str() {
                     "vpc-endpoint-id" => values.contains(&ep.id),
                     "vpc-id" => values.contains(&ep.vpc_id),
                     "service-name" => values.contains(&ep.service_name),
+                    "service-region" => values.contains(&request.region),
+                    "ip-address-type" => values.iter().any(|value| value == "ipv4"),
+                    "vpc-endpoint-state" => {
+                        values.iter().any(|value| value == AVAILABLE_ENDPOINT_STATE)
+                    }
                     "vpc-endpoint-type" => {
                         values.iter().any(|value| value == endpoint_kind(ep.kind))
                     }
                     _ => false,
                 })
-            })
-            .map(|ep| {
+        });
+        let mut last = None;
+        let body: String = endpoints
+            .by_ref()
+            .take(page.limit)
+            .map(|endpoint| {
+                last = Some(endpoint.id.as_str());
                 format!(
                     "<item>{}</item>",
-                    endpoint_xml(ep, scope.unwrap_or(&empty_scope))
+                    endpoint_xml(endpoint, scope.unwrap_or(&empty_scope))
                 )
             })
-            .collect::<String>();
-        Ok(format!("<vpcEndpointSet>{body}</vpcEndpointSet>"))
+            .collect();
+        let next = match (last, endpoints.next()) {
+            (Some(id), Some(_)) => format!(
+                "<nextToken>{}{}</nextToken>",
+                escape(&page.prefix),
+                escape(id)
+            ),
+            _ => String::new(),
+        };
+        Ok(format!("<vpcEndpointSet>{body}</vpcEndpointSet>{next}"))
     }
 
     pub(super) fn delete_vpc_endpoints(
@@ -1150,7 +1182,7 @@ fn endpoint_xml(ep: &VpcEndpoint, scope: &ScopeState) -> String {
             ));
         }
     }
-    format!("<vpcEndpointId>{}</vpcEndpointId><vpcEndpointType>{}</vpcEndpointType><vpcId>{}</vpcId><serviceName>{}</serviceName><state>available</state><routeTableIdSet>{routes}</routeTableIdSet><subnetIdSet>{subnets}</subnetIdSet><groupSet>{groups}</groupSet><networkInterfaceIdSet>{enis}</networkInterfaceIdSet><dnsEntrySet>{dns}</dnsEntrySet><policyDocument>{}</policyDocument><privateDnsEnabled>{}</privateDnsEnabled>", escape(&ep.id), endpoint_kind(ep.kind), escape(&ep.vpc_id), escape(&ep.service_name), escape(&ep.policy_document), ep.private_dns)
+    format!("<vpcEndpointId>{}</vpcEndpointId><vpcEndpointType>{}</vpcEndpointType><vpcId>{}</vpcId><serviceName>{}</serviceName><state>{AVAILABLE_ENDPOINT_STATE}</state><routeTableIdSet>{routes}</routeTableIdSet><subnetIdSet>{subnets}</subnetIdSet><groupSet>{groups}</groupSet><networkInterfaceIdSet>{enis}</networkInterfaceIdSet><dnsEntrySet>{dns}</dnsEntrySet><policyDocument>{}</policyDocument><privateDnsEnabled>{}</privateDnsEnabled>", escape(&ep.id), endpoint_kind(ep.kind), escape(&ep.vpc_id), escape(&ep.service_name), escape(&ep.policy_document), ep.private_dns)
 }
 
 impl Ec2Handler {

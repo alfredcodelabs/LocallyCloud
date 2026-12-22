@@ -1328,6 +1328,27 @@ async fn endpoints_persisted_by_0_1_2_restore_with_default_policy_and_stable_eni
     let handler = db.handler(7).unwrap();
     let restored = ok(&handler, describe).await;
     assert_eq!(restored.matches("<policyDocument>{").count(), 2);
+    let filters = format!("{describe}&Filter.1.Name=vpc-id&Filter.1.Value.1={vpc}&Filter.2.Name=vpc-endpoint-state&Filter.2.Value.1=available&Filter.3.Name=service-region&Filter.3.Value.1=us-east-1&Filter.4.Name=ip-address-type&Filter.4.Value.1=ipv4");
+    let first = ok(&handler, &format!("{filters}&MaxResults=1")).await;
+    let cursor = id(&first, "nextToken");
+    let first_id = id(&first, "vpcEndpointId");
+    let second = ok(
+        &handler,
+        &format!("{filters}&MaxResults=1&NextToken={cursor}"),
+    )
+    .await;
+    assert_eq!(first.matches("<vpcEndpointId>").count(), 1);
+    assert_eq!(second.matches("<vpcEndpointId>").count(), 1);
+    assert_ne!(id(&second, "vpcEndpointId"), first_id);
+    assert!(!second.contains("<nextToken>"));
+    assert_eq!(
+        ok(&handler, &format!("{filters}&MaxResults=1001")).await,
+        restored
+    );
+    let wrong_region = filters.replace("Value.1=us-east-1", "Value.1=us-west-2");
+    assert!(!ok(&handler, &wrong_region)
+        .await
+        .contains("<vpcEndpointId>"));
     assert_eq!(
         restored
             .matches("<networkInterfaceIdSet><item>eni-")
