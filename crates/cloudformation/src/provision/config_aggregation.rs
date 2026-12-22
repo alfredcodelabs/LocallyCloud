@@ -3,8 +3,6 @@ use super::*;
 use std::borrow::Cow;
 
 pub(crate) const RESOURCE_TYPE: &str = "AWS::Config::AggregationAuthorization";
-const SERVICE: &str = "config";
-const TARGET: &str = "StarlingDoveService";
 const PROPERTIES: &[&str] = &["AuthorizedAccountId", "AuthorizedAwsRegion", "Tags"];
 const TAG_LIMIT: usize = 50;
 
@@ -63,20 +61,20 @@ impl Provisioner {
         let mut headers = json_11_host();
         headers.insert(
             "x-amz-target",
-            HeaderValue::from_str(&format!("{TARGET}.PutAggregationAuthorization"))
+            HeaderValue::from_str(&format!("{CONFIG_TARGET}.PutAggregationAuthorization"))
                 .map_err(|_| CfnError::Internal)?,
         );
         headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
         let (status, response) = self
             .call(
-                SERVICE,
+                CONFIG_SERVICE,
                 Method::POST,
                 "/",
                 headers,
                 Bytes::from(request.to_string()),
             )
             .await?;
-        let response = provisioning_json_response(SERVICE, logical, status, &response)?;
+        let response = provisioning_json_response(CONFIG_SERVICE, logical, status, &response)?;
         let arn = required_response_string(
             &response["AggregationAuthorization"],
             "AggregationAuthorizationArn",
@@ -179,7 +177,12 @@ impl Provisioner {
         logical: &str,
         body: Value,
     ) -> Result<Value, CfnError> {
-        self.call_aws_json_11(SERVICE, &format!("{TARGET}.{action}"), body, logical)
-            .await
+        self.call_aws_json_11(
+            CONFIG_SERVICE,
+            &format!("{CONFIG_TARGET}.{action}"),
+            body,
+            logical,
+        )
+        .await
     }
 }

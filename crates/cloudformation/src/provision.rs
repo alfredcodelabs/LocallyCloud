@@ -27,6 +27,10 @@ pub(crate) mod amplify;
 pub(crate) mod amplifygen3;
 mod authorizer;
 pub(crate) mod config_aggregation;
+pub(crate) mod config_recording;
+use config_recording::{
+    Kind as ConfigRecordingKind, CHANNEL as CONFIG_CHANNEL, RECORDER as CONFIG_RECORDER,
+};
 mod custom_domains;
 mod custom_resources;
 pub(crate) use custom_resources::{is_custom_resource, validate_custom_resource};
@@ -86,6 +90,8 @@ enum GlobalTableChange {
     Stream(Value),
 }
 
+const CONFIG_SERVICE: &str = "config";
+const CONFIG_TARGET: &str = "StarlingDoveService";
 const REPLICA_SSE_FIELD: &str = "SSESpecification";
 const LEGACY_REPLICA_SSE_FIELD: &str = "ReplicaSSESpecification";
 
@@ -113,6 +119,8 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::S3::Bucket",
     "AWS::S3::BucketPolicy",
     config_aggregation::RESOURCE_TYPE,
+    CONFIG_RECORDER,
+    CONFIG_CHANNEL,
     "AWS::S3::MultiRegionAccessPoint",
     "AWS::S3::MultiRegionAccessPointPolicy",
     "AWS::Kinesis::Stream",
@@ -202,6 +210,9 @@ pub(crate) fn validate_added_resource_properties(
         config_aggregation::RESOURCE_TYPE => {
             config_aggregation::validate_property_names(logical, props)
         }
+        CONFIG_RECORDER | CONFIG_CHANNEL => {
+            ConfigRecordingKind::parse(resource_type)?.validate_properties(logical, props)
+        }
         schedule_group::RESOURCE_TYPE => schedule_group::validate_property_names(logical, props),
         dhcp::OPTIONS | dhcp::ASSOCIATION => {
             dhcp::validate_property_names(logical, resource_type, props)
@@ -218,6 +229,10 @@ pub(crate) fn validate_resource_update(
     previous: &Value,
     props: &Value,
 ) -> Result<(), CfnError> {
+    if matches!(resource_type, CONFIG_RECORDER | CONFIG_CHANNEL) {
+        return ConfigRecordingKind::parse(resource_type)?
+            .validate_update(logical, previous, props);
+    }
     if resource_type == secret::RESOURCE_TYPE
         && !changes_create_only_properties(resource_type, previous, props)
     {
@@ -445,6 +460,15 @@ impl Provisioner {
             config_aggregation::RESOURCE_TYPE => {
                 self.create_config_aggregation_authorization(logical_id, properties)
                     .await
+            }
+            CONFIG_RECORDER | CONFIG_CHANNEL => {
+                self.put_config_recording_resource(
+                    logical_id,
+                    ConfigRecordingKind::parse(resource_type)?,
+                    properties,
+                    config_recording::Put::Create { stack: stack_name },
+                )
+                .await
             }
             iam_policy::RESOURCE_TYPE => self.iam_policy(logical_id, properties).await,
             managed_policy::RESOURCE_TYPE => {
@@ -919,6 +943,17 @@ impl Provisioner {
                 )
                 .await
             }
+            CONFIG_RECORDER | CONFIG_CHANNEL => {
+                self.put_config_recording_resource(
+                    logical_id,
+                    ConfigRecordingKind::parse(resource_type)?,
+                    properties,
+                    config_recording::Put::Update {
+                        physical_id: &current.ref_value,
+                    },
+                )
+                .await
+            }
             iam_policy::RESOURCE_TYPE => {
                 self.update_iam_policy(logical_id, previous_properties, properties, current)
                     .await
@@ -1310,6 +1345,13 @@ impl Provisioner {
             config_aggregation::RESOURCE_TYPE => {
                 self.delete_config_aggregation_authorization(physical_id, properties)
                     .await
+            }
+            CONFIG_RECORDER | CONFIG_CHANNEL => {
+                self.delete_config_recording_resource(
+                    ConfigRecordingKind::parse(resource_type)?,
+                    physical_id,
+                )
+                .await
             }
             iam_policy::RESOURCE_TYPE => self.delete_iam_policy(physical_id, properties).await,
             managed_policy::RESOURCE_TYPE => {

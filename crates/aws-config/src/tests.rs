@@ -353,3 +353,251 @@ async fn tagged_creation_requires_tag_permission_before_writing() {
         .unwrap()
         .is_some());
 }
+
+fn recorder_input(name: &str, role: &str) -> Value {
+    json!({"ConfigurationRecorder": {
+        "name": name,
+        "roleARN": format!("arn:aws:iam::{OWNER}:role/{role}"),
+        "recordingGroup": {"allSupported": true, "includeGlobalResourceTypes": true},
+        "recordingMode": {"recordingFrequency": "CONTINUOUS"}
+    }})
+}
+
+fn channel_input() -> Value {
+    json!({"DeliveryChannel": {
+        "s3BucketName": "config-fixture-bucket",
+        "s3KeyPrefix": "records/",
+        "configSnapshotDeliveryProperties": {"deliveryFrequency": "TwentyFour_Hours"}
+    }})
+}
+
+// AWS Config PutDeliveryChannel requires a recorder, and only one recorder and one
+// channel can be associated with each account and Region.
+#[tokio::test]
+async fn config_metadata_preserves_singletons_across_restarts() {
+    use recording::RecordingError;
+
+    let fixture = Fixture::new();
+    let handler = fixture.handler();
+    let make = |action, body| request(action, OWNER, REGION, body);
+    assert!(matches!(
+        handler
+            .handle_operation(make("PutDeliveryChannel", channel_input()))
+            .await,
+        Err(Error::Recording(RecordingError::NoRecorder))
+    ));
+    let name = "config-recording-fixture";
+    let original = recorder_input(name, "original");
+    let mut create = make("PutConfigurationRecorder", original.clone());
+    create.headers.insert(
+        "x-locallycloud-verified-internal-scope",
+        http::HeaderValue::from_static("1"),
+    );
+    create
+        .headers
+        .insert(header::IF_NONE_MATCH, http::HeaderValue::from_static("*"));
+    let inserted = handler
+        .handle_operation(create.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let arn = &inserted["ConfigurationRecorder"]["arn"];
+    assert!(arn.as_str().unwrap().starts_with(&format!(
+        "arn:aws:config:{REGION}:{OWNER}:configuration-recorder/{name}/"
+    )));
+    assert!(matches!(
+        handler.handle_operation(create).await,
+        Err(Error::Recording(RecordingError::RecorderLimit))
+    ));
+    assert!(matches!(
+        handler
+            .handle_operation(make(
+                "PutConfigurationRecorder",
+                recorder_input("another", "original")
+            ))
+            .await,
+        Err(Error::Recording(RecordingError::RecorderLimit))
+    ));
+    assert!(matches!(
+        handler
+            .handle_operation(make(
+                "StartConfigurationRecorder",
+                json!({"ConfigurationRecorderName":name})
+            ))
+            .await,
+        Err(Error::Recording(RecordingError::NoChannel))
+    ));
+
+    handler
+        .handle_operation(make("PutDeliveryChannel", channel_input()))
+        .await
+        .unwrap();
+    let mut clear = make(
+        "PutDeliveryChannel",
+        json!({"DeliveryChannel": {
+            "s3BucketName":"config-fixture-bucket"
+        }}),
+    );
+    clear
+        .headers
+        .insert(header::IF_MATCH, http::HeaderValue::from_static("*"));
+    // External clients cannot request CloudFormation's replacement semantics.
+    handler.handle_operation(clear.clone()).await.unwrap();
+    let before = handler
+        .handle_operation(make("DescribeDeliveryChannels", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before["DeliveryChannels"][0]["s3KeyPrefix"], "records/");
+    clear.headers.insert(
+        "x-locallycloud-verified-internal-scope",
+        http::HeaderValue::from_static("1"),
+    );
+    handler.handle_operation(clear).await.unwrap();
+
+    drop(handler);
+    let handler = fixture.handler();
+    let actual = handler
+        .handle_operation(make("DescribeConfigurationRecorders", json!({"Arn":arn})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        actual["ConfigurationRecorders"][0],
+        inserted["ConfigurationRecorder"]
+    );
+    let actual = handler
+        .handle_operation(make("DescribeDeliveryChannels", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        actual["DeliveryChannels"],
+        json!([{"name":"default","s3BucketName":"config-fixture-bucket"}])
+    );
+    for (account, region) in [(OWNER, TARGET_REGION), (OTHER, REGION)] {
+        let scope = handler
+            .handle_operation(request(
+                "DescribeConfigurationRecorders",
+                account,
+                region,
+                json!({}),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scope["ConfigurationRecorders"], json!([]));
+    }
+    assert!(matches!(
+        handler
+            .handle_operation(make(
+                "StartConfigurationRecorder",
+                json!({"ConfigurationRecorderName":name})
+            ))
+            .await,
+        Err(Error::Unsupported(_))
+    ));
+    let status = handler
+        .handle_operation(make("DescribeConfigurationRecorderStatus", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status["ConfigurationRecordersStatus"][0]["recording"],
+        false
+    );
+    assert!(matches!(
+        handler
+            .handle_operation(make(
+                "DeliverConfigSnapshot",
+                json!({"deliveryChannelName":"default"})
+            ))
+            .await,
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[tokio::test]
+async fn recorder_pass_role_denial_leaves_no_metadata() {
+    use locallycloud_core::integration::authorization::AuthorizationError;
+
+    struct DenyPassRole;
+
+    #[async_trait::async_trait]
+    impl NativeHandler for DenyPassRole {
+        async fn handle(&self, _: ServiceRequest) -> Response {
+            StatusCode::NOT_IMPLEMENTED.into_response()
+        }
+    }
+
+    impl AuthorizationEvaluator for DenyPassRole {
+        fn strict_sigv4_required(&self) -> bool {
+            true
+        }
+
+        fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError> {
+            match request.action.as_str() {
+                "config:PutConfigurationRecorder" => {
+                    assert!(request.resource.starts_with(&format!(
+                        "arn:aws:config:{REGION}:{OWNER}:configuration-recorder/fixture/"
+                    )));
+                    Ok(())
+                }
+                "iam:PassRole" => {
+                    assert_eq!(
+                        request.context["iam:PassedToService"],
+                        ["config.amazonaws.com"]
+                    );
+                    assert_eq!(
+                        request.resource,
+                        format!("arn:aws:iam::{OWNER}:role/blocked")
+                    );
+                    Err(AuthorizationError::Denied)
+                }
+                "config:DescribeConfigurationRecorders" => Ok(()),
+                action => panic!("unexpected authorization action {action}"),
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let iam = Arc::new(DenyPassRole);
+    fixture
+        .registry
+        .register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            iam.clone(),
+            iam,
+        );
+    let handler = fixture.handler();
+    let signed = |action, body| {
+        let mut signed = request(action, OWNER, REGION, body);
+        signed.headers.insert(
+            "x-locallycloud-verified-external-sigv4",
+            http::HeaderValue::from_static("1"),
+        );
+        signed.headers.insert(
+            header::AUTHORIZATION,
+            http::HeaderValue::from_static(
+                "AWS4-HMAC-SHA256 Credential=fixture/20261221/us-east-1/config/aws4_request",
+            ),
+        );
+        signed
+    };
+    assert!(matches!(
+        handler
+            .handle_operation(signed(
+                "PutConfigurationRecorder",
+                recorder_input("fixture", "blocked")
+            ))
+            .await,
+        Err(Error::Denied)
+    ));
+    let result = handler
+        .handle_operation(signed("DescribeConfigurationRecorders", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["ConfigurationRecorders"], json!([]));
+}

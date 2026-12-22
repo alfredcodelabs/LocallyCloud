@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Native AWS Config aggregation authorizations"
+description = "Native AWS Config resource configuration"
 
 [dependencies]
 locallycloud-core.workspace = true
@@ -20,5 +20,4 @@ serde_json.workspace = true
 time.workspace = true
 tokio.workspace = true
 
-[dev-dependencies]
 uuid.workspace = true

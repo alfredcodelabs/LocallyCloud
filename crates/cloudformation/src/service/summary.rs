@@ -217,6 +217,8 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         crate::provision::config_aggregation::RESOURCE_TYPE => {
             &["AuthorizedAccountId,AuthorizedAwsRegion"]
         }
+        crate::provision::config_recording::RECORDER
+        | crate::provision::config_recording::CHANNEL => &["Name"],
         crate::provision::dhcp::ASSOCIATION => &["DhcpOptionsId,VpcId"],
         _ => &[],
     }
@@ -259,7 +261,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 23, // Additional resource identifiers have schema or observed coverage below.
+            expected.len() + 25, // Additional resource identifiers have schema or observed coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -340,6 +342,26 @@ mod tests {
         assert!(summary.contains(
             "<ResourceIdentifiers><member>DhcpOptionsId,VpcId</member></ResourceIdentifiers>"
         ));
+    }
+
+    #[test]
+    fn config_recording_summary_matches_aws_get_template_summary() {
+        // Observed with a synthetic GetTemplateSummary in us-east-1.
+        let template = Template::parse(r#"{
+            "Resources": {
+                "R": {"Type":"AWS::Config::ConfigurationRecorder","Properties":{"RoleARN":"arn:aws:iam::123456789012:role/config-validation"}},
+                "D": {"Type":"AWS::Config::DeliveryChannel","Properties":{"S3BucketName":"config-validation-example"}}
+            }
+        }"#).unwrap();
+        let summary = render_template_summary(&template, true);
+        for (resource, logical_id) in [
+            ("AWS::Config::ConfigurationRecorder", "R"),
+            ("AWS::Config::DeliveryChannel", "D"),
+        ] {
+            assert!(summary.contains(&format!(
+                "<ResourceType>{resource}</ResourceType><LogicalResourceIds><member>{logical_id}</member></LogicalResourceIds><ResourceIdentifiers><member>Name</member></ResourceIdentifiers>"
+            )));
+        }
     }
 
     #[test]

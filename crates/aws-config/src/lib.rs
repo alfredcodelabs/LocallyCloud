@@ -1,4 +1,5 @@
-//! Native AWS Config aggregation authorization management.
+//! Native AWS Config resource configuration.
+mod recording;
 mod store;
 mod wire;
 
@@ -95,6 +96,20 @@ impl Access {
                 },
             )),
         })
+    }
+
+    fn pass_config_role(&self, role: &str) -> Result<(), Error> {
+        let Some((evaluator, request)) = &self.identity else {
+            return Ok(());
+        };
+        let mut request = request.clone();
+        request.action = "iam:PassRole".into();
+        request.resource = role.into();
+        request.context.insert(
+            "iam:PassedToService".into(),
+            vec!["config.amazonaws.com".into()],
+        );
+        evaluator.authorize(request).map_err(|_| Error::Denied)
     }
 
     fn check(
@@ -240,7 +255,7 @@ fn dispatch(
     access: &Access,
     operation: Operation,
     body: &[u8],
-    create_only: bool,
+    condition: WriteCondition,
 ) -> Result<Option<Value>, Error> {
     match operation {
         Operation::PutAggregationAuthorization => {
@@ -251,7 +266,7 @@ fn dispatch(
             let existing = store.get(connection, scope, &id)?;
             access.check(operation, &arn, existing.as_ref(), request_tags(&tags))?;
             if let Some(existing) = existing {
-                if create_only {
+                if condition == WriteCondition::Create {
                     return Err(Error::Exists);
                 }
                 return Ok(Some(
@@ -356,6 +371,43 @@ fn dispatch(
             store.put(connection, scope, id, &record)?;
             Ok(None)
         }
+        Operation::PutConfigurationRecorder
+        | Operation::DescribeConfigurationRecorders
+        | Operation::DescribeConfigurationRecorderStatus
+        | Operation::DeleteConfigurationRecorder
+        | Operation::StartConfigurationRecorder
+        | Operation::StopConfigurationRecorder
+        | Operation::PutDeliveryChannel
+        | Operation::DescribeDeliveryChannels
+        | Operation::DescribeDeliveryChannelStatus
+        | Operation::DeleteDeliveryChannel
+        | Operation::DeliverConfigSnapshot => {
+            recording::dispatch(store, connection, scope, access, operation, body, condition)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteCondition {
+    Unconditional,
+    Create,
+    Update,
+}
+
+impl WriteCondition {
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let internal = headers
+            .get("x-locallycloud-verified-internal-scope")
+            .is_some_and(|value| value == "1");
+        match (
+            internal,
+            headers.get(header::IF_NONE_MATCH),
+            headers.get(header::IF_MATCH),
+        ) {
+            (true, Some(value), _) if value == "*" => Self::Create,
+            (true, _, Some(value)) if value == "*" => Self::Update,
+            _ => Self::Unconditional,
+        }
     }
 }
 
@@ -389,14 +441,7 @@ impl Handler {
         }
         let registry = self.registry.upgrade().ok_or(Error::Internal)?;
         let access = Access::new(&registry, &request)?;
-        let create_only = request
-            .headers
-            .get("x-locallycloud-verified-internal-scope")
-            .is_some_and(|value| value == "1")
-            && request
-                .headers
-                .get(header::IF_NONE_MATCH)
-                .is_some_and(|value| value == "*");
+        let condition = WriteCondition::from_headers(&request.headers);
         let scope = Scope {
             account: request.account_id,
             region: request.region,
@@ -411,7 +456,7 @@ impl Handler {
                     &access,
                     operation,
                     &request.body,
-                    create_only,
+                    condition,
                 )
             })
             .await

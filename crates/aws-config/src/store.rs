@@ -29,6 +29,7 @@ impl Store {
         if let Some((account, region, id, record)) = first {
             store.decode(&Scope { account, region }, &id, &record)?;
         }
+        super::recording::initialize(&store, &connection)?;
         Ok(store)
     }
 

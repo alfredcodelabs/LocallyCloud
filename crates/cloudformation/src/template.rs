@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::error::CfnError;
-use crate::provision::is_supported_resource_type;
+use crate::provision::{config_recording, is_supported_resource_type};
 
 /// A parsed CloudFormation template.
 #[derive(Debug, Clone)]
@@ -637,6 +637,28 @@ impl Template {
             for name in omitted {
                 candidates.remove(&name);
                 dependencies.remove(&name);
+            }
+        }
+
+        // A Config channel needs a recorder. A standalone channel may use a recorder
+        // outside this stack, including when this template's recorder is conditional.
+        let recorders: Vec<_> = candidates
+            .values()
+            .filter(|decl| decl.resource_type == config_recording::RECORDER)
+            .map(|decl| decl.logical_id.clone())
+            .collect();
+        if let [recorder] = recorders.as_slice() {
+            for channel in candidates
+                .values_mut()
+                .filter(|decl| decl.resource_type == config_recording::CHANNEL)
+            {
+                if !channel.depends_on.contains(recorder) {
+                    channel.depends_on.push(recorder.clone());
+                }
+                dependencies
+                    .get_mut(&channel.logical_id)
+                    .ok_or(CfnError::Internal)?
+                    .insert(recorder.clone());
             }
         }
 
@@ -1698,6 +1720,43 @@ mod tests {
             ["Always"]
         );
         assert!(template.active_outputs(&west, &west_active).is_ok());
+    }
+
+    #[test]
+    fn active_config_channel_follows_the_recorder_only_when_present() {
+        let template = Template::parse(
+            r#"
+Conditions:
+  InEast: !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  Channel:
+    Type: AWS::Config::DeliveryChannel
+    Properties:
+      S3BucketName: config-snapshots
+  Recorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Condition: InEast
+    Properties:
+      RoleARN: arn:aws:iam::123456789012:role/recorder
+"#,
+        )
+        .unwrap();
+        let east = template
+            .active_resources(&BTreeMap::from([("InEast".into(), true)]))
+            .unwrap();
+        assert_eq!(
+            east.iter()
+                .map(|decl| decl.logical_id.as_str())
+                .collect::<Vec<_>>(),
+            ["Recorder", "Channel"]
+        );
+        assert_eq!(east[1].depends_on, ["Recorder"]);
+        let west = template
+            .active_resources(&BTreeMap::from([("InEast".into(), false)]))
+            .unwrap();
+        assert_eq!(west.len(), 1);
+        assert_eq!(west[0].logical_id, "Channel");
+        assert!(west[0].depends_on.is_empty());
     }
 
     #[test]

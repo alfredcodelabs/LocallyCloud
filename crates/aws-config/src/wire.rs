@@ -22,6 +22,8 @@ pub(super) enum Error {
     TooManyTags,
     Denied,
     Exists,
+    Recording(super::recording::RecordingError),
+    Unsupported(&'static str),
     Internal,
 }
 
@@ -70,6 +72,8 @@ impl Error {
                 "The aggregation authorization already exists",
                 409,
             ),
+            Self::Recording(error) => error.wire(),
+            Self::Unsupported(feature) => ("UnsupportedOperation", feature, 400),
             Self::Internal => ("InternalFailure", "An internal error occurred", 500),
         };
         AwsError::new(code, message, status)
@@ -87,6 +91,17 @@ pub(super) enum Operation {
     ListTagsForResource,
     TagResource,
     UntagResource,
+    PutConfigurationRecorder,
+    DescribeConfigurationRecorders,
+    DescribeConfigurationRecorderStatus,
+    DeleteConfigurationRecorder,
+    StartConfigurationRecorder,
+    StopConfigurationRecorder,
+    PutDeliveryChannel,
+    DescribeDeliveryChannels,
+    DescribeDeliveryChannelStatus,
+    DeleteDeliveryChannel,
+    DeliverConfigSnapshot,
 }
 
 impl Operation {
@@ -98,6 +113,17 @@ impl Operation {
             Self::ListTagsForResource => "ListTagsForResource",
             Self::TagResource => "TagResource",
             Self::UntagResource => "UntagResource",
+            Self::PutConfigurationRecorder => "PutConfigurationRecorder",
+            Self::DescribeConfigurationRecorders => "DescribeConfigurationRecorders",
+            Self::DescribeConfigurationRecorderStatus => "DescribeConfigurationRecorderStatus",
+            Self::DeleteConfigurationRecorder => "DeleteConfigurationRecorder",
+            Self::StartConfigurationRecorder => "StartConfigurationRecorder",
+            Self::StopConfigurationRecorder => "StopConfigurationRecorder",
+            Self::PutDeliveryChannel => "PutDeliveryChannel",
+            Self::DescribeDeliveryChannels => "DescribeDeliveryChannels",
+            Self::DescribeDeliveryChannelStatus => "DescribeDeliveryChannelStatus",
+            Self::DeleteDeliveryChannel => "DeleteDeliveryChannel",
+            Self::DeliverConfigSnapshot => "DeliverConfigSnapshot",
         }
     }
 
@@ -108,7 +134,15 @@ impl Operation {
     pub(super) fn writes(self) -> bool {
         !matches!(
             self,
-            Self::DescribeAggregationAuthorizations | Self::ListTagsForResource
+            Self::DescribeAggregationAuthorizations
+                | Self::ListTagsForResource
+                | Self::DescribeConfigurationRecorders
+                | Self::DescribeConfigurationRecorderStatus
+                | Self::DescribeDeliveryChannels
+                | Self::DescribeDeliveryChannelStatus
+                | Self::StartConfigurationRecorder
+                | Self::StopConfigurationRecorder
+                | Self::DeliverConfigSnapshot
         )
     }
 
@@ -117,9 +151,7 @@ impl Operation {
             Self::PutAggregationAuthorization
             | Self::DescribeAggregationAuthorizations
             | Self::DeleteAggregationAuthorization => Error::InvalidParameter,
-            Self::ListTagsForResource | Self::TagResource | Self::UntagResource => {
-                Error::Validation
-            }
+            _ => Error::Validation,
         })
     }
 }
