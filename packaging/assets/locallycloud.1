@@ -25,6 +25,13 @@ state database as state.sqlite3.ca.pem. Configure your SDK's CA bundle or import
 this CA into your browser. The private key stays encrypted in the state database.
 .SH COMMANDS
 .TP
+.B up
+Start the server in the foreground. Running without a command does the same.
+.TP
+.B down
+Stop the server for the configured state database and wait for it to release
+the state lock. Use the same state configuration as the running server.
+.TP
 .B migrate\-s3\-encryption
 Encrypt S3 object bodies stored by an earlier version with the configured
 master key, then exit. Stop the server first. Rerunning resumes the remaining

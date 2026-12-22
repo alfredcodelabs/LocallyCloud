@@ -1356,7 +1356,7 @@ async fn dispatch_handler(State(state): State<AppState>, req: Request) -> Respon
 }
 
 /// Resolve when an OS termination signal (SIGINT or, on unix, SIGTERM) is received.
-async fn shutdown_signal() {
+pub async fn shutdown_signal() {
     let ctrl_c = async {
         if let Err(error) = tokio::signal::ctrl_c().await {
             tracing::warn!(%error, signal = "SIGINT", "cannot listen for shutdown signal");

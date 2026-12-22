@@ -9,7 +9,8 @@ Usage: locallycloud [COMMAND]
 Run the LocallyCloud local AWS emulator on one endpoint (default https://aws.localhost:4566).
 
 Commands:
-  (none)                  Start the server
+  up                      Start the server in the foreground (also the default)
+  down                    Stop the server using the configured state database
   account bootstrap       Provision the configured account credentials offline
   migrate-s3-encryption   Encrypt S3 object bodies stored by an earlier version, then exit
   migrate-dynamodb --dry-run  Inspect native DynamoDB migration blockers
@@ -35,6 +36,7 @@ pub enum Command {
     FinOps(crate::finops_cli::Options),
     AccountBootstrap,
     Serve,
+    Stop,
     OciSetupGate(String),
     MigrateS3Encryption,
     InspectDynamoDbMigration,
@@ -81,6 +83,8 @@ pub fn parse(arguments: &[String]) -> Result<Command, String> {
         [single] => match single.as_str() {
             "-h" | "--help" => Ok(Command::Help),
             "-V" | "--version" => Ok(Command::Version),
+            "up" => Ok(Command::Serve),
+            "down" => Ok(Command::Stop),
             "migrate-s3-encryption" => Ok(Command::MigrateS3Encryption),
             other => Err(format!("unknown argument: {other}")),
         },
@@ -105,6 +109,8 @@ mod tests {
     #[test]
     fn known_commands_and_flags_parse() {
         assert_eq!(parse(&args(&[])), Ok(Command::Serve));
+        assert_eq!(parse(&args(&["up"])), Ok(Command::Serve));
+        assert_eq!(parse(&args(&["down"])), Ok(Command::Stop));
         assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
         assert_eq!(parse(&args(&["-h"])), Ok(Command::Help));
         assert_eq!(parse(&args(&["--version"])), Ok(Command::Version));

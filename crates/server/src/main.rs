@@ -18,6 +18,7 @@ mod ecs_runtime;
 mod finops_cli;
 mod migration;
 mod runtime_manager;
+mod server_control;
 mod startup_config;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -31,7 +32,7 @@ use locallycloud_core::integration::authorization::{
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_sqs::SqsEndpointStrategy;
 
-use locallycloud::server::LocallyCloudServer;
+use locallycloud::server::{shutdown_signal, LocallyCloudServer};
 use locallycloud_core::observability;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
@@ -427,6 +428,7 @@ async fn main() {
         cli::Command::FinOps(_)
         | cli::Command::AccountBootstrap
         | cli::Command::Serve
+        | cli::Command::Stop
         | cli::Command::MigrateS3Encryption
         | cli::Command::ApplyDynamoDbMigration(_)
         | cli::Command::InspectDynamoDbMigration => {}
@@ -452,6 +454,19 @@ async fn main() {
         std::process::exit(2);
     }
     match command {
+        cli::Command::Stop => {
+            match server_control::stop(&startup.state.path).await {
+                Ok(true) => println!("LocallyCloud stopped."),
+                Ok(false) => {
+                    println!("No running LocallyCloud instance found for this state database.")
+                }
+                Err(error) => {
+                    eprintln!("locallycloud down: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         cli::Command::FinOps(options) => {
             if let Err(error) = finops_cli::execute(options, &startup).await {
                 eprintln!("locallycloud: {error}");
@@ -550,11 +565,22 @@ async fn main() {
             std::process::exit(4);
         }
     };
-    let _state_lock = match state.lock_runtime() {
+    let state_lock = match state.lock_runtime() {
         Ok(guard) => guard,
         Err(error) => {
             tracing::error!(%error, "state is already in use or cannot be locked");
             std::process::exit(5);
+        }
+    };
+    let control = match server_control::listen(state.path()).await {
+        Ok(control) => Some(control),
+        Err(error) => {
+            tracing::warn!(
+                cause_code = "shutdown_socket_bind_failed",
+                %error,
+                "Could not enable locallycloud down"
+            );
+            None
         }
     };
     let registry = ServiceRegistry::with_known_services();
@@ -1284,8 +1310,27 @@ async fn main() {
 
     let restored_lambda = lambda_handler.clone();
     let restored_dynamodb = managed_dynamodb.clone();
+    let (respond_to_stop, stop_response) = tokio::sync::oneshot::channel();
+    let stop_requested = async move {
+        let Some(control) = control else {
+            shutdown_signal().await;
+            return;
+        };
+        tokio::select! {
+            () = shutdown_signal() => {}
+            peer = server_control::wait_for_stop(control) => match peer {
+                Ok(peer) => {
+                    let _ = respond_to_stop.send(peer);
+                }
+                Err(error) => {
+                    tracing::warn!(cause_code = "shutdown_socket_accept_failed", %error, "Shutdown channel stopped");
+                    shutdown_signal().await;
+                }
+            }
+        }
+    };
     let server_result = server
-        .run_with_listener(listener, move || {
+        .run_on_listener(listener, stop_requested, move || {
             if let Some(engine) = restored_dynamodb {
                 engine.resume();
             }
@@ -1324,5 +1369,9 @@ async fn main() {
     if let Err(err) = server_result {
         tracing::error!(error = %err, "server terminated with error");
         std::process::exit(1);
+    }
+    drop(state_lock);
+    if let Ok(peer) = stop_response.await {
+        server_control::acknowledge(peer).await;
     }
 }
