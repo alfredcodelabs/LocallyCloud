@@ -23,6 +23,18 @@ struct StackResources {
 fn destination(service: &str, id: &str, account: &str, region: &str) -> (String, String) {
     let original = || (service.to_owned(), id.to_owned());
     if service != "sqs" {
+        let prefix = match service {
+            "events" => "event-bus/",
+            "kms" => "key/",
+            _ => return original(),
+        };
+        if let Ok(arn) = locallycloud_core::integration::arn::Arn::parse(id) {
+            if arn.service == service && arn.account_id == account && arn.region == region {
+                if let Some(name) = arn.resource.strip_prefix(prefix) {
+                    return (service.to_owned(), name.to_owned());
+                }
+            }
+        }
         return original();
     }
     let Ok(uri) = id.parse::<http::Uri>() else {
@@ -60,7 +72,8 @@ fn stack_resources(topology: &Value, account: &str, region: &str) -> Result<Stac
             Some("AWS::Logs::LogGroup") => "logs",
             Some("AWS::StepFunctions::StateMachine") => "states",
             Some("AWS::SNS::Topic") => "sns",
-            Some("AWS::Events::Rule") => "events",
+            Some("AWS::Events::Rule" | "AWS::Events::EventBus") => "events",
+            Some("AWS::ApiGateway::RestApi" | "AWS::ApiGatewayV2::Api") => "apigateway",
             Some("AWS::CloudWatch::Alarm") => "monitoring",
             Some("AWS::KMS::Key") => "kms",
             Some("AWS::KinesisFirehose::DeliveryStream") => "firehose",
@@ -81,6 +94,10 @@ fn stack_resources(topology: &Value, account: &str, region: &str) -> Result<Stac
             }
             ids.destinations
                 .insert(destination(service, id, account, region));
+            if service == "apigateway" {
+                ids.destinations
+                    .insert(("execute-api".into(), id.to_owned()));
+            }
             let source = match service {
                 "s3" => Arn::for_resource("s3", "", "", id).to_arn_string(),
                 "pipes" => Arn::for_resource("pipes", region, account, &format!("pipe/{id}"))
@@ -155,7 +172,7 @@ fn build(
                 continue;
             }
         }
-        if let Some(usd) = catalog.quote(&d, usage) {
+        if let Some((usd, _)) = catalog.quote(&d, usage) {
             *daily.entry(key.day).or_default() += usd;
         }
         groups.entry(d).or_default().add(usage);
@@ -170,16 +187,18 @@ fn build(
     let mut polls = 0;
     let mut requests = 0;
     for (dimension, usage) in groups {
-        let usd = catalog.quote(&dimension, usage);
+        let quote = catalog.quote(&dimension, usage);
+        let usd = quote.map(|(amount, _)| amount);
         requests += usage.requests;
         if dimension.service == "sqs" && dimension.operation == "ReceiveMessage" {
             polls += usage.requests;
         } else if let Some(amount) = usd {
             *event_cost.get_or_insert(0.0) += amount;
         }
-        if let Some(amount) = usd {
+        let priced_requests = quote.map_or(0, |(_, count)| count);
+        if let Some((amount, _)) = quote {
             total += amount;
-            priced += usage.requests;
+            priced += priced_requests;
         }
         let advice = if usage.requests >= MIN_ERROR_SAMPLE
             && usage.errors as f64 / usage.requests as f64 >= HIGH_ERROR_RATIO
@@ -201,6 +220,7 @@ fn build(
          "resource":dimension.resource,
          "sourceArn":dimension.source_arn,
          "usage":usage,
+         "pricedRequests":priced_requests,
          "usd":usd,
          "advice":advice
         }));

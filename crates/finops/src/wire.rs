@@ -319,7 +319,7 @@ impl Query {
                 }
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             };
-            let Some(cost) = catalog.quote(&d, u) else {
+            let Some((cost, _)) = catalog.quote(&d, u) else {
                 continue;
             };
             let keys: Vec<_> = self

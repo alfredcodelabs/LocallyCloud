@@ -18,7 +18,7 @@ pub fn put(
     request: PutLogEventsRequest,
     scope: ScopeKey,
     now_ms: i64,
-) -> Result<PutLogEventsResponse, LogsError> {
+) -> Result<(PutLogEventsResponse, u64), LogsError> {
     validate_group_name(&request.log_group_name)?;
     validate_stream_name(&request.log_stream_name)?;
     if request.entity.is_some() {
@@ -37,10 +37,13 @@ pub fn put(
         events,
         now_ms,
     )?;
-    Ok(PutLogEventsResponse {
-        next_sequence_token: result.next_sequence_token,
-        rejected_log_events_info: rejected_info(result.rejected),
-    })
+    Ok((
+        PutLogEventsResponse {
+            next_sequence_token: result.next_sequence_token,
+            rejected_log_events_info: rejected_info(result.rejected),
+        },
+        result.accepted_bytes,
+    ))
 }
 
 fn validate_batch(

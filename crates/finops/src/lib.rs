@@ -6,7 +6,7 @@ mod wire;
 
 use locallycloud_core::{
     audit::DispatchOutcome,
-    metering::{LambdaUsage, UsageObserver},
+    metering::{BillableUnits, LambdaUsage, UsageObserver},
     registry::ServiceRegistry,
 };
 use locallycloud_state::{StateCipher, StateDb};
@@ -125,7 +125,14 @@ fn local_source(account: &str, region: &str) -> Option<String> {
 }
 
 impl UsageObserver for Collector {
-    fn record(&self, o: &DispatchOutcome, operation: &str, resource: Option<&str>, bytes_in: u64) {
+    fn record(
+        &self,
+        o: &DispatchOutcome,
+        operation: &str,
+        resource: Option<&str>,
+        bytes_in: u64,
+        billable_units: Option<BillableUnits>,
+    ) {
         // Executions (including asynchronous ones) are reported by the runtime once complete.
         if matches!(o.service.as_str(), "ce" | "bcm-pricing-calculator")
             || (o.service == "lambda" && o.operation == "Invoke")
@@ -157,6 +164,8 @@ impl UsageObserver for Collector {
                 errors: u64::from(o.http_status >= 400 || o.error_code.is_some()),
                 latency_ms: elapsed.as_millis() as u64,
                 memory_mb_ms: 0,
+                billable_units: billable_units.map_or(0, |units| units.0),
+                measured_requests: u64::from(billable_units.is_some()),
             },
         );
     }

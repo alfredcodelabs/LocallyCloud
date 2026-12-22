@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::InternalDispatcher;
+use locallycloud_core::metering::{BillableUnits, UsageResource};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
 use crate::error::{EventsError, PipesError, SchedulerError};
@@ -23,6 +24,67 @@ use locallycloud_state::StateDb;
 
 /// JSON 1.1 `X-Amz-Target` service prefix for the EventBridge (CloudWatch Events) API.
 const TARGET_PREFIX: &str = "AWSEvents";
+const BILLED_EVENT_BYTES: usize = 64 * 1024;
+const EVENT_TIME_BYTES: usize = 14;
+
+fn custom_event_usage(body: &Value, result: &Value) -> (u64, Option<String>) {
+    let Ok(entries) = crate::events::event_entries(body) else {
+        return (0, None);
+    };
+    let Some(results) = result["Entries"].as_array() else {
+        return (0, None);
+    };
+    let mut units = 0;
+    let mut sole_bus = None;
+    for (entry, result) in entries.iter().zip(results) {
+        if result["EventId"].as_str().is_none() {
+            continue;
+        }
+        let bytes = ["Source", "DetailType", "Detail"]
+            .into_iter()
+            .filter_map(|key| entry[key].as_str())
+            .map(str::len)
+            .sum::<usize>()
+            + entry["Resources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::len)
+                .sum::<usize>()
+            + if entry.get("Time").is_some() {
+                EVENT_TIME_BYTES
+            } else {
+                0
+            };
+        let bus = entry["EventBusName"].as_str().unwrap_or("default");
+        if units == 0 {
+            sole_bus = Some(bus);
+        } else if sole_bus != Some(bus) {
+            sole_bus = None;
+        }
+        units += bytes.div_ceil(BILLED_EVENT_BYTES).max(1) as u64;
+    }
+    (units, sole_bus.map(str::to_owned))
+}
+
+#[cfg(test)]
+mod metering_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rounds_accepted_entries_independently() {
+        let one_unit = json!({"Source":"x","DetailType":"y","Detail":"{}","EventBusName":"orders"});
+        let two_units = json!({"Source":"x","DetailType":"y","Detail":"é".repeat(BILLED_EVENT_BYTES / 2),"EventBusName":"orders"});
+        let body = json!({"Entries":[one_unit.clone(), two_units, one_unit]});
+        let result = json!({"Entries":[{"EventId":"a"},{"EventId":"b"},{"ErrorCode":"Failed"}]});
+        assert_eq!(
+            custom_event_usage(&body, &result),
+            (3, Some("orders".into()))
+        );
+    }
+}
 
 #[path = "classic_authorization.rs"]
 mod classic_authorization;
@@ -138,20 +200,38 @@ impl NativeHandler for EventsHandler {
         let account = request.account_id.clone();
         let region = request.region.clone();
         let request_id = request.request_id.clone();
+        let measure_custom_events = operation == "PutEvents"
+            && matches!(
+                authorization.producer,
+                crate::events::ProducerScope::Untrusted
+            )
+            && authorization.endpoint.is_none()
+            && authorization.forwarded_event.is_none();
         let result = tokio::spawn(async move {
             let context = RequestContext {
                 account: &account,
                 region: &region,
                 request_id: &request_id,
             };
-            services
+            let value = services
                 .events
                 .dispatch_with_producer(&owned_operation, &context, &body, authorization)
-                .await
+                .await?;
+            let usage = measure_custom_events.then(|| custom_event_usage(&body, &value));
+            Ok::<_, EventsError>((value, usage))
         })
         .await;
         match result {
-            Ok(Ok(value)) => json_response(value, "application/x-amz-json-1.1"),
+            Ok(Ok((value, usage))) => {
+                let mut response = json_response(value, "application/x-amz-json-1.1");
+                if let Some((units, bus)) = usage {
+                    response.extensions_mut().insert(BillableUnits(units));
+                    if let Some(bus) = bus {
+                        response.extensions_mut().insert(UsageResource(bus));
+                    }
+                }
+                response
+            }
             Ok(Err(error)) => error.into_response(&request.request_id, Some(&operation)),
             Err(_) => EventsError::Internal("EventBridge operation failed".into())
                 .into_response(&request.request_id, Some(&operation)),

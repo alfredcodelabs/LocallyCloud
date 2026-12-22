@@ -51,9 +51,9 @@ test("business volume scales all calls, independent of test duration", () => {
 });
 
 test("indirect costs use explicit per-event assumptions and rank by impact", () => {
-  const model = forecast(snapshot(1).rows, 1, 100000, 1, { logKiB: 16, trailCopies: 3 });
-  assert.deepEqual(model.ranked.map(r => r.service), ["CloudWatch Logs", "CloudTrail", "sqs"]);
-  assert.ok(Math.abs(model.total - 33.08818359375) < 1e-10);
+  const model = forecast(snapshot(1).rows, 1, 100000, 1, { trailCopies: 3 });
+  assert.deepEqual(model.ranked.map(r => r.service), ["CloudTrail", "sqs"]);
+  assert.ok(Math.abs(model.total - 10.2) < 1e-10);
   const express = forecast([], 1, 1000000, 30, { expressRuns: 1, expressTime: 0.1 });
   assert.equal(express.ranked.length, 1);
   assert.ok(Math.abs(express.total - 2.667) < 1e-10);
@@ -63,7 +63,17 @@ test("missing samples, empty coverage and invalid inputs never become a zero quo
   assert.equal(forecast([], 1, 100000, 1).total, null);
   for (const sample of [0, -1, NaN, 0.5, 1e10]) assert.equal(forecast([], sample, 100000, 1), null);
   assert.equal(forecast([], 1, 100000, 0), null);
-  assert.equal(forecast([], 1, 100000, 1, { keyCalls: -1 }), null);
+  assert.equal(forecast([], 1, 100000, 1, { trailCopies: -1 }), null);
+});
+
+test("measured coverage excludes requests with no billable units recorded", () => {
+  const before = snapshot(10);
+  const after = snapshot(12);
+  before.rows[0].pricedRequests = 7;
+  after.rows[0].pricedRequests = 8;
+  const run = measuredRun(before, after);
+  assert.equal(run.requests, 2);
+  assert.equal(run.pricedRequests, 1);
 });
 
 test("independent callers sharing a queue stay separate without doubling the forecast", () => {
@@ -109,18 +119,18 @@ test("an editable example uses unit prices and does not multiply by installed re
 });
 
 test("traffic comparison preserves weekly cadence and splits out optional costs", () => {
-  const model = forecast(snapshot(3).rows, 1, 250000, 7, { logKiB: 10 });
+  const model = forecast(snapshot(3).rows, 1, 250000, 7, { trailCopies: 10 });
   const lines = compareTraffic(model, 250000);
   assert.deepEqual(lines.map(line => line.volume), [100000, 250000, 1000000, 10000000]);
   assert.equal(lines[1].total, model.total);
   assert.ok(Math.abs(lines[0].base - 3 * 0.0000004 * 100000 * 30 / 7) < 1e-12);
-  assert.ok(Math.abs(lines[2].extra - 10 * 0.5 / 1048576 * 1e6 * 30 / 7) < 1e-12);
+  assert.ok(Math.abs(lines[2].extra - 10 * 0.10 / 100000 * 1e6 * 30 / 7) < 1e-11);
   assert.equal(model.ranked[0].lines[0].units, 10 * model.events);
 });
 
 test("an extras-only comparison keeps the unknown base distinct from zero", () => {
-  const lines = compareTraffic(forecast([], 1, 100000, 1, { keyCalls: 1 }), 100000);
+  const lines = compareTraffic(forecast([], 1, 100000, 1, { trailCopies: 1 }), 100000);
   assert.equal(lines.length, 3);
   assert.equal(lines[0].base, null);
-  assert.equal(lines[0].total, 9);
+  assert.equal(lines[0].total, 3);
 });

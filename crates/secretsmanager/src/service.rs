@@ -401,12 +401,30 @@ impl NativeHandler for SecretsManagerHandler {
             self.persistence_failed.store(true, Ordering::Release);
         }
         match result {
-            Ok(body) => Response::builder()
-                .status(200)
-                .header(http::header::CONTENT_TYPE, protocol::CONTENT_TYPE)
-                .header("x-amzn-RequestId", &request.request_id)
-                .body(Body::from(body))
-                .expect("Secrets Manager JSON response is valid"),
+            Ok(body) => {
+                let mut response = Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, protocol::CONTENT_TYPE)
+                    .header("x-amzn-RequestId", &request.request_id)
+                    .body(Body::from(body))
+                    .expect("Secrets Manager JSON response is valid");
+                if matches!(
+                    protocol::parsed_operation(&request.headers),
+                    Ok(protocol::Operation::CreateSecret
+                        | protocol::Operation::GetSecretValue
+                        | protocol::Operation::PutSecretValue
+                        | protocol::Operation::UpdateSecret
+                        | protocol::Operation::DescribeSecret
+                        | protocol::Operation::ListSecrets
+                        | protocol::Operation::DeleteSecret
+                        | protocol::Operation::RestoreSecret)
+                ) {
+                    response
+                        .extensions_mut()
+                        .insert(locallycloud_core::metering::BillableUnits(1));
+                }
+                response
+            }
             Err(error) => AwsError::from(error)
                 .with_request_id(request.request_id)
                 .render(AwsProtocol::Json11)

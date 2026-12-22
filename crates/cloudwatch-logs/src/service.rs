@@ -154,7 +154,10 @@ impl LogsHandler {
 }
 
 impl LogsApi {
-    async fn process(&self, request: &ServiceRequest) -> Result<(Value, Operation), LogsError> {
+    async fn process(
+        &self,
+        request: &ServiceRequest,
+    ) -> Result<(Value, Operation, Option<(String, u64)>), LogsError> {
         if request.method != http::Method::POST {
             return Err(LogsError::UnknownOperation(
                 "CloudWatch Logs JSON operations require POST".into(),
@@ -184,7 +187,7 @@ impl LogsApi {
         self.authorize(request, operation, &body, &scope)?;
         self.dispatch(operation, body, scope, request)
             .await
-            .map(|value| (value, operation))
+            .map(|(value, usage)| (value, operation, usage))
     }
 
     fn authorize(
@@ -452,9 +455,9 @@ impl LogsApi {
         body: Value,
         scope: ScopeKey,
         request: &ServiceRequest,
-    ) -> Result<Value, LogsError> {
+    ) -> Result<(Value, Option<(String, u64)>), LogsError> {
         let headers = &request.headers;
-        match operation {
+        let value = match operation {
             Operation::PutResourcePolicy => {
                 let input: crate::resource_policies::Put = decode(body)?;
                 if let Some(evaluator) = self
@@ -525,13 +528,15 @@ impl LogsApi {
                 streams::delete(&self.store, decode(body)?, scope)?;
                 Ok(json!({}))
             }
-            Operation::PutLogEvents => serde_json::to_value(events::put(
-                &self.store,
-                decode(body)?,
-                scope,
-                self.clock.now_ms(),
-            )?)
-            .map_err(|_| LogsError::ServiceUnavailable("response serialization failed".into())),
+            Operation::PutLogEvents => {
+                let input: protocol::PutLogEventsRequest = decode(body)?;
+                let group = input.log_group_name.clone();
+                let (result, bytes) = events::put(&self.store, input, scope, self.clock.now_ms())?;
+                let value = serde_json::to_value(result).map_err(|_| {
+                    LogsError::ServiceUnavailable("response serialization failed".into())
+                })?;
+                return Ok((value, Some((group, bytes))));
+            }
             Operation::GetLogEvents => serde_json::to_value(events::get(
                 &self.store,
                 &self.event_paginator,
@@ -693,7 +698,8 @@ impl LogsApi {
                 scope,
             )?)
             .map_err(|_| LogsError::ServiceUnavailable("response serialization failed".into())),
-        }
+        }?;
+        Ok((value, None))
     }
 }
 
@@ -733,7 +739,7 @@ impl NativeHandler for LogsHandler {
                     "CloudWatch Logs operation failed".into(),
                 ))
             });
-        if let Ok((_, operation)) = &result {
+        if let Ok((_, operation, _)) = &result {
             if matches!(
                 operation,
                 Operation::PutRetentionPolicy
@@ -755,12 +761,23 @@ impl NativeHandler for LogsHandler {
             }
         }
         match result {
-            Ok((value, _)) => Response::builder()
-                .status(200)
-                .header(http::header::CONTENT_TYPE, protocol::CONTENT_TYPE)
-                .header("x-amzn-RequestId", &request.request_id)
-                .body(Body::from(value.to_string()))
-                .expect("CloudWatch Logs JSON response is valid"),
+            Ok((value, _, usage)) => {
+                let mut response = Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, protocol::CONTENT_TYPE)
+                    .header("x-amzn-RequestId", &request.request_id)
+                    .body(Body::from(value.to_string()))
+                    .expect("CloudWatch Logs JSON response is valid");
+                if let Some((group, bytes)) = usage {
+                    response
+                        .extensions_mut()
+                        .insert(locallycloud_core::metering::UsageResource(group));
+                    response
+                        .extensions_mut()
+                        .insert(locallycloud_core::metering::BillableUnits(bytes));
+                }
+                response
+            }
             Err(error) => {
                 let operation = protocol::operation(&request.headers)
                     .ok()

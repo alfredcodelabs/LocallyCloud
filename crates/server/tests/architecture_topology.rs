@@ -288,7 +288,15 @@ async fn verify_delivery_cost(client: &reqwest::Client, endpoint: &str, source: 
         {
             assert_eq!(send["sourceArn"], source);
             assert_eq!(send["usage"]["requests"], 1);
-            assert_eq!(report["pricedRequests"], 1);
+            let ingress = report["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["operation"] == "PutEvents")
+                .expect("EventBridge custom ingress is attributed to the stack bus");
+            assert_eq!(ingress["usage"]["billableUnits"], 1);
+            assert_eq!(report["pricedRequests"], 2);
+            assert!((report["usd"].as_f64().unwrap() - 0.0000014).abs() < 1e-12);
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

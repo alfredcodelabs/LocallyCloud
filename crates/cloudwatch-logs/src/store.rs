@@ -1045,6 +1045,7 @@ impl LogsStore {
             return Ok(PutEventsResult {
                 next_sequence_token: sequence_token(current_stream_revision),
                 rejected,
+                accepted_bytes: 0,
             });
         }
 
@@ -1300,6 +1301,7 @@ impl LogsStore {
         Ok(PutEventsResult {
             next_sequence_token: sequence_token(revision),
             rejected,
+            accepted_bytes: added_bytes,
         })
     }
 

@@ -1001,13 +1001,22 @@ impl FirehoseHandler {
         }
         self.inner.ensure_worker()?;
         let encrypted = stream.encryption.is_some();
+        let billed_bytes = stream
+            .destination
+            .iceberg
+            .is_none()
+            .then(|| direct_put_billed_bytes(data.len()));
         self.inner.append_pending(&key, stream, vec![data])?;
         drop(streams);
         self.inner.notify.notify_one();
-        Ok(Success::Json(json!({
-            "RecordId": Uuid::new_v4().to_string(),
-            "Encrypted": encrypted
-        })))
+        Ok(Success::ingestion(
+            json!({
+                "RecordId": Uuid::new_v4().to_string(),
+                "Encrypted": encrypted
+            }),
+            request.delivery_stream_name,
+            billed_bytes,
+        ))
     }
 
     fn put_record_batch(
@@ -1089,16 +1098,26 @@ impl FirehoseHandler {
             accepted = true;
         }
         let encrypted = stream.encryption.is_some();
+        let billed_bytes = stream.destination.iceberg.is_none().then(|| {
+            accepted_data
+                .iter()
+                .map(|record| direct_put_billed_bytes(record.len()))
+                .sum()
+        });
         self.inner.append_pending(&key, stream, accepted_data)?;
         drop(streams);
         if accepted {
             self.inner.notify.notify_one();
         }
-        Ok(Success::Json(json!({
-            "Encrypted": encrypted,
-            "FailedPutCount": failed,
-            "RequestResponses": responses
-        })))
+        Ok(Success::ingestion(
+            json!({
+                "Encrypted": encrypted,
+                "FailedPutCount": failed,
+                "RequestResponses": responses
+            }),
+            request.delivery_stream_name,
+            billed_bytes,
+        ))
     }
 
     fn delete_delivery_stream(
@@ -2480,15 +2499,32 @@ impl NativeHandler for FirehoseHandler {
                 .await
                 .unwrap_or(Err(FirehoseError::Worker));
         match result {
-            Ok(success) => Response::builder()
-                .status(200)
-                .header(http::header::CONTENT_TYPE, CONTENT_TYPE)
-                .header("x-amzn-RequestId", &request.request_id)
-                .body(match success {
-                    Success::Json(value) => Body::from(value.to_string()),
-                    Success::Empty => Body::empty(),
-                })
-                .expect("Firehose JSON response is valid"),
+            Ok(success) => {
+                let (body, usage) = match success {
+                    Success::Json(value) => (Body::from(value.to_string()), None),
+                    Success::Ingestion {
+                        value,
+                        stream,
+                        bytes,
+                    } => (Body::from(value.to_string()), Some((stream, bytes))),
+                    Success::Empty => (Body::empty(), None),
+                };
+                let mut response = Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, CONTENT_TYPE)
+                    .header("x-amzn-RequestId", &request.request_id)
+                    .body(body)
+                    .expect("Firehose JSON response is valid");
+                if let Some((stream, bytes)) = usage {
+                    response
+                        .extensions_mut()
+                        .insert(locallycloud_core::metering::UsageResource(stream));
+                    response
+                        .extensions_mut()
+                        .insert(locallycloud_core::metering::BillableUnits(bytes));
+                }
+                response
+            }
             Err(error) => {
                 let cause = match &error {
                     FirehoseError::Persistence => Some("persistence_failed"),
@@ -2521,17 +2557,38 @@ impl NativeHandler for FirehoseHandler {
 
 enum Success {
     Json(Value),
+    Ingestion {
+        value: Value,
+        stream: String,
+        bytes: u64,
+    },
     Empty,
 }
 
 impl Success {
+    fn ingestion(value: Value, stream: String, bytes: Option<u64>) -> Self {
+        match bytes {
+            Some(bytes) => Self::Ingestion {
+                value,
+                stream,
+                bytes,
+            },
+            None => Self::Json(value),
+        }
+    }
+
     #[cfg(test)]
     fn into_value(self) -> Value {
         match self {
-            Self::Json(value) => value,
+            Self::Json(value) | Self::Ingestion { value, .. } => value,
             Self::Empty => Value::Null,
         }
     }
+}
+
+fn direct_put_billed_bytes(bytes: usize) -> u64 {
+    const RECORD_BILLING_INCREMENT: usize = 5 * 1024;
+    (bytes.div_ceil(RECORD_BILLING_INCREMENT).max(1) * RECORD_BILLING_INCREMENT) as u64
 }
 
 #[derive(Deserialize)]

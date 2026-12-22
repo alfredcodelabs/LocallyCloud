@@ -15,14 +15,18 @@ export function measuredRun(before, after) {
       if (usage[key] < 0) return null;
     }
     if (!usage.requests) continue;
-    const usd = row.usd == null ? null : row.usd - (old?.usd ?? 0);
+    const valued = row.pricedRequests ?? (row.usd == null ? 0 : row.usage.requests);
+    const priorValued = old?.pricedRequests ?? (old?.usd == null ? 0 : old.usage.requests);
+    const covered = valued - priorValued;
+    if (covered < 0 || covered > usage.requests) return null;
+    const usd = !covered || row.usd == null ? null : row.usd - (old?.usd ?? 0);
     if (usd != null) {
       if (usd < 0) return null;
-      pricedRequests += usage.requests;
+      pricedRequests += covered;
       total += usd;
     }
     requests += usage.requests;
-    rows.push({ ...row, usage, usd, advice: null });
+    rows.push({ ...row, usage, usd, pricedRequests: covered, advice: null });
   }
   if (previous.size || after.unassigned < before.unassigned) return null;
   return { ...after, rows, requests, pricedRequests, usd: pricedRequests ? total : null,
@@ -41,6 +45,13 @@ const units = [
   ["s3", "s3Write", "S3 · PUT"],
   ["s3", "s3Read", "S3 · GET"],
   ["sns", "sns", "SNS · Publish"],
+  ["events", "eventChunks", "EventBridge · 64 KiB"],
+  ["apigateway", "restRequests", "API Gateway · REST"],
+  ["apigateway", "httpRequests", "API Gateway · HTTP units"],
+  ["secretsmanager", "secretCalls", "Secrets Manager · API calls"],
+  ["kms", "keyCalls", "KMS · Symmetric calls"],
+  ["logs", "logKiB", "CloudWatch Logs · KiB"],
+  ["firehose", "firehoseKiB", "Firehose · Billed KiB"],
 ];
 
 // Editable example of one queue consumer. Resource counts never multiply usage.
@@ -48,7 +59,8 @@ export function exampleUnits(inventory) {
   const present = service => !inventory || inventory[service] > 0;
   return { sqs: present("sqs") ? 3 : 0, lambda: present("lambda") ? 1 : 0,
     memory: 512, duration: 100, dbWrite: present("dynamodb") ? 1 : 0,
-    dbRead: 0, s3Write: 0, s3Read: 0, sns: 0 };
+    dbRead: 0, s3Write: 0, s3Read: 0, sns: 0, eventChunks: 0, restRequests: 0,
+    httpRequests: 0, secretCalls: 0, keyCalls: 0, logKiB: 0, firehoseKiB: 0 };
 }
 
 export function exampleRows(values, rates, arm) {
@@ -74,10 +86,7 @@ export function exampleRows(values, rates, arm) {
 
 // USD per input unit for us-east-1. Sources and assumptions are in docs/FINOPS.md.
 const supplemental = [
-  ["CloudWatch Logs", "logKiB", 0.50 / 1048576, "reviewLogs"],
   ["CloudTrail", "trailCopies", 0.10 / 100000, "reviewTrail"],
-  ["KMS", "keyCalls", 0.03 / 10000, "reviewKms"],
-  ["EventBridge", "customEvents", 1 / 1000000, "reviewBus"],
   ["Step Functions Express", "expressRuns", 1 / 1000000, "reviewStates"],
   ["Step Functions Express", "expressTime", 0.00001667, "reviewStates"],
 ];
@@ -344,14 +353,10 @@ function simulator(data, ui, run) {
       t("sampleEvents") + " · " + fmtInt(sample.valueAsNumber);
     const activeExtras = Object.entries(extras).filter(([, n]) => n > 0).map(([key, n]) => decimal.format(n) + " × " + t(key));
     basis.replaceChildren(warning, manual ? t("costPerEvent") + " · " : " ", [terms, ...activeExtras].filter(Boolean).join(" · "));
-    const sensitivity = data.region === "us-east-1" ? msg("logImpact", {
-      logs: usd(model.events * 10 * 0.5 / 1048576), trail: usd(model.events * 0.1 / 100000),
-      kms: usd(model.events * 0.03 / 10000)
-    }) : null;
     result.replaceChildren(h("div", { cls: "cost-pair" }, breakdown, grid),
       h("div", { cls: "cost-actions" }, save, budgetField, budgetInfo), saved, advice, ...routes,
-      ...[sensitivity, manual ? msg("exampleLimits") : msg("forecastLimits", {
-        n: fmtInt(data.requests - data.pricedRequests) })].filter(Boolean));
+      manual ? msg("exampleLimits") : msg("forecastLimits", {
+        n: fmtInt(data.requests - data.pricedRequests) }));
   }
   const section = h("section", { cls: "cost-forecast", oninput: refresh },
     h("h3", { text: t("costSimulate") }), fields, sampleBox, totals, basis, h("div", { cls: "cost-controls" }, example, assumptions), result);

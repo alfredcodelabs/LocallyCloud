@@ -10,6 +10,7 @@ use std::time::Duration;
 
 const BASE: &str = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws";
 const MAX_OFFER_BYTES: usize = 16 * 1024 * 1024;
+const BYTES_PER_PRICED_GB: f64 = (1024 * 1024 * 1024) as f64;
 const OFFERS: &[(&str, &[&str])] = &[
     (
         "AWSLambda",
@@ -24,7 +25,54 @@ const OFFERS: &[(&str, &[&str])] = &[
     ("AmazonSNS", &["Requests-Tier1"]),
     ("AmazonS3", &["Requests-Tier1", "Requests-Tier2"]),
     ("AmazonDynamoDB", &["ReadRequestUnits", "WriteRequestUnits"]),
+    ("AWSEvents", &["Event-64K-Chunks"]),
+    (
+        "AmazonApiGateway",
+        &["ApiGatewayRequest", "ApiGatewayHttpRequest"],
+    ),
+    ("AWSSecretsManager", &["AWSSecretsManagerAPIRequest"]),
+    ("awskms", &["KMS-Requests"]),
+    ("AmazonCloudWatch", &["DataProcessing-Bytes"]),
+    ("AmazonKinesisFirehose", &["BilledBytes"]),
 ];
+
+fn priced_operation(code: &str, kind: &str) -> Option<&'static str> {
+    match (code, kind) {
+        ("AWSEvents", "Event-64K-Chunks") => Some("PutEvents"),
+        ("AmazonApiGateway", "ApiGatewayRequest") => Some("ApiGatewayRequest"),
+        ("AmazonApiGateway", "ApiGatewayHttpRequest") => Some("ApiGatewayHttpApi"),
+        ("AmazonCloudWatch", "DataProcessing-Bytes") => Some("PutLogEvents"),
+        ("AmazonKinesisFirehose", "BilledBytes") => Some("PutRecord"),
+        _ => None,
+    }
+}
+
+fn regional_usage(actual: &str, kind: &str, region: &str) -> bool {
+    matches_usage(actual, kind)
+        || actual
+            .strip_prefix(region)
+            .and_then(|suffix| suffix.strip_prefix('-'))
+            == Some(kind)
+}
+
+fn measured_rate(dimension: &Dimension) -> Option<(&'static str, &'static str)> {
+    match (dimension.service.as_str(), dimension.operation.as_str()) {
+        ("events", "PutEvents") => Some(("AWSEvents", "Event-64K-Chunks")),
+        ("apigateway" | "execute-api", "InvokeRestApi") => {
+            Some(("AmazonApiGateway", "ApiGatewayRequest"))
+        }
+        ("apigateway" | "execute-api", "InvokeHttpApi") => {
+            Some(("AmazonApiGateway", "ApiGatewayHttpRequest"))
+        }
+        ("secretsmanager", _) => Some(("AWSSecretsManager", "AWSSecretsManagerAPIRequest")),
+        ("kms", _) => Some(("awskms", "KMS-Requests")),
+        ("logs", "PutLogEvents") => Some(("AmazonCloudWatch", "DataProcessing-Bytes")),
+        ("firehose", "PutRecord" | "PutRecordBatch") => {
+            Some(("AmazonKinesisFirehose", "BilledBytes"))
+        }
+        _ => None,
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rate {
@@ -66,6 +114,31 @@ fn matches_suffix(actual: &str, suffix: &str) -> bool {
             })
 }
 impl Catalog {
+    fn rate(&self, code: &str, kind: &str) -> Option<&Rate> {
+        self.rates.iter().find(|rate| {
+            rate.service_code == code
+                && regional_usage(&rate.usage_type, kind, &self.region)
+                && priced_operation(code, kind).is_none_or(|op| rate.operation == op)
+        })
+    }
+
+    pub(crate) fn add_bundled_dimensions(&mut self) -> Result<()> {
+        let bundled = Self::baseline(&self.region)?;
+        for (code, kinds) in OFFERS {
+            for kind in *kinds {
+                if self.rate(code, kind).is_none() {
+                    if let Some(rate) = bundled.rate(code, kind) {
+                        self.rates.push(rate.clone());
+                        if !self.source.contains("bundled") {
+                            self.source.push_str(" + bundled rates");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn baseline(region: &str) -> Result<Self> {
         if region == "us-east-1" {
             return Ok(serde_json::from_str(include_str!("us-east-1.json"))?);
@@ -89,9 +162,10 @@ impl Catalog {
             let mut candidates = products.iter().filter(|(_, p)| {
                 let a = &p["attributes"];
                 a["regionCode"] == self.region
+                    && priced_operation(offer, kind).is_none_or(|op| a["operation"] == op)
                     && a["usagetype"]
                         .as_str()
-                        .is_some_and(|v| matches_usage(v, kind))
+                        .is_some_and(|v| regional_usage(v, kind, &self.region))
             });
             let (sku, p) = candidates.next().ok_or("missing price dimension")?;
             if candidates.next().is_some() {
@@ -176,12 +250,9 @@ impl Catalog {
         Ok(catalog)
     }
     pub(crate) fn scenario_rates(&self) -> Value {
-        let lookup = |code, kind| {
-            self.rates
-                .iter()
-                .find(|r| r.service_code == code && matches_usage(&r.usage_type, kind))
-                .map(|r| r.usd)
-        };
+        let lookup = |code, kind| self.rate(code, kind).map(|r| r.usd);
+        let kib_rate =
+            |code, kind| lookup(code, kind).map(|usd| usd * 1024.0 / BYTES_PER_PRICED_GB);
         serde_json::json!({
             "sqs":lookup("AWSQueueService","Requests-RBP"),
             "s3Write":lookup("AmazonS3","Requests-Tier1"),
@@ -192,11 +263,31 @@ impl Catalog {
             "lambdaTime":lookup("AWSLambda","Lambda-GB-Second"),
             "lambdaArm":lookup("AWSLambda","Request-ARM"),
             "lambdaArmTime":lookup("AWSLambda","Lambda-GB-Second-ARM"),
-            "sns":lookup("AmazonSNS","Requests-Tier1")
+            "sns":lookup("AmazonSNS","Requests-Tier1"),
+            "eventChunks":lookup("AWSEvents","Event-64K-Chunks"),
+            "restRequests":lookup("AmazonApiGateway","ApiGatewayRequest"),
+            "httpRequests":lookup("AmazonApiGateway","ApiGatewayHttpRequest"),
+            "secretCalls":lookup("AWSSecretsManager","AWSSecretsManagerAPIRequest"),
+            "keyCalls":lookup("awskms","KMS-Requests"),
+            "logKiB":kib_rate("AmazonCloudWatch","DataProcessing-Bytes"),
+            "firehoseKiB":kib_rate("AmazonKinesisFirehose","BilledBytes")
         })
     }
 
-    pub(crate) fn quote(&self, d: &Dimension, u: Usage) -> Option<f64> {
+    pub(crate) fn quote(&self, d: &Dimension, u: Usage) -> Option<(f64, u64)> {
+        if let Some((code, kind)) = measured_rate(d) {
+            if u.measured_requests == 0 {
+                return None;
+            }
+            let rate = self.rate(code, kind)?;
+            let units = u.billable_units as f64;
+            let amount = if rate.unit == "GB" {
+                units / BYTES_PER_PRICED_GB
+            } else {
+                units
+            };
+            return Some((rate.usd * amount, u.measured_requests));
+        }
         let (code, kind) = match (d.service.as_str(), d.operation.as_str()) {
             ("lambda", "Invoke" | "InvokeArm") => {
                 let (request, duration) = if d.operation == "InvokeArm" {
@@ -212,10 +303,11 @@ impl Catalog {
                         })
                         .map(|r| r.usd)
                 };
-                return Some(
+                return Some((
                     rate(request)? * u.requests as f64
                         + rate(duration)? * u.memory_mb_ms as f64 / (1024.0 * 1000.0),
-                );
+                    u.requests,
+                ));
             }
             (
                 "sqs",
@@ -250,11 +342,7 @@ impl Catalog {
             }
             _ => return None,
         };
-        let rate = self
-            .rates
-            .iter()
-            .find(|r| r.service_code == code && matches_usage(&r.usage_type, kind))?;
-        Some(rate.usd * u.requests as f64)
+        Some((self.rate(code, kind)?.usd * u.requests as f64, u.requests))
     }
 }
 

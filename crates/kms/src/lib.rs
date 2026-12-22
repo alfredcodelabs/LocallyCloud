@@ -602,31 +602,53 @@ impl NativeHandler for KmsHandler {
         };
 
         match result {
-            Ok(value) => Response::builder()
-                .status(200)
-                .header("content-type", "application/x-amz-json-1.1")
-                .header("x-amzn-RequestId", &request.request_id)
-                .body(
-                    if matches!(
-                        request
-                            .headers
-                            .get("x-amz-target")
-                            .and_then(|target| target.to_str().ok()),
-                        Some(
-                            "TrentService.DisableKey"
-                                | "TrentService.EnableKey"
-                                | "TrentService.TagResource"
-                                | "TrentService.UntagResource"
-                                | "TrentService.EnableKeyRotation"
-                                | "TrentService.DisableKeyRotation"
-                        )
-                    ) {
-                        Body::empty()
-                    } else {
-                        Body::from(value.to_string())
-                    },
-                )
-                .expect("JSON response is valid"),
+            Ok(value) => {
+                let target = request
+                    .headers
+                    .get("x-amz-target")
+                    .and_then(|target| target.to_str().ok());
+                let mut response = Response::builder()
+                    .status(200)
+                    .header("content-type", "application/x-amz-json-1.1")
+                    .header("x-amzn-RequestId", &request.request_id)
+                    .body(
+                        if matches!(
+                            target,
+                            Some(
+                                "TrentService.DisableKey"
+                                    | "TrentService.EnableKey"
+                                    | "TrentService.TagResource"
+                                    | "TrentService.UntagResource"
+                                    | "TrentService.EnableKeyRotation"
+                                    | "TrentService.DisableKeyRotation"
+                            )
+                        ) {
+                            Body::empty()
+                        } else {
+                            Body::from(value.to_string())
+                        },
+                    )
+                    .expect("JSON response is valid");
+                if matches!(
+                    target,
+                    Some(
+                        "TrentService.Encrypt"
+                            | "TrentService.Decrypt"
+                            | "TrentService.GenerateDataKey"
+                            | "TrentService.GenerateDataKeyWithoutPlaintext"
+                    )
+                ) {
+                    response
+                        .extensions_mut()
+                        .insert(locallycloud_core::metering::BillableUnits(1));
+                    if let Some(key) = value["KeyId"].as_str() {
+                        response
+                            .extensions_mut()
+                            .insert(locallycloud_core::metering::UsageResource(key.to_owned()));
+                    }
+                }
+                response
+            }
             Err(error) => error
                 .with_request_id(request.request_id)
                 .render(AwsProtocol::Json11)

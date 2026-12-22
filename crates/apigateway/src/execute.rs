@@ -509,6 +509,7 @@ async fn invoke_inner(
     let Some(owner) = ctx.store.invocation_owner(ctx.region, target.api_id) else {
         return plain(404, "Not Found");
     };
+    let same_account = owner == ctx.account;
     let mut owner_ctx = ctx.clone();
     owner_ctx.account = &owner;
     let ctx = &owner_ctx;
@@ -521,15 +522,47 @@ async fn invoke_inner(
     };
     if target.kind != Some(ApiKind::Http) {
         if let Some(record) = ctx.store.rest(ctx.account, ctx.region, target.api_id) {
-            return invoke_rest(ctx, &target, record, incoming, custom_domain).await;
+            let response = invoke_rest(ctx, &target, record, incoming, custom_domain).await;
+            return measure_api_call(response, same_account, target.api_id, ApiKind::Rest, 1);
         }
     }
     if target.kind != Some(ApiKind::Rest) && ctx.private_ingress.is_none() {
         if let Some(record) = ctx.store.v2(ctx.account, ctx.region, target.api_id) {
-            return invoke_http(ctx, &target, record, incoming, custom_domain).await;
+            let billable = same_account && record.read().await.api["protocolType"] == "HTTP";
+            let units = incoming
+                .body
+                .len()
+                .div_ceil(HTTP_BILLED_REQUEST_BYTES)
+                .max(1) as u64;
+            let response = invoke_http(ctx, &target, record, incoming, custom_domain).await;
+            return measure_api_call(response, billable, target.api_id, ApiKind::Http, units);
         }
     }
     plain(404, "Not Found")
+}
+
+const HTTP_BILLED_REQUEST_BYTES: usize = 512 * 1024;
+
+fn measure_api_call(
+    mut response: Response,
+    same_account: bool,
+    api: &str,
+    kind: ApiKind,
+    units: u64,
+) -> Response {
+    use locallycloud_core::metering::{BillableUnits, UsageOperation, UsageResource};
+    if same_account && response.status().is_success() {
+        let operation = match kind {
+            ApiKind::Rest => "InvokeRestApi",
+            ApiKind::Http => "InvokeHttpApi",
+        };
+        response.extensions_mut().insert(UsageOperation(operation));
+        response
+            .extensions_mut()
+            .insert(UsageResource(api.to_owned()));
+        response.extensions_mut().insert(BillableUnits(units));
+    }
+    response
 }
 
 async fn finish_logging(

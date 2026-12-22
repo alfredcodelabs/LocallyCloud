@@ -89,6 +89,62 @@
       "unit": "Lambda-GB-Second",
       "usd": 1.33334e-05,
       "published": "2026-12-10T23:59:12Z"
+    },
+    {
+      "serviceCode": "AWSEvents",
+      "usageType": "USE1-Event-64K-Chunks",
+      "operation": "PutEvents",
+      "unit": "64K-Chunks",
+      "usd": 1e-06,
+      "published": "2026-12-10T17:54:14Z"
+    },
+    {
+      "serviceCode": "AmazonApiGateway",
+      "usageType": "USE1-ApiGatewayRequest",
+      "operation": "ApiGatewayRequest",
+      "unit": "Requests",
+      "usd": 3.5e-06,
+      "published": "2026-12-10T17:54:45Z"
+    },
+    {
+      "serviceCode": "AmazonApiGateway",
+      "usageType": "USE1-ApiGatewayHttpRequest",
+      "operation": "ApiGatewayHttpApi",
+      "unit": "Requests",
+      "usd": 1e-06,
+      "published": "2026-12-10T17:54:45Z"
+    },
+    {
+      "serviceCode": "AWSSecretsManager",
+      "usageType": "USE1-AWSSecretsManagerAPIRequest",
+      "operation": "",
+      "unit": "API Requests",
+      "usd": 5e-06,
+      "published": "2026-12-10T17:54:28Z"
+    },
+    {
+      "serviceCode": "awskms",
+      "usageType": "us-east-1-KMS-Requests",
+      "operation": "",
+      "unit": "Requests",
+      "usd": 3e-06,
+      "published": "2026-12-10T17:55:52Z"
+    },
+    {
+      "serviceCode": "AmazonCloudWatch",
+      "usageType": "USE1-DataProcessing-Bytes",
+      "operation": "PutLogEvents",
+      "unit": "GB",
+      "usd": 0.5,
+      "published": "2026-12-17T17:17:58Z"
+    },
+    {
+      "serviceCode": "AmazonKinesisFirehose",
+      "usageType": "USE1-BilledBytes",
+      "operation": "PutRecord",
+      "unit": "GB",
+      "usd": 0.029,
+      "published": "2026-12-10T17:55:20Z"
     }
   ]
 }

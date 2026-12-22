@@ -1273,7 +1273,17 @@ impl InternalDispatcher {
                         .extensions()
                         .get::<crate::metering::UsageOperation>()
                         .map_or(outcome.operation.as_str(), |op| op.0);
-                    observer.record(&outcome, usage_operation, resolved, bytes_in);
+                    let billable_units = response
+                        .extensions()
+                        .get::<crate::metering::BillableUnits>()
+                        .copied();
+                    observer.record(
+                        &outcome,
+                        usage_operation,
+                        resolved,
+                        bytes_in,
+                        billable_units,
+                    );
                 }
             }
             if !dashboard_read {

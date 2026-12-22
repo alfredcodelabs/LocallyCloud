@@ -23,6 +23,74 @@ fn key(service: &str, operation: &str, resource: Option<&str>) -> Key {
         },
     }
 }
+
+#[tokio::test]
+async fn measured_units_price_new_traffic_without_estimates_for_older_calls() {
+    let (_tmp, db) = database();
+    let original = open(&db);
+    let old = key("events", "PutEvents", Some("orders"));
+    original
+        .store
+        .commit(&Batch::from([(
+            old.clone(),
+            Usage {
+                requests: 5,
+                ..Usage::default()
+            },
+        )]))
+        .unwrap();
+    drop(original);
+    db.connection()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE finops_daily DROP COLUMN billable_units;
+         ALTER TABLE finops_daily DROP COLUMN measured_requests;",
+        )
+        .unwrap();
+
+    let ledger = open(&db);
+    let samples = [
+        (old, 3, 0.000003),
+        (key("execute-api", "InvokeHttpApi", None), 2, 0.000002),
+        (key("apigateway", "InvokeRestApi", None), 1, 0.0000035),
+        (key("secretsmanager", "GetSecretValue", None), 1, 0.000005),
+        (key("kms", "GenerateDataKey", None), 1, 0.000003),
+        (key("logs", "PutLogEvents", None), 1 << 30, 0.50),
+        (key("firehose", "PutRecordBatch", None), 1 << 30, 0.029),
+    ];
+    let mut expected = 0.0;
+    let mut batch = Batch::new();
+    for (key, units, amount) in samples {
+        expected += amount;
+        batch.insert(
+            key,
+            Usage {
+                requests: 1,
+                billable_units: units,
+                measured_requests: 1,
+                ..Usage::default()
+            },
+        );
+    }
+    ledger.store.commit(&batch).unwrap();
+    let ledger = open(&db);
+    let report = ledger
+        .report(ACCOUNT.into(), REGION.into(), 1, None)
+        .await
+        .unwrap();
+    assert_eq!(report["requests"], 12);
+    assert_eq!(report["pricedRequests"], 7);
+    assert!((report["usd"].as_f64().unwrap() - expected).abs() < 1e-12);
+    let bus = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["service"] == "events")
+        .unwrap();
+    assert_eq!(bus["usage"]["requests"], 6);
+    assert_eq!(bus["usage"]["billableUnits"], 3);
+    assert_eq!(bus["pricedRequests"], 1);
+}
 #[tokio::test]
 async fn execution_and_stack_scope_survive_restart_without_plaintext_identifiers() {
     let (_tmp, db) = database();

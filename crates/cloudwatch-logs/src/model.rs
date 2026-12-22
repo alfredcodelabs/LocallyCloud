@@ -80,6 +80,7 @@ pub struct RejectedEventIndexes {
 pub struct PutEventsResult {
     pub next_sequence_token: String,
     pub rejected: RejectedEventIndexes,
+    pub accepted_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

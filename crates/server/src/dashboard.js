@@ -27,14 +27,6 @@
     const t = (key, vars = {}) =>
       (I18N[state.lang][key] ?? I18N.en[key] ?? key).replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? "");
     const fmtInt = (n) => new Intl.NumberFormat(state.lang).format(n ?? 0);
-    function fmtUsd(v) {
-      v = v ?? 0;
-      if (v === 0) return "$0";
-      if (v < 0.001) return "< $0.001";
-      return "~" + new Intl.NumberFormat(state.lang, {
-        style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 3,
-      }).format(v);
-    }
     const fmtNum = (n) => new Intl.NumberFormat(state.lang, { maximumFractionDigits: 1 }).format(n);
     const fmtUnit = (n, unit) => new Intl.NumberFormat(state.lang, { style: "unit", unit, maximumFractionDigits: 1 }).format(n);
     const fmtMs = (n) => (n < 1000 ? fmtUnit(n, "millisecond") : fmtUnit(n / 1000, "second"));
@@ -1043,7 +1035,6 @@
       document.title = t("billing") + " · LocallyCloud";
       const root = $("cost-report"), { signal } = state.readController;
       root.replaceChildren(msg("loading"));
-      renderBilling();
       try {
         const view = await import("/_locallycloud/views/costs.js");
         if (!signal.aborted) view.mount(root, { stack, signal, readContext, api, call, t, h, table, msg, errBox,
@@ -1054,18 +1045,6 @@
       } catch (e) {
         if (!signal.aborted) root.replaceChildren(errBox(e));
       }
-    }
-
-    function renderBilling() {
-      const services = (state.doc?.services || []).filter((service) => service.requests > 0);
-      const noEstimate = services.length > 0 && !services.some((service) => service.priced);
-      $("cost").textContent = noEstimate ? t("unpriced") : fmtUsd(state.doc?.estimatedCostUsd);
-      $("billing-services").replaceChildren(msg("billingScope"),
-        services.length ? table(["service", "requests|num", "cost|num"], services
-          .sort((a, b) => b.estimatedUsd - a.estimatedUsd)
-          .map((service) => [link(contextual(servicePath(service.name)), serviceName(service.name)), fmtInt(service.requests), service.priced ? fmtUsd(service.estimatedUsd) : t("unpriced")]))
-          : h("p", { cls: "dim", text: t(state.doc ? "empty" : "loading") }),
-      );
     }
 
     // The architecture review loads its module and stylesheet only when first opened.
@@ -1245,7 +1224,6 @@
       const doc = state.doc;
       if (!doc) return;
       $("version").textContent = doc.version ? "v" + doc.version : "";
-      if (!$("billing").hidden && $("session-cost").open) renderBilling();
       renderSvcMeta();
     }
 
@@ -1566,7 +1544,6 @@
       $("service-columns").lastElementChild.append(h("label", null, box, h("span", { "data-i18n": key, text: t(key) })));
       apply();
     }
-    $("session-cost").ontoggle = () => { if ($("session-cost").open) renderBilling(); };
     $("lang").onchange = (e) => { state.lang = e.target.value; store.set("lang", state.lang); applyLanguage(); route(); };
     $("sort").value = state.sort;
     $("sort").onchange = (e) => { state.sort = e.target.value; store.set("serviceSort", state.sort); renderRows(); };

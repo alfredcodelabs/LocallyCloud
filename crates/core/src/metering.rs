@@ -35,6 +35,10 @@ pub struct UsageResource(pub String);
 #[derive(Clone)]
 pub struct UsageOperation(pub &'static str);
 
+/// Units observed by the native service for the associated usage operation.
+#[derive(Clone, Copy)]
+pub struct BillableUnits(pub u64);
+
 pub struct LambdaUsage<'a> {
     pub account: &'a str,
     pub region: &'a str,
@@ -54,6 +58,7 @@ pub trait UsageObserver: Send + Sync {
         operation: &str,
         resource: Option<&str>,
         bytes_in: u64,
+        billable_units: Option<BillableUnits>,
     );
 }
 
