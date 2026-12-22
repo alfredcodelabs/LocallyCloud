@@ -148,16 +148,32 @@ impl WireServer {
     }
 
     async fn backup_keys(&self) -> Vec<String> {
-        let xml = String::from_utf8(
-            self.get("s3://ack-loss-lake/?prefix=errors/")
-                .await
-                .to_vec(),
-        )
-        .unwrap();
+        self.keys("errors/").await
+    }
+
+    async fn keys(&self, prefix: &str) -> Vec<String> {
+        let xml = self
+            .get(&format!("s3://ack-loss-lake/?prefix={prefix}"))
+            .await;
+        let xml = std::str::from_utf8(&xml).unwrap();
         xml.split("<Key>")
             .skip(1)
             .map(|s| s.split("</Key>").next().unwrap().to_owned())
             .collect()
+    }
+
+    async fn wait_for_keys(&self, prefix: &str, count: usize) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let keys = self.keys(prefix).await;
+                if keys.len() >= count {
+                    break keys;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap()
     }
 
     async fn wait_backup(&self, name: &str) -> Value {
@@ -289,6 +305,46 @@ impl WireServer {
             .unwrap()
             .unwrap();
     }
+}
+
+#[tokio::test]
+// https://docs.aws.amazon.com/firehose/latest/dev/s3-prefixes.html
+async fn http_extended_s3_timestamp_prefix_works_without_dynamic_partitioning() {
+    let fixture = Fixture::new().await;
+    let wire = WireServer::start(fixture.registry.clone()).await;
+    wire.call(
+        "Firehose_20150804.CreateDeliveryStream",
+        json!({
+            "DeliveryStreamName": "timestamp-events",
+            "ExtendedS3DestinationConfiguration": {
+                "BucketARN": "arn:aws:s3:::ack-loss-lake",
+                "RoleARN": "arn:aws:iam::000000000000:role/firehose",
+                "Prefix": "ts/date=!{timestamp:yyyy-MM-dd}/",
+                "ErrorOutputPrefix": "ts-errors/!{firehose:error-output-type}/",
+                "BufferingHints": {"SizeInMBs": 1, "IntervalInSeconds": 60}
+            }
+        }),
+    )
+    .await;
+    let record = b"{\"id\":1}";
+    wire.call(
+        "Firehose_20150804.PutRecord",
+        json!({"DeliveryStreamName": "timestamp-events", "Record": {
+            "Data": base64::engine::general_purpose::STANDARD.encode(record)
+        }}),
+    )
+    .await;
+    let keys = wire.wait_for_keys("ts/date=", 1).await;
+    assert_eq!(keys.len(), 1);
+    let key = &keys[0];
+    let (prefix, name) = key.rsplit_once('/').unwrap();
+    let suffix = name.strip_prefix("timestamp-events-1-").unwrap();
+    assert_eq!(prefix, format!("ts/date={}", &suffix[..10]));
+    assert_eq!(
+        wire.get(&format!("s3://ack-loss-lake/{key}")).await,
+        &record[..]
+    );
+    wire.stop().await;
 }
 
 #[tokio::test]
@@ -1983,23 +2039,7 @@ async fn http_extended_s3_partitions_using_jq_and_isolates_invalid_records() {
     })).await;
     assert_eq!(put["FailedPutCount"], 0);
 
-    let keys = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let xml = wire.get("s3://ack-loss-lake/?prefix=raw").await;
-            let xml = std::str::from_utf8(&xml).unwrap();
-            let keys: Vec<_> = xml
-                .split("<Key>")
-                .skip(1)
-                .map(|item| item.split_once("</Key>").unwrap().0.to_owned())
-                .collect();
-            if keys.len() >= 3 {
-                break keys;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let keys = wire.wait_for_keys("raw", 3).await;
     assert_eq!(keys.len(), 3);
     for (date, expected) in [
         ("2026-12-14", format!("{}\n{}\n", records[0], records[3])),
@@ -2009,13 +2049,15 @@ async fn http_extended_s3_partitions_using_jq_and_isolates_invalid_records() {
             .iter()
             .find(|key| key.starts_with(&format!("raw/date={date}/")))
             .unwrap();
-        let name = key.rsplit('/').next().unwrap();
+        let (prefix, name) = key.rsplit_once('/').unwrap();
         let suffix = name.strip_prefix("partitioned-events-1-").unwrap();
         let (timestamp, token) = suffix.split_at(19);
         assert_eq!(
             timestamp.split('-').map(str::len).collect::<Vec<_>>(),
             [4, 2, 2, 2, 2, 2]
         );
+        let arrival_hour = timestamp[..13].replace('-', "/");
+        assert_eq!(prefix, format!("raw/date={date}/{arrival_hour}"));
         uuid::Uuid::parse_str(token.strip_prefix('-').unwrap()).unwrap();
         let body = wire.get(&format!("s3://ack-loss-lake/{key}")).await;
         assert_eq!(&body[..], expected.as_bytes());

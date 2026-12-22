@@ -1092,4 +1092,32 @@ async fn eventbridge_batch_request_reaches_athena_unload_and_a_readable_s3_objec
         .unwrap();
     assert!(data.starts_with(b"PAR1"));
     assert!(data.ends_with(b"PAR1"));
+
+    let (prefix, _) = manifest.rsplit_once('/').unwrap();
+    api(
+        &registry,
+        "glue",
+        "CreateDatabase",
+        json!({"DatabaseInput":{"Name":"etl"}}),
+    )
+    .await;
+    api(&registry, "glue", "CreateTable", json!({"DatabaseName":"etl","TableInput":{
+        "Name":"compacted","PartitionKeys":[],"StorageDescriptor":{
+            "Location":format!("{prefix}/"),
+            "Columns":[{"Name":"batch","Type":"int"}],
+            "InputFormat":"org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+            "SerdeInfo":{"SerializationLibrary":"org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe"}
+        }
+    }})).await;
+    let readback = execute(&registry, "read-compacted-batch", json!({"StartAt":"Read","States":{
+        "Read":{"Type":"Task","Resource":"arn:aws:states:::athena:startQueryExecution.sync",
+            "Parameters":{"QueryString":"SELECT batch FROM compacted","QueryExecutionContext":{"Database":"etl"},
+                "ResultConfiguration":{"OutputLocation":"s3://etl-data/results/"}},"Next":"GetRows"},
+        "GetRows":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:athena:getQueryResults",
+            "Parameters":{"QueryExecutionId.$":"$.QueryExecution.QueryExecutionId"},"End":true}
+    }})).await;
+    assert_eq!(
+        readback["ResultSet"]["Rows"],
+        json!([{"Data":[{"VarCharValue":"batch"}]},{"Data":[{"VarCharValue":"1"}]}])
+    );
 }

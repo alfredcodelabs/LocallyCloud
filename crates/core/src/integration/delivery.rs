@@ -69,6 +69,8 @@ pub enum FailureClass {
     Terminal,
 }
 
+const MAX_ERROR_CODE_BYTES: usize = 128;
+
 /// Where exhausted/failed async events are routed (resolved + delivered by the owning service).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailureTarget {
@@ -89,6 +91,8 @@ pub struct AsyncDeliveryPolicy {
 pub struct DeliveryError {
     pub class: FailureClass,
     pub last_status: u16,
+    /// A validated protocol error identifier, never the target response message.
+    pub error_code: Option<String>,
     pub attempts: u32,
     /// `true` when the owning service has a failure target (DLQ/destination) to route to.
     pub routed_to_failure: bool,
@@ -174,21 +178,36 @@ impl DeliveryEngine {
     ) -> Result<(), DeliveryError> {
         let attempts = policy.max_attempts.max(1);
         let mut last_status = 0u16;
+        let mut error_code = None;
         for attempt in 1..=attempts {
             if !allowed() {
-                return Err(self.fail(&call, FailureClass::Terminal, 403, attempt, policy));
+                return Err(self.fail(&call, FailureClass::Terminal, 403, None, attempt, policy));
             }
             let response = self.dispatch_once(&call).await;
             last_status = response.status().as_u16();
             if (200..300).contains(&last_status) {
                 return Ok(());
             }
+            error_code = response
+                .headers()
+                .get("x-amzn-errortype")
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.rsplit_once('#').map_or(value, |(_, code)| code))
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= MAX_ERROR_CODE_BYTES
+                        && value
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
+                })
+                .map(str::to_owned);
             match Self::classify(last_status) {
                 FailureClass::Terminal => {
                     return Err(self.fail(
                         &call,
                         FailureClass::Terminal,
                         last_status,
+                        error_code,
                         attempt,
                         policy,
                     ));
@@ -204,6 +223,7 @@ impl DeliveryEngine {
             &call,
             FailureClass::Retriable,
             last_status,
+            error_code,
             attempts,
             policy,
         ))
@@ -214,6 +234,7 @@ impl DeliveryEngine {
         call: &CrossServiceCall,
         class: FailureClass,
         last_status: u16,
+        error_code: Option<String>,
         attempts: u32,
         policy: &AsyncDeliveryPolicy,
     ) -> DeliveryError {
@@ -231,6 +252,7 @@ impl DeliveryEngine {
         DeliveryError {
             class,
             last_status,
+            error_code,
             attempts,
             routed_to_failure,
         }

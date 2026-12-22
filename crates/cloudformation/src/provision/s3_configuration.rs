@@ -1,5 +1,6 @@
 //! Translate the supported S3 control-plane configuration and preflight before creating buckets.
 use super::*;
+use std::borrow::Cow;
 pub(super) mod replication;
 
 fn invalid() -> CfnError {
@@ -218,6 +219,7 @@ pub(super) fn logging(logical: &str, value: &Value) -> Result<String, CfnError> 
         element("TargetPrefix", prefix)
     ))
 }
+// https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-s3-bucket-rule.html
 const MAX_LIFECYCLE_SIZE_DIGITS: usize = 20;
 
 pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError> {
@@ -259,15 +261,23 @@ pub(super) fn lifecycle(logical: &str, value: &Value) -> Result<String, CfnError
         let mut count = usize::from(rule.get("Prefix").is_some());
         for field in ["ObjectSizeGreaterThan", "ObjectSizeLessThan"] {
             if let Some(size) = rule.get(field) {
-                let size = size
-                    .as_str()
-                    .filter(|size| size.len() <= MAX_LIFECYCLE_SIZE_DIGITS)
+                let digits = match size {
+                    Value::String(digits) => Some(Cow::Borrowed(digits.as_str())),
+                    Value::Number(number) => number.as_u64().map(|n| Cow::Owned(n.to_string())),
+                    _ => None,
+                };
+                let digits = digits
+                    .filter(|digits| {
+                        !digits.is_empty()
+                            && digits.len() <= MAX_LIFECYCLE_SIZE_DIGITS
+                            && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    })
                     .ok_or_else(|| {
                         CfnError::Validation(format!(
-                            "AWS::S3::Bucket {logical} LifecycleConfiguration.Rules.{field} must be a string of at most {MAX_LIFECYCLE_SIZE_DIGITS} digits; quote the size in the template"
+                            "AWS::S3::Bucket {logical} LifecycleConfiguration.Rules.{field} must be a nonnegative integer or a string of up to {MAX_LIFECYCLE_SIZE_DIGITS} decimal digits"
                         ))
                     })?;
-                filters.push_str(&element(field, size));
+                filters.push_str(&element(field, &digits));
                 count += 1;
             }
         }
@@ -458,20 +468,28 @@ mod tests {
         ] {
             assert!(lifecycle("Bucket", &properties).is_err(), "{properties}");
         }
-        // CloudFormation models both size filters as strings.
-        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-s3-bucket-rule.html
         for field in ["ObjectSizeGreaterThan", "ObjectSizeLessThan"] {
             let mut properties = json!({"Rules":[{"Status":"Enabled","ExpirationInDays":3}]});
-            properties["Rules"][0][field] = json!(100);
-            assert!(matches!(
-                lifecycle("Bucket", &properties),
-                Err(CfnError::Validation(message))
-                    if message.contains(field) && message.contains("quote the size")
-            ));
-            properties["Rules"][0][field] = json!("100");
-            assert!(lifecycle("Bucket", &properties)
-                .unwrap()
-                .contains(&format!("<{field}>100</{field}>")));
+            for value in [json!(131072), json!("131072")] {
+                properties["Rules"][0][field] = value;
+                assert!(lifecycle("Bucket", &properties)
+                    .unwrap()
+                    .contains(&format!("<{field}>131072</{field}>")));
+            }
+            for value in [
+                json!(-1),
+                json!(1.5),
+                json!(true),
+                json!(""),
+                json!("+1"),
+                json!("1".repeat(MAX_LIFECYCLE_SIZE_DIGITS + 1)),
+            ] {
+                properties["Rules"][0][field] = value;
+                assert!(matches!(
+                    lifecycle("Bucket", &properties),
+                    Err(CfnError::Validation(message)) if message.contains(field)
+                ));
+            }
         }
         assert!(ownership(
             "Bucket",
@@ -533,7 +551,7 @@ mod tests {
                 "Id": "archive",
                 "Status": "Enabled",
                 "Prefix": "parquet/",
-                "ObjectSizeGreaterThan": "128",
+                "ObjectSizeGreaterThan": 131072,
                 "ObjectSizeLessThan": "1048576",
                 "ExpirationInDays": 365,
                 "Transition": {"StorageClass": "GLACIER", "TransitionInDays": 60},
@@ -569,7 +587,7 @@ mod tests {
             .await
             .unwrap();
         let lifecycle_xml = std::str::from_utf8(&lifecycle_xml).unwrap();
-        assert!(lifecycle_xml.contains("<And><Prefix>parquet/</Prefix><ObjectSizeGreaterThan>128</ObjectSizeGreaterThan><ObjectSizeLessThan>1048576</ObjectSizeLessThan></And>"));
+        assert!(lifecycle_xml.contains("<And><Prefix>parquet/</Prefix><ObjectSizeGreaterThan>131072</ObjectSizeGreaterThan><ObjectSizeLessThan>1048576</ObjectSizeLessThan></And>"));
         assert!(lifecycle_xml.contains("<NoncurrentVersionExpiration><NoncurrentDays>365</NoncurrentDays></NoncurrentVersionExpiration>"));
         assert!(lifecycle_xml.contains(
             "<Transition><StorageClass>GLACIER</StorageClass><Days>60</Days></Transition>"

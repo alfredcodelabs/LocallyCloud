@@ -1212,12 +1212,30 @@ mod tests {
         events(&eventbridge, "PutTargets", json!({"Rule":"retry-rule","Targets":[{"Id":"workflow","Arn":"arn:aws:states:us-east-1:000000000000:stateMachine:unavailable","RoleArn":"arn:aws:iam::000000000000:role/events","InputPath":"$.detail","RetryPolicy":{"MaximumEventAgeInSeconds":60},"DeadLetterConfig":{"Arn":"arn:aws:sqs:us-east-1:000000000000:retry-dlq"}}]})).await;
         let accepted = tokio::time::timeout(Duration::from_millis(100), events(&eventbridge, "PutEvents", json!({"Entries":[{"Source":"retry-test","DetailType":"Burst","Detail":"{\"id\":42}"}]}))).await.expect("PutEvents waited for target retries");
         assert_eq!(accepted["FailedEntryCount"], 0);
-        let (_, received) = body(sqs.handle(json_request("AmazonSQS", "ReceiveMessage", json!({"QueueUrl":"https://sqs.us-east-1.amazonaws.com/000000000000/retry-dlq","WaitTimeSeconds":2}))).await).await;
+        let (_, received) = body(sqs.handle(json_request("AmazonSQS", "ReceiveMessage", json!({"QueueUrl":"https://sqs.us-east-1.amazonaws.com/000000000000/retry-dlq","WaitTimeSeconds":2,"MessageAttributeNames":["All"]}))).await).await;
         let messages = received["Messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(
             serde_json::from_str::<Value>(messages[0]["Body"].as_str().unwrap()).unwrap(),
             json!({"id":42})
+        );
+        let attributes = &messages[0]["MessageAttributes"];
+        assert_eq!(attributes["ERROR_CODE"]["StringValue"], "TIMEOUT");
+        assert_eq!(
+            attributes["ERROR_MESSAGE"]["StringValue"],
+            "The target delivery exceeded the maximum event age."
+        );
+        assert_eq!(
+            attributes["RULE_ARN"]["StringValue"],
+            "arn:aws:events:us-east-1:000000000000:rule/retry-rule"
+        );
+        assert_eq!(
+            attributes["TARGET_ARN"]["StringValue"],
+            "arn:aws:states:us-east-1:000000000000:stateMachine:unavailable"
+        );
+        assert_eq!(
+            attributes["EXHAUSTED_RETRY_CONDITION"]["StringValue"],
+            "MaximumEventAgeInSeconds"
         );
         assert!(unavailable.0.load(Ordering::SeqCst) > 1);
         assert!(unavailable.0.load(Ordering::SeqCst) <= 186);

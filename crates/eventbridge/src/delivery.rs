@@ -20,6 +20,9 @@ use time::OffsetDateTime;
 
 use crate::model::{RetryPolicy, Target};
 
+mod failure;
+use failure::{FailureKind, TargetFailure};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryFailure;
 
@@ -329,8 +332,15 @@ pub(crate) async fn deliver_logs(
     if delivered {
         return Ok(());
     }
-    if let Some(dlq_request) = request.dead_letter_request(region) {
-        let _ = deliver(registry, &dlq_request, region, account).await;
+    if let Some(dispatcher) = registry.internal_dispatcher() {
+        let engine = DeliveryEngine::new(dispatcher).with_source_arn(request.source_arn.as_deref());
+        let failure = if event_expired(request, OffsetDateTime::now_utc()) {
+            TargetFailure::expired(None)
+        } else {
+            TargetFailure::new(FailureKind::Rejected, None)
+        };
+        let _ =
+            deliver_dead_letter(&engine, registry, request, (account, region), None, failure).await;
     }
     Err(())
 }
@@ -365,7 +375,7 @@ pub async fn deliver(
     let engine = DeliveryEngine::new(dispatcher).with_source_arn(request.source_arn.as_deref());
     let mut correlation = None;
     let result = if event_expired(request, OffsetDateTime::now_utc()) {
-        Err(())
+        Err(TargetFailure::expired(Some(0)))
     } else {
         let call = target_call(request, region, account, InvocationMode::AsyncTarget);
         if request.dead_letter_arn.is_some() {
@@ -376,8 +386,10 @@ pub async fn deliver(
                 let delivery = deliver_event_bus(&engine, registry, request, region, account, call);
                 tokio::time::timeout(remaining_age_or_max(request), delivery)
                     .await
-                    .map_err(|_| ())
-                    .and_then(|result| result)
+                    .map_err(|_| TargetFailure::expired(None))
+                    .and_then(|result| {
+                        result.map_err(|_| TargetFailure::new(FailureKind::Rejected, None))
+                    })
             }
             Ok(call) => {
                 let policy = delivery_policy(request);
@@ -398,23 +410,51 @@ pub async fn deliver(
                 if let Some(remaining) = remaining_age(request) {
                     tokio::time::timeout(remaining, delivery)
                         .await
-                        .map_err(|_| ())
-                        .and_then(|result| result.map_err(|_| ()))
+                        .map_err(|_| TargetFailure::expired(None))
+                        .and_then(|result| result.map_err(TargetFailure::from))
                 } else {
-                    delivery.await.map_err(|_| ())
+                    delivery.await.map_err(TargetFailure::from)
                 }
             }
-            Err(()) => Err(()),
+            Err(()) => Err(TargetFailure::new(FailureKind::InvalidTarget, Some(0))),
         }
     };
-    if result.is_ok() {
-        return Ok(());
+    match result {
+        Ok(()) => Ok(()),
+        Err(failure) => {
+            deliver_dead_letter(
+                &engine,
+                registry,
+                request,
+                (account, region),
+                correlation,
+                failure,
+            )
+            .await
+        }
     }
+}
 
+async fn deliver_dead_letter(
+    engine: &DeliveryEngine,
+    registry: &ServiceRegistry,
+    request: &DeliveryRequest,
+    scope: (&str, &str),
+    correlation: Option<CorrelationContext>,
+    failure: TargetFailure,
+) -> Result<(), DeliveryFailure> {
+    let (account, region) = scope;
     // DeliveryEngine only reports the failure; EventBridge owns one explicit DLQ attempt.
     if let Some(dlq_request) = request.dead_letter_request(region) {
-        let mut call = target_call(&dlq_request, region, account, InvocationMode::AsyncTarget)
-            .map_err(|_| DeliveryFailure)?;
+        let attributes = (request.source_service == "events").then(|| failure.attributes(request));
+        let mut call = target_call_with_attributes(
+            &dlq_request,
+            region,
+            account,
+            InvocationMode::AsyncTarget,
+            attributes,
+        )
+        .map_err(|_| DeliveryFailure)?;
         if let Some(correlation) = correlation {
             call.correlation = correlation.child();
         }
@@ -661,6 +701,16 @@ fn target_call(
     account: &str,
     mode: InvocationMode,
 ) -> Result<CrossServiceCall, ()> {
+    target_call_with_attributes(request, region, account, mode, None)
+}
+
+fn target_call_with_attributes(
+    request: &DeliveryRequest,
+    region: &str,
+    account: &str,
+    mode: InvocationMode,
+    attributes: Option<Value>,
+) -> Result<CrossServiceCall, ()> {
     let parts: Vec<&str> = request.arn.split(':').collect();
     let service = *parts.get(2).ok_or(())?;
     let resource = parts.get(5..).ok_or(())?.join(":");
@@ -689,6 +739,9 @@ fn target_call(
                 "QueueUrl": format!("https://sqs.{queue_region}.amazonaws.com/{queue_account}/{name}"),
                 "MessageBody": request.payload,
             });
+            if let Some(attributes) = attributes {
+                value["MessageAttributes"] = attributes;
+            }
             if let Some(group) = request
                 .sqs_parameters
                 .as_ref()

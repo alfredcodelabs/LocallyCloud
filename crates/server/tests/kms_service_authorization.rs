@@ -453,12 +453,26 @@ async fn eventbridge_delivers_to_encrypted_queue_or_its_independently_authorized
                 ADMIN,
                 "sqs",
                 "ReceiveMessage",
-                json!({"QueueUrl":url,"WaitTimeSeconds":2}),
+                json!({"QueueUrl":url,"WaitTimeSeconds":2,"MessageAttributeNames":["All"]}),
             )
             .await;
-        let payload: Value =
-            serde_json::from_str(message["Messages"][0]["Body"].as_str().expect(name)).unwrap();
+        let message = &message["Messages"][0];
+        let payload: Value = serde_json::from_str(message["Body"].as_str().expect(name)).unwrap();
         assert_eq!(payload["detail"]["case"], name);
+        let attributes = &message["MessageAttributes"];
+        if name == "allowed" {
+            assert!(attributes["ERROR_CODE"].is_null());
+        } else {
+            assert_eq!(attributes["ERROR_CODE"]["StringValue"], "NO_PERMISSIONS");
+            assert!(attributes["ERROR_MESSAGE"]["StringValue"]
+                .as_str()
+                .is_some_and(|message| message.contains("KMS")));
+            assert_eq!(
+                attributes["RULE_ARN"]["StringValue"],
+                format!("arn:aws:events:us-east-1:{ACCOUNT}:rule/{name}")
+            );
+            assert_eq!(attributes["TARGET_ARN"]["StringValue"], target.as_str());
+        }
     }
     let target = fixture
         .ok(
