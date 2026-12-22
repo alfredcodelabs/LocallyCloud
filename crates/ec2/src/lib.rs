@@ -28,6 +28,9 @@ pub use persistence::{register_with_state_and_instance_runtime, Ec2StateError};
 use persistence::{Change, Persistence};
 use shared::{NetworkAdmission, ResourceIndex, ResourceKind, TokenIdentity, TokenScope};
 mod authorization;
+mod bridge_network;
+use bridge_network::BridgeNetwork;
+pub use bridge_network::BridgeNetworkError;
 mod instance_profile;
 use instance_profile::InstanceProfileBinding;
 use locallycloud_core::integration::authorization::Ec2InstanceProfile;
@@ -291,6 +294,7 @@ struct ScopeState {
     vpc_endpoints: BTreeMap<String, VpcEndpoint>,
     vpc_endpoint_tokens: BTreeMap<String, (BTreeMap<String, String>, String)>,
     task_networks: BTreeMap<String, String>,
+    bridge_networks: BTreeMap<String, BridgeNetwork>,
     task_dns: BTreeMap<String, String>,
     task_endpoints: BTreeMap<(String, Ipv4Addr, u16), PrivateEndpoint>,
 }
@@ -331,8 +335,7 @@ struct PrivateEndpoint {
     owner: PrivateTargetOwner,
 }
 
-/// Task-owned private ENI. Its address resolves to a local ingress proxy only
-/// while the task is running; dropping the lease releases the ENI and endpoint.
+/// Retained task network identity and any published loopback ingress endpoints.
 pub struct TaskNetworkLease {
     pub eni_id: String,
     pub vpc_id: String,
@@ -340,14 +343,35 @@ pub struct TaskNetworkLease {
     pub private_ip: Ipv4Addr,
     pub security_group_ids: Vec<String>,
     task_id: String,
+    bridge: Option<BridgeNetwork>,
     key: (String, String),
     scopes: Arc<Mutex<HashMap<(String, String), ScopeState>>>,
     resource_index: Arc<Mutex<ResourceIndex>>,
 }
 
 impl TaskNetworkLease {
+    pub fn bridge_host_port(&self) -> Option<u16> {
+        self.bridge.as_ref()?.host_port
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.scopes.lock().is_ok_and(|state| {
+            state
+                .get(&self.key)
+                .is_some_and(|scope| self.active_in(scope))
+        })
+    }
+
+    fn active_in(&self, scope: &ScopeState) -> bool {
+        match &self.bridge {
+            Some(bridge) => scope.active_bridge(&self.task_id) == Some(bridge),
+            None => scope.task_networks.get(&self.eni_id) == Some(&self.task_id),
+        }
+    }
+
     pub fn set_dns_name(&self, name: &str) -> bool {
-        if name.len() > 253
+        if self.bridge.is_some()
+            || name.len() > 253
             || name.is_empty()
             || name.split('.').any(|label| {
                 label.is_empty()
@@ -367,7 +391,7 @@ impl TaskNetworkLease {
         let Some(scope) = state.get_mut(&self.key) else {
             return false;
         };
-        if scope.task_networks.get(&self.eni_id) != Some(&self.task_id) {
+        if !self.active_in(scope) {
             return false;
         }
         scope
@@ -399,7 +423,11 @@ impl TaskNetworkLease {
         let Some(scope) = state.get_mut(&self.key) else {
             return false;
         };
-        if scope.task_networks.get(&self.eni_id) != Some(&self.task_id) {
+        if !self.active_in(scope)
+            || self.bridge.as_ref().is_some_and(|bridge| {
+                bridge.host_port != Some(port) || !matches!(&owner, PrivateTargetOwner::Task(_))
+            })
+        {
             return false;
         }
         let Some(eni) = scope.network_interfaces.get(&self.eni_id) else {
@@ -421,6 +449,10 @@ impl Drop for TaskNetworkLease {
     fn drop(&mut self) {
         if let Ok(mut state) = self.scopes.lock() {
             if let Some(scope) = state.get_mut(&self.key) {
+                if let Some(bridge) = &self.bridge {
+                    scope.release_bridge(&self.task_id, bridge);
+                    return;
+                }
                 if scope.task_networks.get(&self.eni_id) == Some(&self.task_id) {
                     scope.task_networks.remove(&self.eni_id);
                     scope.task_dns.remove(&self.eni_id);
@@ -709,6 +741,7 @@ impl Ec2Handler {
             private_ip,
             security_group_ids: group_ids.to_vec(),
             task_id: task_id.into(),
+            bridge: None,
             key,
             scopes: self.scopes.clone(),
             resource_index: self.resource_index.clone(),
@@ -1066,6 +1099,7 @@ impl Ec2Handler {
                 private_ip,
                 security_group_ids: security_group_ids.to_vec(),
                 task_id,
+                bridge: None,
                 key: key.clone(),
                 scopes: self.scopes.clone(),
                 resource_index: self.resource_index.clone(),
@@ -2877,6 +2911,7 @@ impl Ec2Handler {
             for (key, instances) in proposed {
                 let scope = state.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
                 for instance in instances {
+                    scope.revoke_instance_bridges(&instance.spec.instance_id);
                     scope
                         .instances
                         .insert(instance.spec.instance_id.clone(), instance);
@@ -2987,6 +3022,7 @@ impl Ec2Handler {
                             Change::delete("eni", &instance.eni_id),
                         ],
                     )?;
+                    scope.revoke_instance_bridges(&id);
                     scope.network_interfaces.remove(&instance.eni_id);
                     scope.instances.insert(id, instance);
                 }
@@ -3029,6 +3065,7 @@ impl Ec2Handler {
             }
             // Shutdown cannot keep advertising a healthy endpoint when either
             // runtime cleanup or its durable state needs a retry.
+            scope.revoke_instance_bridges(&id);
             scope.instances.insert(id, proposed);
             persisted
         })

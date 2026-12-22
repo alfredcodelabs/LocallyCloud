@@ -199,7 +199,9 @@ impl Ec2Handler {
         }
         let state = self.scopes.lock().ok()?;
         let scope = state.get(&key)?;
-        if scope.task_networks.get(&source.eni_id) != Some(&source.task_id) {
+        if !source.active_in(scope)
+            || scope.network_interfaces.get(&source.eni_id)?.owner != account
+        {
             return None;
         }
         let source_eni = scope.network_interfaces.get(&source.eni_id)?;

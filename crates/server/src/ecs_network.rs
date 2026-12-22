@@ -41,6 +41,9 @@ enum Destination {
 
 impl NetworkContext {
     fn destination(&self, destination: SocketAddrV4) -> Option<Destination> {
+        if !self.source.is_active() {
+            return None;
+        }
         if let Some(target) = self.ec2.private_connection_target(
             &self.account,
             &self.region,
@@ -91,6 +94,9 @@ impl NetworkContext {
     }
 
     async fn forward(&self, mut guest: TcpStream, address: SocketAddrV4) {
+        if !self.source.is_active() {
+            return;
+        }
         if self.private_api.permits(address) {
             let _ = timeout(CONNECTION_LIFETIME, self.private_api.serve(guest, address)).await;
             return;

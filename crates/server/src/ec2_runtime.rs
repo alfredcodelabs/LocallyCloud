@@ -190,16 +190,18 @@ impl Ec2OciRuntime {
         account: &str,
         region: &str,
         placement: &Ec2TaskPlacement,
-        subnet: &str,
+        subnet: Option<&str>,
     ) -> Option<Arc<InstanceBoot>> {
         let boot = self.boot_for(&placement.instance_id)?;
         if boot.metadata.boot_id(account, region) != Some(placement.boot_id.as_str()) {
             return None;
         }
-        let topology = self.topology.get()?.upgrade()?;
-        let subnet = topology.network_selection(account, region, subnet, &[])?;
-        if subnet.vpc_id != boot.vpc_id || subnet.availability_zone != boot.zone {
-            return None;
+        if let Some(subnet) = subnet {
+            let topology = self.topology.get()?.upgrade()?;
+            let subnet = topology.network_selection(account, region, subnet, &[])?;
+            if subnet.vpc_id != boot.vpc_id || subnet.availability_zone != boot.zone {
+                return None;
+            }
         }
         self.current_boot_is_running(&placement.instance_id, &boot)
             .await
@@ -211,7 +213,7 @@ impl Ec2OciRuntime {
         account: &str,
         region: &str,
         placement: &Ec2TaskPlacement,
-        subnet: &str,
+        subnet: Option<&str>,
     ) -> Option<Ec2TaskBoot> {
         let boot = self
             .eligible_boot(account, region, placement, subnet)
@@ -436,9 +438,33 @@ impl ContainerInstanceRuntime for Ec2OciRuntime {
         placement: &Ec2TaskPlacement,
         subnet: &str,
     ) -> bool {
-        self.eligible_boot(account, region, placement, subnet)
+        self.eligible_boot(account, region, placement, Some(subnet))
             .await
             .is_some()
+    }
+
+    async fn can_place_bridge(
+        &self,
+        account: &str,
+        region: &str,
+        placement: &Ec2TaskPlacement,
+        host_port: Option<u16>,
+    ) -> bool {
+        self.eligible_boot(account, region, placement, None)
+            .await
+            .is_some()
+            && self
+                .topology
+                .get()
+                .and_then(Weak::upgrade)
+                .is_some_and(|topology| {
+                    topology.bridge_port_available(
+                        account,
+                        region,
+                        &placement.instance_id,
+                        host_port,
+                    )
+                })
     }
 }
 

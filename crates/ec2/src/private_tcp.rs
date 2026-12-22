@@ -25,7 +25,10 @@ impl ScopeState {
                     .any(|eni| {
                         eni.vpc_id == vpc_id
                             && eni.private_ip == private_ip
-                            && self.task_networks.get(&eni.id) == Some(&endpoint.task_id)
+                            && (self.task_networks.get(&eni.id) == Some(&endpoint.task_id)
+                                || self.active_bridge(&endpoint.task_id).is_some_and(|bridge| {
+                                    bridge.eni_id == eni.id && bridge.host_port == Some(port)
+                                }))
                     })
                     .then_some(endpoint.address)
             })
@@ -511,7 +514,7 @@ impl Ec2Handler {
             if network.key != key
                 || !Arc::ptr_eq(&network.scopes, &self.scopes)
                 || network.vpc_id != source.vpc_id
-                || scope.task_networks.get(&network.eni_id) != Some(&network.task_id)
+                || !network.active_in(scope)
                 || scope
                     .network_interfaces
                     .get(&network.eni_id)
@@ -538,7 +541,7 @@ impl Ec2Handler {
         }
         let state = self.scopes.lock().ok()?;
         let scope = state.get(&key)?;
-        if scope.task_networks.get(&source.eni_id) != Some(&source.task_id) {
+        if !source.active_in(scope) {
             return None;
         }
         let source_eni = scope.network_interfaces.get(&source.eni_id)?;

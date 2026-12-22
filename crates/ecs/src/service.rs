@@ -32,7 +32,7 @@ mod container_instances;
 use container_instances::ContainerInstanceRecord;
 #[path = "ec2_tasks.rs"]
 mod ec2_tasks;
-use ec2_tasks::{Ec2Reservation, Ec2TaskSize, PlacementOutcome};
+use ec2_tasks::{Ec2PlacementNetwork, Ec2Reservation, Ec2TaskSize, PlacementOutcome};
 #[path = "persistence.rs"]
 mod persistence;
 #[cfg(test)]
@@ -86,6 +86,8 @@ struct State {
 const FARGATE: &str = "FARGATE";
 const EC2: &str = "EC2";
 const AWSVPC: &str = "awsvpc";
+const BRIDGE: &str = "bridge";
+const DYNAMIC_HOST_PORT: u16 = 0;
 const MAX_RUN_TASK_CLIENT_TOKEN: usize = 64;
 const MAX_AWSVPC_SECURITY_GROUPS: usize = 5;
 const MAX_EC2_STOP_REASON_BYTES: usize = 4096;
@@ -194,6 +196,12 @@ pub struct TaskNetworkInfo {
     pub subnet_id: String,
 }
 
+#[derive(Clone, Deserialize, serde::Serialize)]
+pub struct TaskNetworkBinding {
+    pub host_port: u16,
+    pub container_port: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskRuntimeStatus {
     Running,
@@ -220,7 +228,22 @@ pub trait TaskRuntime: Send + Sync {
         subnets: &[String],
         security_groups: &[String],
     ) -> Result<(), String>;
+    async fn preflight_bridge(
+        &self,
+        _image: &str,
+        _account: &str,
+        _region: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String>;
+    async fn start_bridge(
+        &self,
+        _task: &TaskLaunch,
+        _host_port: Option<u16>,
+    ) -> Result<Option<TaskNetworkBinding>, String> {
+        Err("Configured ECS runtime does not support bridge tasks".into())
+    }
     async fn stop(&self, task_id: &str) -> Result<(), String>;
     async fn stop_status(&self, task_id: &str) -> Result<Option<i32>, String> {
         self.stop(task_id).await.map(|()| None)
@@ -246,6 +269,8 @@ struct TaskRecord {
     container: String,
     status: String,
     network: Option<TaskNetworkInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge_binding: Option<TaskNetworkBinding>,
     stopped_reason: Option<String>,
     #[serde(skip, default = "std::time::Instant::now")]
     started_at: std::time::Instant,
@@ -938,28 +963,6 @@ impl EcsHandler {
                 "clientToken must contain 1 to {MAX_RUN_TASK_CLIENT_TOKEN} printable non-space ASCII characters"
             )));
         }
-        let network = input
-            .network_configuration
-            .and_then(|v| v.awsvpc_configuration)
-            .ok_or_else(|| EcsError::Client("RunTask requires awsvpcConfiguration".into()))?;
-        if ec2
-            && network
-                .security_groups
-                .as_ref()
-                .is_some_and(|groups| groups.len() > MAX_AWSVPC_SECURITY_GROUPS)
-        {
-            return Err(EcsError::InvalidParameter(format!(
-                "At most {MAX_AWSVPC_SECURITY_GROUPS} security groups are allowed"
-            )));
-        }
-        if network.subnets.len() != 1
-            || network
-                .assign_public_ip
-                .as_deref()
-                .is_some_and(|v| v != "DISABLED")
-        {
-            return Err(EcsError::Client("One private subnet is required".into()));
-        }
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
         let (family, revision) = task_identifier(
             scope,
@@ -1011,11 +1014,6 @@ impl EcsHandler {
                     "Task definition is not compatible with {launch_type}"
                 )));
             }
-            if ec2 && definition["networkMode"] != AWSVPC {
-                return Err(EcsError::UnsupportedMember(
-                    "EC2 networkMode other than awsvpc",
-                ));
-            }
             let containers = definition["containerDefinitions"]
                 .as_array()
                 .ok_or(EcsError::Internal)?;
@@ -1026,8 +1024,50 @@ impl EcsHandler {
             }
             (definition.clone(), containers[0].clone())
         };
+        let bridge = ec2 && definition["networkMode"] == BRIDGE;
+        if ec2 && !bridge && definition["networkMode"] != AWSVPC {
+            return Err(EcsError::UnsupportedMember(
+                "EC2 networkMode other than awsvpc or bridge",
+            ));
+        }
+        let network = if bridge {
+            if input.network_configuration.is_some() {
+                return Err(EcsError::InvalidParameter(
+                    "networkConfiguration is only supported with awsvpc".into(),
+                ));
+            }
+            AwsvpcConfiguration {
+                subnets: Vec::new(),
+                security_groups: None,
+                assign_public_ip: None,
+            }
+        } else {
+            let network = input
+                .network_configuration
+                .and_then(|v| v.awsvpc_configuration)
+                .ok_or_else(|| EcsError::Client("RunTask requires awsvpcConfiguration".into()))?;
+            if ec2
+                && network
+                    .security_groups
+                    .as_ref()
+                    .is_some_and(|groups| groups.len() > MAX_AWSVPC_SECURITY_GROUPS)
+            {
+                return Err(EcsError::InvalidParameter(format!(
+                    "At most {MAX_AWSVPC_SECURITY_GROUPS} security groups are allowed"
+                )));
+            }
+            if network.subnets.len() != 1
+                || network
+                    .assign_public_ip
+                    .as_deref()
+                    .is_some_and(|v| v != "DISABLED")
+            {
+                return Err(EcsError::Client("One private subnet is required".into()));
+            }
+            network
+        };
         let token_fingerprint = format!(
-            "{}|{}|{}|{}|{:?}{}",
+            "{}|{}|{}|{}|{:?}{}{}",
             cluster,
             input.task_definition,
             network.subnets.join(","),
@@ -1038,6 +1078,7 @@ impl EcsHandler {
                 .unwrap_or_default(),
             input.launch_type,
             strategy_fingerprint.as_deref().unwrap_or_default(),
+            if bridge { "|bridge" } else { "" },
         );
         let (uses_capacity_provider, replay) = {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
@@ -1095,6 +1136,15 @@ impl EcsHandler {
                 .filter(|value| *value > 0)
                 .ok_or_else(|| EcsError::Client("Invalid container port".into()))?,
             _ => return Err(EcsError::Client("One TCP port mapping is supported".into())),
+        };
+        let host_port = match container["portMappings"].as_array().map(Vec::as_slice) {
+            Some([mapping]) if bridge => Some(
+                mapping["hostPort"]
+                    .as_u64()
+                    .and_then(|value| u16::try_from(value).ok())
+                    .unwrap_or(DYNAMIC_HOST_PORT),
+            ),
+            _ => None,
         };
         let mut size = Ec2TaskSize::from_definition(&definition, &container, ec2)?;
         if ec2 {
@@ -1168,22 +1218,34 @@ impl EcsHandler {
             scope.region, scope.account, cluster, task_id
         );
         let reservation = if ec2 {
-            runtime
-                .preflight(
-                    &task.image,
-                    &task.account,
-                    &task.region,
-                    &task.subnets,
-                    &task.security_groups,
+            let (preflight, placement_network) = if bridge {
+                (
+                    runtime
+                        .preflight_bridge(&task.image, &task.account, &task.region)
+                        .await,
+                    Ec2PlacementNetwork::Bridge(host_port),
                 )
-                .await
-                .map_err(|_| {
-                    EcsError::InvalidParameter("Invalid task image or network configuration".into())
-                })?;
+            } else {
+                let subnet = task.subnets.first().ok_or(EcsError::Internal)?;
+                (
+                    runtime
+                        .preflight(
+                            &task.image,
+                            &task.account,
+                            &task.region,
+                            &task.subnets,
+                            &task.security_groups,
+                        )
+                        .await,
+                    Ec2PlacementNetwork::AwsVpc(subnet),
+                )
+            };
+            preflight.map_err(|_| {
+                EcsError::InvalidParameter("Invalid task image or network configuration".into())
+            })?;
             self.refresh_ec2_tasks(Some(scope)).await;
-            let subnet = task.subnets.first().ok_or(EcsError::Internal)?;
             match self
-                .select_ec2_placement(scope, &cluster, subnet, size)
+                .select_ec2_placement(scope, &cluster, placement_network, size)
                 .await?
             {
                 PlacementOutcome::Selected(placement) => {
@@ -1191,6 +1253,7 @@ impl EcsHandler {
                     Some(Ec2Reservation {
                         placement,
                         size,
+                        static_host_port: host_port.filter(|port| *port != DYNAMIC_HOST_PORT),
                         token: input
                             .client_token
                             .as_ref()
@@ -1216,6 +1279,7 @@ impl EcsHandler {
                 .to_owned(),
             status: "PENDING".into(),
             network: None,
+            bridge_binding: None,
             stopped_reason: None,
             started_at: std::time::Instant::now(),
             drain_until: None,
@@ -1282,8 +1346,22 @@ impl EcsHandler {
             }
             return Err(error);
         }
-        let network_info = match runtime.start(&task).await {
-            Ok(network_info) => network_info,
+        let runtime_network = if bridge {
+            runtime
+                .start_bridge(&task, host_port)
+                .await
+                .map(|binding| (None, binding))
+        } else {
+            runtime
+                .start(&task)
+                .await
+                .map(|network| (Some(network), None))
+        };
+        match runtime_network {
+            Ok((network, binding)) => {
+                record.network = network;
+                record.bridge_binding = binding;
+            }
             Err(reason) => {
                 let cleanup = runtime.stop(&task_id).await;
                 record.status = if cleanup.is_ok() {
@@ -1314,8 +1392,7 @@ impl EcsHandler {
                     json!({"tasks":[],"failures":[{"arn":arn,"reason":"RESOURCE:INIT_ERROR","detail":reason}]}),
                 );
             }
-        };
-        record.network = Some(network_info);
+        }
         let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
         // StopTask may have requested teardown while the runtime was starting.
         if let Some(current) = state.tasks.get(&(scope.clone(), arn.clone())) {
@@ -2602,6 +2679,17 @@ impl EcsHandler {
         let mut names = std::collections::BTreeSet::new();
         for container in &input.container_definitions {
             valid_name(&container.name)?;
+            if matches!(network_mode, AWSVPC | "host")
+                && container.port_mappings.iter().flatten().any(|mapping| {
+                    mapping
+                        .host_port
+                        .is_some_and(|host_port| host_port != mapping.container_port)
+                })
+            {
+                return Err(EcsError::InvalidParameter(
+                    "hostPort must match containerPort in awsvpc or host mode".into(),
+                ));
+            }
             if container.cpu.is_some_and(|cpu| cpu < 0)
                 || container.memory.is_some_and(|memory| memory <= 0)
                 || container
@@ -2776,6 +2864,14 @@ fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
         "launchType":if record.ec2.is_some() {EC2} else {FARGATE},
         "containers":[{"name":record.container,"lastStatus":record.status}],
         "attachments":attachments,"attributes":[]});
+    if let Some(binding) = &record.bridge_binding {
+        value["containers"][0]["networkBindings"] = json!([{
+            "bindIP": std::net::Ipv4Addr::UNSPECIFIED.to_string(),
+            "containerPort": binding.container_port,
+            "hostPort": binding.host_port,
+            "protocol": "tcp"
+        }]);
+    }
     if let Some(reservation) = &record.ec2 {
         value["containerInstanceArn"] = json!(reservation.placement.container_instance_arn);
         if let Some(exit_code) = record.exit_code {
@@ -3108,6 +3204,8 @@ struct ContainerDefinition {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PortMapping {
     container_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     protocol: Option<String>,
 }

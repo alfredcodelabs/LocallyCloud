@@ -172,11 +172,12 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(super) struct ContainerInstanceUsage {
     size: Ec2TaskSize,
     running: usize,
     pending: usize,
+    static_tcp_ports: std::collections::BTreeSet<u16>,
 }
 
 impl State {
@@ -202,6 +203,9 @@ impl State {
                 .size
                 .memory_mib
                 .saturating_add(reservation.size.memory_mib);
+            if let Some(port) = reservation.static_host_port {
+                usage.static_tcp_ports.insert(port);
+            }
             match task.status.as_str() {
                 "RUNNING" | "STOPPING" => usage.running += 1,
                 "PENDING" => usage.pending += 1,
@@ -277,7 +281,17 @@ impl ContainerInstanceRecord {
         }
     }
 
-    pub(super) fn remaining_size(&self, usage: ContainerInstanceUsage) -> Ec2TaskSize {
+    pub(super) fn reserves_tcp_port(&self, port: u16, usage: &ContainerInstanceUsage) -> bool {
+        usage.static_tcp_ports.contains(&port)
+            || self
+                .resources
+                .iter()
+                .filter(|resource| resource.name == ResourceName::Ports)
+                .flat_map(|resource| resource.string_set_value.iter().flatten())
+                .any(|value| value.parse::<u16>() == Ok(port))
+    }
+
+    pub(super) fn remaining_size(&self, usage: &ContainerInstanceUsage) -> Ec2TaskSize {
         let mut size = Ec2TaskSize::default();
         for resource in &self.resources {
             match resource.name {
@@ -311,8 +325,8 @@ impl ContainerInstanceRecord {
         tags_requested: bool,
         usage: ContainerInstanceUsage,
     ) -> Value {
-        let size = self.remaining_size(usage);
-        let remaining_resources = self
+        let size = self.remaining_size(&usage);
+        let mut remaining_resources = self
             .resources
             .iter()
             .map(|resource| {
@@ -325,6 +339,36 @@ impl ContainerInstanceRecord {
                 remaining
             })
             .collect::<Vec<_>>();
+        if !usage.static_tcp_ports.is_empty() {
+            let ports = match remaining_resources
+                .iter_mut()
+                .find(|r| r.name == ResourceName::Ports)
+            {
+                Some(resource) => resource,
+                None => {
+                    remaining_resources.push(Resource {
+                        name: ResourceName::Ports,
+                        kind: ResourceType::StringSet,
+                        integer_value: None,
+                        string_set_value: None,
+                        double_value: None,
+                        long_value: None,
+                    });
+                    remaining_resources
+                        .last_mut()
+                        .expect("a port resource was added")
+                }
+            };
+            let declared = ports.string_set_value.get_or_insert_with(Vec::new);
+            for port in usage.static_tcp_ports {
+                if !declared
+                    .iter()
+                    .any(|value| value.parse::<u16>() == Ok(port))
+                {
+                    declared.push(port.to_string());
+                }
+            }
+        }
         let mut instance = json!({
             "containerInstanceArn": scope.container_instance_arn(&self.cluster, self.id),
             "ec2InstanceId": self.instance_id,

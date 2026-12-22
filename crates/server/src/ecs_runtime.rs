@@ -8,14 +8,17 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::ec2_runtime::{Ec2HostLifetime, Ec2OciRuntime};
+use crate::ec2_runtime::{Ec2HostLifetime, Ec2OciRuntime, Ec2TaskBoot};
 use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
 use locallycloud_compute::youki::{IsolatedGuestSetup, YoukiRuntime};
+use locallycloud_core::integration::ecs::Ec2TaskPlacement;
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::InstanceRuntime;
-use locallycloud_ecs::{TaskLaunch, TaskNetworkInfo, TaskRuntime, TaskRuntimeStatus};
+use locallycloud_ecs::{
+    TaskLaunch, TaskNetworkBinding, TaskNetworkInfo, TaskRuntime, TaskRuntimeStatus,
+};
 use serde_json::Value;
 use tokio::io;
 use tokio::net::TcpListener;
@@ -93,6 +96,7 @@ struct TaskResources {
     egress: Option<NetworkEndpoints>,
     exit_code: Option<i32>,
     host_lifetime: Option<Ec2HostLifetime>,
+    ingress: Option<TaskNetworkBinding>,
 }
 
 impl TaskResources {
@@ -106,8 +110,32 @@ impl TaskResources {
             egress: None,
             exit_code: None,
             host_lifetime: None,
+            ingress: None,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum TaskNetworkMode<'a> {
+    Awsvpc(&'a str),
+    Bridge {
+        placement: &'a Ec2TaskPlacement,
+        host_port: Option<u16>,
+    },
+}
+
+impl<'a> TaskNetworkMode<'a> {
+    fn subnet(self) -> Option<&'a str> {
+        match self {
+            Self::Awsvpc(subnet) => Some(subnet),
+            Self::Bridge { .. } => None,
+        }
+    }
+}
+
+struct StartedTask {
+    network: TaskNetworkInfo,
+    ingress: Option<TaskNetworkBinding>,
 }
 
 #[derive(Clone)]
@@ -126,22 +154,26 @@ impl TaskConnector {
             .roots
             .upgrade()
             .ok_or_else(|| std::io::Error::other("ECS owner unavailable"))?;
-        let owned = roots
+        let container_port = roots
             .lock()
             .map_err(|_| std::io::Error::other("ECS roots unavailable"))?
             .tasks
             .get(task_id)
-            .is_some_and(|resources| {
-                resources
-                    .network
-                    .as_ref()
-                    .is_some_and(|lease| lease.private_ip == private_ip)
-            });
-        if !owned {
-            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        }
+            .and_then(|resources| {
+                let network = resources.network.as_ref()?;
+                let ingress = resources.ingress.as_ref()?;
+                (network.private_ip == private_ip
+                    && ingress.host_port == port
+                    && resources
+                        .host_lifetime
+                        .as_ref()
+                        .is_none_or(|host| !host.ended())
+                    && network.is_active())
+                .then_some(ingress.container_port)
+            })
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
         self.runtime
-            .connect_isolated_tcp(task_id, port, Duration::from_secs(2))
+            .connect_isolated_tcp(task_id, container_port, Duration::from_secs(2))
             .await
             .map_err(std::io::Error::other)
     }
@@ -307,18 +339,18 @@ async fn cleanup_task(
     } else {
         None
     };
-    let root = roots
+    let files = roots
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .tasks
         .get_mut(task_id)
-        .map(|resources| {
-            if let Some(proxy) = resources.proxy.take() {
-                proxy.abort();
-            }
-            resources.root.clone()
-        });
-    if let Some(root) = root {
+        .map(|resources| (resources.root.clone(), resources.proxy.take()));
+    if let Some((root, proxy)) = files {
+        if let Some(proxy) = proxy {
+            proxy.abort();
+            // The proxy retains the network lease until it drops its sockets.
+            let _ = proxy.await;
+        }
         match tokio::fs::remove_dir_all(root).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -425,11 +457,87 @@ impl TaskRuntime for EcsOciRuntime {
         parse_ecr_image(image, account, region)?;
         Ok(())
     }
+
+    async fn preflight_bridge(
+        &self,
+        image: &str,
+        account: &str,
+        region: &str,
+    ) -> Result<(), String> {
+        parse_ecr_image(image, account, region).map(|_| ())
+    }
+
     async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String> {
         let subnet = task.subnets.first().ok_or("One subnet is required")?;
         self.ec2
             .network_selection(&task.account, &task.region, subnet, &task.security_groups)
             .ok_or("Subnet or security group is unavailable")?;
+        self.start_task(task, TaskNetworkMode::Awsvpc(subnet))
+            .await
+            .map(|started| started.network)
+    }
+
+    async fn start_bridge(
+        &self,
+        task: &TaskLaunch,
+        host_port: Option<u16>,
+    ) -> Result<Option<TaskNetworkBinding>, String> {
+        let placement = task.ec2.as_ref().ok_or("Bridge requires EC2 placement")?;
+        if host_port.is_some() != (task.port != TaskLaunch::NO_APPLICATION_PORT) {
+            return Err("Bridge host and container ports must be supplied together".into());
+        }
+        self.start_task(
+            task,
+            TaskNetworkMode::Bridge {
+                placement,
+                host_port,
+            },
+        )
+        .await
+        .map(|started| started.ingress)
+    }
+    async fn stop(&self, task_id: &str) -> Result<(), String> {
+        self.stop_status(task_id).await.map(|_| ())
+    }
+    async fn running(&self, task_id: &str) -> bool {
+        matches!(self.status(task_id).await, TaskRuntimeStatus::Running)
+    }
+    async fn status(&self, task_id: &str) -> TaskRuntimeStatus {
+        let running = match self.runtime() {
+            Ok(runtime) => matches!(runtime.task_state(task_id).await, Ok(TaskState::Running)),
+            Err(_) => false,
+        };
+        let host_ended = self
+            .roots
+            .lock()
+            .ok()
+            .and_then(|roots| {
+                roots
+                    .tasks
+                    .get(task_id)
+                    .and_then(|task| task.host_lifetime.as_ref())
+                    .map(Ec2HostLifetime::ended)
+            })
+            .unwrap_or(false);
+        if running && !host_ended {
+            return TaskRuntimeStatus::Running;
+        }
+        match self.stop_status(task_id).await {
+            Ok(exit_code) => TaskRuntimeStatus::Stopped { exit_code },
+            Err(_) => TaskRuntimeStatus::CleanupPending,
+        }
+    }
+    async fn stop_status(&self, task_id: &str) -> Result<Option<i32>, String> {
+        cleanup_task(&self.runtime, &self.roots, task_id).await
+    }
+}
+
+impl EcsOciRuntime {
+    async fn start_task(
+        &self,
+        task: &TaskLaunch,
+        mode: TaskNetworkMode<'_>,
+    ) -> Result<StartedTask, String> {
         let (repo, reference) = parse_ecr_image(&task.image, &task.account, &task.region)?;
         if let Some(role_arn) = &task.execution_role_arn {
             self.ecr
@@ -509,26 +617,51 @@ impl TaskRuntime for EcsOciRuntime {
         env.extend(task.environment.clone());
         let boot = match &task.ec2 {
             Some(placement) => match self.instances.acquire_task_boot(
-                &task.account, &task.region, placement, subnet,
+                &task.account, &task.region, placement, mode.subnet(),
             ).await {
                 Some(boot) => Some(boot),
                 None => return Err(startup.fail("EC2 container instance is disconnected or outside the task subnet's VPC and Availability Zone".into()).await),
             },
             None => None,
         };
-        let network = match self.ec2.reserve_task_network(
-            &task.account,
-            &task.region,
-            subnet,
-            &task.security_groups,
-            &task_id,
-        ) {
-            Some(network) => Arc::new(network),
-            None => {
-                return Err(startup
-                    .fail("Unable to reserve task network interface".into())
-                    .await);
-            }
+        let network = match mode {
+            TaskNetworkMode::Awsvpc(subnet) => self
+                .ec2
+                .reserve_task_network(
+                    &task.account,
+                    &task.region,
+                    subnet,
+                    &task.security_groups,
+                    &task_id,
+                )
+                .ok_or("Unable to reserve task network interface"),
+            TaskNetworkMode::Bridge {
+                placement,
+                host_port,
+            } => self
+                .ec2
+                .reserve_bridge_task_network(
+                    &task.account,
+                    &task.region,
+                    &placement.instance_id,
+                    &task_id,
+                    host_port,
+                )
+                .map_err(|error| match error {
+                    locallycloud_ec2::BridgeNetworkError::InstanceUnavailable => {
+                        "EC2 instance network is unavailable"
+                    }
+                    locallycloud_ec2::BridgeNetworkError::PortUnavailable => {
+                        "EC2 host port is unavailable"
+                    }
+                    locallycloud_ec2::BridgeNetworkError::Internal => {
+                        "Unable to reserve EC2 task network"
+                    }
+                }),
+        };
+        let network = match network {
+            Ok(network) => Arc::new(network),
+            Err(reason) => return Err(startup.fail(reason.into()).await),
         };
         let hostname = match self
             .endpoint
@@ -635,10 +768,22 @@ impl TaskRuntime for EcsOciRuntime {
                 return Err(startup.fail(error).await);
             }
         };
-        let info = TaskNetworkInfo {
-            eni_id: network.eni_id.clone(),
-            private_ip: network.private_ip,
-            subnet_id: network.subnet_id.clone(),
+        let advertised_port = match mode {
+            TaskNetworkMode::Awsvpc(_) => {
+                (task.port != TaskLaunch::NO_APPLICATION_PORT).then_some(task.port)
+            }
+            TaskNetworkMode::Bridge { .. } => network.bridge_host_port(),
+        };
+        let started = StartedTask {
+            network: TaskNetworkInfo {
+                eni_id: network.eni_id.clone(),
+                private_ip: network.private_ip,
+                subnet_id: network.subnet_id.clone(),
+            },
+            ingress: advertised_port.map(|host_port| TaskNetworkBinding {
+                host_port,
+                container_port: task.port,
+            }),
         };
         self.roots
             .lock()
@@ -646,7 +791,7 @@ impl TaskRuntime for EcsOciRuntime {
             .tasks
             .get_mut(&task_id)
             .expect("startup lifecycle owns tracked root")
-            .network = Some(network);
+            .network = Some(network.clone());
         let launch = if boot.is_some() {
             runtime
                 .start_isolated_command(&task_id, &spec, task.cpu, setup)
@@ -671,8 +816,8 @@ impl TaskRuntime for EcsOciRuntime {
             };
             return Err(startup.fail(reason).await);
         }
-        if let Some(boot) = boot {
-            let host_lifetime = boot.watch();
+        let host_lifetime = boot.map(Ec2TaskBoot::watch);
+        if let Some(host_lifetime) = &host_lifetime {
             if let Some(resources) = self
                 .roots
                 .lock()
@@ -685,6 +830,7 @@ impl TaskRuntime for EcsOciRuntime {
             if let Some(mut task_completed) = runtime.completion(&task_id).await {
                 let runtime = runtime.clone();
                 let task_id = task_id.clone();
+                let host_lifetime = host_lifetime.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = async { let _ = task_completed.wait_for(|finished| *finished).await; } => {}
@@ -699,10 +845,10 @@ impl TaskRuntime for EcsOciRuntime {
                 });
             }
         }
-        if task.port == TaskLaunch::NO_APPLICATION_PORT {
+        let Some(binding) = &started.ingress else {
             startup.armed = false;
-            return Ok(info);
-        }
+            return Ok(started);
+        };
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
             Err(error) => {
@@ -720,12 +866,13 @@ impl TaskRuntime for EcsOciRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .tasks
-            .get(&task_id)
+            .get_mut(&task_id)
             .is_some_and(|resources| {
-                resources
-                    .network
-                    .as_ref()
-                    .is_some_and(|network| network.set_isolated_endpoint(task.port, endpoint))
+                if !network.set_isolated_endpoint(binding.host_port, endpoint) {
+                    return false;
+                }
+                resources.ingress = Some(binding.clone());
+                true
             });
         if !published {
             return Err(startup.fail("Unable to publish task endpoint".into()).await);
@@ -738,8 +885,9 @@ impl TaskRuntime for EcsOciRuntime {
                 account: task.account.clone(),
                 region: task.region.clone(),
                 task_id: task_id.clone(),
-                group_ids: task.security_groups.clone(),
-                guest_port: task.port,
+                network,
+                binding: binding.clone(),
+                host_lifetime,
             },
         ));
         let mut roots = self
@@ -753,41 +901,7 @@ impl TaskRuntime for EcsOciRuntime {
             return Err("Task cleanup raced with startup".into());
         }
         startup.armed = false;
-        Ok(info)
-    }
-    async fn stop(&self, task_id: &str) -> Result<(), String> {
-        self.stop_status(task_id).await.map(|_| ())
-    }
-    async fn running(&self, task_id: &str) -> bool {
-        matches!(self.status(task_id).await, TaskRuntimeStatus::Running)
-    }
-    async fn status(&self, task_id: &str) -> TaskRuntimeStatus {
-        let running = match self.runtime() {
-            Ok(runtime) => matches!(runtime.task_state(task_id).await, Ok(TaskState::Running)),
-            Err(_) => false,
-        };
-        let host_ended = self
-            .roots
-            .lock()
-            .ok()
-            .and_then(|roots| {
-                roots
-                    .tasks
-                    .get(task_id)
-                    .and_then(|task| task.host_lifetime.as_ref())
-                    .map(Ec2HostLifetime::ended)
-            })
-            .unwrap_or(false);
-        if running && !host_ended {
-            return TaskRuntimeStatus::Running;
-        }
-        match self.stop_status(task_id).await {
-            Ok(exit_code) => TaskRuntimeStatus::Stopped { exit_code },
-            Err(_) => TaskRuntimeStatus::CleanupPending,
-        }
-    }
-    async fn stop_status(&self, task_id: &str) -> Result<Option<i32>, String> {
-        cleanup_task(&self.runtime, &self.roots, task_id).await
+        Ok(started)
     }
 }
 
@@ -797,8 +911,9 @@ struct TaskProxyContext {
     account: String,
     region: String,
     task_id: String,
-    group_ids: Vec<String>,
-    guest_port: u16,
+    network: Arc<locallycloud_ec2::TaskNetworkLease>,
+    binding: TaskNetworkBinding,
+    host_lifetime: Option<Ec2HostLifetime>,
 }
 
 async fn serve_task_proxy(listener: TcpListener, context: TaskProxyContext) {
@@ -808,8 +923,9 @@ async fn serve_task_proxy(listener: TcpListener, context: TaskProxyContext) {
         account,
         region,
         task_id,
-        group_ids,
-        guest_port,
+        network,
+        binding,
+        host_lifetime,
     } = context;
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -823,14 +939,24 @@ async fn serve_task_proxy(listener: TcpListener, context: TaskProxyContext) {
         let std::net::IpAddr::V4(source) = peer.ip() else {
             continue;
         };
-        if !ec2.security_groups_allow_ingress(&account, &region, &group_ids, source, guest_port) {
+        if host_lifetime.as_ref().is_some_and(Ec2HostLifetime::ended)
+            || !network.is_active()
+            || !ec2.security_groups_allow_ingress(
+                &account,
+                &region,
+                &network.security_group_ids,
+                source,
+                binding.host_port,
+            )
+        {
             continue;
         }
         let runtime = runtime.clone();
         let task_id = task_id.clone();
+        let container_port = binding.container_port;
         connections.spawn(async move {
             if let Ok(mut outbound) = runtime
-                .connect_isolated_tcp(&task_id, guest_port, Duration::from_secs(2))
+                .connect_isolated_tcp(&task_id, container_port, Duration::from_secs(2))
                 .await
             {
                 let _ = tokio::time::timeout(

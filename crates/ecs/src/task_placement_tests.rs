@@ -45,6 +45,16 @@ impl ContainerInstanceRuntime for Runtime {
                 .is_connected(account, region, &placement.instance_id, &placement.boot_id)
                 .await
     }
+    async fn can_place_bridge(
+        &self,
+        account: &str,
+        region: &str,
+        placement: &Ec2TaskPlacement,
+        _: Option<u16>,
+    ) -> bool {
+        self.is_connected(account, region, &placement.instance_id, &placement.boot_id)
+            .await
+    }
 }
 
 #[async_trait]
@@ -72,6 +82,23 @@ impl TaskRuntime for Runtime {
             private_ip: std::net::Ipv4Addr::new(10, 0, 0, 50),
             subnet_id: SUBNET.into(),
         })
+    }
+
+    async fn start_bridge(
+        &self,
+        task: &TaskLaunch,
+        host_port: Option<u16>,
+    ) -> Result<Option<TaskNetworkBinding>, String> {
+        assert!(task.ec2.is_some());
+        assert!(task.subnets.is_empty() && task.security_groups.is_empty());
+        self.tasks
+            .lock()
+            .unwrap()
+            .insert(task.task_id.clone(), TaskRuntimeStatus::Running);
+        Ok(host_port.map(|port| TaskNetworkBinding {
+            host_port: if port == 0 { 49152 } else { port },
+            container_port: task.port,
+        }))
     }
 
     async fn stop(&self, _: &str) -> Result<(), String> {
@@ -200,4 +227,117 @@ async fn ec2_capacity_returns_after_cleanup_preserving_the_exit_code() {
     .await;
     assert_eq!(stopped["tasks"][0]["lastStatus"], "STOPPED");
     assert_eq!(stopped["tasks"][0]["containers"][0]["exitCode"], 23);
+}
+
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_PortMapping.html
+#[tokio::test]
+async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
+    let runtime = Arc::new(Runtime::default());
+    let mut handler = EcsHandler::with_runtime(Some(runtime.clone()));
+    handler.container_runtime = Some(runtime.clone());
+    call(
+        &handler,
+        "CreateCluster",
+        json!({"clusterName": "placement"}),
+    )
+    .await;
+    let registration = call(
+        &handler,
+        "RegisterContainerInstance",
+        json!({
+            "cluster": "placement",
+            "instanceIdentityDocument": "fixture-document",
+            "instanceIdentityDocumentSignature": "fixture-proof",
+            "totalResources": [{"name": "PORTS", "type": "STRINGSET", "stringSetValue": ["12345"]}]
+        }),
+    )
+    .await;
+    let instance_arn = &registration["containerInstance"]["containerInstanceArn"];
+    for (family, host_port) in [("reserved", 12345), ("static", 18080), ("dynamic", 0)] {
+        call(
+            &handler,
+            "RegisterTaskDefinition",
+            json!({
+                "family": family,
+                "networkMode": "bridge",
+                "memory": "256",
+                "containerDefinitions": [{
+                    "name": "container",
+                    "image": "fixture:latest",
+                    "portMappings": [{"containerPort": 8080, "hostPort": host_port}]
+                }]
+            }),
+        )
+        .await;
+    }
+    let launch = |family: &str, token: &str| {
+        json!({
+            "cluster": "placement",
+            "taskDefinition": family,
+            "launchType": "EC2",
+            "clientToken": token,
+        })
+    };
+    let mut invalid = launch("static", "invalid");
+    invalid["networkConfiguration"] = json!({"awsvpcConfiguration":{"subnets":[SUBNET]}});
+    assert_eq!(
+        handler
+            .handle(tests::request("RunTask", invalid, ACCOUNT, REGION))
+            .await
+            .status(),
+        400
+    );
+
+    let reserved = call(&handler, "RunTask", launch("reserved", "reserved")).await;
+    assert_eq!(reserved["failures"][0]["reason"], "RESOURCE:PORTS");
+    assert!(runtime.tasks.lock().unwrap().is_empty());
+
+    let started = call(&handler, "RunTask", launch("static", "first")).await;
+    let task = &started["tasks"][0];
+    let task_arn = &task["taskArn"];
+    assert_eq!(task["attachments"], json!([]));
+    assert_eq!(
+        task["containers"][0]["networkBindings"][0]["hostPort"],
+        18080
+    );
+    assert_eq!(
+        task["containers"][0]["networkBindings"][0]["containerPort"],
+        8080
+    );
+    let reused = call(&handler, "RunTask", launch("static", "first")).await;
+    assert_eq!(reused["tasks"][0]["taskArn"], task_arn.clone());
+    let conflict = call(&handler, "RunTask", launch("static", "next")).await;
+    assert_eq!(conflict["failures"][0]["reason"], "RESOURCE:PORTS");
+    let dynamic = call(&handler, "RunTask", launch("dynamic", "dynamic")).await;
+    assert_eq!(
+        dynamic["tasks"][0]["containers"][0]["networkBindings"][0]["hostPort"],
+        49152
+    );
+    let described = call(
+        &handler,
+        "DescribeContainerInstances",
+        json!({
+            "cluster": "placement", "containerInstances": [instance_arn]
+        }),
+    )
+    .await;
+    let ports = described["containerInstances"][0]["remainingResources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resource| resource["name"] == "PORTS")
+        .unwrap();
+    assert_eq!(ports["stringSetValue"], json!(["12345", "18080"]));
+
+    call(
+        &handler,
+        "StopTask",
+        json!({"cluster": "placement", "task": task_arn}),
+    )
+    .await;
+    let restarted = call(&handler, "RunTask", launch("static", "next")).await;
+    assert_eq!(
+        restarted["tasks"][0]["containers"][0]["networkBindings"][0]["hostPort"],
+        18080
+    );
 }

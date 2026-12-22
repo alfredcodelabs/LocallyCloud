@@ -59,6 +59,14 @@ pub(super) struct Ec2Reservation {
     pub placement: Ec2TaskPlacement,
     pub size: Ec2TaskSize,
     pub token: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_host_port: Option<u16>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Ec2PlacementNetwork<'a> {
+    AwsVpc(&'a str),
+    Bridge(Option<u16>),
 }
 
 pub(super) enum PlacementOutcome {
@@ -71,6 +79,7 @@ enum PlacementFailure {
     Cpu,
     Memory,
     Network,
+    Ports,
 }
 
 impl PlacementFailure {
@@ -80,6 +89,7 @@ impl PlacementFailure {
             Self::Cpu => "RESOURCE:CPU",
             Self::Memory => "RESOURCE:MEMORY",
             Self::Network => "ATTRIBUTE",
+            Self::Ports => "RESOURCE:PORTS",
         }
     }
 }
@@ -95,7 +105,7 @@ impl EcsHandler {
         &self,
         scope: &Scope,
         cluster: &str,
-        subnet: &str,
+        network: Ec2PlacementNetwork<'_>,
         size: Ec2TaskSize,
     ) -> Result<PlacementOutcome, EcsError> {
         let runtime = self
@@ -112,7 +122,13 @@ impl EcsHandler {
                     let placement = record.placement(scope);
                     let usage =
                         state.container_instance_usage(scope, &placement.container_instance_arn);
-                    (placement, record.remaining_size(usage))
+                    let port_reserved = match network {
+                        Ec2PlacementNetwork::Bridge(Some(port)) if port != DYNAMIC_HOST_PORT => {
+                            record.reserves_tcp_port(port, &usage)
+                        }
+                        Ec2PlacementNetwork::AwsVpc(_) | Ec2PlacementNetwork::Bridge(_) => false,
+                    };
+                    (placement, record.remaining_size(&usage), port_reserved)
                 })
                 .collect::<Vec<_>>()
         };
@@ -121,7 +137,7 @@ impl EcsHandler {
         }
         let mut failure = None;
         let mut disconnected = None;
-        for (placement, remaining) in hosts {
+        for (placement, remaining, port_reserved) in hosts {
             if !runtime
                 .is_connected(
                     &scope.account,
@@ -134,17 +150,22 @@ impl EcsHandler {
                 disconnected.get_or_insert(placement.container_instance_arn);
                 continue;
             }
-            let reason = if !runtime
-                .can_place(&scope.account, &scope.region, &placement, subnet)
-                .await
-            {
-                PlacementFailure::Network
-            } else if remaining.cpu_units < size.cpu_units {
-                PlacementFailure::Cpu
-            } else if remaining.memory_mib < size.memory_mib {
-                PlacementFailure::Memory
-            } else {
-                return Ok(PlacementOutcome::Selected(placement));
+            let unavailable = match network {
+                Ec2PlacementNetwork::AwsVpc(subnet) => (!runtime
+                    .can_place(&scope.account, &scope.region, &placement, subnet)
+                    .await)
+                    .then_some(PlacementFailure::Network),
+                Ec2PlacementNetwork::Bridge(host_port) => (port_reserved
+                    || !runtime
+                        .can_place_bridge(&scope.account, &scope.region, &placement, host_port)
+                        .await)
+                    .then_some(PlacementFailure::Ports),
+            };
+            let reason = match unavailable {
+                Some(reason) => reason,
+                None if remaining.cpu_units < size.cpu_units => PlacementFailure::Cpu,
+                None if remaining.memory_mib < size.memory_mib => PlacementFailure::Memory,
+                None => return Ok(PlacementOutcome::Selected(placement)),
             };
             failure.get_or_insert((placement.container_instance_arn, reason));
         }
