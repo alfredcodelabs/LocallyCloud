@@ -47,6 +47,30 @@ pub(crate) struct AccountUsage {
     pub instance_profiles: usize,
 }
 impl IamRecords {
+    pub(crate) fn policy_boundary_users<'a>(
+        &'a self,
+        account: &'a str,
+        arn: &'a str,
+    ) -> impl Iterator<Item = &'a Key> {
+        self.users
+            .range(key(account, "")..)
+            .take_while(move |((owner, _), _)| owner == account)
+            .filter(move |(_, user)| user.permission_boundary.as_deref() == Some(arn))
+            .map(|(key, _)| key)
+    }
+
+    pub(crate) fn policy_boundary_roles<'a>(
+        &'a self,
+        account: &'a str,
+        arn: &'a str,
+    ) -> impl Iterator<Item = &'a Key> {
+        self.roles
+            .range(key(account, "")..)
+            .take_while(move |((owner, _), _)| owner == account)
+            .filter(move |(_, role)| role.permission_boundary.as_deref() == Some(arn))
+            .map(|(key, _)| key)
+    }
+
     fn select(&self, scope: &ResourceScope) -> Self {
         fn selected<T: Clone>(map: &BTreeMap<Key, T>, keys: &BTreeSet<Key>) -> BTreeMap<Key, T> {
             keys.iter()
@@ -533,6 +557,14 @@ impl IamStore {
             .get(&key(account, name))
             .cloned()
     }
+    pub(crate) fn policy_boundary_usage_count(&self, account: &str, arn: &str) -> usize {
+        let records = self.records.read().unwrap();
+        records
+            .policy_boundary_users(account, arn)
+            .chain(records.policy_boundary_roles(account, arn))
+            .count()
+    }
+
     pub fn remove_policy(&self, account: &str, name: &str) -> Option<IamPolicy> {
         self.records
             .write()

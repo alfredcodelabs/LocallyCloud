@@ -98,6 +98,10 @@ impl SecretsManagerHandler {
                 self.put_secret_value(decode(&request.body)?, &scope, request)
                     .await
             }
+            protocol::Operation::GetRandomPassword => {
+                self.authorize(request, "GetRandomPassword", "*")?;
+                password::generate(decode(&request.body)?)
+            }
             protocol::Operation::GetSecretValue => {
                 self.get_secret_value(decode(&request.body)?, &scope, request)
                     .await
@@ -169,6 +173,7 @@ impl SecretsManagerHandler {
         if matches!(
             operation,
             protocol::Operation::CreateSecret
+                | protocol::Operation::GetRandomPassword
                 | protocol::Operation::ListSecrets
                 | protocol::Operation::BatchGetSecretValue
         ) {
@@ -460,6 +465,7 @@ where
 mod batch;
 mod helpers;
 mod mutations;
+mod password;
 mod reads;
 mod rotation;
 use helpers::*;
@@ -504,6 +510,101 @@ mod kms_boundary_tests {
         ) -> Result<(), AuthorizationError> {
             Ok(())
         }
+    }
+
+    struct DenyPasswordGeneration;
+
+    impl AuthorizationEvaluator for DenyPasswordGeneration {
+        fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError> {
+            assert_eq!(request.action, "secretsmanager:GetRandomPassword");
+            assert_eq!(request.resource, "*");
+            Err(AuthorizationError::Denied)
+        }
+    }
+
+    #[tokio::test]
+    async fn password_generation_requires_an_unscoped_iam_action() {
+        let (handler, _, registry) = setup();
+        registry.register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Json11, None),
+            Arc::new(EmptyHandler),
+            Arc::new(DenyPasswordGeneration),
+        );
+        assert!(matches!(
+            handler
+                .process(&request("GetRandomPassword", json!({})))
+                .await,
+            Err(SecretsError::AccessDenied | SecretsError::AccessDeniedExplained(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn password_generation_applies_default_classes_and_explicit_exclusions() {
+        let (handler, _, _registry) = setup();
+        let response = handler
+            .process(&request("GetRandomPassword", json!({})))
+            .await
+            .unwrap();
+        let default_result: Value = serde_json::from_slice(&response).unwrap();
+        let password = default_result["RandomPassword"].as_str().unwrap();
+        assert_eq!(password.len(), 32);
+        assert!(password.bytes().any(|byte| byte.is_ascii_lowercase()));
+        assert!(password.bytes().any(|byte| byte.is_ascii_uppercase()));
+        assert!(password.bytes().any(|byte| byte.is_ascii_digit()));
+        assert!(password.bytes().any(|byte| byte.is_ascii_punctuation()));
+        assert!(!password.contains(' '));
+
+        let response = handler
+            .process(&request(
+                "GetRandomPassword",
+                json!({
+                    "PasswordLength": 16, "ExcludeUppercase": true, "ExcludePunctuation": true,
+                    "ExcludeCharacters": "abc123", "IncludeSpace": true
+                }),
+            ))
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_slice(&response).unwrap();
+        let password = result["RandomPassword"].as_str().unwrap();
+        assert_eq!(password.len(), 16);
+        assert!(password.bytes().any(|byte| byte.is_ascii_lowercase()));
+        assert!(password.bytes().any(|byte| byte.is_ascii_digit()));
+        assert!(password.bytes().all(|byte| {
+            !b"abc123".contains(&byte)
+                && (byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b' ')
+        }));
+    }
+
+    #[tokio::test]
+    async fn password_generation_rejects_aws_invalid_combinations() {
+        let (handler, _, _registry) = setup();
+        let run = |input| async { handler.process(&request("GetRandomPassword", input)).await };
+        assert!(matches!(
+            run(json!({"PasswordLength": 4097})).await,
+            Err(SecretsError::InvalidParameter)
+        ));
+        assert!(matches!(
+            run(json!({"PasswordLength": 1})).await,
+            Err(SecretsError::PasswordLengthTooShort)
+        ));
+        assert!(matches!(
+            run(json!({"ExcludeCharacters":"abcdefghijklmnopqrstuvwxyz"})).await,
+            Err(SecretsError::PasswordCharacterTypeExcluded)
+        ));
+        assert!(matches!(
+            run(
+                json!({"ExcludeLowercase":true, "ExcludeUppercase":true, "ExcludeNumbers":true,
+                "ExcludePunctuation":true, "IncludeSpace":true})
+            )
+            .await,
+            Err(SecretsError::PasswordCharactersExcluded)
+        ));
+        assert!(
+            run(json!({"PasswordLength":1,"RequireEachIncludedType":false}))
+                .await
+                .is_ok()
+        );
     }
 
     struct DenyStoredPolicy {

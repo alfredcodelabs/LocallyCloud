@@ -2027,6 +2027,21 @@ impl CfnHandler {
                     failure_reason = Some(error.to_string());
                     break;
                 }
+                if let Err(error) = crate::provision::validate_resource_update(
+                    &decl.logical_id,
+                    &decl.resource_type,
+                    &previous_properties,
+                    &props,
+                ) {
+                    events.push(event(
+                        &decl.logical_id,
+                        &decl.resource_type,
+                        resource_failed,
+                        Some(error.to_string()),
+                    ));
+                    failure_reason = Some(error.to_string());
+                    break;
+                }
                 events.push(event(
                     &decl.logical_id,
                     &decl.resource_type,
@@ -3212,6 +3227,7 @@ fn has_named_iam_resource(resource: &crate::template::ResourceDecl) -> bool {
     [
         "RoleName",
         "PolicyName",
+        "ManagedPolicyName",
         "UserName",
         "GroupName",
         "InstanceProfileName",

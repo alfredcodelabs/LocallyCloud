@@ -1,4 +1,5 @@
 use super::*;
+use axum::response::IntoResponse;
 use locallycloud_core::integration::InternalDispatcher;
 use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
 use locallycloud_state::{StateCipher, StateDb};
@@ -158,6 +159,56 @@ fn queue(timeout: u32) -> Value {
 }
 fn body(template: &Value) -> (&'static str, String) {
     ("TemplateBody", template.to_string())
+}
+
+#[tokio::test]
+async fn unsupported_generated_secret_update_preserves_rollback() {
+    struct Secret;
+    #[async_trait::async_trait]
+    impl NativeHandler for Secret {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            match request.headers.get("x-amz-target").and_then(|value| value.to_str().ok()) {
+                Some("secretsmanager.GetRandomPassword") => {
+                    axum::Json(serde_json::json!({"RandomPassword":"synthetic"})).into_response()
+                }
+                Some("secretsmanager.CreateSecret") => {
+                    axum::Json(serde_json::json!({"ARN":"arn:aws:secretsmanager:us-east-1:000000000000:secret:example-abc123"})).into_response()
+                }
+                _ => http::StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+    }
+    let f = Fixture::new();
+    f.registry.register_native(
+        ServiceName::new("secretsmanager"),
+        ServiceMetadata::new(AwsProtocol::Json11, None),
+        Arc::new(Secret),
+    );
+    let template = |length| {
+        serde_json::json!({
+            "Resources": {"Secret":{"Type":"AWS::SecretsManager::Secret","Properties":{
+                "Name":"example","GenerateSecretString":{"PasswordLength":length}
+            }}},
+            "Outputs":{"SecretArn":{"Value":{"Ref":"Secret"}}}
+        })
+    };
+    f.ok("CreateStack", &[body(&template(24))]).await;
+    let created = f.terminal().await;
+    assert_eq!(created.status, StackStatus::CreateComplete);
+    f.ok("UpdateStack", &[body(&template(32))]).await;
+    let restored = f.terminal().await;
+    assert_eq!(restored.status, StackStatus::UpdateRollbackComplete);
+    assert_eq!(
+        restored.resources[0].physical_id,
+        created.resources[0].physical_id
+    );
+    assert!(restored.events.iter().any(|event| {
+        event
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("changing GenerateSecretString in place"))
+    }));
+    f.finish().await;
 }
 
 #[tokio::test]

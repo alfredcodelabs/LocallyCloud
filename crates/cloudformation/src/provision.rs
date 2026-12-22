@@ -48,6 +48,7 @@ mod kms_rotation_tests;
 mod lambda_esm_tests;
 mod lambda_layers;
 pub(crate) use lambda_layers::validate_lambda_layer_properties;
+pub(crate) mod managed_policy;
 mod monitoring;
 mod replacement;
 pub(crate) use replacement::{
@@ -143,6 +144,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::StepFunctions::StateMachine",
     "AWS::IAM::Role",
     iam_policy::RESOURCE_TYPE,
+    managed_policy::RESOURCE_TYPE,
     "AWS::Lambda::Function",
     "AWS::Lambda::Version",
     "AWS::Lambda::Permission",
@@ -186,6 +188,9 @@ pub(crate) fn validate_added_resource_properties(
         iam_policy::RESOURCE_TYPE => {
             ensure_known_properties(logical, resource_type, props, iam_policy::PROPERTIES)
         }
+        managed_policy::RESOURCE_TYPE => {
+            ensure_known_properties(logical, resource_type, props, managed_policy::PROPERTIES)
+        }
         log_metric_filter::RESOURCE_TYPE => {
             log_metric_filter::validate_metric_filter_properties(logical, resource_type, props)
         }
@@ -193,6 +198,21 @@ pub(crate) fn validate_added_resource_properties(
         secret::RESOURCE_TYPE => secret::validate_secret_properties(logical, resource_type, props),
         _ => Ok(()),
     }
+}
+
+/// Reject unsupported in-place changes before recording work that would need rollback.
+pub(crate) fn validate_resource_update(
+    logical: &str,
+    resource_type: &str,
+    previous: &Value,
+    props: &Value,
+) -> Result<(), CfnError> {
+    if resource_type == secret::RESOURCE_TYPE
+        && !changes_create_only_properties(resource_type, previous, props)
+    {
+        return secret::validate_update(logical, previous, props);
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -412,6 +432,10 @@ impl Provisioner {
                     .await
             }
             iam_policy::RESOURCE_TYPE => self.iam_policy(logical_id, properties).await,
+            managed_policy::RESOURCE_TYPE => {
+                self.managed_policy(logical_id, stack_name, properties)
+                    .await
+            }
             "AWS::IAM::Role" => self.iam_role(logical_id, stack_name, properties).await,
             "AWS::Lambda::Function" => {
                 self.lambda_function(logical_id, stack_name, properties)
@@ -862,6 +886,10 @@ impl Provisioner {
                 )
                 .await
             }
+            managed_policy::RESOURCE_TYPE => {
+                self.update_managed_policy(logical_id, current, previous_properties, properties)
+                    .await
+            }
             iam_policy::RESOURCE_TYPE => {
                 self.update_iam_policy(logical_id, previous_properties, properties, current)
                     .await
@@ -1247,6 +1275,9 @@ impl Provisioner {
                 self.delete_stepfunctions_state_machine(physical_id).await
             }
             iam_policy::RESOURCE_TYPE => self.delete_iam_policy(physical_id, properties).await,
+            managed_policy::RESOURCE_TYPE => {
+                self.delete_managed_policy(physical_id, properties).await
+            }
             "AWS::IAM::Role" => self.delete_role(physical_id, properties).await,
             "AWS::Lambda::Function" => self.delete_function(physical_id).await,
             // The physical id is only the published-version ARN and the current Lambda backend

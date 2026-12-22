@@ -171,6 +171,15 @@ const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        resource_type: super::managed_policy::RESOURCE_TYPE,
+        name: Some("/ManagedPolicyName"),
+        create_only: &[
+            ("/Description", None),
+            ("/ManagedPolicyName", None),
+            ("/Path", Some("/")),
+        ],
+    },
+    Rule {
         resource_type: "AWS::IAM::Role",
         name: Some("/RoleName"),
         create_only: &[("/RoleName", None), ("/Path", Some("/"))],

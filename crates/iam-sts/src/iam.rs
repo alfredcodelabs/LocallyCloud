@@ -509,8 +509,8 @@ pub fn create_policy(store: &IamStore, account: &str, q: &QueryRequest) -> OpRes
         arn: arn.clone(),
         path,
         create_date: now.clone(),
-        update_date: None,
-        is_attachable: None,
+        update_date: Some(now.clone()),
+        is_attachable: Some(true),
         default_version_id: "v1".to_string(),
         versions: vec![PolicyVersion {
             version_id: "v1".to_string(),
@@ -524,7 +524,7 @@ pub fn create_policy(store: &IamStore, account: &str, q: &QueryRequest) -> OpRes
         is_aws_managed: false,
     };
     match store.insert_policy(account, policy) {
-        Created::Inserted(p) => Ok(p.xml()),
+        Created::Inserted(p) => Ok(p.xml(0)),
         Created::AlreadyExists => Err(IamStsError::EntityAlreadyExists(format!(
             "policy {name} already exists"
         ))),
@@ -534,7 +534,7 @@ pub fn create_policy(store: &IamStore, account: &str, q: &QueryRequest) -> OpRes
 pub fn get_policy(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult {
     let arn = q.require("PolicyArn")?;
     let policy = lookup_policy(store, account, arn)?;
-    Ok(policy.xml())
+    Ok(policy.xml(store.policy_boundary_usage_count(account, arn)))
 }
 
 pub fn list_policies(store: &IamStore, account: &str, q: &QueryRequest) -> OpResult {
@@ -573,6 +573,11 @@ pub fn delete_policy(store: &IamStore, account: &str, q: &QueryRequest) -> OpRes
         return Err(IamStsError::DeleteConflict(format!(
             "policy {arn} is attached and cannot be deleted"
         )));
+    }
+    if store.policy_boundary_usage_count(account, arn) != 0 {
+        return Err(IamStsError::DeleteConflict(
+            "policy is in use as a permissions boundary and cannot be deleted".into(),
+        ));
     }
     store.remove_policy(account, arn);
     Ok(String::new())
@@ -641,6 +646,7 @@ pub fn create_policy_version(store: &IamStore, account: &str, q: &QueryRequest) 
             }
             policy.default_version_id.clone_from(&version.version_id);
         }
+        policy.update_date = Some(version.create_date.clone());
         policy.versions.push(version);
     }) {
         return Err(no_such_entity("policy"));

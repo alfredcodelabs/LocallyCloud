@@ -416,3 +416,44 @@ async fn athena_service_linked_role_cannot_be_forged_or_mutated() {
         .service_linked_role_exists("000000000000", "ops.athena.amazonaws.com")
         .unwrap());
 }
+
+#[tokio::test]
+async fn managed_policy_in_use_as_permissions_boundary_blocks_delete() {
+    let iam = handler(&registry(), "iam");
+    let document = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:ListQueues","Resource":"*"}]}"#;
+    let request = format!(
+        "Action=CreatePolicy&PolicyName=boundary&PolicyDocument={}",
+        urlencode(document)
+    );
+    let call = |body: String| {
+        let iam = iam.clone();
+        async move { status_body(iam.handle(query_req("iam", &body)).await).await }
+    };
+    let (status, created) = call(request).await;
+    assert_eq!(status, 200, "{created}");
+    let arn = between(&created, "Arn").unwrap();
+    let (status, _) = call(format!(
+        "Action=CreateUser&UserName=boundary-user&PermissionsBoundary={arn}"
+    ))
+    .await;
+    assert_eq!(status, 200);
+    let (status, details) = call(format!("Action=GetPolicy&PolicyArn={arn}")).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        between(&details, "PermissionsBoundaryUsageCount"),
+        Some("1")
+    );
+    let (status, denied) = call(format!("Action=DeletePolicy&PolicyArn={arn}")).await;
+    assert_eq!(status, 409, "{denied}");
+    assert_eq!(between(&denied, "Code"), Some("DeleteConflict"));
+    assert_eq!(
+        call("Action=DeleteUserPermissionsBoundary&UserName=boundary-user".into())
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        call(format!("Action=DeletePolicy&PolicyArn={arn}")).await.0,
+        200
+    );
+}

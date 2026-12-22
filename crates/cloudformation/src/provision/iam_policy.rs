@@ -5,19 +5,19 @@ use std::collections::BTreeSet;
 pub(crate) const RESOURCE_TYPE: &str = "AWS::IAM::Policy";
 pub(crate) const PROPERTIES: &[&str] =
     &["PolicyName", "PolicyDocument", "Groups", "Roles", "Users"];
-const MAX_POLICY_NAME_BYTES: usize = 128;
+pub(super) const MAX_POLICY_NAME_BYTES: usize = 128;
 const MAX_POLICY_DOCUMENT_BYTES: usize = 131_072;
 const MAX_POLICY_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Entity {
+pub(super) enum Entity {
     Role,
     Group,
     User,
 }
 
 impl Entity {
-    fn names(self) -> (&'static str, &'static str, &'static str) {
+    pub(super) fn names(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Role => ("Roles", "RoleName", "Role"),
             Self::Group => ("Groups", "GroupName", "Group"),
@@ -39,15 +39,22 @@ struct Policy<'a> {
     attachments: BTreeSet<Attachment<'a>>,
 }
 
+pub(super) fn valid_iam_name(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_+=,.@-".contains(&byte))
+}
+
+pub(super) fn parsed_policy_document(props: &Value) -> Option<String> {
+    let document = props.get("PolicyDocument")?.as_object()?;
+    let serialized = serde_json::to_string(document).ok()?;
+    (serialized.len() <= MAX_POLICY_DOCUMENT_BYTES).then_some(serialized)
+}
+
 impl<'a> Policy<'a> {
     fn parse(logical: &str, props: &'a Value) -> Result<Self, CfnError> {
-        fn valid_name(name: &str) -> bool {
-            !name.is_empty()
-                && name.len() <= MAX_POLICY_NAME_BYTES
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
-        }
         ensure_known_properties(logical, RESOURCE_TYPE, props, PROPERTIES)?;
         let invalid = |property| {
             CfnError::Validation(format!("{RESOURCE_TYPE} {logical} has invalid {property}"))
@@ -55,16 +62,9 @@ impl<'a> Policy<'a> {
         let name = props
             .get("PolicyName")
             .and_then(Value::as_str)
-            .filter(|name| valid_name(name))
+            .filter(|name| valid_iam_name(name, MAX_POLICY_NAME_BYTES))
             .ok_or_else(|| invalid("PolicyName"))?;
-        let document = props
-            .get("PolicyDocument")
-            .filter(|value| value.is_object())
-            .ok_or_else(|| invalid("PolicyDocument"))?
-            .to_string();
-        if document.len() > MAX_POLICY_DOCUMENT_BYTES {
-            return Err(invalid("PolicyDocument"));
-        }
+        let document = parsed_policy_document(props).ok_or_else(|| invalid("PolicyDocument"))?;
         let mut attachments = BTreeSet::new();
         for entity in [Entity::Role, Entity::Group, Entity::User] {
             let (property, _, _) = entity.names();
@@ -72,7 +72,7 @@ impl<'a> Policy<'a> {
                 for value in values.as_array().ok_or_else(|| invalid(property))? {
                     let target = value
                         .as_str()
-                        .filter(|target| valid_name(target))
+                        .filter(|target| valid_iam_name(target, MAX_POLICY_NAME_BYTES))
                         .ok_or_else(|| invalid(property))?;
                     attachments.insert(Attachment {
                         entity,
@@ -258,7 +258,7 @@ impl Provisioner {
     }
 }
 
-fn query_field<'a>(body: &'a [u8], name: &str) -> Option<std::borrow::Cow<'a, str>> {
+pub(super) fn query_field<'a>(body: &'a [u8], name: &str) -> Option<std::borrow::Cow<'a, str>> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(std::str::from_utf8(body).ok()?);
     while let Ok(event) = reader.read_event() {

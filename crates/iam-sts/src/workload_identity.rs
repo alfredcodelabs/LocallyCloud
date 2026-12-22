@@ -389,6 +389,16 @@ pub(crate) fn resources(
     let mut scope = ResourceScope::for_operation(account, operation, q);
     let records = store.records.read().unwrap();
     match operation {
+        "DeletePolicy" => {
+            if let Some(arn) = q.get("PolicyArn") {
+                scope
+                    .users
+                    .extend(records.policy_boundary_users(account, arn).cloned());
+                scope
+                    .roles
+                    .extend(records.policy_boundary_roles(account, arn).cloned());
+            }
+        }
         "CreateWorkloadIdentityProvider" => {
             // Count/uniqueness validation reads the bounded account provider collection.
             scope.workload_providers.extend(

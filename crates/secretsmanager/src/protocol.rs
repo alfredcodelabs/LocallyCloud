@@ -13,6 +13,7 @@ pub(crate) enum Operation {
     CreateSecret,
     PutSecretValue,
     GetSecretValue,
+    GetRandomPassword,
     BatchGetSecretValue,
     UpdateSecret,
     UpdateSecretVersionStage,

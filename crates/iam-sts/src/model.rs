@@ -206,8 +206,11 @@ impl IamPolicy {
             tags_xml(&self.tags),
         )
     }
-    pub fn xml(&self) -> String {
-        format!("<Policy>{}</Policy>", self.fields())
+    pub fn xml(&self, permissions_boundary_usage_count: usize) -> String {
+        format!(
+            "<Policy>{}<PermissionsBoundaryUsageCount>{permissions_boundary_usage_count}</PermissionsBoundaryUsageCount></Policy>",
+            self.fields()
+        )
     }
     pub fn member_xml(&self) -> String {
         format!("<member>{}</member>", self.fields())

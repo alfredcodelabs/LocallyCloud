@@ -5,6 +5,9 @@ use locallycloud_core::integration::kms::KmsInternalError;
 #[derive(Debug)]
 pub(crate) enum SecretsError {
     InvalidParameter,
+    PasswordLengthTooShort,
+    PasswordCharacterTypeExcluded,
+    PasswordCharactersExcluded,
     InvalidRequest,
     InvalidNextToken,
     InvalidSortBy(String),
@@ -78,6 +81,21 @@ impl From<SecretsError> for AwsError {
             SecretsError::InvalidParameter => (
                 "InvalidParameterException",
                 "The request contains invalid parameters",
+                400,
+            ),
+            SecretsError::PasswordLengthTooShort => (
+                "InvalidParameterException",
+                "Password length is too short based on the required types.",
+                400,
+            ),
+            SecretsError::PasswordCharacterTypeExcluded => (
+                "InvalidParameterException",
+                "All characters of the desired type have been excluded.",
+                400,
+            ),
+            SecretsError::PasswordCharactersExcluded => (
+                "InvalidRequestException",
+                "All characters have been excluded from selection.",
                 400,
             ),
             SecretsError::InvalidRequest => (

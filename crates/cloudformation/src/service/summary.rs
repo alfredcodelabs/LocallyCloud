@@ -199,6 +199,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::ApiGateway::Resource" => &["RestApiId,ResourceId"],
         "AWS::ApiGateway::Method" => &["RestApiId,ResourceId,HttpMethod"],
         crate::provision::iam_policy::RESOURCE_TYPE => &["Id"],
+        crate::provision::managed_policy::RESOURCE_TYPE => &["PolicyArn"],
         crate::provision::schedule_group::RESOURCE_TYPE => &["Name"],
         crate::provision::secret::RESOURCE_TYPE => &["Id"],
         "AWS::IAM::Role" => &["RoleName"],
@@ -253,7 +254,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 19, // Additional resource identifiers have schema or observed coverage below.
+            expected.len() + 20, // Additional resource identifiers have schema or observed coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -307,6 +308,21 @@ mod tests {
                 "<LogicalResourceIds><member>{logical}</member></LogicalResourceIds><ResourceIdentifiers><member>{identifiers}</member></ResourceIdentifiers>"
             )));
         }
+    }
+
+    #[test]
+    fn named_managed_policy_summary_matches_aws() {
+        // Observed with GetTemplateSummary in us-east-1 using a synthetic policy.
+        let template = Template::parse(
+            r#"{"Resources":{"Policy":{"Type":"AWS::IAM::ManagedPolicy","Properties":{"ManagedPolicyName":"sample"}}}}"#,
+        )
+        .unwrap();
+        let summary = render_template_summary(&template, true);
+        assert!(
+            summary.contains("<Capabilities><member>CAPABILITY_NAMED_IAM</member></Capabilities>")
+        );
+        assert!(summary
+            .contains("<ResourceIdentifiers><member>PolicyArn</member></ResourceIdentifiers>"));
     }
 
     #[test]
