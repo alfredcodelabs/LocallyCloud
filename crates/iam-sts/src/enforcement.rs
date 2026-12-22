@@ -576,7 +576,14 @@ impl EnforcementFilter {
             let role = self
                 .store
                 .get_role(account, role_name)
-                .filter(|role| role.arn == role_arn)
+                .filter(|role| {
+                    role.arn == role_arn
+                        && session
+                            .attributes
+                            .ec2_role_id
+                            .as_ref()
+                            .is_none_or(|id| id == &role.role_id)
+                })
                 .ok_or_else(|| unresolvable_caller(access_key_id))?;
             let identity =
                 self.gather_docs(account, &role.inline_policies, &role.attached_policies)?;

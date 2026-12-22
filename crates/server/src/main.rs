@@ -817,7 +817,10 @@ async fn main() {
             std::process::exit(4);
         }
     };
-    let ec2_runtime = Arc::new(ec2_runtime::Ec2OciRuntime::new(startup.ec2));
+    let ec2_runtime = Arc::new(ec2_runtime::Ec2OciRuntime::new(
+        startup.ec2,
+        Arc::downgrade(&registry),
+    ));
     let ec2 = match locallycloud_ec2::register_with_state_and_instance_runtime(
         &registry,
         state.clone(),

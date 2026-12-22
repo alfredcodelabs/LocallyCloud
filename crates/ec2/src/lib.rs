@@ -28,6 +28,9 @@ pub use persistence::{register_with_state_and_instance_runtime, Ec2StateError};
 use persistence::{Change, Persistence};
 use shared::{NetworkAdmission, ResourceIndex, ResourceKind, TokenIdentity, TokenScope};
 mod authorization;
+mod instance_profile;
+use instance_profile::InstanceProfileBinding;
+use locallycloud_core::integration::authorization::Ec2InstanceProfile;
 mod security_group_tags;
 use security_group_tags::tags_xml;
 mod endpoints;
@@ -155,6 +158,7 @@ pub struct InstanceLaunchIdentity<'a> {
     pub account_id: &'a str,
     pub region: &'a str,
     pub availability_zone: &'a str,
+    pub profile: Option<&'a Ec2InstanceProfile>,
 }
 
 #[async_trait]
@@ -191,6 +195,8 @@ struct Instance {
     state: InstanceState,
     #[serde(default)]
     tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<InstanceProfileBinding>,
     #[serde(skip)]
     endpoint: Option<SocketAddr>,
 }
@@ -2285,8 +2291,10 @@ impl Ec2Handler {
         &self,
         req: &ServiceRequest,
         input: &Input,
+        profile: Option<&Ec2InstanceProfile>,
     ) -> Result<PreparedInstance, Ec2Error> {
         let tags = input.instance_tags()?;
+        let profile = profile.map(InstanceProfileBinding::from);
         input.dry_run()?;
         let image = input.required("ImageId")?;
         let kind = input.required("InstanceType")?;
@@ -2377,6 +2385,12 @@ impl Ec2Handler {
                         .get(&previous.instance_id)
                         .filter(|instance| instance.owner == req.account_id)
                     {
+                        if instance.profile != profile {
+                            return Err(Ec2Error::new(
+                                "IdempotentParameterMismatch",
+                                "ClientToken was already used with a different IAM instance profile binding",
+                            ));
+                        }
                         return Ok(PreparedInstance::Replay(format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &instance.spec.instance_id[2..])), escape(&req.account_id), instance_xml(instance, scope))));
                     }
                 }
@@ -2461,6 +2475,7 @@ impl Ec2Handler {
                 eni_id: eni_id.clone(),
                 state: InstanceState::Pending,
                 tags,
+                profile,
                 endpoint: None,
             };
             let mut changes = vec![
@@ -2503,7 +2518,12 @@ impl Ec2Handler {
         Ok(PreparedInstance::Launch(spec))
     }
 
-    async fn run_instances(&self, req: &ServiceRequest, input: &Input) -> Result<String, Ec2Error> {
+    async fn run_instances(
+        &self,
+        req: &ServiceRequest,
+        input: &Input,
+        profile: Option<Ec2InstanceProfile>,
+    ) -> Result<String, Ec2Error> {
         let handler = self.clone();
         let req = req.clone();
         let input = input.clone();
@@ -2516,7 +2536,7 @@ impl Ec2Handler {
                 .map_err(|_| {
                     Ec2Error::new("InternalError", "EC2 instance operations unavailable")
                 })?;
-            handler.run_instances_owned(&req, &input).await
+            handler.run_instances_owned(&req, &input, profile).await
         })
         .await
         .map_err(|_| Ec2Error::new("InternalError", "EC2 instance launch worker unavailable"))?
@@ -2526,12 +2546,18 @@ impl Ec2Handler {
         &self,
         req: &ServiceRequest,
         input: &Input,
+        profile: Option<Ec2InstanceProfile>,
     ) -> Result<String, Ec2Error> {
         let handler = self.clone();
         let operation_request = req.clone();
         let operation_input = input.clone();
+        let operation_profile = profile.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            handler.prepare_instance(&operation_request, &operation_input)
+            handler.prepare_instance(
+                &operation_request,
+                &operation_input,
+                operation_profile.as_ref(),
+            )
         })
         .await
         .map_err(|_| {
@@ -2575,6 +2601,7 @@ impl Ec2Handler {
                     account_id: &req.account_id,
                     region: &req.region,
                     availability_zone: &zone,
+                    profile: profile.as_ref(),
                 },
             )
             .await;
@@ -3096,7 +3123,17 @@ fn instance_xml(instance: &Instance, scope: &ScopeState) -> String {
             )
         })
         .collect::<String>();
-    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId><groupSet>{groups}</groupSet><networkInterfaceSet><item><networkInterfaceId>{}</networkInterfaceId><privateIpAddress>{}</privateIpAddress><status>in-use</status></item></networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), escape(&instance.eni_id), spec.private_ip, tags_xml(&instance.tags))
+    let profile = instance
+        .profile
+        .as_ref()
+        .map_or_else(String::new, |profile| {
+            format!(
+                "<iamInstanceProfile><arn>{}</arn><id>{}</id></iamInstanceProfile>",
+                escape(&profile.arn),
+                escape(&profile.id)
+            )
+        });
+    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId><groupSet>{groups}</groupSet>{profile}<networkInterfaceSet><item><networkInterfaceId>{}</networkInterfaceId><privateIpAddress>{}</privateIpAddress><status>in-use</status></item></networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), escape(&instance.eni_id), spec.private_ip, tags_xml(&instance.tags))
 }
 
 async fn probe_instance(runtime: &dyn InstanceRuntime, spec: &InstanceSpec) -> bool {
@@ -3272,9 +3309,10 @@ impl NativeHandler for Ec2Handler {
             Ok(input) => input,
             Err(error) => return error.into_response(&request.request_id, None),
         };
-        if let Err(error) = self.authorize_input(&request, &mut input) {
-            return error.into_response(&request.request_id, None);
-        }
+        let profile = match self.authorize_input(&request, &mut input) {
+            Ok(profile) => profile,
+            Err(error) => return error.into_response(&request.request_id, None),
+        };
         let action = input.one("Action").ok().flatten().unwrap_or("Unknown");
         if let Ok(Some(version)) = input.one("Version") {
             if version != "2016-11-15" {
@@ -3283,7 +3321,7 @@ impl NativeHandler for Ec2Handler {
             }
         }
         let result = match action {
-            "RunInstances" => self.run_instances(&request, &input).await,
+            "RunInstances" => self.run_instances(&request, &input, profile).await,
             "StartInstances" => self.start_instances(&request, &input).await,
             "DescribeInstances" => self.describe_instances(&request, &input).await,
             "DescribeRegions" => regions::describe(&input),
@@ -5802,6 +5840,7 @@ mod tests {
         pub(super) running: std::sync::atomic::AtomicBool,
         pub(super) fail_start: std::sync::atomic::AtomicBool,
         pub(super) starts: std::sync::atomic::AtomicUsize,
+        pub(super) profile: Mutex<Option<Ec2InstanceProfile>>,
         pub(super) fail_stop: std::sync::atomic::AtomicBool,
         pub(super) persistence_failure: Mutex<Option<Arc<StateDb>>>,
     }
@@ -5811,10 +5850,11 @@ mod tests {
         async fn start_instance(
             &self,
             _: &InstanceSpec,
-            _: InstanceLaunchIdentity<'_>,
+            identity: InstanceLaunchIdentity<'_>,
         ) -> Result<(), String> {
             self.starts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.profile.lock().unwrap() = identity.profile.cloned();
             if self.fail_start.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("failed".into());
             }
@@ -5862,6 +5902,7 @@ mod tests {
         });
         Arc::new(MockInstanceRuntime {
             addr,
+            profile: Mutex::new(None),
             running: std::sync::atomic::AtomicBool::new(false),
             fail_start: std::sync::atomic::AtomicBool::new(fail_start),
             starts: std::sync::atomic::AtomicUsize::new(0),

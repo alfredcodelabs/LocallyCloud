@@ -82,7 +82,7 @@ impl Ec2Handler {
                 Ec2Error::new("InvalidInstanceID.NotFound", "The instance does not exist")
             })?;
             match old.state {
-                InstanceState::Running => return Ok((old, None)),
+                InstanceState::Running => return Ok((old, None, None)),
                 InstanceState::Stopped => {}
                 _ => {
                     return Err(Ec2Error::new(
@@ -116,6 +116,7 @@ impl Ec2Handler {
                         "The instance subnet is unavailable",
                     )
                 })?;
+            let profile = handler.restore_instance_profile(&old)?;
             let mut proposed = old.clone();
             proposed.state = InstanceState::Pending;
             proposed.endpoint = None;
@@ -124,7 +125,7 @@ impl Ec2Handler {
                 &[Change::put("instance", &operation_id, &proposed)?],
             )?;
             scope.instances.insert(operation_id, proposed);
-            Ok::<_, Ec2Error>((old, Some(zone)))
+            Ok::<_, Ec2Error>((old, Some(zone), profile))
         })
         .await
         .map_err(|_| {
@@ -133,7 +134,7 @@ impl Ec2Handler {
                 "EC2 instance preparation worker unavailable",
             )
         })??;
-        let (old, zone) = previous;
+        let (old, zone, profile) = previous;
         let Some(zone) = zone else {
             return Ok(state_change(&id, old.state, old.state));
         };
@@ -145,6 +146,7 @@ impl Ec2Handler {
                         account_id: &old.owner,
                         region: &key.1,
                         availability_zone: &zone,
+                        profile: profile.as_ref(),
                     },
                 )
                 .await

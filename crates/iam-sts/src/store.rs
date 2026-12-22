@@ -3,6 +3,7 @@ use crate::error::IamStsError;
 use crate::model::{IamGroup, IamPolicy, IamRole, IamUser, InstanceProfile};
 use crate::persistence::IamPersistence;
 use crate::transaction::ResourceScope;
+use locallycloud_core::integration::authorization::{AuthorizationError, Ec2InstanceProfile};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -625,6 +626,35 @@ impl IamStore {
             .instance_profiles
             .get(&key(account, name))
             .cloned()
+    }
+
+    pub(crate) fn resolve_ec2_instance_profile(
+        &self,
+        account: &str,
+        name: &str,
+        expected_arn: Option<&str>,
+    ) -> Result<Ec2InstanceProfile, AuthorizationError> {
+        let records = self
+            .records
+            .read()
+            .map_err(|_| AuthorizationError::Internal)?;
+        let profile = records
+            .instance_profiles
+            .get(&key(account, name))
+            .filter(|profile| expected_arn.is_none_or(|arn| arn == profile.arn))
+            .ok_or(AuthorizationError::Denied)?;
+        let role_name = profile.role.as_deref().ok_or(AuthorizationError::Denied)?;
+        let role = records
+            .roles
+            .get(&key(account, role_name))
+            .ok_or(AuthorizationError::Denied)?;
+        Ok(Ec2InstanceProfile {
+            arn: profile.arn.clone(),
+            id: profile.id.clone(),
+            role_arn: role.arn.clone(),
+            role_name: role.role_name.clone(),
+            role_id: role.role_id.clone(),
+        })
     }
     pub fn remove_instance_profile(&self, account: &str, name: &str) -> Option<InstanceProfile> {
         self.records

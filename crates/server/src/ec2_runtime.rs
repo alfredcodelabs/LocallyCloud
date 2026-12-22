@@ -4,11 +4,12 @@ use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
 use locallycloud_compute::youki::YoukiRuntime;
+use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{InstanceLaunchIdentity, InstanceRuntime, InstanceSpec};
 use tokio::net::TcpStream;
 
@@ -91,13 +92,15 @@ impl Ec2RuntimeConfig {
 pub struct Ec2OciRuntime {
     runtime: Mutex<Option<Arc<YoukiRuntime>>>,
     metadata: Mutex<HashMap<String, Arc<MetadataSetup>>>,
+    registry: Weak<ServiceRegistry>,
     config: Ec2RuntimeConfig,
 }
 
 impl Ec2OciRuntime {
-    pub fn new(config: Ec2RuntimeConfig) -> Self {
+    pub fn new(config: Ec2RuntimeConfig, registry: Weak<ServiceRegistry>) -> Self {
         Self {
             config,
+            registry,
             ..Self::default()
         }
     }
@@ -154,7 +157,7 @@ impl InstanceRuntime for Ec2OciRuntime {
             memory_mb: 1024,
             vcpu_count: 2,
         };
-        let setup = Arc::new(MetadataSetup::new(spec, identity)?);
+        let setup = Arc::new(MetadataSetup::new(spec, identity, self.registry.clone())?);
         let cpu_units = task.vcpu_count * 1024;
         runtime
             .start_isolated_service_with_setup(
@@ -260,8 +263,9 @@ mod tests {
             account_id: "111122223333",
             region: "us-east-1",
             availability_zone: "us-east-1a",
+            profile: None,
         };
-        let runtime = Ec2OciRuntime::new(Ec2RuntimeConfig::default());
+        let runtime = Ec2OciRuntime::new(Ec2RuntimeConfig::default(), Weak::new());
         let error = runtime.start_instance(&spec, identity()).await.unwrap_err();
         assert!(error.contains("ec2.image_rootfs"));
         let config = Ec2RuntimeConfig {
@@ -272,7 +276,7 @@ mod tests {
             ),
             ..Default::default()
         };
-        let error = Ec2OciRuntime::new(config)
+        let error = Ec2OciRuntime::new(config, Weak::new())
             .start_instance(&spec, identity())
             .await
             .unwrap_err();

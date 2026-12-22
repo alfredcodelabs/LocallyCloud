@@ -1,18 +1,18 @@
 use super::tests::{call, id};
 use super::*;
 
-struct TestDb {
+pub(super) struct TestDb {
     root: std::path::PathBuf,
     database: Arc<StateDb>,
 }
 impl TestDb {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = std::env::temp_dir().join(format!("ec2-state-{}", Uuid::new_v4()));
         StateDb::private_dir(&root).unwrap();
         let database = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
         Self { root, database }
     }
-    fn handler(&self, key: u8) -> Result<Ec2Handler, Ec2StateError> {
+    pub(super) fn handler(&self, key: u8) -> Result<Ec2Handler, Ec2StateError> {
         let persistence = Arc::new(Persistence::new(
             self.database.clone(),
             StateCipher::with_key(&[key; 32]),
@@ -432,7 +432,7 @@ async fn interrupted_instance_restores_stopped_without_runtime_or_endpoint() {
     let form=format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken=interrupted",subnets[0],groups[1]);
     let request = super::tests::request("111", "us-east-1", &form);
     let input = Input::parse(&request).unwrap();
-    let spec = match handler.prepare_instance(&request, &input).unwrap() {
+    let spec = match handler.prepare_instance(&request, &input, None).unwrap() {
         PreparedInstance::Launch(spec) => spec,
         PreparedInstance::Replay(_) => panic!("fresh request"),
     };
@@ -534,7 +534,7 @@ async fn stopped_fixture(runtime: Arc<dyn InstanceRuntime>) -> (TestDb, Ec2Handl
     let form=format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}",subnets[0],groups[1]);
     let request = super::tests::request("111", "us-east-1", &form);
     let spec = match handler
-        .prepare_instance(&request, &Input::parse(&request).unwrap())
+        .prepare_instance(&request, &Input::parse(&request).unwrap(), None)
         .unwrap()
     {
         PreparedInstance::Launch(spec) => spec,

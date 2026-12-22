@@ -22,6 +22,8 @@ pub(crate) struct SessionAttributes {
     pub(crate) tags: BTreeMap<String, String>,
     pub(crate) transitive_keys: BTreeSet<String>,
     pub(crate) source_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ec2_role_id: Option<String>,
 }
 
 pub(crate) struct AssumeRoleAttributes {
@@ -63,6 +65,7 @@ impl AssumeRoleAttributes {
                 .map(|key| key.to_lowercase())
                 .collect(),
             source_identity,
+            ec2_role_id: None,
         };
         if let Some(inherited) = inherited {
             for (key, value) in &inherited.tags {

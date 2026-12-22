@@ -3,16 +3,22 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::Router;
-use http::{HeaderMap, StatusCode, Version};
+use http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use locallycloud_compute::runtime::RuntimeError;
 use locallycloud_compute::youki::{IsolatedGuestSetup, YoukiRuntime};
+use locallycloud_core::integration::authorization::{
+    AuthorizationError, AuthorizationEvaluator, Ec2InstanceProfile,
+    ServiceRoleAuthorizationRequest, ServiceRoleCredentials,
+};
+use locallycloud_core::integration::RequestIdentity;
+use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 use locallycloud_ec2::{InstanceLaunchIdentity, InstanceSpec};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::task::JoinHandle;
@@ -28,10 +34,77 @@ const TOKEN_HEADER: &str = "x-aws-ec2-metadata-token";
 const MAX_TOKEN_TTL_SECS: u64 = 21_600;
 const MAX_ACTIVE_SESSIONS: usize = 64;
 const MAX_METADATA_CONNECTIONS: usize = 8;
+const CREDENTIAL_REFRESH_WINDOW: time::Duration = time::Duration::minutes(5);
+const EC2_PRINCIPAL: &str = "ec2.amazonaws.com";
+
+struct CachedCredentials {
+    credentials: ServiceRoleCredentials,
+    issued_at: String,
+    expires: OffsetDateTime,
+}
+
+struct ProfileMetadata {
+    binding: Ec2InstanceProfile,
+    account: String,
+    region: String,
+    instance_id: String,
+    attached_at: String,
+    registry: Weak<ServiceRegistry>,
+    credentials: tokio::sync::Mutex<Option<CachedCredentials>>,
+}
+
+impl ProfileMetadata {
+    fn evaluator(&self) -> Result<Arc<dyn AuthorizationEvaluator>, StatusCode> {
+        self.registry
+            .upgrade()
+            .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")))
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    fn verify_binding(&self, evaluator: &dyn AuthorizationEvaluator) -> Result<(), StatusCode> {
+        let profile = evaluator
+            .resolve_ec2_instance_profile(&self.account, &self.binding.arn)
+            .map_err(|error| match error {
+                AuthorizationError::Unavailable | AuthorizationError::Internal => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+                _ => StatusCode::NOT_FOUND,
+            })?;
+        if profile != self.binding {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        Ok(())
+    }
+
+    fn verify_trust(
+        &self,
+        evaluator: &dyn AuthorizationEvaluator,
+    ) -> Result<(), AuthorizationError> {
+        evaluator.authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+            caller: RequestIdentity {
+                account_id: self.account.clone(),
+                access_key_id: None,
+                arn: None,
+            },
+            delegated_caller: None,
+            caller_context: Default::default(),
+            role_arn: self.binding.role_arn.clone(),
+            service_principal: EC2_PRINCIPAL.into(),
+            source_arn: Some(format!(
+                "arn:aws:ec2:{}:{}:instance/{}",
+                self.region, self.account, self.instance_id
+            )),
+            execution_region: Some(self.region.clone()),
+            action: "sts:AssumeRole".into(),
+            resource: self.binding.role_arn.clone(),
+        })
+    }
+}
 
 struct Metadata {
     document: String,
     sessions: Mutex<HashMap<Uuid, Instant>>,
+    profile: Option<Arc<ProfileMetadata>>,
 }
 
 impl Metadata {
@@ -39,6 +112,16 @@ impl Metadata {
         Router::new()
             .route("/latest/api/token", put(issue_token))
             .route("/latest/dynamic/instance-identity/document", get(document))
+            .route("/latest/meta-data/iam/info", get(profile_info))
+            .route("/latest/meta-data/iam/security-credentials", get(role_name))
+            .route(
+                "/latest/meta-data/iam/security-credentials/",
+                get(role_name),
+            )
+            .route(
+                "/latest/meta-data/iam/security-credentials/{role}",
+                get(role_credentials),
+            )
             .with_state(self)
     }
 }
@@ -74,11 +157,11 @@ async fn issue_token(
     Ok(([(TOKEN_TTL_HEADER, ttl.to_string())], token.to_string()).into_response())
 }
 
-async fn document(
-    State(metadata): State<Arc<Metadata>>,
+fn validate_token(
+    metadata: &Metadata,
     version: Version,
-    headers: HeaderMap,
-) -> Result<Response, StatusCode> {
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
     if !matches!(version, Version::HTTP_10 | Version::HTTP_11) {
         return Err(StatusCode::HTTP_VERSION_NOT_SUPPORTED);
     }
@@ -96,7 +179,149 @@ async fn document(
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    Ok(())
+}
+
+async fn document(
+    State(metadata): State<Arc<Metadata>>,
+    version: Version,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    validate_token(&metadata, version, &headers)?;
     Ok(metadata.document.clone().into_response())
+}
+
+fn profile_from_request<'a>(
+    metadata: &'a Metadata,
+    version: Version,
+    headers: &HeaderMap,
+    method: Method,
+    uri: &Uri,
+) -> Result<&'a Arc<ProfileMetadata>, StatusCode> {
+    validate_token(metadata, version, headers)?;
+    if method != Method::GET || uri.query().is_some() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    metadata.profile.as_ref().ok_or(StatusCode::NOT_FOUND)
+}
+
+fn iam_metadata_response(value: String) -> Response {
+    let mut response = value.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn profile_info(
+    State(metadata): State<Arc<Metadata>>,
+    version: Version,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Result<Response, StatusCode> {
+    let profile = profile_from_request(&metadata, version, &headers, method, &uri)?;
+    profile.verify_binding(profile.evaluator()?.as_ref())?;
+    Ok(iam_metadata_response(
+        serde_json::json!({
+            "Code": "Success",
+            "LastUpdated": profile.attached_at,
+            "InstanceProfileArn": profile.binding.arn,
+            "InstanceProfileId": profile.binding.id,
+        })
+        .to_string(),
+    ))
+}
+
+async fn role_name(
+    State(metadata): State<Arc<Metadata>>,
+    version: Version,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Result<Response, StatusCode> {
+    let profile = profile_from_request(&metadata, version, &headers, method, &uri)?;
+    profile.verify_binding(profile.evaluator()?.as_ref())?;
+    Ok(iam_metadata_response(profile.binding.role_name.clone()))
+}
+
+async fn role_credentials(
+    State(metadata): State<Arc<Metadata>>,
+    Path(role): Path<String>,
+    version: Version,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Result<Response, StatusCode> {
+    let profile = profile_from_request(&metadata, version, &headers, method, &uri)?;
+    if role != profile.binding.role_name {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let mut cached = profile.credentials.lock().await;
+    let evaluator = profile.evaluator()?;
+    profile.verify_binding(evaluator.as_ref())?;
+    if let Err(error) = profile.verify_trust(evaluator.as_ref()) {
+        return role_error(error);
+    }
+    let now = OffsetDateTime::now_utc();
+    if cached
+        .as_ref()
+        .is_none_or(|entry| entry.expires - now <= CREDENTIAL_REFRESH_WINDOW)
+    {
+        let worker_profile = profile.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            evaluator.issue_ec2_instance_profile_credentials(
+                &worker_profile.account,
+                &worker_profile.region,
+                &worker_profile.instance_id,
+                &worker_profile.binding,
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let credentials = match result {
+            Ok(credentials) => credentials,
+            Err(error) => return role_error(error),
+        };
+        let expires = OffsetDateTime::parse(&credentials.expiration, &Rfc3339)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if expires <= now {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        *cached = Some(CachedCredentials {
+            credentials,
+            issued_at: now
+                .format(&Rfc3339)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            expires,
+        });
+    }
+    let entry = cached.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(iam_metadata_response(
+        serde_json::json!({
+            "Code": "Success",
+            "LastUpdated": entry.issued_at,
+            "Type": "AWS-HMAC",
+            "AccessKeyId": entry.credentials.access_key_id,
+            "SecretAccessKey": entry.credentials.secret_access_key,
+            "Token": entry.credentials.session_token,
+            "Expiration": entry.credentials.expiration,
+        })
+        .to_string(),
+    ))
+}
+
+fn role_error(error: AuthorizationError) -> Result<Response, StatusCode> {
+    match error {
+        AuthorizationError::Denied => Ok(iam_metadata_response(
+            serde_json::json!({
+                "Code": "AssumeRoleUnauthorizedAccess",
+                "Message": "EC2 cannot assume the role associated with this instance profile."
+            })
+            .to_string(),
+        )),
+        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
 }
 
 pub(super) struct MetadataSetup {
@@ -109,6 +334,7 @@ impl MetadataSetup {
     pub(super) fn new(
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
+        registry: Weak<ServiceRegistry>,
     ) -> Result<Self, String> {
         let pending_time = OffsetDateTime::now_utc()
             .format(&Rfc3339)
@@ -130,10 +356,22 @@ impl MetadataSetup {
             "version": "2017-09-30"
         })
         .to_string();
+        let profile = identity.profile.map(|binding| {
+            Arc::new(ProfileMetadata {
+                binding: binding.clone(),
+                account: identity.account_id.to_owned(),
+                region: identity.region.to_owned(),
+                instance_id: spec.instance_id.clone(),
+                attached_at: pending_time,
+                registry,
+                credentials: tokio::sync::Mutex::new(None),
+            })
+        });
         Ok(Self {
             metadata: Arc::new(Metadata {
                 document,
                 sessions: Mutex::new(HashMap::new()),
+                profile,
             }),
             closed: Arc::new(AtomicBool::new(false)),
             server: Mutex::new(None),
@@ -176,8 +414,11 @@ impl Drop for MetadataSetup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::Method;
-    use std::net::Ipv4Addr;
+    use axum::body::Body;
+    use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+    use locallycloud_core::integration::authorization::AuthorizationRequest;
+    use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -197,12 +438,15 @@ mod tests {
         response
     }
 
-    async fn isolated_server() -> (std::net::SocketAddr, Arc<Metadata>, JoinHandle<()>) {
+    async fn isolated_server(
+        profile: Option<Arc<ProfileMetadata>>,
+    ) -> (std::net::SocketAddr, Arc<Metadata>, JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let metadata = Arc::new(Metadata {
             document: r#"{"accountId":"111122223333","region":"us-east-1"}"#.into(),
             sessions: Mutex::new(HashMap::new()),
+            profile,
         });
         let router = metadata.clone().router();
         let worker = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -212,8 +456,8 @@ mod tests {
     #[tokio::test]
     async fn imdsv2_token_is_required_instance_scoped_and_expires() {
         // https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html
-        let (first, metadata, first_worker) = isolated_server().await;
-        let (other, _, other_worker) = isolated_server().await;
+        let (first, metadata, first_worker) = isolated_server(None).await;
+        let (other, _, other_worker) = isolated_server(None).await;
         let document_path = "/latest/dynamic/instance-identity/document";
         let token_path = "/latest/api/token";
         let ttl = "X-aws-ec2-metadata-token-ttl-seconds: 21600\r\n";
@@ -251,5 +495,122 @@ mod tests {
             .starts_with("HTTP/1.1 401"));
         first_worker.abort();
         other_worker.abort();
+    }
+
+    struct Issuer {
+        profile: Mutex<Ec2InstanceProfile>,
+        issued: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl NativeHandler for Issuer {
+        async fn handle(&self, _: ServiceRequest) -> Response {
+            Response::new(Body::empty())
+        }
+    }
+
+    impl AuthorizationEvaluator for Issuer {
+        fn authorize(&self, _: AuthorizationRequest) -> Result<(), AuthorizationError> {
+            Err(AuthorizationError::Denied)
+        }
+
+        fn authorize_service_role_trust(
+            &self,
+            _: ServiceRoleAuthorizationRequest,
+        ) -> Result<(), AuthorizationError> {
+            Ok(())
+        }
+
+        fn resolve_ec2_instance_profile(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Ec2InstanceProfile, AuthorizationError> {
+            Ok(self.profile.lock().unwrap().clone())
+        }
+
+        fn issue_ec2_instance_profile_credentials(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Ec2InstanceProfile,
+        ) -> Result<ServiceRoleCredentials, AuthorizationError> {
+            self.issued.fetch_add(1, Ordering::Relaxed);
+            Ok(ServiceRoleCredentials {
+                access_key_id: "fixture-key".into(),
+                secret_access_key: "fixture-secret".into(),
+                session_token: "fixture-session".into(),
+                expiration: (OffsetDateTime::now_utc() + time::Duration::hours(1))
+                    .format(&Rfc3339)
+                    .unwrap(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn imdsv2_profile_reuses_credentials_and_rejects_a_replaced_role() {
+        let binding = Ec2InstanceProfile {
+            arn: "arn:aws:iam::111122223333:instance-profile/demo".into(),
+            id: "profile-id".into(),
+            role_arn: "arn:aws:iam::111122223333:role/demo-role".into(),
+            role_name: "demo-role".into(),
+            role_id: "original-role-id".into(),
+        };
+        let issuer = Arc::new(Issuer {
+            profile: Mutex::new(binding.clone()),
+            issued: AtomicUsize::new(0),
+        });
+        let registry = Arc::new(ServiceRegistry::new());
+        registry.register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            issuer.clone(),
+            issuer.clone(),
+        );
+        let profile = Arc::new(ProfileMetadata {
+            binding,
+            account: "111122223333".into(),
+            region: "us-east-1".into(),
+            instance_id: "i-0123456789abcdef0".into(),
+            attached_at: "2026-12-22T00:00:00Z".into(),
+            registry: Arc::downgrade(&registry),
+            credentials: tokio::sync::Mutex::new(None),
+        });
+        let (addr, _, worker) = isolated_server(Some(profile.clone())).await;
+        let issued = request(
+            addr,
+            Method::PUT,
+            "/latest/api/token",
+            "X-aws-ec2-metadata-token-ttl-seconds: 60\r\n",
+        )
+        .await;
+        let token = issued.split_once("\r\n\r\n").unwrap().1;
+        let auth = format!("X-aws-ec2-metadata-token: {token}\r\n");
+        let role = "/latest/meta-data/iam/security-credentials/demo-role";
+
+        let (one, two) = tokio::join!(
+            request(addr, Method::GET, role, &auth),
+            request(addr, Method::GET, role, &auth),
+        );
+        for result in [one, two] {
+            assert!(result.starts_with("HTTP/1.1 200"));
+            assert!(result.contains("cache-control: no-store"));
+            assert!(result.contains("fixture-session"));
+        }
+        assert_eq!(issuer.issued.load(Ordering::Relaxed), 1);
+
+        profile.credentials.lock().await.as_mut().unwrap().expires = OffsetDateTime::now_utc();
+        assert!(request(addr, Method::GET, role, &auth)
+            .await
+            .starts_with("HTTP/1.1 200"));
+        assert_eq!(issuer.issued.load(Ordering::Relaxed), 2);
+
+        issuer.profile.lock().unwrap().role_id = "replacement-role-id".into();
+        let result = request(addr, Method::GET, role, &auth).await;
+        assert!(result.starts_with("HTTP/1.1 404"));
+        assert!(!result.contains("fixture-session"));
+        assert_eq!(issuer.issued.load(Ordering::Relaxed), 2);
+        worker.abort();
     }
 }

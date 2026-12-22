@@ -55,6 +55,8 @@ impl Input {
             "MaxCount",
             "SubnetId",
             "ClientToken",
+            instance_profile::PROFILE_ARN,
+            instance_profile::PROFILE_NAME,
         ];
         allowed.extend(self.fields.keys().filter_map(|key| {
             (indexed_key(key, "SecurityGroupId").is_some()

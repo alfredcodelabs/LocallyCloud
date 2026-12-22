@@ -1,7 +1,9 @@
 //! EC2 operator IAM boundary. Owned topology helpers do not impersonate API callers.
 use super::*;
 use axum::http;
-use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::authorization::{
+    AuthorizationRequest, ServiceRoleAuthorizationRequest,
+};
 use locallycloud_core::integration::identity::trusted_role;
 use locallycloud_core::integration::RequestIdentity;
 
@@ -17,7 +19,7 @@ impl Ec2Handler {
         &self,
         request: &ServiceRequest,
         input: &mut Input,
-    ) -> Result<(), Ec2Error> {
+    ) -> Result<Option<Ec2InstanceProfile>, Ec2Error> {
         let action = input
             .one("Action")?
             .ok_or_else(|| Ec2Error::new("MissingAction", "Missing Action"))?
@@ -42,14 +44,26 @@ impl Ec2Handler {
         if action == "RunInstances" {
             input.planned_ids.insert("eni".into(), resource_id("eni"));
         }
+        let selector = if action == "RunInstances" {
+            input.instance_profile_selector()?
+        } else {
+            None
+        };
+        let no_evaluator = || {
+            if selector.is_some() {
+                Err(instance_profile::profile_unavailable())
+            } else {
+                Ok(None)
+            }
+        };
         let Some(registry) = &self.registry else {
-            return Ok(());
+            return no_evaluator();
         };
         let registry = registry
             .upgrade()
             .ok_or_else(|| Ec2Error::new("InternalError", "EC2 authorization unavailable"))?;
         let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
-            return Ok(());
+            return no_evaluator();
         };
         let delegated = trusted_role(request);
         let caller = RequestIdentity {
@@ -74,6 +88,10 @@ impl Ec2Handler {
                 return Err(denied());
             }
         }
+        let profile = selector
+            .map(|selector| evaluator.resolve_ec2_instance_profile(&request.account_id, selector))
+            .transpose()
+            .map_err(instance_profile::profile_lookup_error)?;
         let action = input.required("Action")?;
         let arn = |kind: &str, id: &str| {
             let owner = ResourceKind::from_arn_kind(kind)
@@ -351,6 +369,21 @@ impl Ec2Handler {
                             resource_context.insert("ec2:VpcID".into(), vec![id.into()]);
                             resource_context.insert("ec2:Tenancy".into(), vec!["default".into()]);
                         }
+                        (_, "instance") => {
+                            let profile_arn = if action == "RunInstances" {
+                                profile.as_ref().map(|profile| &profile.arn)
+                            } else {
+                                scope
+                                    .and_then(|scope| scope.instances.get(id))
+                                    .filter(|instance| instance.owner == request.account_id)
+                                    .and_then(|instance| instance.profile.as_ref())
+                                    .map(|profile| &profile.arn)
+                            };
+                            if let Some(arn) = profile_arn {
+                                resource_context
+                                    .insert("ec2:InstanceProfile".into(), vec![arn.clone()]);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -426,7 +459,26 @@ impl Ec2Handler {
                 })
                 .map_err(|_| denied())?;
         }
-        Ok(())
+        if let Some(profile) = &profile {
+            let instance = arn("instance", &input.resource_id("i"));
+            evaluator
+                .authorize_service_role_assignment(ServiceRoleAuthorizationRequest {
+                    execution_region: Some(request.region.clone()),
+                    delegated_caller: delegated,
+                    caller_context:
+                        locallycloud_core::integration::request_context::verified_request_context(
+                            request,
+                        ),
+                    source_arn: Some(instance.clone()),
+                    caller,
+                    role_arn: profile.role_arn.clone(),
+                    service_principal: instance_profile::SERVICE_PRINCIPAL.into(),
+                    action: "ec2:RunInstances".into(),
+                    resource: instance,
+                })
+                .map_err(|_| denied())?;
+        }
+        Ok(profile)
     }
 }
 
@@ -443,10 +495,39 @@ mod tests {
         allowed: Mutex<Vec<(String, String)>>,
         require_role: AtomicBool,
         calls: Mutex<Vec<AuthorizationRequest>>,
+        profile: Mutex<Option<Ec2InstanceProfile>>,
+        pass_role: AtomicBool,
+        assignments: Mutex<Vec<ServiceRoleAuthorizationRequest>>,
     }
     impl AuthorizationEvaluator for Policy {
         fn strict_sigv4_required(&self) -> bool {
             true
+        }
+        fn resolve_ec2_instance_profile(
+            &self,
+            account: &str,
+            selector: &str,
+        ) -> Result<Ec2InstanceProfile, AuthorizationError> {
+            self.profile
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|profile| {
+                    account == "111" && (selector == "web" || selector == profile.arn)
+                })
+                .cloned()
+                .ok_or(AuthorizationError::InvalidRequest)
+        }
+        fn authorize_service_role_assignment(
+            &self,
+            request: ServiceRoleAuthorizationRequest,
+        ) -> Result<(), AuthorizationError> {
+            self.assignments.lock().unwrap().push(request);
+            if self.pass_role.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(AuthorizationError::Denied)
+            }
         }
         fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError> {
             let role_ok = !self.require_role.load(Ordering::SeqCst)
@@ -494,6 +575,9 @@ mod tests {
             allowed: Mutex::new(Vec::new()),
             require_role: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
+            profile: Mutex::new(None),
+            pass_role: AtomicBool::new(false),
+            assignments: Mutex::new(Vec::new()),
         });
         registry.register_native_with_authorization_evaluator(
             ServiceName::new("iam"),
@@ -653,6 +737,80 @@ mod tests {
         assert_eq!(response(&handler, delegated).await.0, 403);
     }
     #[tokio::test]
+    async fn instance_profile_requires_pass_role_without_effects_and_retains_immutable_binding() {
+        let registry = Arc::new(ServiceRegistry::new());
+        let runtime = crate::tests::mock_runtime(false).await;
+        let database = crate::durability_tests::TestDb::new();
+        let mut handler = database.handler(7).unwrap();
+        handler.runtime = Some(runtime.clone());
+        let (_, subnet, group) = crate::tests::instance_network(&handler).await;
+        handler.registry = Some(Arc::downgrade(&registry));
+        let handler = Arc::new(handler);
+        let policy = policy(&registry, handler.clone());
+        policy.allowed.lock().unwrap().extend(
+            ["RunInstances", "DescribeInstances", "StartInstances"]
+                .map(|action| (format!("ec2:{action}"), "*".into())),
+        );
+        let profile = Ec2InstanceProfile {
+            arn: "arn:aws:iam::111:instance-profile/team/web".into(),
+            id: "AIPAORIGINAL".into(),
+            role_arn: "arn:aws:iam::111:role/team/web".into(),
+            role_name: "web".into(),
+            role_id: "AROAORIGINAL".into(),
+        };
+        *policy.profile.lock().unwrap() = Some(profile.clone());
+        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={group}");
+        let by_name = format!("{launch}&IamInstanceProfile.Name=web");
+        let invalid = format!("{by_name}&IamInstanceProfile.Arn={}", profile.arn);
+        assert_eq!(response(&handler, request(&invalid)).await.0, 400);
+        assert_eq!(response(&handler, request(&by_name)).await.0, 403);
+        assert_eq!(runtime.starts.load(Ordering::SeqCst), 0);
+        {
+            let scopes = handler.scopes.lock().unwrap();
+            assert!(scopes
+                .values()
+                .all(|scope| scope.instances.is_empty() && scope.network_interfaces.is_empty()));
+        }
+
+        policy.pass_role.store(true, Ordering::SeqCst);
+        let by_arn = format!("{launch}&IamInstanceProfile.Arn={}", profile.arn);
+        let (status, body) = response(&handler, request(&by_arn)).await;
+        assert_eq!(status, 200, "{body}");
+        let instance = crate::tests::id(&body, "instanceId");
+        let context = policy.assignments.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            context.source_arn,
+            Some(format!("arn:aws:ec2:us-east-1:111:instance/{instance}"))
+        );
+        assert_eq!(context.role_arn, profile.role_arn);
+        assert_eq!(context.service_principal, "ec2.amazonaws.com");
+        assert_eq!(*runtime.profile.lock().unwrap(), Some(profile.clone()));
+        handler.shutdown().await;
+
+        let mut restored = database.handler(7).unwrap();
+        restored.registry = Some(Arc::downgrade(&registry));
+        restored.runtime = Some(runtime.clone());
+        let (status, body) = response(&restored, request("Action=DescribeInstances")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(&format!(
+            "<iamInstanceProfile><arn>{}</arn><id>{}</id></iamInstanceProfile>",
+            profile.arn, profile.id
+        )));
+        let start = format!("Action=StartInstances&InstanceId.1={instance}");
+        let mut replaced = profile.clone();
+        replaced.role_id = "AROARECREATED".into();
+        *policy.profile.lock().unwrap() = Some(replaced);
+        assert_eq!(response(&restored, request(&start)).await.0, 400);
+        assert_eq!(runtime.starts.load(Ordering::SeqCst), 1);
+        policy.pass_role.store(false, Ordering::SeqCst);
+        *policy.profile.lock().unwrap() = Some(profile.clone());
+        assert_eq!(response(&restored, request(&start)).await.0, 200);
+        assert_eq!(runtime.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(*runtime.profile.lock().unwrap(), Some(profile));
+        restored.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn start_instances_requires_exact_instance_authority_before_runtime_launch() {
         let registry = Arc::new(ServiceRegistry::new());
         let runtime = crate::tests::mock_runtime(false).await;
@@ -661,7 +819,7 @@ mod tests {
         let form=format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={group}");
         let req = crate::tests::request("111", "us-east-1", &form);
         let spec = match handler
-            .prepare_instance(&req, &Input::parse(&req).unwrap())
+            .prepare_instance(&req, &Input::parse(&req).unwrap(), None)
             .unwrap()
         {
             PreparedInstance::Launch(spec) => spec,

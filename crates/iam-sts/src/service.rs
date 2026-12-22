@@ -21,9 +21,9 @@ use axum::response::Response;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::{
     AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, Denial, DenialReason,
-    Refusal, ResourcePolicyDecision, ResourcePolicyError, ResourcePolicyEvaluationRequest,
-    S3PutPresignRequest, ServiceRoleAuthorizationRequest, ServiceRoleCredentials,
-    SigningCredentials,
+    Ec2InstanceProfile, Refusal, ResourcePolicyDecision, ResourcePolicyError,
+    ResourcePolicyEvaluationRequest, S3PutPresignRequest, ServiceRoleAuthorizationRequest,
+    ServiceRoleCredentials, SigningCredentials,
 };
 use locallycloud_core::integration::{amplifygen3, arn::AWS_ACCOUNT_ID_DIGITS};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
@@ -78,7 +78,21 @@ fn pass_role_context(request: &ServiceRoleAuthorizationRequest) -> BTreeMap<Stri
         "iam:passedtoservice".into(),
         vec![request.service_principal.clone()],
     );
+    if request.service_principal == "ec2.amazonaws.com" {
+        if let Some(source) = &request.source_arn {
+            context.insert("iam:associatedresourcearn".into(), vec![source.clone()]);
+        }
+    }
     context
+}
+
+fn ec2_instance_id_valid(id: &str) -> bool {
+    id.strip_prefix("i-").is_some_and(|hex| {
+        matches!(hex.len(), 8 | 17)
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 fn execution_role_context(
@@ -169,10 +183,19 @@ impl IamStsState {
             .get_role(account, role_name)
             .filter(|role| role.arn == request.role_arn)
             .ok_or(AuthorizationError::Denied)?;
+        Self::validate_service_role_trust_for(request, &role)
+    }
+
+    fn validate_service_role_trust_for(
+        request: &ServiceRoleAuthorizationRequest,
+        role: &crate::model::IamRole,
+    ) -> Result<(), AuthorizationError> {
+        let account = &request.caller.account_id;
         let mut context = BTreeMap::new();
         if let Some(source) = &request.source_arn {
             let parts: Vec<_> = source.splitn(6, ':').collect();
             let (expected_service, resource_prefix) = match request.service_principal.as_str() {
+                "ec2.amazonaws.com" => ("ec2", "instance/"),
                 "states.amazonaws.com" => ("states", "stateMachine:"),
                 "email.cognito-idp.amazonaws.com" => ("cognito-idp", "userpool/"),
                 "events.amazonaws.com" => ("events", "rule/"),
@@ -218,6 +241,9 @@ impl IamStsState {
                         })))
                 || !parts[5].starts_with(resource_prefix)
                 || parts[5].len() == resource_prefix.len()
+                || (expected_service == "ec2"
+                    && (!parts[3].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                        || !parts[5].strip_prefix("instance/").is_some_and(ec2_instance_id_valid)))
                 || (expected_service == amplifygen3::SERVICE
                     && !amplifygen3::is_environment_resource(parts[5]))
                 || (expected_service == "execute-api"
@@ -225,8 +251,10 @@ impl IamStsState {
             {
                 return Err(AuthorizationError::InvalidRequest);
             }
-            context.insert("aws:sourcearn".into(), vec![source.clone()]);
-            context.insert("aws:sourceaccount".into(), vec![account.clone()]);
+            if expected_service != "ec2" {
+                context.insert("aws:sourcearn".into(), vec![source.clone()]);
+                context.insert("aws:sourceaccount".into(), vec![account.clone()]);
+            }
         }
         crate::enforcement::apply_time_attributes(&mut context);
         if !service_trust_allows(
@@ -504,6 +532,13 @@ impl IamStsState {
 
         if let Some(session) = self.sessions.resolve(access_key) {
             session.root_provenance(account, &self.store).ok()?;
+            if let Some(role_id) = &session.attributes.ec2_role_id {
+                let arn = session.role_arn.as_deref()?;
+                let name = arn.rsplit('/').next()?;
+                self.store
+                    .get_role(account, name)
+                    .filter(|role| role.arn == arn && role.role_id == *role_id)?;
+            }
             return (session.account == account).then_some(SigningCredentials {
                 secret_access_key: session.secret_access_key,
                 session_token: Some(session.session_token),
@@ -988,6 +1023,105 @@ impl AuthorizationEvaluator for IamStsState {
                 identity_reason.unwrap_or(DenialReason::NoIdentityAllow),
             ))
         }
+    }
+
+    fn resolve_ec2_instance_profile(
+        &self,
+        account: &str,
+        name_or_arn: &str,
+    ) -> Result<Ec2InstanceProfile, AuthorizationError> {
+        use locallycloud_core::integration::arn::Arn;
+        let arn = name_or_arn
+            .starts_with("arn:")
+            .then(|| Arn::parse(name_or_arn))
+            .transpose()
+            .map_err(|_| AuthorizationError::InvalidRequest)?;
+        let name = match &arn {
+            Some(arn) => {
+                if arn.partition != "aws" || arn.service != "iam" || !arn.region.is_empty() {
+                    return Err(AuthorizationError::InvalidRequest);
+                }
+                if arn.account_id != account || !arn.has_valid_account() {
+                    return Err(AuthorizationError::Denied);
+                }
+                arn.resource
+                    .strip_prefix("instance-profile/")
+                    .ok_or(AuthorizationError::InvalidRequest)?
+                    .rsplit('/')
+                    .next()
+                    .ok_or(AuthorizationError::InvalidRequest)?
+            }
+            None => name_or_arn,
+        };
+        if name.is_empty() || name.contains('/') {
+            return Err(AuthorizationError::InvalidRequest);
+        }
+        self.store
+            .resolve_ec2_instance_profile(account, name, arn.as_ref().map(|_| name_or_arn))
+    }
+
+    fn issue_ec2_instance_profile_credentials(
+        &self,
+        account: &str,
+        region: &str,
+        instance_id: &str,
+        profile: &Ec2InstanceProfile,
+    ) -> Result<ServiceRoleCredentials, AuthorizationError> {
+        let profile_name = profile
+            .arn
+            .rsplit('/')
+            .next()
+            .ok_or(AuthorizationError::InvalidRequest)?;
+        let account = account.to_owned();
+        let records = self
+            .store
+            .records
+            .read()
+            .map_err(|_| AuthorizationError::Internal)?;
+        let attached_role = records
+            .instance_profiles
+            .get(&(account.clone(), profile_name.into()))
+            .filter(|record| record.arn == profile.arn && record.id == profile.id)
+            .and_then(|record| record.role.as_ref())
+            .filter(|role| *role == &profile.role_name)
+            .ok_or(AuthorizationError::Denied)?;
+        let role = records
+            .roles
+            .get(&(account.clone(), attached_role.clone()))
+            .filter(|role| role.arn == profile.role_arn && role.role_id == profile.role_id)
+            .ok_or(AuthorizationError::Denied)?;
+        let instance_arn = format!("arn:aws:ec2:{region}:{account}:instance/{instance_id}");
+        Self::validate_service_role_trust_for(
+            &ServiceRoleAuthorizationRequest {
+                execution_region: None,
+                delegated_caller: None,
+                caller_context: Default::default(),
+                source_arn: Some(instance_arn),
+                caller: RequestIdentity {
+                    account_id: account.clone(),
+                    access_key_id: None,
+                    arn: None,
+                },
+                role_arn: profile.role_arn.clone(),
+                service_principal: "ec2.amazonaws.com".into(),
+                action: "sts:AssumeRole".into(),
+                resource: profile.role_arn.clone(),
+            },
+            role,
+        )?;
+        let attrs = crate::session_attributes::SessionAttributes {
+            ec2_role_id: Some(role.role_id.clone()),
+            ..Default::default()
+        };
+        let creds =
+            sts::issue_service_role_session(&self.sessions, &account, role, instance_id, attrs)
+                .map_err(|_| AuthorizationError::Unavailable)?;
+        Ok(ServiceRoleCredentials {
+            access_key_id: creds.access_key_id,
+            secret_access_key: creds.secret_access_key,
+            session_token: creds.session_token,
+            expiration: creds.expiration,
+        })
     }
 
     fn issue_service_role_credentials(
@@ -3155,6 +3289,94 @@ mod tests {
             }),
             Err(AuthorizationError::Denied)
         );
+    }
+
+    #[test]
+    fn ec2_instance_profile_credentials_bind_the_scoped_profile_and_role_ids() {
+        // https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_switch-role-ec2_instance-profiles.html
+        let account = "111122223333";
+        let region = "us-east-1";
+        let instance_id = "i-0123456789abcdef0";
+        let store = Arc::new(IamStore::new());
+        let state = IamStsState::new(store.clone(), Arc::new(SessionStore::new()));
+        let create_profile = QueryRequest::parse(b"InstanceProfileName=daemon&Path=/compute/");
+        iam::create_instance_profile(&store, account, &create_profile).unwrap();
+        assert_eq!(
+            state.resolve_ec2_instance_profile(account, "daemon"),
+            Err(AuthorizationError::Denied)
+        );
+        let trust = crate::model::urlencode_doc(
+            r#"{"Statement":{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}}"#,
+        );
+        let create_role = QueryRequest::parse(
+            format!("RoleName=worker&Path=/roles/&AssumeRolePolicyDocument={trust}").as_bytes(),
+        );
+        iam::create_role(&store, account, &create_role).unwrap();
+        let associate = QueryRequest::parse(b"InstanceProfileName=daemon&RoleName=worker");
+        iam::add_role_to_instance_profile(&store, account, &associate).unwrap();
+
+        let arn = format!("arn:aws:iam::{account}:instance-profile/compute/daemon");
+        let profile = state.resolve_ec2_instance_profile(account, &arn).unwrap();
+        assert_eq!(profile.arn, arn);
+        assert_eq!(
+            profile.role_arn,
+            format!("arn:aws:iam::{account}:role/roles/worker")
+        );
+        assert_eq!(profile.role_name, "worker");
+        assert_eq!(
+            state
+                .resolve_ec2_instance_profile(account, "daemon")
+                .unwrap(),
+            profile
+        );
+        for (owner, identifier) in [
+            ("444455556666", arn),
+            (
+                account,
+                format!("arn:aws:iam::{account}:instance-profile/wrong/daemon"),
+            ),
+        ] {
+            assert_eq!(
+                state.resolve_ec2_instance_profile(owner, &identifier),
+                Err(AuthorizationError::Denied)
+            );
+        }
+        let credentials = state
+            .issue_ec2_instance_profile_credentials(account, region, instance_id, &profile)
+            .unwrap();
+        let session = state.sessions.resolve(&credentials.access_key_id).unwrap();
+        assert_eq!(
+            session.arn,
+            format!("arn:aws:sts::{account}:assumed-role/worker/{instance_id}")
+        );
+        assert!(state
+            .signing_credentials(account, &credentials.access_key_id)
+            .is_some());
+
+        store.remove_instance_profile(account, "daemon").unwrap();
+        iam::create_instance_profile(&store, account, &create_profile).unwrap();
+        iam::add_role_to_instance_profile(&store, account, &associate).unwrap();
+        assert!(matches!(
+            state.issue_ec2_instance_profile_credentials(account, region, instance_id, &profile),
+            Err(AuthorizationError::Denied)
+        ));
+        let replacement = state
+            .resolve_ec2_instance_profile(account, "daemon")
+            .unwrap();
+        store.remove_role(account, "worker").unwrap();
+        iam::create_role(&store, account, &create_role).unwrap();
+        assert!(matches!(
+            state.issue_ec2_instance_profile_credentials(
+                account,
+                region,
+                instance_id,
+                &replacement
+            ),
+            Err(AuthorizationError::Denied)
+        ));
+        assert!(state
+            .signing_credentials(account, &credentials.access_key_id)
+            .is_none());
     }
 
     #[test]

@@ -306,8 +306,19 @@ pub fn issue_service_role_credentials(
     role_arn: &str,
 ) -> Result<Credentials, IamStsError> {
     let role = resolve_role(store, account, role_arn)?;
-    let role_name = role_name_from_arn(role_arn);
     let session_name = format!("locallycloud-lambda-{}", uuid::Uuid::new_v4().simple());
+    issue_service_role_session(sessions, account, &role, &session_name, Default::default())
+}
+
+pub(crate) fn issue_service_role_session(
+    sessions: &SessionStore,
+    account: &str,
+    role: &IamRole,
+    session_name: &str,
+    attributes: crate::session_attributes::SessionAttributes,
+) -> Result<Credentials, IamStsError> {
+    let role_arn = role.arn.as_str();
+    let role_name = role.role_name.as_str();
     let (creds, expires_at) = Credentials::generate(ASSUME_ROLE_DEFAULT)?;
     let assumed_arn = format!("arn:aws:sts::{account}:assumed-role/{role_name}/{session_name}");
     let user_id = format!("{}:{session_name}", role.role_id);
@@ -322,7 +333,7 @@ pub fn issue_service_role_credentials(
             root_account: false,
             role_arn: Some(role_arn),
             session_policy: None,
-            attributes: Default::default(),
+            attributes,
         },
     )?;
     Ok(creds)

@@ -71,6 +71,16 @@ pub struct ResourcePolicyEvaluationRequest {
     pub context: BTreeMap<String, Vec<String>>,
 }
 
+/// A scoped IAM instance profile and the role it currently contains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ec2InstanceProfile {
+    pub arn: String,
+    pub id: String,
+    pub role_arn: String,
+    pub role_name: String,
+    pub role_id: String,
+}
+
 /// Authorization for a service to use one IAM role for one concrete operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRoleAuthorizationRequest {
@@ -355,6 +365,27 @@ pub trait AuthorizationEvaluator: Send + Sync {
         &self,
         _request: ServiceRoleAuthorizationRequest,
     ) -> Result<(), AuthorizationError> {
+        Err(AuthorizationError::Denied)
+    }
+
+    /// Read the profile and its role from the same IAM account. The caller must
+    /// separately authorize passing the role before attaching the profile.
+    fn resolve_ec2_instance_profile(
+        &self,
+        _account: &str,
+        _name_or_arn: &str,
+    ) -> Result<Ec2InstanceProfile, AuthorizationError> {
+        Err(AuthorizationError::Unavailable)
+    }
+
+    /// Issue a session for an already-authorized attachment on a live native EC2 guest.
+    fn issue_ec2_instance_profile_credentials(
+        &self,
+        _account: &str,
+        _region: &str,
+        _instance_id: &str,
+        _profile: &Ec2InstanceProfile,
+    ) -> Result<ServiceRoleCredentials, AuthorizationError> {
         Err(AuthorizationError::Denied)
     }
 
