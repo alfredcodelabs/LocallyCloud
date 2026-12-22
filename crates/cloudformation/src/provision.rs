@@ -36,7 +36,7 @@ mod custom_resources;
 pub(crate) use custom_resources::{is_custom_resource, validate_custom_resource};
 pub(crate) mod dhcp;
 mod ec2;
-mod ecs_alb;
+pub(crate) mod ecs_alb;
 mod ecs_sg;
 pub(crate) use ecs_alb::validate_ecs_alb_property_names;
 mod dynamodb_multi_account;
@@ -104,6 +104,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::EC2::SecurityGroupIngress",
     "AWS::EC2::SecurityGroupEgress",
     "AWS::ECS::Cluster",
+    ecs_alb::ASSOCIATION,
     "AWS::ECS::TaskDefinition",
     "AWS::ECS::Service",
     "AWS::ElasticLoadBalancingV2::LoadBalancer",
@@ -348,7 +349,8 @@ impl Provisioner {
                 self.ecs_sg_rule(logical_id, resource_type, properties, false)
                     .await
             }
-            "AWS::ECS::Cluster"
+            ecs_alb::ASSOCIATION
+            | "AWS::ECS::Cluster"
             | "AWS::ECS::TaskDefinition"
             | "AWS::ECS::Service"
             | "AWS::ElasticLoadBalancingV2::LoadBalancer"
@@ -643,7 +645,8 @@ impl Provisioner {
                     "{resource_type} {logical_id} rule replacement is unsupported"
                 )))
             }
-            "AWS::ECS::Cluster"
+            ecs_alb::ASSOCIATION
+            | "AWS::ECS::Cluster"
             | "AWS::ECS::TaskDefinition"
             | "AWS::ECS::Service"
             | "AWS::ElasticLoadBalancingV2::LoadBalancer"
@@ -1238,7 +1241,8 @@ impl Provisioner {
                     .await?;
                 Ok(())
             }
-            "AWS::ECS::Cluster"
+            ecs_alb::ASSOCIATION
+            | "AWS::ECS::Cluster"
             | "AWS::ECS::TaskDefinition"
             | "AWS::ECS::Service"
             | "AWS::ElasticLoadBalancingV2::LoadBalancer"

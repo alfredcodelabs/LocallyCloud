@@ -5609,6 +5609,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ecs_cluster_capacity_stack_rollback_restores_both_declaration_styles() {
+        let registry = Arc::new(ServiceRegistry::new());
+        locallycloud_ecs::register(&registry);
+        let handler = CfnHandler::new(Arc::downgrade(&registry));
+        let mut topology = serde_json::json!({"Resources": {
+            "Embedded": {"Type":"AWS::ECS::Cluster","Properties":{
+                "ClusterName":"embedded","CapacityProviders":["FARGATE"],
+                "DefaultCapacityProviderStrategy":[{"CapacityProvider":"FARGATE","Weight":1}]
+            }},
+            "External": {"Type":"AWS::ECS::Cluster","Properties":{"ClusterName":"external"}},
+            "Association": {"Type":"AWS::ECS::ClusterCapacityProviderAssociations","Properties":{
+                "Cluster":{"Ref":"External"},"CapacityProviders":["FARGATE"],
+                "DefaultCapacityProviderStrategy":[{"CapacityProvider":"FARGATE","Weight":1}]
+            }}
+        }});
+        let initial = Template::parse(&topology.to_string()).unwrap();
+        let (status, original, _, _) = run_provision(&handler, &initial, true, &[], None).await;
+        assert_eq!(status, StackStatus::CreateComplete);
+        topology["Resources"]["Embedded"]["Properties"]["DefaultCapacityProviderStrategy"][0]
+            ["Weight"] = 2.into();
+        topology["Resources"]["Association"]["Properties"]["DefaultCapacityProviderStrategy"][0]
+            ["Weight"] = 3.into();
+        topology["Resources"]["Association"]["Properties"]["Cluster"] =
+            serde_json::json!({"Fn::GetAtt":["External","Arn"]});
+        topology["Resources"]["ZFail"] = serde_json::json!({
+            "Type":"AWS::ECS::Cluster","DependsOn":["Association","Embedded"],
+            "Properties":{"ClusterName":"external"}
+        });
+        let update = Template::parse(&topology.to_string()).unwrap();
+        let (status, restored, _, events) =
+            run_provision(&handler, &update, false, &original, Some(&initial)).await;
+        assert_eq!(status, StackStatus::UpdateRollbackComplete);
+        assert_eq!(restored.len(), original.len());
+        for id in ["Association", "Embedded"] {
+            assert!(events
+                .iter()
+                .any(|event| event.logical_id == id && event.status == "UPDATE_COMPLETE"));
+            assert!(events
+                .iter()
+                .any(|event| event.logical_id == id && event.status == "UPDATE_ROLLBACK_COMPLETE"));
+        }
+
+        topology["Resources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ZFail");
+        let update = Template::parse(&topology.to_string()).unwrap();
+        let (status, updated, _, _) =
+            run_provision(&handler, &update, false, &restored, Some(&initial)).await;
+        assert_eq!(status, StackStatus::UpdateComplete);
+        for (before, after) in original.iter().zip(&updated) {
+            assert_eq!(before.physical_id, after.physical_id);
+        }
+    }
+
+    #[tokio::test]
     async fn retained_type_change_restores_old_ownership_after_replacement_cleanup() {
         for policy in ["Retain", "RetainExceptOnCreate"] {
             let registry = Arc::new(ServiceRegistry::new());

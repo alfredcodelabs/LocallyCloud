@@ -202,6 +202,7 @@ pub(super) fn update_kind(kind: &str, previous: &Value, next: &Value) -> UpdateK
     if matches!(
         kind,
         "AWS::Logs::SubscriptionFilter"
+            | crate::provision::ecs_alb::ASSOCIATION
             | crate::provision::amplify::BRANCH
             | crate::provision::amplifygen3::APP
             | crate::provision::amplifygen3::ENVIRONMENT

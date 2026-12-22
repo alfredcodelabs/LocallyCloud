@@ -405,7 +405,11 @@ async fn persistence_failure_keeps_topology_and_multi_entity_operations_unchange
 struct UnusedRuntime;
 #[async_trait]
 impl InstanceRuntime for UnusedRuntime {
-    async fn start_instance(&self, _: &InstanceSpec) -> Result<(), String> {
+    async fn start_instance(
+        &self,
+        _: &InstanceSpec,
+        _: InstanceLaunchIdentity<'_>,
+    ) -> Result<(), String> {
         Err("not started by this test".into())
     }
     async fn connect_instance(&self, _: &str, _: u16) -> Result<TcpStream, String> {
@@ -649,10 +653,14 @@ struct BarrierRuntime {
 }
 #[async_trait]
 impl InstanceRuntime for BarrierRuntime {
-    async fn start_instance(&self, spec: &InstanceSpec) -> Result<(), String> {
+    async fn start_instance(
+        &self,
+        spec: &InstanceSpec,
+        identity: InstanceLaunchIdentity<'_>,
+    ) -> Result<(), String> {
         self.entered.notify_one();
         self.release.notified().await;
-        self.inner.start_instance(spec).await
+        self.inner.start_instance(spec, identity).await
     }
     async fn connect_instance(&self, id: &str, port: u16) -> Result<TcpStream, String> {
         self.inner.connect_instance(id, port).await

@@ -975,13 +975,13 @@ impl
 }
 
 /// Limit complete HTTP connections, including slow response consumers and keepalive.
-struct LimitedListener<L> {
+pub(super) struct LimitedListener<L> {
     inner: L,
     slots: Arc<Semaphore>,
     closed: Arc<AtomicBool>,
 }
 impl<L> LimitedListener<L> {
-    fn new(inner: L, slots: usize, closed: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(inner: L, slots: usize, closed: Arc<AtomicBool>) -> Self {
         Self {
             inner,
             slots: Arc::new(Semaphore::new(slots)),
@@ -989,7 +989,7 @@ impl<L> LimitedListener<L> {
         }
     }
 }
-struct LimitedStream<S> {
+pub(super) struct LimitedStream<S> {
     inner: S,
     _permit: OwnedSemaphorePermit,
     deadline: Pin<Box<tokio::time::Sleep>>,

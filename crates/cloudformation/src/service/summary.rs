@@ -153,6 +153,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::S3::Bucket" => &["BucketName"],
         "AWS::Glue::Table" => &["CatalogId,DatabaseName,Name"],
         "AWS::ECS::Cluster" => &["ClusterName"],
+        crate::provision::ecs_alb::ASSOCIATION => &["Cluster"],
         "AWS::Glue::Database" => &["DatabaseName"],
         "AWS::Athena::WorkGroup"
         | "AWS::SSM::Parameter"
@@ -261,7 +262,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 25, // Additional resource identifiers have schema or observed coverage below.
+            expected.len() + 26, // Additional resource identifiers have schema or observed coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -276,6 +277,18 @@ mod tests {
         assert!(xml.contains("<ResourceTypes><member>AWS::SQS::Queue</member></ResourceTypes>"));
         assert!(xml.contains("<LogicalResourceIds><member>First</member><member>Second</member></LogicalResourceIds><ResourceIdentifiers><member>QueueUrl</member></ResourceIdentifiers>"));
         assert!(!xml.contains("<Capabilities>") && !xml.contains("<CapabilitiesReason>"));
+    }
+
+    #[test]
+    fn ecs_capacity_association_identifier_uses_the_cluster_property() {
+        let template = Template::parse(
+            r#"{"Resources":{"Association":{"Type":"AWS::ECS::ClusterCapacityProviderAssociations","Properties":{"Cluster":"web","DefaultCapacityProviderStrategy":[]}}}}"#,
+        )
+        .unwrap();
+        let summary = render_template_summary(&template, true);
+        assert!(summary.contains(
+            "<LogicalResourceIds><member>Association</member></LogicalResourceIds><ResourceIdentifiers><member>Cluster</member></ResourceIdentifiers>"
+        ));
     }
 
     #[test]

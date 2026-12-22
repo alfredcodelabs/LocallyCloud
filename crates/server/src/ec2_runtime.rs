@@ -1,6 +1,7 @@
 //! Narrow EC2 adapter for a local OCI HTTP image.
 
 use serde::{Deserialize, Deserializer};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,8 +9,12 @@ use std::time::Duration;
 
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
 use locallycloud_compute::youki::YoukiRuntime;
-use locallycloud_ec2::{InstanceRuntime, InstanceSpec};
+use locallycloud_ec2::{InstanceLaunchIdentity, InstanceRuntime, InstanceSpec};
 use tokio::net::TcpStream;
+
+#[path = "ec2_metadata.rs"]
+mod metadata;
+use metadata::MetadataSetup;
 
 fn configured_path<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -85,14 +90,15 @@ impl Ec2RuntimeConfig {
 #[derive(Default)]
 pub struct Ec2OciRuntime {
     runtime: Mutex<Option<Arc<YoukiRuntime>>>,
+    metadata: Mutex<HashMap<String, Arc<MetadataSetup>>>,
     config: Ec2RuntimeConfig,
 }
 
 impl Ec2OciRuntime {
     pub fn new(config: Ec2RuntimeConfig) -> Self {
         Self {
-            runtime: Mutex::new(None),
             config,
+            ..Self::default()
         }
     }
     fn runtime(&self) -> Result<Arc<YoukiRuntime>, String> {
@@ -111,7 +117,11 @@ impl Ec2OciRuntime {
 
 #[async_trait::async_trait]
 impl InstanceRuntime for Ec2OciRuntime {
-    async fn start_instance(&self, spec: &InstanceSpec) -> Result<(), String> {
+    async fn start_instance(
+        &self,
+        spec: &InstanceSpec,
+        identity: InstanceLaunchIdentity<'_>,
+    ) -> Result<(), String> {
         if spec.image_id != "ami-locallycloud-http"
             || spec.instance_type != "t3.micro"
             || spec.guest_port != 8080
@@ -144,15 +154,23 @@ impl InstanceRuntime for Ec2OciRuntime {
             memory_mb: 1024,
             vcpu_count: 2,
         };
+        let setup = Arc::new(MetadataSetup::new(spec, identity)?);
+        let cpu_units = task.vcpu_count * 1024;
         runtime
-            .start_isolated_service(
+            .start_isolated_service_with_setup(
                 &spec.instance_id,
                 &task,
                 spec.guest_port,
                 Duration::from_secs(self.config.startup_timeout_secs),
+                cpu_units,
+                setup.clone(),
             )
             .await
             .map_err(|error| error.to_string())?;
+        self.metadata
+            .lock()
+            .map_err(|_| "EC2 metadata ownership state is unavailable".to_owned())?
+            .insert(spec.instance_id.clone(), setup);
         Ok(())
     }
 
@@ -172,6 +190,10 @@ impl InstanceRuntime for Ec2OciRuntime {
     }
 
     async fn stop_instance(&self, instance_id: &str) -> Result<(), String> {
+        self.metadata
+            .lock()
+            .map_err(|_| "EC2 metadata ownership state is unavailable".to_owned())?
+            .remove(instance_id);
         let runtime = self
             .runtime
             .lock()
@@ -195,10 +217,26 @@ impl InstanceRuntime for Ec2OciRuntime {
         let Ok(runtime) = self.runtime() else {
             return false;
         };
-        matches!(
+        let previous = self
+            .metadata
+            .lock()
+            .ok()
+            .and_then(|workers| workers.get(instance_id).cloned());
+        let running = matches!(
             runtime.task_state(instance_id).await,
             Ok(TaskState::Running)
-        )
+        );
+        if !running {
+            if let (Some(previous), Ok(mut workers)) = (previous, self.metadata.lock()) {
+                if workers
+                    .get(instance_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &previous))
+                {
+                    workers.remove(instance_id);
+                }
+            }
+        }
+        running
     }
 }
 
@@ -218,8 +256,13 @@ mod tests {
             security_group_ids: Vec::new(),
             guest_port: 8080,
         };
+        let identity = || InstanceLaunchIdentity {
+            account_id: "111122223333",
+            region: "us-east-1",
+            availability_zone: "us-east-1a",
+        };
         let runtime = Ec2OciRuntime::new(Ec2RuntimeConfig::default());
-        let error = runtime.start_instance(&spec).await.unwrap_err();
+        let error = runtime.start_instance(&spec, identity()).await.unwrap_err();
         assert!(error.contains("ec2.image_rootfs"));
         let config = Ec2RuntimeConfig {
             image_rootfs: Some(
@@ -230,7 +273,7 @@ mod tests {
             ..Default::default()
         };
         let error = Ec2OciRuntime::new(config)
-            .start_instance(&spec)
+            .start_instance(&spec, identity())
             .await
             .unwrap_err();
         assert_eq!(error, "EC2 image rootfs is unavailable");

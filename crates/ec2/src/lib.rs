@@ -148,9 +148,20 @@ pub struct InstanceSpec {
     pub guest_port: u16,
 }
 
+/// EC2-controlled launch context for instance-local metadata.
+pub struct InstanceLaunchIdentity<'a> {
+    pub account_id: &'a str,
+    pub region: &'a str,
+    pub availability_zone: &'a str,
+}
+
 #[async_trait]
 pub trait InstanceRuntime: Send + Sync {
-    async fn start_instance(&self, spec: &InstanceSpec) -> Result<(), String>;
+    async fn start_instance(
+        &self,
+        spec: &InstanceSpec,
+        identity: InstanceLaunchIdentity<'_>,
+    ) -> Result<(), String>;
     async fn connect_instance(
         &self,
         instance_id: &str,
@@ -2532,21 +2543,37 @@ impl Ec2Handler {
         let runtime = self.runtime.clone().ok_or_else(|| {
             Ec2Error::new("UnsupportedOperation", "Instance runtime is not configured")
         })?;
-        let key = {
+        let (key, zone) = {
             let state = self
                 .scopes
                 .lock()
                 .map_err(|_| Self::sharing_unavailable())?;
-            self.owned_resource_key(
-                &state,
-                &req.account_id,
-                &req.region,
-                ResourceKind::Instance,
-                &spec.instance_id,
-            )
-            .ok_or_else(Self::sharing_unavailable)?
+            let key = self
+                .owned_resource_key(
+                    &state,
+                    &req.account_id,
+                    &req.region,
+                    ResourceKind::Instance,
+                    &spec.instance_id,
+                )
+                .ok_or_else(Self::sharing_unavailable)?;
+            let zone = state
+                .get(&key)
+                .and_then(|scope| scope.subnets.get(&spec.subnet_id))
+                .map(|subnet| subnet.zone.clone())
+                .ok_or_else(Self::sharing_unavailable)?;
+            (key, zone)
         };
-        let started = runtime.start_instance(&spec).await;
+        let started = runtime
+            .start_instance(
+                &spec,
+                InstanceLaunchIdentity {
+                    account_id: &req.account_id,
+                    region: &req.region,
+                    availability_zone: &zone,
+                },
+            )
+            .await;
         let healthy = if started.is_ok() {
             probe_instance(runtime.as_ref(), &spec).await
         } else {
@@ -5697,7 +5724,11 @@ mod tests {
 
     #[async_trait]
     impl InstanceRuntime for MockInstanceRuntime {
-        async fn start_instance(&self, _: &InstanceSpec) -> Result<(), String> {
+        async fn start_instance(
+            &self,
+            _: &InstanceSpec,
+            _: InstanceLaunchIdentity<'_>,
+        ) -> Result<(), String> {
             self.starts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fail_start.load(std::sync::atomic::Ordering::SeqCst) {

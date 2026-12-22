@@ -2,6 +2,24 @@
 use super::*;
 
 const CLUSTER: &str = "AWS::ECS::Cluster";
+pub(crate) const ASSOCIATION: &str = "AWS::ECS::ClusterCapacityProviderAssociations";
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ClusterCapacity {
+    capacity_providers: Vec<String>,
+    default_capacity_provider_strategy: Vec<CapacityProviderItem>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CapacityProviderItem {
+    capacity_provider: String,
+    #[serde(default)]
+    base: i64,
+    #[serde(default)]
+    weight: i64,
+}
 const DEFINITION: &str = "AWS::ECS::TaskDefinition";
 const SERVICE: &str = "AWS::ECS::Service";
 const ALB: &str = "AWS::ElasticLoadBalancingV2::LoadBalancer";
@@ -24,6 +42,11 @@ pub(crate) fn validate_ecs_alb_property_names(
     let allowed: &[&str] = match kind {
         CLUSTER => &[
             "ClusterName",
+            "CapacityProviders",
+            "DefaultCapacityProviderStrategy",
+        ],
+        ASSOCIATION => &[
+            "Cluster",
             "CapacityProviders",
             "DefaultCapacityProviderStrategy",
         ],
@@ -119,7 +142,7 @@ pub(crate) fn validate_ecs_alb_property_names(
                 }
             }
         }
-        CLUSTER => list(
+        CLUSTER | ASSOCIATION => list(
             &props["DefaultCapacityProviderStrategy"],
             &["CapacityProvider", "Base", "Weight"],
         )?,
@@ -204,6 +227,18 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ),
             ],
         )?,
+        ASSOCIATION => object(
+            id,
+            props,
+            &[
+                ("Cluster", "cluster"),
+                ("CapacityProviders", "capacityProviders"),
+                (
+                    "DefaultCapacityProviderStrategy",
+                    "defaultCapacityProviderStrategy",
+                ),
+            ],
+        )?,
         DEFINITION => object(
             id,
             props,
@@ -239,7 +274,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
         _ => return Err(CfnError::Internal),
     };
     let strategy_property = match kind {
-        CLUSTER => Some((
+        CLUSTER | ASSOCIATION => Some((
             "DefaultCapacityProviderStrategy",
             "defaultCapacityProviderStrategy",
         )),
@@ -533,6 +568,23 @@ fn elb_fields(
     }
     Ok(fields)
 }
+fn capacity_properties(id: &str, kind: &str, props: &Value) -> Result<ClusterCapacity, CfnError> {
+    let body = ecs_body(id, kind, props)?;
+    if kind == ASSOCIATION && body.get("defaultCapacityProviderStrategy").is_none() {
+        return Err(CfnError::Validation(format!(
+            "{id} requires DefaultCapacityProviderStrategy"
+        )));
+    }
+    serde_json::from_value(body)
+        .map_err(|_| CfnError::Validation(format!("{id} has invalid capacity provider properties")))
+}
+
+fn capacity_conflict(id: &str) -> CfnError {
+    CfnError::ResourceFailed(format!(
+        "ECS capacity configuration for {id} differs from stack state"
+    ))
+}
+
 impl Provisioner {
     async fn ecs_call(&self, operation: &str, body: Value, id: &str) -> Result<Value, CfnError> {
         self.call_aws_json_11(
@@ -543,6 +595,35 @@ impl Provisioner {
         )
         .await
     }
+    async fn describe_ecs_cluster(
+        &self,
+        cluster: &str,
+        id: &str,
+    ) -> Result<Option<Value>, CfnError> {
+        let mut result = self
+            .ecs_call("DescribeClusters", json!({"clusters":[cluster]}), id)
+            .await?;
+        let clusters = result["clusters"]
+            .as_array_mut()
+            .ok_or(CfnError::Internal)?;
+        Ok(clusters
+            .pop()
+            .filter(|cluster| cluster["status"] == "ACTIVE"))
+    }
+
+    async fn put_ecs_capacity(
+        &self,
+        cluster: &str,
+        capacity: ClusterCapacity,
+        id: &str,
+    ) -> Result<(), CfnError> {
+        let mut body = serde_json::to_value(capacity).map_err(|_| CfnError::Internal)?;
+        body["cluster"] = json!(cluster);
+        self.ecs_call("PutClusterCapacityProviders", body, id)
+            .await?;
+        Ok(())
+    }
+
     async fn elb_response(
         &self,
         operation: &str,
@@ -585,11 +666,8 @@ impl Provisioner {
         id: &str,
         physical: &str,
         props: &Value,
+        desired: u64,
     ) -> Result<(), CfnError> {
-        let desired = props
-            .get("DesiredCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(1);
         let deadline = tokio::time::Instant::now() + SERVICE_STABILIZE_DEADLINE;
         loop {
             let value = self
@@ -602,11 +680,18 @@ impl Provisioner {
             let service = value["services"]
                 .as_array()
                 .and_then(|values| values.first());
-            let mut ready = service.is_some_and(|service| {
-                service["status"] == "ACTIVE"
-                    && service["runningCount"] == desired
-                    && service["pendingCount"] == 0
-            });
+            let mut ready =
+                service.is_some_and(|service| {
+                    service["status"] == "ACTIVE"
+                        && service["runningCount"] == desired
+                        && service["pendingCount"] == 0
+                        && !service["deployments"].as_array().into_iter().flatten().any(
+                            |deployment| {
+                                deployment["status"] == "PRIMARY"
+                                    && deployment["rolloutState"] == "IN_PROGRESS"
+                            },
+                        )
+                });
             if ready
                 && desired != 0
                 && props["LoadBalancers"]
@@ -696,12 +781,7 @@ impl Provisioner {
                     .map(|_| required_property(props, "ClusterName", id))
                     .transpose()?
                     .unwrap_or_else(|| resource_name(stack, id, 128));
-                let previous = self
-                    .ecs_call("DescribeClusters", json!({"clusters":[name]}), id)
-                    .await?;
-                if previous["clusters"].as_array().is_some_and(|clusters| {
-                    clusters.iter().any(|cluster| cluster["status"] == "ACTIVE")
-                }) {
+                if self.describe_ecs_cluster(&name, id).await?.is_some() {
                     return Err(CfnError::ResourceFailed(format!(
                         "ECS cluster {name} already exists"
                     )));
@@ -713,6 +793,27 @@ impl Provisioner {
                 Ok(ResolvedResource {
                     ref_value: name,
                     attributes: [("Arn".into(), arn)].into(),
+                })
+            }
+            ASSOCIATION => {
+                let cluster = required_property(props, "Cluster", id)?;
+                let desired = capacity_properties(id, kind, props)?;
+                let current = self
+                    .describe_ecs_cluster(&cluster, id)
+                    .await?
+                    .ok_or_else(|| {
+                        CfnError::ResourceFailed(format!("ECS cluster {cluster} was not found"))
+                    })?;
+                let name = required_response_string(&current, "clusterName", id)?;
+                let existing: ClusterCapacity =
+                    serde_json::from_value(current).map_err(|_| CfnError::Internal)?;
+                if existing != ClusterCapacity::default() {
+                    return Err(capacity_conflict(id));
+                }
+                self.put_ecs_capacity(&name, desired, id).await?;
+                Ok(ResolvedResource {
+                    ref_value: name,
+                    attributes: Default::default(),
                 })
             }
             DEFINITION => {
@@ -736,7 +837,11 @@ impl Provisioner {
                 let value = self.ecs_call("CreateService", body, id).await?;
                 let arn = required_response_string(&value["service"], "serviceArn", id)?;
                 let name = required_response_string(&value["service"], "serviceName", id)?;
-                if let Err(error) = self.wait_ecs_service(id, &arn, props).await {
+                let desired = props
+                    .get("DesiredCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                if let Err(error) = self.wait_ecs_service(id, &arn, props, desired).await {
                     return Err(match self.delete_ecs_alb(SERVICE, &arn, props).await {
                         Ok(()) => error,
                         Err(cleanup) => CfnError::ResourceFailed(format!(
@@ -860,6 +965,39 @@ impl Provisioner {
         props: &Value,
     ) -> Result<ResolvedResource, CfnError> {
         validate_ecs_alb_property_names(id, kind, props)?;
+        if matches!(kind, CLUSTER | ASSOCIATION) {
+            if kind == CLUSTER && previous.get("ClusterName") != props.get("ClusterName") {
+                return Err(CfnError::ResourceFailed(format!(
+                    "{kind} {id} replacement is not supported"
+                )));
+            }
+            let scope = if kind == ASSOCIATION {
+                required_property(props, "Cluster", id)?
+            } else {
+                current.ref_value.clone()
+            };
+            let next_capacity = capacity_properties(id, kind, props)?;
+            let previous_capacity = capacity_properties(id, kind, previous)?;
+            let actual = self
+                .describe_ecs_cluster(&scope, id)
+                .await?
+                .ok_or_else(|| {
+                    CfnError::ResourceFailed(format!("ECS cluster {scope} was not found"))
+                })?;
+            if actual["clusterName"] != current.ref_value {
+                return Err(capacity_conflict(id));
+            }
+            let actual: ClusterCapacity =
+                serde_json::from_value(actual).map_err(|_| CfnError::Internal)?;
+            if actual == next_capacity {
+                return Ok(current.clone());
+            }
+            if actual != previous_capacity {
+                return Err(capacity_conflict(id));
+            }
+            self.put_ecs_capacity(&scope, next_capacity, id).await?;
+            return Ok(current.clone());
+        }
         if kind != SERVICE {
             return Err(CfnError::ResourceFailed(format!(
                 "{kind} {id} replacement is not supported"
@@ -867,20 +1005,55 @@ impl Provisioner {
         }
         let mut before = previous.clone();
         let mut after = props.clone();
-        before
-            .as_object_mut()
-            .ok_or(CfnError::Internal)?
-            .remove("DesiredCount");
-        after
-            .as_object_mut()
-            .ok_or(CfnError::Internal)?
-            .remove("DesiredCount");
+        for field in ["DesiredCount", "CapacityProviderStrategy", "LaunchType"] {
+            before
+                .as_object_mut()
+                .ok_or(CfnError::Internal)?
+                .remove(field);
+            after
+                .as_object_mut()
+                .ok_or(CfnError::Internal)?
+                .remove(field);
+        }
         if before != after {
             return Err(CfnError::ResourceFailed(format!(
-                "{id} supports desired-count updates only"
+                "{id} supports desired-count and Fargate capacity strategy updates only"
             )));
         }
         let body = ecs_body(id, kind, props)?;
+        if previous.get("CapacityProviderStrategy").is_none()
+            && previous.get("LaunchType").is_none()
+            && props
+                .get("CapacityProviderStrategy")
+                .is_some_and(|strategy| strategy.as_array().is_some_and(|items| !items.is_empty()))
+        {
+            return Err(CfnError::ResourceFailed(format!(
+                "{id} cannot change a strategy inherited at service creation"
+            )));
+        }
+        if previous.get("LaunchType").is_some()
+            && props.get("LaunchType").is_none()
+            && body.get("capacityProviderStrategy").is_none()
+        {
+            return Err(CfnError::Validation(format!(
+                "{id} requires an explicit CapacityProviderStrategy to remove LaunchType"
+            )));
+        }
+        let mut requested_strategy = body.get("capacityProviderStrategy").cloned().or_else(|| {
+            (props.get("LaunchType") != previous.get("LaunchType")
+                && props.get("LaunchType").is_some())
+            .then(|| json!([]))
+        });
+        if props.get("LaunchType").is_some()
+            && requested_strategy
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+        {
+            return Err(CfnError::Validation(format!(
+                "{id} cannot specify LaunchType with a capacity provider strategy"
+            )));
+        }
         let actual = self
             .ecs_call(
                 "DescribeServices",
@@ -888,19 +1061,92 @@ impl Provisioner {
                 id,
             )
             .await?;
-        let previous_count = actual["services"]
+        let service = actual["services"]
             .as_array()
             .and_then(|services| services.first())
-            .and_then(|service| service["desiredCount"].as_u64())
+            .ok_or(CfnError::Internal)?;
+        let previous_count = service["desiredCount"]
+            .as_u64()
             .filter(|count| *count <= 2)
             .ok_or(CfnError::Internal)?;
+        let actual_strategy = service
+            .get("capacityProviderStrategy")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        if requested_strategy
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+            && actual_strategy
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            && props.get("LaunchType").is_none()
+        {
+            let cluster_name = required_property(props, "Cluster", id)?;
+            let cluster = self
+                .describe_ecs_cluster(&cluster_name, id)
+                .await?
+                .ok_or_else(|| {
+                    CfnError::ResourceFailed(format!("ECS cluster {cluster_name} was not found"))
+                })?;
+            let default = &cluster["defaultCapacityProviderStrategy"];
+            if default.as_array().is_none_or(Vec::is_empty) {
+                return Err(CfnError::Validation(format!(
+                    "{id} requires a cluster default capacity provider strategy or FARGATE LaunchType"
+                )));
+            }
+            requested_strategy = Some(default.clone());
+        }
+        let desired = props
+            .get("DesiredCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(previous_count);
+        let mut update =
+            json!({"cluster":body["cluster"],"service":current.ref_value,"desiredCount":desired});
+        let mut rollback = json!({"cluster":body["cluster"],"service":current.ref_value,"desiredCount":previous_count});
+        if let Some(strategy) = requested_strategy {
+            update["capacityProviderStrategy"] = strategy;
+            if actual_strategy.as_array().is_some_and(Vec::is_empty)
+                && update["capacityProviderStrategy"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            {
+                update["forceNewDeployment"] = json!(true);
+            }
+            rollback["capacityProviderStrategy"] = actual_strategy;
+            if update["forceNewDeployment"] == true
+                || (update["capacityProviderStrategy"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                    && rollback["capacityProviderStrategy"]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty()))
+            {
+                rollback["forceNewDeployment"] = json!(true);
+            }
+        }
         let result = async {
-            self.ecs_call("UpdateService",json!({"cluster":body["cluster"],"service":current.ref_value,"desiredCount":body["desiredCount"]}),id).await?;
-            self.wait_ecs_service(id,&current.ref_value,props).await
-        }.await;
+            self.ecs_call("UpdateService", update, id).await?;
+            self.wait_ecs_service(id, &current.ref_value, props, desired)
+                .await
+        }
+        .await;
         if let Err(error) = result {
-            return Err(match self.ecs_call("UpdateService",json!({"cluster":body["cluster"],"service":current.ref_value,"desiredCount":previous_count}),id).await {
-                Ok(_) => error, Err(cleanup) => CfnError::ResourceFailed(format!("{error}; ECS update rollback failed: {cleanup}")),
+            let forced_rollback = rollback["forceNewDeployment"] == true;
+            let restored = async {
+                self.ecs_call("UpdateService", rollback, id).await?;
+                if forced_rollback {
+                    self.wait_ecs_service(id, &current.ref_value, previous, previous_count)
+                        .await?;
+                }
+                Ok::<(), CfnError>(())
+            }
+            .await;
+            return Err(match restored {
+                Ok(()) => error,
+                Err(cleanup) => CfnError::ResourceFailed(format!(
+                    "{error}; ECS update rollback failed: {cleanup}"
+                )),
             });
         }
         Ok(current.clone())
@@ -913,18 +1159,29 @@ impl Provisioner {
     ) -> Result<(), CfnError> {
         match kind {
             CLUSTER => {
-                let value = self
-                    .ecs_call("DescribeClusters", json!({"clusters":[physical]}), physical)
-                    .await?;
-                if value["clusters"].as_array().is_some_and(|clusters| {
-                    clusters.is_empty()
-                        || clusters
-                            .iter()
-                            .all(|cluster| cluster["status"] == "INACTIVE")
-                }) {
+                if self
+                    .describe_ecs_cluster(physical, physical)
+                    .await?
+                    .is_none()
+                {
                     return Ok(());
                 }
                 self.ecs_call("DeleteCluster", json!({"cluster":physical}), physical)
+                    .await?;
+            }
+            ASSOCIATION => {
+                let Some(actual) = self.describe_ecs_cluster(physical, physical).await? else {
+                    return Ok(());
+                };
+                let actual: ClusterCapacity =
+                    serde_json::from_value(actual).map_err(|_| CfnError::Internal)?;
+                if actual == ClusterCapacity::default() {
+                    return Ok(());
+                }
+                if actual != capacity_properties(physical, kind, props)? {
+                    return Err(capacity_conflict(physical));
+                }
+                self.put_ecs_capacity(physical, ClusterCapacity::default(), physical)
                     .await?;
             }
             DEFINITION => {
@@ -1110,6 +1367,118 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn fargate_strategy_updates_preserve_live_desired_count_and_use_cluster_fallback() {
+        let registry = ServiceRegistry::with_known_services();
+        locallycloud_ecs::register_with_runtime(&registry, Some(Arc::new(Runtime)));
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "111111111111".into(),
+        );
+        provisioner
+            .provision(
+                "Cluster",
+                "stack",
+                CLUSTER,
+                &json!({
+                    "ClusterName":"web","CapacityProviders":["FARGATE"],
+                    "DefaultCapacityProviderStrategy":[{"CapacityProvider":"FARGATE","Weight":3}]
+                }),
+            )
+            .await
+            .unwrap();
+        let task = provisioner
+            .provision("Task", "stack", DEFINITION, &definition())
+            .await
+            .unwrap();
+        let explicit = json!({
+            "ServiceName":"web","Cluster":"web","TaskDefinition":task.ref_value,"LaunchType":"FARGATE",
+            "DesiredCount":0,"NetworkConfiguration":{"AwsvpcConfiguration":{"Subnets":["subnet-test"]}}
+        });
+        let service = provisioner
+            .provision("Service", "stack", SERVICE, &explicit)
+            .await
+            .unwrap();
+        let mut with_strategy = explicit.clone();
+        let props = with_strategy.as_object_mut().unwrap();
+        props.remove("LaunchType");
+        props.remove("DesiredCount");
+        props.insert(
+            "CapacityProviderStrategy".into(),
+            json!([{"CapacityProvider":"FARGATE","Weight":1}]),
+        );
+        provisioner
+            .update_ecs_alb("Service", SERVICE, &service, &explicit, &with_strategy)
+            .await
+            .unwrap();
+        let mut inherited = with_strategy.clone();
+        inherited["CapacityProviderStrategy"] = json!([]);
+        provisioner
+            .update_ecs_alb("Service", SERVICE, &service, &with_strategy, &inherited)
+            .await
+            .unwrap();
+        let actual = provisioner
+            .ecs_call(
+                "DescribeServices",
+                json!({"cluster":"web","services":[service.ref_value]}),
+                "Service",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            actual["services"][0]["capacityProviderStrategy"][0]["weight"],
+            3
+        );
+        assert_eq!(actual["services"][0]["desiredCount"], 0);
+    }
+
+    #[tokio::test]
+    async fn association_delete_preserves_capacity_configured_outside_the_stack() {
+        let registry = ServiceRegistry::with_known_services();
+        locallycloud_ecs::register(&registry);
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "111111111111".into(),
+        );
+        let cluster = provisioner
+            .provision("Cluster", "stack", CLUSTER, &json!({"ClusterName":"web"}))
+            .await
+            .unwrap();
+        let properties = json!({
+            "Cluster": cluster.attributes["Arn"],
+            "CapacityProviders": ["FARGATE"],
+            "DefaultCapacityProviderStrategy": [{"CapacityProvider": "FARGATE", "Weight": 1}]
+        });
+        let association = provisioner
+            .provision("Association", "stack", ASSOCIATION, &properties)
+            .await
+            .unwrap();
+        assert_eq!(association.ref_value, cluster.ref_value);
+        assert!(provisioner
+            .provision("Unrelated", "other", ASSOCIATION, &properties)
+            .await
+            .is_err());
+        let mut drifted = properties.clone();
+        drifted["DefaultCapacityProviderStrategy"][0]["Weight"] = json!(2);
+        let actual = capacity_properties("Association", ASSOCIATION, &drifted).unwrap();
+        provisioner
+            .put_ecs_capacity("web", actual, "Association")
+            .await
+            .unwrap();
+        assert!(provisioner
+            .deprovision(ASSOCIATION, "web", &properties)
+            .await
+            .is_err());
+        let cluster = provisioner
+            .describe_ecs_cluster("web", "Cluster")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cluster["defaultCapacityProviderStrategy"][0]["weight"], 2);
+    }
+
     #[test]
     fn strict_translations_reject_unimplemented_contracts_and_keep_task_metadata() {
         let mut props = definition();

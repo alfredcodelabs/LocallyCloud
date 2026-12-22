@@ -14,6 +14,11 @@ struct Rule {
 
 const RULES: &[Rule] = &[
     Rule {
+        resource_type: super::ecs_alb::ASSOCIATION,
+        name: None,
+        create_only: &[("/Cluster", None)],
+    },
+    Rule {
         resource_type: super::amplify::BRANCH,
         name: None,
         create_only: &[("/AppId", None), ("/BranchName", None)],
@@ -333,9 +338,28 @@ pub(crate) fn changes_create_only_properties(
                 return super::config_aggregation::authorized_account(previous)
                     != super::config_aggregation::authorized_account(props);
             }
+            if resource_type == super::ecs_alb::ASSOCIATION
+                && *pointer == "/Cluster"
+                && previous["Cluster"]
+                    .as_str()
+                    .zip(props["Cluster"].as_str())
+                    .is_some_and(|(previous, next)| {
+                        ecs_cluster_arn_name(previous) == Some(next)
+                            || ecs_cluster_arn_name(next) == Some(previous)
+                    })
+            {
+                // The in-place ECS call checks that the ARN belongs to the signed scope.
+                return false;
+            }
             effective(previous, pointer, *default) != effective(props, pointer, *default)
         })
     })
+}
+
+fn ecs_cluster_arn_name(arn: &str) -> Option<&str> {
+    arn.strip_prefix("arn:aws:ecs:")?
+        .split_once(":cluster/")
+        .map(|(_, name)| name)
 }
 
 impl Provisioner {

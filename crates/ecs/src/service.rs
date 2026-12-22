@@ -209,6 +209,8 @@ struct TaskRecord {
     service_name: Option<String>,
     #[serde(default)]
     uses_capacity_provider: bool,
+    #[serde(skip)]
+    replacement_pending: bool,
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -225,6 +227,10 @@ struct ServiceRecord {
     health_grace_seconds: u32,
     #[serde(default)]
     capacity_provider_strategy: Vec<CapacityProviderStrategyItem>,
+    #[serde(default)]
+    deployment_id: Option<String>,
+    #[serde(skip)]
+    deployment_ready: bool,
     #[serde(skip)]
     last_error: Option<String>,
 }
@@ -1033,6 +1039,7 @@ impl EcsHandler {
             drain_until: None,
             service_name: None,
             uses_capacity_provider,
+            replacement_pending: false,
         };
         if let Some(token) = input.client_token.as_deref() {
             let mut interrupted = record.clone();
@@ -1470,6 +1477,8 @@ impl EcsHandler {
             load_balancers,
             health_grace_seconds,
             capacity_provider_strategy: strategy,
+            deployment_id: None,
+            deployment_ready: false,
             last_error: None,
         };
         self.persist(
@@ -1548,7 +1557,7 @@ impl EcsHandler {
         }
         let state = self.state.lock().map_err(|_| EcsError::Internal)?;
         Ok(
-            json!({"service":service_value(scope, state.services.get(&key).ok_or(EcsError::Internal)?)}),
+            json!({"service":service_value(&state, scope, state.services.get(&key).ok_or(EcsError::Internal)?)}),
         )
     }
     async fn describe_services(
@@ -1575,7 +1584,7 @@ impl EcsHandler {
             {
                 let state = self.state.lock().map_err(|_| EcsError::Internal)?;
                 if let Some(service) = state.services.get(&key) {
-                    services.push(service_value(scope, service));
+                    services.push(service_value(&state, scope, service));
                 }
             } else {
                 failures.push(json!({"arn":id,"reason":"MISSING"}));
@@ -1588,9 +1597,12 @@ impl EcsHandler {
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
         let name = service_name(scope, &cluster, &input.service)?;
         let key = (scope.clone(), cluster, name);
-        if input.desired_count.is_none() && input.capacity_provider_strategy.is_none() {
+        if input.desired_count.is_none()
+            && input.capacity_provider_strategy.is_none()
+            && !input.force_new_deployment
+        {
             return Err(EcsError::Client(
-                "desiredCount or capacityProviderStrategy is required".into(),
+                "desiredCount, capacityProviderStrategy, or forceNewDeployment is required".into(),
             ));
         }
         if input.desired_count.is_some_and(|desired| desired > 2) {
@@ -1610,17 +1622,26 @@ impl EcsHandler {
             return Err(EcsError::Client("Service is draining".into()));
         }
         if let Some(strategy) = input.capacity_provider_strategy {
-            if strategy.is_empty() != service.capacity_provider_strategy.is_empty() {
-                return Err(EcsError::UnsupportedParameter(
-                    "capacityProviderStrategy mode changes",
-                ));
-            }
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
             validate_strategy(
                 &strategy,
                 active_cluster(&state, scope, &key.1)?.fargate_associated,
             )?;
+            if service.capacity_provider_strategy.is_empty()
+                && !strategy.is_empty()
+                && !input.force_new_deployment
+            {
+                return Err(EcsError::InvalidParameter(
+                    "Switching from launch type to a capacity provider strategy requires forceNewDeployment"
+                        .into(),
+                ));
+            }
             service.capacity_provider_strategy = strategy;
+        }
+        if input.force_new_deployment {
+            service.deployment_id = Some(format!("ecs-svc/{}", uuid::Uuid::new_v4()));
+            service.deployment_ready = false;
+            service.last_error = None;
         }
         if let Some(desired) = input.desired_count {
             service.desired = desired as usize;
@@ -1632,15 +1653,30 @@ impl EcsHandler {
             Some(serde_json::to_value(&service).map_err(|_| EcsError::Internal)?),
         )
         .await?;
-        self.state
-            .lock()
-            .map_err(|_| EcsError::Internal)?
-            .services
-            .insert(key.clone(), service);
-        self.reconcile_service(&key).await?;
-        let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+        {
+            let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            if input.force_new_deployment {
+                for arn in &service.tasks {
+                    if let Some(task) = state.tasks.get_mut(&(scope.clone(), arn.clone())) {
+                        task.replacement_pending = true;
+                    }
+                }
+            }
+            state.services.insert(key.clone(), service);
+        }
+        let reconciliation = self.reconcile_service(&key).await;
+        let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+        if let Err(error) = reconciliation {
+            if !input.force_new_deployment {
+                return Err(error);
+            }
+            // The rollout was accepted durably. The worker retries startup while
+            // existing tasks remain registered and exposes any failure as an event.
+            let service = state.services.get_mut(&key).ok_or(EcsError::Internal)?;
+            service.last_error = Some(AwsError::from(error).message);
+        }
         Ok(
-            json!({"service":service_value(scope, state.services.get(&key).ok_or(EcsError::Internal)?)}),
+            json!({"service":service_value(&state, scope, state.services.get(&key).ok_or(EcsError::Internal)?)}),
         )
     }
     async fn delete_service(&self, input: DeleteService, scope: &Scope) -> Result<Value, EcsError> {
@@ -1687,16 +1723,12 @@ impl EcsHandler {
             )
             .await?;
         }
-        let pending = self
-            .state
-            .lock()
-            .map_err(|_| EcsError::Internal)?
-            .services
-            .get(&key)
-            .cloned()
-            .ok_or(EcsError::Internal)?;
-        if !pending.tasks.is_empty() {
-            return Ok(json!({"service":service_value(scope,&pending)}));
+        {
+            let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            let pending = state.services.get(&key).ok_or(EcsError::Internal)?;
+            if !pending.tasks.is_empty() {
+                return Ok(json!({"service":service_value(&state, scope,pending)}));
+            }
         }
         self.persist(
             scope,
@@ -1714,7 +1746,8 @@ impl EcsHandler {
         deleted.desired = 0;
         deleted.tasks.clear();
         deleted.status = "INACTIVE".into();
-        Ok(json!({"service":service_value(scope, &deleted)}))
+        let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+        Ok(json!({"service":service_value(&state, scope, &deleted)}))
     }
     fn list_tasks(&self, input: ListTasks, scope: &Scope) -> Result<Value, EcsError> {
         let desired =
@@ -1851,10 +1884,19 @@ impl EcsHandler {
                 }
             }
         }
+        let mut retiring = self.replacement_tasks(scope, &active)?;
         while active.len() > service.desired {
-            let Some(arn) = active.last().cloned() else {
+            let Some(arn) = retiring.first().or_else(|| active.last()).cloned() else {
                 break;
             };
+            if service.desired > 0
+                && retiring.contains(&arn)
+                && !self
+                    .replacements_ready(scope, &service.load_balancers, &active, &retiring)
+                    .await?
+            {
+                return Ok(());
+            }
             self.stop_task(
                 StopTask {
                     cluster: Some(cluster.clone()),
@@ -1872,7 +1914,8 @@ impl EcsHandler {
                 .get(&(scope.clone(), arn.clone()))
                 .is_some_and(|task| task.status == "STOPPED")
             {
-                active.pop();
+                active.retain(|task| task != &arn);
+                retiring.retain(|task| task != &arn);
             } else {
                 return Ok(());
             }
@@ -1893,7 +1936,11 @@ impl EcsHandler {
                 }
             }
         }
-        while active.len() < service.desired {
+        // Keep one extra task during a rolling deployment, so existing targets stay
+        // registered while the new target starts and passes its health checks.
+        let target_count =
+            service.desired + usize::from(service.desired > 0 && !retiring.is_empty());
+        while active.len() < target_count {
             let result = self
                 .run_task(
                     RunTask {
@@ -1994,6 +2041,20 @@ impl EcsHandler {
                 }
             }
         }
+        if service.status == "ACTIVE"
+            && service.deployment_id.is_some()
+            && !service.deployment_ready
+            && retiring.is_empty()
+            && active.len() == service.desired
+            && self
+                .replacements_ready(scope, &service.load_balancers, &active, &[])
+                .await?
+        {
+            let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            let service = state.services.get_mut(key).ok_or(EcsError::Internal)?;
+            service.deployment_ready = true;
+            service.last_error = None;
+        }
         if service.status == "DRAINING" && active.is_empty() {
             self.persist(
                 scope,
@@ -2009,6 +2070,62 @@ impl EcsHandler {
                 .remove(key);
         }
         Ok(())
+    }
+    fn replacement_tasks(&self, scope: &Scope, active: &[String]) -> Result<Vec<String>, EcsError> {
+        let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+        Ok(active
+            .iter()
+            .filter(|arn| {
+                state
+                    .tasks
+                    .get(&(scope.clone(), (*arn).clone()))
+                    .is_some_and(|task| task.replacement_pending)
+            })
+            .cloned()
+            .collect())
+    }
+    async fn replacements_ready(
+        &self,
+        scope: &Scope,
+        load_balancers: &[LoadBalancer],
+        active: &[String],
+        retiring: &[String],
+    ) -> Result<bool, EcsError> {
+        let replacements: Vec<_> = active
+            .iter()
+            .filter(|arn| !retiring.contains(arn))
+            .collect();
+        if replacements.is_empty() || load_balancers.is_empty() {
+            return Ok(true);
+        }
+        for arn in replacements {
+            let network = self
+                .state
+                .lock()
+                .map_err(|_| EcsError::Internal)?
+                .tasks
+                .get(&(scope.clone(), arn.clone()))
+                .and_then(|task| task.network.clone())
+                .ok_or(EcsError::Internal)?;
+            for lb in load_balancers {
+                let health = self
+                    .query(
+                        scope,
+                        "elasticloadbalancing",
+                        "DescribeTargetHealth",
+                        &[
+                            ("TargetGroupArn", lb.target_group_arn.clone()),
+                            ("Targets.member.1.Id", network.private_ip.to_string()),
+                            ("Targets.member.1.Port", lb.container_port.to_string()),
+                        ],
+                    )
+                    .await?;
+                if xml_text(&health, "State") != Some("healthy") {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
     fn create_cluster(&self, input: CreateCluster, scope: &Scope) -> Result<Value, EcsError> {
         let name = input.cluster_name.unwrap_or_else(|| "default".into());
@@ -2470,12 +2587,30 @@ fn service_name(scope: &Scope, cluster: &str, id: &str) -> Result<String, EcsErr
     valid_name(name)?;
     Ok(name.to_owned())
 }
-fn service_value(scope: &Scope, service: &ServiceRecord) -> Value {
+fn service_value(state: &State, scope: &Scope, service: &ServiceRecord) -> Value {
     let mut value = json!({"serviceArn":format!("arn:aws:ecs:{}:{}:service/{}/{}",scope.region,scope.account,service.cluster,service.name),
         "serviceName":service.name,"clusterArn":scope.cluster_arn(&service.cluster),"status":service.status,
         "desiredCount":service.desired,"runningCount":service.tasks.len(),"pendingCount":0,
         "taskDefinition":service.definition,"launchType":"FARGATE","platformVersion":"1.4.0",
         "loadBalancers":service.load_balancers,"healthCheckGracePeriodSeconds":service.health_grace_seconds,"deployments":[],"events":service.last_error.as_ref().map(|message| vec![json!({"id":"locallycloud-reconcile","message":message})]).unwrap_or_default(),"enableExecuteCommand":false});
+    if let Some(id) = &service.deployment_id {
+        let running = service
+            .tasks
+            .iter()
+            .filter(|arn| {
+                state
+                    .tasks
+                    .get(&(scope.clone(), (*arn).clone()))
+                    .is_some_and(|task| task.status == "RUNNING" && !task.replacement_pending)
+            })
+            .count();
+        let completed = service.deployment_ready && running == service.desired;
+        value["deployments"] = json!([{
+            "id": id, "status": "PRIMARY", "taskDefinition": service.definition,
+            "desiredCount": service.desired, "runningCount": running, "pendingCount": 0,
+            "rolloutState": if completed { "COMPLETED" } else { "IN_PROGRESS" }
+        }]);
+    }
     if !service.capacity_provider_strategy.is_empty() {
         value["capacityProviderStrategy"] = json!(service.capacity_provider_strategy);
         if let Some(fields) = value.as_object_mut() {
@@ -2836,6 +2971,8 @@ struct UpdateService {
     service: String,
     desired_count: Option<u32>,
     capacity_provider_strategy: Option<Vec<CapacityProviderStrategyItem>>,
+    #[serde(default)]
+    force_new_deployment: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2888,7 +3025,6 @@ enum EcsError {
     InvalidParameter(String),
     ClusterNotFound(String),
     ResourceInUse(String),
-    UnsupportedParameter(&'static str),
     UnknownOperation,
     Internal,
 }
@@ -2931,11 +3067,6 @@ impl From<EcsError> for AwsError {
             EcsError::ResourceInUse(message) => {
                 AwsError::new("ResourceInUseException", message, 400)
             }
-            EcsError::UnsupportedParameter(parameter) => AwsError::new(
-                "UnsupportedOperation",
-                format!("{parameter} is not supported"),
-                400,
-            ),
             EcsError::UnknownOperation => AwsError::new(
                 "UnknownOperationException",
                 "ECS operation is not supported",

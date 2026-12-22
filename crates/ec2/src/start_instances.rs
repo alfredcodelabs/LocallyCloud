@@ -82,7 +82,7 @@ impl Ec2Handler {
                 Ec2Error::new("InvalidInstanceID.NotFound", "The instance does not exist")
             })?;
             match old.state {
-                InstanceState::Running => return Ok((old, false)),
+                InstanceState::Running => return Ok((old, None)),
                 InstanceState::Stopped => {}
                 _ => {
                     return Err(Ec2Error::new(
@@ -106,6 +106,16 @@ impl Ec2Handler {
                     "The instance network configuration is unavailable",
                 ));
             }
+            let zone = scope
+                .subnets
+                .get(&old.spec.subnet_id)
+                .map(|subnet| subnet.zone.clone())
+                .ok_or_else(|| {
+                    Ec2Error::new(
+                        "IncorrectInstanceState",
+                        "The instance subnet is unavailable",
+                    )
+                })?;
             let mut proposed = old.clone();
             proposed.state = InstanceState::Pending;
             proposed.endpoint = None;
@@ -114,7 +124,7 @@ impl Ec2Handler {
                 &[Change::put("instance", &operation_id, &proposed)?],
             )?;
             scope.instances.insert(operation_id, proposed);
-            Ok::<_, Ec2Error>((old, true))
+            Ok::<_, Ec2Error>((old, Some(zone)))
         })
         .await
         .map_err(|_| {
@@ -123,13 +133,20 @@ impl Ec2Handler {
                 "EC2 instance preparation worker unavailable",
             )
         })??;
-        let (old, launch) = previous;
-        if !launch {
+        let (old, zone) = previous;
+        let Some(zone) = zone else {
             return Ok(state_change(&id, old.state, old.state));
-        }
+        };
         let result = async {
             runtime
-                .start_instance(&old.spec)
+                .start_instance(
+                    &old.spec,
+                    InstanceLaunchIdentity {
+                        account_id: &old.owner,
+                        region: &key.1,
+                        availability_zone: &zone,
+                    },
+                )
                 .await
                 .map_err(|_| Ec2Error::new("InternalError", "Instance runtime failed to start"))?;
             if !probe_instance(runtime.as_ref(), &old.spec).await {

@@ -57,6 +57,7 @@ struct QueryHandler {
     fail_remove: AtomicBool,
     registered: Mutex<bool>,
     unhealthy: AtomicBool,
+    initial_health: AtomicBool,
     drain_seconds: std::sync::atomic::AtomicU64,
 }
 #[async_trait]
@@ -96,10 +97,13 @@ impl NativeHandler for QueryHandler {
                 "<ok/>"
             }
             "Action=DescribeTargetHealth" => {
-                if self.unhealthy.load(Ordering::SeqCst) {
-                    "<State>unhealthy</State>"
-                } else {
-                    "<State>healthy</State>"
+                match (
+                    self.unhealthy.load(Ordering::SeqCst),
+                    self.initial_health.load(Ordering::SeqCst),
+                ) {
+                    (true, _) => "<State>unhealthy</State>",
+                    (false, true) => "<State>initial</State>",
+                    (false, false) => "<State>healthy</State>",
                 }
             }
             _ => panic!("unexpected action {action}"),
@@ -1094,4 +1098,142 @@ async fn fargate_cluster_defaults_survive_restore_and_retries_keep_their_placeme
     let replay = handler.process_async(&request).await.unwrap();
     assert_eq!(placed, replay);
     assert_eq!(runtime.launches.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn fargate_service_transitions_roll_forward_and_preserve_existing_tasks_on_revert() {
+    // Deployment and revert semantics: https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_UpdateService.html
+    let (mut handler, _, query, _directory, _) = persistent_fixture().await;
+    let runtime = enable_execution(&mut handler);
+    let policy = Arc::new(RolePolicy::default());
+    handler
+        .registry
+        .upgrade()
+        .unwrap()
+        .register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            query.clone(),
+            policy.clone(),
+        );
+    let strategy = json!([{"capacityProvider":"FARGATE","base":0,"weight":1}]);
+    handler.process_async(&wire_request("PutClusterCapacityProviders", json!({
+        "cluster":"web","capacityProviders":["FARGATE"],"defaultCapacityProviderStrategy":strategy
+    }))).await.unwrap();
+    handler
+        .process_async(&wire_request("CreateService", input()))
+        .await
+        .unwrap();
+    let key = (scope(), "web".to_owned(), "web".to_owned());
+    let original = handler.state.lock().unwrap().services[&key].tasks[0].clone();
+
+    let update = |strategy, force| {
+        wire_request(
+            "UpdateService",
+            json!({
+                "cluster":"web","service":"web","capacityProviderStrategy":strategy,"forceNewDeployment":force
+            }),
+        )
+    };
+    assert!(matches!(
+        handler
+            .process_async(&update(strategy.clone(), false))
+            .await,
+        Err(EcsError::InvalidParameter(_))
+    ));
+    let saved = handler.persistence.as_ref().unwrap().restore().unwrap();
+    assert!(saved.services[&key].capacity_provider_strategy.is_empty());
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1);
+
+    policy.deny_operator.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        handler.process_async(&update(strategy.clone(), true)).await,
+        Err(EcsError::AccessDenied)
+    ));
+    policy.deny_operator.store(false, Ordering::SeqCst);
+    {
+        let operator_calls = policy.operator_calls.lock().unwrap();
+        assert_eq!(
+            operator_calls.last().unwrap().context["ecs:capacity-provider"],
+            vec![scope().fargate_provider_arn()]
+        );
+    }
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1);
+
+    runtime.fail_start.store(true, Ordering::SeqCst);
+    let accepted = handler
+        .process_async(&update(strategy.clone(), true))
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted["service"]["deployments"][0]["rolloutState"],
+        "IN_PROGRESS"
+    );
+    assert!(accepted["service"]["events"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("injected"));
+    assert!(runtime.running(original.rsplit('/').next().unwrap()).await);
+    let durable = handler.persistence.as_ref().unwrap().restore().unwrap();
+    assert_eq!(
+        durable.services[&key].deployment_id.as_deref(),
+        accepted["service"]["deployments"][0]["id"].as_str()
+    );
+    assert!(!durable.services[&key].capacity_provider_strategy.is_empty());
+
+    runtime.fail_start.store(false, Ordering::SeqCst);
+    query.initial_health.store(true, Ordering::SeqCst);
+    {
+        let _guard = handler.reconcile_lock.lock().await;
+        handler.reconcile_service(&key).await.unwrap();
+        handler.reconcile_service(&key).await.unwrap();
+    }
+    assert_eq!(handler.state.lock().unwrap().services[&key].tasks.len(), 2);
+    assert!(runtime.running(original.rsplit('/').next().unwrap()).await);
+
+    query.initial_health.store(false, Ordering::SeqCst);
+    {
+        let _guard = handler.reconcile_lock.lock().await;
+        handler.reconcile_service(&key).await.unwrap();
+    }
+    let describe = handler
+        .process_async(&wire_request(
+            "DescribeServices",
+            json!({
+                "cluster":"web","services":["web"]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        describe["services"][0]["deployments"][0]["rolloutState"],
+        "COMPLETED"
+    );
+    assert!(!runtime.running(original.rsplit('/').next().unwrap()).await);
+
+    let service = handler
+        .process_async(&update(json!([]), false))
+        .await
+        .unwrap();
+    assert_eq!(service["service"]["launchType"], FARGATE);
+    assert_eq!(runtime.launches.lock().unwrap().len(), 3);
+    let current = handler.state.lock().unwrap().services[&key].tasks[0].clone();
+    assert!(handler.state.lock().unwrap().tasks[&(scope(), current)].uses_capacity_provider);
+    let saved = handler.persistence.as_ref().unwrap().restore().unwrap();
+    assert!(saved.services[&key].capacity_provider_strategy.is_empty());
+    let scaled = handler
+        .process_async(&wire_request(
+            "UpdateService",
+            json!({
+                "cluster":"web","service":"web","desiredCount":0,"forceNewDeployment":true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        scaled["service"]["deployments"][0]["rolloutState"],
+        "COMPLETED"
+    );
+    assert_eq!(scaled["service"]["runningCount"], 0);
+    assert_eq!(runtime.launches.lock().unwrap().len(), 3);
 }
