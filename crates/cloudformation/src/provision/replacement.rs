@@ -137,6 +137,21 @@ const RULES: &[Rule] = &[
         create_only: &[("/Name", None)],
     },
     Rule {
+        resource_type: super::schedule_group::RESOURCE_TYPE,
+        name: Some("/Name"),
+        create_only: &[("/Name", None)],
+    },
+    Rule {
+        resource_type: super::secret::RESOURCE_TYPE,
+        name: Some("/Name"),
+        create_only: &[("/Name", None)],
+    },
+    Rule {
+        resource_type: super::log_metric_filter::RESOURCE_TYPE,
+        name: None,
+        create_only: &[("/FilterName", None), ("/LogGroupName", None)],
+    },
+    Rule {
         resource_type: "AWS::KMS::Alias",
         name: Some("/AliasName"),
         create_only: &[("/AliasName", None)],
@@ -255,8 +270,16 @@ pub(crate) fn same_physical_resource(
     next_id: &str,
     next_properties: Option<&Value>,
 ) -> bool {
+    if resource_type == super::iam_policy::RESOURCE_TYPE {
+        // An inline policy is updated in place even when its Ref (PolicyName) changes.
+        return true;
+    }
+    let group_scoped = matches!(
+        resource_type,
+        super::log_subscription::RESOURCE_TYPE | super::log_metric_filter::RESOURCE_TYPE
+    );
     prior_id == next_id
-        && (resource_type != super::log_subscription::RESOURCE_TYPE
+        && (!group_scoped
             || prior_properties
                 .and_then(|props| props.get("LogGroupName"))
                 .zip(next_properties.and_then(|props| props.get("LogGroupName")))

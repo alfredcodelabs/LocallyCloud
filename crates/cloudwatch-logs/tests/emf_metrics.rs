@@ -92,11 +92,19 @@ fn setup() -> (Arc<ServiceRegistry>, Arc<RecordingSink>) {
 }
 
 async fn call(registry: &ServiceRegistry, operation: &str, body: Value) -> (u16, Value) {
+    call_with_headers(registry, operation, body, HeaderMap::new()).await
+}
+
+async fn call_with_headers(
+    registry: &ServiceRegistry,
+    operation: &str,
+    body: Value,
+    mut headers: HeaderMap,
+) -> (u16, Value) {
     let handler = registry
         .lookup(&ServiceName::new("logs"))
         .and_then(|entry| entry.handler)
         .unwrap();
-    let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/x-amz-json-1.1"),
@@ -275,6 +283,50 @@ async fn create_group_with_error_filter(registry: &ServiceRegistry, group: &str)
     });
     let (status, body) = call(registry, "PutMetricFilter", filter).await;
     assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn metric_filter_internal_create_only_preserves_existing_filter() {
+    let (registry, _) = setup();
+    let group = "/app/create-only";
+    create_group_with_error_filter(&registry, group).await;
+    let replacement = json!({
+        "logGroupName": group,
+        "filterName": "errors",
+        "filterPattern": "WARN",
+        "metricTransformations": [{
+            "metricName": "WarningCount",
+            "metricNamespace": "App",
+            "metricValue": "1"
+        }]
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+    headers.insert(
+        "x-locallycloud-verified-internal-scope",
+        HeaderValue::from_static("1"),
+    );
+    let (status, body) = call_with_headers(
+        &registry,
+        "PutMetricFilter",
+        replacement.clone(),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["__type"], "ResourceAlreadyExistsException");
+    let query = json!({ "logGroupName": group });
+    let (status, body) = call(&registry, "DescribeMetricFilters", query.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["metricFilters"][0]["filterPattern"], "ERROR");
+
+    headers.remove("x-locallycloud-verified-internal-scope");
+    let (status, body) =
+        call_with_headers(&registry, "PutMetricFilter", replacement, headers).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = call(&registry, "DescribeMetricFilters", query).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["metricFilters"][0]["filterPattern"], "WARN");
 }
 
 async fn put_messages(registry: &ServiceRegistry, group: &str, messages: &[String], now: i64) {

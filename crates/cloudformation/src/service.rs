@@ -3176,17 +3176,7 @@ fn check_capabilities(q: &Query, template: &Template) -> Result<(), CfnError> {
     if iam.is_empty() {
         return Ok(());
     }
-    let named = iam.iter().any(|resource| {
-        [
-            "RoleName",
-            "PolicyName",
-            "UserName",
-            "GroupName",
-            "InstanceProfileName",
-        ]
-        .iter()
-        .any(|key| resource.properties.get(*key).is_some())
-    });
+    let named = iam.iter().any(has_named_iam_resource);
     let capabilities: Vec<_> = (1..)
         .map(|index| q.get(&format!("Capabilities.member.{index}")))
         .take_while(Option::is_some)
@@ -3213,6 +3203,21 @@ fn check_capabilities(q: &Query, template: &Template) -> Result<(), CfnError> {
             "Requires capabilities : [{required}]"
         )))
     }
+}
+
+fn has_named_iam_resource(resource: &crate::template::ResourceDecl) -> bool {
+    if resource.resource_type == crate::provision::iam_policy::RESOURCE_TYPE {
+        return false;
+    }
+    [
+        "RoleName",
+        "PolicyName",
+        "UserName",
+        "GroupName",
+        "InstanceProfileName",
+    ]
+    .iter()
+    .any(|key| resource.properties.get(*key).is_some())
 }
 
 fn parameter_no_echo(definition: &Value) -> bool {

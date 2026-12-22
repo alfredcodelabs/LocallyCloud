@@ -20,7 +20,7 @@ use crate::pagination::{DescribePaginator, EventPaginator, StreamDescribePaginat
 use crate::protocol::Operation;
 use crate::query_worker::QueryWorker;
 use crate::retention::RetentionWorker;
-use crate::store::LogsStore;
+use crate::store::{FilterWrite, LogsStore};
 use crate::subscription_delivery::SubscriptionDeliveryWorker;
 use crate::{events, groups, insights, metric_filters, protocol, streams, subscriptions};
 
@@ -560,7 +560,13 @@ impl LogsApi {
                         "a concrete Monitoring metric receiver is required".into(),
                     ));
                 }
-                metric_filters::put(&self.store, decode(body)?, scope, self.clock.now_ms())?;
+                metric_filters::put(
+                    &self.store,
+                    decode(body)?,
+                    scope,
+                    self.clock.now_ms(),
+                    filter_write_mode(headers),
+                )?;
                 Ok(json!({}))
             }
             Operation::DescribeMetricFilters => {
@@ -584,24 +590,13 @@ impl LogsApi {
                         "subscription destination is unavailable".into(),
                     )
                 })?;
-                let mode = if headers
-                    .get("x-locallycloud-verified-internal-scope")
-                    .is_some_and(|value| value == "1")
-                    && headers
-                        .get(http::header::IF_NONE_MATCH)
-                        .is_some_and(|value| value == "*")
-                {
-                    subscriptions::SubscriptionWrite::CreateOnly
-                } else {
-                    subscriptions::SubscriptionWrite::Upsert
-                };
                 subscriptions::put(
                     &self.store,
                     &registry,
                     decode(body)?,
                     scope,
                     self.clock.now_ms(),
-                    mode,
+                    filter_write_mode(headers),
                     request,
                 )
                 .await?;
@@ -705,6 +700,20 @@ impl LogsApi {
 fn decode<T: DeserializeOwned>(body: Value) -> Result<T, LogsError> {
     serde_json::from_value(body)
         .map_err(|_| LogsError::InvalidParameter("request parameters are invalid".into()))
+}
+
+fn filter_write_mode(headers: &http::HeaderMap) -> FilterWrite {
+    if headers
+        .get("x-locallycloud-verified-internal-scope")
+        .is_some_and(|value| value == "1")
+        && headers
+            .get(http::header::IF_NONE_MATCH)
+            .is_some_and(|value| value == "*")
+    {
+        FilterWrite::CreateOnly
+    } else {
+        FilterWrite::Upsert
+    }
 }
 
 #[async_trait]

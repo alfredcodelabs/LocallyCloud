@@ -16,7 +16,7 @@ use crate::protocol::{
     MetricFilterDescription, MetricFilterMatchRecord, MetricTransformation, PutMetricFilterRequest,
     TestMetricFilterRequest, TestMetricFilterResponse,
 };
-use crate::store::LogsStore;
+use crate::store::{FilterWrite, LogsStore};
 
 const MAX_FILTERS_PER_GROUP: usize = 100;
 const MAX_REGEX_PER_GROUP: usize = 5;
@@ -28,6 +28,7 @@ pub fn put(
     request: PutMetricFilterRequest,
     scope: ScopeKey,
     now_ms: i64,
+    mode: FilterWrite,
 ) -> Result<(), LogsError> {
     validate_group_name(&request.log_group_name)?;
     validate_filter_name(&request.filter_name)?;
@@ -66,6 +67,7 @@ pub fn put(
         },
         MAX_FILTERS_PER_GROUP,
         MAX_REGEX_PER_GROUP,
+        mode,
     )
 }
 

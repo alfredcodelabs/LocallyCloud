@@ -586,6 +586,7 @@ mod tests {
                 },
                 100,
                 5,
+                crate::store::FilterWrite::Upsert,
             )
             .unwrap();
     }
@@ -613,7 +614,7 @@ mod tests {
                 },
                 2,
                 5,
-                crate::subscriptions::SubscriptionWrite::Upsert,
+                crate::store::FilterWrite::Upsert,
             )
             .unwrap();
         append(&store, &key, "private order one", 1_700_000_000_000);

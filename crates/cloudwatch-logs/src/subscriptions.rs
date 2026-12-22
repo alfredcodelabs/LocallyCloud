@@ -17,7 +17,7 @@ use crate::protocol::{
     DescribeSubscriptionFiltersResponse, PutSubscriptionFilterRequest,
     SubscriptionFilterDescription,
 };
-use crate::store::LogsStore;
+use crate::store::{FilterWrite, LogsStore};
 use crate::subscription_delivery::lambda_call;
 use crate::subscription_target::Destination;
 use locallycloud_core::handler::ServiceRequest;
@@ -27,19 +27,13 @@ const MAX_REGEX_PER_GROUP: usize = 5;
 const MAX_DESCRIBE_LIMIT: u16 = 50;
 const MAX_SUBSCRIPTION_TOKEN_BYTES: usize = 8192;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SubscriptionWrite {
-    Upsert,
-    CreateOnly,
-}
-
 pub(crate) async fn put(
     store: &LogsStore,
     registry: &ServiceRegistry,
     request: PutSubscriptionFilterRequest,
     scope: ScopeKey,
     now_ms: i64,
-    mode: SubscriptionWrite,
+    mode: FilterWrite,
     operator: &ServiceRequest,
 ) -> Result<(), LogsError> {
     validate_group_name(&request.log_group_name)?;

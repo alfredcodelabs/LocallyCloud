@@ -50,11 +50,11 @@ pub(super) fn render_template_summary(template: &Template, include_types: bool) 
     }
     let iam = resources
         .iter()
-        .filter(|r| r.resource_type == "AWS::IAM::Role")
+        .filter(|r| r.resource_type.starts_with("AWS::IAM::"))
         .collect::<Vec<_>>();
     let capabilities = if iam.is_empty() {
         String::new()
-    } else if iam.iter().any(|r| r.properties.get("RoleName").is_some()) {
+    } else if iam.iter().copied().any(super::has_named_iam_resource) {
         "<Capabilities><member>CAPABILITY_NAMED_IAM</member></Capabilities>".to_string()
     } else {
         "<Capabilities><member>CAPABILITY_IAM</member></Capabilities>".to_string()
@@ -185,6 +185,7 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::ElasticLoadBalancingV2::Listener" => &["ListenerArn"],
         "AWS::ElasticLoadBalancingV2::LoadBalancer" => &["LoadBalancerArn"],
         "AWS::Logs::LogGroup" => &["LogGroupName"],
+        crate::provision::log_metric_filter::RESOURCE_TYPE => &["LogGroupName,FilterName"],
         "AWS::Logs::LogStream" => &["LogGroupName,LogStreamName"],
         "AWS::Logs::SubscriptionFilter" => &["FilterName,LogGroupName"],
         "AWS::Events::EventBus" | "AWS::Kinesis::Stream" | "AWS::Scheduler::Schedule" => &["Name"],
@@ -197,6 +198,9 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::ApiGateway::Authorizer" => &["RestApiId,AuthorizerId"],
         "AWS::ApiGateway::Resource" => &["RestApiId,ResourceId"],
         "AWS::ApiGateway::Method" => &["RestApiId,ResourceId,HttpMethod"],
+        crate::provision::iam_policy::RESOURCE_TYPE => &["Id"],
+        crate::provision::schedule_group::RESOURCE_TYPE => &["Name"],
+        crate::provision::secret::RESOURCE_TYPE => &["Id"],
         "AWS::IAM::Role" => &["RoleName"],
         "AWS::EC2::RouteTable" => &["RouteTableId"],
         "AWS::EC2::Route" => &["RouteTableId,CidrBlock"],
@@ -249,7 +253,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 15, // Additional resource identifiers have schema or observed coverage below.
+            expected.len() + 19, // Additional resource identifiers have schema or observed coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -276,6 +280,33 @@ mod tests {
         assert!(summary.contains(
             "<ResourceIdentifiers><member>EventBusName,StatementId</member></ResourceIdentifiers>"
         ));
+    }
+
+    #[test]
+    fn accounting_resource_identifiers_match_aws_get_template_summary() {
+        // Measured on AWS us-east-1 with a synthetic template.
+        let template = Template::parse(
+            &serde_json::json!({"Resources":{
+                "Policy":{"Type":"AWS::IAM::Policy","Properties":{"PolicyName":"sample"}},
+                "Group":{"Type":"AWS::Scheduler::ScheduleGroup"},
+                "Filter":{"Type":"AWS::Logs::MetricFilter"},
+                "Secret":{"Type":"AWS::SecretsManager::Secret"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let summary = render_template_summary(&template, true);
+        assert!(summary.contains("<Capabilities><member>CAPABILITY_IAM</member></Capabilities>"));
+        for (logical, identifiers) in [
+            ("Policy", "Id"),
+            ("Group", "Name"),
+            ("Filter", "LogGroupName,FilterName"),
+            ("Secret", "Id"),
+        ] {
+            assert!(summary.contains(&format!(
+                "<LogicalResourceIds><member>{logical}</member></LogicalResourceIds><ResourceIdentifiers><member>{identifiers}</member></ResourceIdentifiers>"
+            )));
+        }
     }
 
     #[test]

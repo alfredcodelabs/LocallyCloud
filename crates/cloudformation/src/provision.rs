@@ -40,6 +40,7 @@ mod firehose;
 mod global_endpoints;
 #[cfg(test)]
 mod glue_tests;
+pub(crate) mod iam_policy;
 mod kinesis;
 #[cfg(test)]
 mod kms_rotation_tests;
@@ -54,9 +55,12 @@ pub(crate) use replacement::{
 };
 mod athena;
 mod s3_configuration;
+pub(crate) mod schedule_group;
 mod scheduler;
+pub(crate) mod secret;
 mod ssm;
 pub(crate) use ssm::validate_ssm_parameter_properties;
+pub(crate) mod log_metric_filter;
 mod log_subscription;
 mod ses;
 mod sns_policy;
@@ -117,6 +121,7 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::Glue::Table",
     "AWS::Athena::WorkGroup",
     "AWS::SSM::Parameter",
+    secret::RESOURCE_TYPE,
     "AWS::KMS::Key",
     "AWS::KMS::Alias",
     "AWS::SES::EmailIdentity",
@@ -129,12 +134,15 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::Events::Rule",
     "AWS::Pipes::Pipe",
     "AWS::Scheduler::Schedule",
+    schedule_group::RESOURCE_TYPE,
     "AWS::CloudWatch::Alarm",
     "AWS::Logs::LogGroup",
     "AWS::Logs::LogStream",
+    log_metric_filter::RESOURCE_TYPE,
     "AWS::Logs::SubscriptionFilter",
     "AWS::StepFunctions::StateMachine",
     "AWS::IAM::Role",
+    iam_policy::RESOURCE_TYPE,
     "AWS::Lambda::Function",
     "AWS::Lambda::Version",
     "AWS::Lambda::Permission",
@@ -167,6 +175,24 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
 
 pub fn is_supported_resource_type(resource_type: &str) -> bool {
     SUPPORTED_RESOURCE_TYPES.contains(&resource_type) || is_custom_resource(resource_type)
+}
+
+pub(crate) fn validate_added_resource_properties(
+    logical: &str,
+    resource_type: &str,
+    props: &Value,
+) -> Result<(), CfnError> {
+    match resource_type {
+        iam_policy::RESOURCE_TYPE => {
+            ensure_known_properties(logical, resource_type, props, iam_policy::PROPERTIES)
+        }
+        log_metric_filter::RESOURCE_TYPE => {
+            log_metric_filter::validate_metric_filter_properties(logical, resource_type, props)
+        }
+        schedule_group::RESOURCE_TYPE => schedule_group::validate_property_names(logical, props),
+        secret::RESOURCE_TYPE => secret::validate_secret_properties(logical, resource_type, props),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Clone)]
@@ -346,6 +372,7 @@ impl Provisioner {
             }
             "AWS::Glue::Database" => self.glue_database(logical_id, properties).await,
             "AWS::Glue::Table" => self.glue_table(logical_id, properties).await,
+            secret::RESOURCE_TYPE => self.secret(logical_id, stack_name, properties).await,
             "AWS::SSM::Parameter" => self.ssm_parameter(logical_id, stack_name, properties).await,
             "AWS::Athena::WorkGroup" => self.athena_workgroup(logical_id, properties).await,
             "AWS::KMS::Key" => self.kms_key(logical_id, properties).await,
@@ -358,6 +385,10 @@ impl Provisioner {
             event_bus_policy::RESOURCE_TYPE => self.event_bus_policy(logical_id, properties).await,
             "AWS::Events::Rule" => self.events_rule(logical_id, stack_name, properties).await,
             "AWS::Pipes::Pipe" => self.pipes_pipe(logical_id, stack_name, properties).await,
+            schedule_group::RESOURCE_TYPE => {
+                self.scheduler_schedule_group(logical_id, stack_name, properties)
+                    .await
+            }
             "AWS::Scheduler::Schedule" => {
                 self.scheduler_schedule(logical_id, stack_name, properties)
                     .await
@@ -367,6 +398,10 @@ impl Provisioner {
                     .await
             }
             "AWS::Logs::LogGroup" => self.logs_group(logical_id, stack_name, properties).await,
+            log_metric_filter::RESOURCE_TYPE => {
+                self.logs_metric_filter(logical_id, stack_name, properties)
+                    .await
+            }
             "AWS::Logs::LogStream" => self.logs_stream(logical_id, stack_name, properties).await,
             "AWS::Logs::SubscriptionFilter" => {
                 self.logs_subscription(logical_id, stack_name, properties)
@@ -376,6 +411,7 @@ impl Provisioner {
                 self.stepfunctions_state_machine(logical_id, stack_name, properties)
                     .await
             }
+            iam_policy::RESOURCE_TYPE => self.iam_policy(logical_id, properties).await,
             "AWS::IAM::Role" => self.iam_role(logical_id, stack_name, properties).await,
             "AWS::Lambda::Function" => {
                 self.lambda_function(logical_id, stack_name, properties)
@@ -686,6 +722,10 @@ impl Provisioner {
                 self.update_glue_table(logical_id, current, previous_properties, properties)
                     .await
             }
+            secret::RESOURCE_TYPE => {
+                self.update_secret(logical_id, current, previous_properties, properties)
+                    .await
+            }
             "AWS::SSM::Parameter" => {
                 self.update_ssm_parameter(logical_id, current, previous_properties, properties)
                     .await
@@ -766,6 +806,15 @@ impl Provisioner {
                 )
                 .await
             }
+            schedule_group::RESOURCE_TYPE => {
+                self.update_scheduler_schedule_group(
+                    logical_id,
+                    current,
+                    previous_properties,
+                    properties,
+                )
+                .await
+            }
             "AWS::Scheduler::Schedule" => {
                 self.update_scheduler_schedule(
                     logical_id,
@@ -792,6 +841,10 @@ impl Provisioner {
                 self.update_logs_group(logical_id, current, previous_properties, properties)
                     .await
             }
+            log_metric_filter::RESOURCE_TYPE => {
+                self.update_logs_metric_filter(logical_id, current, properties)
+                    .await
+            }
             "AWS::Logs::LogStream" => {
                 self.update_logs_stream(logical_id, current, previous_properties, properties)
                     .await
@@ -808,6 +861,10 @@ impl Provisioner {
                     properties,
                 )
                 .await
+            }
+            iam_policy::RESOURCE_TYPE => {
+                self.update_iam_policy(logical_id, previous_properties, properties, current)
+                    .await
             }
             "AWS::IAM::Role" => {
                 self.update_iam_role(
@@ -1154,6 +1211,7 @@ impl Provisioner {
             }
             "AWS::Glue::Database" => self.delete_glue_database(physical_id, properties).await,
             "AWS::Glue::Table" => self.delete_glue_table(physical_id, properties).await,
+            secret::RESOURCE_TYPE => self.delete_secret(physical_id).await,
             "AWS::SSM::Parameter" => self.delete_ssm_parameter(physical_id).await,
             "AWS::Athena::WorkGroup" => self.delete_athena_workgroup(physical_id, properties).await,
             "AWS::KMS::Key" => self.delete_kms_key(physical_id, properties).await,
@@ -1165,12 +1223,19 @@ impl Provisioner {
             event_bus_policy::RESOURCE_TYPE => self.delete_event_bus_policy(physical_id).await,
             "AWS::Events::Rule" => self.delete_events_rule(physical_id, properties).await,
             "AWS::Pipes::Pipe" => self.delete_pipes_pipe(physical_id).await,
+            schedule_group::RESOURCE_TYPE => {
+                self.delete_scheduler_schedule_group(physical_id).await
+            }
             "AWS::Scheduler::Schedule" => {
                 self.delete_scheduler_schedule(physical_id, properties)
                     .await
             }
             "AWS::CloudWatch::Alarm" => self.delete_monitoring_alarm(physical_id).await,
             "AWS::Logs::LogGroup" => self.delete_logs_group(physical_id).await,
+            log_metric_filter::RESOURCE_TYPE => {
+                self.delete_logs_metric_filter(physical_id, properties)
+                    .await
+            }
             "AWS::Logs::LogStream" => {
                 self.delete_logs_stream(logs_stream_group(properties)?, physical_id)
                     .await
@@ -1181,6 +1246,7 @@ impl Provisioner {
             "AWS::StepFunctions::StateMachine" => {
                 self.delete_stepfunctions_state_machine(physical_id).await
             }
+            iam_policy::RESOURCE_TYPE => self.delete_iam_policy(physical_id, properties).await,
             "AWS::IAM::Role" => self.delete_role(physical_id, properties).await,
             "AWS::Lambda::Function" => self.delete_function(physical_id).await,
             // The physical id is only the published-version ARN and the current Lambda backend
@@ -1920,8 +1986,8 @@ impl Provisioner {
             self.set_event_bus_policy(name, props.get("Policy"), logical_id)
                 .await?;
         }
-        let previous_tags = event_bus_tags(logical_id, previous)?;
-        let next_tags = event_bus_tags(logical_id, props)?;
+        let previous_tags = parse_cfn_tags(logical_id, "AWS::Events::EventBus", previous)?;
+        let next_tags = parse_cfn_tags(logical_id, "AWS::Events::EventBus", props)?;
         let arn = current.attributes.get("Arn").ok_or_else(|| {
             CfnError::ResourceFailed(format!(
                 "AWS::Events::EventBus resource {logical_id} has no Arn"
@@ -7304,7 +7370,7 @@ fn validate_event_bus_properties(logical_id: &str, props: &Value) -> Result<(), 
             )));
         }
     }
-    event_bus_tags(logical_id, props)?;
+    parse_cfn_tags(logical_id, "AWS::Events::EventBus", props)?;
     Ok(())
 }
 
@@ -7312,8 +7378,9 @@ fn event_bus_resource_name(props: &Value, logical_id: &str) -> Result<String, Cf
     required_property(props, "Name", logical_id)
 }
 
-fn event_bus_tags(
+fn parse_cfn_tags(
     logical_id: &str,
+    resource_type: &str,
     props: &Value,
 ) -> Result<std::collections::BTreeMap<String, String>, CfnError> {
     let Some(tags) = props.get("Tags") else {
@@ -7321,7 +7388,7 @@ fn event_bus_tags(
     };
     let tags = tags.as_array().ok_or_else(|| {
         CfnError::Validation(format!(
-            "AWS::Events::EventBus resource {logical_id} requires Tags to be an array"
+            "{resource_type} resource {logical_id} requires Tags to be an array"
         ))
     })?;
     let mut output = std::collections::BTreeMap::new();
@@ -7332,12 +7399,12 @@ fn event_bus_tags(
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 CfnError::Validation(format!(
-                    "AWS::Events::EventBus resource {logical_id} requires non-empty tag keys"
+                    "{resource_type} resource {logical_id} requires non-empty tag keys"
                 ))
             })?;
         let value = tag.get("Value").and_then(Value::as_str).ok_or_else(|| {
             CfnError::Validation(format!(
-                "AWS::Events::EventBus resource {logical_id} requires string tag values"
+                "{resource_type} resource {logical_id} requires string tag values"
             ))
         })?;
         if tag.as_object().is_none_or(|tag| {
@@ -7345,12 +7412,12 @@ fn event_bus_tags(
                 .any(|field| !matches!(field.as_str(), "Key" | "Value"))
         }) {
             return Err(CfnError::ResourceFailed(format!(
-                "AWS::Events::EventBus resource {logical_id} contains unsupported tag fields"
+                "{resource_type} resource {logical_id} contains unsupported tag fields"
             )));
         }
         if output.insert(key.to_string(), value.to_string()).is_some() {
             return Err(CfnError::Validation(format!(
-                "AWS::Events::EventBus resource {logical_id} has duplicate tag key {key}"
+                "{resource_type} resource {logical_id} has duplicate tag key {key}"
             )));
         }
     }
