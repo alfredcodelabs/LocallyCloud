@@ -30,6 +30,8 @@ mod authorization;
 #[path = "container_instances.rs"]
 mod container_instances;
 use container_instances::ContainerInstanceRecord;
+#[path = "discovery.rs"]
+mod discovery;
 #[path = "ec2_tasks.rs"]
 mod ec2_tasks;
 use ec2_tasks::{Ec2PlacementNetwork, Ec2Reservation, Ec2TaskSize, PlacementOutcome};
@@ -65,8 +67,17 @@ impl Scope {
         )
     }
     fn task_arn(&self, family: &str, revision: usize) -> String {
+        format!("{}{family}:{revision}", self.task_definition_prefix())
+    }
+    fn task_definition_prefix(&self) -> String {
         format!(
-            "arn:aws:ecs:{}:{}:task-definition/{family}:{revision}",
+            "arn:aws:ecs:{}:{}:task-definition/",
+            self.region, self.account
+        )
+    }
+    fn service_arn(&self, cluster: &str, name: &str) -> String {
+        format!(
+            "arn:aws:ecs:{}:{}:service/{cluster}/{name}",
             self.region, self.account
         )
     }
@@ -960,6 +971,10 @@ impl EcsHandler {
                     .map_err(|_| EcsError::Internal)?
             }
             "ListTasks" => self.list_tasks(decode(&request.body)?, &Scope::new(request)),
+            "ListServices" => self.list_services(decode(&request.body)?, &Scope::new(request)),
+            "ListTaskDefinitions" => {
+                self.list_task_definitions(decode(&request.body)?, &Scope::new(request))
+            }
             "RegisterContainerInstance" => {
                 self.register_container_instance(decode(&request.body)?, request)
                     .await
@@ -2226,6 +2241,18 @@ impl EcsHandler {
         let desired =
             DesiredTaskStatus::parse(input.desired_status.as_deref().unwrap_or("RUNNING"))?;
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
+        let family = input.family.as_deref();
+        if let Some(family) = family {
+            valid_name(family)?;
+        }
+        let maximum = discovery::page_size(input.max_results, discovery::MAX_PAGE_SIZE)?;
+        if let Some(token) = &input.next_token {
+            let prefix = format!(
+                "arn:aws:ecs:{}:{}:task/{cluster}/",
+                scope.region, scope.account
+            );
+            discovery::cursor_name(token, &prefix)?;
+        }
         let service = input
             .service_name
             .as_deref()
@@ -2248,20 +2275,22 @@ impl EcsHandler {
                 ));
             }
         }
-        let tasks: Vec<_> = state
+        let tasks = state
             .tasks
             .iter()
             .filter(|((task_scope, _), task)| {
                 task_scope == scope
                     && task.cluster == cluster
                     && desired.matches(&task.status)
+                    && family.is_none_or(|family| task_family(&task.definition) == Some(family))
                     && service
                         .as_deref()
                         .is_none_or(|service| task.service_name.as_deref() == Some(service))
             })
-            .map(|((_, arn), _)| arn.clone())
-            .collect();
-        Ok(json!({"taskArns":tasks}))
+            .map(|((_, arn), _)| arn)
+            .filter(|arn| input.next_token.as_ref().is_none_or(|token| *arn > token))
+            .cloned();
+        Ok(discovery::page("taskArns", tasks, maximum))
     }
     async fn reconcile_service(&self, key: &(Scope, String, String)) -> Result<(), EcsError> {
         let (scope, cluster, _) = key;
@@ -2733,44 +2762,23 @@ impl EcsHandler {
         Ok(json!({"capacityProviders": capacity_providers, "failures": failures}))
     }
     fn list_clusters(&self, input: ListClusters, scope: &Scope) -> Result<Value, EcsError> {
-        let maximum = input.max_results.unwrap_or(100);
-        if !(1..=100).contains(&maximum) {
-            return Err(EcsError::InvalidParameter(
-                "maxResults must be between 1 and 100".into(),
-            ));
-        }
-        let cursor = match input.next_token {
-            Some(token) => {
-                if !token.starts_with(&scope.cluster_arn("")) {
-                    return Err(EcsError::InvalidParameter("Invalid nextToken".into()));
-                }
-                Some(
-                    cluster_name(scope, &token)
-                        .map_err(|_| EcsError::InvalidParameter("Invalid nextToken".into()))?,
-                )
-            }
-            None => None,
-        };
+        let maximum = discovery::page_size(input.max_results, discovery::MAX_PAGE_SIZE)?;
+        let cursor = input
+            .next_token
+            .as_deref()
+            .map(|token| discovery::cursor_name(token, &scope.cluster_arn("")))
+            .transpose()?;
         let state = self.state.lock().map_err(|_| EcsError::Internal)?;
-        let mut names = state
+        let names = state
             .clusters
             .iter()
             .filter(|((entry_scope, name), active)| {
                 entry_scope == scope
                     && active.active
-                    && cursor.as_ref().is_none_or(|cursor| name > cursor)
+                    && cursor.is_none_or(|cursor| name.as_str() > cursor)
             })
-            .map(|((_, name), _)| name);
-        let page: Vec<_> = names
-            .by_ref()
-            .take(maximum as usize)
-            .map(|name| scope.cluster_arn(name))
-            .collect();
-        let mut response = json!({"clusterArns": page});
-        if names.next().is_some() {
-            response["nextToken"] = json!(page.last().expect("nonempty page before continuation"));
-        }
-        Ok(response)
+            .map(|((_, name), _)| scope.cluster_arn(name));
+        Ok(discovery::page("clusterArns", names, maximum))
     }
     fn describe_clusters(&self, input: DescribeClusters, scope: &Scope) -> Result<Value, EcsError> {
         if input.include.as_ref().is_some_and(|include| {
@@ -2979,7 +2987,7 @@ impl EcsHandler {
             &value,
         )?;
         definitions.push(value.clone());
-        Ok(json!({"taskDefinition": value}))
+        Ok(json!({"taskDefinition": task_definition_value(&value)}))
     }
     fn deregister_task_definition(
         &self,
@@ -3004,7 +3012,7 @@ impl EcsHandler {
             &inactive,
         )?;
         *definition = inactive.clone();
-        Ok(json!({"taskDefinition":inactive}))
+        Ok(json!({"taskDefinition":task_definition_value(&inactive)}))
     }
     fn describe_task_definition(
         &self,
@@ -3037,12 +3045,40 @@ impl EcsHandler {
                 }
             })
             .ok_or_else(|| EcsError::Client("Unable to describe task definition".into()))?;
-        let mut response = json!({"taskDefinition": value});
+        let mut response = json!({"taskDefinition": task_definition_value(value)});
         if input.include.is_some() {
             response["tags"] = json!([]);
         }
         Ok(response)
     }
+}
+
+fn task_definition_value(record: &Value) -> Value {
+    let mut value = record.clone();
+    if value["networkMode"] == AWSVPC {
+        for container in value["containerDefinitions"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            for mapping in container
+                .get_mut("portMappings")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if mapping.get("hostPort").is_none() {
+                    mapping["hostPort"] = mapping["containerPort"].clone();
+                }
+            }
+        }
+    }
+    value
+}
+
+fn task_family(definition_arn: &str) -> Option<&str> {
+    let (_, definition) = definition_arn.rsplit_once('/')?;
+    definition.split_once(':').map(|(family, _)| family)
 }
 
 fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
@@ -3065,6 +3101,20 @@ fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
         "launchType":if record.ec2.is_some() {EC2} else {FARGATE},
         "containers":[{"name":record.container,"lastStatus":record.status}],
         "attachments":attachments,"attributes":[]});
+    if let Some(group) = record
+        .service_name
+        .as_ref()
+        .map(|service| format!("service:{service}"))
+        .or_else(|| task_family(&record.definition).map(|family| format!("family:{family}")))
+    {
+        value["group"] = json!(group);
+    }
+    if let Some(network) = &record.network {
+        value["containers"][0]["networkInterfaces"] = json!([{
+            "attachmentId": network.eni_id,
+            "privateIpv4Address": network.private_ip,
+        }]);
+    }
     if let Some(binding) = &record.bridge_binding {
         value["containers"][0]["networkBindings"] = json!([{
             "bindIP": std::net::Ipv4Addr::UNSPECIFIED.to_string(),
@@ -3118,7 +3168,7 @@ fn service_name(scope: &Scope, cluster: &str, id: &str) -> Result<String, EcsErr
     Ok(name.to_owned())
 }
 fn service_value(state: &State, scope: &Scope, service: &ServiceRecord) -> Value {
-    let mut value = json!({"serviceArn":format!("arn:aws:ecs:{}:{}:service/{}/{}",scope.region,scope.account,service.cluster,service.name),
+    let mut value = json!({"serviceArn":scope.service_arn(&service.cluster, &service.name),
         "serviceName":service.name,"clusterArn":scope.cluster_arn(&service.cluster),"status":service.status,
         "desiredCount":service.desired,"runningCount":service.tasks.len(),"pendingCount":0,
         "taskDefinition":service.definition,"launchType":service.launch_type.as_str(),
@@ -3244,10 +3294,7 @@ fn cluster_name(scope: &Scope, id: &str) -> Result<String, EcsError> {
 }
 fn task_identifier(scope: &Scope, id: &str) -> Result<(String, Option<usize>), EcsError> {
     let base = id
-        .strip_prefix(&format!(
-            "arn:aws:ecs:{}:{}:task-definition/",
-            scope.region, scope.account
-        ))
+        .strip_prefix(&scope.task_definition_prefix())
         .unwrap_or(id);
     if base.starts_with("arn:") {
         return Err(EcsError::Client(
@@ -3414,6 +3461,8 @@ struct ContainerDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     entry_point: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    docker_labels: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     environment: Option<Vec<EnvironmentVariable>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     port_mappings: Option<Vec<PortMapping>>,
@@ -3546,6 +3595,9 @@ struct ListTasks {
     cluster: Option<String>,
     service_name: Option<String>,
     desired_status: Option<String>,
+    family: Option<String>,
+    max_results: Option<i64>,
+    next_token: Option<String>,
 }
 
 #[derive(Clone, Copy)]

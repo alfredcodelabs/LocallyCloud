@@ -123,6 +123,7 @@ pub(crate) fn validate_ecs_alb_property_names(
                     "Essential",
                     "Command",
                     "EntryPoint",
+                    "DockerLabels",
                     "Environment",
                     "PortMappings",
                     "LogConfiguration",
@@ -344,6 +345,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ("Essential", "essential"),
                 ("Command", "command"),
                 ("EntryPoint", "entryPoint"),
+                ("DockerLabels", "dockerLabels"),
                 ("Environment", "environment"),
                 ("PortMappings", "portMappings"),
                 ("LogConfiguration", "logConfiguration"),
@@ -1384,6 +1386,7 @@ mod tests {
             "NetworkMode": "awsvpc", "RequiresCompatibilities": ["EC2"],
             "ContainerDefinitions": [{
                 "Name": "app", "Image": "example.com/web:1", "Cpu": 256,
+                "DockerLabels": {"traefik.enable": "true"},
                 "MemoryReservation": 128, "Memory": 512,
                 "PortMappings": [{"ContainerPort": 8080, "HostPort": 8080}]
             }]
@@ -1391,6 +1394,10 @@ mod tests {
         let body = ecs_body("Task", DEFINITION, &definition).unwrap();
         assert!(body.get("cpu").is_none() && body.get("memory").is_none());
         assert_eq!(body["containerDefinitions"][0]["memoryReservation"], 128);
+        assert_eq!(
+            body["containerDefinitions"][0]["dockerLabels"],
+            json!({"traefik.enable": "true"})
+        );
         assert_eq!(
             body["containerDefinitions"][0]["portMappings"][0]["hostPort"],
             8080

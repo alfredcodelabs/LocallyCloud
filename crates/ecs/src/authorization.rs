@@ -22,10 +22,7 @@ impl EcsHandler {
         let service_arn = |value: &str| -> Result<String, EcsError> {
             let cluster = cluster()?;
             let name = service_name(&scope, &cluster, value)?;
-            Ok(format!(
-                "arn:aws:ecs:{}:{}:service/{cluster}/{name}",
-                scope.region, scope.account
-            ))
+            Ok(scope.service_arn(&cluster, &name))
         };
         let task_arn = |value: &str| -> Result<String, EcsError> {
             let prefix = format!("arn:aws:ecs:{}:{}:task/", scope.region, scope.account);
@@ -95,7 +92,12 @@ impl EcsHandler {
                 .into_iter()
                 .map(task_arn)
                 .collect::<Result<Vec<_>, _>>()?,
-            "RegisterTaskDefinition" | "DescribeTaskDefinition" | "ListClusters" | "ListTasks" => {
+            "RegisterTaskDefinition"
+            | "DescribeTaskDefinition"
+            | "ListClusters"
+            | "ListTasks"
+            | "ListServices"
+            | "ListTaskDefinitions" => {
                 vec!["*".into()]
             }
             _ => return Ok(()),
@@ -114,6 +116,7 @@ impl EcsHandler {
                 | "StopTask"
                 | "DescribeTasks"
                 | "ListTasks"
+                | "ListServices"
                 | "DescribeContainerInstances"
         ) {
             context.insert("ecs:cluster".into(), vec![scope.cluster_arn(&cluster()?)]);

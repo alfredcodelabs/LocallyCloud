@@ -886,6 +886,20 @@ async fn public_operator_authorization_blocks_control_mutation_and_forged_guest_
             .unwrap(),
     );
     assert_eq!(handler.handle(run).await.status(), 400);
+    for operation in ["ListServices", "ListTaskDefinitions"] {
+        let input = if operation == "ListServices" {
+            json!({"cluster":"web"})
+        } else {
+            json!({})
+        };
+        assert_eq!(
+            handler
+                .handle(wire_request(operation, input))
+                .await
+                .status(),
+            400
+        );
+    }
     assert!(runtime.launches.lock().unwrap().is_empty());
     {
         let calls = policy.operator_calls.lock().unwrap();
@@ -904,6 +918,14 @@ async fn public_operator_authorization_blocks_control_mutation_and_forged_guest_
             calls[1].context["ecs:cluster"],
             vec!["arn:aws:ecs:us-east-1:111111111111:cluster/web"]
         );
+        assert_eq!(calls[2].action, "ecs:ListServices");
+        assert_eq!(calls[2].resource, "*");
+        assert_eq!(
+            calls[2].context["ecs:cluster"],
+            vec![scope().cluster_arn("web")]
+        );
+        assert_eq!(calls[3].action, "ecs:ListTaskDefinitions");
+        assert_eq!(calls[3].resource, "*");
     }
     policy.deny_operator.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -916,6 +938,154 @@ async fn public_operator_authorization_blocks_control_mutation_and_forged_guest_
             .status(),
         200
     );
+}
+
+#[tokio::test]
+async fn discovers_services_and_tasks_by_cluster_and_exact_family() {
+    let (handler, _, _) = fixture();
+    let mut request = input();
+    request["desiredCount"] = 0.into();
+    request.as_object_mut().unwrap().remove("loadBalancers");
+    for name in ["beta", "alpha"] {
+        request["serviceName"] = name.into();
+        handler
+            .process_async(&wire_request("CreateService", request.clone()))
+            .await
+            .unwrap();
+    }
+
+    let services = handler
+        .process_async(&wire_request(
+            "ListServices",
+            json!({"cluster":"web","launchType":"FARGATE","schedulingStrategy":"REPLICA","maxResults":1}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        services["serviceArns"],
+        json!([scope().service_arn("web", "alpha")])
+    );
+    let second = handler
+        .process_async(&wire_request(
+            "ListServices",
+            json!({"cluster":"web","launchType":"FARGATE","schedulingStrategy":"REPLICA",
+                   "nextToken":services["nextToken"]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        second["serviceArns"],
+        json!([scope().service_arn("web", "beta")])
+    );
+    assert!(second.get("nextToken").is_none());
+
+    handler
+        .process_async(&wire_request(
+            "RegisterTaskDefinition",
+            json!({"family":"web-next","containerDefinitions":[{"name":"app","image":"example.com/app:1","portMappings":[{"containerPort":8080}]}],
+                   "requiresCompatibilities":["FARGATE"],"networkMode":"awsvpc","cpu":"256","memory":"512"}),
+        ))
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for family in ["web", "web-next"] {
+        let response = handler
+            .process_async(&wire_request(
+                "RunTask",
+                json!({"cluster":"web","launchType":"FARGATE","taskDefinition":family,
+                       "networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}}),
+            ))
+            .await
+            .unwrap();
+        tasks.push(response["tasks"][0]["taskArn"].clone());
+    }
+    let listed = handler
+        .process_async(&wire_request(
+            "ListTasks",
+            json!({"cluster":"web","family":"web"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(listed["taskArns"], json!([tasks[0]]));
+    let described = handler
+        .process_async(&wire_request(
+            "DescribeTasks",
+            json!({"cluster":"web","tasks":[tasks[0]]}),
+        ))
+        .await
+        .unwrap();
+    let task = &described["tasks"][0];
+    let attachment = &task["attachments"][0];
+    let interface = &task["containers"][0]["networkInterfaces"][0];
+    assert_eq!(task["group"], "family:web");
+    assert_eq!(interface["attachmentId"], attachment["id"]);
+    let details = attachment["details"].as_array().unwrap();
+    assert!(details
+        .iter()
+        .any(|detail| detail["name"] == "privateIPv4Address"
+            && detail["value"] == interface["privateIpv4Address"]));
+}
+
+#[tokio::test]
+async fn lists_definition_revisions_and_round_trips_container_labels() {
+    let (handler, _, _) = fixture();
+    let labels =
+        json!({"traefik.enable":"true","traefik.http.routers.web.rule":"Host(`app.localhost`)"});
+    let request = json!({"family":"web","containerDefinitions":[{"name":"app","image":"example.com/app:1",
+                         "dockerLabels":labels,"portMappings":[{"containerPort":8080}]}],
+                          "requiresCompatibilities":["FARGATE"],"networkMode":"awsvpc","cpu":"256","memory":"512"});
+    for _ in 2..=11 {
+        handler
+            .process_async(&wire_request("RegisterTaskDefinition", request.clone()))
+            .await
+            .unwrap();
+    }
+    let describe = handler
+        .process_async(&wire_request(
+            "DescribeTaskDefinition",
+            json!({"taskDefinition":"web:11"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        describe["taskDefinition"]["containerDefinitions"][0]["dockerLabels"],
+        labels
+    );
+    // awsvpc uses a static mapping even when the request omits hostPort.
+    // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_PortMapping.html
+    assert_eq!(
+        describe["taskDefinition"]["containerDefinitions"][0]["portMappings"][0]["hostPort"],
+        8080
+    );
+    let first = handler
+        .process_async(&wire_request(
+            "ListTaskDefinitions",
+            json!({"familyPrefix":"web","sort":"DESC","maxResults":1}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        first["taskDefinitionArns"],
+        json!([scope().task_arn("web", 11)])
+    );
+    let second = handler
+        .process_async(&wire_request("ListTaskDefinitions", json!({"familyPrefix":"web","sort":"DESC","maxResults":1,"nextToken":first["nextToken"]})))
+        .await
+        .unwrap();
+    assert_eq!(
+        second["taskDefinitionArns"],
+        json!([scope().task_arn("web", 10)])
+    );
+    let foreign = handler
+        .process_async(&wire_request(
+            "ListTaskDefinitions",
+            json!({
+                "nextToken":"arn:aws:ecs:us-east-1:222222222222:task-definition/web:11"
+            }),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(foreign, EcsError::InvalidParameter(_)));
 }
 
 #[tokio::test]
