@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::response::Response;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use http::{uri::Authority, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::AuthorizationRequest;
 use locallycloud_core::integration::identity::{trusted_role, CallerIdentity, IdentityPropagator};
@@ -35,6 +35,114 @@ const MAX_VIEWER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XML_NODES: usize = 256;
 const MAX_XML_DEPTH: usize = 32;
 const MAX_CACHE_TTL_SECONDS: u64 = 60;
+const VIEWER_DOMAIN_SUFFIX: &str = ".cloudfront.localhost";
+const DEFAULT_ERROR_CACHE_TTL_SECONDS: u64 = 10;
+const CACHING_DISABLED_ID: &str = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad";
+const CACHING_UNCOMPRESSED_ID: &str = "b2884449-e4de-46a7-ac36-70bc7f1ddd6d";
+const VIEWER_RESPONSE_HEADERS: &[&str] = &[
+    "content-type",
+    "content-encoding",
+    "etag",
+    "last-modified",
+    "cache-control",
+];
+
+#[derive(Clone, Copy)]
+enum ViewerProtocol {
+    AllowAll,
+    RedirectToHttps,
+    HttpsOnly,
+}
+
+#[derive(Clone, Copy)]
+enum CachePolicy {
+    Legacy(Duration),
+    Disabled,
+    Uncompressed,
+}
+
+impl CachePolicy {
+    fn success_ttl(self, headers: &HeaderMap) -> Duration {
+        match self {
+            Self::Disabled => Duration::ZERO,
+            Self::Legacy(ttl) => {
+                if prohibits_caching(headers) {
+                    Duration::ZERO
+                } else {
+                    ttl
+                }
+            }
+            Self::Uncompressed => {
+                let seconds = origin_cache_age(headers).unwrap_or(MAX_CACHE_TTL_SECONDS);
+                Duration::from_secs(seconds.clamp(1, MAX_CACHE_TTL_SECONDS))
+            }
+        }
+    }
+
+    fn error_ttl(
+        self,
+        status: StatusCode,
+        headers: &HeaderMap,
+        custom: Option<&CustomError>,
+    ) -> Duration {
+        let minimum = match (self, custom) {
+            (Self::Disabled, _) | (Self::Legacy(_), None) => return Duration::ZERO,
+            (_, Some(custom)) => custom.ttl.as_secs(),
+            (Self::Uncompressed, None) => DEFAULT_ERROR_CACHE_TTL_SECONDS,
+        };
+        let age = origin_cache_age(headers);
+        let cacheable = match status.as_u16() {
+            404 | 414 | 501 => !prohibits_caching(headers),
+            500 | 502..=504 => true,
+            400 | 403 | 405 | 412 | 415 => age.is_some(),
+            _ => false,
+        };
+        if !cacheable {
+            return Duration::ZERO;
+        }
+        let minimum = match self {
+            // An S3 origin under a managed caching policy has a one-second floor.
+            Self::Uncompressed => minimum.max(1),
+            Self::Legacy(_) | Self::Disabled => minimum,
+        };
+        Duration::from_secs(age.unwrap_or(0).max(minimum).min(MAX_CACHE_TTL_SECONDS))
+    }
+}
+
+fn cache_directives(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all("cache-control")
+        .into_iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|header| header.split(',').map(str::trim))
+}
+
+fn prohibits_caching(headers: &HeaderMap) -> bool {
+    cache_directives(headers).any(|directive| {
+        let name = directive.split('=').next().unwrap_or_default().trim();
+        ["private", "no-store", "no-cache"]
+            .iter()
+            .any(|directive| name.eq_ignore_ascii_case(directive))
+    })
+}
+
+fn origin_cache_age(headers: &HeaderMap) -> Option<u64> {
+    ["s-maxage", "max-age"].into_iter().find_map(|name| {
+        cache_directives(headers).find_map(|directive| {
+            let (key, value) = directive.split_once('=')?;
+            if !key.trim().eq_ignore_ascii_case(name) {
+                return None;
+            }
+            value.trim().trim_matches('"').parse().ok()
+        })
+    })
+}
+
+#[derive(Clone)]
+struct CustomError {
+    page: Option<(Uri, StatusCode)>,
+    ttl: Duration,
+}
 
 #[derive(Clone)]
 struct Config {
@@ -45,7 +153,9 @@ struct Config {
     origin_access_control_id: Option<String>,
     enabled: bool,
     default_root_object: Option<String>,
-    ttl: Duration,
+    viewer_protocol: ViewerProtocol,
+    cache_policy: CachePolicy,
+    custom_errors: Arc<BTreeMap<StatusCode, CustomError>>,
 }
 
 struct Distribution {
@@ -69,6 +179,7 @@ struct Invalidation {
 
 #[derive(Clone)]
 struct Cached {
+    status: StatusCode,
     body: Bytes,
     headers: HeaderMap,
     expires: Instant,
@@ -515,20 +626,32 @@ impl CloudFrontHandler {
         if request.method != Method::GET && request.method != Method::HEAD {
             return viewer_error(405);
         }
-        let host = request
+        let Some(authority) = request
             .headers
             .get("host")
             .and_then(|h| h.to_str().ok())
-            .unwrap_or("");
-        let Some(id) = host
-            .split(':')
-            .next()
-            .unwrap_or(host)
-            .strip_suffix(".cloudfront.localhost")
+            .and_then(|host| host.parse::<Authority>().ok())
+            .filter(|authority| !authority.as_str().contains('@'))
         else {
             return viewer_error(404);
         };
-        let (bucket, key, account, region, private_origin, cached, revision, cache_generation) = {
+        let Some(label) = viewer_distribution_label(authority.host()) else {
+            return viewer_error(404);
+        };
+        let distribution_id = label.to_ascii_uppercase();
+        let id = distribution_id.as_str();
+        let (
+            bucket,
+            key,
+            account,
+            region,
+            private_origin,
+            cached,
+            revision,
+            cache_generation,
+            cache_policy,
+            custom_errors,
+        ) = {
             let mut state = match self.state.lock() {
                 Ok(state) => state,
                 Err(_) => return viewer_error(503),
@@ -540,6 +663,11 @@ impl CloudFrontHandler {
             else {
                 return viewer_error(404);
             };
+            if let Some(response) =
+                viewer_protocol_response(request, &authority, dist.config.viewer_protocol)
+            {
+                return response;
+            }
             let path = if request.uri.path() == "/" {
                 match &dist.config.default_root_object {
                     Some(root) => format!("/{root}"),
@@ -548,7 +676,11 @@ impl CloudFrontHandler {
             } else {
                 request.uri.path().to_owned()
             };
-            if path.contains("..") || path.len() > 1024 || request.uri.query().is_some() {
+            if path.contains("..")
+                || path.len() > 1024
+                || matches!(dist.config.cache_policy, CachePolicy::Legacy(_))
+                    && request.uri.query().is_some()
+            {
                 return viewer_error(400);
             }
             let private_origin = dist.config.origin_access_control_id.is_some();
@@ -566,6 +698,8 @@ impl CloudFrontHandler {
                 cached,
                 dist.etag,
                 dist.cache_generation,
+                dist.config.cache_policy,
+                dist.config.custom_errors.clone(),
             )
         };
         if let Some(entry) = cached {
@@ -611,7 +745,7 @@ impl CloudFrontHandler {
             headers.insert("x-locallycloud-source-arn", source_arn);
             headers.insert("x-locallycloud-source-account", source_account);
         }
-        let response = dispatcher
+        let mut response = dispatcher
             .dispatch_scoped(
                 &request.method,
                 &uri,
@@ -622,6 +756,27 @@ impl CloudFrontHandler {
                 &region,
             )
             .await;
+        let origin_status = response.status();
+        let custom_error = custom_errors.get(&origin_status);
+        let error_ttl = cache_policy.error_ttl(origin_status, response.headers(), custom_error);
+        let mut custom_page_available = true;
+        if let Some((page, viewer_status)) = custom_error.and_then(|error| error.page.as_ref()) {
+            response = dispatcher
+                .dispatch_scoped(
+                    &request.method,
+                    page,
+                    &headers,
+                    Bytes::new(),
+                    &request.request_id,
+                    &account,
+                    &region,
+                )
+                .await;
+            custom_page_available = response.status().is_success();
+            if custom_page_available {
+                *response.status_mut() = *viewer_status;
+            }
+        }
         let status = response.status();
         let origin_headers = response.headers().clone();
         let body = match to_bytes(response.into_body(), MAX_VIEWER_BYTES).await {
@@ -631,24 +786,24 @@ impl CloudFrontHandler {
         let mut result = Response::builder()
             .status(status)
             .header("x-cache", "Miss from cloudfront");
-        for name in ["content-type", "etag", "last-modified", "cache-control"] {
+        for &name in VIEWER_RESPONSE_HEADERS {
             if let Some(value) = origin_headers.get(name) {
                 result = result.header(name, value);
             }
         }
         // Protected reads re-evaluate the bucket policy on every request.
+        let ttl = if origin_status == StatusCode::OK {
+            cache_policy.success_ttl(&origin_headers)
+        } else if custom_page_available {
+            error_ttl
+        } else {
+            Duration::ZERO
+        };
         if !private_origin
-            && status == StatusCode::OK
+            && !ttl.is_zero()
             && request.method == Method::GET
             && body.len() <= MAX_OBJECT_BYTES
             && origin_headers.get("set-cookie").is_none()
-            && !origin_headers
-                .get("cache-control")
-                .and_then(|h| h.to_str().ok())
-                .is_some_and(|h| {
-                    let h = h.to_ascii_lowercase();
-                    h.contains("private") || h.contains("no-store") || h.contains("no-cache")
-                })
         {
             if let Ok(mut state) = self.state.lock() {
                 if let Some(dist) = state.distributions.get_mut(id).filter(|d| {
@@ -664,13 +819,17 @@ impl CloudFrontHandler {
                             dist.cache_bytes -= removed.body.len();
                         }
                     }
+                    if let Some(old) = dist.cache.remove(&key) {
+                        dist.cache_bytes -= old.body.len();
+                    }
                     dist.cache_bytes += body.len();
                     dist.cache.insert(
                         key.clone(),
                         Cached {
+                            status,
                             body: body.clone(),
                             headers: origin_headers.clone(),
-                            expires: Instant::now() + dist.config.ttl,
+                            expires: Instant::now() + ttl,
                         },
                     );
                 }
@@ -722,7 +881,24 @@ fn distribution_arn(account: &str, id: &str) -> String {
     format!("arn:aws:cloudfront::{account}:distribution/{id}")
 }
 fn domain(id: &str) -> String {
-    format!("{id}.cloudfront.localhost")
+    format!("{id}{VIEWER_DOMAIN_SUFFIX}")
+}
+
+/// Whether this DNS name belongs to the local distribution viewer namespace.
+pub fn is_viewer_hostname(hostname: &str) -> bool {
+    viewer_distribution_label(hostname).is_some()
+}
+
+fn viewer_distribution_label(hostname: &str) -> Option<&str> {
+    let suffix_start = hostname.len().checked_sub(VIEWER_DOMAIN_SUFFIX.len())?;
+    let (label, suffix) = hostname.split_at_checked(suffix_start)?;
+    (suffix.eq_ignore_ascii_case(VIEWER_DOMAIN_SUFFIX)
+        && !label.is_empty()
+        && label.len() <= 63
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+    .then_some(label)
 }
 fn distribution_xml(dist: &Distribution) -> String {
     format!("<Distribution xmlns=\"{NS}\"><Id>{}</Id><ARN>arn:aws:cloudfront::{}:distribution/{}</ARN><Status>Deployed</Status><LastModifiedTime>{}</LastModifiedTime><DomainName>{}</DomainName><InProgressInvalidationBatches>0</InProgressInvalidationBatches>{}</Distribution>", dist.id, dist.account, dist.id, dist.updated_at, domain(&dist.id), dist.config.xml)
@@ -769,8 +945,44 @@ fn viewer_error(status: u16) -> Response {
         .body(Body::from("CloudFront request failed"))
         .expect("valid response")
 }
+
+fn viewer_protocol_response(
+    request: &ServiceRequest,
+    authority: &Authority,
+    policy: ViewerProtocol,
+) -> Option<Response> {
+    match policy {
+        ViewerProtocol::AllowAll => return None,
+        ViewerProtocol::RedirectToHttps | ViewerProtocol::HttpsOnly => {}
+    }
+    let transport = verified_request_context(request);
+    match (
+        policy,
+        transport
+            .get("aws:securetransport")
+            .and_then(|values| values.first())
+            .map(String::as_str),
+    ) {
+        (_, Some("true")) => None,
+        (ViewerProtocol::RedirectToHttps, Some("false")) => {
+            let path = request
+                .uri
+                .path_and_query()
+                .map_or("/", |path| path.as_str());
+            Some(
+                Response::builder()
+                    .status(StatusCode::MOVED_PERMANENTLY)
+                    .header("location", format!("https://{authority}{path}"))
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| viewer_error(400)),
+            )
+        }
+        _ => Some(viewer_error(403)),
+    }
+}
+
 fn cached_response(entry: Cached, head: bool, hit: bool) -> Response {
-    let mut builder = Response::builder().status(200).header(
+    let mut builder = Response::builder().status(entry.status).header(
         "x-cache",
         if hit {
             "Hit from cloudfront"
@@ -778,7 +990,7 @@ fn cached_response(entry: Cached, head: bool, hit: bool) -> Response {
             "Miss from cloudfront"
         },
     );
-    for name in ["content-type", "etag", "last-modified", "cache-control"] {
+    for &name in VIEWER_RESPONSE_HEADERS {
         if let Some(value) = entry.headers.get(name) {
             builder = builder.header(name, value);
         }
@@ -954,6 +1166,7 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
             "Comment",
             "Enabled",
             "ViewerCertificate",
+            "CustomErrorResponses",
         ],
     )?;
     let caller_reference = root.value("CallerReference")?;
@@ -970,7 +1183,7 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
     };
     empty_collection(root.child("Aliases"))?;
     empty_collection(root.child("CacheBehaviors"))?;
-    empty_collection(root.child("CustomErrorResponses"))?;
+    let custom_errors = parse_custom_errors(root.child("CustomErrorResponses"))?;
     if root.child("WebACLId").is_some_and(|n| !n.text.is_empty()) {
         return Err("InvalidArgument");
     }
@@ -1050,13 +1263,16 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
     let behavior = root
         .child("DefaultCacheBehavior")
         .ok_or("InvalidArgument")?;
-    if behavior.value("TargetOriginId")? != origin_id
-        || behavior.value("ViewerProtocolPolicy")? != "allow-all"
-    {
+    if behavior.value("TargetOriginId")? != origin_id {
         return Err("InvalidArgument");
     }
-    if behavior.child("CachePolicyId").is_some()
-        || behavior.child("OriginRequestPolicyId").is_some()
+    let viewer_protocol = match behavior.value("ViewerProtocolPolicy")? {
+        "allow-all" => ViewerProtocol::AllowAll,
+        "redirect-to-https" => ViewerProtocol::RedirectToHttps,
+        "https-only" => ViewerProtocol::HttpsOnly,
+        _ => return Err("InvalidArgument"),
+    };
+    if behavior.child("OriginRequestPolicyId").is_some()
         || behavior.child("ResponseHeadersPolicyId").is_some()
     {
         return Err("InvalidArgument");
@@ -1097,12 +1313,36 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
         }
         empty_collection(forwarded.child("Headers"))?;
     }
-    let ttl = behavior
+    let legacy_ttl = behavior
         .child("DefaultTTL")
         .map(|n| n.text.parse::<u64>().map_err(|_| "InvalidArgument"))
         .transpose()?
         .unwrap_or(MAX_CACHE_TTL_SECONDS)
         .min(MAX_CACHE_TTL_SECONDS);
+    let cache_policy = match behavior
+        .child("CachePolicyId")
+        .map(|policy| policy.text.as_str())
+    {
+        None => CachePolicy::Legacy(Duration::from_secs(legacy_ttl)),
+        Some(_)
+            if behavior.child("ForwardedValues").is_some()
+                || ["DefaultTTL", "MinTTL", "MaxTTL"]
+                    .iter()
+                    .any(|name| behavior.child(name).is_some()) =>
+        {
+            return Err("InvalidArgument")
+        }
+        Some(CACHING_DISABLED_ID) => CachePolicy::Disabled,
+        Some(CACHING_UNCOMPRESSED_ID) => CachePolicy::Uncompressed,
+        Some(_) => return Err("InvalidArgument"),
+    };
+    if !matches!(cache_policy, CachePolicy::Legacy(_))
+        && behavior
+            .child("Compress")
+            .is_some_and(|node| node.text != "false")
+    {
+        return Err("InvalidArgument");
+    }
     let default_root_object = root
         .child("DefaultRootObject")
         .map(|n| n.text.clone())
@@ -1127,8 +1367,97 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
             .filter(|id| !id.is_empty()),
         enabled,
         default_root_object,
-        ttl: Duration::from_secs(ttl),
+        viewer_protocol,
+        cache_policy,
+        custom_errors: Arc::new(custom_errors),
     })
+}
+
+fn parse_custom_errors(
+    node: Option<&Node>,
+) -> Result<BTreeMap<StatusCode, CustomError>, &'static str> {
+    let mut errors = BTreeMap::new();
+    let Some(node) = node else { return Ok(errors) };
+    only_children(node, &["Quantity", "Items"])?;
+    let items = node
+        .child("Items")
+        .map_or(&[][..], |items| items.children.as_slice());
+    if node.quantity()? != items.len() {
+        return Err("InvalidArgument");
+    }
+    for item in items {
+        if item.name != "CustomErrorResponse" {
+            return Err("InvalidArgument");
+        }
+        only_children(
+            item,
+            &[
+                "ErrorCode",
+                "ErrorCachingMinTTL",
+                "ResponseCode",
+                "ResponsePagePath",
+            ],
+        )?;
+        let code = item
+            .value("ErrorCode")?
+            .parse::<u16>()
+            .map_err(|_| "InvalidArgument")?;
+        if !supported_error(code) {
+            return Err("InvalidArgument");
+        }
+        let status = StatusCode::from_u16(code).map_err(|_| "InvalidArgument")?;
+        let page = match (item.child("ResponsePagePath"), item.child("ResponseCode")) {
+            (Some(path), Some(response_code)) => {
+                let path = &path.text;
+                let uri = path.parse::<Uri>().map_err(|_| "InvalidArgument")?;
+                if !path.starts_with('/')
+                    || path.starts_with("//")
+                    || path.contains("..")
+                    || path.contains('#')
+                    || path.len() > 1024
+                    || uri.query().is_some()
+                {
+                    return Err("InvalidArgument");
+                }
+                let response = response_code
+                    .text
+                    .parse::<u16>()
+                    .map_err(|_| "InvalidArgument")?;
+                if response != 200 && !supported_error(response) {
+                    return Err("InvalidArgument");
+                }
+                Some((
+                    uri,
+                    StatusCode::from_u16(response).map_err(|_| "InvalidArgument")?,
+                ))
+            }
+            (None, None) => None,
+            _ => return Err("InvalidArgument"),
+        };
+        let ttl = item
+            .child("ErrorCachingMinTTL")
+            .map(|node| node.text.parse::<u64>().map_err(|_| "InvalidArgument"))
+            .transpose()?
+            .unwrap_or(DEFAULT_ERROR_CACHE_TTL_SECONDS)
+            .min(MAX_CACHE_TTL_SECONDS);
+        if errors
+            .insert(
+                status,
+                CustomError {
+                    page,
+                    ttl: Duration::from_secs(ttl),
+                },
+            )
+            .is_some()
+        {
+            return Err("InvalidArgument");
+        }
+    }
+    Ok(errors)
+}
+
+fn supported_error(code: u16) -> bool {
+    matches!(code, 400 | 403..=405 | 414 | 416 | 500..=504)
 }
 fn parse_invalidation(body: &[u8]) -> Result<(String, Vec<String>), &'static str> {
     let root = parse_xml(body)?;
@@ -1207,6 +1536,195 @@ mod tests {
         }
     }
 
+    struct ErrorPageOrigin;
+
+    #[async_trait]
+    impl NativeHandler for ErrorPageOrigin {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            match request.uri.path() {
+                "/error.html" => Response::builder()
+                    .header("content-type", "text/html")
+                    .body(Body::from("custom page"))
+                    .unwrap(),
+                _ => viewer_error(404),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn viewer_enforces_https_and_serves_configured_origin_error() {
+        let registry = ServiceRegistry::with_known_services();
+        registry.register_native(
+            ServiceName::new("s3"),
+            ServiceMetadata::new(AwsProtocol::RestXml, None),
+            Arc::new(ErrorPageOrigin),
+        );
+        let account = "000000000000";
+        registry.set_internal_dispatcher(Arc::new(InternalDispatcher::new_shared(
+            &registry,
+            ProxyConfig {
+                backend_url: "http://127.0.0.1:1".into(),
+                upstream_timeout: Duration::from_secs(2),
+            },
+            LegacyHealth::new(false),
+            "us-east-1".into(),
+            account.into(),
+        )));
+        let cloudfront = CloudFrontHandler::new(&registry);
+        let config = format!("<DistributionConfig><CallerReference>viewer-policy</CallerReference><Comment/><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>s3</Id><DomainName>bucket.s3.us-east-1.amazonaws.com</DomainName><S3OriginConfig/></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>s3</TargetOriginId><ViewerProtocolPolicy>redirect-to-https</ViewerProtocolPolicy><CachePolicyId>{CACHING_DISABLED_ID}</CachePolicyId></DefaultCacheBehavior><CustomErrorResponses><Quantity>1</Quantity><Items><CustomErrorResponse><ErrorCode>404</ErrorCode><ErrorCachingMinTTL>0</ErrorCachingMinTTL><ResponseCode>200</ResponseCode><ResponsePagePath>/error.html</ResponsePagePath></CustomErrorResponse></Items></CustomErrorResponses></DistributionConfig>");
+        let compressed =
+            config.replace(CACHING_DISABLED_ID, "658327ea-f89d-4fab-a63d-7e88639e58f6");
+        assert!(parse_config(compressed.as_bytes()).is_err());
+        assert_eq!(
+            cloudfront
+                .create(&request(
+                    Method::POST,
+                    &format!("{API}/distribution"),
+                    config,
+                    None
+                ))
+                .status(),
+            201
+        );
+        let id = cloudfront
+            .state
+            .lock()
+            .unwrap()
+            .distributions
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let host = format!("{}:4566", domain(&id).to_ascii_lowercase());
+        let mut viewer = request(
+            Method::GET,
+            "/not-found?original=1",
+            Bytes::new(),
+            Some(&host),
+        );
+        viewer
+            .headers
+            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        viewer.headers.insert(
+            "x-locallycloud-verified-secure-transport",
+            HeaderValue::from_static("false"),
+        );
+        let redirect = cloudfront.viewer(&viewer).await;
+        assert_eq!(redirect.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            redirect.headers()["location"],
+            format!("https://{host}/not-found?original=1")
+        );
+        viewer.headers.insert(
+            "x-locallycloud-verified-secure-transport",
+            HeaderValue::from_static("true"),
+        );
+        let page = cloudfront.viewer(&viewer).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.headers()["content-type"], "text/html");
+        assert_eq!(
+            to_bytes(page.into_body(), 4096).await.unwrap(),
+            "custom page"
+        );
+        assert!(cloudfront.state.lock().unwrap().distributions[&id]
+            .cache
+            .is_empty());
+        cloudfront
+            .state
+            .lock()
+            .unwrap()
+            .distributions
+            .get_mut(&id)
+            .unwrap()
+            .config
+            .viewer_protocol = ViewerProtocol::HttpsOnly;
+        viewer.headers.insert(
+            "x-locallycloud-verified-secure-transport",
+            HeaderValue::from_static("false"),
+        );
+        assert_eq!(
+            cloudfront.viewer(&viewer).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn managed_uncompressed_ttl_respects_shared_age_and_local_cap() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cache-control",
+            HeaderValue::from_static("max-age=50, s-maxage=9"),
+        );
+        assert_eq!(
+            CachePolicy::Uncompressed.success_ttl(&headers),
+            Duration::from_secs(9)
+        );
+        headers.insert(
+            "cache-control",
+            HeaderValue::from_static("private, max-age=0"),
+        );
+        assert_eq!(
+            CachePolicy::Uncompressed.success_ttl(&headers),
+            Duration::from_secs(1)
+        );
+        headers.insert("cache-control", HeaderValue::from_static("max-age=600"));
+        assert_eq!(
+            CachePolicy::Uncompressed.success_ttl(&headers),
+            Duration::from_secs(MAX_CACHE_TTL_SECONDS)
+        );
+    }
+
+    #[test]
+    fn error_ttl_uses_origin_age_only_for_eligible_statuses_and_policies() {
+        let policy = CachePolicy::Uncompressed;
+        let custom = CustomError {
+            page: None,
+            ttl: Duration::from_secs(20),
+        };
+        let mut headers = HeaderMap::new();
+        let not_found = StatusCode::NOT_FOUND;
+        assert_eq!(
+            policy.error_ttl(not_found, &headers, None),
+            Duration::from_secs(DEFAULT_ERROR_CACHE_TTL_SECONDS)
+        );
+        assert_eq!(
+            policy.error_ttl(StatusCode::FORBIDDEN, &headers, Some(&custom)),
+            Duration::ZERO
+        );
+        headers.insert(
+            "cache-control",
+            HeaderValue::from_static("max-age=8, s-maxage=30"),
+        );
+        assert_eq!(
+            policy.error_ttl(not_found, &headers, Some(&custom)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            policy.error_ttl(StatusCode::FORBIDDEN, &headers, Some(&custom)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            policy.error_ttl(StatusCode::RANGE_NOT_SATISFIABLE, &headers, Some(&custom)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            CachePolicy::Disabled.error_ttl(not_found, &headers, Some(&custom)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            CachePolicy::Legacy(Duration::from_secs(60)).error_ttl(not_found, &headers, None),
+            Duration::ZERO
+        );
+        headers.insert(
+            "cache-control",
+            HeaderValue::from_static("max-age=30, no-store"),
+        );
+        assert_eq!(
+            policy.error_ttl(not_found, &headers, Some(&custom)),
+            Duration::ZERO
+        );
+    }
+
     #[tokio::test]
     async fn completed_invalidations_do_not_exhaust_creation_capacity() {
         let registry = ServiceRegistry::with_known_services();
@@ -1228,7 +1746,9 @@ mod tests {
                     origin_access_control_id: None,
                     enabled: true,
                     default_root_object: None,
-                    ttl: Duration::ZERO,
+                    viewer_protocol: ViewerProtocol::AllowAll,
+                    cache_policy: CachePolicy::Disabled,
+                    custom_errors: Arc::new(BTreeMap::new()),
                 },
                 cache: HashMap::new(),
                 cache_bytes: 0,

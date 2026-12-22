@@ -131,6 +131,29 @@ pub struct YoukiRuntime {
     setup_namespaces: Arc<DashMap<String, Arc<NamespaceFiles>>>,
 }
 
+/// Root access for a workload whose image layers were unpacked into its own directory.
+#[derive(Clone, Copy)]
+pub enum TaskRootFilesystem {
+    ReadOnly,
+    Writable,
+}
+
+#[derive(Clone, Copy)]
+enum BundleMode {
+    HostNetwork,
+    Isolated,
+    Task(TaskRootFilesystem),
+}
+
+impl BundleMode {
+    fn isolated_network(self) -> bool {
+        match self {
+            Self::HostNetwork => false,
+            Self::Isolated | Self::Task(_) => true,
+        }
+    }
+}
+
 impl YoukiRuntime {
     pub fn new(runtime_binary: impl Into<PathBuf>) -> Self {
         YoukiRuntime {
@@ -185,7 +208,7 @@ impl YoukiRuntime {
         bundle: &Path,
         spec: &TaskSpec,
         rootfs: &Path,
-        isolated_network: bool,
+        mode: BundleMode,
         cpu_units: u32,
         setup_gate: Option<&SetupGate>,
     ) -> Result<(), RuntimeError> {
@@ -263,7 +286,10 @@ impl YoukiRuntime {
         };
         config["process"]["cwd"] = serde_json::Value::from(cwd);
         config["root"]["path"] = serde_json::Value::from(rootfs.display().to_string());
-        config["root"]["readonly"] = serde_json::Value::Bool(true);
+        config["root"]["readonly"] = serde_json::Value::Bool(!matches!(
+            mode,
+            BundleMode::Task(TaskRootFilesystem::Writable)
+        ));
         if spec.memory_mb == 0 {
             return Err(exec_failed("OCI memory_mb must be positive"));
         }
@@ -278,9 +304,10 @@ impl YoukiRuntime {
         // Lambda rootfses provide a per-environment /tmp. Bind it writable while the
         // rest of the rootfs stays read-only; generic OCI tasks may omit this directory.
         let guest_tmp = rootfs.join("tmp");
-        if tokio::fs::symlink_metadata(&guest_tmp)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir())
+        if !matches!(mode, BundleMode::Task(_))
+            && tokio::fs::symlink_metadata(&guest_tmp)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir())
         {
             let mounts = config["mounts"]
                 .as_array_mut()
@@ -370,7 +397,7 @@ impl YoukiRuntime {
         // locallycloud endpoint on the host loopback. This is the daemonless egress mechanism
         // for the OCI backend. Removing the
         // `network` namespace entry makes the container inherit the host netns.
-        if !isolated_network {
+        if !mode.isolated_network() {
             if let Some(namespaces) = config["linux"]["namespaces"].as_array_mut() {
                 namespaces.retain(|ns| ns.get("type").and_then(|t| t.as_str()) != Some("network"));
             }
@@ -408,7 +435,12 @@ impl YoukiRuntime {
             .vcpu_count
             .checked_mul(1024)
             .ok_or_else(|| exec_failed("OCI vcpu_count exceeds supported CPU units"))?;
-        self.start_task_with_network_and_cpu(task_id, spec, isolated_network, cpu_units, None)
+        let mode = if isolated_network {
+            BundleMode::Isolated
+        } else {
+            BundleMode::HostNetwork
+        };
+        self.start_task_with_network_and_cpu(task_id, spec, mode, cpu_units, None)
             .await
     }
 
@@ -416,10 +448,11 @@ impl YoukiRuntime {
         &self,
         task_id: &str,
         spec: &TaskSpec,
-        isolated_network: bool,
+        mode: BundleMode,
         cpu_units: u32,
         setup: Option<Arc<dyn IsolatedGuestSetup>>,
     ) -> Result<TaskHandle, RuntimeError> {
+        let isolated_network = mode.isolated_network();
         let expected_cpu_quota = cpu_quota(cpu_units)?;
         self.ensure_runtime_available()?;
         let controllers = tokio::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")
@@ -479,14 +512,7 @@ impl YoukiRuntime {
             .await
             .map_err(|error| exec_failed(format!("creating bundle dir: {error}")))?;
         if let Err(error) = self
-            .write_bundle_config(
-                &bundle,
-                spec,
-                &rootfs,
-                isolated_network,
-                cpu_units,
-                setup_gate.as_ref(),
-            )
+            .write_bundle_config(&bundle, spec, &rootfs, mode, cpu_units, setup_gate.as_ref())
             .await
         {
             let _ = tokio::fs::remove_dir_all(&bundle).await;
@@ -735,16 +761,32 @@ impl YoukiRuntime {
         .await
     }
 
-    /// Start an isolated workload without requiring the image to open a readiness port.
-    pub async fn start_isolated_command(
+    /// Start an isolated workload with its own unpacked image directory.
+    pub async fn start_isolated_task(
         &self,
         task_id: &str,
         spec: &TaskSpec,
         cpu_units: u32,
         setup: Arc<dyn IsolatedGuestSetup>,
+        readiness: Option<(u16, Duration)>,
+        root_filesystem: TaskRootFilesystem,
     ) -> Result<TaskHandle, RuntimeError> {
-        self.start_task_with_network_and_cpu(task_id, spec, true, cpu_units, Some(setup))
-            .await
+        if readiness.is_some_and(|(port, _)| port == 0) {
+            return Err(exec_failed("guest TCP port must be nonzero"));
+        }
+        let handle = self
+            .start_task_with_network_and_cpu(
+                task_id,
+                spec,
+                BundleMode::Task(root_filesystem),
+                cpu_units,
+                Some(setup),
+            )
+            .await?;
+        match readiness {
+            Some((port, timeout)) => self.wait_for_readiness(handle, port, timeout).await,
+            None => Ok(handle),
+        }
     }
 
     /// Observe owned process completion after its output readers have drained.
@@ -775,8 +817,19 @@ impl YoukiRuntime {
             return Err(exec_failed("guest TCP port must be nonzero"));
         }
         let handle = self
-            .start_task_with_network_and_cpu(task_id, spec, true, cpu_units, setup)
+            .start_task_with_network_and_cpu(task_id, spec, BundleMode::Isolated, cpu_units, setup)
             .await?;
+        self.wait_for_readiness(handle, guest_port, readiness_timeout)
+            .await
+    }
+
+    async fn wait_for_readiness(
+        &self,
+        handle: TaskHandle,
+        guest_port: u16,
+        readiness_timeout: Duration,
+    ) -> Result<TaskHandle, RuntimeError> {
+        let task_id = handle.task_id.as_str();
         let deadline = Instant::now() + readiness_timeout;
         loop {
             if self.task_state(task_id).await? != TaskState::Running {
@@ -1598,6 +1651,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_root_filesystem_mode_controls_root_without_a_writable_tmp_override() {
+        let root = std::env::temp_dir().join(format!("compute-root-mode-{}", uuid::Uuid::new_v4()));
+        crate::private_dir::ensure(&root).unwrap();
+        tokio::fs::create_dir(root.join("tmp")).await.unwrap();
+        let binary = root.join("runtime");
+        link_runtime_fixture(&binary, "oci-spec.sh").await;
+        let runtime = YoukiRuntime::new(binary);
+        for (mode, readonly, tmp_override) in [
+            (BundleMode::Task(TaskRootFilesystem::Writable), false, false),
+            (BundleMode::Task(TaskRootFilesystem::ReadOnly), true, false),
+            (BundleMode::HostNetwork, true, true),
+        ] {
+            runtime
+                .write_bundle_config(&root, &spec(), &root, mode, 1024, None)
+                .await
+                .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_slice(&tokio::fs::read(root.join("config.json")).await.unwrap())
+                    .unwrap();
+            assert_eq!(value["root"]["readonly"], readonly);
+            assert_eq!(
+                value["mounts"].as_array().unwrap().iter().any(|mount| {
+                    mount["destination"] == "/tmp"
+                        && mount["source"] == root.join("tmp").to_str().unwrap()
+                }),
+                tmp_override
+            );
+        }
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn oci_bundle_requires_exact_memory_limit() {
         let root =
             std::env::temp_dir().join(format!("compute-memory-config-{}", std::process::id()));
@@ -1607,7 +1692,7 @@ mod tests {
         let rt = YoukiRuntime::new(binary);
         let mut task = spec();
         task.memory_mb = 257;
-        rt.write_bundle_config(&root, &task, &root, false, 1024, None)
+        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
             .await
             .unwrap();
         let value: serde_json::Value =
@@ -1626,7 +1711,7 @@ mod tests {
             (1024, 100_000),
             (2048, 200_000),
         ] {
-            rt.write_bundle_config(&root, &task, &root, true, units, None)
+            rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, units, None)
                 .await
                 .unwrap();
             let value: serde_json::Value =
@@ -1640,7 +1725,7 @@ mod tests {
                 .any(|value| value["type"] == "network"));
         }
         task.user = Some(crate::runtime::TaskUser { uid: 999, gid: 999 });
-        rt.write_bundle_config(&root, &task, &root, true, 1024, None)
+        rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
             .await
             .unwrap();
         let value: serde_json::Value =
@@ -1658,7 +1743,7 @@ mod tests {
         );
         task.user = Some(crate::runtime::TaskUser { uid: 0, gid: 999 });
         assert!(rt
-            .write_bundle_config(&root, &task, &root, true, 1024, None)
+            .write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
             .await
             .is_err());
         task.user = None;
@@ -1669,7 +1754,7 @@ mod tests {
             destination: PathBuf::from("/service-data"),
             read_only: false,
         }];
-        rt.write_bundle_config(&root, &task, &root, true, 1024, None)
+        rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
             .await
             .unwrap();
         let config: serde_json::Value =
@@ -1689,18 +1774,18 @@ mod tests {
         std::os::unix::fs::symlink(&data, &alias).unwrap();
         task.mounts[0].source = alias;
         assert!(rt
-            .write_bundle_config(&root, &task, &root, true, 1024, None)
+            .write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
             .await
             .is_err());
         task.mounts[0].source = data;
         task.mounts[0].destination = PathBuf::from("/alias");
         assert!(rt
-            .write_bundle_config(&root, &task, &root, true, 1024, None)
+            .write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
             .await
             .is_err());
         task.mounts.clear();
         let gate = SetupGate::for_test();
-        rt.write_bundle_config(&root, &task, &root, true, 256, Some(&gate))
+        rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, 256, Some(&gate))
             .await
             .unwrap();
         let value: serde_json::Value =
@@ -1724,7 +1809,7 @@ mod tests {
             .insert("PATH".into(), "/var/lang/bin:/usr/bin".into());
         task.env
             .insert("LAMBDA_TASK_ROOT".into(), "/var/task".into());
-        rt.write_bundle_config(&root, &task, &root, false, 1024, None)
+        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
             .await
             .unwrap();
         let value: serde_json::Value =
@@ -1733,7 +1818,7 @@ mod tests {
         tokio::fs::create_dir_all(root.join("var/task"))
             .await
             .unwrap();
-        rt.write_bundle_config(&root, &task, &root, false, 1024, None)
+        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
             .await
             .unwrap();
         let value: serde_json::Value =
@@ -1753,14 +1838,14 @@ mod tests {
         tokio::fs::symlink("real-task", root.join("var/task"))
             .await
             .unwrap();
-        rt.write_bundle_config(&root, &task, &root, false, 1024, None)
+        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
             .await
             .unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
         assert_eq!(value["process"]["cwd"], "/");
         task.working_dir = Some("/srv/app".into());
-        rt.write_bundle_config(&root, &task, &root, false, 1024, None)
+        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
             .await
             .unwrap();
         let value: serde_json::Value =
@@ -1768,19 +1853,19 @@ mod tests {
         assert_eq!(value["process"]["cwd"], "/srv/app");
         task.working_dir = Some("srv/app".into());
         assert!(rt
-            .write_bundle_config(&root, &task, &root, false, 1024, None)
+            .write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
             .await
             .is_err());
         task.working_dir = None;
         for units in [0, 1, 10] {
             assert!(rt
-                .write_bundle_config(&root, &task, &root, false, units, None)
+                .write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, units, None)
                 .await
                 .is_err());
         }
         task.memory_mb = 0;
         assert!(rt
-            .write_bundle_config(&root, &task, &root, false, 1024, None)
+            .write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
             .await
             .is_err());
         std::fs::remove_dir_all(root).unwrap();

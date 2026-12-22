@@ -11,6 +11,48 @@ use locallycloud_core::observability::log_service_error;
 
 use crate::xml::escape;
 
+/// Safe diagnostics for opening S3 state before the server accepts requests.
+#[derive(Debug, thiserror::Error)]
+pub enum S3StartupError {
+    #[error("Check the local S3 endpoint hostname.")]
+    Endpoint,
+    #[error("Check the S3 settings in the LocallyCloud configuration.")]
+    Configuration,
+    #[error("Check the configured master key and the S3 storage key in the state database.")]
+    StorageKey,
+    #[error("Check the S3 Multi-Region Access Point records in the state database.")]
+    AccessPointState,
+    #[error("Check that the S3 blob directory beside the state database is private, writable, and not a symlink.")]
+    BlobDirectory,
+    #[error("Open the state with a LocallyCloud version that supports its S3 metadata format.")]
+    MetadataVersion,
+    #[error("The older S3 metadata snapshot could not be decoded. Keep the original database and check it against the version that wrote it.")]
+    LegacySnapshot,
+    #[error("Check the S3 metadata schema and write access to the state database.")]
+    MetadataInitialization,
+    #[error("Check the S3 metadata and blob files against the same state backup.")]
+    MetadataRestore,
+    #[error("Check the S3 notification outbox in the state database.")]
+    NotificationOutbox,
+}
+
+impl S3StartupError {
+    pub fn cause_code(&self) -> &'static str {
+        match self {
+            Self::Endpoint => "s3_invalid_endpoint",
+            Self::Configuration => "s3_invalid_configuration",
+            Self::StorageKey => "s3_storage_key_unavailable",
+            Self::AccessPointState => "s3_access_point_state_failed",
+            Self::BlobDirectory => "s3_blob_directory_unavailable",
+            Self::MetadataVersion => "s3_metadata_version_unsupported",
+            Self::LegacySnapshot => "s3_legacy_snapshot_invalid",
+            Self::MetadataInitialization => "s3_metadata_initialization_failed",
+            Self::MetadataRestore => "s3_metadata_restore_failed",
+            Self::NotificationOutbox => "s3_notification_outbox_failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum S3Error {
     #[error("The specified bucket does not exist")]

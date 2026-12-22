@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde_json::{json, Value};
 
 use super::service::{StoredDelivery, MAX_PENDING_NOTIFICATIONS};
+use crate::error::S3StartupError;
 use crate::store::{
     AccountStore, BucketState, MultipartUpload, PublicAccessBlock, StoredObject, StoredPart,
     StoredVersion,
@@ -203,103 +204,113 @@ fn canonical_null_version(
 }
 
 impl S3Persistence {
-    pub(super) fn new(state: Arc<StateDb>) -> Result<Self, String> {
+    pub(super) fn new(state: Arc<StateDb>) -> Result<Self, S3StartupError> {
         let mut blobs = state.path().as_os_str().to_owned();
         // Keep the entire filename and a distinct suffix, including for extensionless DBs.
         blobs.push(".s3-blobs-v2");
         let blobs = PathBuf::from(blobs);
         let new_blobs = !blobs.exists();
-        std::fs::create_dir_all(&blobs).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&blobs).map_err(|_| S3StartupError::BlobDirectory)?;
         if new_blobs {
             std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700))
-                .map_err(|error| error.to_string())?;
+                .map_err(|_| S3StartupError::BlobDirectory)?;
         }
-        let metadata = std::fs::symlink_metadata(&blobs).map_err(|error| error.to_string())?;
+        let metadata =
+            std::fs::symlink_metadata(&blobs).map_err(|_| S3StartupError::BlobDirectory)?;
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
             || metadata.permissions().mode() & 0o077 != 0
         {
-            return Err("S3 blob directory must be private and not a symlink".into());
+            return Err(S3StartupError::BlobDirectory);
         }
-        let mut connection = state.connection().map_err(|error| error.to_string())?;
+        let metadata_error = |_| S3StartupError::MetadataInitialization;
+        let mut connection = state
+            .connection()
+            .map_err(|_| S3StartupError::MetadataInitialization)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+            .map_err(metadata_error)?;
         transaction.execute_batch("CREATE TABLE IF NOT EXISTS s3_state (id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS s3_notification_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS s3_metadata (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, next_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS s3_entries (account TEXT NOT NULL, bucket TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, subkey TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(account,bucket,kind,key,subkey)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS s3_blob_refs (account TEXT NOT NULL, bucket TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, subkey TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(account,bucket,kind,key,subkey,path)) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS s3_blob_refs_path ON s3_blob_refs(path);").map_err(sql)?;
+            CREATE INDEX IF NOT EXISTS s3_blob_refs_path ON s3_blob_refs(path);").map_err(metadata_error)?;
         let version: Option<i64> = transaction
             .query_row("SELECT version FROM s3_metadata WHERE id=1", [], |row| {
                 row.get(0)
             })
             .optional()
-            .map_err(sql)?;
+            .map_err(metadata_error)?;
         match version {
             Some(2 | 3) => {}
-            Some(_) => return Err("unsupported S3 persistent metadata version".into()),
+            Some(_) => return Err(S3StartupError::MetadataVersion),
             None => {
                 let legacy: Option<Vec<u8>> = transaction
                     .query_row("SELECT payload FROM s3_state WHERE id=1", [], |row| {
                         row.get(0)
                     })
                     .optional()
-                    .map_err(sql)?;
+                    .map_err(metadata_error)?;
                 let (rows, next_id) = match legacy {
-                    Some(payload) => snapshot_rows(&payload)?,
+                    Some(payload) => {
+                        snapshot_rows(&payload).map_err(|_| S3StartupError::LegacySnapshot)?
+                    }
                     None => (Vec::new(), 1),
                 };
                 for row in &rows {
-                    Self::apply_row(&transaction, row, &mut BTreeSet::new())?;
+                    Self::apply_row(&transaction, row, &mut BTreeSet::new())
+                        .map_err(|_| S3StartupError::MetadataInitialization)?;
                 }
                 transaction
                     .execute(
                         "INSERT INTO s3_metadata(id,version,next_id) VALUES(1,2,?1)",
                         [next_id.to_string()],
                     )
-                    .map_err(sql)?;
+                    .map_err(metadata_error)?;
                 // Old binaries must fail loading, rather than overwrite newer incremental state.
-                transaction.execute("INSERT INTO s3_state(id,payload) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", [b"{\"s3_incremental_schema\":2}".as_slice()]).map_err(sql)?;
+                transaction.execute("INSERT INTO s3_state(id,payload) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", [b"{\"s3_incremental_schema\":2}".as_slice()]).map_err(metadata_error)?;
             }
         }
         if version != Some(3) {
             // Rewrite one bounded row at a time, keeping migration and blob references atomic.
-            let mut statement = transaction.prepare("SELECT account,bucket,kind,key,subkey,payload FROM s3_entries ORDER BY account,bucket,kind,key,subkey").map_err(sql)?;
-            let mut rows = statement.query([]).map_err(sql)?;
-            while let Some(row) = rows.next().map_err(sql)? {
-                let account: String = row.get(0).map_err(sql)?;
-                let bucket: String = row.get(1).map_err(sql)?;
-                let kind: String = row.get(2).map_err(sql)?;
-                let key: String = row.get(3).map_err(sql)?;
-                let subkey: String = row.get(4).map_err(sql)?;
-                let payload: Vec<u8> = row.get(5).map_err(sql)?;
-                let mut value: Value =
-                    serde_json::from_slice(&payload).map_err(|error| error.to_string())?;
-                compact_inline_bytes(&mut value)?;
-                let payload = encoded(&value)?;
-                transaction.execute("UPDATE s3_entries SET payload=?6 WHERE account=?1 AND bucket=?2 AND kind=?3 AND key=?4 AND subkey=?5", params![account,bucket,kind,key,subkey,payload]).map_err(sql)?;
+            let mut statement = transaction.prepare("SELECT account,bucket,kind,key,subkey,payload FROM s3_entries ORDER BY account,bucket,kind,key,subkey").map_err(metadata_error)?;
+            let mut rows = statement.query([]).map_err(metadata_error)?;
+            while let Some(row) = rows.next().map_err(metadata_error)? {
+                let account: String = row.get(0).map_err(metadata_error)?;
+                let bucket: String = row.get(1).map_err(metadata_error)?;
+                let kind: String = row.get(2).map_err(metadata_error)?;
+                let key: String = row.get(3).map_err(metadata_error)?;
+                let subkey: String = row.get(4).map_err(metadata_error)?;
+                let payload: Vec<u8> = row.get(5).map_err(metadata_error)?;
+                let mut value: Value = serde_json::from_slice(&payload)
+                    .map_err(|_| S3StartupError::MetadataInitialization)?;
+                compact_inline_bytes(&mut value)
+                    .map_err(|_| S3StartupError::MetadataInitialization)?;
+                let payload =
+                    encoded(&value).map_err(|_| S3StartupError::MetadataInitialization)?;
+                transaction.execute("UPDATE s3_entries SET payload=?6 WHERE account=?1 AND bucket=?2 AND kind=?3 AND key=?4 AND subkey=?5", params![account,bucket,kind,key,subkey,payload]).map_err(metadata_error)?;
                 if kind == "versions"
-                    && canonical_null_version(&transaction, &account, &bucket, &key, &value)?
+                    && canonical_null_version(&transaction, &account, &bucket, &key, &value)
+                        .map_err(|_| S3StartupError::MetadataInitialization)?
                 {
-                    transaction.execute("DELETE FROM s3_entries WHERE account=?1 AND bucket=?2 AND kind='versions' AND key=?3", params![account,bucket,key]).map_err(sql)?;
-                    transaction.execute("DELETE FROM s3_blob_refs WHERE account=?1 AND bucket=?2 AND kind='versions' AND key=?3", params![account,bucket,key]).map_err(sql)?;
+                    transaction.execute("DELETE FROM s3_entries WHERE account=?1 AND bucket=?2 AND kind='versions' AND key=?3", params![account,bucket,key]).map_err(metadata_error)?;
+                    transaction.execute("DELETE FROM s3_blob_refs WHERE account=?1 AND bucket=?2 AND kind='versions' AND key=?3", params![account,bucket,key]).map_err(metadata_error)?;
                 }
             }
             drop(rows);
             drop(statement);
             transaction
                 .execute("UPDATE s3_metadata SET version=3 WHERE id=1", [])
-                .map_err(sql)?;
+                .map_err(metadata_error)?;
             transaction
                 .execute(
                     "UPDATE s3_state SET payload=?1 WHERE id=1",
                     [b"{\"s3_incremental_schema\":3}".as_slice()],
                 )
-                .map_err(sql)?;
+                .map_err(metadata_error)?;
         }
-        transaction.commit().map_err(sql)?;
+        transaction.commit().map_err(metadata_error)?;
         Ok(Self {
             state,
             connection: Arc::new(Mutex::new(connection)),
@@ -1014,7 +1025,10 @@ mod tests {
         let invalid = b"{\"buckets\":[],\"next_id\":42}";
         conn.execute("INSERT INTO s3_state VALUES(1,?1)", [invalid.as_slice()])
             .unwrap();
-        assert!(S3Persistence::new(db.clone()).is_err());
+        assert!(matches!(
+            S3Persistence::new(db.clone()),
+            Err(S3StartupError::LegacySnapshot)
+        ));
         let unchanged: Vec<u8> = conn
             .query_row("SELECT payload FROM s3_state", [], |row| row.get(0))
             .unwrap();

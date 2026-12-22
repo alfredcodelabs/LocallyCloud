@@ -1781,6 +1781,7 @@ mod tests {
             image: "fixture".into(),
             entry_point: None,
             command: None,
+            readonly_root_filesystem: false,
             environment: HashMap::new(),
             memory_mb: 512,
             cpu: 256,

@@ -132,6 +132,7 @@ fn identity_with_names(
         "aws.localhost".into(),
         "*.aws.localhost".into(),
         "*.execute-api.localhost".into(),
+        "*.cloudfront.localhost".into(),
         "sync-aws.localhost".into(),
         "localhost".into(),
         "*.localhost".into(),
@@ -439,6 +440,7 @@ mod tests {
                     .resolve("bucket.aws.localhost", address)
                     .resolve("sync-aws.localhost", address)
                     .resolve("example.execute-api.localhost", address)
+                    .resolve("e123.cloudfront.localhost", address)
                     .resolve("example.execute-api.us-east-1.amazonaws.localhost", address)
                     .resolve("example.execute-api.us-west-2.amazonaws.localhost", address)
                     .resolve("example.mrap.accesspoint.s3-global.amazonaws.com", address)
@@ -458,6 +460,7 @@ mod tests {
                     "bucket.aws.localhost",
                     "sync-aws.localhost",
                     "example.execute-api.localhost",
+                    "e123.cloudfront.localhost",
                     "example.execute-api.us-east-1.amazonaws.localhost",
                     "example.execute-api.us-west-2.amazonaws.localhost",
                     "example.mrap.accesspoint.s3-global.amazonaws.com",

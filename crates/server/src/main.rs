@@ -376,12 +376,35 @@ async fn initialize_persistent_service<T: Send + 'static, E: Send + 'static>(
     service: &'static str,
     initialize: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> T {
-    let cause = match tokio::task::spawn_blocking(initialize).await {
+    initialize_persistent_service_with_diagnostic(service, initialize, |_| {
+        ("state_initialization_failed", None)
+    })
+    .await
+}
+
+async fn initialize_persistent_service_with_diagnostic<T: Send + 'static, E: Send + 'static>(
+    service: &'static str,
+    initialize: impl FnOnce() -> Result<T, E> + Send + 'static,
+    diagnostic: impl FnOnce(E) -> (&'static str, Option<String>),
+) -> T {
+    let (cause_code, hint) = match tokio::task::spawn_blocking(initialize).await {
         Ok(Ok(value)) => return value,
-        Ok(Err(_)) => "state_initialization_failed",
-        Err(_) => "initializer_task_failed",
+        Ok(Err(error)) => diagnostic(error),
+        Err(_) => ("initializer_task_failed", None),
     };
-    observability::log_service_error(service, Some("startup"), "startup", cause, 500);
+    if let Some(hint) = hint {
+        tracing::error!(
+            service,
+            operation = "startup",
+            request_id = "startup",
+            cause_code,
+            status = 500,
+            %hint,
+            "persistent service initialization failed"
+        );
+    } else {
+        observability::log_service_error(service, Some("startup"), "startup", cause_code, 500);
+    }
     std::process::exit(4);
 }
 
@@ -707,12 +730,15 @@ async fn main() {
         let state = state.clone();
         let endpoint = endpoint.guest_endpoint().to_owned();
         let sources = startup.s3_credential_sources.clone();
-        initialize_persistent_service("s3", move || {
-            locallycloud_s3::register_with_state_endpoint_config_and_sources(
-                &registry, state, &endpoint, startup.s3, sources,
-            )
-            .map(|_| ())
-        })
+        initialize_persistent_service_with_diagnostic(
+            "s3",
+            move || {
+                locallycloud_s3::service::register_from_startup(
+                    &registry, state, &endpoint, startup.s3, sources,
+                )
+            },
+            |error| (error.cause_code(), Some(error.to_string())),
+        )
         .await;
     }
     // Queue URLs share the endpoint advertised to guests, because SDKs follow them.

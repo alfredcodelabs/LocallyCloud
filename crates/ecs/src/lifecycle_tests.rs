@@ -1027,6 +1027,50 @@ async fn discovers_services_and_tasks_by_cluster_and_exact_family() {
 }
 
 #[tokio::test]
+async fn task_root_filesystem_mode_survives_registration_and_launch() {
+    let (handler, runtime, _) = fixture();
+    for (family, readonly) in [
+        ("writable", None),
+        ("read-only", Some(true)),
+        ("explicit-false", Some(false)),
+    ] {
+        let mut definition = json!({
+            "family":family,
+            "containerDefinitions":[{"name":"app","image":"example.com/app:1"}],
+            "requiresCompatibilities":["FARGATE"],"networkMode":"awsvpc","cpu":"256","memory":"512"
+        });
+        if let Some(readonly) = readonly {
+            definition["containerDefinitions"][0]["readonlyRootFilesystem"] = json!(readonly);
+        }
+        let registered = handler
+            .process_async(&wire_request("RegisterTaskDefinition", definition))
+            .await
+            .unwrap();
+        assert_eq!(
+            registered["taskDefinition"]["containerDefinitions"][0].get("readonlyRootFilesystem"),
+            readonly.map(|value| json!(value)).as_ref()
+        );
+        let result = handler
+            .process_async(&wire_request(
+                "RunTask",
+                json!({"cluster":"web","launchType":"FARGATE","taskDefinition":family,
+                  "networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result["failures"], json!([]));
+    }
+    let modes: Vec<_> = runtime
+        .launches
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|task| task.readonly_root_filesystem)
+        .collect();
+    assert_eq!(modes, vec![false, true, false]);
+}
+
+#[tokio::test]
 async fn lists_definition_revisions_and_round_trips_container_labels() {
     let (handler, _, _) = fixture();
     let labels =

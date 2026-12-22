@@ -1187,13 +1187,18 @@ async fn tls_domain_handler(
     {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
-    if state
-        .control_plane_tls_hostname
-        .as_deref()
-        .is_some_and(|endpoint| {
-            locallycloud_core::tls::endpoint_hostname_matches(server_name, endpoint)
-        })
-    {
+    let control_plane_hostname =
+        state
+            .control_plane_tls_hostname
+            .as_deref()
+            .is_some_and(|endpoint| {
+                locallycloud_core::tls::endpoint_hostname_matches(server_name, endpoint)
+            });
+    #[cfg(feature = "services")]
+    let control_plane_hostname = control_plane_hostname
+        || (state.control_plane_tls_hostname.is_some()
+            && locallycloud_cloudfront::is_viewer_hostname(server_name));
+    if control_plane_hostname {
         if state.control_plane_tls_hostname.as_deref() == Some(server_name) {
             return next.run(req).await;
         }

@@ -29,7 +29,7 @@ use locallycloud_state::StateDb;
 use serde::{Deserialize, Serialize};
 
 use crate::addr::{resolve_with_endpoint, Shape};
-use crate::error::S3Error;
+use crate::error::{S3Error, S3StartupError};
 use crate::notifications::{self, DeliveryTarget, EventType};
 use crate::ops::{self, Ctx};
 use crate::persistence::S3Persistence;
@@ -378,12 +378,9 @@ impl S3Handler {
         state: Arc<StateDb>,
         config: S3Config,
         credential_sources: Arc<S3CredentialSources>,
-    ) -> Result<Self, String> {
-        config.validate()?;
-        let storage_keys = crate::encryption::StorageKeys::persistent(&state).map_err(|_| {
-            "S3 storage key unavailable; check LOCALLYCLOUD_KMS_MASTER_KEY and state database"
-                .to_string()
-        })?;
+    ) -> Result<Self, S3StartupError> {
+        let storage_keys = crate::encryption::StorageKeys::persistent(&state)
+            .map_err(|_| S3StartupError::StorageKey)?;
         Self::load_state(
             registry,
             state,
@@ -411,6 +408,7 @@ impl S3Handler {
             S3Config::default(),
             Arc::new(S3CredentialSources::default()),
         )
+        .map_err(|error| error.to_string())
     }
 
     #[cfg(test)]
@@ -427,6 +425,7 @@ impl S3Handler {
             S3Config::default(),
             Arc::new(S3CredentialSources::default()),
         )
+        .map_err(|error| error.to_string())
     }
 
     fn load_state(
@@ -436,16 +435,22 @@ impl S3Handler {
         replay_notifications: bool,
         config: S3Config,
         credential_sources: Arc<S3CredentialSources>,
-    ) -> Result<Self, String> {
-        let mrap = Arc::new(crate::mrap::Store::with_state(state.clone())?);
+    ) -> Result<Self, S3StartupError> {
+        let mrap = Arc::new(
+            crate::mrap::Store::with_state(state.clone())
+                .map_err(|_| S3StartupError::AccessPointState)?,
+        );
         let persistence = S3Persistence::new(state)?;
         let mut handler =
-            Self::with_registry_config_and_sources(registry, config, credential_sources)?;
+            Self::with_registry_config_and_sources(registry, config, credential_sources)
+                .map_err(|_| S3StartupError::Configuration)?;
         handler.mrap = mrap;
         Arc::get_mut(&mut handler.store)
             .expect("new S3 store")
             .storage_keys = Arc::new(storage_keys);
-        persistence.restore(&handler.store)?;
+        persistence
+            .restore(&handler.store)
+            .map_err(|_| S3StartupError::MetadataRestore)?;
         if persistence.remove_orphan_blobs().is_err() {
             warn!(
                 service = "s3",
@@ -454,7 +459,9 @@ impl S3Handler {
                 "S3 orphan blob cleanup at startup failed"
             );
         }
-        let has_pending = persistence.has_pending()?;
+        let has_pending = persistence
+            .has_pending()
+            .map_err(|_| S3StartupError::NotificationOutbox)?;
         handler.persistence = Some(persistence);
         if has_pending && replay_notifications {
             handler.start_notification_worker();
@@ -2869,12 +2876,25 @@ pub fn register_with_state_endpoint_config_and_sources(
     config: S3Config,
     credential_sources: Arc<S3CredentialSources>,
 ) -> Result<Arc<S3Handler>, String> {
-    config.validate()?;
+    register_from_startup(registry, state, endpoint, config, credential_sources)
+        .map_err(|error| error.to_string())
+}
+
+pub fn register_from_startup(
+    registry: &Arc<ServiceRegistry>,
+    state: Arc<StateDb>,
+    endpoint: &str,
+    config: S3Config,
+    credential_sources: Arc<S3CredentialSources>,
+) -> Result<Arc<S3Handler>, S3StartupError> {
+    config
+        .validate()
+        .map_err(|_| S3StartupError::Configuration)?;
     let hostname = endpoint
         .parse::<http::Uri>()
         .ok()
         .and_then(|uri| uri.host().map(str::to_ascii_lowercase))
-        .ok_or("S3 endpoint must include a hostname")?;
+        .ok_or(S3StartupError::Endpoint)?;
     let mut handler = S3Handler::with_state_and_config(
         Arc::downgrade(registry),
         state,

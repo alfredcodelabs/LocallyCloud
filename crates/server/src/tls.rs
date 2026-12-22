@@ -147,6 +147,10 @@ impl TlsIdentityResolver for ControlPlaneResolver {
         if locallycloud_core::tls::endpoint_hostname_matches(server_name, &self.hostname) {
             return self.resolve_without_sni().await;
         }
+        #[cfg(feature = "services")]
+        if locallycloud_cloudfront::is_viewer_hostname(server_name) {
+            return self.resolve_without_sni().await;
+        }
         match &self.domains {
             Some(domains) => domains.resolve(server_name).await,
             None => None,

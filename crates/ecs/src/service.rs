@@ -178,6 +178,7 @@ pub struct TaskLaunch {
     pub image: String,
     pub entry_point: Option<Vec<String>>,
     pub command: Option<Vec<String>>,
+    pub readonly_root_filesystem: bool,
     pub environment: HashMap<String, String>,
     pub memory_mb: u32,
     pub cpu: u32,
@@ -1256,6 +1257,9 @@ impl EcsHandler {
             image,
             entry_point: arguments("entryPoint"),
             command: arguments("command"),
+            readonly_root_filesystem: container["readonlyRootFilesystem"]
+                .as_bool()
+                .unwrap_or_default(),
             environment,
             memory_mb: size.memory_mib,
             cpu: size.cpu_units,
@@ -3462,6 +3466,11 @@ struct ContainerDefinition {
     entry_point: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     docker_labels: Option<BTreeMap<String, String>>,
+    #[serde(
+        rename = "readonlyRootFilesystem",
+        skip_serializing_if = "Option::is_none"
+    )]
+    readonly_root_filesystem: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     environment: Option<Vec<EnvironmentVariable>>,
     #[serde(skip_serializing_if = "Option::is_none")]

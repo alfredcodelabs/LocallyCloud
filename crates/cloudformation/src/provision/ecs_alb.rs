@@ -124,6 +124,7 @@ pub(crate) fn validate_ecs_alb_property_names(
                     "Command",
                     "EntryPoint",
                     "DockerLabels",
+                    "ReadonlyRootFilesystem",
                     "Environment",
                     "PortMappings",
                     "LogConfiguration",
@@ -346,6 +347,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ("Command", "command"),
                 ("EntryPoint", "entryPoint"),
                 ("DockerLabels", "dockerLabels"),
+                ("ReadonlyRootFilesystem", "readonlyRootFilesystem"),
                 ("Environment", "environment"),
                 ("PortMappings", "portMappings"),
                 ("LogConfiguration", "logConfiguration"),
@@ -1378,6 +1380,19 @@ mod tests {
     }
     fn definition() -> Value {
         json!({"Family":"web","Cpu":"256","Memory":"512","NetworkMode":"awsvpc","RequiresCompatibilities":["FARGATE"],"ContainerDefinitions":[{"Name":"app","Image":"example.com/web:1","PortMappings":[{"ContainerPort":8080,"Protocol":"tcp"}]}]})
+    }
+
+    #[test]
+    fn task_definition_translates_readonly_root_filesystem() {
+        let mut props = definition();
+        for readonly in [true, false] {
+            props["ContainerDefinitions"][0]["ReadonlyRootFilesystem"] = readonly.into();
+            let body = ecs_body("Task", DEFINITION, &props).unwrap();
+            assert_eq!(
+                body["containerDefinitions"][0]["readonlyRootFilesystem"],
+                readonly
+            );
+        }
     }
 
     #[test]

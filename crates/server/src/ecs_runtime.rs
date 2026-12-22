@@ -14,7 +14,7 @@ use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
 use locallycloud_compute::oci_image::{LayerCompression, UnpackError, UnpackLimits, Unpacker};
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
-use locallycloud_compute::youki::{IsolatedGuestSetup, YoukiRuntime};
+use locallycloud_compute::youki::{IsolatedGuestSetup, TaskRootFilesystem, YoukiRuntime};
 use locallycloud_core::integration::ecs::Ec2TaskPlacement;
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::InstanceRuntime;
@@ -790,22 +790,16 @@ impl EcsOciRuntime {
             .get_mut(&task_id)
             .expect("startup lifecycle owns tracked root")
             .network = Some(network.clone());
-        let launch = if boot.is_some() || advertised_port.is_none() {
-            runtime
-                .start_isolated_command(&task_id, &spec, task.cpu, setup)
-                .await
+        let readiness = (boot.is_none() && advertised_port.is_some())
+            .then_some((task.port, Duration::from_secs(5)));
+        let root_filesystem = if task.readonly_root_filesystem {
+            TaskRootFilesystem::ReadOnly
         } else {
-            runtime
-                .start_isolated_service_with_setup(
-                    &task_id,
-                    &spec,
-                    task.port,
-                    Duration::from_secs(5),
-                    task.cpu,
-                    setup,
-                )
-                .await
+            TaskRootFilesystem::Writable
         };
+        let launch = runtime
+            .start_isolated_task(&task_id, &spec, task.cpu, setup, readiness, root_filesystem)
+            .await;
         if let Err(error) = launch {
             let reason = if boot.is_some() {
                 "Unable to start isolated EC2 task".into()

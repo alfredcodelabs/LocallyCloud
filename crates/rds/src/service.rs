@@ -28,6 +28,8 @@ mod oci;
 use oci::{Command as DatabaseCommand, Engine as OciEngine, Runtime as DatabaseRuntime};
 
 const XMLNS: &str = "http://rds.amazonaws.com/doc/2014-10-31/";
+const DEFAULT_POSTGRES_CLASS: &str = "db.t3.micro";
+const GRAVITON_POSTGRES_CLASS: &str = "db.t4g.micro";
 type Key = (String, String, String);
 
 struct PasswordFile(PathBuf);
@@ -1234,10 +1236,11 @@ impl RdsHandler {
         }
         let db_name = input.get("DBName").unwrap_or("postgres");
         validate_user(db_name)?;
-        let class = input.get("DBInstanceClass").unwrap_or("db.t3.micro");
-        if class != "db.t3.micro" {
-            return Err(Error::invalid("Only db.t3.micro is supported"));
-        }
+        let class = postgres_class(
+            input
+                .get("DBInstanceClass")
+                .unwrap_or(DEFAULT_POSTGRES_CLASS),
+        )?;
         let storage = input
             .get("AllocatedStorage")
             .unwrap_or("20")
@@ -1510,6 +1513,10 @@ impl RdsHandler {
         if id == source_id {
             return Err(Error::invalid("A replica cannot be its own source"));
         }
+        let class_override = input
+            .get("DBInstanceClass")
+            .map(postgres_class)
+            .transpose()?;
         for field in [
             "DBClusterIdentifier",
             "SourceDBClusterIdentifier",
@@ -1581,6 +1588,9 @@ impl RdsHandler {
                 ));
             }
             let mut replica = source.clone();
+            if let Some(class) = class_override {
+                replica.class = class.to_owned();
+            }
             replica.engine_version = Some(engine_version);
             replica.id = id.to_owned();
             replica.port = port;
@@ -2213,12 +2223,11 @@ impl RdsHandler {
                 return Err(Error::invalid(format!("{field} is unsupported")));
             }
         }
-        let class = input
-            .get("DBInstanceClass")
-            .unwrap_or(&snapshot.source.class);
-        if class != "db.t3.micro" {
-            return Err(Error::invalid("Only db.t3.micro is supported"));
-        }
+        let class = postgres_class(
+            input
+                .get("DBInstanceClass")
+                .unwrap_or(&snapshot.source.class),
+        )?;
         let runtime = self
             .resolve_runtime()
             .await
@@ -2367,10 +2376,7 @@ impl RdsHandler {
         }
         let mut updated = original.clone();
         if let Some(class) = input.get("DBInstanceClass") {
-            if class != "db.t3.micro" {
-                return Err(Error::invalid("Only db.t3.micro is supported"));
-            }
-            updated.class = class.to_owned();
+            updated.class = postgres_class(class)?.to_owned();
         }
         if let Some(value) = input.get("AllocatedStorage") {
             let storage = value
@@ -3508,6 +3514,15 @@ fn validate_id(value: &str) -> Result<(), Error> {
     }
 }
 
+fn postgres_class(value: &str) -> Result<&str, Error> {
+    match value {
+        DEFAULT_POSTGRES_CLASS | GRAVITON_POSTGRES_CLASS => Ok(value),
+        _ => Err(Error::invalid(format!(
+            "PostgreSQL supports DBInstanceClass={DEFAULT_POSTGRES_CLASS} or {GRAVITON_POSTGRES_CLASS}"
+        ))),
+    }
+}
+
 fn validate_user(value: &str) -> Result<(), Error> {
     if (1..=63).contains(&value.len())
         && value
@@ -4283,6 +4298,7 @@ mod replica_tests {
                     ("DBInstanceIdentifier", "source"),
                     ("Engine", "postgres"),
                     ("EngineVersion", &host_runtime.version),
+                    ("DBInstanceClass", "db.t4g.micro"),
                     ("MasterUsername", "localuser"),
                     ("MasterUserPassword", "localpassword"),
                 ]),
@@ -4290,6 +4306,7 @@ mod replica_tests {
             .await
             .unwrap();
         let source = ready(&handler, "source").await;
+        assert_eq!(source.class, "db.t4g.micro");
         let source_dir = handler.directory(&source);
         sql_command(
             &runtime,
@@ -4308,11 +4325,13 @@ mod replica_tests {
                 &input(&[
                     ("DBInstanceIdentifier", "replica"),
                     ("SourceDBInstanceIdentifier", "source"),
+                    ("DBInstanceClass", "db.t3.micro"),
                 ]),
             )
             .await
             .unwrap();
         let replica = ready(&handler, "replica").await;
+        assert_eq!(replica.class, "db.t3.micro");
         let replica_dir = handler.directory(&replica);
         assert_eq!(
             sql_query(
@@ -4794,7 +4813,7 @@ mod instance_configuration_tests {
     }
 
     #[tokio::test]
-    async fn modify_records_the_flag_and_rejects_invalid_values() {
+    async fn modify_persists_class_and_flag_and_rejects_invalid_values() {
         let root = std::env::temp_dir().join(format!("rds-auto-minor-{}", uuid::Uuid::new_v4()));
         let opening = root.join("rds");
         let handler = tokio::task::spawn_blocking(move || RdsHandler::new(opening))
@@ -4807,17 +4826,16 @@ mod instance_configuration_tests {
             instance.region.clone(),
             instance.id.clone(),
         );
-        tokio::fs::create_dir_all(handler.directory(&instance))
-            .await
-            .unwrap();
+        let directory = handler.directory(&instance);
+        tokio::fs::create_dir_all(&directory).await.unwrap();
         handler.instances.lock().await.insert(key.clone(), instance);
-        let modify = |value: &str| {
+        let modify = |value: &str, class: &str| {
             ServiceRequest {
             method: axum::http::Method::POST,
             uri: "/".parse().unwrap(),
             headers: Default::default(),
             body: format!(
-                "Action=ModifyDBInstance&DBInstanceIdentifier=ledger&ApplyImmediately=true&AutoMinorVersionUpgrade={value}"
+                "Action=ModifyDBInstance&DBInstanceIdentifier=ledger&ApplyImmediately=true&AutoMinorVersionUpgrade={value}&DBInstanceClass={class}"
             )
             .into(),
             account_id: key.0.clone(),
@@ -4825,15 +4843,22 @@ mod instance_configuration_tests {
             request_id: "auto-minor".into(),
         }
         };
-        let response = handler.handle(modify("maybe")).await;
+        let response = handler.handle(modify("maybe", "db.t4g.micro")).await;
         assert_eq!(response.status(), 400);
-        let response = handler.handle(modify("false")).await;
+        let response = handler.handle(modify("false", "db.t4g.micro")).await;
         let status = response.status();
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let body = String::from_utf8_lossy(&body);
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("<AutoMinorVersionUpgrade>false</AutoMinorVersionUpgrade>"));
+        assert!(body.contains("<DBInstanceClass>db.t4g.micro</DBInstanceClass>"));
         assert!(!handler.instances.lock().await[&key].auto_minor_version_upgrade);
+        let response = handler.handle(modify("true", "db.t4g.2xlarge")).await;
+        assert_eq!(response.status(), 400);
+        let saved = tokio::fs::read(directory.join("meta.json")).await.unwrap();
+        let saved: Instance = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved.class, "db.t4g.micro");
+        assert!(!saved.auto_minor_version_upgrade);
         drop(handler);
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
