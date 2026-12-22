@@ -69,6 +69,14 @@ pub(super) async fn restore_updated(
             .await;
     }
     if let Some(previous) = deferred_previous {
+        if resource_type == crate::provision::dhcp::ASSOCIATION
+            && previous_properties.get("VpcId") == applied_properties.get("VpcId")
+        {
+            provisioner
+                .restore_dhcp_association(logical_id, previous_properties, applied_properties)
+                .await?;
+            return Ok(previous.clone());
+        }
         provisioner
             .deprovision_named(
                 logical_id,

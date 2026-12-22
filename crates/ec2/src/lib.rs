@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 const XMLNS: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
 
+mod dhcp;
 #[cfg(test)]
 mod durability_tests;
 #[cfg(test)]
@@ -254,6 +255,8 @@ struct NatGateway {
 struct ScopeState {
     vpcs: BTreeMap<String, Arc<Vpc>>,
     vpc_dns: BTreeMap<String, (bool, bool)>,
+    dhcp_options: BTreeMap<String, dhcp::DhcpOptions>,
+    dhcp_associations: BTreeMap<String, String>,
     subnets: BTreeMap<String, Subnet>,
     security_groups: BTreeMap<String, SecurityGroup>,
     network_interfaces: BTreeMap<String, NetworkInterface>,
@@ -1140,11 +1143,17 @@ impl Ec2Handler {
                 scope.route_tables.insert(main_table.id.clone(), main_table);
                 scope.security_groups.insert(default_id, default_group);
 
-                Ok(format!("<vpc>{}</vpc>", vpc_xml(&vpc)))
+                Ok(format!("<vpc>{}</vpc>", vpc_xml(&vpc, None)))
             }
             "ModifyVpcAttribute" => self.modify_vpc_attribute(key, input),
             "DescribeVpcAttribute" => self.describe_vpc_attribute(key, input),
             "DescribeVpcs" => self.describe_visible_vpcs(req, input),
+            "CreateDhcpOptions" => self.create_dhcp_options(key, input),
+            "DescribeDhcpOptions" => self.describe_dhcp_options(key, req, input),
+            "AssociateDhcpOptions" => self.associate_dhcp_options(key, req, input),
+            "DeleteDhcpOptions" => self.delete_dhcp_options(key, input),
+            "CreateTags" => self.write_dhcp_tags(key, input, dhcp::TagWrite::Create),
+            "DeleteTags" => self.write_dhcp_tags(key, input, dhcp::TagWrite::Delete),
             "DeleteVpc" => {
                 input.allow(&["Action", "Version", "VpcId", "DryRun"])?;
                 input.dry_run()?;
@@ -1197,7 +1206,11 @@ impl Ec2Handler {
                         "The vpc has dependencies and cannot be deleted",
                     ));
                 }
-                let mut changes = vec![Change::delete("vpc", id), Change::delete("dns", id)];
+                let mut changes = vec![
+                    Change::delete("vpc", id),
+                    Change::delete("dns", id),
+                    Change::delete(dhcp::ASSOCIATION, id),
+                ];
                 changes.extend(
                     scope
                         .route_tables
@@ -1215,6 +1228,7 @@ impl Ec2Handler {
                 self.persist(&key, &changes)?;
                 scope.vpcs.remove(id);
                 scope.vpc_dns.remove(id);
+                scope.dhcp_associations.remove(id);
                 scope.route_tables.retain(|_, table| table.vpc_id != id);
                 scope.security_groups.retain(|_, group| group.vpc_id != id);
                 Ok("<return>true</return>".into())
@@ -2608,7 +2622,7 @@ impl Ec2Handler {
         )?;
         let ids = input.indexed("InstanceId")?;
         let filters = input.filters()?;
-        let page = InstancePage::parse(req, input, !ids.is_empty())?;
+        let page = QueryPage::parse(req, input, !ids.is_empty(), QueryPageResource::Instances)?;
         if let Some(runtime) = &self.runtime {
             let running = {
                 let state = self
@@ -3162,6 +3176,7 @@ impl NativeHandler for Ec2Handler {
             .filter(|(key, scope)| {
                 key.0 == account
                     && (!scope.vpcs.is_empty()
+                        || !scope.dhcp_options.is_empty()
                         || !scope.internet_gateways.is_empty()
                         || !scope.elastic_ips.is_empty()
                         || scope.instances.values().any(|instance| {
@@ -3258,6 +3273,12 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "DescribeRegions",
         "TerminateInstances",
         "CreateVpc",
+        "CreateDhcpOptions",
+        "DescribeDhcpOptions",
+        "AssociateDhcpOptions",
+        "DeleteDhcpOptions",
+        "CreateTags",
+        "DeleteTags",
         "DescribeVpcs",
         "ModifyVpcAttribute",
         "DescribeVpcAttribute",
@@ -3312,25 +3333,47 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
     handler
 }
 
-struct InstancePage<'a> {
+enum QueryPageResource {
+    Instances,
+    DhcpOptions,
+}
+
+struct QueryPage<'a> {
     limit: usize,
     prefix: String,
     after: Option<&'a str>,
 }
 
-impl<'a> InstancePage<'a> {
+impl<'a> QueryPage<'a> {
     // EC2 Query pagination uses this range for DescribeInstances.
     // https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-pagination.html
     const MIN_RESULTS: usize = 5;
     const MAX_RESULTS: usize = 1_000;
 
-    fn parse(req: &ServiceRequest, input: &'a Input, explicit_ids: bool) -> Result<Self, Ec2Error> {
+    fn parse(
+        req: &ServiceRequest,
+        input: &'a Input,
+        explicit_ids: bool,
+        resource: QueryPageResource,
+    ) -> Result<Self, Ec2Error> {
+        let (namespace, id_prefix, pagination_conflict) = match resource {
+            QueryPageResource::Instances => (
+                "instances",
+                "i-",
+                "Pagination cannot be combined with instance IDs",
+            ),
+            QueryPageResource::DhcpOptions => (
+                dhcp::RECORD,
+                "dopt-",
+                "Pagination cannot be combined with DHCP options IDs",
+            ),
+        };
         let size = input.one("MaxResults")?;
         let token = input.one("NextToken")?;
         if explicit_ids && (size.is_some() || token.is_some()) {
             return Err(Ec2Error::new(
                 "InvalidParameterCombination",
-                "Pagination cannot be combined with instance IDs",
+                pagination_conflict,
             ));
         }
         let limit = match (size, token) {
@@ -3351,13 +3394,13 @@ impl<'a> InstancePage<'a> {
             (None, Some(_)) => Self::MAX_RESULTS,
             (None, None) => usize::MAX,
         };
-        let prefix = format!("instances:{}:{}:", req.account_id, req.region);
+        let prefix = format!("{namespace}:{}:{}:", req.account_id, req.region);
         let after = token
             .map(|value| {
                 value
                     .strip_prefix(&prefix)
                     .and_then(|id| {
-                        id.strip_prefix("i-")
+                        id.strip_prefix(id_prefix)
                             .filter(|suffix| {
                                 matches!(suffix.len(), 8 | 17)
                                     && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -3395,6 +3438,7 @@ impl Ec2Error {
         match self.code {
             "InternalError" => 500,
             "UnauthorizedOperation" => 403,
+            "PreconditionFailed" => 412,
             _ => 400,
         }
     }
@@ -4013,8 +4057,11 @@ fn escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn vpc_xml(vpc: &Vpc) -> String {
-    format!("<vpcId>{}</vpcId><ownerId>{}</ownerId><state>available</state><cidrBlock>{}</cidrBlock><cidrBlockAssociationSet/><ipv6CidrBlockAssociationSet/><instanceTenancy>default</instanceTenancy><isDefault>false</isDefault>{}",
+fn vpc_xml(vpc: &Vpc, dhcp_options: Option<&str>) -> String {
+    let dhcp = dhcp_options.map_or_else(String::new, |id| {
+        format!("<dhcpOptionsId>{}</dhcpOptionsId>", escape(id))
+    });
+    format!("<vpcId>{}</vpcId><ownerId>{}</ownerId><state>available</state><cidrBlock>{}</cidrBlock><cidrBlockAssociationSet/><ipv6CidrBlockAssociationSet/><instanceTenancy>default</instanceTenancy><isDefault>false</isDefault>{dhcp}{}",
         escape(&vpc.id), escape(&vpc.owner), vpc.cidr, tags_xml(&vpc.tags))
 }
 

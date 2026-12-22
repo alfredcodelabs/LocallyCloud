@@ -24,6 +24,7 @@ impl Ec2Handler {
             .to_owned();
         let planned = match action.as_str() {
             "CreateVpc" => Some("vpc"),
+            "CreateDhcpOptions" => Some(dhcp::PREFIX),
             "CreateSubnet" => Some("subnet"),
             "CreateSecurityGroup" => Some("sg"),
             "CreateNetworkInterface" => Some("eni"),
@@ -89,6 +90,7 @@ impl Ec2Handler {
         let mut context = BTreeMap::from([("ec2:Region".into(), vec![request.region.clone()])]);
         let tags = match action {
             "CreateVpc" => input.vpc_tags()?,
+            "CreateDhcpOptions" => input.dhcp_tags()?,
             "CreateSubnet" => input.subnet_tags()?,
             "CreateSecurityGroup" => input.security_group_tags()?,
             "RunInstances" => input.instance_tags()?,
@@ -98,6 +100,20 @@ impl Ec2Handler {
             context.insert("aws:TagKeys".into(), tags.keys().cloned().collect());
             for (key, value) in &tags {
                 context.insert(format!("aws:RequestTag/{key}"), vec![value.clone()]);
+            }
+        }
+        let tag_write = match action {
+            "CreateTags" => Some(dhcp::TagWrite::Create),
+            "DeleteTags" => Some(dhcp::TagWrite::Delete),
+            _ => None,
+        };
+        if let Some(write) = tag_write {
+            let tags = input.direct_dhcp_tags(write)?;
+            context.insert("aws:TagKeys".into(), tags.keys().cloned().collect());
+            for (key, value) in tags {
+                if let Some(value) = value {
+                    context.insert(format!("aws:RequestTag/{key}"), vec![value]);
+                }
             }
         }
         let key = self.operation_key(request, input)?;
@@ -132,6 +148,24 @@ impl Ec2Handler {
         } else {
             match action {
                 "CreateVpc" => resources.push(arn("vpc", &input.resource_id("vpc"))),
+                "CreateDhcpOptions" => {
+                    resources.push(arn(dhcp::RECORD, &input.resource_id(dhcp::PREFIX)))
+                }
+                "AssociateDhcpOptions" => {
+                    resources.push(arn("vpc", input.required("VpcId")?));
+                    let id = input.required("DhcpOptionsId")?;
+                    if id != "default" {
+                        resources.push(arn(dhcp::RECORD, id));
+                    }
+                }
+                "DeleteDhcpOptions" => {
+                    resources.push(arn(dhcp::RECORD, input.required("DhcpOptionsId")?))
+                }
+                "CreateTags" | "DeleteTags" => {
+                    for id in input.indexed("ResourceId")? {
+                        resources.push(arn(dhcp::RECORD, &id));
+                    }
+                }
                 "CreateSubnet" => {
                     resources.push(arn("subnet", &input.resource_id("subnet")));
                     resources.push(arn("vpc", input.required("VpcId")?));
@@ -290,6 +324,22 @@ impl Ec2Handler {
             .into_iter()
             .map(|resource| {
                 let mut resource_context = context.clone();
+                if let Some((kind, id)) = resource
+                    .rsplit(':')
+                    .next()
+                    .and_then(|tail| tail.split_once('/'))
+                {
+                    match (action, kind) {
+                        ("AssociateDhcpOptions" | "DeleteDhcpOptions", dhcp::RECORD) => {
+                            resource_context.insert("ec2:DhcpOptionsID".into(), vec![id.into()]);
+                        }
+                        ("AssociateDhcpOptions", "vpc") => {
+                            resource_context.insert("ec2:VpcID".into(), vec![id.into()]);
+                            resource_context.insert("ec2:Tenancy".into(), vec!["default".into()]);
+                        }
+                        _ => {}
+                    }
+                }
                 let resource_tags = resource
                     .rsplit(':')
                     .next()
@@ -297,6 +347,7 @@ impl Ec2Handler {
                     .and_then(|(kind, id)| {
                         let scope = scope?;
                         match kind {
+                            dhcp::RECORD => scope.dhcp_options.get(id).map(|set| &set.tags),
                             "vpc" => scope
                                 .vpcs
                                 .get(id)
@@ -333,6 +384,7 @@ impl Ec2Handler {
             tag_context.insert("ec2:CreateAction".into(), vec![action.into()]);
             let (resource_kind, id_kind) = match action {
                 "CreateVpc" => ("vpc", "vpc"),
+                "CreateDhcpOptions" => (dhcp::RECORD, dhcp::PREFIX),
                 "CreateSubnet" => ("subnet", "subnet"),
                 "RunInstances" => ("instance", "i"),
                 _ => ("security-group", "sg"),

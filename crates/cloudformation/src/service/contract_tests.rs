@@ -162,6 +162,63 @@ fn body(template: &Value) -> (&'static str, String) {
 }
 
 #[tokio::test]
+async fn dhcp_replacement_rollback_restores_the_association_on_the_same_vpc() {
+    let f = Fixture::new();
+    locallycloud_ec2::register(&f.registry);
+    let template = |server: &str| {
+        serde_json::json!({
+            "Resources": {
+                "Options": {"Type":"AWS::EC2::DHCPOptions","Properties":{"DomainNameServers":[server]}},
+                "VPC": {"Type":"AWS::EC2::VPC","Properties":{"CidrBlock":"10.52.0.0/16"}},
+                "Binding": {"Type":"AWS::EC2::VPCDHCPOptionsAssociation","Properties":{
+                    "DhcpOptionsId":{"Ref":"Options"},"VpcId":{"Ref":"VPC"}
+                }}
+            }
+        })
+    };
+    f.ok("CreateStack", &[body(&template("AmazonProvidedDNS"))])
+        .await;
+    let created = f.terminal().await;
+    assert_eq!(created.status, StackStatus::CreateComplete);
+    let physical = |logical: &str| {
+        created
+            .resources
+            .iter()
+            .find(|item| item.logical_id == logical)
+            .unwrap()
+            .physical_id
+            .clone()
+    };
+    let original = physical("Options");
+    let vpc = physical("VPC");
+    let mut updated = template("10.52.0.2");
+    updated["Resources"]["Broken"] = serde_json::json!({
+        "Type":"AWS::SQS::Queue","DependsOn":"Binding","Properties":{"VisibilityTimeout":999999}
+    });
+    f.ok("UpdateStack", &[body(&updated)]).await;
+    let restored = f.terminal().await;
+    assert_eq!(restored.status, StackStatus::UpdateRollbackComplete);
+    let (status, response) = f
+        .handler
+        .provisioner(REGION, ACCOUNT)
+        .call(
+            "ec2",
+            Method::POST,
+            "/",
+            http::HeaderMap::new(),
+            Bytes::from(format!(
+                "Action=DescribeVpcs&Version=2016-11-15&VpcId.1={vpc}"
+            )),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&response)
+        .contains(&format!("<dhcpOptionsId>{original}</dhcpOptionsId>")));
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn unsupported_generated_secret_update_preserves_rollback() {
     struct Secret;
     #[async_trait::async_trait]

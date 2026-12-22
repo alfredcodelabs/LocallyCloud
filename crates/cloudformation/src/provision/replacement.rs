@@ -214,6 +214,23 @@ const RULES: &[Rule] = &[
         create_only: &[("/ApiId", None)],
     },
     Rule {
+        resource_type: super::dhcp::OPTIONS,
+        name: None,
+        create_only: &[
+            ("/DomainName", None),
+            ("/DomainNameServers", None),
+            ("/Ipv6AddressPreferredLeaseTime", None),
+            ("/NetbiosNameServers", None),
+            ("/NetbiosNodeType", None),
+            ("/NtpServers", None),
+        ],
+    },
+    Rule {
+        resource_type: super::dhcp::ASSOCIATION,
+        name: None,
+        create_only: &[("/DhcpOptionsId", None), ("/VpcId", None)],
+    },
+    Rule {
         resource_type: "AWS::EC2::SecurityGroupIngress",
         name: None,
         create_only: &[
@@ -325,6 +342,12 @@ impl Provisioner {
         }
         if matches!(replacement, Replacement::Rollback) {
             return Some(Ok(current.clone()));
+        }
+        if resource_type == super::dhcp::ASSOCIATION {
+            return Some(
+                self.create_dhcp_association(logical_id, props, Some(previous))
+                    .await,
+            );
         }
         if resource_type == super::log_subscription::RESOURCE_TYPE
             && props.get("LogGroupName") == previous.get("LogGroupName")

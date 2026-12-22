@@ -661,7 +661,17 @@ impl Ec2Handler {
         req: &ServiceRequest,
         input: &Input,
     ) -> Result<String, Ec2Error> {
-        input.allow_describe("VpcId", &["vpc-id", "cidr", "state", "owner-id", "tag-key"])?;
+        input.allow_describe(
+            "VpcId",
+            &[
+                "vpc-id",
+                "cidr",
+                "state",
+                "owner-id",
+                "tag-key",
+                "dhcp-options-id",
+            ],
+        )?;
         let ids = input.indexed("VpcId")?;
         let filters = input.filters()?;
         let state = self
@@ -681,24 +691,33 @@ impl Ec2Handler {
         let selected = selected_locations(visible, &ids, "InvalidVpcID.NotFound")?;
         let body = selected
             .iter()
-            .filter_map(|(id, key)| state.get(key)?.vpcs.get(id))
-            .map(|vpc| {
+            .filter_map(|(id, key)| {
+                let scope = state.get(key)?;
+                Some((
+                    scope.vpcs.get(id)?,
+                    scope.dhcp_associations.get(id).map(String::as_str),
+                ))
+            })
+            .map(|(vpc, dhcp)| {
                 let mut value = (**vpc).clone();
                 if value.owner != req.account_id {
                     value.tags.clear();
                 }
-                value
+                (value, dhcp)
             })
-            .filter(|vpc| {
+            .filter(|(vpc, dhcp)| {
                 filters.iter().all(|(name, vals)| match name.as_str() {
                     "vpc-id" => vals.contains(&vpc.id),
+                    "dhcp-options-id" => {
+                        dhcp.is_some_and(|id| vals.iter().any(|value| value == id))
+                    }
                     "cidr" => vals.contains(&vpc.cidr.to_string()),
                     "state" => vals.iter().any(|value| value == "available"),
                     "owner-id" => vals.contains(&vpc.owner),
                     name => security_group_tags::tag_filter(&vpc.tags, name, vals),
                 })
             })
-            .map(|vpc| format!("<item>{}</item>", vpc_xml(&vpc)))
+            .map(|(vpc, dhcp)| format!("<item>{}</item>", vpc_xml(&vpc, dhcp)))
             .collect::<String>();
         Ok(format!("<vpcSet>{body}</vpcSet>"))
     }

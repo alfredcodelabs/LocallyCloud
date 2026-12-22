@@ -213,6 +213,8 @@ fn resource_identifiers(kind: &str) -> &'static [&'static str] {
         "AWS::ECS::TaskDefinition" => &["TaskDefinitionArn"],
         "AWS::SNS::Topic" => &["TopicArn"],
         "AWS::EC2::VPC" => &["VpcId"],
+        crate::provision::dhcp::OPTIONS => &["DhcpOptionsId"],
+        crate::provision::dhcp::ASSOCIATION => &["DhcpOptionsId,VpcId"],
         _ => &[],
     }
 }
@@ -254,7 +256,7 @@ mod tests {
             assert!(xml.contains(&format!("<member>{}<LogicalResourceIds>{ids}</LogicalResourceIds><ResourceIdentifiers>{identifiers}</ResourceIdentifiers></member>",text_el("ResourceType", kind))), "{kind}");
         }
         assert_eq!(
-            expected.len() + 20, // Additional resource identifiers have schema or observed coverage below.
+            expected.len() + 22, // Additional resource identifiers have schema or observed coverage below.
             crate::provision::SUPPORTED_RESOURCE_TYPES.len()
         );
         assert!(!xml.contains("<DeclaredTransforms>"));
@@ -323,6 +325,18 @@ mod tests {
         );
         assert!(summary
             .contains("<ResourceIdentifiers><member>PolicyArn</member></ResourceIdentifiers>"));
+    }
+
+    #[test]
+    fn dhcp_summary_matches_aws_identifiers() {
+        // Read-only GetTemplateSummary for a synthetic DHCP options set and association.
+        let template = Template::parse(r#"{"Resources":{"Options":{"Type":"AWS::EC2::DHCPOptions"},"Binding":{"Type":"AWS::EC2::VPCDHCPOptionsAssociation"}}}"#).unwrap();
+        let summary = render_template_summary(&template, true);
+        assert!(summary
+            .contains("<ResourceIdentifiers><member>DhcpOptionsId</member></ResourceIdentifiers>"));
+        assert!(summary.contains(
+            "<ResourceIdentifiers><member>DhcpOptionsId,VpcId</member></ResourceIdentifiers>"
+        ));
     }
 
     #[test]

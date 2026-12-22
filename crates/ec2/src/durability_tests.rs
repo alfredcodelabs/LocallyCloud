@@ -1335,3 +1335,80 @@ async fn endpoints_persisted_by_0_1_2_restore_with_default_policy_and_stable_eni
     let handler = db.handler(7).unwrap();
     assert_eq!(ok(&handler, describe).await, restored);
 }
+
+#[tokio::test]
+async fn dhcp_options_association_and_tags_are_scoped_and_durable() {
+    let db = TestDb::new();
+    let handler = db.handler(9).unwrap();
+    let vpc = id(
+        &ok(&handler, "Action=CreateVpc&CidrBlock=10.81.0.0%2F16").await,
+        "vpcId",
+    );
+    let created = ok(&handler, "Action=CreateDhcpOptions&DhcpConfiguration.1.Key=domain-name-servers&DhcpConfiguration.1.Value.1=10.0.0.2%2C10.0.0.3&TagSpecification.1.ResourceType=dhcp-options&TagSpecification.1.Tag.1.Key=Name&TagSpecification.1.Tag.1.Value=before").await;
+    let dhcp = id(&created, "dhcpOptionsId");
+    assert!(created.contains("<value>10.0.0.2</value>"));
+    assert!(created.contains("<value>10.0.0.3</value>"));
+    let association = format!("Action=AssociateDhcpOptions&VpcId={vpc}&DhcpOptionsId={dhcp}");
+    for (account, region) in [("222", "us-east-1"), ("111", "us-west-2")] {
+        let (status, body) = call(&handler, account, region, &association).await;
+        assert_eq!(status, 400);
+        assert!(body.contains("InvalidVpcID.NotFound"));
+        let (status, body) = call(
+            &handler,
+            account,
+            region,
+            &format!("Action=DescribeDhcpOptions&DhcpOptionsId.1={dhcp}"),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(body.contains("InvalidDhcpOptionID.NotFound"));
+    }
+    db.sql("CREATE TRIGGER block_dhcp_association BEFORE INSERT ON ec2_records WHEN new.kind='dhcp-association' BEGIN SELECT RAISE(ABORT, 'blocked'); END;");
+    let (status, _) = call(&handler, "111", "us-east-1", &association).await;
+    assert_eq!(status, 500);
+    let describe_vpc = format!("Action=DescribeVpcs&VpcId.1={vpc}");
+    assert!(!ok(&handler, &describe_vpc).await.contains("dhcpOptionsId"));
+    db.sql("DROP TRIGGER block_dhcp_association;");
+    ok(&handler, &association).await;
+    ok(
+        &handler,
+        &format!("Action=CreateTags&ResourceId.1={dhcp}&Tag.1.Key=Name&Tag.1.Value=after"),
+    )
+    .await;
+    drop(handler);
+
+    let handler = db.handler(9).unwrap();
+    let described = ok(
+        &handler,
+        &format!("Action=DescribeDhcpOptions&DhcpOptionsId.1={dhcp}"),
+    )
+    .await;
+    assert!(described.contains("<value>after</value>"));
+    assert_eq!(
+        id(&ok(&handler, &describe_vpc).await, "dhcpOptionsId"),
+        dhcp
+    );
+    let delete = format!("Action=DeleteDhcpOptions&DhcpOptionsId={dhcp}");
+    let (status, body) = call(&handler, "111", "us-east-1", &delete).await;
+    assert_eq!(status, 400);
+    assert!(body.contains("DependencyViolation"));
+    ok(
+        &handler,
+        &format!("Action=DeleteTags&ResourceId.1={dhcp}&Tag.1.Key=Name&Tag.1.Value=before"),
+    )
+    .await;
+    assert!(ok(&handler, "Action=DescribeDhcpOptions")
+        .await
+        .contains("<value>after</value>"));
+    ok(
+        &handler,
+        &format!("Action=DeleteTags&ResourceId.1={dhcp}&Tag.1.Key=Name"),
+    )
+    .await;
+    assert!(!ok(&handler, "Action=DescribeDhcpOptions")
+        .await
+        .contains("<value>after</value>"));
+    ok(&handler, &format!("Action=DeleteVpc&VpcId={vpc}")).await;
+    ok(&handler, &delete).await;
+    assert_eq!(db.count(), 0);
+}

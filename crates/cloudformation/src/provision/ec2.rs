@@ -318,16 +318,7 @@ impl Provisioner {
         fields: &[(&str, &str)],
         logical_id: &str,
     ) -> Result<String, CfnError> {
-        let mut form = format!("Action={action}&Version=2016-11-15");
-        for (key, value) in fields {
-            form.push('&');
-            form.push_str(key);
-            form.push('=');
-            form.push_str(&enc(value));
-        }
-        let (status, response) = self
-            .call("ec2", Method::POST, "/", form_host(), Bytes::from(form))
-            .await?;
+        let (status, response) = self.ec2_query(action, fields, form_host()).await?;
         if !(200..300).contains(&status) {
             return Err(CfnError::ResourceFailed(format!(
                 "EC2 {action} for {logical_id} failed ({status}): {}",
@@ -339,6 +330,23 @@ impl Provisioner {
                 "EC2 {action} returned invalid UTF-8 for {logical_id}"
             ))
         })
+    }
+
+    pub(super) async fn ec2_query(
+        &self,
+        action: &str,
+        fields: &[(&str, &str)],
+        headers: HeaderMap,
+    ) -> Result<(u16, Bytes), CfnError> {
+        let mut form = format!("Action={action}&Version=2016-11-15");
+        for (key, value) in fields {
+            form.push('&');
+            form.push_str(key);
+            form.push('=');
+            form.push_str(&enc(value));
+        }
+        self.call("ec2", Method::POST, "/", headers, Bytes::from(form))
+            .await
     }
 
     pub(super) async fn delete_ec2(
@@ -356,7 +364,7 @@ impl Provisioner {
 pub(super) fn ec2_rule_id(xml: &str, id: &str) -> Result<String, CfnError> {
     ec2_id(xml, "securityGroupRuleId", "sgr-", id)
 }
-fn ec2_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+pub(super) fn ec2_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     xml.split_once(&open)
@@ -365,7 +373,12 @@ fn ec2_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-fn ec2_id(xml: &str, tag: &str, prefix: &str, logical_id: &str) -> Result<String, CfnError> {
+pub(super) fn ec2_id(
+    xml: &str,
+    tag: &str,
+    prefix: &str,
+    logical_id: &str,
+) -> Result<String, CfnError> {
     ec2_tag(xml, tag)
         .filter(|id| {
             id.starts_with(prefix) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -856,7 +869,7 @@ pub(crate) fn validate_network_property_names(
     ensure_known_properties(logical_id, kind, props, allowed)
 }
 
-fn ec2_tag_fields(
+pub(super) fn ec2_tag_fields(
     id: &str,
     props: &Value,
     resource_type: &str,

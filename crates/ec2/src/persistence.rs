@@ -170,6 +170,12 @@ impl Persistence {
                     scope.vpc_dns.insert(id, serde_json::from_slice(&clear)?);
                 }
                 "subnet" => restore!(Subnet, subnets),
+                dhcp::RECORD => restore!(dhcp::DhcpOptions, dhcp_options),
+                dhcp::ASSOCIATION => {
+                    scope
+                        .dhcp_associations
+                        .insert(id, serde_json::from_slice(&clear)?);
+                }
                 "sg" => {
                     let mut group: SecurityGroup = serde_json::from_slice(&clear)?;
                     if group.id != id {
@@ -275,6 +281,11 @@ impl Persistence {
         // terminated instance's subnet is gone, retire only that unusable token.
         let mut retired_tokens = Vec::new();
         for (key, scope) in state.iter_mut() {
+            if scope.dhcp_associations.iter().any(|(vpc, options)| {
+                !scope.vpcs.contains_key(vpc) || !scope.dhcp_options.contains_key(options)
+            }) {
+                return Err(invalid());
+            }
             let mut retired = Vec::new();
             for ((account, stored_zone, raw), record) in std::mem::take(&mut scope.instance_tokens)
             {

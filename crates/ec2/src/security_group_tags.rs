@@ -117,23 +117,28 @@ impl Input {
             let value = self
                 .one(&format!("TagSpecification.1.Tag.{index}.Value"))?
                 .unwrap_or("");
-            if key.chars().count() > 127
-                || key.to_ascii_lowercase().starts_with("aws:")
-                || value.chars().count() > 256
-                || !xml_text(key)
-                || !xml_text(value)
-            {
-                return Err(Ec2Error::new(
-                    "InvalidParameterValue",
-                    "Invalid EC2 resource tag",
-                ));
-            }
+            validate_tag(key, value)?;
             if tags.insert(key.into(), value.into()).is_some() {
                 return Err(Ec2Error::new("InvalidParameterValue", "Duplicate tag key"));
             }
         }
         Ok(tags)
     }
+}
+
+pub(super) fn validate_tag(key: &str, value: &str) -> Result<(), Ec2Error> {
+    if key.chars().count() > 127
+        || key.to_ascii_lowercase().starts_with("aws:")
+        || value.chars().count() > 256
+        || !xml_text(key)
+        || !xml_text(value)
+    {
+        return Err(Ec2Error::new(
+            "InvalidParameterValue",
+            "Invalid EC2 resource tag",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn tags_xml(tags: &BTreeMap<String, String>) -> String {

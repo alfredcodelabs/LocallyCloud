@@ -29,6 +29,7 @@ mod authorizer;
 mod custom_domains;
 mod custom_resources;
 pub(crate) use custom_resources::{is_custom_resource, validate_custom_resource};
+pub(crate) mod dhcp;
 mod ec2;
 mod ecs_alb;
 mod ecs_sg;
@@ -153,6 +154,8 @@ pub const SUPPORTED_RESOURCE_TYPES: &[&str] = &[
     "AWS::Lambda::EventInvokeConfig",
     "AWS::Lambda::EventSourceMapping",
     "AWS::EC2::VPC",
+    dhcp::OPTIONS,
+    dhcp::ASSOCIATION,
     "AWS::EC2::Subnet",
     "AWS::EC2::SecurityGroup",
     "AWS::EC2::RouteTable",
@@ -195,6 +198,9 @@ pub(crate) fn validate_added_resource_properties(
             log_metric_filter::validate_metric_filter_properties(logical, resource_type, props)
         }
         schedule_group::RESOURCE_TYPE => schedule_group::validate_property_names(logical, props),
+        dhcp::OPTIONS | dhcp::ASSOCIATION => {
+            dhcp::validate_property_names(logical, resource_type, props)
+        }
         secret::RESOURCE_TYPE => secret::validate_secret_properties(logical, resource_type, props),
         _ => Ok(()),
     }
@@ -456,6 +462,11 @@ impl Provisioner {
                     .await
             }
             "AWS::EC2::VPC" => self.ec2_vpc(logical_id, properties).await,
+            dhcp::OPTIONS => self.create_dhcp_options(logical_id, properties).await,
+            dhcp::ASSOCIATION => {
+                self.create_dhcp_association(logical_id, properties, None)
+                    .await
+            }
             "AWS::EC2::Subnet" => self.ec2_subnet(logical_id, properties).await,
             "AWS::EC2::SecurityGroup" => {
                 self.ec2_security_group(logical_id, stack_name, properties)
@@ -894,6 +905,10 @@ impl Provisioner {
                 self.update_iam_policy(logical_id, previous_properties, properties, current)
                     .await
             }
+            dhcp::OPTIONS => {
+                self.update_dhcp_tags(logical_id, current, previous_properties, properties)
+                    .await
+            }
             "AWS::IAM::Role" => {
                 self.update_iam_role(
                     logical_id,
@@ -1292,6 +1307,8 @@ impl Provisioner {
             "AWS::Lambda::EventSourceMapping" => {
                 self.delete_lambda_event_source_mapping(physical_id).await
             }
+            dhcp::OPTIONS => self.delete_dhcp_options(physical_id).await,
+            dhcp::ASSOCIATION => self.delete_dhcp_association(properties).await,
             "AWS::EC2::VPC" => self.delete_ec2("DeleteVpc", "VpcId", physical_id).await,
             "AWS::EC2::Subnet" => {
                 self.delete_ec2("DeleteSubnet", "SubnetId", physical_id)
