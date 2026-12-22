@@ -1418,6 +1418,17 @@ impl EventsService {
         authorization: RequestAuthorization,
     ) -> Result<Value, EventsError> {
         let entries = event_entries(body)?;
+        if !partner
+            && entries.iter().any(|entry| {
+                entry
+                    .get("EventBusName")
+                    .is_some_and(|value| !value.is_string())
+            })
+        {
+            return Err(EventsError::Validation(
+                "EventBusName must be a string".into(),
+            ));
+        }
         let producer = authorization.producer;
         let decisions = authorization
             .entry_results
@@ -4528,6 +4539,38 @@ mod tests {
             .store
             .scope_if_present(ctx.account, ctx.region)
             .is_some());
+        assert_eq!(service.store.pending_fanouts().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_event_bus_rejects_batch_before_accepting_events() {
+        let service = test_service(OffsetDateTime::now_utc());
+        let ctx = RequestContext {
+            account: "111111111111",
+            region: "us-east-1",
+            request_id: "malformed-bus",
+        };
+        let implicit = json!({"Source":"app.orders","DetailType":"created","Detail":"{}"});
+        // AWS PutEventsRequestEntry models EventBusName as an optional string.
+        for invalid in [json!(17), json!({}), Value::Null] {
+            let mut malformed = implicit.clone();
+            malformed["EventBusName"] = invalid;
+            let result = service
+                .dispatch("PutEvents", &ctx, &json!({"Entries":[implicit, malformed]}))
+                .await;
+            assert!(matches!(result, Err(EventsError::Validation(_))));
+            assert!(service
+                .store
+                .scope_if_present(ctx.account, ctx.region)
+                .is_none());
+            assert!(service.store.pending_fanouts().await.unwrap().is_empty());
+        }
+
+        let result = service
+            .dispatch("PutEvents", &ctx, &json!({"Entries":[implicit]}))
+            .await
+            .unwrap();
+        assert_eq!(result["FailedEntryCount"], 0);
         assert_eq!(service.store.pending_fanouts().await.unwrap().len(), 1);
     }
 

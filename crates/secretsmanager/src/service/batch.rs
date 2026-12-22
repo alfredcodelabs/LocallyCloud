@@ -560,13 +560,18 @@ mod tests {
         // AWS ListSecrets documents CreatedDate as the default sort attribute.
         let (handler, _kms, _registry) = setup();
         let scope = Scope::new("000000000000", "us-east-1");
-        for (name, created, changed) in [("c", 1.0, 4.0), ("a", 2.0, 5.0), ("b", 3.0, 3.0)] {
+        for (name, created, changed, accessed) in [
+            ("c", 1.0, 4.0, None),
+            ("a", 2.0, 5.0, Some(172_800)),
+            ("b", 3.0, 3.0, Some(86_400)),
+        ] {
             create(&handler, name, "000000000000").await;
             let slot = handler.store.resolve(&scope, name).unwrap();
             let mut guard = slot.lock().unwrap();
             let secret = guard.as_mut().unwrap();
             secret.created_date = created;
             secret.last_changed_date = changed;
+            secret.last_accessed_date = accessed;
         }
         for (body, expected) in [
             (json!({}), ["c", "a", "b"]),
@@ -576,6 +581,14 @@ mod tests {
                 ["b", "c", "a"],
             ),
             (json!({"SortBy":"name","SortOrder":"desc"}), ["c", "b", "a"]),
+            (
+                json!({"SortBy":"last-accessed-date","SortOrder":"asc"}),
+                ["c", "b", "a"],
+            ),
+            (
+                json!({"SortBy":"last-accessed-date","SortOrder":"desc"}),
+                ["a", "b", "c"],
+            ),
         ] {
             let mut first_request = body.clone();
             first_request["MaxResults"] = json!(2);
@@ -600,10 +613,6 @@ mod tests {
         for (body, code) in [
             (json!({"SortBy":"updated-date"}), "ValidationException"),
             (json!({"SortOrder":"descending"}), "ValidationException"),
-            (
-                json!({"SortBy":"last-accessed-date"}),
-                "UnsupportedOperationException",
-            ),
         ] {
             let error = handler
                 .process(&request("ListSecrets", body))
@@ -611,6 +620,98 @@ mod tests {
                 .unwrap_err();
             assert_eq!(AwsError::from(error).code, code);
         }
+    }
+
+    #[tokio::test]
+    async fn access_metadata_tracks_successful_reads_and_survives_restart() {
+        let (_, kms, registry) = setup();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-state")
+            .join(format!("sm-access-{}", Uuid::new_v4()))
+            .join("state.sqlite3");
+        let state = Arc::new(StateDb::open(path.clone()).unwrap());
+        let handler =
+            SecretsManagerHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
+        for name in ["single", "batch", "unread"] {
+            create(&handler, name, "000000000000").await;
+        }
+
+        kms.decrypt_mode.store(1, Ordering::SeqCst);
+        assert!(matches!(
+            handler
+                .process(&request("GetSecretValue", json!({"SecretId": "unread"})))
+                .await,
+            Err(SecretsError::DecryptionFailure)
+        ));
+        kms.decrypt_mode.store(0, Ordering::SeqCst);
+        let db = state.connection().unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_access BEFORE UPDATE ON sm_secrets
+             WHEN OLD.name = 'unread' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;",
+        )
+        .unwrap();
+        let failed = handler
+            .handle(request("GetSecretValue", json!({"SecretId": "unread"})))
+            .await;
+        assert_eq!(failed.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+        db.execute_batch("DROP TRIGGER reject_access").unwrap();
+        drop(db);
+
+        // A foreign ARN with a same-name secret in the caller's account must update
+        // only the owner record. Otherwise the persisted caller row fails validation at load.
+        let foreign = create(&handler, "unread", "777777777777").await;
+        handler
+            .process(&request("GetSecretValue", json!({"SecretId": foreign})))
+            .await
+            .unwrap();
+        handler
+            .process(&request("GetSecretValue", json!({"SecretId": "single"})))
+            .await
+            .unwrap();
+        let result = batch(&handler, json!({"SecretIdList": ["batch"]})).await;
+        assert_eq!(result["SecretValues"].as_array().unwrap().len(), 1);
+        drop(handler);
+
+        let reopened = SecretsManagerHandler::with_state(Arc::downgrade(&registry), state).unwrap();
+        let result = list(
+            &reopened,
+            json!({"SortBy":"last-accessed-date","SortOrder":"desc"}),
+        )
+        .await;
+        assert_eq!(result["SecretList"][2]["Name"], "unread");
+        assert!(result["SecretList"][2].get("LastAccessedDate").is_none());
+        let mut owner_describe = request("DescribeSecret", json!({"SecretId": "unread"}));
+        owner_describe.account_id = "777777777777".into();
+        let owner: Value =
+            serde_json::from_slice(&reopened.process(&owner_describe).await.unwrap()).unwrap();
+        assert_eq!(owner["ARN"], foreign);
+        assert!(owner["LastAccessedDate"].is_u64());
+        for name in ["single", "batch"] {
+            let describe = reopened
+                .process(&request("DescribeSecret", json!({"SecretId": name})))
+                .await
+                .unwrap();
+            let describe: Value = serde_json::from_slice(&describe).unwrap();
+            let day = describe["LastAccessedDate"].as_u64().unwrap();
+            assert_eq!(day % 86_400, 0);
+            assert_eq!(describe["CreatedDate"], describe["LastChangedDate"]);
+
+            let versions = reopened
+                .process(&request("ListSecretVersionIds", json!({"SecretId": name})))
+                .await
+                .unwrap();
+            let versions: Value = serde_json::from_slice(&versions).unwrap();
+            assert_eq!(versions["Versions"][0]["LastAccessedDate"], day);
+            let entry = result["SecretList"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["Name"] == name)
+                .unwrap();
+            assert_eq!(entry["LastAccessedDate"], day);
+        }
+        drop(reopened);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     async fn list(handler: &SecretsManagerHandler, body: Value) -> Value {

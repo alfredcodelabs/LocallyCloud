@@ -173,6 +173,8 @@ pub(crate) struct SecretVersion {
     pub(crate) stages: BTreeSet<String>,
     pub(crate) created_date: f64,
     pub(crate) key_arn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_accessed_date: Option<u64>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -228,6 +230,8 @@ pub(crate) struct SecretRecord {
     pub(crate) kms_key_id: Option<String>,
     pub(crate) created_date: f64,
     pub(crate) last_changed_date: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_accessed_date: Option<u64>,
     pub(crate) deleted_date: Option<f64>,
     pub(crate) tags: BTreeMap<String, String>,
     pub(crate) resource_policy: Option<String>,

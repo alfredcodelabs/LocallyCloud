@@ -35,9 +35,11 @@ use crate::store::ParameterStore;
 
 mod batch;
 mod by_path;
+mod history;
 mod resource_policy;
 #[cfg(test)]
 mod resource_policy_tests;
+mod secret_reference;
 mod sharing;
 #[cfg(test)]
 mod sharing_tests;
@@ -146,6 +148,18 @@ impl SsmHandler {
             }
             Operation::GetParameter => {
                 self.get_parameter(decode(&request.body)?, &scope, request, operation)
+                    .await
+            }
+            Operation::GetParameterHistory => {
+                self.get_parameter_history(decode(&request.body)?, &scope, request)
+                    .await
+            }
+            Operation::LabelParameterVersion => {
+                self.label_parameter_version(decode(&request.body)?, &scope, request)
+                    .await
+            }
+            Operation::UnlabelParameterVersion => {
+                self.unlabel_parameter_version(decode(&request.body)?, &scope, request)
                     .await
             }
             Operation::DescribeParameters => {
@@ -317,12 +331,23 @@ impl SsmHandler {
         service_request: &ServiceRequest,
         operation: Operation,
     ) -> Result<Value, SsmError> {
-        let (owner, name, selector) = batch::query_name(&request.name, scope)?;
         let action = if operation == Operation::GetParameters {
             "ssm:GetParameters"
         } else {
             "ssm:GetParameter"
         };
+        if let Some(reference) = secret_reference::SecretReference::parse(&request.name)? {
+            return self
+                .get_secret_reference(
+                    reference,
+                    request.with_decryption,
+                    scope,
+                    service_request,
+                    action,
+                )
+                .await;
+        }
+        let (owner, name, selector) = batch::query_name(&request.name, scope)?;
         let parameter = match self.store.get(&owner, &name).or_else(|error| {
             if request.name.trim().starts_with("arn:") {
                 self.store.get(&owner, name.trim_start_matches('/'))
@@ -350,56 +375,18 @@ impl SsmHandler {
                 Some(&parameter),
             )?;
         }
-        if let Some(selector) = selector.as_deref() {
-            match selector[1..].parse::<u64>() {
-                Ok(version) if version != parameter.version => {
-                    return Err(SsmError::ParameterVersionNotFound)
-                }
-                Err(_) => return Err(SsmError::ParameterNotFound),
-                _ => {}
-            }
-        }
-        let (parameter_type, value) = match parameter.value {
-            ParameterValueSnapshot::Plain(value) => ("String", value),
-            ParameterValueSnapshot::StringList(value) => ("StringList", value),
-            ParameterValueSnapshot::Encrypted {
-                ciphertext,
-                key_arn,
-            } => {
-                if request.with_decryption.unwrap_or(false) {
-                    let dispatcher = self.dispatcher()?;
-                    let context = encryption_context(&owner, &parameter.name);
-                    let (call, canonical_key) = dispatcher
-                        .kms_call_context(
-                            service_request,
-                            "ssm",
-                            "kms:Decrypt",
-                            &key_arn,
-                            &context,
-                            self.config.kms_timeout(),
-                        )
-                        .await
-                        .map_err(map_kms_error)?;
-                    let result = dispatcher
-                        .kms_decrypt_bounded(
-                            KmsDecryptRequest {
-                                call,
-                                key_id: Some(canonical_key),
-                                ciphertext: SensitiveBytes::new(ciphertext),
-                                encryption_context: context,
-                            },
-                            self.config.kms_timeout(),
-                        )
-                        .await
-                        .map_err(map_kms_error)?;
-                    let plaintext = String::from_utf8(result.plaintext.into_vec())
-                        .map_err(|_| SsmError::Internal)?;
-                    ("SecureString", plaintext)
-                } else {
-                    ("SecureString", STANDARD.encode(ciphertext))
-                }
-            }
-        };
+        let parameter = self
+            .parameter_version(&owner, parameter, selector.as_deref())
+            .await?;
+        let (parameter_type, value) = self
+            .parameter_value(
+                &owner,
+                &parameter.name,
+                parameter.value,
+                request.with_decryption.unwrap_or(false),
+                service_request,
+            )
+            .await?;
         let mut output = serialize(GetParameterResponse {
             parameter: ParameterOutput {
                 arn: owner.parameter_arn(&parameter.name),
@@ -530,7 +517,25 @@ impl SsmHandler {
         request: &ServiceRequest,
         action: &str,
         resource: &str,
+        context: BTreeMap<String, Vec<String>>,
+    ) -> Result<(), SsmError> {
+        self.authorize_with_tags(request, action, resource, context, || {
+            let scope = Scope::new(&request.account_id, &request.region);
+            resource
+                .strip_prefix(&scope.parameter_arn(""))
+                .map_or_else(BTreeMap::new, |name| {
+                    self.store.authorization_tags(&scope, name)
+                })
+        })
+    }
+
+    fn authorize_with_tags(
+        &self,
+        request: &ServiceRequest,
+        action: &str,
+        resource: &str,
         mut context: BTreeMap<String, Vec<String>>,
+        tags: impl FnOnce() -> BTreeMap<String, String>,
     ) -> Result<(), SsmError> {
         use locallycloud_core::integration::authorization::{
             verified_caller, AuthorizationRequest,
@@ -548,19 +553,16 @@ impl SsmHandler {
         }
         let (request_identity, delegated_identity) =
             verified_caller(evaluator.as_ref(), request).map_err(|_| SsmError::AccessDenied)?;
-        let scope = Scope::new(&request.account_id, &request.region);
-        if let Some(name) = resource.strip_prefix(&scope.parameter_arn("")) {
-            for (key, value) in self.store.authorization_tags(&scope, name) {
-                let key = key.to_ascii_lowercase();
-                context
-                    .entry(format!("aws:resourcetag/{key}"))
-                    .or_default()
-                    .push(value.clone());
-                context
-                    .entry(format!("ssm:resourcetag/{key}"))
-                    .or_default()
-                    .push(value);
-            }
+        for (key, value) in tags() {
+            let key = key.to_ascii_lowercase();
+            context
+                .entry(format!("aws:resourcetag/{key}"))
+                .or_default()
+                .push(value.clone());
+            context
+                .entry(format!("ssm:resourcetag/{key}"))
+                .or_default()
+                .push(value);
         }
         context.extend(
             locallycloud_core::integration::request_context::verified_request_context(request),

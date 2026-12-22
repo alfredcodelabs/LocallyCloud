@@ -170,6 +170,7 @@ pub(crate) struct ListSecretsRequest {
 pub(crate) enum SortBy {
     CreatedDate,
     LastChangedDate,
+    LastAccessedDate,
     Name,
 }
 
@@ -179,9 +180,7 @@ impl SortBy {
             None | Some("created-date") => Ok(Self::CreatedDate),
             Some("last-changed-date") => Ok(Self::LastChangedDate),
             Some("name") => Ok(Self::Name),
-            Some("last-accessed-date") => {
-                Err(SecretsError::UnsupportedField("SortBy=last-accessed-date"))
-            }
+            Some("last-accessed-date") => Ok(Self::LastAccessedDate),
             Some(value) => Err(SecretsError::InvalidSortBy(value.to_owned())),
         }
     }

@@ -129,6 +129,63 @@ fn request(service: &str, region: &str, operation: &str, body: Value) -> Service
         request_id: "endpoint-test".into(),
     }
 }
+
+#[tokio::test]
+async fn endpoint_list_distinguishes_malformed_and_mismatched_cursors() {
+    let f = Fixture::new().await;
+    // Read-only Homelab AWS comparison for ListEndpoints with an invented NextToken.
+    for invalid in [json!("invalid-parity-token"), json!(42)] {
+        let (status, response) = f
+            .call(
+                "events",
+                "us-east-1",
+                "ListEndpoints",
+                json!({"NextToken":invalid}),
+            )
+            .await;
+        assert_eq!(status, 400);
+        assert_eq!(response["__type"], "ValidationException");
+        assert_eq!(response["message"], "Parameter NextToken is not valid.");
+    }
+
+    f.queues().await;
+    for name in ["geo-a", "geo-b"] {
+        let mut endpoint = f.endpoint(false);
+        endpoint["Name"] = json!(name);
+        f.ok("events", "us-east-1", "CreateEndpoint", endpoint)
+            .await;
+    }
+    let first = f
+        .ok(
+            "events",
+            "us-east-1",
+            "ListEndpoints",
+            json!({"MaxResults":1}),
+        )
+        .await;
+    assert_eq!(first["Endpoints"][0]["Name"], "geo-a");
+    let second = f
+        .ok(
+            "events",
+            "us-east-1",
+            "ListEndpoints",
+            json!({"MaxResults":1,"NextToken":first["NextToken"]}),
+        )
+        .await;
+    assert_eq!(second["Endpoints"][0]["Name"], "geo-b");
+    assert!(second.get("NextToken").is_none());
+    let (status, response) = f
+        .call(
+            "events",
+            "us-east-1",
+            "ListEndpoints",
+            json!({"MaxResults":1,"NamePrefix":"geo","NextToken":first["NextToken"]}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(response["__type"], "InvalidToken");
+}
+
 #[tokio::test]
 async fn endpoint_routes_by_health_and_replication_preserves_envelope_identity() {
     let f = Fixture::new().await;

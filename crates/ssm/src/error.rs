@@ -13,11 +13,14 @@ pub(crate) enum SsmError {
     ResourcePolicyAggregateLimit,
     MalformedResourcePolicyDocument,
     Validation,
+    ValidationMessage(&'static str),
     UnknownOperation,
     UnsupportedParameterType,
     ParameterAlreadyExists,
     ParameterNotFound,
     ParameterVersionNotFound,
+    ParameterVersionLabelLimitExceeded,
+    ParameterMaxVersionLimitExceeded,
     InvalidKeyId,
     InvalidResourceType,
     InvalidResourceId,
@@ -84,6 +87,7 @@ impl From<SsmError> for AwsError {
                 "The request could not be deserialized",
                 400,
             ),
+            SsmError::ValidationMessage(message) => ("ValidationException", message, 400),
             SsmError::Validation => (
                 "ValidationException",
                 "The request contains invalid parameters",
@@ -107,6 +111,16 @@ impl From<SsmError> for AwsError {
             SsmError::InvalidKeyId => {
                 ("InvalidKeyId", "The KMS key is invalid or unavailable", 400)
             }
+            SsmError::ParameterVersionLabelLimitExceeded => (
+                "ParameterVersionLabelLimitExceeded",
+                "The parameter version cannot have more labels",
+                400,
+            ),
+            SsmError::ParameterMaxVersionLimitExceeded => (
+                "ParameterMaxVersionLimitExceeded",
+                "The oldest parameter version has labels and cannot be overwritten",
+                400,
+            ),
             SsmError::ParameterVersionNotFound => (
                 "ParameterVersionNotFound",
                 "The requested parameter version was not found",

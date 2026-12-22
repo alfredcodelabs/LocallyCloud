@@ -43,6 +43,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn label_operations_and_path_reads_select_the_labeled_version() {
+        let handler = SsmHandler::new(Weak::new());
+        let call = |operation, body| {
+            let handler = &handler;
+            async move { handler.process(&request(operation, body)).await.unwrap() }
+        };
+        call(
+            "PutParameter",
+            json!({"Name":"/app/a","Value":"old","Type":"String"}),
+        )
+        .await;
+        call(
+            "PutParameter",
+            json!({"Name":"/app/a","Value":"new","Type":"String","Overwrite":true}),
+        )
+        .await;
+        let label = call("LabelParameterVersion", json!({"Name":"/app/a","ParameterVersion":1,"Labels":["release","AWS_reserved","1invalid"]})).await;
+        assert_eq!(label["ParameterVersion"], 1);
+        assert_eq!(label["InvalidLabels"], json!(["AWS_reserved", "1invalid"]));
+        let direct = call("GetParameter", json!({"Name":"/app/a:release"})).await;
+        assert_eq!(direct["Parameter"]["Selector"], ":release");
+        assert_eq!(direct["Parameter"]["Value"], "old");
+        let history = call("GetParameterHistory", json!({"Name":"/app/a"})).await;
+        assert_eq!(history["Parameters"][0]["Labels"], json!(["release"]));
+        let filter =
+            json!({"Path":"/app","ParameterFilters":[{"Key":"Label","Values":["release"]}]});
+        let path = call("GetParametersByPath", filter.clone()).await;
+        assert_eq!(path["Parameters"][0]["Version"], 1);
+        assert!(path["Parameters"][0].get("Selector").is_none());
+
+        call(
+            "LabelParameterVersion",
+            json!({"Name":"/app/a","Labels":["release"]}),
+        )
+        .await;
+        let path = call("GetParametersByPath", filter.clone()).await;
+        assert_eq!(path["Parameters"][0]["Version"], 2);
+        let removed = call(
+            "UnlabelParameterVersion",
+            json!({"Name":"/app/a","ParameterVersion":2,"Labels":["release","missing"]}),
+        )
+        .await;
+        assert_eq!(removed["RemovedLabels"], json!(["release"]));
+        assert_eq!(removed["InvalidLabels"], json!(["missing"]));
+        let path = call("GetParametersByPath", filter).await;
+        assert_eq!(path["Parameters"], json!([]));
+    }
+
+    #[tokio::test]
     async fn hierarchy_pages_keep_scope_filters_and_reject_token_reuse() {
         let handler = SsmHandler::new(Weak::new());
         for name in ["/app", "/app/a", "/app/b", "/app/nested/c", "/app-other/z"] {
@@ -201,6 +250,22 @@ impl SsmHandler {
                 return Err(SsmError::InvalidFilterValue);
             }
         }
+        let label = if let Some(filter) = input
+            .parameter_filters
+            .iter()
+            .find(|filter| filter.key == "Label")
+        {
+            // AWS documents lookup by one specific label. A combination would
+            // need filtering by the historical version's metadata.
+            if filter.values.len() != 1 || input.parameter_filters.len() != 1 {
+                return Err(SsmError::UnsupportedOperation(
+                    "combined GetParametersByPath label filters",
+                ));
+            }
+            filter.values.first().map(String::as_str)
+        } else {
+            None
+        };
         let token = input.next_token.take();
         // Page size may change; identity, filters and decryption mode may not.
         input.max_results = None;
@@ -236,7 +301,9 @@ impl SsmHandler {
                 parameter.name.strip_prefix(&prefix).is_some_and(|tail| {
                     !tail.is_empty() && (input.recursive || !tail.contains('/'))
                 }) && input.parameter_filters.iter().all(|filter| {
-                    // Label versions are not modeled; no parameter has a label to match.
+                    if let Some(label) = label {
+                        return parameter.labels.contains_key(label);
+                    }
                     let value = match filter.key.as_str() {
                         "Type" => Some(parameter.value.parameter_type()),
                         "KeyId" => parameter.value.key_id(),
@@ -255,18 +322,34 @@ impl SsmHandler {
             });
         let mut parameters = Vec::new();
         for name in names.iter().take(limit) {
-            let value = self
+            let selected = match label {
+                Some(label) => format!("{name}:{label}"),
+                None => name.clone(),
+            };
+            let result = self
                 .get_parameter(
                     GetParameterRequest {
-                        name: name.clone(),
+                        name: selected,
                         with_decryption: Some(input.with_decryption),
                     },
                     scope,
                     request,
                     Operation::GetParametersByPath,
                 )
-                .await?;
-            parameters.push(value["Parameter"].clone());
+                .await;
+            match result {
+                Ok(mut value) => {
+                    let mut parameter = value["Parameter"].take();
+                    if let Some(fields) = parameter.as_object_mut() {
+                        fields.remove("Selector");
+                    }
+                    parameters.push(parameter);
+                }
+                // A label may move or be removed between page selection and lookup.
+                Err(SsmError::ParameterNotFound | SsmError::ParameterVersionNotFound)
+                    if label.is_some() => {}
+                Err(error) => return Err(error),
+            }
         }
         let mut output = json!({"Parameters":parameters});
         if names.len() > limit {

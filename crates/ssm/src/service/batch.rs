@@ -20,6 +20,7 @@ impl SsmHandler {
         // Validate all request shapes before reading or invoking KMS.
         for name in &input.names {
             validate_query_name(name)?;
+            super::secret_reference::SecretReference::parse(name)?;
         }
         let mut parameters = Vec::new();
         let mut invalid = Vec::new();
@@ -57,7 +58,7 @@ impl SsmHandler {
         Ok(json!({"Parameters":parameters,"InvalidParameters":invalid}))
     }
 }
-fn validate_query_name(name: &str) -> Result<(), SsmError> {
+pub(super) fn validate_query_name(name: &str) -> Result<(), SsmError> {
     if name.is_empty()
         || name.len() > 2048
         || name.trim().is_empty()

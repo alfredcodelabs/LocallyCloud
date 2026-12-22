@@ -121,6 +121,49 @@ pub(crate) struct ParameterRecord {
     pub(crate) tier: ParameterTier,
     #[serde(default)]
     pub(crate) resource_policies: std::collections::BTreeMap<String, ResourcePolicy>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) labels: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ParameterVersion {
+    pub(crate) description: Option<String>,
+    pub(crate) value: ParameterValue,
+    pub(crate) version: u64,
+    pub(crate) last_modified_date: f64,
+    pub(crate) tier: ParameterTier,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) labels: Vec<String>,
+}
+
+impl From<&ParameterRecord> for ParameterVersion {
+    fn from(record: &ParameterRecord) -> Self {
+        Self {
+            description: record.description.clone(),
+            value: record.value.clone(),
+            version: record.version,
+            last_modified_date: record.last_modified_date,
+            tier: record.tier,
+            labels: Vec::new(),
+        }
+    }
+}
+
+impl From<&ParameterValue> for ParameterValueSnapshot {
+    fn from(value: &ParameterValue) -> Self {
+        match value {
+            ParameterValue::Plain(value) => Self::Plain(value.expose().to_owned()),
+            ParameterValue::StringList(value) => Self::StringList(value.expose().to_owned()),
+            ParameterValue::Encrypted {
+                ciphertext,
+                key_arn,
+                ..
+            } => Self::Encrypted {
+                ciphertext: ciphertext.clone(),
+                key_arn: key_arn.clone(),
+            },
+        }
+    }
 }
 
 pub(crate) enum ParameterValueSnapshot {

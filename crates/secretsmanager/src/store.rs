@@ -140,10 +140,28 @@ impl SecretStore {
         slot: Arc<Mutex<Option<SecretRecord>>>,
         change: impl FnOnce(&mut Option<SecretRecord>) -> Result<T, SecretsError> + Send + 'static,
     ) -> Result<T, SecretsError> {
+        self.update_if(scope, slot, |_| true, change)
+            .await?
+            .ok_or(SecretsError::Internal)
+    }
+
+    async fn update_if<T: Send + 'static>(
+        self: &Arc<Self>,
+        scope: Scope,
+        slot: Arc<Mutex<Option<SecretRecord>>>,
+        applies: impl FnOnce(Option<&SecretRecord>) -> bool + Send + 'static,
+        change: impl FnOnce(&mut Option<SecretRecord>) -> Result<T, SecretsError> + Send + 'static,
+    ) -> Result<Option<T>, SecretsError> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let _serial = store.mutation.lock().map_err(|_| SecretsError::Internal)?;
-            let mut candidate = slot.lock().map_err(|_| SecretsError::Internal)?.clone();
+            let mut candidate = {
+                let current = slot.lock().map_err(|_| SecretsError::Internal)?;
+                if !applies(current.as_ref()) {
+                    return Ok(None);
+                }
+                current.clone()
+            };
             let previous_name = candidate.as_ref().map(|record| record.name.clone());
             let result = change(&mut candidate)?;
             if let Some(name) = candidate
@@ -154,10 +172,51 @@ impl SecretStore {
                 store.persist(&scope, name, candidate.as_ref())?;
             }
             *slot.lock().map_err(|_| SecretsError::Internal)? = candidate;
-            Ok(result)
+            Ok(Some(result))
         })
         .await
         .map_err(|_| SecretsError::Internal)?
+    }
+
+    pub(crate) async fn record_access(
+        self: &Arc<Self>,
+        scope: Scope,
+        slot: Arc<Mutex<Option<SecretRecord>>>,
+        arn: String,
+        version_id: String,
+        date: u64,
+    ) -> Result<(), SecretsError> {
+        if !arn.starts_with(&scope.arn_prefix()) {
+            return Err(SecretsError::Internal);
+        }
+        let applies_version = version_id.clone();
+        self.update_if(
+            scope,
+            slot,
+            move |record| {
+                record
+                    .filter(|record| record.arn == arn && record.deleted_date.is_none())
+                    .and_then(|record| record.versions.get(&applies_version))
+                    .is_some_and(|version| version.last_accessed_date < Some(date))
+            },
+            move |record| {
+                let record = record.as_mut().ok_or(SecretsError::Internal)?;
+                let version = record
+                    .versions
+                    .get_mut(&version_id)
+                    .ok_or(SecretsError::Internal)?;
+                version.last_accessed_date = Some(date);
+                record.last_accessed_date = record.last_accessed_date.max(Some(date));
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            // A failed access-date transaction leaves the last committed secret available.
+            SecretsError::Persistence => SecretsError::Internal,
+            other => other,
+        })?;
+        Ok(())
     }
 
     fn persist(
@@ -319,17 +378,17 @@ impl SecretStore {
             let date = match sort_by {
                 SortBy::CreatedDate => Some(record.created_date),
                 SortBy::LastChangedDate => Some(record.last_changed_date),
+                SortBy::LastAccessedDate => record.last_accessed_date.map(|date| date as f64),
                 SortBy::Name => None,
             };
             entries.push((date, entry.key().name.clone()));
         }
         entries.sort_unstable_by(|(left_date, left_name), (right_date, right_name)| {
-            let ascending = left_date
-                .zip(*right_date)
-                .map_or(std::cmp::Ordering::Equal, |(left, right)| {
-                    left.total_cmp(&right)
-                })
-                .then_with(|| left_name.cmp(right_name));
+            let ascending = match (left_date, right_date) {
+                (Some(left), Some(right)) => left.total_cmp(right),
+                _ => left_date.is_some().cmp(&right_date.is_some()),
+            }
+            .then_with(|| left_name.cmp(right_name));
             match order {
                 SortOrder::Ascending => ascending,
                 SortOrder::Descending => ascending.reverse(),
@@ -477,6 +536,9 @@ impl SecretStore {
                 "LastChangedDate".to_owned(),
                 record.last_changed_date.into(),
             );
+            if let Some(date) = record.last_accessed_date {
+                value.insert("LastAccessedDate".to_owned(), date.into());
+            }
             if let Some(description) = &record.description {
                 value.insert("Description".to_owned(), description.clone().into());
             }

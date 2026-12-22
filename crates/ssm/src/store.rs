@@ -9,8 +9,11 @@ use dashmap::DashMap;
 use crate::error::SsmError;
 use crate::model::{
     ParameterMetadataSnapshot, ParameterRecord, ParameterSnapshot, ParameterTier, ParameterValue,
-    ParameterValueSnapshot, ResourcePolicy, Scope,
+    ParameterVersion, ResourcePolicy, Scope,
 };
+
+mod history;
+pub(crate) use history::{LabelAuthorization, LabelChange, MAX_VERSION_LABELS};
 
 #[derive(Eq, Hash, PartialEq)]
 struct StoreKey {
@@ -30,6 +33,7 @@ impl StoreKey {
 pub(crate) struct ParameterStore {
     parameters: DashMap<StoreKey, ParameterRecord>,
     state: Option<Arc<StateDb>>,
+    historical: DashMap<StoreKey, BTreeMap<u64, ParameterVersion>>,
     mutation: Mutex<()>,
 }
 
@@ -47,6 +51,7 @@ impl ParameterStore {
         Self {
             parameters: DashMap::new(),
             state: None,
+            historical: DashMap::new(),
             mutation: Mutex::new(()),
         }
     }
@@ -61,7 +66,28 @@ impl ParameterStore {
     }
 
     fn persist(&self, key: &StoreKey, record: Option<&ParameterRecord>) -> Result<(), SsmError> {
+        self.persist_with_history(key, record, None)
+    }
+
+    fn persist_with_history(
+        &self,
+        key: &StoreKey,
+        record: Option<&ParameterRecord>,
+        previous: Option<&ParameterVersion>,
+    ) -> Result<(), SsmError> {
         let Some(state) = &self.state else {
+            if let Some(previous) = previous {
+                let mut versions = self
+                    .historical
+                    .entry(StoreKey::new(&key.scope, &key.name))
+                    .or_default();
+                versions.retain(|version, _| {
+                    *version >= history::oldest_retained(previous.version + 1)
+                });
+                versions.insert(previous.version, previous.clone());
+            } else if record.is_none() {
+                self.historical.remove(key);
+            }
             return Ok(());
         };
         let mut db = state.connection().map_err(|_| SsmError::Persistence)?;
@@ -80,6 +106,7 @@ impl ParameterStore {
                 .map_err(|_| SsmError::Persistence)?;
             }
         }
+        history::persist_versions(&tx, key, record, previous)?;
         tx.commit().map_err(|_| SsmError::Persistence)
     }
 
@@ -89,6 +116,7 @@ impl ParameterStore {
         };
         let db = state.connection().map_err(|_| SsmError::Internal)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS ssm_parameters (account_id TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, record BLOB NOT NULL, PRIMARY KEY(account_id,region,name))").map_err(|_| SsmError::Internal)?;
+        history::initialize(&db)?;
         let mut query = db
             .prepare("SELECT account_id,region,name,record FROM ssm_parameters")
             .map_err(|_| SsmError::Internal)?;
@@ -155,6 +183,7 @@ impl ParameterStore {
             }
             _ => {}
         }
+        let mut previous = None;
         let record = match existing {
             None => ParameterRecord {
                 generation: uuid::Uuid::new_v4().to_string(),
@@ -166,6 +195,7 @@ impl ParameterStore {
                 tags: initial_tags.unwrap_or_default(),
                 tier,
                 resource_policies: BTreeMap::new(),
+                labels: BTreeMap::new(),
             },
             Some(mut record) => {
                 if !overwrite {
@@ -174,7 +204,15 @@ impl ParameterStore {
                 if initial_tags.is_some() {
                     return Err(SsmError::Validation);
                 }
+                previous = Some(ParameterVersion::from(&record));
                 record.version = record.version.checked_add(1).ok_or(SsmError::Internal)?;
+                if record
+                    .labels
+                    .values()
+                    .any(|version| *version < history::oldest_retained(record.version))
+                {
+                    return Err(SsmError::ParameterMaxVersionLimitExceeded);
+                }
                 record.value = value;
                 record.tier = tier;
                 record.description = description;
@@ -183,7 +221,7 @@ impl ParameterStore {
             }
         };
         let version = record.version;
-        self.persist(&key, Some(&record))?;
+        self.persist_with_history(&key, Some(&record), previous.as_ref())?;
         self.parameters.insert(key, record);
         Ok((version, tier))
     }
@@ -205,22 +243,7 @@ impl ParameterStore {
             resource_policies: record.resource_policies.values().cloned().collect(),
             tags: record.tags.clone(),
             name: record.name.clone(),
-            value: match &record.value {
-                ParameterValue::Plain(value) => {
-                    ParameterValueSnapshot::Plain(value.expose().to_owned())
-                }
-                ParameterValue::StringList(value) => {
-                    ParameterValueSnapshot::StringList(value.expose().to_owned())
-                }
-                ParameterValue::Encrypted {
-                    ciphertext,
-                    key_arn,
-                    ..
-                } => ParameterValueSnapshot::Encrypted {
-                    ciphertext: ciphertext.clone(),
-                    key_arn: key_arn.clone(),
-                },
-            },
+            value: (&record.value).into(),
             version: record.version,
             last_modified_date: record.last_modified_date,
         })
@@ -497,6 +520,7 @@ impl ParameterStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ParameterValueSnapshot;
 
     #[test]
     fn bounded_pages_match_sorted_metadata_without_materializing_the_store() {

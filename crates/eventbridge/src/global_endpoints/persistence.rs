@@ -5,6 +5,17 @@ use rusqlite::{params, Connection};
 use std::{collections::BTreeMap, sync::Mutex};
 type Key = (String, String, String);
 const MAX_PAGINATION_TOKEN_BYTES: usize = 2048;
+
+#[derive(Deserialize)]
+struct Cursor {
+    binding: (String, String, String, usize),
+    last: String,
+}
+
+fn malformed_cursor() -> EventsError {
+    validation("Parameter NextToken is not valid.")
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum WriteMode {
     Create,
@@ -181,31 +192,29 @@ impl Store {
             .map_or(Some(MAX_PAGE), Value::as_u64)
             .filter(|v| (1..=MAX_PAGE).contains(v))
             .ok_or_else(|| validation("Invalid MaxResults"))? as usize;
-        let binding = json!([account, region, prefix, max]);
+        let binding = (
+            account.to_owned(),
+            region.to_owned(),
+            prefix.to_owned(),
+            max,
+        );
         let marker = match body.get("NextToken") {
             None => None,
             Some(Value::String(token)) if token.len() <= MAX_PAGINATION_TOKEN_BYTES => {
                 let bytes = URL_SAFE_NO_PAD
                     .decode(token)
-                    .map_err(|_| EventsError::InvalidToken("Invalid pagination token".into()))?;
-                let token: Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| EventsError::InvalidToken("Invalid pagination token".into()))?;
-                if token.get("binding") != Some(&binding) {
+                    .map_err(|_| malformed_cursor())?;
+                let token: Cursor =
+                    serde_json::from_slice(&bytes).map_err(|_| malformed_cursor())?;
+                name(&token.last).map_err(|_| malformed_cursor())?;
+                if token.binding != binding {
                     return Err(EventsError::InvalidToken(
                         "Pagination arguments changed".into(),
                     ));
                 }
-                Some(
-                    token
-                        .get("last")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            EventsError::InvalidToken("Invalid pagination token".into())
-                        })?
-                        .to_string(),
-                )
+                Some(token.last)
             }
-            _ => return Err(EventsError::InvalidToken("Invalid pagination token".into())),
+            _ => return Err(malformed_cursor()),
         };
         let (page, more) = {
             let points = self.points.lock().map_err(|_| internal())?;

@@ -60,6 +60,7 @@ impl SecretsManagerHandler {
             kms_key_id: input.kms_key_id.clone(),
             created_date: now,
             last_changed_date: now,
+            last_accessed_date: None,
             deleted_date: None,
             tags,
             resource_policy: None,

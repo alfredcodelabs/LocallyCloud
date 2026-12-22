@@ -22,7 +22,7 @@ impl SecretsManagerHandler {
         }
         let slot =
             self.resolve_and_authorize(scope, &input.secret_id, request, "GetSecretValue")?;
-        let (arn, name, version_id, stages, created_date, kind, ciphertext, key_arn) = {
+        let (arn, name, version_id, stages, created_date, kind, ciphertext, key_arn, last_accessed) = {
             let guard = lock(&slot)?;
             let record = active_record(&guard)?;
             let selected = match (input.version_id.as_deref(), input.version_stage.as_deref()) {
@@ -61,11 +61,31 @@ impl SecretsManagerHandler {
                 version.kind,
                 SensitiveBytes::new(version.ciphertext.as_slice().to_vec()),
                 version.key_arn.clone(),
+                version.last_accessed_date,
             )
         };
         let plaintext = self
             .decrypt_value(request, &arn, &version_id, &key_arn, ciphertext)
             .await?;
+        // AWS exposes a date, rounded to midnight UTC, rather than the time of the read.
+        // https://docs.aws.amazon.com/sdk-for-ruby/v2/api/Aws/SecretsManager/Types/SecretListEntry.html
+        const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+        let epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| SecretsError::Internal)?
+            .as_secs();
+        let access_date = epoch - (epoch % SECONDS_PER_DAY);
+        if last_accessed < Some(access_date) {
+            self.store
+                .record_access(
+                    scope.clone(),
+                    slot,
+                    arn.clone(),
+                    version_id.clone(),
+                    access_date,
+                )
+                .await?;
+        }
         let (secret_string, secret_binary) = match kind {
             ValueKind::String => (Some(plaintext), None),
             ValueKind::Binary => (None, Some(plaintext)),
@@ -113,12 +133,16 @@ impl SecretsManagerHandler {
             .iter()
             .filter_map(|id| record.versions.get(id))
             .map(|version| {
-                json!({
+                let mut entry = json!({
                     "VersionId": version.id,
                     "VersionStages": version.stages,
                     "CreatedDate": version.created_date,
                     "KmsKeyIds": [version.key_arn]
-                })
+                });
+                if let Some(date) = version.last_accessed_date {
+                    entry["LastAccessedDate"] = date.into();
+                }
+                entry
             })
             .collect();
         let mut response = json!({

@@ -371,6 +371,9 @@ pub(super) fn describe_value(record: &SecretRecord) -> Value {
             object.insert("LastRotatedDate".to_owned(), last_rotated_date.into());
         }
     }
+    if let Some(last_accessed_date) = record.last_accessed_date {
+        object.insert("LastAccessedDate".into(), last_accessed_date.into());
+    }
     if let Some(deleted_date) = record.deleted_date {
         object.insert("DeletedDate".to_owned(), deleted_date.into());
     }

@@ -368,3 +368,138 @@ async fn foreign_secret_reads_require_identity_secret_and_key_grants_after_resta
         .await
         .unwrap();
 }
+
+// https://docs.aws.amazon.com/systems-manager/latest/userguide/integration-ps-secretsmanager.html
+#[tokio::test]
+async fn ssm_secret_reference_keeps_both_iam_gates_and_reads_versions_without_storing_them() {
+    const REFERENCE: &str = "/aws/reference/secretsmanager/reference-test";
+    const VERSION: &str = "00000000-0000-0000-0000-000000000001";
+    let fixture = tokio::task::spawn_blocking(Fixture::new).await.unwrap();
+    let created = fixture
+        .ok(
+            ADMIN,
+            "secretsmanager",
+            "CreateSecret",
+            json!({"Name":"reference-test","SecretString":"old","ClientRequestToken":VERSION}),
+        )
+        .await;
+    fixture
+        .ok(
+            ADMIN,
+            "secretsmanager",
+            "PutSecretValue",
+            json!({
+                "SecretId":"reference-test","SecretString":"new",
+                "ClientRequestToken":"00000000-0000-0000-0000-000000000002"
+            }),
+        )
+        .await;
+    let ssm = json!({"Effect":"Allow",
+        "Action":["ssm:GetParameter","ssm:GetParameters"],
+        "Resource":format!("arn:aws:ssm:us-east-1:{ACCOUNT}:parameter{}",REFERENCE)});
+    let read_secret = json!({"Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":created["ARN"]});
+    let kms = json!({"Effect":"Allow","Action":"kms:Decrypt","Resource":"*"});
+    let call = |name: String| {
+        fixture.call(
+            ACTOR,
+            "ssm",
+            "GetParameter",
+            json!({"Name":name,"WithDecryption":true}),
+        )
+    };
+    for (grants, error) in [
+        (json!([read_secret, kms]), "AccessDeniedException"),
+        (json!([ssm, kms]), "ValidationException"),
+        (
+            json!([ssm,read_secret,kms,{"Effect":"Deny","Action":"kms:Decrypt","Resource":"*"}]),
+            "ValidationException",
+        ),
+    ] {
+        fixture.actor_policy(grants);
+        let (_, answer) = call(REFERENCE.into()).await;
+        assert_eq!(answer["__type"], error, "{answer}");
+        assert!(answer.get("Parameter").is_none());
+    }
+
+    fixture.actor_policy(json!([ssm, read_secret, kms, {
+        "Effect":"Deny","Action":"secretsmanager:GetSecretValue","Resource":created["ARN"],
+        "Condition":{"IpAddress":{"aws:SourceIp":"192.0.2.10/32"}}
+    }]));
+    let mut peer = http::HeaderMap::new();
+    peer.insert(
+        "x-locallycloud-trusted-peer-ip",
+        "192.0.2.10".parse().unwrap(),
+    );
+    let (_, source_denied) = fixture
+        .call_with_headers(
+            ACTOR,
+            "ssm",
+            "GetParameter",
+            json!({"Name":REFERENCE,"WithDecryption":true}),
+            peer,
+        )
+        .await;
+    assert_eq!(source_denied["__type"], "ValidationException");
+    assert!(source_denied.get("Parameter").is_none());
+
+    let mut forwarded_only = read_secret.clone();
+    forwarded_only["Condition"] = json!({
+        "Bool":{"aws:ViaAWSService":"true"},
+        "StringEquals":{"aws:CalledViaLast":"ssm.amazonaws.com"}
+    });
+    fixture.actor_policy(json!([ssm, forwarded_only, kms]));
+    let (_, direct) = fixture
+        .call(
+            ACTOR,
+            "secretsmanager",
+            "GetSecretValue",
+            json!({"SecretId":"reference-test"}),
+        )
+        .await;
+    assert_eq!(direct["__type"], "AccessDeniedException");
+    let (status, answer) = call(REFERENCE.into()).await;
+    assert_eq!(status, 200, "{answer}");
+    let parameter = &answer["Parameter"];
+    assert_eq!(parameter["Name"], REFERENCE);
+    assert_eq!(parameter["Type"], "SecureString");
+    assert_eq!(parameter["Value"], "new");
+    assert_eq!(parameter["Version"], 0);
+    assert_eq!(parameter["ARN"], created["ARN"]);
+    let source: Value = serde_json::from_str(parameter["SourceResult"].as_str().unwrap()).unwrap();
+    assert_eq!(source["SecretString"], "new");
+    let (status, prior) = call(format!("{REFERENCE}:{VERSION}")).await;
+    assert_eq!(status, 200, "{prior}");
+    assert_eq!(prior["Parameter"]["Value"], "old");
+
+    let batch = fixture
+        .ok(
+            ACTOR,
+            "ssm",
+            "GetParameters",
+            json!({"Names":[format!("{REFERENCE}:AWSPREVIOUS")],"WithDecryption":true}),
+        )
+        .await;
+    assert_eq!(batch["Parameters"][0]["Value"], "old");
+    assert_eq!(batch["Parameters"][0]["Selector"], ":AWSPREVIOUS");
+    let (_, no_decryption) = fixture
+        .call(ACTOR, "ssm", "GetParameter", json!({"Name":REFERENCE}))
+        .await;
+    assert_eq!(no_decryption["__type"], "ValidationException");
+    let described = fixture
+        .ok(ADMIN, "ssm", "DescribeParameters", json!({}))
+        .await;
+    assert_eq!(described["Parameters"], json!([]));
+    fixture
+        .ok(
+            ADMIN,
+            "secretsmanager",
+            "DeleteSecret",
+            json!({"SecretId":"reference-test","RecoveryWindowInDays":7}),
+        )
+        .await;
+    let (_, removed) = call(REFERENCE.into()).await;
+    assert_eq!(removed["__type"], "ParameterNotFound");
+    tokio::task::spawn_blocking(move || drop(fixture))
+        .await
+        .unwrap();
+}

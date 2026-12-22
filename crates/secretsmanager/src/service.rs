@@ -330,6 +330,7 @@ impl SecretsManagerHandler {
             stages: BTreeSet::new(),
             created_date,
             key_arn: output.key_id,
+            last_accessed_date: None,
         })
     }
 

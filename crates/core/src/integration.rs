@@ -51,6 +51,15 @@ pub mod request_context;
 pub mod s3;
 pub mod sharing;
 pub mod sigv4;
+mod ssm;
+
+#[derive(Clone, Copy)]
+struct DispatchScope<'a> {
+    account: &'a str,
+    region: &'a str,
+    source_arn: Option<&'a str>,
+    ssm_forwarding: Option<request_context::SsmForwarding>,
+}
 
 pub struct InternalDispatcher {
     registry: Weak<ServiceRegistry>,
@@ -688,7 +697,12 @@ impl InternalDispatcher {
             headers,
             body.into(),
             request_id,
-            Some((account_id, region, source_arn)),
+            Some(DispatchScope {
+                account: account_id,
+                region,
+                source_arn,
+                ssm_forwarding: None,
+            }),
             false,
             None,
             None,
@@ -715,7 +729,12 @@ impl InternalDispatcher {
             headers,
             body.into(),
             request_id,
-            Some((account_id, region, None)),
+            Some(DispatchScope {
+                account: account_id,
+                region,
+                source_arn: None,
+                ssm_forwarding: None,
+            }),
             true,
             None,
             None,
@@ -793,20 +812,20 @@ impl InternalDispatcher {
         headers: &HeaderMap,
         body: RequestBody,
         request_id: &str,
-        scope: Option<(&str, &str, Option<&str>)>,
+        scope: Option<DispatchScope<'_>>,
         suppressed: bool,
         peer_ip: Option<(IpAddr, bool)>,
         dashboard_service: Option<&str>,
         private_ingress: Option<PrivateApiIngress>,
     ) -> Response {
-        let source = scope.and_then(|(_, _, source)| source);
+        let source = scope.and_then(|scope| scope.source_arn);
         let request = self.dispatch_in_scope_inner(
             method,
             uri,
             headers,
             body,
             request_id,
-            scope.map(|(account, region, _)| (account, region)),
+            scope,
             suppressed,
             peer_ip,
             dashboard_service,
@@ -829,7 +848,7 @@ impl InternalDispatcher {
         headers: &HeaderMap,
         body: RequestBody,
         request_id: &str,
-        scope: Option<(&str, &str)>,
+        scope: Option<DispatchScope<'_>>,
         suppressed: bool,
         peer_ip: Option<(IpAddr, bool)>,
         dashboard_service: Option<&str>,
@@ -848,7 +867,7 @@ impl InternalDispatcher {
         let scope_region = private_ingress
             .as_ref()
             .map(|ingress| ingress.endpoint_region.clone())
-            .or_else(|| scope.map(|(_, region)| region.to_owned()))
+            .or_else(|| scope.map(|scope| scope.region.to_owned()))
             .unwrap_or_else(|| {
                 extract_region_from_credential_scope(
                     authorization.as_deref(),
@@ -860,7 +879,7 @@ impl InternalDispatcher {
         let scope_account = private_ingress
             .as_ref()
             .map(|ingress| ingress.endpoint_account.clone())
-            .or_else(|| scope.map(|(account, _)| account.to_owned()))
+            .or_else(|| scope.map(|scope| scope.account.to_owned()))
             .unwrap_or_else(|| self.account_id.clone());
         let input = RouteInput {
             authorization: authorization.as_deref(),
@@ -1017,7 +1036,7 @@ impl InternalDispatcher {
             };
             evaluator.as_deref().and_then(|evaluator| {
                 let candidate = match scope {
-                    Some((account, _)) => account.to_owned(),
+                    Some(scope) => scope.account.to_owned(),
                     None => credential_account(evaluator, headers, uri)?,
                 };
                 evaluator
@@ -1128,6 +1147,10 @@ impl InternalDispatcher {
                             // Strip any client-supplied value before native dispatch.
                             native_headers.remove("x-locallycloud-verified-external-sigv4");
                             native_headers.remove("x-locallycloud-verified-internal-scope");
+                            request_context::strip_ssm_forwarding(&mut native_headers);
+                            if let Some(context) = scope.and_then(|scope| scope.ssm_forwarding) {
+                                context.attach(&mut native_headers);
+                            }
                             if scope.is_none() {
                                 native_headers.remove(identity::PRINCIPAL_HEADER);
                                 native_headers.remove(identity::ROLE_ARN_HEADER);
