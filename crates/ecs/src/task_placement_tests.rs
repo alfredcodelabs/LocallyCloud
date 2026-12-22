@@ -1,4 +1,4 @@
-//! Verify a standalone EC2 task keeps capacity until runtime confirms cleanup.
+//! Verify EC2 task and service placement across capacity and lifecycle changes.
 use super::*;
 use locallycloud_core::integration::ecs::{
     ContainerInstanceVerificationError, VerifiedContainerInstance,
@@ -72,7 +72,6 @@ impl TaskRuntime for Runtime {
 
     async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String> {
         assert_eq!(task.ec2.as_ref().unwrap().instance_id, "i-placement");
-        assert_eq!(task.port, TaskLaunch::NO_APPLICATION_PORT);
         self.tasks
             .lock()
             .unwrap()
@@ -339,5 +338,174 @@ async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
     assert_eq!(
         restarted["tasks"][0]["containers"][0]["networkBindings"][0]["hostPort"],
         18080
+    );
+}
+
+#[tokio::test]
+async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
+    let (_directory, store) = tokio::task::spawn_blocking(|| {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let database =
+            locallycloud_state::StateDb::open(directory.path().join("state.sqlite3")).unwrap();
+        let store = Persistence::new(
+            Arc::new(database),
+            locallycloud_state::StateCipher::with_key(&[19; 32]),
+        )
+        .unwrap();
+        (directory, Arc::new(store))
+    })
+    .await
+    .unwrap();
+    let runtime = Arc::new(Runtime::default());
+    let mut handler = EcsHandler::with_runtime(Some(runtime.clone()));
+    handler.container_runtime = Some(runtime);
+    handler.persistence = Some(store.clone());
+    call(
+        &handler,
+        "CreateCluster",
+        json!({"clusterName": "placement"}),
+    )
+    .await;
+    call(
+        &handler,
+        "RegisterTaskDefinition",
+        json!({
+            "family": "service-worker",
+            "requiresCompatibilities": ["EC2"],
+            "networkMode": "awsvpc",
+            "cpu": "512",
+            "memory": "768",
+            "containerDefinitions": [{
+                "name": "main", "image": "fixture:latest",
+                "portMappings": [{"containerPort": 8080}]
+            }]
+        }),
+    )
+    .await;
+    let created = call(
+        &handler,
+        "CreateService",
+        json!({
+            "cluster": "placement",
+            "serviceName": "replica",
+            "taskDefinition": "service-worker",
+            "launchType": "EC2",
+            "schedulingStrategy": "REPLICA",
+            "desiredCount": 1,
+            "networkConfiguration": {"awsvpcConfiguration": {
+                "subnets": [SUBNET], "securityGroups": ["sg-service"]
+            }}
+        }),
+    )
+    .await;
+    assert_eq!(created["service"]["status"], "ACTIVE");
+    assert_eq!(created["service"]["runningCount"], 0);
+    assert_eq!(created["service"]["launchType"], "EC2");
+    assert!(created["service"]["platformVersion"].is_null());
+    drop(handler);
+
+    let runtime = Arc::new(Runtime::default());
+    let mut restored = EcsHandler::with_runtime(Some(runtime.clone()));
+    restored.container_runtime = Some(runtime);
+    let state = tokio::task::spawn_blocking({
+        let store = store.clone();
+        move || store.restore().unwrap()
+    })
+    .await
+    .unwrap();
+    restored.state = Arc::new(Mutex::new(state));
+    restored.persistence = Some(store.clone());
+    let scope = Scope {
+        account: ACCOUNT.into(),
+        region: REGION.into(),
+    };
+    let key = (scope, "placement".into(), "replica".into());
+    assert!(matches!(
+        restored.reconcile_service(&key).await,
+        Err(EcsError::Client(_))
+    ));
+    let unscaled = restored
+        .handle(tests::request(
+            "DeleteService",
+            json!({"cluster": "placement", "service": "replica"}),
+            ACCOUNT,
+            REGION,
+        ))
+        .await;
+    assert_eq!(unscaled.status(), 400);
+    call(
+        &restored,
+        "RegisterContainerInstance",
+        json!({
+            "cluster": "placement",
+            "instanceIdentityDocument": "fixture-document",
+            "instanceIdentityDocumentSignature": "fixture-proof"
+        }),
+    )
+    .await;
+    {
+        let _guard = restored.reconcile_lock.lock().await;
+        restored.reconcile_service(&key).await.unwrap();
+    }
+    let described = call(
+        &restored,
+        "DescribeServices",
+        json!({
+            "cluster": "placement", "services": ["replica"]
+        }),
+    )
+    .await;
+    assert_eq!(described["services"][0]["desiredCount"], 1);
+    assert_eq!(described["services"][0]["runningCount"], 1);
+    assert_eq!(
+        described["services"][0]["deployments"][0]["rolloutState"],
+        "COMPLETED"
+    );
+    let _guard = restored.reconcile_lock.lock().await;
+    let (running, mut stopped) = {
+        let state = restored.state.lock().unwrap();
+        let running = state.tasks.first_key_value().unwrap();
+        (running.0.clone(), running.1.clone())
+    };
+    stopped.status = "STOPPED".into();
+    for index in 0..36 {
+        let arn = format!("{}-stopped-{index}", running.1);
+        stopped.started_at = std::time::Instant::now();
+        restored
+            .publish_ec2_status(&key.0, &arn, &mut stopped)
+            .await
+            .unwrap();
+    }
+    {
+        let state = restored.state.lock().unwrap();
+        assert_eq!(
+            state.tasks.len(),
+            33,
+            "retain 32 stopped tasks plus the running task"
+        );
+        assert_eq!(state.tasks[&running].status, "RUNNING");
+        assert!(state
+            .tasks
+            .contains_key(&(key.0.clone(), format!("{}-stopped-35", running.1))));
+        assert!(!state
+            .tasks
+            .contains_key(&(key.0.clone(), format!("{}-stopped-0", running.1))));
+    }
+    {
+        let mut state = restored.state.lock().unwrap();
+        state.tasks.get_mut(&running).unwrap().status = "STOPPING".into();
+        let service = state.services.get_mut(&key).unwrap();
+        service.desired = 0;
+        service.deployment_ready = true;
+        let projection = service_value(&state, &key.0, &state.services[&key]);
+        assert_eq!(projection["runningCount"], 0);
+        assert_eq!(projection["deployments"][0]["rolloutState"], "IN_PROGRESS");
+    }
+    assert!(
+        tokio::task::spawn_blocking(move || store.restore().unwrap().tasks.is_empty())
+            .await
+            .unwrap()
     );
 }

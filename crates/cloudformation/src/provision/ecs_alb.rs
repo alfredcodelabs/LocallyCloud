@@ -25,6 +25,9 @@ const SERVICE: &str = "AWS::ECS::Service";
 const ALB: &str = "AWS::ElasticLoadBalancingV2::LoadBalancer";
 const GROUP: &str = "AWS::ElasticLoadBalancingV2::TargetGroup";
 const LISTENER: &str = "AWS::ElasticLoadBalancingV2::Listener";
+const EC2: &str = "EC2";
+const FARGATE: &str = "FARGATE";
+const REPLICA: &str = "REPLICA";
 
 /// Local gate for an ECS service to reach its desired running count.
 const SERVICE_STABILIZE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -70,6 +73,7 @@ pub(crate) fn validate_ecs_alb_property_names(
             "NetworkConfiguration",
             "LoadBalancers",
             "HealthCheckGracePeriodSeconds",
+            "SchedulingStrategy",
         ],
         ALB => &[
             "Name",
@@ -122,6 +126,9 @@ pub(crate) fn validate_ecs_alb_property_names(
                     "Environment",
                     "PortMappings",
                     "LogConfiguration",
+                    "Cpu",
+                    "Memory",
+                    "MemoryReservation",
                 ],
             )?;
             for container in props["ContainerDefinitions"]
@@ -130,7 +137,10 @@ pub(crate) fn validate_ecs_alb_property_names(
                 .flatten()
             {
                 list(&container["Environment"], &["Name", "Value"])?;
-                list(&container["PortMappings"], &["ContainerPort", "Protocol"])?;
+                list(
+                    &container["PortMappings"],
+                    &["ContainerPort", "HostPort", "Protocol"],
+                )?;
                 if let Some(log) = container.get("LogConfiguration") {
                     ensure_known_properties(id, kind, log, &["LogDriver", "Options"])?;
                     ensure_known_properties(
@@ -261,6 +271,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ("Cluster", "cluster"),
                 ("TaskDefinition", "taskDefinition"),
                 ("LaunchType", "launchType"),
+                ("SchedulingStrategy", "schedulingStrategy"),
                 ("CapacityProviderStrategy", "capacityProviderStrategy"),
                 ("DesiredCount", "desiredCount"),
                 ("NetworkConfiguration", "networkConfiguration"),
@@ -296,14 +307,33 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
         }
     }
     if kind == DEFINITION {
-        required_property(props, "Cpu", id)?;
-        required_property(props, "Memory", id)?;
-        if props["NetworkMode"] != "awsvpc"
-            || props["RequiresCompatibilities"] != json!(["FARGATE"])
+        let compatibility = match props["RequiresCompatibilities"]
+            .as_array()
+            .map(Vec::as_slice)
         {
+            Some([value]) if value == EC2 => EC2,
+            Some([value]) if value == FARGATE => FARGATE,
+            _ => {
+                return Err(CfnError::Validation(format!(
+                    "{id} requires one ECS compatibility, EC2 or FARGATE"
+                )))
+            }
+        };
+        if props["NetworkMode"] != "awsvpc" {
             return Err(CfnError::Validation(format!(
-                "{id} requires awsvpc and FARGATE"
+                "{id} requires awsvpc networking"
             )));
+        }
+        for (property, member) in [("Cpu", "cpu"), ("Memory", "memory")] {
+            match props.get(property) {
+                None if compatibility == EC2 => {}
+                Some(Value::Number(number)) if number.as_u64().is_some_and(|size| size > 0) => {
+                    body[member] = number.to_string().into();
+                }
+                _ => {
+                    required_property(props, property, id)?;
+                }
+            }
         }
         let mut containers = array_map(
             id,
@@ -317,6 +347,9 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ("Environment", "environment"),
                 ("PortMappings", "portMappings"),
                 ("LogConfiguration", "logConfiguration"),
+                ("Cpu", "cpu"),
+                ("Memory", "memory"),
+                ("MemoryReservation", "memoryReservation"),
             ],
             1,
         )?;
@@ -340,7 +373,11 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
             container["portMappings"] = array_map(
                 id,
                 &original["PortMappings"],
-                &[("ContainerPort", "containerPort"), ("Protocol", "protocol")],
+                &[
+                    ("ContainerPort", "containerPort"),
+                    ("HostPort", "hostPort"),
+                    ("Protocol", "protocol"),
+                ],
                 1,
             )?;
             if let Some(log) = original.get("LogConfiguration") {
@@ -364,9 +401,24 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
         };
         if props
             .get("LaunchType")
-            .is_some_and(|launch| launch != "FARGATE")
+            .is_some_and(|launch| launch != EC2 && launch != FARGATE)
         {
-            return Err(CfnError::Validation(format!("{id} requires FARGATE")));
+            return Err(CfnError::Validation(format!(
+                "{id} supports EC2 or FARGATE LaunchType"
+            )));
+        }
+        if props
+            .get("SchedulingStrategy")
+            .is_some_and(|strategy| strategy != REPLICA)
+        {
+            return Err(CfnError::Validation(format!(
+                "{id} supports REPLICA scheduling"
+            )));
+        }
+        if props["LaunchType"] == EC2 && body.get("capacityProviderStrategy").is_some() {
+            return Err(CfnError::Validation(format!(
+                "{id} cannot specify an EC2 LaunchType and CapacityProviderStrategy together"
+            )));
         }
         body["desiredCount"] = desired.into();
         let network = object(
@@ -392,6 +444,18 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
         {
             return Err(CfnError::Validation(format!(
                 "{id} requires one private subnet"
+            )));
+        }
+        if props["LaunchType"] == EC2
+            && awsvpc["securityGroups"].as_array().is_none_or(|groups| {
+                groups.is_empty()
+                    || groups
+                        .iter()
+                        .any(|group| group.as_str().is_none_or(str::is_empty))
+            })
+        {
+            return Err(CfnError::Validation(format!(
+                "{id} requires explicit security groups for EC2"
             )));
         }
         body["networkConfiguration"] = json!({"awsvpcConfiguration":awsvpc});
@@ -1003,9 +1067,20 @@ impl Provisioner {
                 "{kind} {id} replacement is not supported"
             )));
         }
+        // The native UpdateService path cannot change between EC2 and Fargate.
+        if (previous["LaunchType"] == EC2) != (props["LaunchType"] == EC2) {
+            return Err(CfnError::Validation(format!(
+                "{id} cannot change a service's EC2 launch type in place"
+            )));
+        }
         let mut before = previous.clone();
         let mut after = props.clone();
-        for field in ["DesiredCount", "CapacityProviderStrategy", "LaunchType"] {
+        for field in [
+            "DesiredCount",
+            "CapacityProviderStrategy",
+            "LaunchType",
+            "SchedulingStrategy",
+        ] {
             before
                 .as_object_mut()
                 .ok_or(CfnError::Internal)?
@@ -1065,6 +1140,11 @@ impl Provisioner {
             .as_array()
             .and_then(|services| services.first())
             .ok_or(CfnError::Internal)?;
+        if (props["LaunchType"] == EC2) != (service["launchType"] == EC2) {
+            return Err(CfnError::ResourceFailed(format!(
+                "{id} service launch type differs from the template"
+            )));
+        }
         let previous_count = service["desiredCount"]
             .as_u64()
             .filter(|count| *count <= 2)
@@ -1135,7 +1215,7 @@ impl Provisioner {
             let forced_rollback = rollback["forceNewDeployment"] == true;
             let restored = async {
                 self.ecs_call("UpdateService", rollback, id).await?;
-                if forced_rollback {
+                if forced_rollback || previous["LaunchType"] == EC2 {
                     self.wait_ecs_service(id, &current.ref_value, previous, previous_count)
                         .await?;
                 }
@@ -1297,6 +1377,74 @@ mod tests {
     fn definition() -> Value {
         json!({"Family":"web","Cpu":"256","Memory":"512","NetworkMode":"awsvpc","RequiresCompatibilities":["FARGATE"],"ContainerDefinitions":[{"Name":"app","Image":"example.com/web:1","PortMappings":[{"ContainerPort":8080,"Protocol":"tcp"}]}]})
     }
+
+    #[test]
+    fn ec2_replica_mapping_accepts_container_resources_and_rejects_unsupported_modes() {
+        let definition = json!({
+            "NetworkMode": "awsvpc", "RequiresCompatibilities": ["EC2"],
+            "ContainerDefinitions": [{
+                "Name": "app", "Image": "example.com/web:1", "Cpu": 256,
+                "MemoryReservation": 128, "Memory": 512,
+                "PortMappings": [{"ContainerPort": 8080, "HostPort": 8080}]
+            }]
+        });
+        let body = ecs_body("Task", DEFINITION, &definition).unwrap();
+        assert!(body.get("cpu").is_none() && body.get("memory").is_none());
+        assert_eq!(body["containerDefinitions"][0]["memoryReservation"], 128);
+        assert_eq!(
+            body["containerDefinitions"][0]["portMappings"][0]["hostPort"],
+            8080
+        );
+        let mut bridge = definition.clone();
+        bridge["NetworkMode"] = "bridge".into();
+        assert!(ecs_body("Task", DEFINITION, &bridge).is_err());
+
+        let mut props = json!({
+            "Cluster": "web", "TaskDefinition": "web:1", "LaunchType": "EC2",
+            "SchedulingStrategy": "REPLICA", "DesiredCount": 0,
+            "NetworkConfiguration": {"AwsvpcConfiguration": {"Subnets": ["subnet-test"], "SecurityGroups": ["sg-test"]}}
+        });
+        let body = ecs_body("Service", SERVICE, &props).unwrap();
+        assert_eq!(body["launchType"], "EC2");
+        assert_eq!(body["schedulingStrategy"], "REPLICA");
+        let mut missing_groups = props.clone();
+        missing_groups["NetworkConfiguration"]["AwsvpcConfiguration"]["SecurityGroups"] = json!([]);
+        assert!(ecs_body("Service", SERVICE, &missing_groups).is_err());
+        props["CapacityProviderStrategy"] = json!([{ "CapacityProvider": "FARGATE", "Weight": 1 }]);
+        assert!(ecs_body("Service", SERVICE, &props).is_err());
+        props
+            .as_object_mut()
+            .unwrap()
+            .remove("CapacityProviderStrategy");
+        props["SchedulingStrategy"] = "DAEMON".into();
+        assert!(ecs_body("Service", SERVICE, &props).is_err());
+    }
+
+    #[tokio::test]
+    async fn ec2_launch_type_change_fails_before_updating_a_service() {
+        // LaunchType is a CloudFormation service property, but the native ECS
+        // UpdateService path cannot convert between EC2 and Fargate.
+        let provisioner = Provisioner::new(
+            std::sync::Weak::new(),
+            "us-east-1".into(),
+            "111111111111".into(),
+        );
+        let current = ResolvedResource {
+            ref_value: "web".into(),
+            attributes: Default::default(),
+        };
+        let ec2 = json!({"LaunchType": "EC2"});
+        let fargate = json!({"LaunchType": "FARGATE"});
+        for (previous, next) in [(&ec2, &fargate), (&fargate, &ec2)] {
+            let result = provisioner
+                .update_ecs_alb("Service", SERVICE, &current, previous, next)
+                .await;
+            assert!(
+                matches!(result, Err(CfnError::Validation(message)) if message.contains("EC2 launch type"))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn native_ecs_control_lifecycle_and_failed_scale_compensates_desired_state() {
         let registry = ServiceRegistry::with_known_services();

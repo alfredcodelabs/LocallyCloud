@@ -88,6 +88,7 @@ const EC2: &str = "EC2";
 const AWSVPC: &str = "awsvpc";
 const BRIDGE: &str = "bridge";
 const DYNAMIC_HOST_PORT: u16 = 0;
+const MAX_SERVICE_REPLICAS: u32 = 2;
 const MAX_RUN_TASK_CLIENT_TOKEN: usize = 64;
 const MAX_AWSVPC_SECURITY_GROUPS: usize = 5;
 const MAX_EC2_STOP_REASON_BYTES: usize = 4096;
@@ -284,8 +285,27 @@ struct TaskRecord {
     replacement_pending: bool,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum ServiceLaunchType {
+    #[default]
+    Fargate,
+    Ec2,
+}
+
+impl ServiceLaunchType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fargate => FARGATE,
+            Self::Ec2 => EC2,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, serde::Serialize)]
 struct ServiceRecord {
+    #[serde(default)]
+    launch_type: ServiceLaunchType,
     cluster: String,
     name: String,
     definition: String,
@@ -888,24 +908,55 @@ impl EcsHandler {
                     .await
             }
             "CreateService" => {
-                let _guard = self.reconcile_lock.lock().await;
                 let mut input: CreateService = decode(&request.body)?;
-                input.task_definition =
-                    self.authorize_definition(request, &input.task_definition)?;
-                self.create_service(input, &Scope::new(request), Some(request))
+                if input.launch_type.as_deref() == Some(EC2) {
+                    let handler = self.fork();
+                    let worker = Arc::downgrade(&self.worker);
+                    let request = request.clone();
+                    tokio::spawn(async move {
+                        let _guard = handler.reconcile_lock.lock().await;
+                        input.task_definition =
+                            handler.authorize_definition(&request, &input.task_definition)?;
+                        let result = handler
+                            .create_service(input, &Scope::new(&request), Some(&request))
+                            .await;
+                        if result.is_ok() {
+                            if let Some(worker) = worker.upgrade() {
+                                handler.start_reconciler_in(&worker);
+                            }
+                        }
+                        result
+                    })
                     .await
+                    .map_err(|_| EcsError::Internal)?
+                } else {
+                    let _guard = self.reconcile_lock.lock().await;
+                    input.task_definition =
+                        self.authorize_definition(request, &input.task_definition)?;
+                    self.create_service(input, &Scope::new(request), Some(request))
+                        .await
+                }
             }
             "DescribeServices" => {
                 self.describe_services(decode(&request.body)?, &Scope::new(request))
                     .await
             }
             "UpdateService" => {
-                self.update_service(decode(&request.body)?, &Scope::new(request))
+                let input = decode(&request.body)?;
+                let scope = Scope::new(request);
+                let handler = self.fork();
+                // Finish publishing desired state even if the request is cancelled mid-write.
+                tokio::spawn(async move { handler.update_service(input, &scope).await })
                     .await
+                    .map_err(|_| EcsError::Internal)?
             }
             "DeleteService" => {
-                self.delete_service(decode(&request.body)?, &Scope::new(request))
+                let input = decode(&request.body)?;
+                let scope = Scope::new(request);
+                let handler = self.fork();
+                tokio::spawn(async move { handler.delete_service(input, &scope).await })
                     .await
+                    .map_err(|_| EcsError::Internal)?
             }
             "ListTasks" => self.list_tasks(decode(&request.body)?, &Scope::new(request)),
             "RegisterContainerInstance" => {
@@ -998,7 +1049,7 @@ impl EcsHandler {
                 })
                 .ok_or_else(|| EcsError::Client("Task definition was not found".into()))?
                 .clone();
-            if definition["status"] != "ACTIVE" && !input.service_launch {
+            if definition["status"] != "ACTIVE" && input.service_name.is_none() {
                 return Err(EcsError::Client("Task definition is inactive".into()));
             }
             let launch_type = if ec2 { EC2 } else { FARGATE };
@@ -1283,7 +1334,7 @@ impl EcsHandler {
             stopped_reason: None,
             started_at: std::time::Instant::now(),
             drain_until: None,
-            service_name: None,
+            service_name: input.service_name,
             uses_capacity_provider,
             replacement_pending: false,
         };
@@ -1572,6 +1623,18 @@ impl EcsHandler {
         }
         if record.ec2.is_some() {
             self.publish_ec2_status(scope, &arn, &mut record).await?;
+            if record.status == "STOPPED" {
+                if let Some(name) = &record.service_name {
+                    let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+                    if let Some(service) =
+                        state
+                            .services
+                            .get_mut(&(scope.clone(), cluster, name.clone()))
+                    {
+                        service.tasks.retain(|task| task != &arn);
+                    }
+                }
+            }
             return Ok(json!({"task":task_value(&arn, scope, &record)}));
         }
         {
@@ -1592,11 +1655,21 @@ impl EcsHandler {
         request: Option<&ServiceRequest>,
     ) -> Result<Value, EcsError> {
         valid_name(&input.service_name)?;
-        if input.desired_count > 2 {
-            return Err(EcsError::Client(
-                "Only FARGATE desiredCount 0..2 is supported".into(),
-            ));
+        if matches!(
+            input.scheduling_strategy,
+            Some(ServiceSchedulingStrategy::Daemon)
+        ) {
+            return Err(EcsError::UnsupportedMember("DAEMON schedulingStrategy"));
         }
+        if input.desired_count > MAX_SERVICE_REPLICAS {
+            return Err(EcsError::Client(format!(
+                "Only desiredCount 0..{MAX_SERVICE_REPLICAS} is supported"
+            )));
+        }
+        let launch_type = match input.launch_type.as_deref() {
+            Some(EC2) => ServiceLaunchType::Ec2,
+            _ => ServiceLaunchType::Fargate,
+        };
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
         let network = input
             .network_configuration
@@ -1611,11 +1684,25 @@ impl EcsHandler {
         let (family, revision) = task_identifier(scope, &input.task_definition)?;
         let (image, pinned_definition, container_name, container_port, execution_role, strategy) = {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
-            let strategy = select_strategy(
-                active_cluster(&state, scope, &cluster)?,
-                input.launch_type.as_deref(),
-                input.capacity_provider_strategy,
-            )?;
+            let cluster_record = active_cluster(&state, scope, &cluster)?;
+            let strategy = match launch_type {
+                ServiceLaunchType::Ec2 => {
+                    if input
+                        .capacity_provider_strategy
+                        .is_some_and(|strategy| !strategy.is_empty())
+                    {
+                        return Err(EcsError::InvalidParameter(
+                            "Specify launchType or capacityProviderStrategy".into(),
+                        ));
+                    }
+                    Vec::new()
+                }
+                ServiceLaunchType::Fargate => select_strategy(
+                    cluster_record,
+                    input.launch_type.as_deref(),
+                    input.capacity_provider_strategy,
+                )?,
+            };
             let definitions = state
                 .definitions
                 .get(&(scope.clone(), family))
@@ -1636,6 +1723,20 @@ impl EcsHandler {
             if definition["status"] != "ACTIVE" {
                 return Err(EcsError::Client("Task definition is inactive".into()));
             }
+            if !definition["compatibilities"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|value| value == launch_type.as_str()))
+            {
+                return Err(EcsError::InvalidParameter(format!(
+                    "Task definition is not compatible with {}",
+                    launch_type.as_str()
+                )));
+            }
+            if definition["networkMode"] != AWSVPC {
+                return Err(EcsError::UnsupportedMember(
+                    "service networkMode other than awsvpc",
+                ));
+            }
             let containers = definition["containerDefinitions"]
                 .as_array()
                 .ok_or(EcsError::Internal)?;
@@ -1647,6 +1748,21 @@ impl EcsHandler {
                 return Err(EcsError::Client(
                     "Service requires one container and TCP port".into(),
                 ));
+            }
+            if launch_type == ServiceLaunchType::Ec2 {
+                let mapping = &containers[0]["portMappings"][0];
+                if mapping["containerPort"]
+                    .as_u64()
+                    .is_none_or(|port| port == 0 || port > u64::from(u16::MAX))
+                    || mapping["protocol"]
+                        .as_str()
+                        .is_some_and(|protocol| protocol != "tcp")
+                {
+                    return Err(EcsError::InvalidParameter(
+                        "EC2 service requires a valid TCP port mapping".into(),
+                    ));
+                }
+                Ec2TaskSize::from_definition(definition, &containers[0], true)?;
             }
             (
                 containers[0]["image"]
@@ -1675,6 +1791,31 @@ impl EcsHandler {
             .awsvpc_configuration
             .as_ref()
             .ok_or(EcsError::Internal)?;
+        if launch_type == ServiceLaunchType::Ec2 {
+            if self.container_runtime.is_none() {
+                return Err(EcsError::UnsupportedMember(
+                    "native EC2 container instances",
+                ));
+            }
+            if awsvpc
+                .assign_public_ip
+                .as_deref()
+                .is_some_and(|value| value != "DISABLED")
+                || awsvpc.security_groups.as_ref().is_none_or(|groups| {
+                    groups.is_empty()
+                        || groups.len() > MAX_AWSVPC_SECURITY_GROUPS
+                        || groups
+                            .iter()
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            != groups.len()
+                })
+            {
+                return Err(EcsError::InvalidParameter(
+                    "EC2 services require a private subnet and explicit security groups".into(),
+                ));
+            }
+        }
         let health_grace_seconds = input.health_check_grace_period_seconds.unwrap_or(0);
         if health_grace_seconds > 300 {
             return Err(EcsError::Client(
@@ -1762,17 +1903,23 @@ impl EcsHandler {
             }
         }
         let service = ServiceRecord {
+            launch_type,
             cluster: cluster.clone(),
             name: input.service_name,
             definition: pinned_definition,
             desired: input.desired_count as usize,
             network,
             tasks: Vec::new(),
-            status: "PROVISIONING".into(),
+            status: match launch_type {
+                ServiceLaunchType::Fargate => "PROVISIONING",
+                ServiceLaunchType::Ec2 => "ACTIVE",
+            }
+            .into(),
             load_balancers,
             health_grace_seconds,
             capacity_provider_strategy: strategy,
-            deployment_id: None,
+            deployment_id: (launch_type == ServiceLaunchType::Ec2)
+                .then(|| format!("ecs-svc/{}", Uuid::new_v4())),
             deployment_ready: false,
             last_error: None,
         };
@@ -1788,6 +1935,12 @@ impl EcsHandler {
             .map_err(|_| EcsError::Internal)?
             .services
             .insert(key.clone(), service);
+        if launch_type == ServiceLaunchType::Ec2 {
+            let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            return Ok(json!({"service": service_value(
+                &state, scope, state.services.get(&key).ok_or(EcsError::Internal)?
+            )}));
+        }
         let result = match self.reconcile_service(&key).await {
             Ok(()) => {
                 let mut active = self
@@ -1900,10 +2053,13 @@ impl EcsHandler {
                 "desiredCount, capacityProviderStrategy, or forceNewDeployment is required".into(),
             ));
         }
-        if input.desired_count.is_some_and(|desired| desired > 2) {
-            return Err(EcsError::Client(
-                "Only desiredCount 0..2 is supported".into(),
-            ));
+        if input
+            .desired_count
+            .is_some_and(|desired| desired > MAX_SERVICE_REPLICAS)
+        {
+            return Err(EcsError::Client(format!(
+                "Only desiredCount 0..{MAX_SERVICE_REPLICAS} is supported"
+            )));
         }
         let mut service = self
             .state
@@ -1917,6 +2073,9 @@ impl EcsHandler {
             return Err(EcsError::Client("Service is draining".into()));
         }
         if let Some(strategy) = input.capacity_provider_strategy {
+            if service.launch_type == ServiceLaunchType::Ec2 {
+                return Err(EcsError::UnsupportedMember("EC2 capacityProviderStrategy"));
+            }
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
             validate_strategy(
                 &strategy,
@@ -1939,6 +2098,11 @@ impl EcsHandler {
             service.last_error = None;
         }
         if let Some(desired) = input.desired_count {
+            if service.launch_type == ServiceLaunchType::Ec2 && service.desired != desired as usize
+            {
+                service.deployment_ready = false;
+                service.last_error = None;
+            }
             service.desired = desired as usize;
         }
         self.persist(
@@ -1948,6 +2112,7 @@ impl EcsHandler {
             Some(serde_json::to_value(&service).map_err(|_| EcsError::Internal)?),
         )
         .await?;
+        let service_launch_type = service.launch_type;
         {
             let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
             if input.force_new_deployment {
@@ -1959,7 +2124,10 @@ impl EcsHandler {
             }
             state.services.insert(key.clone(), service);
         }
-        let reconciliation = self.reconcile_service(&key).await;
+        let reconciliation = match service_launch_type {
+            ServiceLaunchType::Ec2 => Ok(()),
+            ServiceLaunchType::Fargate => self.reconcile_service(&key).await,
+        };
         let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
         if let Err(error) = reconciliation {
             if !input.force_new_deployment {
@@ -1987,7 +2155,10 @@ impl EcsHandler {
             .get(&key)
             .cloned()
             .ok_or_else(|| EcsError::Client("Service was not found".into()))?;
-        if !input.force.unwrap_or(false) && !service.tasks.is_empty() {
+        if !input.force.unwrap_or(false)
+            && (!service.tasks.is_empty()
+                || (service.launch_type == ServiceLaunchType::Ec2 && service.desired != 0))
+        {
             return Err(EcsError::Client(
                 "Service must be scaled to zero before deletion".into(),
             ));
@@ -2150,7 +2321,30 @@ impl EcsHandler {
                     }
                 }
             }
-            if unhealthy || !runtime.running(arn.rsplit('/').next().unwrap_or("")).await {
+            let task_id = arn.rsplit_once('/').ok_or(EcsError::Internal)?.1;
+            let running = if unhealthy {
+                false
+            } else if record.ec2.is_some() {
+                match runtime.status(task_id).await {
+                    TaskRuntimeStatus::Running => true,
+                    TaskRuntimeStatus::Stopped { exit_code } => {
+                        if let Some(task) = self
+                            .state
+                            .lock()
+                            .map_err(|_| EcsError::Internal)?
+                            .tasks
+                            .get_mut(&(scope.clone(), arn.clone()))
+                        {
+                            task.exit_code = exit_code.or(task.exit_code);
+                        }
+                        false
+                    }
+                    TaskRuntimeStatus::CleanupPending => false,
+                }
+            } else {
+                runtime.running(task_id).await
+            };
+            if !running {
                 self.stop_task(
                     StopTask {
                         cluster: Some(cluster.clone()),
@@ -2244,14 +2438,14 @@ impl EcsHandler {
                         launch_type: service
                             .capacity_provider_strategy
                             .is_empty()
-                            .then(|| FARGATE.into()),
+                            .then(|| service.launch_type.as_str().into()),
                         capacity_provider_strategy: Some(
                             service.capacity_provider_strategy.clone(),
                         ),
                         count: Some(1),
                         client_token: None,
                         resolved_definition: None,
-                        service_launch: true,
+                        service_name: Some(service.name.clone()),
                         network_configuration: Some(service.network.clone()),
                     },
                     scope,
@@ -2920,8 +3114,24 @@ fn service_value(state: &State, scope: &Scope, service: &ServiceRecord) -> Value
     let mut value = json!({"serviceArn":format!("arn:aws:ecs:{}:{}:service/{}/{}",scope.region,scope.account,service.cluster,service.name),
         "serviceName":service.name,"clusterArn":scope.cluster_arn(&service.cluster),"status":service.status,
         "desiredCount":service.desired,"runningCount":service.tasks.len(),"pendingCount":0,
-        "taskDefinition":service.definition,"launchType":"FARGATE","platformVersion":"1.4.0",
+        "taskDefinition":service.definition,"launchType":service.launch_type.as_str(),
         "loadBalancers":service.load_balancers,"healthCheckGracePeriodSeconds":service.health_grace_seconds,"deployments":[],"events":service.last_error.as_ref().map(|message| vec![json!({"id":"locallycloud-reconcile","message":message})]).unwrap_or_default(),"enableExecuteCommand":false});
+    match service.launch_type {
+        ServiceLaunchType::Fargate => value["platformVersion"] = json!("1.4.0"),
+        ServiceLaunchType::Ec2 => {
+            value["schedulingStrategy"] = json!("REPLICA");
+            value["runningCount"] = json!(service
+                .tasks
+                .iter()
+                .filter(|arn| {
+                    state
+                        .tasks
+                        .get(&(scope.clone(), (*arn).clone()))
+                        .is_some_and(|task| task.status == "RUNNING")
+                })
+                .count());
+        }
+    }
     if let Some(id) = &service.deployment_id {
         let running = service
             .tasks
@@ -2933,7 +3143,10 @@ fn service_value(state: &State, scope: &Scope, service: &ServiceRecord) -> Value
                     .is_some_and(|task| task.status == "RUNNING" && !task.replacement_pending)
             })
             .count();
-        let completed = service.deployment_ready && running == service.desired;
+        let completed = service.deployment_ready
+            && running == service.desired
+            && (service.launch_type == ServiceLaunchType::Fargate
+                || service.tasks.len() == service.desired);
         value["deployments"] = json!([{
             "id": id, "status": "PRIMARY", "taskDefinition": service.definition,
             "desiredCount": service.desired, "runningCount": running, "pendingCount": 0,
@@ -3240,7 +3453,7 @@ struct RunTask {
     #[serde(skip)]
     resolved_definition: Option<String>,
     #[serde(skip)]
-    service_launch: bool,
+    service_name: Option<String>,
 }
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -3270,6 +3483,13 @@ struct StopTask {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum ServiceSchedulingStrategy {
+    Replica,
+    Daemon,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateService {
     cluster: Option<String>,
@@ -3277,6 +3497,7 @@ struct CreateService {
     task_definition: String,
     launch_type: Option<String>,
     capacity_provider_strategy: Option<Vec<CapacityProviderStrategyItem>>,
+    scheduling_strategy: Option<ServiceSchedulingStrategy>,
     desired_count: u32,
     network_configuration: Option<NetworkConfiguration>,
     load_balancers: Option<Vec<LoadBalancer>>,

@@ -111,7 +111,9 @@ impl Persistence {
                     }
                     if state.services.len() >= 64
                         || name != format!("{}/{}", service.cluster, service.name)
-                        || service.desired > 2
+                        || service.desired > MAX_SERVICE_REPLICAS as usize
+                        || (service.launch_type == ServiceLaunchType::Ec2
+                            && !service.capacity_provider_strategy.is_empty())
                         || !service.tasks.is_empty()
                         || !state
                             .clusters
