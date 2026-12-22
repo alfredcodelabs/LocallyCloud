@@ -75,6 +75,12 @@ If FUSE is unavailable, prefix the command with `APPIMAGE_EXTRACT_AND_RUN=1`.
 State and caches use the same XDG directories as system packages. Compute still
 needs the [optional host tools and runtime packs](#optional-runtime-dependencies).
 
+### Start and stop the server
+
+Run `locallycloud up` in the foreground. Running `locallycloud` without arguments
+also starts the server. Press **Ctrl+C** in that terminal or run `locallycloud down`
+from another terminal with the same state database configuration.
+
 ### User-only installation without sudo
 
 For an LLM agent or a user without administrator access, install the executable under your home directory. From a source checkout with the build dependencies already available:
@@ -521,7 +527,9 @@ service-specific endpoint overrides so calls cannot reach another instance.
 
 ## Uninstallation
 
-Stop LocallyCloud first with `Ctrl+C` in its terminal, or stop the user service or process supervisor you configured. Allow its runtime tasks and local PostgreSQL processes to stop before removing their files.
+Run `locallycloud down` first, or stop the user service or process supervisor you
+configured. Allow runtime tasks and local PostgreSQL processes to stop before
+removing their files.
 
 ### Remove the installed program
 

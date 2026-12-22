@@ -10,12 +10,12 @@ protocol-shaped `UnsupportedOperation` error.
 | Area | Services and APIs |
 | --- | --- |
 | 📦 Storage and messaging | S3, DynamoDB, DynamoDB Streams, SQS, SNS, SES |
-| ⚡ Compute and containers | Lambda, EC2/VPC, ECS/Fargate, ECR |
+| ⚡ Compute and containers | Lambda, EC2/VPC, ECS (Fargate and EC2), ECR |
 | 🌐 Networking and delivery | API Gateway REST and v2, Elastic Load Balancing v2, Route 53, CloudFront |
 | Web applications | [Amplify Hosting](#amplify-hosting), [Amplify Gen 3](#amplify-gen-3) |
 | 🔀 Events and workflows | EventBridge Events, Scheduler, Pipes, and Schemas; Step Functions |
 | 🌊 Streaming and data | Kinesis Data Streams, Data Firehose, Glue, Athena, RDS, RDS Data API |
-| 🔐 Identity and security | IAM, STS, KMS, Systems Manager, Secrets Manager, Cognito User Pools, Certificate Manager, WAF v2 |
+| 🔐 Identity and security | IAM, STS, KMS, Systems Manager, Secrets Manager, Cognito User Pools, Certificate Manager, WAF v2, GuardDuty |
 | 🔎 Infrastructure and observability | CloudFormation, Organizations, Resource Access Manager (RAM), CloudWatch Logs and Metrics, CloudTrail, X-Ray, AppConfig applications, OAM sink and link management |
 | Cost estimates | [Billing](FINOPS.md), selected Cost Explorer and Pricing Calculator reads |
 | 🔄 Recovery | ARC configuration and routing controls, manual Region Switch |
@@ -432,6 +432,15 @@ cursor scope. These controls do not imply the full Athena SQL or history API.
 
 See [DuckDB preparation](SETUP.md#duckdb).
 
+### RDS managed passwords
+
+Create a PostgreSQL instance with `ManageMasterUserPassword=true` (Terraform
+`manage_master_user_password`). Read `MasterUserSecret.SecretArn` from RDS and
+retrieve the credentials from Secrets Manager. Deleting the instance also deletes
+its secret. This uses the default Secrets Manager KMS key. Password rotation,
+customer-managed keys, and switching password management on existing instances
+are unsupported. See [RDS password management](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-secrets-manager.html).
+
 ### ACM certificate requests
 
 `RequestCertificate` stores a scoped, encrypted public certificate request. DNS
@@ -638,12 +647,40 @@ data plane checks the exact ENI, route and both security groups. Other AWS servi
 callbacks retain their existing endpoint access model. NACLs, VPC peering and IPv6
 are not implemented. Validate the actual guest traffic required by your application.
 
-The ECS/Fargate reference supports one container and one TCP application port per
-task, IPv4 `awsvpc`, service desired count 0–2, and an internal HTTP ALB with IP
-targets. Target registration, health checks, replacement and draining are integrated.
-`RunTask` accepts one private subnet and one task per request.
-HTTPS listeners, host/path rules, multi-container tasks, IPv6 and UDP application
-traffic are outside that reference. Validate additional consumer requirements separately.
+`MapPublicIpOnLaunch` is persisted subnet configuration. Native EC2 guests use
+private networking.
+
+The native EC2 demo image can use an IAM instance profile at launch.
+The guest retrieves temporary role credentials through IMDSv2. Launch a
+new instance to select a different profile or role.
+
+ECS runs Fargate tasks with one container, one TCP application port and one private
+IPv4 `awsvpc` subnet. `RunTask` accepts one task per request. Services scale from
+0 to 2 tasks and integrate with an internal HTTP ALB and IP target group.
+Associate `FARGATE` with a cluster to use a capacity provider strategy for tasks
+and services. ECS can switch Fargate service modes. CloudFormation manages
+associations and updates strategies in place.
+
+The EC2 demo image can register with an ECS cluster using its current boot's
+IMDSv2 identity document, local signature and instance-profile credentials.
+Registration survives restarts. ECS reports the agent as disconnected until the
+instance registers again. Deregister the instance before deleting its cluster.
+
+`RunTask` with the `EC2` launch type runs one standalone Linux container on
+registered capacity. Use `awsvpc` with one private subnet and explicit security
+groups in the instance's VPC. The subnet must be in the instance's Availability
+Zone. ECS tracks remaining CPU and memory and reports the container exit code.
+
+Standalone EC2 tasks can use `bridge` with one optional fixed or dynamic
+TCP host port. Use the EC2 instance's private IP and the `hostPort` from
+`networkBindings`. The instance's security groups control access.
+
+ECS replica services on EC2 use `awsvpc` and maintain up to two tasks on
+registered capacity. CloudFormation can deploy and scale them with an internal
+HTTP ALB and IP target group. After a restart, register the new EC2 boot to
+resume placement. EC2 service networking in `bridge`, official ECS agent
+connectivity and Fargate Spot are pending.
+ALB HTTPS listeners and host/path rules are outside native coverage.
 
 ## Persistence and limits
 

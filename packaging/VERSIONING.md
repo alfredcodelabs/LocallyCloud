@@ -49,6 +49,26 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.2.1 release
+
+Tag `v0.2.1`. Package revision `1`.
+
+- ECS runs standalone tasks and replica services on registered EC2 capacity.
+  Deploy supported `awsvpc` services with CloudFormation and an internal ALB,
+  or run a standalone task with `bridge` networking.
+- RDS can generate and store the PostgreSQL master password in Secrets Manager.
+  Set `manage_master_user_password = true` in Terraform.
+- [Billing](../docs/FINOPS.md) measures EventBridge, API Gateway, Secrets
+  Manager, KMS, CloudWatch Logs, and Firehose using regional rates.
+- Start with `locallycloud up` and stop from another terminal with
+  `locallycloud down`.
+- CloudFormation expands IAM, EventBridge, and EC2 resource support. CloudTrail
+  records IAM writes, GuardDuty manages detectors, and WAF adds CloudFront
+  control-plane support.
+
+See [service coverage](../docs/SERVICES.md) and
+[back up state before upgrading](../docs/FAQ.md#will-my-resources-survive-a-restart).
+
 ## 0.2.0 release
 
 Tag `v0.2.0`. Package revision `1`.
