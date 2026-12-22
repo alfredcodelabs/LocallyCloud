@@ -1,16 +1,18 @@
 //! ECR-backed OCI task runtime with bounded OCI image layers.
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 
 use flate2::read::GzDecoder;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::ec2_runtime::{Ec2HostLifetime, Ec2OciRuntime, Ec2TaskBoot};
 use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
+use locallycloud_compute::oci_image::{LayerCompression, UnpackError, UnpackLimits, Unpacker};
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
 use locallycloud_compute::youki::{IsolatedGuestSetup, YoukiRuntime};
 use locallycloud_core::integration::ecs::Ec2TaskPlacement;
@@ -601,19 +603,15 @@ impl EcsOciRuntime {
             Err(error) => return Err(startup.fail(error.to_string()).await),
         };
         startup.lock = Some(start_lock);
-        let image_defaults = match result {
+        let image = match result {
             Ok(defaults) => defaults,
             Err(error) => return Err(startup.fail(error).await),
         };
-        let command = if task.command.is_empty() {
-            image_defaults.0
-        } else {
-            task.command.clone()
-        };
+        let command = image.arguments(task.entry_point.as_deref(), task.command.as_deref());
         if command.is_empty() {
             return Err(startup.fail("Image has no command".into()).await);
         }
-        let mut env = image_defaults.1;
+        let mut env = image.env;
         env.extend(task.environment.clone());
         let boot = match &task.ec2 {
             Some(placement) => match self.instances.acquire_task_boot(
@@ -792,7 +790,7 @@ impl EcsOciRuntime {
             .get_mut(&task_id)
             .expect("startup lifecycle owns tracked root")
             .network = Some(network.clone());
-        let launch = if boot.is_some() {
+        let launch = if boot.is_some() || advertised_port.is_none() {
             runtime
                 .start_isolated_command(&task_id, &spec, task.cpu, setup)
                 .await
@@ -1014,11 +1012,36 @@ fn install_resolver(root: &Path) -> std::io::Result<()> {
     result
 }
 
+#[derive(Debug)]
+struct ImageDefaults {
+    entry_point: Vec<String>,
+    command: Vec<String>,
+    env: HashMap<String, String>,
+}
+
+impl ImageDefaults {
+    fn arguments(&self, entry_point: Option<&[String]>, command: Option<&[String]>) -> Vec<String> {
+        let command = command.unwrap_or_default();
+        // An explicit entry point replaces the image command defaults as in ContainerCreate.
+        let command = if command.is_empty() && entry_point.is_none_or(<[String]>::is_empty) {
+            &self.command
+        } else {
+            command
+        };
+        let entry_point = match entry_point {
+            Some([empty]) if empty.is_empty() => &[],
+            Some(entry_point) => entry_point,
+            None => &self.entry_point,
+        };
+        entry_point.iter().chain(command).cloned().collect()
+    }
+}
+
 fn materialize(
     root: &Path,
     config: &[u8],
     layers: &[(impl AsRef<[u8]>, bool)],
-) -> Result<(Vec<String>, HashMap<String, String>), String> {
+) -> Result<ImageDefaults, String> {
     let image: Value = serde_json::from_slice(config).map_err(|_| "Invalid OCI image config")?;
     let architecture = match std::env::consts::ARCH {
         "x86_64" => "amd64",
@@ -1044,14 +1067,22 @@ fn materialize(
     {
         return Err("OCI image WorkingDir is unsupported; use absolute application paths".into());
     }
-    let mut command = Vec::new();
-    for key in ["Entrypoint", "Cmd"] {
-        if let Some(items) = config.get(key).and_then(Value::as_array) {
-            for item in items {
-                command.push(item.as_str().ok_or("Invalid image command")?.to_owned());
-            }
+    let arguments = |key: &str| -> Result<Vec<String>, String> {
+        match config.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("Invalid image {key}"))
+                })
+                .collect(),
+            Some(_) => Err(format!("Invalid image {key}")),
         }
-    }
+    };
+    let entry_point = arguments("Entrypoint")?;
+    let command = arguments("Cmd")?;
     let mut env = HashMap::new();
     if let Some(items) = config.get("Env").and_then(Value::as_array) {
         for item in items {
@@ -1067,133 +1098,82 @@ fn materialize(
         return Err("Task rootfs already exists".into());
     }
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let mut unpacker = Unpacker::new(
+        root,
+        UnpackLimits {
+            max_entries: MAX_IMAGE_ENTRIES,
+            max_unpacked_bytes: MAX_UNPACKED_IMAGE_BYTES as u64,
+        },
+    );
     let mut total_unpacked = 0usize;
-    let result = layers.iter().try_for_each(|(layer, compressed)| {
+    for (layer, compressed) in layers {
         let layer = layer.as_ref();
-        if *compressed {
-            let mut decoder = GzDecoder::new(layer);
-            let mut unpacked = Vec::new();
-            decoder
-                .by_ref()
+        let unpacked = if *compressed {
+            let mut bytes = Vec::new();
+            GzDecoder::new(layer)
                 .take(MAX_UNPACKED_LAYER_BYTES as u64 + 1)
-                .read_to_end(&mut unpacked)
+                .read_to_end(&mut bytes)
                 .map_err(|_| "Invalid gzip OCI layer")?;
-            if unpacked.len() > MAX_UNPACKED_LAYER_BYTES {
-                return Err("Layer too large".into());
-            }
-            total_unpacked = total_unpacked
-                .checked_add(unpacked.len())
-                .ok_or("Image too large")?;
-            if total_unpacked > MAX_UNPACKED_IMAGE_BYTES {
-                return Err("Image too large".into());
-            }
-            extract_layer(root, &unpacked)
+            Cow::Owned(bytes)
         } else {
-            total_unpacked = total_unpacked
-                .checked_add(layer.len())
-                .ok_or("Image too large")?;
-            if total_unpacked > MAX_UNPACKED_IMAGE_BYTES {
-                return Err("Image too large".into());
-            }
-            extract_layer(root, layer)
+            Cow::Borrowed(layer)
+        };
+        if unpacked.len() > MAX_UNPACKED_LAYER_BYTES {
+            return Err("Layer too large".into());
         }
-    });
-    result?;
-    Ok((command, env))
+        total_unpacked += unpacked.len();
+        if total_unpacked > MAX_UNPACKED_IMAGE_BYTES {
+            return Err("Image too large".into());
+        }
+        unpacker
+            .apply_layer(LayerCompression::None, unpacked.as_ref())
+            .map_err(|error| match error {
+                UnpackError::UnsafePath(_) => "Unsafe OCI layer path".into(),
+                _ => error.to_string(),
+            })?;
+    }
+    Ok(ImageDefaults {
+        entry_point,
+        command,
+        env,
+    })
 }
 
 const MAX_LAYERS: usize = 32;
+const MAX_IMAGE_ENTRIES: u64 = 128 * 1024;
 const MAX_UNPACKED_LAYER_BYTES: usize = 128 * 1024 * 1024;
 const MAX_UNPACKED_IMAGE_BYTES: usize = 256 * 1024 * 1024;
-
-fn extract_layer(root: &Path, layer: &[u8]) -> Result<(), String> {
-    if layer.len() > MAX_UNPACKED_LAYER_BYTES {
-        return Err("Layer too large".into());
-    }
-    let mut offset = 0usize;
-    let mut total = 0usize;
-    while offset
-        .checked_add(512)
-        .is_some_and(|end| end <= layer.len())
-    {
-        let header = &layer[offset..offset + 512];
-        if header.iter().all(|byte| *byte == 0) {
-            return Ok(());
-        }
-        let name = std::str::from_utf8(&header[..100])
-            .map_err(|_| "Invalid tar path")?
-            .split('\0')
-            .next()
-            .unwrap_or("");
-        let prefix = std::str::from_utf8(&header[345..500])
-            .map_err(|_| "Invalid tar prefix")?
-            .split('\0')
-            .next()
-            .unwrap_or("");
-        let path = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let relative = Path::new(&path);
-        if relative.is_absolute()
-            || relative
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-            || path.contains(".wh.")
-        {
-            return Err("Unsafe OCI layer path".into());
-        }
-        let size_text = std::str::from_utf8(&header[124..136])
-            .map_err(|_| "Invalid tar size")?
-            .trim_matches('\0')
-            .trim();
-        let size = usize::from_str_radix(size_text, 8).map_err(|_| "Invalid tar size")?;
-        total = total.checked_add(size).ok_or("Layer too large")?;
-        if total > MAX_UNPACKED_LAYER_BYTES {
-            return Err("Layer too large".into());
-        }
-        let data_start = offset + 512;
-        let data_end = data_start.checked_add(size).ok_or("Layer too large")?;
-        if data_end > layer.len() {
-            return Err("Truncated OCI layer".into());
-        }
-        let target = root.join(relative);
-        let file_type = header[156];
-        match file_type {
-            b'5' => fs::create_dir_all(&target).map_err(|e| e.to_string())?,
-            b'0' | 0 => {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let mut file = File::create(&target).map_err(|e| e.to_string())?;
-                file.write_all(&layer[data_start..data_end])
-                    .map_err(|e| e.to_string())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = std::str::from_utf8(&header[100..108])
-                        .map_err(|_| "Invalid tar mode")?
-                        .trim_matches('\0')
-                        .trim();
-                    let mode =
-                        u32::from_str_radix(mode, 8).map_err(|_| "Invalid tar mode")? & 0o777;
-                    fs::set_permissions(&target, fs::Permissions::from_mode(mode))
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            _ => return Err("OCI layer contains unsupported entry type".into()),
-        }
-        offset = data_start
-            .checked_add(size.div_ceil(512) * 512)
-            .ok_or("Layer too large")?;
-    }
-    Err("Truncated OCI layer".into())
-}
 
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[test]
+    fn task_arguments_merge_with_image_defaults() {
+        let image = ImageDefaults {
+            entry_point: vec!["/busybox".into()],
+            command: vec!["echo".into(), "default".into()],
+            env: HashMap::new(),
+        };
+        let entry_point = ["/other".into()];
+        let command = ["sh".into(), "-c".into(), "exit 0".into()];
+        for (entry, args, expected) in [
+            (None, None, &["/busybox", "echo", "default"][..]),
+            (
+                None,
+                Some(&command[..]),
+                &["/busybox", "sh", "-c", "exit 0"][..],
+            ),
+            (Some(&entry_point[..]), None, &["/other"][..]),
+            (
+                Some(&[][..]),
+                Some(&command[..]),
+                &["sh", "-c", "exit 0"][..],
+            ),
+        ] {
+            assert_eq!(image.arguments(entry, args), expected);
+        }
+    }
 
     #[test]
     fn shutdown_includes_admitted_tasks_and_rejects_late_startup() {

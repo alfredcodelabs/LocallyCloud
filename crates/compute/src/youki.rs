@@ -278,7 +278,10 @@ impl YoukiRuntime {
         // Lambda rootfses provide a per-environment /tmp. Bind it writable while the
         // rest of the rootfs stays read-only; generic OCI tasks may omit this directory.
         let guest_tmp = rootfs.join("tmp");
-        if guest_tmp.is_dir() {
+        if tokio::fs::symlink_metadata(&guest_tmp)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
             let mounts = config["mounts"]
                 .as_array_mut()
                 .ok_or_else(|| exec_failed("OCI spec has no mounts array"))?;

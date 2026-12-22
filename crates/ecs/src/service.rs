@@ -165,7 +165,8 @@ pub struct TaskLaunch {
     pub task_id: String,
     pub container_name: String,
     pub image: String,
-    pub command: Vec<String>,
+    pub entry_point: Option<Vec<String>>,
+    pub command: Option<Vec<String>>,
     pub environment: HashMap<String, String>,
     pub memory_mb: u32,
     pub cpu: u32,
@@ -1179,14 +1180,18 @@ impl EcsHandler {
             .as_ref()
             .ok_or_else(|| EcsError::Client("Fargate runtime is unavailable".into()))?;
         let port = match container["portMappings"].as_array().map(Vec::as_slice) {
-            None | Some([]) if ec2 => TaskLaunch::NO_APPLICATION_PORT,
+            None | Some([]) => TaskLaunch::NO_APPLICATION_PORT,
             Some([mapping]) if mapping["protocol"].as_str().is_none_or(|v| v == "tcp") => mapping
                 ["containerPort"]
                 .as_u64()
                 .and_then(|value| u16::try_from(value).ok())
                 .filter(|value| *value > 0)
                 .ok_or_else(|| EcsError::Client("Invalid container port".into()))?,
-            _ => return Err(EcsError::Client("One TCP port mapping is supported".into())),
+            _ => {
+                return Err(EcsError::Client(
+                    "At most one TCP port mapping is supported".into(),
+                ))
+            }
         };
         let host_port = match container["portMappings"].as_array().map(Vec::as_slice) {
             Some([mapping]) if bridge => Some(
@@ -1206,14 +1211,15 @@ impl EcsHandler {
             .as_str()
             .ok_or(EcsError::Internal)?
             .to_owned();
-        let command = container["entryPoint"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(container["command"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+        let arguments = |key: &str| {
+            container[key].as_array().map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+        };
         let environment = container["environment"]
             .as_array()
             .into_iter()
@@ -1233,7 +1239,8 @@ impl EcsHandler {
                 .ok_or(EcsError::Internal)?
                 .to_owned(),
             image,
-            command,
+            entry_point: arguments("entryPoint"),
+            command: arguments("command"),
             environment,
             memory_mb: size.memory_mib,
             cpu: size.cpu_units,
