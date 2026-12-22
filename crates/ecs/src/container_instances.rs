@@ -148,9 +148,8 @@ pub(super) struct DescribeContainerInstances {
 pub(super) struct DeregisterContainerInstance {
     cluster: Option<String>,
     container_instance: String,
-    // With no task placement yet, there are no attached tasks to force past.
-    #[serde(default, rename = "force")]
-    _force: bool,
+    #[serde(default)]
+    force: bool,
 }
 
 impl Scope {
@@ -173,7 +172,45 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct ContainerInstanceUsage {
+    size: Ec2TaskSize,
+    running: usize,
+    pending: usize,
+}
+
 impl State {
+    pub(super) fn container_instance_usage(
+        &self,
+        scope: &Scope,
+        arn: &str,
+    ) -> ContainerInstanceUsage {
+        let mut usage = ContainerInstanceUsage::default();
+        for ((owner, _), task) in &self.tasks {
+            let Some(reservation) = task.ec2.as_ref().filter(|reservation| {
+                owner == scope
+                    && reservation.placement.container_instance_arn == arn
+                    && task.holds_ec2_capacity()
+            }) else {
+                continue;
+            };
+            usage.size.cpu_units = usage
+                .size
+                .cpu_units
+                .saturating_add(reservation.size.cpu_units);
+            usage.size.memory_mib = usage
+                .size
+                .memory_mib
+                .saturating_add(reservation.size.memory_mib);
+            match task.status.as_str() {
+                "RUNNING" | "STOPPING" => usage.running += 1,
+                "PENDING" => usage.pending += 1,
+                _ => {}
+            }
+        }
+        usage
+    }
+
     pub(super) fn cluster_container_instances<'a>(
         &'a self,
         scope: &Scope,
@@ -232,6 +269,36 @@ impl State {
 }
 
 impl ContainerInstanceRecord {
+    pub(super) fn placement(&self, scope: &Scope) -> Ec2TaskPlacement {
+        Ec2TaskPlacement {
+            container_instance_arn: scope.container_instance_arn(&self.cluster, self.id),
+            instance_id: self.instance_id.clone(),
+            boot_id: self.boot_id.clone(),
+        }
+    }
+
+    pub(super) fn remaining_size(&self, usage: ContainerInstanceUsage) -> Ec2TaskSize {
+        let mut size = Ec2TaskSize::default();
+        for resource in &self.resources {
+            match resource.name {
+                ResourceName::Cpu => {
+                    size.cpu_units = resource
+                        .integer_value
+                        .unwrap_or_default()
+                        .saturating_sub(usage.size.cpu_units)
+                }
+                ResourceName::Memory => {
+                    size.memory_mib = resource
+                        .integer_value
+                        .unwrap_or_default()
+                        .saturating_sub(usage.size.memory_mib)
+                }
+                ResourceName::Ports | ResourceName::PortsUdp => {}
+            }
+        }
+        size
+    }
+
     fn row_name(&self) -> String {
         format!("{}/{}", self.cluster, self.id.simple())
     }
@@ -242,17 +309,32 @@ impl ContainerInstanceRecord {
         status: ContainerInstanceStatus,
         connected: bool,
         tags_requested: bool,
+        usage: ContainerInstanceUsage,
     ) -> Value {
+        let size = self.remaining_size(usage);
+        let remaining_resources = self
+            .resources
+            .iter()
+            .map(|resource| {
+                let mut remaining = resource.clone();
+                match resource.name {
+                    ResourceName::Cpu => remaining.integer_value = Some(size.cpu_units),
+                    ResourceName::Memory => remaining.integer_value = Some(size.memory_mib),
+                    ResourceName::Ports | ResourceName::PortsUdp => {}
+                }
+                remaining
+            })
+            .collect::<Vec<_>>();
         let mut instance = json!({
             "containerInstanceArn": scope.container_instance_arn(&self.cluster, self.id),
             "ec2InstanceId": self.instance_id,
             "registeredAt": self.registered_at,
             "registeredResources": self.resources,
-            "remainingResources": self.resources,
+            "remainingResources": remaining_resources,
             "agentConnected": connected,
             "status": status,
-            "runningTasksCount": 0,
-            "pendingTasksCount": 0,
+            "runningTasksCount": usage.running,
+            "pendingTasksCount": usage.pending,
             "attributes": self.attributes,
             "version": self.version,
         });
@@ -410,7 +492,12 @@ impl EcsHandler {
                 record.version += 1;
                 handler.persist_sync(&scope, ENTITY_KIND, &record.row_name(), &json!(record))?;
             }
-            let response = record.response(&scope, ContainerInstanceStatus::Active, true, false);
+            let usage = state.container_instance_usage(
+                &scope,
+                &scope.container_instance_arn(&cluster, record.id),
+            );
+            let response =
+                record.response(&scope, ContainerInstanceStatus::Active, true, false, usage);
             if changed {
                 state.insert_container_instance(scope, record);
             }
@@ -514,7 +601,13 @@ impl EcsHandler {
                                     .get(&(scope.clone(), cluster.clone(), id))
                             });
                     match record {
-                        Some(record) => records.push(record.clone()),
+                        Some(record) => records.push((
+                            record.clone(),
+                            state.container_instance_usage(
+                                &scope,
+                                &scope.container_instance_arn(&cluster, record.id),
+                            ),
+                        )),
                         None => failures.push(json!({"arn": identifier, "reason": "MISSING"})),
                     }
                 }
@@ -524,7 +617,7 @@ impl EcsHandler {
             .map_err(|_| EcsError::Internal)??
         };
         let mut instances = Vec::with_capacity(records.len());
-        for record in records {
+        for (record, usage) in records {
             let connected = match &self.container_runtime {
                 Some(runtime) => {
                     runtime
@@ -543,6 +636,7 @@ impl EcsHandler {
                 ContainerInstanceStatus::Active,
                 connected,
                 tags_requested,
+                usage,
             ));
         }
         Ok(json!({"containerInstances": instances, "failures": failures}))
@@ -562,6 +656,17 @@ impl EcsHandler {
             .ok_or_else(missing)?;
         let key = (scope.clone(), cluster, id);
         let record = state.container_instances.get(&key).ok_or_else(missing)?;
+        let usage = state.container_instance_usage(
+            scope,
+            &scope.container_instance_arn(&record.cluster, record.id),
+        );
+        if usage.pending > 0 || usage.running > 0 {
+            return Err(if input.force {
+                EcsError::UnsupportedMember("force on a container instance with active tasks")
+            } else {
+                EcsError::ContainerInstanceInUse
+            });
+        }
         if let Some(store) = &self.persistence {
             store
                 .delete(scope, ENTITY_KIND, &record.row_name())
@@ -576,7 +681,7 @@ impl EcsHandler {
             .remove(&(scope.clone(), record.instance_id.clone()));
         record.version += 1;
         Ok(
-            json!({"containerInstance": record.response(scope, ContainerInstanceStatus::Inactive, false, false)}),
+            json!({"containerInstance": record.response(scope, ContainerInstanceStatus::Inactive, false, false, usage)}),
         )
     }
 }

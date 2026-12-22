@@ -1775,6 +1775,7 @@ mod tests {
             )
             .unwrap();
         let task = TaskLaunch {
+            ec2: None,
             task_id: task_id.clone(),
             container_name: "worker".into(),
             image: "fixture".into(),

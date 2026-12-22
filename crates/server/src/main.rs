@@ -834,6 +834,7 @@ async fn main() {
             std::process::exit(4);
         }
     };
+    ec2_runtime.attach_topology(&ec2);
     {
         let registry = registry.clone();
         let state = state.clone();

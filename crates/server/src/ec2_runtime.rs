@@ -4,14 +4,15 @@ use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
 use locallycloud_compute::youki::YoukiRuntime;
 use locallycloud_core::handler::ServiceRequest;
 use locallycloud_core::integration::ecs::{
-    ContainerInstanceRuntime, ContainerInstanceVerificationError, VerifiedContainerInstance,
+    ContainerInstanceRuntime, ContainerInstanceVerificationError, Ec2TaskPlacement,
+    VerifiedContainerInstance,
 };
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{InstanceLaunchIdentity, InstanceRuntime, InstanceSpec};
@@ -100,9 +101,52 @@ impl Ec2RuntimeConfig {
 #[derive(Default)]
 pub struct Ec2OciRuntime {
     runtime: Mutex<Option<Arc<YoukiRuntime>>>,
-    metadata: Mutex<HashMap<String, Arc<MetadataSetup>>>,
+    boots: Mutex<HashMap<String, Arc<InstanceBoot>>>,
+    topology: OnceLock<Weak<locallycloud_ec2::Ec2Handler>>,
     registry: Weak<ServiceRegistry>,
     config: Ec2RuntimeConfig,
+}
+
+struct InstanceBoot {
+    metadata: Arc<MetadataSetup>,
+    vpc_id: String,
+    zone: String,
+    placement: Arc<tokio::sync::Mutex<()>>,
+    stopping: tokio::sync::watch::Sender<bool>,
+}
+
+pub(super) struct Ec2TaskBoot {
+    _placement: tokio::sync::OwnedMutexGuard<()>,
+    lifetime: Ec2HostLifetime,
+}
+
+#[derive(Clone)]
+pub(super) struct Ec2HostLifetime {
+    stopping: tokio::sync::watch::Receiver<bool>,
+    completed: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Ec2HostLifetime {
+    pub fn ended(&self) -> bool {
+        fn terminal(signal: &tokio::sync::watch::Receiver<bool>) -> bool {
+            *signal.borrow() || signal.has_changed().is_err()
+        }
+
+        terminal(&self.stopping) || terminal(&self.completed)
+    }
+
+    pub async fn wait_for_end(mut self) {
+        tokio::select! {
+            _ = self.stopping.wait_for(|stopping| *stopping) => {}
+            _ = self.completed.wait_for(|finished| *finished) => {}
+        }
+    }
+}
+
+impl Ec2TaskBoot {
+    pub fn watch(self) -> Ec2HostLifetime {
+        self.lifetime
+    }
 }
 
 impl Ec2OciRuntime {
@@ -126,15 +170,74 @@ impl Ec2OciRuntime {
         Ok(runtime.as_ref().expect("runtime initialized").clone())
     }
 
-    fn metadata_for(&self, instance_id: &str) -> Option<Arc<MetadataSetup>> {
-        self.metadata.lock().ok()?.get(instance_id).cloned()
+    pub fn attach_topology(&self, topology: &Arc<locallycloud_ec2::Ec2Handler>) {
+        let _ = self.topology.set(Arc::downgrade(topology));
     }
 
-    async fn current_boot_is_running(&self, instance_id: &str, setup: &Arc<MetadataSetup>) -> bool {
+    fn boot_for(&self, instance_id: &str) -> Option<Arc<InstanceBoot>> {
+        self.boots.lock().ok()?.get(instance_id).cloned()
+    }
+
+    async fn current_boot_is_running(&self, instance_id: &str, boot: &Arc<InstanceBoot>) -> bool {
         self.instance_running(instance_id).await
             && self
-                .metadata_for(instance_id)
-                .is_some_and(|current| Arc::ptr_eq(&current, setup))
+                .boot_for(instance_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, boot))
+    }
+
+    async fn eligible_boot(
+        &self,
+        account: &str,
+        region: &str,
+        placement: &Ec2TaskPlacement,
+        subnet: &str,
+    ) -> Option<Arc<InstanceBoot>> {
+        let boot = self.boot_for(&placement.instance_id)?;
+        if boot.metadata.boot_id(account, region) != Some(placement.boot_id.as_str()) {
+            return None;
+        }
+        let topology = self.topology.get()?.upgrade()?;
+        let subnet = topology.network_selection(account, region, subnet, &[])?;
+        if subnet.vpc_id != boot.vpc_id || subnet.availability_zone != boot.zone {
+            return None;
+        }
+        self.current_boot_is_running(&placement.instance_id, &boot)
+            .await
+            .then_some(boot)
+    }
+
+    pub(super) async fn acquire_task_boot(
+        &self,
+        account: &str,
+        region: &str,
+        placement: &Ec2TaskPlacement,
+        subnet: &str,
+    ) -> Option<Ec2TaskBoot> {
+        let boot = self
+            .eligible_boot(account, region, placement, subnet)
+            .await?;
+        let guard = boot.placement.clone().lock_owned().await;
+        if !self
+            .current_boot_is_running(&placement.instance_id, &boot)
+            .await
+        {
+            return None;
+        }
+        let completed = self
+            .runtime()
+            .ok()?
+            .completion(&placement.instance_id)
+            .await?;
+        if *completed.borrow() {
+            return None;
+        }
+        Some(Ec2TaskBoot {
+            _placement: guard,
+            lifetime: Ec2HostLifetime {
+                stopping: boot.stopping.subscribe(),
+                completed,
+            },
+        })
     }
 }
 
@@ -177,6 +280,7 @@ impl InstanceRuntime for Ec2OciRuntime {
             memory_mb: DEMO_MEMORY_MIB,
             vcpu_count: DEMO_VCPU_COUNT,
         };
+        let zone = identity.availability_zone.to_owned();
         let setup = Arc::new(MetadataSetup::new(spec, identity, self.registry.clone())?);
         runtime
             .start_isolated_service_with_setup(
@@ -189,10 +293,19 @@ impl InstanceRuntime for Ec2OciRuntime {
             )
             .await
             .map_err(|error| error.to_string())?;
-        self.metadata
+        self.boots
             .lock()
             .map_err(|_| "EC2 metadata ownership state is unavailable".to_owned())?
-            .insert(spec.instance_id.clone(), setup);
+            .insert(
+                spec.instance_id.clone(),
+                Arc::new(InstanceBoot {
+                    metadata: setup,
+                    vpc_id: spec.vpc_id.clone(),
+                    zone,
+                    placement: Arc::new(tokio::sync::Mutex::new(())),
+                    stopping: tokio::sync::watch::channel(false).0,
+                }),
+            );
         Ok(())
     }
 
@@ -212,10 +325,19 @@ impl InstanceRuntime for Ec2OciRuntime {
     }
 
     async fn stop_instance(&self, instance_id: &str) -> Result<(), String> {
-        self.metadata
+        let current = self.boot_for(instance_id);
+        let _placement = match &current {
+            Some(boot) => Some(boot.placement.lock().await),
+            None => None,
+        };
+        let boot = self
+            .boots
             .lock()
             .map_err(|_| "EC2 metadata ownership state is unavailable".to_owned())?
             .remove(instance_id);
+        if let Some(boot) = boot {
+            boot.stopping.send_replace(true);
+        }
         let runtime = self
             .runtime
             .lock()
@@ -239,13 +361,13 @@ impl InstanceRuntime for Ec2OciRuntime {
         let Ok(runtime) = self.runtime() else {
             return false;
         };
-        let previous = self.metadata_for(instance_id);
+        let previous = self.boot_for(instance_id);
         let running = matches!(
             runtime.task_state(instance_id).await,
             Ok(TaskState::Running)
         );
         if !running {
-            if let (Some(previous), Ok(mut workers)) = (previous, self.metadata.lock()) {
+            if let (Some(previous), Ok(mut workers)) = (previous, self.boots.lock()) {
                 if workers
                     .get(instance_id)
                     .is_some_and(|current| Arc::ptr_eq(current, &previous))
@@ -276,12 +398,13 @@ impl ContainerInstanceRuntime for Ec2OciRuntime {
 
         let InstanceDocument { instance_id } =
             serde_json::from_str(document).map_err(|_| InvalidIdentity)?;
-        let setup = self.metadata_for(&instance_id).ok_or(InvalidIdentity)?;
+        let boot = self.boot_for(&instance_id).ok_or(InvalidIdentity)?;
+        let setup = &boot.metadata;
         setup.verify_registration(request, document, signature)?;
         let boot_id = setup
             .boot_id(&request.account_id, &request.region)
             .ok_or(InvalidIdentity)?;
-        if !self.current_boot_is_running(&instance_id, &setup).await {
+        if !self.current_boot_is_running(&instance_id, &boot).await {
             return Err(InvalidIdentity);
         }
         Ok(VerifiedContainerInstance {
@@ -299,17 +422,51 @@ impl ContainerInstanceRuntime for Ec2OciRuntime {
         instance_id: &str,
         boot_id: &str,
     ) -> bool {
-        let Some(setup) = self.metadata_for(instance_id) else {
+        let Some(boot) = self.boot_for(instance_id) else {
             return false;
         };
-        setup.boot_id(account, region) == Some(boot_id)
-            && self.current_boot_is_running(instance_id, &setup).await
+        boot.metadata.boot_id(account, region) == Some(boot_id)
+            && self.current_boot_is_running(instance_id, &boot).await
+    }
+
+    async fn can_place(
+        &self,
+        account: &str,
+        region: &str,
+        placement: &Ec2TaskPlacement,
+        subnet: &str,
+    ) -> bool {
+        self.eligible_boot(account, region, placement, subnet)
+            .await
+            .is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn task_host_lifetime_ends_when_the_boot_is_stopped_or_exits() {
+        for stop_requested in [false, true] {
+            let (stop, stopping) = tokio::sync::watch::channel(false);
+            let (finish, completed) = tokio::sync::watch::channel(false);
+            let lifetime = Ec2HostLifetime {
+                stopping,
+                completed,
+            };
+            assert!(!lifetime.ended());
+            if stop_requested {
+                stop.send_replace(true);
+            } else {
+                finish.send_replace(true);
+            }
+            tokio::time::timeout(Duration::from_secs(1), lifetime.clone().wait_for_end())
+                .await
+                .unwrap();
+            assert!(lifetime.ended());
+        }
+    }
 
     #[tokio::test]
     async fn absent_or_missing_rootfs_fails_only_when_an_instance_is_started() {

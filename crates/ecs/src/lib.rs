@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 pub const TARGET_PREFIX: &str = "AmazonEC2ContainerServiceV20141113";
 
-pub use service::{TaskLaunch, TaskLogConfiguration, TaskNetworkInfo, TaskRuntime};
+pub use service::{
+    TaskLaunch, TaskLogConfiguration, TaskNetworkInfo, TaskRuntime, TaskRuntimeStatus,
+};
 
 pub fn register(registry: &Arc<ServiceRegistry>) {
     register_with_runtime(registry, None);

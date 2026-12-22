@@ -33,7 +33,7 @@ use crate::youki_setup::{NamespaceFiles, NamespaceLease, SetupGate, SETUP_TIMEOU
 struct TaskRecord {
     state: TaskState,
     output: crate::output::OutputCapture,
-    finished: bool,
+    finished: tokio::sync::watch::Sender<bool>,
     exit_status: Option<std::process::ExitStatus>,
     bundle: PathBuf,
     isolated_network: bool,
@@ -492,7 +492,7 @@ impl YoukiRuntime {
         let slot: Slot = Arc::new(Mutex::new(TaskRecord {
             state: TaskState::Running,
             output: crate::output::OutputCapture::default(),
-            finished: false,
+            finished: tokio::sync::watch::channel(false).0,
             exit_status: None,
             bundle: bundle.clone(),
             isolated_network,
@@ -573,7 +573,7 @@ impl YoukiRuntime {
                     }
                 }
             }
-            slot.lock().await.finished = true;
+            slot.lock().await.finished.send_replace(true);
         });
         if let (Some(setup), Some(gate)) = (setup, setup_gate) {
             let result = async {
@@ -596,7 +596,7 @@ impl YoukiRuntime {
                 if current
                     .as_ref()
                     .is_none_or(|slot| !Arc::ptr_eq(slot, &owned_slot))
-                    || owned_slot.lock().await.finished
+                    || *owned_slot.lock().await.finished.borrow()
                 {
                     return Err(exec_failed(
                         "OCI task ownership changed during pre-exec setup",
@@ -611,6 +611,12 @@ impl YoukiRuntime {
                 }
                 return Err(error);
             }
+            // The pre-exec handshake already verified limits before releasing the image.
+            // An isolated command may complete with any exit code before a PID probe.
+            return Ok(TaskHandle {
+                task_id: task_id.into(),
+                state: TaskState::Running,
+            });
         }
         // Do not advertise Running until the native runtime has applied the kernel limit.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -622,7 +628,7 @@ impl YoukiRuntime {
                 }
             })?;
             let record = slot.lock().await;
-            if record.finished {
+            if *record.finished.borrow() {
                 // A successful native run also proves required resources were accepted;
                 // short-lived tasks can exit before /proc exposes their cgroup to us.
                 if record.state == TaskState::Completed {
@@ -724,6 +730,33 @@ impl YoukiRuntime {
             Some(setup),
         )
         .await
+    }
+
+    /// Start an isolated workload without requiring the image to open a readiness port.
+    pub async fn start_isolated_command(
+        &self,
+        task_id: &str,
+        spec: &TaskSpec,
+        cpu_units: u32,
+        setup: Arc<dyn IsolatedGuestSetup>,
+    ) -> Result<TaskHandle, RuntimeError> {
+        self.start_task_with_network_and_cpu(task_id, spec, true, cpu_units, Some(setup))
+            .await
+    }
+
+    /// Observe owned process completion after its output readers have drained.
+    pub async fn completion(&self, task_id: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let slot = self.tasks.get(task_id)?.clone();
+        let completion = slot.lock().await.finished.subscribe();
+        Some(completion)
+    }
+
+    pub async fn exit_code(&self, task_id: &str) -> Option<i32> {
+        let slot = self.tasks.get(task_id)?.clone();
+        let status = slot.lock().await.exit_status?;
+        status
+            .code()
+            .or_else(|| status.signal().map(|signal| 128 + signal))
     }
 
     async fn start_service(
@@ -1371,14 +1404,15 @@ impl ComputeRuntime for YoukiRuntime {
 }
 
 async fn wait_finished(slot: &Slot) -> Result<(), RuntimeError> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !slot.lock().await.finished {
-        if tokio::time::Instant::now() >= deadline {
-            return Err(exec_failed(
-                "OCI task output drain timed out; retaining task and bundle",
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut completion = slot.lock().await.finished.subscribe();
+    let drained = async { completion.wait_for(|finished| *finished).await.is_ok() };
+    if !tokio::time::timeout(Duration::from_secs(5), drained)
+        .await
+        .map_err(|_| exec_failed("OCI task output drain timed out; retaining task and bundle"))?
+    {
+        return Err(exec_failed(
+            "OCI completion channel closed before output drained",
+        ));
     }
     Ok(())
 }
@@ -1446,14 +1480,18 @@ fn exec_failed(reason: impl Into<String>) -> RuntimeError {
 }
 
 const CPU_PERIOD_US: u64 = 100_000;
+const MIN_CPU_QUOTA_US: u32 = 1_000;
+const CPU_UNITS_PER_VCPU: u32 = 1_024;
+pub const MIN_CPU_UNITS: u32 =
+    (MIN_CPU_QUOTA_US * CPU_UNITS_PER_VCPU).div_ceil(CPU_PERIOD_US as u32);
 
 fn cpu_quota(cpu_units: u32) -> Result<u64, RuntimeError> {
     let quota = u64::from(cpu_units)
         .checked_mul(CPU_PERIOD_US)
-        .map(|value| value / 1024)
+        .map(|value| value / u64::from(CPU_UNITS_PER_VCPU))
         .ok_or_else(|| exec_failed("OCI CPU quota exceeds supported range"))?;
-    if quota < 1000 {
-        return Err(exec_failed("OCI CPU allocation must provide at least 1000 microseconds per 100000 microsecond period"));
+    if quota < u64::from(MIN_CPU_QUOTA_US) {
+        return Err(exec_failed(format!("OCI CPU allocation must provide at least {MIN_CPU_QUOTA_US} microseconds per {CPU_PERIOD_US} microsecond period")));
     }
     Ok(quota)
 }
@@ -1530,7 +1568,7 @@ mod tests {
                 out.extend_from_slice(b"out");
                 out
             },
-            finished: state != TaskState::Running,
+            finished: tokio::sync::watch::channel(state != TaskState::Running).0,
             exit_status: None,
             bundle: PathBuf::new(),
             isolated_network: false,
@@ -1747,6 +1785,8 @@ mod tests {
 
     #[test]
     fn cpu_max_verification_rejects_unlimited_or_wrong_limits() {
+        assert!(cpu_quota(MIN_CPU_UNITS - 1).is_err());
+        assert!(cpu_quota(MIN_CPU_UNITS).is_ok());
         assert_eq!(cpu_quota(256).unwrap(), 25_000);
         assert_eq!(cpu_quota(u32::MAX).unwrap(), 419_430_399_902);
         assert!(cpu_limit_matches("25000 100000\n", 25_000));
@@ -2004,7 +2044,7 @@ mod tests {
             {
                 let mut record = slot.lock().await;
                 record.state = state;
-                record.finished = finished;
+                record.finished.send_replace(finished);
             }
             tokio::fs::write(binary.with_extension("release"), [])
                 .await
@@ -2015,7 +2055,7 @@ mod tests {
                     !stop.is_finished(),
                     "completion must wait for owned output readers"
                 );
-                slot.lock().await.finished = true;
+                slot.lock().await.finished.send_replace(true);
             }
             let result = tokio::time::timeout(Duration::from_secs(7), stop)
                 .await

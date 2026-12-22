@@ -46,7 +46,7 @@ async fn successful_stop_reconciles_a_reaped_kill_without_hiding_unrelated_exits
         let slot = Arc::new(Mutex::new(TaskRecord {
             state: TaskState::Running,
             output: crate::output::OutputCapture::default(),
-            finished: false,
+            finished: tokio::sync::watch::channel(false).0,
             exit_status: None,
             bundle: root.clone(),
             isolated_network: false,
@@ -76,7 +76,7 @@ async fn successful_stop_reconciles_a_reaped_kill_without_hiding_unrelated_exits
             let mut record = slot.lock().await;
             record.state = terminal;
             record.exit_status = Some(std::process::ExitStatus::from_raw(exit_status));
-            record.finished = true;
+            record.finished.send_replace(true);
         }
         tokio::fs::write(binary.with_extension("release"), [])
             .await
@@ -127,7 +127,7 @@ async fn acknowledged_stop_waits_for_the_monitor_before_classifying_the_exit() {
         let slot = Arc::new(Mutex::new(TaskRecord {
             state: TaskState::Running,
             output: crate::output::OutputCapture::default(),
-            finished: false,
+            finished: tokio::sync::watch::channel(false).0,
             exit_status: None,
             bundle: root.clone(),
             isolated_network: false,
@@ -197,9 +197,9 @@ async fn acknowledged_stop_waits_for_the_monitor_before_classifying_the_exit() {
         {
             let mut record = slot.lock().await;
             assert_eq!(record.state, TaskState::Running);
-            assert!(!record.finished);
+            assert!(!*record.finished.borrow());
             record.record_exit(std::process::ExitStatus::from_raw(exit_status));
-            record.finished = true;
+            record.finished.send_replace(true);
         }
         let result = tokio::time::timeout(Duration::from_secs(5), stop)
             .await

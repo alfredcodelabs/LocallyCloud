@@ -141,6 +141,37 @@ impl Persistence {
                     state.tasks.insert((scope.clone(), arn.clone()), record);
                     state.task_tokens.insert((scope, name), (fingerprint, arn));
                 }
+                ec2_tasks::EC2_TASK_KIND => {
+                    let record: TaskRecord = serde_json::from_slice(&clear)?;
+                    let Some(reservation) = &record.ec2 else {
+                        return Err(std::io::Error::other("missing ECS EC2 task placement").into());
+                    };
+                    let arn_prefix = format!(
+                        "arn:aws:ecs:{}:{}:task/{}/",
+                        scope.region, scope.account, record.cluster
+                    );
+                    if record.status != "STOPPED"
+                        || record.network.is_some()
+                        || name
+                            .strip_prefix(&arn_prefix)
+                            .is_none_or(|id| Uuid::parse_str(id).is_err())
+                        || state.tasks.contains_key(&(scope.clone(), name.clone()))
+                    {
+                        return Err(std::io::Error::other("invalid ECS EC2 task state").into());
+                    }
+                    if let Some((token, fingerprint)) = &reservation.token {
+                        let previous = state.task_tokens.insert(
+                            (scope.clone(), token.clone()),
+                            (fingerprint.clone(), name.clone()),
+                        );
+                        if previous.is_some() {
+                            return Err(
+                                std::io::Error::other("duplicate ECS EC2 task token").into()
+                            );
+                        }
+                    }
+                    state.tasks.insert((scope, name), record);
+                }
                 container_instances::ENTITY_KIND => {
                     state.restore_container_instance(
                         scope,

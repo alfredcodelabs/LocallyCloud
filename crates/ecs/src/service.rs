@@ -11,7 +11,7 @@ use http::{HeaderMap, Method};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
-use locallycloud_core::integration::ecs::ContainerInstanceRuntime;
+use locallycloud_core::integration::ecs::{ContainerInstanceRuntime, Ec2TaskPlacement};
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 #[cfg(test)]
 use locallycloud_core::integration::InternalDispatcher;
@@ -30,8 +30,14 @@ mod authorization;
 #[path = "container_instances.rs"]
 mod container_instances;
 use container_instances::ContainerInstanceRecord;
+#[path = "ec2_tasks.rs"]
+mod ec2_tasks;
+use ec2_tasks::{Ec2Reservation, Ec2TaskSize, PlacementOutcome};
 #[path = "persistence.rs"]
 mod persistence;
+#[cfg(test)]
+#[path = "task_placement_tests.rs"]
+mod task_placement_tests;
 use persistence::{PersistError, Persistence};
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -78,6 +84,11 @@ struct State {
 }
 
 const FARGATE: &str = "FARGATE";
+const EC2: &str = "EC2";
+const AWSVPC: &str = "awsvpc";
+const MAX_RUN_TASK_CLIENT_TOKEN: usize = 64;
+const MAX_AWSVPC_SECURITY_GROUPS: usize = 5;
+const MAX_EC2_STOP_REASON_BYTES: usize = 4096;
 const MAX_CAPACITY_PROVIDER_BASE: i64 = 100_000;
 const MAX_CAPACITY_PROVIDER_WEIGHT: i64 = 1_000;
 const MAX_CAPACITY_PROVIDER_FILTERS: usize = 100;
@@ -147,6 +158,7 @@ fn select_strategy(
 
 #[derive(Clone)]
 pub struct TaskLaunch {
+    pub ec2: Option<Ec2TaskPlacement>,
     pub task_id: String,
     pub container_name: String,
     pub image: String,
@@ -164,6 +176,10 @@ pub struct TaskLaunch {
     pub log_configuration: Option<TaskLogConfiguration>,
 }
 
+impl TaskLaunch {
+    pub const NO_APPLICATION_PORT: u16 = 0;
+}
+
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskLogConfiguration {
@@ -178,6 +194,13 @@ pub struct TaskNetworkInfo {
     pub subnet_id: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskRuntimeStatus {
+    Running,
+    Stopped { exit_code: Option<i32> },
+    CleanupPending,
+}
+
 #[async_trait]
 pub trait TaskRuntime: Send + Sync {
     fn supports_execution_identity(&self) -> bool {
@@ -185,6 +208,9 @@ pub trait TaskRuntime: Send + Sync {
     }
     fn supports_awslogs(&self) -> bool {
         false
+    }
+    fn minimum_ec2_cpu_units(&self) -> u32 {
+        1
     }
     async fn preflight(
         &self,
@@ -196,11 +222,25 @@ pub trait TaskRuntime: Send + Sync {
     ) -> Result<(), String>;
     async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String>;
     async fn stop(&self, task_id: &str) -> Result<(), String>;
+    async fn stop_status(&self, task_id: &str) -> Result<Option<i32>, String> {
+        self.stop(task_id).await.map(|()| None)
+    }
     async fn running(&self, task_id: &str) -> bool;
+    async fn status(&self, task_id: &str) -> TaskRuntimeStatus {
+        if self.running(task_id).await {
+            TaskRuntimeStatus::Running
+        } else {
+            TaskRuntimeStatus::Stopped { exit_code: None }
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
 struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ec2: Option<Ec2Reservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
     cluster: String,
     definition: String,
     container: String,
@@ -241,6 +281,8 @@ struct ServiceRecord {
     last_error: Option<String>,
 }
 
+type ReconcilerSlot = Mutex<Option<tokio::task::JoinHandle<()>>>;
+
 pub(crate) struct EcsHandler {
     state: Arc<Mutex<State>>,
     runtime: Option<Arc<dyn TaskRuntime>>,
@@ -249,7 +291,7 @@ pub(crate) struct EcsHandler {
     #[cfg(test)]
     dispatcher: Option<Arc<InternalDispatcher>>,
     registry: std::sync::Weak<ServiceRegistry>,
-    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    worker: Arc<ReconcilerSlot>,
     persistence: Option<Arc<Persistence>>,
     launch_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -267,7 +309,7 @@ impl EcsHandler {
             #[cfg(test)]
             dispatcher: None,
             registry: std::sync::Weak::new(),
-            worker: Mutex::new(None),
+            worker: Arc::default(),
             persistence: None,
             launch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -318,7 +360,7 @@ impl EcsHandler {
             #[cfg(test)]
             dispatcher: self.dispatcher.clone(),
             registry: self.registry.clone(),
-            worker: Mutex::new(None),
+            worker: Arc::default(),
             persistence: self.persistence.clone(),
             launch_lock: self.launch_lock.clone(),
         }
@@ -359,23 +401,40 @@ impl EcsHandler {
         Ok(())
     }
     pub(crate) fn start_reconciler(&self) {
-        let Ok(mut worker) = self.worker.lock() else {
+        self.start_reconciler_in(&self.worker);
+    }
+
+    fn start_reconciler_in(&self, slot: &Arc<ReconcilerSlot>) {
+        let Ok(mut worker) = slot.lock() else {
             return;
         };
         if worker.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
         let handler = self.fork();
+        let slot = Arc::downgrade(slot);
         *worker = Some(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 let _guard = handler.reconcile_lock.lock().await;
-                let keys: Vec<_> = match handler.state.lock() {
-                    Ok(state) => state.services.keys().cloned().collect(),
+                let (keys, has_ec2_tasks) = match handler.state.lock() {
+                    Ok(state) => (
+                        state.services.keys().cloned().collect::<Vec<_>>(),
+                        state.tasks.values().any(TaskRecord::holds_ec2_capacity),
+                    ),
                     Err(_) => return,
                 };
-                if keys.is_empty() {
+                if keys.is_empty() && !has_ec2_tasks {
+                    // Release the slot before allowing a new launch past reconcile_lock.
+                    if let Some(slot) = slot.upgrade() {
+                        if let Ok(mut worker) = slot.lock() {
+                            worker.take();
+                        }
+                    }
                     return;
+                }
+                if has_ec2_tasks {
+                    handler.refresh_ec2_tasks(None).await;
                 }
                 for key in keys {
                     // An unsuccessful pass is retried; partial work remains recorded for cleanup.
@@ -762,12 +821,37 @@ impl EcsHandler {
         }
         match operation {
             "RunTask" => {
-                let _guard = self.reconcile_lock.lock().await;
                 let mut input: RunTask = decode(&request.body)?;
-                input.resolved_definition =
-                    Some(self.authorize_definition(request, &input.task_definition)?);
-                self.run_task(input, &Scope::new(request), Some(request))
+                if input.launch_type.as_deref() == Some(EC2) {
+                    input.resolved_definition =
+                        Some(self.authorize_definition(request, &input.task_definition)?);
+                    let handler = self.fork();
+                    let worker = Arc::downgrade(&self.worker);
+                    let request = request.clone();
+                    // Keep the reservation and launch ordered even if the client disconnects.
+                    tokio::spawn(async move {
+                        let _guard = handler.reconcile_lock.lock().await;
+                        let result = handler
+                            .run_task(input, &Scope::new(&request), Some(&request))
+                            .await;
+                        if let Some(worker) = worker.upgrade() {
+                            if handler.state.lock().is_ok_and(|state| {
+                                state.tasks.values().any(TaskRecord::holds_ec2_capacity)
+                            }) {
+                                handler.start_reconciler_in(&worker);
+                            }
+                        }
+                        result
+                    })
                     .await
+                    .map_err(|_| EcsError::Internal)?
+                } else {
+                    let _guard = self.reconcile_lock.lock().await;
+                    input.resolved_definition =
+                        Some(self.authorize_definition(request, &input.task_definition)?);
+                    self.run_task(input, &Scope::new(request), Some(request))
+                        .await
+                }
             }
             "DescribeTasks" => {
                 self.describe_tasks(decode(&request.body)?, &Scope::new(request))
@@ -827,15 +911,47 @@ impl EcsHandler {
         request: Option<&ServiceRequest>,
     ) -> Result<Value, EcsError> {
         let _launch_guard = self.launch_lock.lock().await;
+        let ec2 = input.launch_type.as_deref() == Some(EC2);
         if input.count.unwrap_or(1) != 1 {
             return Err(EcsError::Client(
-                "Only one FARGATE task is supported".into(),
+                "Only one task per RunTask call is supported".into(),
             ));
+        }
+        if ec2
+            && input
+                .capacity_provider_strategy
+                .as_ref()
+                .is_some_and(|strategy| !strategy.is_empty())
+        {
+            return Err(EcsError::InvalidParameter(
+                "Specify launchType or capacityProviderStrategy".into(),
+            ));
+        }
+        if ec2
+            && input.client_token.as_deref().is_some_and(|token| {
+                token.is_empty()
+                    || token.len() > MAX_RUN_TASK_CLIENT_TOKEN
+                    || !token.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+        {
+            return Err(EcsError::InvalidParameter(format!(
+                "clientToken must contain 1 to {MAX_RUN_TASK_CLIENT_TOKEN} printable non-space ASCII characters"
+            )));
         }
         let network = input
             .network_configuration
             .and_then(|v| v.awsvpc_configuration)
-            .ok_or_else(|| EcsError::Client("Fargate requires awsvpcConfiguration".into()))?;
+            .ok_or_else(|| EcsError::Client("RunTask requires awsvpcConfiguration".into()))?;
+        if ec2
+            && network
+                .security_groups
+                .as_ref()
+                .is_some_and(|groups| groups.len() > MAX_AWSVPC_SECURITY_GROUPS)
+        {
+            return Err(EcsError::InvalidParameter(format!(
+                "At most {MAX_AWSVPC_SECURITY_GROUPS} security groups are allowed"
+            )));
+        }
         if network.subnets.len() != 1
             || network
                 .assign_public_ip
@@ -882,12 +998,22 @@ impl EcsHandler {
             if definition["status"] != "ACTIVE" && !input.service_launch {
                 return Err(EcsError::Client("Task definition is inactive".into()));
             }
-            if !definition["requiresCompatibilities"]
+            let launch_type = if ec2 { EC2 } else { FARGATE };
+            let declares_compatibility = definition["requiresCompatibilities"]
                 .as_array()
-                .is_some_and(|values| values.iter().any(|value| value == "FARGATE"))
-            {
-                return Err(EcsError::Client(
-                    "Task definition is not compatible with FARGATE".into(),
+                .is_some_and(|values| values.iter().any(|value| value == launch_type));
+            let inferred_ec2_compatibility = ec2
+                && definition["compatibilities"]
+                    .as_array()
+                    .is_some_and(|values| values.iter().any(|value| value == EC2));
+            if !declares_compatibility && !inferred_ec2_compatibility {
+                return Err(EcsError::Client(format!(
+                    "Task definition is not compatible with {launch_type}"
+                )));
+            }
+            if ec2 && definition["networkMode"] != AWSVPC {
+                return Err(EcsError::UnsupportedMember(
+                    "EC2 networkMode other than awsvpc",
                 ));
             }
             let containers = definition["containerDefinitions"]
@@ -935,6 +1061,8 @@ impl EcsHandler {
                     record.uses_capacity_provider,
                     Some(json!({"tasks":[task_value(arn, scope, record)],"failures":[]})),
                 )
+            } else if ec2 {
+                (false, None)
             } else {
                 let strategy = select_strategy(
                     cluster_record,
@@ -958,21 +1086,20 @@ impl EcsHandler {
             .runtime
             .as_ref()
             .ok_or_else(|| EcsError::Client("Fargate runtime is unavailable".into()))?;
-        let ports = container["portMappings"]
-            .as_array()
-            .ok_or_else(|| EcsError::Client("One TCP port mapping is required".into()))?;
-        if ports.len() != 1
-            || ports[0]["protocol"]
-                .as_str()
-                .is_some_and(|value| value != "tcp")
-        {
-            return Err(EcsError::Client("One TCP port mapping is required".into()));
+        let port = match container["portMappings"].as_array().map(Vec::as_slice) {
+            None | Some([]) if ec2 => TaskLaunch::NO_APPLICATION_PORT,
+            Some([mapping]) if mapping["protocol"].as_str().is_none_or(|v| v == "tcp") => mapping
+                ["containerPort"]
+                .as_u64()
+                .and_then(|value| u16::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(|| EcsError::Client("Invalid container port".into()))?,
+            _ => return Err(EcsError::Client("One TCP port mapping is supported".into())),
+        };
+        let mut size = Ec2TaskSize::from_definition(&definition, &container, ec2)?;
+        if ec2 {
+            size.cpu_units = size.cpu_units.max(runtime.minimum_ec2_cpu_units());
         }
-        let port = ports[0]["containerPort"]
-            .as_u64()
-            .and_then(|value| u16::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .ok_or_else(|| EcsError::Client("Invalid container port".into()))?;
         let task_id = Uuid::new_v4().to_string();
         let image = container["image"]
             .as_str()
@@ -997,7 +1124,8 @@ impl EcsHandler {
                 ))
             })
             .collect();
-        let task = TaskLaunch {
+        let mut task = TaskLaunch {
+            ec2: None,
             task_id: task_id.clone(),
             container_name: container["name"]
                 .as_str()
@@ -1006,14 +1134,8 @@ impl EcsHandler {
             image,
             command,
             environment,
-            memory_mb: definition["memory"]
-                .as_str()
-                .and_then(|v| v.parse().ok())
-                .ok_or(EcsError::Internal)?,
-            cpu: definition["cpu"]
-                .as_str()
-                .and_then(|v| v.parse().ok())
-                .ok_or(EcsError::Internal)?,
+            memory_mb: size.memory_mib,
+            cpu: size.cpu_units,
             subnets: network.subnets,
             security_groups: network.security_groups.unwrap_or_default(),
             account: scope.account.clone(),
@@ -1032,12 +1154,12 @@ impl EcsHandler {
             && !runtime.supports_execution_identity()
         {
             return Err(EcsError::Client(
-                "Configured Fargate runtime does not support task execution identities".into(),
+                "Configured ECS runtime does not support task execution identities".into(),
             ));
         }
         if task.log_configuration.is_some() && !runtime.supports_awslogs() {
             return Err(EcsError::Client(
-                "Configured Fargate runtime does not support awslogs".into(),
+                "Configured ECS runtime does not support awslogs".into(),
             ));
         }
         self.authorize_image_execution(scope, task.execution_role_arn.as_deref(), &task.image)?;
@@ -1045,7 +1167,44 @@ impl EcsHandler {
             "arn:aws:ecs:{}:{}:task/{}/{}",
             scope.region, scope.account, cluster, task_id
         );
+        let reservation = if ec2 {
+            runtime
+                .preflight(
+                    &task.image,
+                    &task.account,
+                    &task.region,
+                    &task.subnets,
+                    &task.security_groups,
+                )
+                .await
+                .map_err(|_| {
+                    EcsError::InvalidParameter("Invalid task image or network configuration".into())
+                })?;
+            self.refresh_ec2_tasks(Some(scope)).await;
+            let subnet = task.subnets.first().ok_or(EcsError::Internal)?;
+            match self
+                .select_ec2_placement(scope, &cluster, subnet, size)
+                .await?
+            {
+                PlacementOutcome::Selected(placement) => {
+                    task.ec2 = Some(placement.clone());
+                    Some(Ec2Reservation {
+                        placement,
+                        size,
+                        token: input
+                            .client_token
+                            .as_ref()
+                            .map(|token| (token.clone(), token_fingerprint.clone())),
+                    })
+                }
+                PlacementOutcome::Failure(failure) => return Ok(failure),
+            }
+        } else {
+            None
+        };
         let mut record = TaskRecord {
+            ec2: reservation,
+            exit_code: None,
             cluster: cluster.clone(),
             definition: definition["taskDefinitionArn"]
                 .as_str()
@@ -1064,7 +1223,9 @@ impl EcsHandler {
             uses_capacity_provider,
             replacement_pending: false,
         };
-        if let Some(token) = input.client_token.as_deref() {
+        if ec2 {
+            self.persist_ec2_task(scope, &arn, &record).await?;
+        } else if let Some(token) = input.client_token.as_deref() {
             let mut interrupted = record.clone();
             interrupted.status = "STOPPED".into();
             interrupted.stopped_reason = Some(
@@ -1108,16 +1269,16 @@ impl EcsHandler {
         if let Err(error) =
             self.authorize_image_execution(scope, task.execution_role_arn.as_deref(), &task.image)
         {
-            if let Some(record) = self
-                .state
-                .lock()
-                .map_err(|_| EcsError::Internal)?
-                .tasks
-                .get_mut(&(scope.clone(), arn.clone()))
-            {
-                record.status = "STOPPED".into();
-                record.stopped_reason =
-                    Some("Execution role does not authorize the image pull".into());
+            record.status = "STOPPED".into();
+            record.stopped_reason = Some("Execution role does not authorize the image pull".into());
+            if ec2 {
+                self.publish_ec2_status(scope, &arn, &mut record).await?;
+            } else {
+                self.state
+                    .lock()
+                    .map_err(|_| EcsError::Internal)?
+                    .tasks
+                    .insert((scope.clone(), arn.clone()), record);
             }
             return Err(error);
         }
@@ -1131,16 +1292,24 @@ impl EcsHandler {
                     "STOPPING"
                 }
                 .into();
-                let reason = match cleanup {
-                    Ok(()) => reason,
-                    Err(error) => format!("{reason}; cleanup pending for {task_id}: {error}"),
+                let reason = match (ec2, cleanup) {
+                    (true, Ok(())) => "Unable to start the EC2 task".into(),
+                    (true, Err(_)) => "Unable to start the EC2 task; cleanup pending".into(),
+                    (false, Ok(())) => reason,
+                    (false, Err(error)) => {
+                        format!("{reason}; cleanup pending for {task_id}: {error}")
+                    }
                 };
                 record.stopped_reason = Some(reason.clone());
-                self.state
-                    .lock()
-                    .map_err(|_| EcsError::Internal)?
-                    .tasks
-                    .insert((scope.clone(), arn.clone()), record.clone());
+                if ec2 {
+                    self.publish_ec2_status(scope, &arn, &mut record).await?;
+                } else {
+                    self.state
+                        .lock()
+                        .map_err(|_| EcsError::Internal)?
+                        .tasks
+                        .insert((scope.clone(), arn.clone()), record.clone());
+                }
                 return Ok(
                     json!({"tasks":[],"failures":[{"arn":arn,"reason":"RESOURCE:INIT_ERROR","detail":reason}]}),
                 );
@@ -1185,7 +1354,7 @@ impl EcsHandler {
                 .cloned();
             match record {
                 Some(mut record) if record.cluster == cluster => {
-                    if record.status == "RUNNING" {
+                    if record.ec2.is_none() && record.status == "RUNNING" {
                         // Reconciled below without holding the state lock.
                         let task_id = arn.rsplit('/').next().unwrap_or("");
                         let runtime = self.runtime.as_ref().ok_or(EcsError::Internal)?;
@@ -1221,6 +1390,16 @@ impl EcsHandler {
             .cloned()
             .filter(|r| r.cluster == cluster)
             .ok_or_else(|| EcsError::Client("Task was not found".into()))?;
+        if record.ec2.is_some()
+            && input
+                ._reason
+                .as_ref()
+                .is_some_and(|reason| reason.len() > MAX_EC2_STOP_REASON_BYTES)
+        {
+            return Err(EcsError::Client(format!(
+                "The local StopTask reason limit is {MAX_EC2_STOP_REASON_BYTES} bytes"
+            )));
+        }
         let associations: Vec<_> = self
             .state
             .lock()
@@ -1282,25 +1461,41 @@ impl EcsHandler {
                 .tasks
                 .insert((scope.clone(), arn.clone()), stopping.clone());
             let task_id = arn.rsplit('/').next().unwrap_or("");
-            if let Err(error) = self
-                .runtime
-                .as_ref()
-                .ok_or(EcsError::Internal)?
-                .stop(task_id)
-                .await
-            {
-                stopping.stopped_reason = Some(format!("Cleanup pending for {task_id}: {error}"));
-                self.state
-                    .lock()
-                    .map_err(|_| EcsError::Internal)?
-                    .tasks
-                    .insert((scope.clone(), arn.clone()), stopping);
-                return Err(EcsError::Client(error));
+            let runtime = self.runtime.as_ref().ok_or(EcsError::Internal)?;
+            let result = if record.ec2.is_some() {
+                runtime.stop_status(task_id).await
+            } else {
+                runtime.stop(task_id).await.map(|()| None)
+            };
+            match result {
+                Ok(exit_code) => record.exit_code = record.exit_code.or(exit_code),
+                Err(error) => {
+                    let refusal = if record.ec2.is_some() {
+                        stopping
+                            .stopped_reason
+                            .get_or_insert_with(|| "EC2 task cleanup pending".into());
+                        EcsError::Internal
+                    } else {
+                        stopping.stopped_reason =
+                            Some(format!("Cleanup pending for {task_id}: {error}"));
+                        EcsError::Client(error)
+                    };
+                    self.state
+                        .lock()
+                        .map_err(|_| EcsError::Internal)?
+                        .tasks
+                        .insert((scope.clone(), arn.clone()), stopping);
+                    return Err(refusal);
+                }
             }
         }
         record.status = "STOPPED".into();
         if input._reason.is_some() {
             record.stopped_reason = input._reason;
+        }
+        if record.ec2.is_some() {
+            self.publish_ec2_status(scope, &arn, &mut record).await?;
+            return Ok(json!({"task":task_value(&arn, scope, &record)}));
         }
         {
             let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
@@ -2578,9 +2773,17 @@ fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
     let mut value = json!({"taskArn":arn,"clusterArn":scope.cluster_arn(&record.cluster),
         "taskDefinitionArn":record.definition,"lastStatus":record.status,
         "desiredStatus":if matches!(record.status.as_str(), "RUNNING" | "PENDING") {"RUNNING"} else {"STOPPED"},
-        "launchType":"FARGATE","platformVersion":"1.4.0",
+        "launchType":if record.ec2.is_some() {EC2} else {FARGATE},
         "containers":[{"name":record.container,"lastStatus":record.status}],
         "attachments":attachments,"attributes":[]});
+    if let Some(reservation) = &record.ec2 {
+        value["containerInstanceArn"] = json!(reservation.placement.container_instance_arn);
+        if let Some(exit_code) = record.exit_code {
+            value["containers"][0]["exitCode"] = json!(exit_code);
+        }
+    } else {
+        value["platformVersion"] = json!("1.4.0");
+    }
     if record.uses_capacity_provider {
         value["capacityProviderName"] = json!(FARGATE);
     }
@@ -2592,7 +2795,7 @@ fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
 
 impl Drop for EcsHandler {
     fn drop(&mut self) {
-        if let Ok(worker) = self.worker.get_mut() {
+        if let Ok(mut worker) = self.worker.lock() {
             if let Some(worker) = worker.take() {
                 worker.abort();
             }
@@ -3055,6 +3258,7 @@ enum EcsError {
     InvalidParameter(String),
     ClusterNotFound(String),
     ClusterContainsContainerInstances,
+    ContainerInstanceInUse,
     UnsupportedMember(&'static str),
     ResourceInUse(String),
     UnknownOperation,
@@ -3099,6 +3303,11 @@ impl From<EcsError> for AwsError {
             EcsError::ClusterContainsContainerInstances => AwsError::new(
                 "ClusterContainsContainerInstancesException",
                 "Cluster contains registered container instances",
+                400,
+            ),
+            EcsError::ContainerInstanceInUse => AwsError::new(
+                "InvalidParameterException",
+                "Container instance has active tasks",
                 400,
             ),
             EcsError::UnsupportedMember(member) => AwsError::new(

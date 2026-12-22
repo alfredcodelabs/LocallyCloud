@@ -1,6 +1,7 @@
-//! Native EC2 boot verification for ECS container-instance registration.
+//! Native EC2 boot verification and ECS task placement.
 
 use crate::handler::ServiceRequest;
+use serde::{Deserialize, Serialize};
 
 pub const REGISTER_CONTAINER_INSTANCE_TARGET: &str =
     "AmazonEC2ContainerServiceV20141113.RegisterContainerInstance";
@@ -16,6 +17,14 @@ pub enum ContainerInstanceVerificationError {
     InvalidIdentity,
     AccessDenied,
     Unavailable,
+}
+
+/// Container instance identity and EC2 boot selected for a standalone task.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Ec2TaskPlacement {
+    pub container_instance_arn: String,
+    pub instance_id: String,
+    pub boot_id: String,
 }
 
 #[async_trait::async_trait]
@@ -34,4 +43,15 @@ pub trait ContainerInstanceRuntime: Send + Sync {
         instance_id: &str,
         boot_id: &str,
     ) -> bool;
+
+    /// Verify that a task's subnet is compatible with the selected live boot.
+    async fn can_place(
+        &self,
+        _account: &str,
+        _region: &str,
+        _placement: &Ec2TaskPlacement,
+        _subnet: &str,
+    ) -> bool {
+        false
+    }
 }

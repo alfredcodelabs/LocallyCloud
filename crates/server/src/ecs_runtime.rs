@@ -1,4 +1,4 @@
-//! Narrow ECR-backed OCI Fargate runtime with bounded OCI/Docker tar layers.
+//! ECR-backed OCI task runtime with bounded OCI image layers.
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -8,12 +8,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use crate::ec2_runtime::{Ec2HostLifetime, Ec2OciRuntime};
 use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
 use locallycloud_compute::youki::{IsolatedGuestSetup, YoukiRuntime};
 use locallycloud_core::registry::ServiceRegistry;
-use locallycloud_ecs::{TaskLaunch, TaskNetworkInfo, TaskRuntime};
+use locallycloud_ec2::InstanceRuntime;
+use locallycloud_ecs::{TaskLaunch, TaskNetworkInfo, TaskRuntime, TaskRuntimeStatus};
 use serde_json::Value;
 use tokio::io;
 use tokio::net::TcpListener;
@@ -23,9 +25,9 @@ pub struct EcsOciRuntime {
     registry: Weak<ServiceRegistry>,
     ecr: Arc<locallycloud_ecr::EcrHandler>,
     ec2: Arc<locallycloud_ec2::Ec2Handler>,
-    instances: Arc<dyn locallycloud_ec2::InstanceRuntime>,
+    instances: Arc<Ec2OciRuntime>,
     runtime: Arc<Mutex<Option<Arc<YoukiRuntime>>>>,
-    roots: Arc<Mutex<HashMap<String, TaskResources>>>,
+    roots: Arc<Mutex<TaskRoots>>,
     endpoint: String,
     guest_tls: tokio::sync::OnceCell<Arc<locallycloud_core::tls::GuestCallbackTls>>,
 }
@@ -54,6 +56,34 @@ impl locallycloud_lambda::executor::PrivateConnectionRuntime for EcsOciRuntime {
     }
 }
 
+#[derive(Default)]
+struct TaskRoots {
+    closing: bool,
+    tasks: HashMap<String, TaskResources>,
+}
+
+impl TaskRoots {
+    fn register(&mut self, task_id: String, resources: TaskResources) -> Result<(), String> {
+        use std::collections::hash_map::Entry;
+
+        if self.closing {
+            return Err("ECS runtime is shutting down".into());
+        }
+        match self.tasks.entry(task_id) {
+            Entry::Vacant(entry) => {
+                entry.insert(resources);
+                Ok(())
+            }
+            Entry::Occupied(_) => Err("ECS task is already owned".into()),
+        }
+    }
+
+    fn close(&mut self) -> Vec<String> {
+        self.closing = true;
+        self.tasks.keys().cloned().collect()
+    }
+}
+
 struct TaskResources {
     root: PathBuf,
     network: Option<Arc<locallycloud_ec2::TaskNetworkLease>>,
@@ -61,11 +91,28 @@ struct TaskResources {
     proxy: Option<JoinHandle<()>>,
     guest: Option<GuestEndpoints>,
     egress: Option<NetworkEndpoints>,
+    exit_code: Option<i32>,
+    host_lifetime: Option<Ec2HostLifetime>,
+}
+
+impl TaskResources {
+    fn new(root: PathBuf, lifecycle: Arc<tokio::sync::Mutex<()>>) -> Self {
+        Self {
+            root,
+            network: None,
+            lifecycle,
+            proxy: None,
+            guest: None,
+            egress: None,
+            exit_code: None,
+            host_lifetime: None,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct TaskConnector {
-    roots: Weak<Mutex<HashMap<String, TaskResources>>>,
+    roots: Weak<Mutex<TaskRoots>>,
     runtime: Arc<YoukiRuntime>,
 }
 impl TaskConnector {
@@ -82,6 +129,7 @@ impl TaskConnector {
         let owned = roots
             .lock()
             .map_err(|_| std::io::Error::other("ECS roots unavailable"))?
+            .tasks
             .get(task_id)
             .is_some_and(|resources| {
                 resources
@@ -100,7 +148,7 @@ impl TaskConnector {
 }
 struct GuestSetup {
     prepared: Mutex<Option<PreparedGuest>>,
-    roots: Arc<Mutex<HashMap<String, TaskResources>>>,
+    roots: Arc<Mutex<TaskRoots>>,
     ec2: Arc<locallycloud_ec2::Ec2Handler>,
     network: Arc<locallycloud_ec2::TaskNetworkLease>,
     instances: Arc<dyn locallycloud_ec2::InstanceRuntime>,
@@ -147,11 +195,13 @@ impl IsolatedGuestSetup for GuestSetup {
             .map_err(|_| RuntimeError::ExecutionFailed {
                 reason: "Task ownership unavailable".into(),
             })?;
-        let resources = roots
-            .get_mut(task_id)
-            .ok_or_else(|| RuntimeError::ExecutionFailed {
-                reason: "Task no longer owned".into(),
-            })?;
+        let resources =
+            roots
+                .tasks
+                .get_mut(task_id)
+                .ok_or_else(|| RuntimeError::ExecutionFailed {
+                    reason: "Task no longer owned".into(),
+                })?;
         resources.guest = Some(guest);
         resources.egress = Some(egress);
         Ok(())
@@ -161,7 +211,7 @@ impl IsolatedGuestSetup for GuestSetup {
 // lifecycle lock while materializing, so dropping the request cannot delete its live files.
 struct StartupCleanup {
     runtime: Arc<Mutex<Option<Arc<YoukiRuntime>>>>,
-    roots: Arc<Mutex<HashMap<String, TaskResources>>>,
+    roots: Arc<Mutex<TaskRoots>>,
     task_id: String,
     lock: Option<tokio::sync::OwnedMutexGuard<()>>,
     armed: bool,
@@ -172,7 +222,7 @@ impl StartupCleanup {
         let cleanup = cleanup_task(&self.runtime, &self.roots, &self.task_id).await;
         self.armed = false;
         match cleanup {
-            Ok(()) => reason,
+            Ok(_) => reason,
             Err(error) => format!("{reason}; cleanup pending for {}: {error}", self.task_id),
         }
     }
@@ -193,12 +243,13 @@ impl Drop for StartupCleanup {
 }
 async fn cleanup_task(
     runtime: &Mutex<Option<Arc<YoukiRuntime>>>,
-    roots: &Mutex<HashMap<String, TaskResources>>,
+    roots: &Mutex<TaskRoots>,
     task_id: &str,
-) -> Result<(), String> {
+) -> Result<Option<i32>, String> {
     let lifecycle = roots
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .tasks
         .get(task_id)
         .map(|resources| resources.lifecycle.clone());
     let _lifecycle = match lifecycle {
@@ -209,7 +260,7 @@ async fn cleanup_task(
         .lock()
         .map_err(|_| "ECS runtime lock unavailable")?
         .clone();
-    if let Some(runtime) = runtime {
+    let exit_code = if let Some(runtime) = runtime {
         match runtime.stop_task(task_id).await {
             Ok(_)
             | Err(RuntimeError::TaskAlreadyCompleted { .. })
@@ -219,6 +270,7 @@ async fn cleanup_task(
         let guest = roots
             .lock()
             .map_err(|_| "Task ownership unavailable")?
+            .tasks
             .get_mut(task_id)
             .and_then(|resources| resources.guest.take());
         if let Some(mut guest) = guest {
@@ -231,19 +283,34 @@ async fn cleanup_task(
         let egress = roots
             .lock()
             .map_err(|_| "Task ownership unavailable")?
+            .tasks
             .get_mut(task_id)
             .and_then(|resources| resources.egress.take());
         if let Some(mut egress) = egress {
             egress.shutdown().await;
         }
+        let observed_exit = runtime.exit_code(task_id).await;
+        let exit_code = roots
+            .lock()
+            .map_err(|_| "Task ownership unavailable")?
+            .tasks
+            .get_mut(task_id)
+            .map_or(observed_exit, |entry| {
+                entry.exit_code = entry.exit_code.or(observed_exit);
+                entry.exit_code
+            });
         runtime
             .release_task(task_id)
             .await
             .map_err(|error| error.to_string())?;
-    }
+        exit_code
+    } else {
+        None
+    };
     let root = roots
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .tasks
         .get_mut(task_id)
         .map(|resources| {
             if let Some(proxy) = resources.proxy.take() {
@@ -260,9 +327,10 @@ async fn cleanup_task(
         roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .tasks
             .remove(task_id);
     }
-    Ok(())
+    Ok(exit_code)
 }
 
 impl EcsOciRuntime {
@@ -270,7 +338,7 @@ impl EcsOciRuntime {
         registry: Weak<ServiceRegistry>,
         ecr: Arc<locallycloud_ecr::EcrHandler>,
         ec2: Arc<locallycloud_ec2::Ec2Handler>,
-        instances: Arc<dyn locallycloud_ec2::InstanceRuntime>,
+        instances: Arc<Ec2OciRuntime>,
     ) -> Self {
         Self {
             registry,
@@ -278,7 +346,7 @@ impl EcsOciRuntime {
             ec2,
             instances,
             runtime: Arc::new(Mutex::new(None)),
-            roots: Arc::new(Mutex::new(HashMap::new())),
+            roots: Arc::new(Mutex::new(TaskRoots::default())),
             endpoint: format!(
                 "https://aws.localhost:{}",
                 crate::ecs_guest::AWS_GATEWAY_PORT
@@ -292,7 +360,7 @@ impl EcsOciRuntime {
     }
     pub async fn shutdown(&self) {
         let ids = match self.roots.lock() {
-            Ok(roots) => roots.keys().cloned().collect::<Vec<_>>(),
+            Ok(mut roots) => roots.close(),
             Err(_) => return,
         };
         for id in ids {
@@ -331,6 +399,9 @@ impl EcsOciRuntime {
 
 #[async_trait::async_trait]
 impl TaskRuntime for EcsOciRuntime {
+    fn minimum_ec2_cpu_units(&self) -> u32 {
+        locallycloud_compute::youki::MIN_CPU_UNITS
+    }
     fn supports_execution_identity(&self) -> bool {
         true
     }
@@ -355,13 +426,9 @@ impl TaskRuntime for EcsOciRuntime {
         Ok(())
     }
     async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String> {
+        let subnet = task.subnets.first().ok_or("One subnet is required")?;
         self.ec2
-            .network_selection(
-                &task.account,
-                &task.region,
-                &task.subnets[0],
-                &task.security_groups,
-            )
+            .network_selection(&task.account, &task.region, subnet, &task.security_groups)
             .ok_or("Subnet or security group is unavailable")?;
         let (repo, reference) = parse_ecr_image(&task.image, &task.account, &task.region)?;
         if let Some(role_arn) = &task.execution_role_arn {
@@ -401,17 +468,13 @@ impl TaskRuntime for EcsOciRuntime {
         }
         let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
         let start_lock = lifecycle.clone().lock_owned().await;
-        self.roots.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            task_id.clone(),
-            TaskResources {
-                root: root.clone(),
-                network: None,
-                lifecycle,
-                proxy: None,
-                guest: None,
-                egress: None,
-            },
-        );
+        self.roots
+            .lock()
+            .map_err(|_| "Task ownership unavailable")?
+            .register(
+                task_id.clone(),
+                TaskResources::new(root.clone(), lifecycle.clone()),
+            )?;
         let mut startup = StartupCleanup {
             runtime: self.runtime.clone(),
             roots: self.roots.clone(),
@@ -444,10 +507,19 @@ impl TaskRuntime for EcsOciRuntime {
         }
         let mut env = image_defaults.1;
         env.extend(task.environment.clone());
+        let boot = match &task.ec2 {
+            Some(placement) => match self.instances.acquire_task_boot(
+                &task.account, &task.region, placement, subnet,
+            ).await {
+                Some(boot) => Some(boot),
+                None => return Err(startup.fail("EC2 container instance is disconnected or outside the task subnet's VPC and Availability Zone".into()).await),
+            },
+            None => None,
+        };
         let network = match self.ec2.reserve_task_network(
             &task.account,
             &task.region,
-            &task.subnets[0],
+            subnet,
             &task.security_groups,
             &task_id,
         ) {
@@ -571,21 +643,65 @@ impl TaskRuntime for EcsOciRuntime {
         self.roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .tasks
             .get_mut(&task_id)
             .expect("startup lifecycle owns tracked root")
             .network = Some(network);
-        if let Err(error) = runtime
-            .start_isolated_service_with_setup(
-                &task_id,
-                &spec,
-                task.port,
-                Duration::from_secs(5),
-                task.cpu,
-                setup,
-            )
-            .await
-        {
-            return Err(startup.fail(error.to_string()).await);
+        let launch = if boot.is_some() {
+            runtime
+                .start_isolated_command(&task_id, &spec, task.cpu, setup)
+                .await
+        } else {
+            runtime
+                .start_isolated_service_with_setup(
+                    &task_id,
+                    &spec,
+                    task.port,
+                    Duration::from_secs(5),
+                    task.cpu,
+                    setup,
+                )
+                .await
+        };
+        if let Err(error) = launch {
+            let reason = if boot.is_some() {
+                "Unable to start isolated EC2 task".into()
+            } else {
+                error.to_string()
+            };
+            return Err(startup.fail(reason).await);
+        }
+        if let Some(boot) = boot {
+            let host_lifetime = boot.watch();
+            if let Some(resources) = self
+                .roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tasks
+                .get_mut(&task_id)
+            {
+                resources.host_lifetime = Some(host_lifetime.clone());
+            }
+            if let Some(mut task_completed) = runtime.completion(&task_id).await {
+                let runtime = runtime.clone();
+                let task_id = task_id.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = async { let _ = task_completed.wait_for(|finished| *finished).await; } => {}
+                        _ = host_lifetime.wait_for_end() => {
+                            let _lifecycle = lifecycle.lock().await;
+                            match runtime.stop_task(&task_id).await {
+                                Ok(_) | Err(RuntimeError::TaskAlreadyCompleted { .. } | RuntimeError::TaskNotFound { .. }) => {}
+                                Err(_) => tracing::warn!(%task_id, cause_code = "ec2_boot_ended", "ECS task stop pending"),
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        if task.port == TaskLaunch::NO_APPLICATION_PORT {
+            startup.armed = false;
+            return Ok(info);
         }
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
@@ -603,6 +719,7 @@ impl TaskRuntime for EcsOciRuntime {
             .roots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tasks
             .get(&task_id)
             .is_some_and(|resources| {
                 resources
@@ -629,7 +746,7 @@ impl TaskRuntime for EcsOciRuntime {
             .roots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(resources) = roots.get_mut(&task_id) {
+        if let Some(resources) = roots.tasks.get_mut(&task_id) {
             resources.proxy = Some(proxy);
         } else {
             proxy.abort();
@@ -639,17 +756,38 @@ impl TaskRuntime for EcsOciRuntime {
         Ok(info)
     }
     async fn stop(&self, task_id: &str) -> Result<(), String> {
-        cleanup_task(&self.runtime, &self.roots, task_id).await
+        self.stop_status(task_id).await.map(|_| ())
     }
     async fn running(&self, task_id: &str) -> bool {
+        matches!(self.status(task_id).await, TaskRuntimeStatus::Running)
+    }
+    async fn status(&self, task_id: &str) -> TaskRuntimeStatus {
         let running = match self.runtime() {
             Ok(runtime) => matches!(runtime.task_state(task_id).await, Ok(TaskState::Running)),
             Err(_) => false,
         };
-        if !running {
-            let _ = self.stop(task_id).await;
+        let host_ended = self
+            .roots
+            .lock()
+            .ok()
+            .and_then(|roots| {
+                roots
+                    .tasks
+                    .get(task_id)
+                    .and_then(|task| task.host_lifetime.as_ref())
+                    .map(Ec2HostLifetime::ended)
+            })
+            .unwrap_or(false);
+        if running && !host_ended {
+            return TaskRuntimeStatus::Running;
         }
-        running
+        match self.stop_status(task_id).await {
+            Ok(exit_code) => TaskRuntimeStatus::Stopped { exit_code },
+            Err(_) => TaskRuntimeStatus::CleanupPending,
+        }
+    }
+    async fn stop_status(&self, task_id: &str) -> Result<Option<i32>, String> {
+        cleanup_task(&self.runtime, &self.roots, task_id).await
     }
 }
 
@@ -930,6 +1068,19 @@ fn extract_layer(root: &Path, layer: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[test]
+    fn shutdown_includes_admitted_tasks_and_rejects_late_startup() {
+        let task = |name: &str| {
+            TaskResources::new(PathBuf::from(name), Arc::new(tokio::sync::Mutex::new(())))
+        };
+        let mut roots = TaskRoots::default();
+        roots.register("admitted".into(), task("admitted")).unwrap();
+        assert_eq!(roots.close(), vec!["admitted"]);
+        assert!(roots.register("late".into(), task("late")).is_err());
+        assert!(!roots.tasks.contains_key("late"));
+    }
+
     #[test]
     fn resolver_overlay_replaces_shared_files_and_rejects_symlink_parent() {
         use std::os::unix::fs::symlink;
@@ -995,19 +1146,12 @@ mod cleanup_tests {
         let root = base.join("root");
         fs::create_dir(&root).unwrap();
         let runtime = Arc::new(Mutex::new(None));
-        let roots = Arc::new(Mutex::new(HashMap::new()));
+        let roots = Arc::new(Mutex::new(TaskRoots::default()));
         let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
         let worker_lock = lifecycle.clone().lock_owned().await;
-        roots.lock().unwrap().insert(
+        roots.lock().unwrap().tasks.insert(
             "building".into(),
-            TaskResources {
-                root: root.clone(),
-                network: None,
-                lifecycle,
-                proxy: None,
-                guest: None,
-                egress: None,
-            },
+            TaskResources::new(root.clone(), lifecycle),
         );
         let startup = StartupCleanup {
             runtime: runtime.clone(),
@@ -1033,7 +1177,7 @@ mod cleanup_tests {
         finish.send(()).unwrap();
         worker.await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while roots.lock().unwrap().contains_key("building") {
+            while roots.lock().unwrap().tasks.contains_key("building") {
                 tokio::task::yield_now().await;
             }
         })
@@ -1042,23 +1186,16 @@ mod cleanup_tests {
         assert!(!root.exists());
         let retry = base.join("retry");
         fs::write(&retry, b"a file makes directory cleanup fail").unwrap();
-        roots.lock().unwrap().insert(
+        roots.lock().unwrap().tasks.insert(
             "retry".into(),
-            TaskResources {
-                root: retry.clone(),
-                network: None,
-                lifecycle: Arc::new(tokio::sync::Mutex::new(())),
-                proxy: None,
-                guest: None,
-                egress: None,
-            },
+            TaskResources::new(retry.clone(), Arc::new(tokio::sync::Mutex::new(()))),
         );
         assert!(cleanup_task(&runtime, &roots, "retry").await.is_err());
-        assert!(roots.lock().unwrap().contains_key("retry"));
+        assert!(roots.lock().unwrap().tasks.contains_key("retry"));
         fs::remove_file(&retry).unwrap();
         fs::create_dir(&retry).unwrap();
         cleanup_task(&runtime, &roots, "retry").await.unwrap();
-        assert!(roots.lock().unwrap().is_empty());
+        assert!(roots.lock().unwrap().tasks.is_empty());
         fs::remove_dir_all(base).unwrap();
     }
 }
