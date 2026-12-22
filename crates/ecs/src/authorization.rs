@@ -8,6 +8,7 @@ impl EcsHandler {
         &self,
         request: &ServiceRequest,
         resolved_definition: Option<&str>,
+        uses_capacity_provider: bool,
     ) -> Result<(), EcsError> {
         let Some(evaluator) = self.registry.upgrade().and_then(|registry| {
             registry.authorization_evaluator(&locallycloud_core::registry::ServiceName::new("iam"))
@@ -45,9 +46,10 @@ impl EcsHandler {
                 valid_name(name)?;
                 vec![scope.cluster_arn(name)]
             }
-            "DeleteCluster" => {
+            "DeleteCluster" | "PutClusterCapacityProviders" => {
                 vec![scope.cluster_arn(&cluster_name(&scope, required(&input, "cluster")?)?)]
             }
+            "DescribeCapacityProviders" => vec![scope.fargate_provider_arn()],
             "DescribeClusters" => match input.get("clusters") {
                 Some(values) => strings(values, 100)?
                     .into_iter()
@@ -98,6 +100,21 @@ impl EcsHandler {
                 | "ListTasks"
         ) {
             context.insert("ecs:cluster".into(), vec![scope.cluster_arn(&cluster()?)]);
+        }
+        if uses_capacity_provider
+            || (operation == "PutClusterCapacityProviders"
+                && strings(&input["capacityProviders"], 100)?.contains(&FARGATE))
+            || (operation == "UpdateService"
+                && input["capacityProviderStrategy"]
+                    .as_array()
+                    .is_some_and(|items| {
+                        items.iter().any(|item| item["capacityProvider"] == FARGATE)
+                    }))
+        {
+            context.insert(
+                "ecs:capacity-provider".into(),
+                vec![scope.fargate_provider_arn()],
+            );
         }
         if let Some(definition) = resolved_definition {
             context.insert("ecs:task-definition".into(), vec![definition.into()]);

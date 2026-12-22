@@ -48,6 +48,12 @@ impl Scope {
             self.region, self.account
         )
     }
+    fn fargate_provider_arn(&self) -> String {
+        format!(
+            "arn:aws:ecs:{}:{}:capacity-provider/{FARGATE}",
+            self.region, self.account
+        )
+    }
     fn task_arn(&self, family: &str, revision: usize) -> String {
         format!(
             "arn:aws:ecs:{}:{}:task-definition/{family}:{revision}",
@@ -58,11 +64,79 @@ impl Scope {
 
 #[derive(Default)]
 struct State {
-    clusters: BTreeMap<(Scope, String), bool>,
+    clusters: BTreeMap<(Scope, String), ClusterRecord>,
     definitions: BTreeMap<(Scope, String), Vec<Value>>,
     tasks: BTreeMap<(Scope, String), TaskRecord>,
     task_tokens: BTreeMap<(Scope, String), (String, String)>,
     services: BTreeMap<(Scope, String, String), ServiceRecord>,
+}
+
+const FARGATE: &str = "FARGATE";
+const MAX_CAPACITY_PROVIDER_BASE: i64 = 100_000;
+const MAX_CAPACITY_PROVIDER_WEIGHT: i64 = 1_000;
+const MAX_CAPACITY_PROVIDER_FILTERS: usize = 100;
+const MAX_CAPACITY_PROVIDER_PAGE_SIZE: i64 = 10;
+
+#[derive(Clone, Deserialize, serde::Serialize)]
+struct ClusterRecord {
+    active: bool,
+    fargate_associated: bool,
+    default_strategy: Vec<CapacityProviderStrategyItem>,
+}
+
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CapacityProviderStrategyItem {
+    capacity_provider: String,
+    #[serde(default)]
+    base: i64,
+    #[serde(default)]
+    weight: i64,
+}
+
+fn validate_strategy(
+    strategy: &[CapacityProviderStrategyItem],
+    fargate_associated: bool,
+) -> Result<(), EcsError> {
+    match strategy {
+        [] => Ok(()),
+        [item]
+            if fargate_associated
+                && item.capacity_provider == FARGATE
+                && (0..=MAX_CAPACITY_PROVIDER_BASE).contains(&item.base)
+                && (1..=MAX_CAPACITY_PROVIDER_WEIGHT).contains(&item.weight) =>
+        {
+            Ok(())
+        }
+        _ => Err(EcsError::InvalidParameter(
+            format!("Use one associated FARGATE capacity provider with base 0..{MAX_CAPACITY_PROVIDER_BASE} and weight 1..{MAX_CAPACITY_PROVIDER_WEIGHT}"),
+        )),
+    }
+}
+
+fn select_strategy(
+    cluster: &ClusterRecord,
+    launch_type: Option<&str>,
+    strategy: Option<Vec<CapacityProviderStrategyItem>>,
+) -> Result<Vec<CapacityProviderStrategyItem>, EcsError> {
+    let requested = strategy.unwrap_or_default();
+    let effective = match (launch_type, requested.is_empty()) {
+        (Some(FARGATE), true) => return Ok(Vec::new()),
+        (Some(_), _) => {
+            return Err(EcsError::InvalidParameter(
+                "Use launchType FARGATE or a FARGATE capacity provider strategy".into(),
+            ))
+        }
+        (None, true) => cluster.default_strategy.clone(),
+        (None, false) => requested,
+    };
+    if effective.is_empty() {
+        return Err(EcsError::InvalidParameter(
+            "A FARGATE launch type or capacity provider strategy is required".into(),
+        ));
+    }
+    validate_strategy(&effective, cluster.fargate_associated)?;
+    Ok(effective)
 }
 
 #[derive(Clone)]
@@ -133,6 +207,8 @@ struct TaskRecord {
     drain_until: Option<std::time::Instant>,
     #[serde(default)]
     service_name: Option<String>,
+    #[serde(default)]
+    uses_capacity_provider: bool,
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -147,6 +223,8 @@ struct ServiceRecord {
     status: String,
     load_balancers: Vec<LoadBalancer>,
     health_grace_seconds: u32,
+    #[serde(default)]
+    capacity_provider_strategy: Vec<CapacityProviderStrategyItem>,
     #[serde(skip)]
     last_error: Option<String>,
 }
@@ -626,6 +704,12 @@ impl EcsHandler {
         match target {
             "CreateCluster" => self.create_cluster(decode(&request.body)?, &scope),
             "DescribeClusters" => self.describe_clusters(decode(&request.body)?, &scope),
+            "PutClusterCapacityProviders" => {
+                self.put_cluster_capacity_providers(decode(&request.body)?, &scope)
+            }
+            "DescribeCapacityProviders" => {
+                self.describe_capacity_providers(decode(&request.body)?, &scope)
+            }
             "ListClusters" => self.list_clusters(decode(&request.body)?, &scope),
             "DeleteCluster" => self.delete_cluster(decode(&request.body)?, &scope),
             "RegisterTaskDefinition" => {
@@ -653,7 +737,7 @@ impl EcsHandler {
     async fn process_async(&self, request: &ServiceRequest) -> Result<Value, EcsError> {
         let operation = self.operation(request)?;
         if !matches!(operation, "RunTask" | "CreateService") {
-            self.authorize_operator(request, None)?;
+            self.authorize_operator(request, None, false)?;
         }
         match operation {
             "RunTask" => {
@@ -661,8 +745,8 @@ impl EcsHandler {
                 let mut input: RunTask = decode(&request.body)?;
                 input.resolved_definition =
                     Some(self.authorize_definition(request, &input.task_definition)?);
-                self.authorize_operator(request, input.resolved_definition.as_deref())?;
-                self.run_task(input, &Scope::new(request)).await
+                self.run_task(input, &Scope::new(request), Some(request))
+                    .await
             }
             "DescribeTasks" => {
                 self.describe_tasks(decode(&request.body)?, &Scope::new(request))
@@ -674,11 +758,12 @@ impl EcsHandler {
                     .await
             }
             "CreateService" => {
+                let _guard = self.reconcile_lock.lock().await;
                 let mut input: CreateService = decode(&request.body)?;
                 input.task_definition =
                     self.authorize_definition(request, &input.task_definition)?;
-                self.authorize_operator(request, Some(&input.task_definition))?;
-                self.create_service(input, &Scope::new(request)).await
+                self.create_service(input, &Scope::new(request), Some(request))
+                    .await
             }
             "DescribeServices" => {
                 self.describe_services(decode(&request.body)?, &Scope::new(request))
@@ -706,9 +791,14 @@ impl EcsHandler {
             }
         }
     }
-    async fn run_task(&self, input: RunTask, scope: &Scope) -> Result<Value, EcsError> {
+    async fn run_task(
+        &self,
+        input: RunTask,
+        scope: &Scope,
+        request: Option<&ServiceRequest>,
+    ) -> Result<Value, EcsError> {
         let _launch_guard = self.launch_lock.lock().await;
-        if input.launch_type.as_deref() != Some("FARGATE") || input.count.unwrap_or(1) != 1 {
+        if input.count.unwrap_or(1) != 1 {
             return Err(EcsError::Client(
                 "Only one FARGATE task is supported".into(),
             ));
@@ -733,11 +823,15 @@ impl EcsHandler {
                 .as_deref()
                 .unwrap_or(&input.task_definition),
         )?;
+        let strategy_fingerprint = input
+            .capacity_provider_strategy
+            .as_ref()
+            .filter(|strategy| !strategy.is_empty())
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| EcsError::Internal)?;
         let (definition, container) = {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
-            if state.clusters.get(&(scope.clone(), cluster.clone())) != Some(&true) {
-                return Err(EcsError::ClusterNotFound(cluster));
-            }
             let definitions = state
                 .definitions
                 .get(&(scope.clone(), family))
@@ -778,7 +872,7 @@ impl EcsHandler {
             (definition.clone(), containers[0].clone())
         };
         let token_fingerprint = format!(
-            "{}|{}|{}|{}|{:?}",
+            "{}|{}|{}|{}|{:?}{}",
             cluster,
             input.task_definition,
             network.subnets.join(","),
@@ -787,20 +881,49 @@ impl EcsHandler {
                 .as_ref()
                 .map(|v| v.join(","))
                 .unwrap_or_default(),
-            input.launch_type
+            input.launch_type,
+            strategy_fingerprint.as_deref().unwrap_or_default(),
         );
-        if let Some(token) = input.client_token.as_deref() {
+        let (uses_capacity_provider, replay) = {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
-            if let Some((prior, arn)) = state.task_tokens.get(&(scope.clone(), token.to_owned())) {
-                if prior != &token_fingerprint {
-                    return Err(EcsError::Client(
-                        "Client token reused with different parameters".into(),
-                    ));
-                }
-                if let Some(record) = state.tasks.get(&(scope.clone(), arn.clone())) {
-                    return Ok(json!({"tasks":[task_value(arn, scope, record)],"failures":[]}));
-                }
+            let cluster_record = active_cluster(&state, scope, &cluster)?;
+            let previous = input
+                .client_token
+                .as_ref()
+                .and_then(|token| state.task_tokens.get(&(scope.clone(), token.clone())));
+            if previous.is_some_and(|(prior, _)| prior != &token_fingerprint) {
+                return Err(EcsError::Client(
+                    "Client token reused with different parameters".into(),
+                ));
             }
+            if let Some((arn, record)) = previous.and_then(|(_, arn)| {
+                state
+                    .tasks
+                    .get(&(scope.clone(), arn.clone()))
+                    .map(|record| (arn, record))
+            }) {
+                (
+                    record.uses_capacity_provider,
+                    Some(json!({"tasks":[task_value(arn, scope, record)],"failures":[]})),
+                )
+            } else {
+                let strategy = select_strategy(
+                    cluster_record,
+                    input.launch_type.as_deref(),
+                    input.capacity_provider_strategy,
+                )?;
+                (!strategy.is_empty(), None)
+            }
+        };
+        if let Some(request) = request {
+            self.authorize_operator(
+                request,
+                input.resolved_definition.as_deref(),
+                uses_capacity_provider,
+            )?;
+        }
+        if let Some(replay) = replay {
+            return Ok(replay);
         }
         let runtime = self
             .runtime
@@ -909,6 +1032,7 @@ impl EcsHandler {
             started_at: std::time::Instant::now(),
             drain_until: None,
             service_name: None,
+            uses_capacity_provider,
         };
         if let Some(token) = input.client_token.as_deref() {
             let mut interrupted = record.clone();
@@ -926,9 +1050,7 @@ impl EcsHandler {
         }
         {
             let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
-            if state.clusters.get(&(scope.clone(), cluster.clone())) != Some(&true) {
-                return Err(EcsError::ClusterNotFound(cluster));
-            }
+            active_cluster(&state, scope, &cluster)?;
             if let Some(token) = input.client_token.as_deref() {
                 if let Some((prior, prior_arn)) =
                     state.task_tokens.get(&(scope.clone(), token.to_owned()))
@@ -1161,10 +1283,14 @@ impl EcsHandler {
         }
         Ok(json!({"task":task_value(&arn, scope, &record)}))
     }
-    async fn create_service(&self, input: CreateService, scope: &Scope) -> Result<Value, EcsError> {
-        let _guard = self.reconcile_lock.lock().await;
+    async fn create_service(
+        &self,
+        input: CreateService,
+        scope: &Scope,
+        request: Option<&ServiceRequest>,
+    ) -> Result<Value, EcsError> {
         valid_name(&input.service_name)?;
-        if input.launch_type.as_deref() != Some("FARGATE") || input.desired_count > 2 {
+        if input.desired_count > 2 {
             return Err(EcsError::Client(
                 "Only FARGATE desiredCount 0..2 is supported".into(),
             ));
@@ -1181,8 +1307,13 @@ impl EcsHandler {
             return Err(EcsError::Client("One private subnet is required".into()));
         }
         let (family, revision) = task_identifier(scope, &input.task_definition)?;
-        let (image, pinned_definition, container_name, container_port, execution_role) = {
+        let (image, pinned_definition, container_name, container_port, execution_role, strategy) = {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            let strategy = select_strategy(
+                active_cluster(&state, scope, &cluster)?,
+                input.launch_type.as_deref(),
+                input.capacity_provider_strategy,
+            )?;
             let definitions = state
                 .definitions
                 .get(&(scope.clone(), family))
@@ -1232,8 +1363,12 @@ impl EcsHandler {
                     .as_u64()
                     .ok_or(EcsError::Internal)?,
                 definition["executionRoleArn"].as_str().map(str::to_owned),
+                strategy,
             )
         };
+        if let Some(request) = request {
+            self.authorize_operator(request, Some(&pinned_definition), !strategy.is_empty())?;
+        }
         let awsvpc = network
             .awsvpc_configuration
             .as_ref()
@@ -1316,9 +1451,7 @@ impl EcsHandler {
         let key = (scope.clone(), cluster.clone(), input.service_name.clone());
         {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
-            if state.clusters.get(&(scope.clone(), cluster.clone())) != Some(&true) {
-                return Err(EcsError::ClusterNotFound(cluster));
-            }
+            active_cluster(&state, scope, &cluster)?;
             if state.services.len() >= 64 {
                 return Err(EcsError::Client("Local service capacity reached".into()));
             }
@@ -1336,6 +1469,7 @@ impl EcsHandler {
             status: "PROVISIONING".into(),
             load_balancers,
             health_grace_seconds,
+            capacity_provider_strategy: strategy,
             last_error: None,
         };
         self.persist(
@@ -1454,10 +1588,12 @@ impl EcsHandler {
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
         let name = service_name(scope, &cluster, &input.service)?;
         let key = (scope.clone(), cluster, name);
-        let desired = input
-            .desired_count
-            .ok_or_else(|| EcsError::Client("desiredCount is required".into()))?;
-        if desired > 2 {
+        if input.desired_count.is_none() && input.capacity_provider_strategy.is_none() {
+            return Err(EcsError::Client(
+                "desiredCount or capacityProviderStrategy is required".into(),
+            ));
+        }
+        if input.desired_count.is_some_and(|desired| desired > 2) {
             return Err(EcsError::Client(
                 "Only desiredCount 0..2 is supported".into(),
             ));
@@ -1473,7 +1609,22 @@ impl EcsHandler {
         if service.status != "ACTIVE" {
             return Err(EcsError::Client("Service is draining".into()));
         }
-        service.desired = desired as usize;
+        if let Some(strategy) = input.capacity_provider_strategy {
+            if strategy.is_empty() != service.capacity_provider_strategy.is_empty() {
+                return Err(EcsError::UnsupportedParameter(
+                    "capacityProviderStrategy mode changes",
+                ));
+            }
+            let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            validate_strategy(
+                &strategy,
+                active_cluster(&state, scope, &key.1)?.fargate_associated,
+            )?;
+            service.capacity_provider_strategy = strategy;
+        }
+        if let Some(desired) = input.desired_count {
+            service.desired = desired as usize;
+        }
         self.persist(
             scope,
             "2service",
@@ -1748,7 +1899,13 @@ impl EcsHandler {
                     RunTask {
                         cluster: Some(cluster.clone()),
                         task_definition: service.definition.clone(),
-                        launch_type: Some("FARGATE".into()),
+                        launch_type: service
+                            .capacity_provider_strategy
+                            .is_empty()
+                            .then(|| FARGATE.into()),
+                        capacity_provider_strategy: Some(
+                            service.capacity_provider_strategy.clone(),
+                        ),
                         count: Some(1),
                         client_token: None,
                         resolved_definition: None,
@@ -1756,6 +1913,7 @@ impl EcsHandler {
                         network_configuration: Some(service.network.clone()),
                     },
                     scope,
+                    None,
                 )
                 .await?;
             let Some(arn) = result["tasks"]
@@ -1856,9 +2014,110 @@ impl EcsHandler {
         let name = input.cluster_name.unwrap_or_else(|| "default".into());
         valid_name(&name)?;
         let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
-        self.persist_sync(scope, "0cluster", &name, &json!(true))?;
-        state.clusters.insert((scope.clone(), name.clone()), true);
-        Ok(json!({"cluster": cluster_value(scope, &name, true)}))
+        let record = cluster_configuration(
+            input.capacity_providers.unwrap_or_default(),
+            input.default_capacity_provider_strategy.unwrap_or_default(),
+        )?;
+        let key = (scope.clone(), name.clone());
+        if let Some(existing) = state.clusters.get(&key).filter(|record| record.active) {
+            return Ok(json!({"cluster": cluster_value(&state, scope, &name, existing)}));
+        }
+        self.persist_sync(scope, "0cluster", &name, &json!(record))?;
+        let value = cluster_value(&state, scope, &name, &record);
+        state.clusters.insert(key, record);
+        Ok(json!({"cluster": value}))
+    }
+    fn put_cluster_capacity_providers(
+        &self,
+        input: PutClusterCapacityProviders,
+        scope: &Scope,
+    ) -> Result<Value, EcsError> {
+        let name = cluster_name(scope, &input.cluster)?;
+        let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+        let existing = active_cluster(&state, scope, &name)?;
+        let record = cluster_configuration(
+            input.capacity_providers,
+            input.default_capacity_provider_strategy,
+        )?;
+        if existing.fargate_associated && !record.fargate_associated {
+            let service_uses_provider =
+                state
+                    .services
+                    .iter()
+                    .any(|((service_scope, cluster, _), service)| {
+                        service_scope == scope
+                            && cluster == &name
+                            && !service.capacity_provider_strategy.is_empty()
+                    });
+            let task_uses_provider = state.tasks.iter().any(|((task_scope, _), task)| {
+                task_scope == scope
+                    && task.cluster == name
+                    && task.uses_capacity_provider
+                    && task.status != "STOPPED"
+            });
+            if service_uses_provider || task_uses_provider {
+                return Err(EcsError::ResourceInUse(
+                    "FARGATE is in use by a task or service in this cluster".into(),
+                ));
+            }
+        }
+        self.persist_sync(scope, "0cluster", &name, &json!(record))?;
+        let value = cluster_value(&state, scope, &name, &record);
+        state.clusters.insert((scope.clone(), name), record);
+        Ok(json!({"cluster": value}))
+    }
+    fn describe_capacity_providers(
+        &self,
+        input: DescribeCapacityProviders,
+        scope: &Scope,
+    ) -> Result<Value, EcsError> {
+        if input
+            .max_results
+            .is_some_and(|max| !(1..=MAX_CAPACITY_PROVIDER_PAGE_SIZE).contains(&max))
+            || input.next_token.is_some()
+        {
+            return Err(EcsError::InvalidParameter(
+                "Invalid capacity provider pagination parameters".into(),
+            ));
+        }
+        let include = input.include.unwrap_or_default();
+        if include.iter().any(|item| item != "TAGS") {
+            return Err(EcsError::InvalidParameter(
+                "Invalid capacity provider include field".into(),
+            ));
+        }
+        let providers = input.capacity_providers.unwrap_or_default();
+        if providers.len() > MAX_CAPACITY_PROVIDER_FILTERS {
+            return Err(EcsError::InvalidParameter(format!(
+                "capacityProviders can contain at most {MAX_CAPACITY_PROVIDER_FILTERS} entries"
+            )));
+        }
+        let associated = if let Some(cluster) = input.cluster {
+            let name = cluster_name(scope, &cluster)?;
+            let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            active_cluster(&state, scope, &name)?.fargate_associated
+        } else {
+            true
+        };
+        let arn = scope.fargate_provider_arn();
+        let available = associated
+            && (providers.is_empty() || providers.iter().any(|id| id == FARGATE || id == &arn));
+        let failures: Vec<_> = providers
+            .iter()
+            .filter(|id| !associated || (*id != FARGATE && *id != &arn))
+            .map(|id| json!({"arn": id, "reason":"MISSING"}))
+            .collect();
+        let capacity_providers = if available {
+            let mut provider =
+                json!({"capacityProviderArn":arn,"name":FARGATE,"status":"ACTIVE","type":FARGATE});
+            if !include.is_empty() {
+                provider["tags"] = json!([]);
+            }
+            vec![provider]
+        } else {
+            Vec::new()
+        };
+        Ok(json!({"capacityProviders": capacity_providers, "failures": failures}))
     }
     fn list_clusters(&self, input: ListClusters, scope: &Scope) -> Result<Value, EcsError> {
         let maximum = input.max_results.unwrap_or(100);
@@ -1885,7 +2144,7 @@ impl EcsHandler {
             .iter()
             .filter(|((entry_scope, name), active)| {
                 entry_scope == scope
-                    && **active
+                    && active.active
                     && cursor.as_ref().is_none_or(|cursor| name > cursor)
             })
             .map(|((_, name), _)| name);
@@ -1925,30 +2184,7 @@ impl EcsHandler {
         for identifier in requested {
             let name = cluster_name(scope, &identifier)?;
             match state.clusters.get(&(scope.clone(), name.clone())) {
-                Some(active) => {
-                    let mut value = cluster_value(scope, &name, *active);
-                    value["runningTasksCount"] = json!(state
-                        .tasks
-                        .iter()
-                        .filter(|((task_scope, _), task)| task_scope == scope
-                            && task.cluster == name
-                            && task.status == "RUNNING")
-                        .count());
-                    value["pendingTasksCount"] = json!(state
-                        .tasks
-                        .iter()
-                        .filter(|((task_scope, _), task)| task_scope == scope
-                            && task.cluster == name
-                            && task.status == "PENDING")
-                        .count());
-                    value["activeServicesCount"] = json!(state
-                        .services
-                        .keys()
-                        .filter(|(service_scope, service_cluster, _)| service_scope == scope
-                            && service_cluster == &name)
-                        .count());
-                    clusters.push(value);
-                }
+                Some(record) => clusters.push(cluster_value(&state, scope, &name, record)),
                 None => failures.push(json!({"arn": identifier, "reason": "MISSING"})),
             }
         }
@@ -1957,13 +2193,7 @@ impl EcsHandler {
     fn delete_cluster(&self, input: ClusterId, scope: &Scope) -> Result<Value, EcsError> {
         let name = cluster_name(scope, &input.cluster)?;
         let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
-        let active = state
-            .clusters
-            .get(&(scope.clone(), name.clone()))
-            .ok_or_else(|| EcsError::ClusterNotFound(name.clone()))?;
-        if !*active {
-            return Err(EcsError::ClusterNotFound(name));
-        }
+        let mut record = active_cluster(&state, scope, &name)?.clone();
         if state
             .services
             .iter()
@@ -1978,12 +2208,11 @@ impl EcsHandler {
         }) {
             return Err(EcsError::Client("Cluster contains running tasks".into()));
         }
-        self.persist_sync(scope, "0cluster", &name, &json!(false))?;
-        *state
-            .clusters
-            .get_mut(&(scope.clone(), name.clone()))
-            .expect("cluster checked") = false;
-        Ok(json!({"cluster": cluster_value(scope, &name, false)}))
+        record.active = false;
+        self.persist_sync(scope, "0cluster", &name, &json!(record))?;
+        let value = cluster_value(&state, scope, &name, &record);
+        state.clusters.insert((scope.clone(), name), record);
+        Ok(json!({"cluster": value}))
     }
     fn register_task_definition(
         &self,
@@ -2205,6 +2434,9 @@ fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
         "launchType":"FARGATE","platformVersion":"1.4.0",
         "containers":[{"name":record.container,"lastStatus":record.status}],
         "attachments":attachments,"attributes":[]});
+    if record.uses_capacity_provider {
+        value["capacityProviderName"] = json!(FARGATE);
+    }
     if let Some(reason) = &record.stopped_reason {
         value["stoppedReason"] = json!(reason);
     }
@@ -2239,19 +2471,79 @@ fn service_name(scope: &Scope, cluster: &str, id: &str) -> Result<String, EcsErr
     Ok(name.to_owned())
 }
 fn service_value(scope: &Scope, service: &ServiceRecord) -> Value {
-    json!({"serviceArn":format!("arn:aws:ecs:{}:{}:service/{}/{}",scope.region,scope.account,service.cluster,service.name),
+    let mut value = json!({"serviceArn":format!("arn:aws:ecs:{}:{}:service/{}/{}",scope.region,scope.account,service.cluster,service.name),
         "serviceName":service.name,"clusterArn":scope.cluster_arn(&service.cluster),"status":service.status,
         "desiredCount":service.desired,"runningCount":service.tasks.len(),"pendingCount":0,
         "taskDefinition":service.definition,"launchType":"FARGATE","platformVersion":"1.4.0",
-        "loadBalancers":service.load_balancers,"healthCheckGracePeriodSeconds":service.health_grace_seconds,"deployments":[],"events":service.last_error.as_ref().map(|message| vec![json!({"id":"locallycloud-reconcile","message":message})]).unwrap_or_default(),"enableExecuteCommand":false})
+        "loadBalancers":service.load_balancers,"healthCheckGracePeriodSeconds":service.health_grace_seconds,"deployments":[],"events":service.last_error.as_ref().map(|message| vec![json!({"id":"locallycloud-reconcile","message":message})]).unwrap_or_default(),"enableExecuteCommand":false});
+    if !service.capacity_provider_strategy.is_empty() {
+        value["capacityProviderStrategy"] = json!(service.capacity_provider_strategy);
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("launchType");
+        }
+    }
+    value
 }
 
-fn cluster_value(scope: &Scope, name: &str, active: bool) -> Value {
+fn active_cluster<'a>(
+    state: &'a State,
+    scope: &Scope,
+    name: &str,
+) -> Result<&'a ClusterRecord, EcsError> {
+    state
+        .clusters
+        .get(&(scope.clone(), name.to_owned()))
+        .filter(|record| record.active)
+        .ok_or_else(|| EcsError::ClusterNotFound(name.into()))
+}
+
+fn cluster_configuration(
+    providers: Vec<String>,
+    default_strategy: Vec<CapacityProviderStrategyItem>,
+) -> Result<ClusterRecord, EcsError> {
+    let fargate_associated = match providers.as_slice() {
+        [] => false,
+        [provider] if provider == FARGATE => true,
+        _ => {
+            return Err(EcsError::InvalidParameter(
+                "Only the FARGATE capacity provider is supported".into(),
+            ))
+        }
+    };
+    validate_strategy(&default_strategy, fargate_associated)?;
+    Ok(ClusterRecord {
+        active: true,
+        fargate_associated,
+        default_strategy,
+    })
+}
+
+fn cluster_value(state: &State, scope: &Scope, name: &str, record: &ClusterRecord) -> Value {
+    let tasks = || {
+        state
+            .tasks
+            .iter()
+            .filter(|((task_scope, _), task)| task_scope == scope && task.cluster == name)
+    };
+    let active_services = state
+        .services
+        .keys()
+        .filter(|(service_scope, service_cluster, _)| {
+            service_scope == scope && service_cluster == name
+        })
+        .count();
+    let providers = if record.fargate_associated {
+        &[FARGATE][..]
+    } else {
+        &[]
+    };
     json!({"clusterArn": scope.cluster_arn(name), "clusterName": name,
-        "status": if active {"ACTIVE"} else {"INACTIVE"},
-        "registeredContainerInstancesCount": 0, "runningTasksCount": 0,
-        "pendingTasksCount": 0, "activeServicesCount": 0,
-        "statistics": [], "tags": [], "settings": [], "capacityProviders": [], "defaultCapacityProviderStrategy": []})
+        "status": if record.active {"ACTIVE"} else {"INACTIVE"},
+        "registeredContainerInstancesCount": 0,
+        "runningTasksCount": tasks().filter(|(_, task)| task.status == "RUNNING").count(),
+        "pendingTasksCount": tasks().filter(|(_, task)| task.status == "PENDING").count(),
+        "activeServicesCount": active_services,
+        "statistics": [], "tags": [], "settings": [], "capacityProviders": providers, "defaultCapacityProviderStrategy": record.default_strategy})
 }
 fn cluster_name(scope: &Scope, id: &str) -> Result<String, EcsError> {
     let name = id
@@ -2372,6 +2664,24 @@ fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, EcsError> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateCluster {
     cluster_name: Option<String>,
+    capacity_providers: Option<Vec<String>>,
+    default_capacity_provider_strategy: Option<Vec<CapacityProviderStrategyItem>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PutClusterCapacityProviders {
+    cluster: String,
+    capacity_providers: Vec<String>,
+    default_capacity_provider_strategy: Vec<CapacityProviderStrategyItem>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DescribeCapacityProviders {
+    cluster: Option<String>,
+    capacity_providers: Option<Vec<String>>,
+    include: Option<Vec<String>>,
+    max_results: Option<i64>,
+    next_token: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2457,6 +2767,7 @@ struct RunTask {
     cluster: Option<String>,
     task_definition: String,
     launch_type: Option<String>,
+    capacity_provider_strategy: Option<Vec<CapacityProviderStrategyItem>>,
     count: Option<u32>,
     client_token: Option<String>,
     network_configuration: Option<NetworkConfiguration>,
@@ -2499,6 +2810,7 @@ struct CreateService {
     service_name: String,
     task_definition: String,
     launch_type: Option<String>,
+    capacity_provider_strategy: Option<Vec<CapacityProviderStrategyItem>>,
     desired_count: u32,
     network_configuration: Option<NetworkConfiguration>,
     load_balancers: Option<Vec<LoadBalancer>>,
@@ -2523,6 +2835,7 @@ struct UpdateService {
     cluster: Option<String>,
     service: String,
     desired_count: Option<u32>,
+    capacity_provider_strategy: Option<Vec<CapacityProviderStrategyItem>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2574,6 +2887,8 @@ enum EcsError {
     Client(String),
     InvalidParameter(String),
     ClusterNotFound(String),
+    ResourceInUse(String),
+    UnsupportedParameter(&'static str),
     UnknownOperation,
     Internal,
 }
@@ -2613,6 +2928,14 @@ impl From<EcsError> for AwsError {
                 format!("Cluster {name} was not found"),
                 400,
             ),
+            EcsError::ResourceInUse(message) => {
+                AwsError::new("ResourceInUseException", message, 400)
+            }
+            EcsError::UnsupportedParameter(parameter) => AwsError::new(
+                "UnsupportedOperation",
+                format!("{parameter} is not supported"),
+                400,
+            ),
             EcsError::UnknownOperation => AwsError::new(
                 "UnknownOperationException",
                 "ECS operation is not supported",
@@ -2629,7 +2952,7 @@ impl NativeHandler for EcsHandler {
         let mut regions: Vec<_> = s
             .clusters
             .iter()
-            .filter(|((k, _), active)| k.account == account && **active)
+            .filter(|((k, _), active)| k.account == account && active.active)
             .map(|((k, _), _)| k.region.clone())
             .collect();
         regions.extend(

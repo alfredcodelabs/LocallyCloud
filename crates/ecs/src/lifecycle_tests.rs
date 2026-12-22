@@ -151,7 +151,7 @@ async fn failed_registration_rolls_back_even_after_remote_commit() {
     let (handler, runtime, query) = fixture();
     query.fail_register.store(true, Ordering::SeqCst);
     assert!(handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .is_err());
     assert!(runtime.live.lock().unwrap().is_empty());
@@ -159,7 +159,7 @@ async fn failed_registration_rolls_back_even_after_remote_commit() {
     query.fail_register.store(false, Ordering::SeqCst);
     assert!(handler.state.lock().unwrap().services.is_empty());
     handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .unwrap();
     assert_eq!(runtime.live.lock().unwrap().len(), 1);
@@ -179,7 +179,7 @@ async fn invalid_association_never_launches_or_registers() {
     let mut body = input();
     body["loadBalancers"][0]["containerPort"] = 80.into();
     assert!(handler
-        .create_service(serde_json::from_value(body).unwrap(), &scope())
+        .create_service(serde_json::from_value(body).unwrap(), &scope(), None)
         .await
         .is_err());
     assert!(runtime.live.lock().unwrap().is_empty());
@@ -190,7 +190,7 @@ async fn invalid_association_never_launches_or_registers() {
 async fn lazy_worker_replaces_crashed_task_without_reads_and_stops_on_drop() {
     let (handler, runtime, query) = fixture();
     handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .unwrap();
     let original = runtime.live.lock().unwrap().iter().next().unwrap().clone();
@@ -217,7 +217,7 @@ async fn lazy_worker_replaces_crashed_task_without_reads_and_stops_on_drop() {
 async fn failed_deregistration_preserves_task_and_service_for_retry() {
     let (handler, runtime, query) = fixture();
     handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .unwrap();
     query.fail_remove.store(true, Ordering::SeqCst);
@@ -237,7 +237,7 @@ async fn unhealthy_target_is_replaced_and_grace_prevents_startup_churn() {
     let mut body = input();
     body["healthCheckGracePeriodSeconds"] = 300.into();
     handler
-        .create_service(serde_json::from_value(body).unwrap(), &scope())
+        .create_service(serde_json::from_value(body).unwrap(), &scope(), None)
         .await
         .unwrap();
     let original = runtime.live.lock().unwrap().iter().next().unwrap().clone();
@@ -300,8 +300,10 @@ async fn persistent_fixture() -> (
     );
     {
         let state = handler.state.lock().unwrap();
-        for ((scope, name), active) in &state.clusters {
-            store.save(scope, "0cluster", name, &json!(active)).unwrap();
+        for ((scope, name), cluster) in &state.clusters {
+            store
+                .save(scope, "0cluster", name, &json!(cluster.active))
+                .unwrap();
         }
         for ((scope, family), definitions) in &state.definitions {
             for definition in definitions {
@@ -323,11 +325,11 @@ async fn persistent_fixture() -> (
 async fn persistent_service_restores_configuration_without_live_process_evidence() {
     let (handler, runtime, _, _directory, database) = persistent_fixture().await;
     handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .unwrap();
     let token_input: RunTask = serde_json::from_value(json!({"cluster":"web","taskDefinition":"web","launchType":"FARGATE","clientToken":"once","networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}})).unwrap();
-    handler.run_task(token_input, &scope()).await.unwrap();
+    handler.run_task(token_input, &scope(), None).await.unwrap();
     let database_read = database.clone();
     let state = tokio::task::spawn_blocking(move || {
         Persistence::new(
@@ -385,7 +387,7 @@ async fn failed_state_write_never_publishes_or_launches_service() {
     let (handler, runtime, query, _directory, database) = persistent_fixture().await;
     database.connection().unwrap().execute_batch("CREATE TRIGGER reject_ecs_service BEFORE INSERT ON ecs_control WHEN NEW.kind='2service' BEGIN SELECT RAISE(FAIL,'injected state failure'); END;").unwrap();
     assert!(handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .is_err());
     assert!(handler.state.lock().unwrap().services.is_empty());
@@ -397,7 +399,7 @@ async fn failed_state_write_never_publishes_or_launches_service() {
 async fn service_delete_drains_without_blocking_or_losing_cleanup_ownership() {
     let (handler, runtime, query) = fixture();
     handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .unwrap();
     query.drain_seconds.store(1, Ordering::SeqCst);
@@ -431,7 +433,7 @@ async fn provisioning_intent_never_relaunches_after_publish_and_cleanup_state_fa
     let (mut handler, runtime, query, _directory, database) = persistent_fixture().await;
     database.connection().unwrap().execute_batch("CREATE TRIGGER reject_ecs_publish BEFORE UPDATE ON ecs_control WHEN NEW.kind='2service' BEGIN SELECT RAISE(FAIL,'injected publish failure'); END; CREATE TRIGGER reject_ecs_cleanup BEFORE DELETE ON ecs_control WHEN OLD.kind='2service' BEGIN SELECT RAISE(FAIL,'injected cleanup failure'); END;").unwrap();
     assert!(handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .is_err());
     assert!(runtime.live.lock().unwrap().is_empty());
@@ -592,14 +594,14 @@ async fn strict_service_role_revocation_preserves_cleanup_and_never_uses_task_ro
         );
     policy.deny_register.store(true, Ordering::SeqCst);
     assert!(handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .is_err());
     assert!(runtime.live.lock().unwrap().is_empty());
     assert!(!*query.registered.lock().unwrap());
     policy.deny_register.store(false, Ordering::SeqCst);
     handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .unwrap();
     policy.deny_deregister.store(true, Ordering::SeqCst);
@@ -726,7 +728,7 @@ async fn roles_and_logs_require_runtime_capabilities_passrole_and_scoped_metadat
 async fn deregistered_revision_keeps_existing_service_scaling_but_rejects_new_admission() {
     let (handler, runtime, _) = fixture();
     handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .unwrap();
     let result = handler
@@ -760,7 +762,7 @@ async fn deregistered_revision_keeps_existing_service_scaling_but_rejects_new_ad
     new_service["serviceName"] = "other".into();
     new_service["taskDefinition"] = "web:1".into();
     assert!(handler
-        .create_service(serde_json::from_value(new_service).unwrap(), &scope())
+        .create_service(serde_json::from_value(new_service).unwrap(), &scope(), None)
         .await
         .is_err());
     handler
@@ -812,14 +814,14 @@ async fn ecr_execution_permissions_are_checked_before_launch_and_revocation_is_e
         serde_json::from_value(json!({"cluster":"web","taskDefinition":"web","launchType":"FARGATE","networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}})).unwrap()
     };
     policy.deny_image.store(true, Ordering::SeqCst);
-    assert!(handler.run_task(run(), &scope()).await.is_err());
+    assert!(handler.run_task(run(), &scope(), None).await.is_err());
     assert!(runtime.launches.lock().unwrap().is_empty());
     assert!(handler.state.lock().unwrap().tasks.is_empty());
     policy.deny_image.store(false, Ordering::SeqCst);
-    handler.run_task(run(), &scope()).await.unwrap();
+    handler.run_task(run(), &scope(), None).await.unwrap();
     assert_eq!(runtime.launches.lock().unwrap().len(), 1);
     policy.deny_image.store(true, Ordering::SeqCst);
-    assert!(handler.run_task(run(), &scope()).await.is_err());
+    assert!(handler.run_task(run(), &scope(), None).await.is_err());
     assert_eq!(runtime.launches.lock().unwrap().len(), 1);
     handler
         .state
@@ -830,7 +832,7 @@ async fn ecr_execution_permissions_are_checked_before_launch_and_revocation_is_e
         .next()
         .unwrap()[0]["executionRoleArn"] = Value::Null;
     policy.deny_image.store(false, Ordering::SeqCst);
-    assert!(handler.run_task(run(), &scope()).await.is_err());
+    assert!(handler.run_task(run(), &scope(), None).await.is_err());
     let calls = policy.calls.lock().unwrap();
     for action in [
         "ecr:GetAuthorizationToken",
@@ -916,7 +918,7 @@ async fn public_operator_authorization_blocks_control_mutation_and_forged_guest_
 async fn stopped_task_listing_preserves_failed_service_ownership_and_diagnostics() {
     let (handler, runtime, _) = fixture();
     let run: RunTask = serde_json::from_value(json!({"cluster":"web","taskDefinition":"web","launchType":"FARGATE","networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}})).unwrap();
-    let standalone = handler.run_task(run, &scope()).await.unwrap()["tasks"][0]["taskArn"]
+    let standalone = handler.run_task(run, &scope(), None).await.unwrap()["tasks"][0]["taskArn"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -929,7 +931,7 @@ async fn stopped_task_listing_preserves_failed_service_ownership_and_diagnostics
         .unwrap();
     runtime.fail_start.store(true, Ordering::SeqCst);
     let error = handler
-        .create_service(serde_json::from_value(input()).unwrap(), &scope())
+        .create_service(serde_json::from_value(input()).unwrap(), &scope(), None)
         .await
         .unwrap_err();
     assert!(
@@ -991,7 +993,7 @@ async fn stopped_task_listing_preserves_failed_service_ownership_and_diagnostics
 async fn desired_task_status_defaults_and_invalid_values_use_aws_errors() {
     let (handler, _, _) = fixture();
     let run: RunTask = serde_json::from_value(json!({"cluster":"web","taskDefinition":"web","launchType":"FARGATE","networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}})).unwrap();
-    handler.run_task(run, &scope()).await.unwrap();
+    handler.run_task(run, &scope(), None).await.unwrap();
     let running = handler
         .process_async(&wire_request("ListTasks", json!({"cluster":"web"})))
         .await
@@ -1026,4 +1028,70 @@ async fn desired_task_status_defaults_and_invalid_values_use_aws_errors() {
         ))
         .await;
     assert!(matches!(numeric, Err(EcsError::Serialization(_))));
+}
+
+#[tokio::test]
+async fn fargate_cluster_defaults_survive_restore_and_retries_keep_their_placement() {
+    // Contract: https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_PutClusterCapacityProviders.html
+    let (handler, runtime, _, _directory, _) = persistent_fixture().await;
+    let restored = handler.persistence.as_ref().unwrap().restore().unwrap();
+    let legacy = restored.clusters.get(&(scope(), "web".into())).unwrap();
+    assert!(legacy.active);
+    assert!(!legacy.fargate_associated);
+
+    let strategy = json!([{"capacityProvider":"FARGATE","base":0,"weight":1}]);
+    let associate = |providers: Value, strategy: Value| {
+        wire_request(
+            "PutClusterCapacityProviders",
+            json!({"cluster":"web","capacityProviders":providers,"defaultCapacityProviderStrategy":strategy}),
+        )
+    };
+    let association = handler
+        .process_async(&associate(json!(["FARGATE"]), strategy.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        association["cluster"]["defaultCapacityProviderStrategy"],
+        strategy
+    );
+    let restored = handler.persistence.as_ref().unwrap().restore().unwrap();
+    assert!(
+        restored
+            .clusters
+            .get(&(scope(), "web".into()))
+            .unwrap()
+            .fargate_associated
+    );
+
+    let run = json!({
+        "cluster":"web","taskDefinition":"web","clientToken":"placement-test",
+        "networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}
+    });
+    let mut conflicting = run.clone();
+    conflicting["launchType"] = json!("FARGATE");
+    conflicting["capacityProviderStrategy"] = strategy;
+    assert!(matches!(
+        handler
+            .process_async(&wire_request("RunTask", conflicting))
+            .await,
+        Err(EcsError::InvalidParameter(_))
+    ));
+    assert!(runtime.launches.lock().unwrap().is_empty());
+
+    let request = wire_request("RunTask", run);
+    let placed = handler.process_async(&request).await.unwrap();
+    assert_eq!(placed["tasks"][0]["capacityProviderName"], "FARGATE");
+    assert!(matches!(
+        handler
+            .process_async(&associate(json!([]), json!([])))
+            .await,
+        Err(EcsError::ResourceInUse(_))
+    ));
+    handler
+        .process_async(&associate(json!(["FARGATE"]), json!([])))
+        .await
+        .unwrap();
+    let replay = handler.process_async(&request).await.unwrap();
+    assert_eq!(placed, replay);
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1);
 }

@@ -3,6 +3,13 @@ use super::*;
 use locallycloud_state::{StateCipher, StateDb};
 use rusqlite::params;
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredCluster {
+    Current(ClusterRecord),
+    Legacy(bool),
+}
+
 pub(super) type PersistError = Box<dyn std::error::Error + Send + Sync>;
 pub(super) struct Persistence {
     database: Arc<StateDb>,
@@ -64,9 +71,15 @@ impl Persistence {
                 "0cluster" => {
                     valid_name(&name)
                         .map_err(|_| std::io::Error::other("invalid ECS cluster state"))?;
-                    state
-                        .clusters
-                        .insert((scope, name), serde_json::from_slice(&clear)?);
+                    let record = match serde_json::from_slice(&clear)? {
+                        StoredCluster::Current(record) => record,
+                        StoredCluster::Legacy(active) => ClusterRecord {
+                            active,
+                            fargate_associated: false,
+                            default_strategy: Vec::new(),
+                        },
+                    };
+                    state.clusters.insert((scope, name), record);
                 }
                 "1definition" => {
                     let value: Value = serde_json::from_slice(&clear)?;

@@ -22,7 +22,11 @@ pub(crate) fn validate_ecs_alb_property_names(
 ) -> Result<(), CfnError> {
     super::ecs_sg::validate_sg_rule_names(id, kind, props)?;
     let allowed: &[&str] = match kind {
-        CLUSTER => &["ClusterName"],
+        CLUSTER => &[
+            "ClusterName",
+            "CapacityProviders",
+            "DefaultCapacityProviderStrategy",
+        ],
         DEFINITION => &[
             "Family",
             "ContainerDefinitions",
@@ -38,6 +42,7 @@ pub(crate) fn validate_ecs_alb_property_names(
             "Cluster",
             "TaskDefinition",
             "LaunchType",
+            "CapacityProviderStrategy",
             "DesiredCount",
             "NetworkConfiguration",
             "LoadBalancers",
@@ -114,7 +119,15 @@ pub(crate) fn validate_ecs_alb_property_names(
                 }
             }
         }
+        CLUSTER => list(
+            &props["DefaultCapacityProviderStrategy"],
+            &["CapacityProvider", "Base", "Weight"],
+        )?,
         SERVICE => {
+            list(
+                &props["CapacityProviderStrategy"],
+                &["CapacityProvider", "Base", "Weight"],
+            )?;
             if let Some(network) = props.get("NetworkConfiguration") {
                 ensure_known_properties(id, kind, network, &["AwsvpcConfiguration"])?;
                 ensure_known_properties(
@@ -179,6 +192,18 @@ fn array_map(
 fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
     validate_ecs_alb_property_names(id, kind, props)?;
     let mut body = match kind {
+        CLUSTER => object(
+            id,
+            props,
+            &[
+                ("ClusterName", "clusterName"),
+                ("CapacityProviders", "capacityProviders"),
+                (
+                    "DefaultCapacityProviderStrategy",
+                    "defaultCapacityProviderStrategy",
+                ),
+            ],
+        )?,
         DEFINITION => object(
             id,
             props,
@@ -201,6 +226,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ("Cluster", "cluster"),
                 ("TaskDefinition", "taskDefinition"),
                 ("LaunchType", "launchType"),
+                ("CapacityProviderStrategy", "capacityProviderStrategy"),
                 ("DesiredCount", "desiredCount"),
                 ("NetworkConfiguration", "networkConfiguration"),
                 ("LoadBalancers", "loadBalancers"),
@@ -212,6 +238,28 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
         )?,
         _ => return Err(CfnError::Internal),
     };
+    let strategy_property = match kind {
+        CLUSTER => Some((
+            "DefaultCapacityProviderStrategy",
+            "defaultCapacityProviderStrategy",
+        )),
+        SERVICE => Some(("CapacityProviderStrategy", "capacityProviderStrategy")),
+        _ => None,
+    };
+    if let Some((property, field)) = strategy_property {
+        if let Some(strategy) = props.get(property) {
+            let mapping = &[
+                ("CapacityProvider", "capacityProvider"),
+                ("Base", "base"),
+                ("Weight", "weight"),
+            ];
+            body[field] = if strategy.as_array().is_some_and(Vec::is_empty) {
+                json!([])
+            } else {
+                array_map(id, strategy, mapping, 1)?
+            };
+        }
+    }
     if kind == DEFINITION {
         required_property(props, "Cpu", id)?;
         required_property(props, "Memory", id)?;
@@ -269,7 +317,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
             }
         }
         body["containerDefinitions"] = containers;
-    } else {
+    } else if kind == SERVICE {
         required_property(props, "Cluster", id)?;
         required_property(props, "TaskDefinition", id)?;
         let desired = match props.get("DesiredCount") {
@@ -279,7 +327,10 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 .filter(|count| *count <= 2)
                 .ok_or_else(|| CfnError::Validation(format!("{id} requires desired count 0..2")))?,
         };
-        if props["LaunchType"] != "FARGATE" {
+        if props
+            .get("LaunchType")
+            .is_some_and(|launch| launch != "FARGATE")
+        {
             return Err(CfnError::Validation(format!("{id} requires FARGATE")));
         }
         body["desiredCount"] = desired.into();
@@ -655,9 +706,9 @@ impl Provisioner {
                         "ECS cluster {name} already exists"
                     )));
                 }
-                let value = self
-                    .ecs_call("CreateCluster", json!({"clusterName":name}), id)
-                    .await?;
+                let mut body = ecs_body(id, kind, props)?;
+                body["clusterName"] = json!(name);
+                let value = self.ecs_call("CreateCluster", body, id).await?;
                 let arn = required_response_string(&value["cluster"], "clusterArn", id)?;
                 Ok(ResolvedResource {
                     ref_value: name,
