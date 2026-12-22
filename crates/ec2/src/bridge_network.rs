@@ -198,6 +198,7 @@ mod tests {
                     private_ip: HOST_IP,
                     security_group_ids: vec![GROUP.into()],
                     guest_port: 8080,
+                    user_data: None,
                 },
                 eni_id: ENI.into(),
                 state: InstanceState::Running,

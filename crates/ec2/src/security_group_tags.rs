@@ -202,6 +202,7 @@ impl Input {
             "SubnetId",
             INSTANCE_PLACEMENT_ZONE,
             "ClientToken",
+            instance_user_data::PARAMETER,
             instance_profile::PROFILE_ARN,
             instance_profile::PROFILE_NAME,
         ];

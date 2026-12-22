@@ -509,6 +509,7 @@ mod tests {
             private_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
             security_group_ids: Vec::new(),
             guest_port: 8080,
+            user_data: None,
         };
         let identity = || InstanceLaunchIdentity {
             account_id: "111122223333",

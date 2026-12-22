@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
@@ -38,6 +39,7 @@ const METADATA_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 const METADATA_PORT: u16 = 80;
 const TOKEN_TTL_HEADER: &str = "x-aws-ec2-metadata-token-ttl-seconds";
 const TOKEN_HEADER: &str = "x-aws-ec2-metadata-token";
+const USER_DATA_PATH: &str = "/latest/user-data";
 const MAX_TOKEN_TTL_SECS: u64 = 21_600;
 const MAX_ACTIVE_SESSIONS: usize = 64;
 const MAX_METADATA_CONNECTIONS: usize = 8;
@@ -121,6 +123,7 @@ impl ProfileMetadata {
 
 struct Metadata {
     document: String,
+    user_data: Option<Bytes>,
     sessions: Mutex<HashMap<Uuid, Instant>>,
     profile: Option<Arc<ProfileMetadata>>,
 }
@@ -129,6 +132,7 @@ impl Metadata {
     fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/latest/api/token", put(issue_token))
+            .route(USER_DATA_PATH, get(user_data))
             .route("/latest/dynamic/instance-identity/document", get(document))
             .route("/latest/dynamic/instance-identity/document/", get(document))
             .route(
@@ -218,6 +222,20 @@ async fn document(
     Ok(metadata.document.clone().into_response())
 }
 
+async fn user_data(
+    State(metadata): State<Arc<Metadata>>,
+    version: Version,
+    headers: HeaderMap,
+    method: Method,
+) -> Result<Response, StatusCode> {
+    if method != Method::GET {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    validate_token(&metadata, version, &headers)?;
+    let data = metadata.user_data.clone().ok_or(StatusCode::NOT_FOUND)?;
+    Ok(private_metadata_response(data))
+}
+
 fn profile_from_request<'a>(
     metadata: &'a Metadata,
     version: Version,
@@ -232,7 +250,7 @@ fn profile_from_request<'a>(
     metadata.profile.as_ref().ok_or(StatusCode::NOT_FOUND)
 }
 
-fn iam_metadata_response(value: String) -> Response {
+fn private_metadata_response(value: impl IntoResponse) -> Response {
     let mut response = value.into_response();
     response
         .headers_mut()
@@ -248,7 +266,7 @@ async fn signature(
     uri: Uri,
 ) -> Result<Response, StatusCode> {
     let profile = profile_from_request(&metadata, version, &headers, method, &uri)?;
-    Ok(iam_metadata_response(
+    Ok(private_metadata_response(
         STANDARD.encode(
             profile
                 .document_mac(&metadata.document)
@@ -267,7 +285,7 @@ async fn profile_info(
 ) -> Result<Response, StatusCode> {
     let profile = profile_from_request(&metadata, version, &headers, method, &uri)?;
     profile.verify_binding(profile.evaluator()?.as_ref())?;
-    Ok(iam_metadata_response(
+    Ok(private_metadata_response(
         serde_json::json!({
             "Code": "Success",
             "LastUpdated": profile.attached_at,
@@ -287,7 +305,7 @@ async fn role_name(
 ) -> Result<Response, StatusCode> {
     let profile = profile_from_request(&metadata, version, &headers, method, &uri)?;
     profile.verify_binding(profile.evaluator()?.as_ref())?;
-    Ok(iam_metadata_response(profile.binding.role_name.clone()))
+    Ok(private_metadata_response(profile.binding.role_name.clone()))
 }
 
 async fn role_credentials(
@@ -343,7 +361,7 @@ async fn role_credentials(
         });
     }
     let entry = cached.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(iam_metadata_response(
+    Ok(private_metadata_response(
         serde_json::json!({
             "Code": "Success",
             "LastUpdated": entry.issued_at,
@@ -359,7 +377,7 @@ async fn role_credentials(
 
 fn role_error(error: AuthorizationError) -> Result<Response, StatusCode> {
     match error {
-        AuthorizationError::Denied => Ok(iam_metadata_response(
+        AuthorizationError::Denied => Ok(private_metadata_response(
             serde_json::json!({
                 "Code": "AssumeRoleUnauthorizedAccess",
                 "Message": "EC2 cannot assume the role associated with this instance profile."
@@ -418,6 +436,7 @@ impl MetadataSetup {
         Ok(Self {
             metadata: Arc::new(Metadata {
                 document,
+                user_data: spec.user_data.clone().map(Bytes::from),
                 sessions: Mutex::new(HashMap::new()),
                 profile,
             }),
@@ -529,23 +548,34 @@ mod tests {
         path: &str,
         headers: &str,
     ) -> String {
+        String::from_utf8(request_bytes(addr, method, path, headers).await).unwrap()
+    }
+
+    async fn request_bytes(
+        addr: std::net::SocketAddr,
+        method: Method,
+        path: &str,
+        headers: &str,
+    ) -> Vec<u8> {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream
             .write_all(format!("{method} {path} HTTP/1.1\r\nHost: 169.254.169.254\r\nConnection: close\r\n{headers}\r\n").as_bytes())
             .await
             .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
         response
     }
 
     async fn isolated_server(
         profile: Option<Arc<ProfileMetadata>>,
+        user_data: Option<Bytes>,
     ) -> (std::net::SocketAddr, Arc<Metadata>, JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let metadata = Arc::new(Metadata {
             document: r#"{"accountId":"111122223333","region":"us-east-1"}"#.into(),
+            user_data,
             sessions: Mutex::new(HashMap::new()),
             profile,
         });
@@ -557,8 +587,8 @@ mod tests {
     #[tokio::test]
     async fn imdsv2_token_is_required_instance_scoped_and_expires() {
         // https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html
-        let (first, metadata, first_worker) = isolated_server(None).await;
-        let (other, _, other_worker) = isolated_server(None).await;
+        let (first, metadata, first_worker) = isolated_server(None, None).await;
+        let (other, _, other_worker) = isolated_server(None, None).await;
         let document_path = "/latest/dynamic/instance-identity/document";
         let token_path = "/latest/api/token";
         let ttl = "X-aws-ec2-metadata-token-ttl-seconds: 21600\r\n";
@@ -596,6 +626,50 @@ mod tests {
             .starts_with("HTTP/1.1 401"));
         first_worker.abort();
         other_worker.abort();
+    }
+
+    #[tokio::test]
+    async fn imdsv2_user_data_preserves_bytes_and_requires_the_instance_token() {
+        // https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html
+        let data = Bytes::from_static(b"\0ecs\xff\n");
+        let (with_data, _, with_worker) = isolated_server(None, Some(data.clone())).await;
+        let (without_data, _, without_worker) = isolated_server(None, None).await;
+        let token_path = "/latest/api/token";
+        let ttl = "X-aws-ec2-metadata-token-ttl-seconds: 60\r\n";
+        let issued = request(with_data, Method::PUT, token_path, ttl).await;
+        let token = issued.split_once("\r\n\r\n").unwrap().1;
+        let auth = format!("X-aws-ec2-metadata-token: {token}\r\n");
+
+        assert!(request(with_data, Method::GET, USER_DATA_PATH, "")
+            .await
+            .starts_with("HTTP/1.1 401"));
+        assert!(request(without_data, Method::GET, USER_DATA_PATH, &auth)
+            .await
+            .starts_with("HTTP/1.1 401"));
+        let response = request_bytes(with_data, Method::GET, USER_DATA_PATH, &auth).await;
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        let header_end = response
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap();
+        let response_headers = std::str::from_utf8(&response[..header_end]).unwrap();
+        assert!(response_headers.contains("content-type: application/octet-stream"));
+        assert!(response_headers.contains("cache-control: no-store"));
+        assert_eq!(&response[header_end + 4..], data.as_ref());
+
+        let other_issued = request(without_data, Method::PUT, token_path, ttl).await;
+        let other_token = other_issued.split_once("\r\n\r\n").unwrap().1;
+        let other_auth = format!("X-aws-ec2-metadata-token: {other_token}\r\n");
+        assert!(
+            request(without_data, Method::GET, USER_DATA_PATH, &other_auth)
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(request(with_data, Method::PUT, USER_DATA_PATH, &auth)
+            .await
+            .starts_with("HTTP/1.1 405"));
+        with_worker.abort();
+        without_worker.abort();
     }
 
     struct Issuer {
@@ -681,7 +755,7 @@ mod tests {
             registry: Arc::downgrade(&registry),
             credentials: tokio::sync::Mutex::new(None),
         });
-        let (addr, _, worker) = isolated_server(Some(profile.clone())).await;
+        let (addr, _, worker) = isolated_server(Some(profile.clone()), None).await;
         let issued = request(
             addr,
             Method::PUT,

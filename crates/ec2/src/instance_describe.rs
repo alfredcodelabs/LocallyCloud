@@ -1,9 +1,12 @@
 //! Query reads for native instance capacity and immutable launch settings.
+use std::borrow::Cow;
+
 use super::images::{
     filter_matches, ARCHITECTURE, LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_MEMORY_MIB,
     LOCAL_IMAGE_HTTP_VCPUS,
 };
 use super::{escape, Ec2Error, Ec2Handler, Input, ResourceKind, ServiceRequest};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 const MAX_INSTANCE_TYPES: usize = 100;
 const MIN_PAGE_SIZE: u16 = 5;
@@ -119,11 +122,15 @@ impl Ec2Handler {
                 Ec2Error::new("InvalidInstanceID.NotFound", "The instance does not exist")
             })?;
         let value = match attr {
-            "disableApiStop" | "disableApiTermination" => Some("false"),
+            "disableApiStop" | "disableApiTermination" => Some(Cow::Borrowed("false")),
             // A natural exit of the OCI instance transitions it to Terminated.
-            "instanceInitiatedShutdownBehavior" => Some("terminate"),
-            "instanceType" => Some(instance.spec.instance_type.as_str()),
-            "userData" => None,
+            "instanceInitiatedShutdownBehavior" => Some(Cow::Borrowed("terminate")),
+            "instanceType" => Some(Cow::Borrowed(instance.spec.instance_type.as_str())),
+            "userData" => instance
+                .spec
+                .user_data
+                .as_deref()
+                .map(|data| Cow::Owned(STANDARD.encode(data))),
             _ => return Err(Ec2Error::unsupported(attr)),
         };
         Input::check_dry_run(query_alias(input, "DryRun", "dryRun")?)?;
@@ -131,7 +138,7 @@ impl Ec2Handler {
         if let Some(value) = value {
             response.push_str(&format!(
                 "<{attr}><value>{}</value></{attr}>",
-                escape(value)
+                escape(value.as_ref())
             ));
         }
         Ok(response)

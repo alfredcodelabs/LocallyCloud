@@ -20,6 +20,7 @@ const INSTANCE_PLACEMENT_ZONE: &str = "Placement.AvailabilityZone";
 mod dhcp;
 mod images;
 mod instance_describe;
+mod instance_user_data;
 pub use images::{
     LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_MEMORY_MIB,
     LOCAL_IMAGE_HTTP_PORT, LOCAL_IMAGE_HTTP_VCPUS,
@@ -153,7 +154,7 @@ pub struct NetworkSelection {
     pub security_group_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct InstanceSpec {
     pub instance_id: String,
     pub image_id: String,
@@ -163,6 +164,8 @@ pub struct InstanceSpec {
     pub private_ip: Ipv4Addr,
     pub security_group_ids: Vec<String>,
     pub guest_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_data: Option<Vec<u8>>,
 }
 
 /// EC2-controlled launch context for instance-local metadata.
@@ -2368,7 +2371,11 @@ impl Ec2Handler {
         if !input.indexed("SecurityGroup")?.is_empty() {
             return Err(Ec2Error::unsupported("SecurityGroup"));
         }
+        let user_data = instance_user_data::decode(input)?;
         let mut params = input.eni_idempotency_params();
+        if user_data.is_none() {
+            params.remove(instance_user_data::PARAMETER);
+        }
         if self.runtime.is_none() {
             return Err(Ec2Error::new(
                 "UnsupportedOperation",
@@ -2513,6 +2520,7 @@ impl Ec2Handler {
                 private_ip,
                 security_group_ids: ids.clone(),
                 guest_port: LOCAL_IMAGE_HTTP_PORT,
+                user_data,
             };
             let eni = NetworkInterface {
                 id: input.resource_id("eni"),
