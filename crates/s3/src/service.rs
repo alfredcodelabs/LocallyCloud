@@ -2651,6 +2651,118 @@ impl locallycloud_core::integration::s3::S3DeliveryAuthorizationApi for S3Handle
             .map_err(|_| Error::Denied)
     }
 
+    async fn authorize_role_delivery(
+        &self,
+        delivery: locallycloud_core::integration::s3::S3DeliveryAuthorizationRequest,
+        role_arn: &str,
+    ) -> Result<(), locallycloud_core::integration::s3::S3DeliveryAuthorizationError> {
+        use locallycloud_core::integration::arn::Arn;
+        use locallycloud_core::integration::authorization::{
+            AuthorizationError, ServiceRoleAuthorizationRequest,
+        };
+        use locallycloud_core::integration::identity::IdentityPropagator;
+        use locallycloud_core::integration::s3::S3DeliveryAuthorizationError as Error;
+        const CONFIG_SERVICE: &str = "config";
+        const CONFIG_PRINCIPAL: &str = "config.amazonaws.com";
+        const GET_BUCKET_ACL: &str = "s3:GetBucketAcl";
+        const MAX_OBJECT_KEY_BYTES: usize = 1024;
+
+        let valid_region = |region: &str| {
+            !region.is_empty()
+                && region
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        };
+        let source = Arn::parse(&delivery.source_arn).map_err(|_| Error::Denied)?;
+        let role = Arn::parse(role_arn).map_err(|_| Error::Denied)?;
+        if delivery.source_service.as_str() != CONFIG_SERVICE
+            || source.partition != "aws"
+            || source.service != CONFIG_SERVICE
+            || source.account_id != delivery.account_id
+            || source.resource != "*"
+            || !valid_region(&source.region)
+            || !valid_region(&delivery.region)
+            || role.partition != "aws"
+            || role.service != "iam"
+            || !role.region.is_empty()
+            || !role.has_valid_account()
+            || role.account_id != delivery.account_id
+            || role
+                .resource
+                .strip_prefix("role/")
+                .is_none_or(str::is_empty)
+            || crate::addr::validate_bucket_name(&delivery.bucket).is_err()
+            || delivery.key.is_empty()
+            || delivery.key.len() > MAX_OBJECT_KEY_BYTES
+        {
+            return Err(Error::Denied);
+        }
+
+        let Some(evaluator) = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.authorization_evaluator(&ServiceName::new("iam")))
+            .filter(|evaluator| evaluator.strict_sigv4_required())
+        else {
+            return Ok(());
+        };
+        let resource = format!("arn:aws:s3:::{}", delivery.bucket);
+        evaluator
+            .authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+                execution_region: Some(delivery.region.clone()),
+                delegated_caller: None,
+                caller_context: BTreeMap::new(),
+                source_arn: Some(delivery.source_arn),
+                caller: RequestIdentity {
+                    account_id: delivery.account_id.clone(),
+                    ..Default::default()
+                },
+                role_arn: role_arn.to_owned(),
+                service_principal: CONFIG_PRINCIPAL.into(),
+                action: GET_BUCKET_ACL.into(),
+                resource: resource.clone(),
+            })
+            .map_err(|error| match error {
+                AuthorizationError::Denied => Error::Denied,
+                AuthorizationError::Unavailable
+                | AuthorizationError::InvalidRequest
+                | AuthorizationError::Internal => Error::Unavailable,
+            })?;
+
+        let mut request = ServiceRequest {
+            method: Method::GET,
+            uri: http::Uri::from_static("/"),
+            headers: http::HeaderMap::new(),
+            body: bytes::Bytes::new(),
+            region: delivery.region,
+            account_id: delivery.account_id,
+            request_id: "s3-delivery-preflight".into(),
+        };
+        request.headers.insert(
+            "x-locallycloud-verified-internal-scope",
+            HeaderValue::from_static("1"),
+        );
+        IdentityPropagator::attach(
+            &mut request.headers,
+            &CallerIdentity::AssumedRole {
+                role_arn: role_arn.to_owned(),
+                session_name: CONFIG_SERVICE.into(),
+            },
+        );
+
+        self.authorize_action(&request, GET_BUCKET_ACL, &resource)
+            .await
+            .map_err(|_| Error::Denied)?;
+        request.method = Method::PUT;
+        request.headers.insert(
+            "x-amz-acl",
+            HeaderValue::from_static("bucket-owner-full-control"),
+        );
+        self.authorize_object_write(&request, &delivery.bucket, &delivery.key)
+            .await
+            .map_err(|_| Error::Denied)
+    }
+
     async fn delivery_bucket(
         &self,
         bucket: &str,
@@ -2793,6 +2905,141 @@ mod tests {
         ] {
             assert_eq!(handler.delivery_bucket(bucket).await.unwrap(), None);
         }
+    }
+
+    #[tokio::test]
+    async fn config_preflight_reuses_native_s3_policy_with_an_attested_role() {
+        use locallycloud_core::integration::authorization::{
+            AuthorizationError, AuthorizationEvaluator, ServiceRoleAuthorizationRequest,
+        };
+        use locallycloud_core::integration::s3::{
+            S3DeliveryAuthorizationApi, S3DeliveryAuthorizationError,
+            S3DeliveryAuthorizationRequest,
+        };
+
+        #[derive(Default)]
+        struct ConfigPolicy {
+            trust_calls: Mutex<Vec<ServiceRoleAuthorizationRequest>>,
+            actions: Mutex<Vec<AuthorizationRequest>>,
+            allow_write: AtomicBool,
+        }
+
+        impl AuthorizationEvaluator for ConfigPolicy {
+            fn strict_sigv4_required(&self) -> bool {
+                true
+            }
+
+            fn authorize(&self, _: AuthorizationRequest) -> Result<(), AuthorizationError> {
+                Err(AuthorizationError::Denied)
+            }
+
+            fn authorize_service_role_trust(
+                &self,
+                request: ServiceRoleAuthorizationRequest,
+            ) -> Result<(), AuthorizationError> {
+                self.trust_calls.lock().unwrap().push(request);
+                Ok(())
+            }
+
+            fn authorize_resource_policy(
+                &self,
+                request: AuthorizationRequest,
+                document: Option<&str>,
+                owner: &str,
+            ) -> Result<(), AuthorizationError> {
+                assert_eq!(owner, "222222222222");
+                assert_eq!(document, Some(r#"{"Statement":[]}"#));
+                let allowed =
+                    request.action == "s3:GetBucketAcl" || self.allow_write.load(Ordering::SeqCst);
+                self.actions.lock().unwrap().push(request);
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(AuthorizationError::Denied)
+                }
+            }
+        }
+
+        let registry = ServiceRegistry::with_known_services();
+        let policy = Arc::new(ConfigPolicy::default());
+        registry.register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            Arc::new(KmsHttpStub),
+            policy.clone(),
+        );
+        let handler = S3Handler::with_registry(Arc::downgrade(&registry));
+        let bucket = "config-snapshots";
+        let account = "111111111111";
+        let owner = "222222222222";
+        let role = format!("arn:aws:iam::{account}:role/recorder");
+        handler
+            .store
+            .create(owner, bucket, "us-west-2", false)
+            .unwrap();
+        let state = handler.store.get(owner, bucket).unwrap();
+        state.write().await.policy = Some(r#"{"Statement":[]}"#.into());
+        let request = || S3DeliveryAuthorizationRequest {
+            account_id: account.into(),
+            region: "us-west-2".into(),
+            source_service: ServiceName::new("config"),
+            source_arn: format!("arn:aws:config:us-east-1:{account}:*"),
+            bucket: bucket.into(),
+            key: format!("prefix/AWSLogs/{account}/Config/check"),
+        };
+
+        assert_eq!(
+            handler.authorize_role_delivery(request(), &role).await,
+            Err(S3DeliveryAuthorizationError::Denied)
+        );
+        let mut foreign = request();
+        foreign.source_arn = "arn:aws:config:us-east-1:333333333333:*".into();
+        assert_eq!(
+            handler.authorize_role_delivery(foreign, &role).await,
+            Err(S3DeliveryAuthorizationError::Denied)
+        );
+
+        policy.allow_write.store(true, Ordering::SeqCst);
+        assert_eq!(
+            handler.authorize_role_delivery(request(), &role).await,
+            Ok(())
+        );
+        {
+            let calls = policy.trust_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].source_arn, Some(request().source_arn));
+            assert_eq!(calls[0].service_principal, "config.amazonaws.com");
+
+            let actions = policy.actions.lock().unwrap();
+            assert_eq!(
+                actions
+                    .iter()
+                    .map(|action| action.action.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "s3:GetBucketAcl",
+                    "s3:PutObject",
+                    "s3:GetBucketAcl",
+                    "s3:PutObject"
+                ]
+            );
+            for action in actions.iter() {
+                assert_eq!(
+                    action.delegated_identity,
+                    Some(CallerIdentity::AssumedRole {
+                        role_arn: role.clone(),
+                        session_name: "config".into()
+                    })
+                );
+                assert_eq!(action.context["aws:requestedregion"], ["us-west-2"]);
+                assert!(!action.context.contains_key("aws:sourcearn"));
+            }
+            assert_eq!(
+                actions[1].context["s3:x-amz-acl"],
+                ["bucket-owner-full-control"]
+            );
+        }
+        assert!(state.read().await.objects.is_empty());
     }
 
     #[test]

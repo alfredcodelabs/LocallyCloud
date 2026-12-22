@@ -46,6 +46,17 @@ impl S3DeliveryAuthorizationApi for TestBucket {
         Err(S3DeliveryAuthorizationError::Unavailable)
     }
 
+    async fn authorize_role_delivery(
+        &self,
+        _request: S3DeliveryAuthorizationRequest,
+        role_arn: &str,
+    ) -> Result<(), S3DeliveryAuthorizationError> {
+        if role_arn.ends_with("/blocked") {
+            return Err(S3DeliveryAuthorizationError::Denied);
+        }
+        Ok(())
+    }
+
     async fn delivery_bucket(
         &self,
         bucket: &str,
@@ -727,4 +738,60 @@ async fn partial_channel_update_rechecks_a_concurrent_destination_change() {
         REPLACEMENT_BUCKET
     );
     assert_eq!(channels["DeliveryChannels"][0]["s3KeyPrefix"], "new-prefix");
+}
+
+#[tokio::test]
+async fn channel_update_rechecks_a_concurrent_recorder_role_change() {
+    let fixture = Fixture::new();
+    let bucket = TestBucket::register(&fixture.registry);
+    let handler = Arc::new(fixture.handler());
+    let make = |action, body| request(action, OWNER, REGION, body);
+    handler
+        .handle_operation(make(
+            "PutConfigurationRecorder",
+            recorder_input("default", "recorder"),
+        ))
+        .await
+        .unwrap();
+    handler
+        .handle_operation(make("PutDeliveryChannel", channel_input()))
+        .await
+        .unwrap();
+
+    bucket.pause_next.store(true, Ordering::SeqCst);
+    let update = tokio::spawn({
+        let handler = handler.clone();
+        async move {
+            handler
+                .handle_operation(make(
+                    "PutDeliveryChannel",
+                    json!({
+                        "DeliveryChannel": {"s3KeyPrefix":"different-prefix"}
+                    }),
+                ))
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), bucket.paused.notified())
+        .await
+        .unwrap();
+    handler
+        .handle_operation(make(
+            "PutConfigurationRecorder",
+            recorder_input("default", "blocked"),
+        ))
+        .await
+        .unwrap();
+    bucket.resume.notify_one();
+    assert!(matches!(
+        update.await.unwrap(),
+        Err(Error::Recording(recording::RecordingError::BucketPolicy))
+    ));
+
+    let channels = handler
+        .handle_operation(make("DescribeDeliveryChannels", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(channels["DeliveryChannels"][0]["s3KeyPrefix"], "records/");
 }

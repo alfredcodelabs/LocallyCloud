@@ -1,25 +1,34 @@
 //! Validates a delivery channel against the native S3 destination without writing an object.
 use std::sync::Arc;
 
+use locallycloud_core::integration::s3::{
+    S3DeliveryAuthorizationError, S3DeliveryAuthorizationRequest,
+};
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 use rusqlite::Connection;
 
 use super::model::{Channel, PutChannel, Recorder};
 use super::{
     valid_name, Access, Arn, Error, Operation, RecordingError, Scope, Slot, Store, WriteCondition,
+    SERVICE,
 };
 
 const MAX_PREFLIGHT_ATTEMPTS: usize = 3;
-const MAX_S3_KEY_PREFIX: usize = 1024;
+const MAX_S3_OBJECT_KEY_BYTES: usize = 1024;
+const CONFIG_LOG_DIRECTORY: &str = "Config";
+const AWS_LOG_DIRECTORY: &str = "AWSLogs";
+const WRITABILITY_CHECK_FILE: &str = "ConfigWritabilityCheckFile";
+const CONFIG_TRUST_SOURCE_RESOURCE: &str = "*";
 
 #[derive(PartialEq, Eq)]
 struct Destination {
     bucket: String,
     kms_region: Option<String>,
+    probe_key: String,
 }
 
 impl Destination {
-    fn from_channel(channel: &Channel) -> Result<Self, Error> {
+    fn from_channel(channel: &Channel, scope: &Scope) -> Result<Self, Error> {
         let bucket = channel.s3_bucket_name.as_deref().ok_or(Error::Validation)?;
         if bucket.is_empty()
             || bucket.bytes().any(|byte| {
@@ -30,11 +39,7 @@ impl Destination {
         {
             return Err(RecordingError::Bucket.into());
         }
-        if channel.s3_key_prefix.as_ref().is_some_and(|prefix| {
-            prefix.len() > MAX_S3_KEY_PREFIX || prefix.chars().any(char::is_control)
-        }) {
-            return Err(RecordingError::KeyPrefix.into());
-        }
+        let probe_key = writability_check_key(channel.s3_key_prefix.as_deref(), &scope.account)?;
         let kms_region = channel
             .s3_kms_key_arn
             .as_deref()
@@ -63,10 +68,16 @@ impl Destination {
         Ok(Self {
             bucket: bucket.to_owned(),
             kms_region,
+            probe_key,
         })
     }
 
-    async fn validate(&self, registry: &ServiceRegistry) -> Result<(), Error> {
+    async fn validate(
+        &self,
+        registry: &ServiceRegistry,
+        scope: &Scope,
+        role_arn: &str,
+    ) -> Result<(), Error> {
         let s3 = registry
             .s3_delivery_api(&ServiceName::new("s3"))
             .ok_or(Error::Unsupported(
@@ -87,8 +98,48 @@ impl Destination {
         {
             return Err(RecordingError::KeyArn.into());
         }
-        Ok(())
+        s3.authorize_role_delivery(
+            S3DeliveryAuthorizationRequest {
+                account_id: scope.account.clone(),
+                region: bucket.region,
+                source_service: ServiceName::new(SERVICE),
+                source_arn: Arn::for_resource(
+                    SERVICE,
+                    &scope.region,
+                    &scope.account,
+                    CONFIG_TRUST_SOURCE_RESOURCE,
+                )
+                .to_arn_string(),
+                bucket: self.bucket.clone(),
+                key: self.probe_key.clone(),
+            },
+            role_arn,
+        )
+        .await
+        .map_err(|error| match error {
+            S3DeliveryAuthorizationError::Denied => RecordingError::BucketPolicy.into(),
+            S3DeliveryAuthorizationError::Unavailable => Error::Internal,
+        })
     }
+}
+
+fn writability_check_key(prefix: Option<&str>, account: &str) -> Result<String, Error> {
+    let prefix = prefix.unwrap_or_default();
+    if prefix.len() > MAX_S3_OBJECT_KEY_BYTES || prefix.chars().any(char::is_control) {
+        return Err(RecordingError::KeyPrefix.into());
+    }
+    let prefix = prefix.trim().trim_end_matches('/');
+    let root =
+        format!("{AWS_LOG_DIRECTORY}/{account}/{CONFIG_LOG_DIRECTORY}/{WRITABILITY_CHECK_FILE}");
+    let key = if prefix.is_empty() {
+        root
+    } else {
+        format!("{prefix}/{root}")
+    };
+    if key.len() > MAX_S3_OBJECT_KEY_BYTES {
+        return Err(RecordingError::KeyPrefix.into());
+    }
+    Ok(key)
 }
 
 fn prepare_channel(
@@ -97,7 +148,7 @@ fn prepare_channel(
     scope: &Scope,
     mut channel: Channel,
     condition: WriteCondition,
-) -> Result<(Channel, Destination), Error> {
+) -> Result<(Channel, Destination, String), Error> {
     if !valid_name(&channel.name) {
         return Err(RecordingError::ChannelName.into());
     }
@@ -116,14 +167,11 @@ fn prepare_channel(
             .config_snapshot_delivery_properties
             .or(existing.config_snapshot_delivery_properties);
     }
-    let destination = Destination::from_channel(&channel)?;
-    if Slot::Recorder
+    let destination = Destination::from_channel(&channel, scope)?;
+    let recorder = Slot::Recorder
         .read::<Recorder>(store, conn, scope)?
-        .is_none()
-    {
-        return Err(RecordingError::NoRecorder.into());
-    }
-    Ok((channel, destination))
+        .ok_or(RecordingError::NoRecorder)?;
+    Ok((channel, destination, recorder.role_arn))
 }
 
 enum Save {
@@ -144,19 +192,19 @@ pub(crate) async fn put_delivery_channel(
     let channel = input.delivery_channel;
     let access = Arc::new(access);
     for _ in 0..MAX_PREFLIGHT_ATTEMPTS {
-        let destination = store
+        let (destination, role_arn) = store
             .clone()
             .execute(false, {
                 let (channel, scope, access) = (channel.clone(), scope.clone(), access.clone());
                 move |store, conn| {
                     access.check(operation, "*", None, [])?;
-                    let (_, destination) =
+                    let (_, destination, role_arn) =
                         prepare_channel(store, conn, &scope, channel, condition)?;
-                    Ok(destination)
+                    Ok((destination, role_arn))
                 }
             })
             .await?;
-        destination.validate(registry).await?;
+        destination.validate(registry, &scope, &role_arn).await?;
         let saved = store
             .clone()
             .execute(true, {
@@ -164,9 +212,9 @@ pub(crate) async fn put_delivery_channel(
                 move |store, conn| {
                     // Merge again inside the write transaction. Another request may have
                     // changed inherited settings while the destination was checked.
-                    let (candidate, current) =
+                    let (candidate, current, current_role) =
                         prepare_channel(store, conn, &scope, channel, condition)?;
-                    if current != destination {
+                    if current != destination || current_role != role_arn {
                         return Ok(Save::DestinationChanged);
                     }
                     Slot::Channel.write(store, conn, &scope, &candidate)?;

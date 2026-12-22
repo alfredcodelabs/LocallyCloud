@@ -36,6 +36,16 @@ pub trait S3DeliveryAuthorizationApi: Send + Sync {
         request: S3DeliveryAuthorizationRequest,
     ) -> Result<(), S3DeliveryAuthorizationError>;
 
+    /// Authorize Config delivery using the recorder's role and the destination bucket policy.
+    /// The role's trust for Config is evaluated before the S3 actions, without creating an object.
+    async fn authorize_role_delivery(
+        &self,
+        _request: S3DeliveryAuthorizationRequest,
+        _role_arn: &str,
+    ) -> Result<(), S3DeliveryAuthorizationError> {
+        Err(S3DeliveryAuthorizationError::Unavailable)
+    }
+
     /// Read only the local destination metadata needed by a trusted service preflight.
     /// Callers must authorize the public operation separately. This does not grant access
     /// to the bucket or authorize delivery.

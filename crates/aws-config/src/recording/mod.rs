@@ -13,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
+const INSUFFICIENT_DELIVERY_POLICY: &str = "InsufficientDeliveryPolicyException";
 const RECORDER_PATH: &str = "configuration-recorder";
 const SERVICE_LINKED_PREFIX: &str = "AWSConfigurationRecorderFor";
 
@@ -24,6 +25,7 @@ pub(super) enum RecordingError {
     Role,
     Bucket,
     BucketRetention,
+    BucketPolicy,
     KeyPrefix,
     KeyArn,
     TopicArn,
@@ -50,7 +52,8 @@ impl RecordingError {
             Self::RecordingGroup => ("InvalidRecordingGroupException", "Invalid recording group"),
             Self::Role => ("InvalidRoleException", "Invalid AWS Config role ARN"),
             Self::Bucket => ("NoSuchBucketException", "The specified delivery bucket does not exist"),
-            Self::BucketRetention => ("InsufficientDeliveryPolicyException", "AWS Config cannot use a delivery bucket with default Object Lock retention"),
+            Self::BucketRetention => (INSUFFICIENT_DELIVERY_POLICY, "AWS Config cannot use a delivery bucket with default Object Lock retention"),
+            Self::BucketPolicy => (INSUFFICIENT_DELIVERY_POLICY, "The recorder role cannot deliver to the specified S3 bucket"),
             Self::KeyPrefix => ("InvalidS3KeyPrefixException", "Invalid delivery bucket key prefix"),
             Self::KeyArn => ("InvalidS3KmsKeyArnException", "Invalid delivery bucket KMS key ARN"),
             Self::TopicArn => ("InvalidSNSTopicARNException", "Invalid delivery SNS topic ARN"),

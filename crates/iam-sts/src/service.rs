@@ -19,13 +19,13 @@ use axum::body::Body;
 use axum::response::Response;
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::amplifygen3;
 use locallycloud_core::integration::authorization::{
     AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, Denial, DenialReason,
     Refusal, ResourcePolicyDecision, ResourcePolicyError, ResourcePolicyEvaluationRequest,
     S3PutPresignRequest, ServiceRoleAuthorizationRequest, ServiceRoleCredentials,
     SigningCredentials,
 };
+use locallycloud_core::integration::{amplifygen3, arn::AWS_ACCOUNT_ID_DIGITS};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
 use crate::config::IamCredentials;
@@ -189,6 +189,7 @@ impl IamStsState {
                 }
                 "logs.amazonaws.com" => ("logs", "log-group:"),
                 "s3.amazonaws.com" => ("s3", ""),
+                "config.amazonaws.com" => ("config", ""),
                 amplifygen3::SERVICE_PRINCIPAL => (amplifygen3::SERVICE, amplifygen3::APP_PREFIX),
                 _ => return Err(AuthorizationError::InvalidRequest),
             };
@@ -206,6 +207,14 @@ impl IamStsState {
                             byte.is_ascii_lowercase()
                                 || byte.is_ascii_digit()
                                 || matches!(byte, b'.' | b'-')
+                        })))
+                // Config documents the wildcard as a literal in the role trust context.
+                || (expected_service == "config"
+                    && (parts[5] != "*"
+                        || parts[4].len() != AWS_ACCOUNT_ID_DIGITS
+                        || !parts[4].bytes().all(|byte| byte.is_ascii_digit())
+                        || !parts[3].bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
                         })))
                 || !parts[5].starts_with(resource_prefix)
                 || parts[5].len() == resource_prefix.len()
@@ -3070,6 +3079,82 @@ mod tests {
             "arn:aws:states:us-east-1:{account}:stateMachine:other"
         ));
         assert!(state.authorize_service_role_trust(request).is_err());
+    }
+
+    #[test]
+    fn config_role_trust_requires_the_documented_account_and_source_arn() {
+        // https://docs.aws.amazon.com/config/latest/developerguide/iamrole-permissions.html
+        let account = "000000000000";
+        let source = format!("arn:aws:config:us-east-1:{account}:*");
+        let store = Arc::new(IamStore::new());
+        let role_arn = format!("arn:aws:iam::{account}:role/config-recorder");
+        store.create_role(
+            account,
+            crate::model::IamRole {
+                role_name: "config-recorder".into(),
+                role_id: "AROATEST".into(),
+                arn: role_arn.clone(),
+                path: "/".into(),
+                create_date: now_iso8601(),
+                assume_role_policy_document: serde_json::json!({
+                    "Statement": {
+                        "Effect": "Allow",
+                        "Principal": {"Service": "config.amazonaws.com"},
+                        "Action": "sts:AssumeRole",
+                        "Condition": {"StringEquals": {
+                            "aws:SourceAccount": account,
+                            "aws:SourceArn": source,
+                        }},
+                    },
+                })
+                .to_string(),
+                description: None,
+                max_session_duration: 3600,
+                tags: Default::default(),
+                attached_policies: vec![],
+                inline_policies: Default::default(),
+                permission_boundary: None,
+            },
+        );
+        let state = IamStsState::new(store, Arc::new(SessionStore::new()));
+        let request = ServiceRoleAuthorizationRequest {
+            execution_region: Some("us-west-2".into()),
+            delegated_caller: None,
+            caller_context: Default::default(),
+            source_arn: Some(source),
+            caller: RequestIdentity {
+                account_id: account.into(),
+                access_key_id: None,
+                arn: None,
+            },
+            role_arn,
+            service_principal: "config.amazonaws.com".into(),
+            action: "s3:PutObject".into(),
+            resource: "arn:aws:s3:::config-snapshots/check".into(),
+        };
+        assert_eq!(state.authorize_service_role_trust(request.clone()), Ok(()));
+        for invalid in [
+            "arn:aws:config:us-east-1:111111111111:*".into(),
+            format!("arn:aws:config:US-east-1:{account}:*"),
+            format!("arn:aws:config::{account}:*"),
+            format!("arn:aws:config:us-east-1:{account}:"),
+            format!("arn:aws:config:us-east-1:{account}:*suffix"),
+        ] {
+            assert_eq!(
+                state.authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+                    source_arn: Some(invalid),
+                    ..request.clone()
+                }),
+                Err(AuthorizationError::InvalidRequest)
+            );
+        }
+        assert_eq!(
+            state.authorize_service_role_trust(ServiceRoleAuthorizationRequest {
+                source_arn: Some(format!("arn:aws:config:us-west-2:{account}:*")),
+                ..request
+            }),
+            Err(AuthorizationError::Denied)
+        );
     }
 
     #[test]
