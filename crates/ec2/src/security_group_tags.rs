@@ -1,7 +1,128 @@
-//! Shared tag-on-create validation for native EC2 resources.
+//! Tag validation and durable mutations for native EC2 resources.
 use super::*;
 
+const MAX_TAGS: usize = 50;
+const MAX_TAG_REQUEST_MEMBERS: usize = 1_000;
+
+#[derive(Clone, Copy)]
+pub(super) enum TagWrite {
+    Create,
+    Delete,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TagResourceKind {
+    DhcpOptions,
+    VpcEndpoint,
+}
+
+impl TagResourceKind {
+    pub(super) fn parse(id: &str) -> Result<Self, Ec2Error> {
+        let (prefix, _) = id
+            .split_once('-')
+            .filter(|(_, suffix)| {
+                matches!(suffix.len(), 8 | 17)
+                    && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .ok_or_else(|| Ec2Error::unsupported("Tagging resource type"))?;
+        match prefix {
+            dhcp::PREFIX => Ok(Self::DhcpOptions),
+            endpoints::ID_PREFIX => Ok(Self::VpcEndpoint),
+            _ => Err(Ec2Error::unsupported("Tagging resource type")),
+        }
+    }
+
+    pub(super) fn arn_kind(self) -> &'static str {
+        match self {
+            Self::DhcpOptions => dhcp::RECORD,
+            Self::VpcEndpoint => endpoints::ARN_KIND,
+        }
+    }
+
+    fn load(self, scope: Option<&ScopeState>, id: &str) -> Result<TagResource, Ec2Error> {
+        match self {
+            Self::DhcpOptions => scope
+                .and_then(|scope| scope.dhcp_options.get(id))
+                .cloned()
+                .map(TagResource::DhcpOptions)
+                .ok_or_else(|| {
+                    Ec2Error::new(
+                        "InvalidDhcpOptionID.NotFound",
+                        "The DHCP options set does not exist",
+                    )
+                }),
+            Self::VpcEndpoint => scope
+                .and_then(|scope| scope.vpc_endpoints.get(id))
+                .cloned()
+                .map(TagResource::VpcEndpoint)
+                .ok_or_else(|| {
+                    Ec2Error::new(
+                        "InvalidVpcEndpointId.NotFound",
+                        "The VPC endpoint does not exist",
+                    )
+                }),
+        }
+    }
+}
+
+enum TagResource {
+    DhcpOptions(dhcp::DhcpOptions),
+    VpcEndpoint(endpoints::VpcEndpoint),
+}
+
+impl TagResource {
+    fn tags_mut(&mut self) -> &mut BTreeMap<String, String> {
+        match self {
+            Self::DhcpOptions(item) => &mut item.tags,
+            Self::VpcEndpoint(item) => &mut item.tags,
+        }
+    }
+
+    fn change(&self) -> Result<Change, Ec2Error> {
+        match self {
+            Self::DhcpOptions(item) => Change::put(dhcp::RECORD, &item.id, item),
+            Self::VpcEndpoint(item) => Change::put(endpoints::RECORD, &item.id, item),
+        }
+    }
+
+    fn publish(self, scope: &mut ScopeState) {
+        match self {
+            Self::DhcpOptions(item) => {
+                scope.dhcp_options.insert(item.id.clone(), item);
+            }
+            Self::VpcEndpoint(item) => {
+                scope.vpc_endpoints.insert(item.id.clone(), item);
+            }
+        }
+    }
+}
+
+fn invalid_tag_request(message: &str) -> Ec2Error {
+    Ec2Error::new("InvalidParameterValue", message)
+}
+
 impl Input {
+    pub(super) fn vpc_endpoint_tags(&self) -> Result<BTreeMap<String, String>, Ec2Error> {
+        let mut allowed = vec![
+            "Action",
+            "Version",
+            "DryRun",
+            "VpcId",
+            "ServiceName",
+            "VpcEndpointType",
+            "PrivateDnsEnabled",
+            "ClientToken",
+            "PolicyDocument",
+        ];
+        allowed.extend(self.fields.keys().filter_map(|name| {
+            ["RouteTableId", "SubnetId", "SecurityGroupId"]
+                .iter()
+                .any(|prefix| indexed_key(name, prefix).is_some())
+                .then_some(name.as_str())
+        }));
+        self.resource_tags(endpoints::ARN_KIND, &allowed)
+    }
+
     pub(super) fn vpc_tags(&self) -> Result<BTreeMap<String, String>, Ec2Error> {
         self.resource_tags(
             "vpc",
@@ -64,6 +185,55 @@ impl Input {
             .then_some(key.as_str())
         }));
         self.resource_tags("instance", &allowed)
+    }
+
+    pub(super) fn direct_tags(
+        &self,
+        write: TagWrite,
+    ) -> Result<BTreeMap<String, Option<String>>, Ec2Error> {
+        let mut indexes = std::collections::BTreeSet::new();
+        for name in self.fields.keys() {
+            if ["Action", "Version", "DryRun"].contains(&name.as_str())
+                || indexed_key(name, "ResourceId").is_some()
+            {
+                continue;
+            }
+            let (index, field) = name
+                .strip_prefix("Tag.")
+                .and_then(|tail| tail.split_once('.'))
+                .ok_or_else(|| Ec2Error::unsupported(name))?;
+            let index = index
+                .parse::<usize>()
+                .ok()
+                .filter(|number| {
+                    (1..=MAX_TAG_REQUEST_MEMBERS).contains(number) && number.to_string() == index
+                })
+                .ok_or_else(|| invalid_tag_request("Invalid tag list index"))?;
+            if !matches!(field, "Key" | "Value") {
+                return Err(Ec2Error::unsupported(name));
+            }
+            indexes.insert(index);
+        }
+        if indexes.is_empty() && matches!(write, TagWrite::Create) {
+            return Err(Ec2Error::new("MissingParameter", "Tag is required"));
+        }
+        let mut tags = BTreeMap::new();
+        for (position, index) in indexes.into_iter().enumerate() {
+            if position + 1 != index {
+                return Err(invalid_tag_request("Tag indexes must be consecutive"));
+            }
+            let key = self.required(&format!("Tag.{index}.Key"))?;
+            let value = self.one(&format!("Tag.{index}.Value"))?;
+            security_group_tags::validate_tag(key, value.unwrap_or_default())?;
+            let value = match write {
+                TagWrite::Create => Some(value.unwrap_or_default().into()),
+                TagWrite::Delete => value.map(str::to_owned),
+            };
+            if tags.insert(key.into(), value).is_some() {
+                return Err(invalid_tag_request("Duplicate tag key"));
+            }
+        }
+        Ok(tags)
     }
 
     pub(super) fn resource_tags(
@@ -157,7 +327,7 @@ pub(super) fn tags_xml(tags: &BTreeMap<String, String>) -> String {
     format!("<tagSet>{items}</tagSet>")
 }
 
-fn xml_text(value: &str) -> bool {
+pub(super) fn xml_text(value: &str) -> bool {
     value.chars().all(|ch| {
         matches!(ch, '\t' | '\n' | '\r') || (ch >= ' ' && ch != '\u{fffe}' && ch != '\u{ffff}')
     })
@@ -170,5 +340,67 @@ pub(super) fn tag_filter(tags: &BTreeMap<String, String>, name: &str, values: &[
             .strip_prefix("tag:")
             .and_then(|key| tags.get(key))
             .is_some_and(|value| values.contains(value)),
+    }
+}
+
+impl Ec2Handler {
+    pub(super) fn write_tags(
+        &self,
+        key: (String, String),
+        input: &Input,
+        write: TagWrite,
+    ) -> Result<String, Ec2Error> {
+        let tags = input.direct_tags(write)?;
+        let ids = input.indexed("ResourceId")?;
+        if ids.is_empty() {
+            return Err(Ec2Error::new("MissingParameter", "ResourceId is required"));
+        }
+        if ids.len() > MAX_TAG_REQUEST_MEMBERS {
+            return Err(invalid_tag_request("Too many tag resource IDs"));
+        }
+        let kinds = ids
+            .iter()
+            .map(|id| TagResourceKind::parse(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        input.dry_run()?;
+        let mut states = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let mut next = Vec::with_capacity(ids.len());
+        for (kind, id) in kinds.into_iter().zip(ids) {
+            let mut resource = kind.load(states.get(&key), &id)?;
+            let current = resource.tags_mut();
+            match write {
+                TagWrite::Create => current.extend(tags.iter().filter_map(|(key, value)| {
+                    value.as_ref().map(|value| (key.clone(), value.clone()))
+                })),
+                TagWrite::Delete if tags.is_empty() => {
+                    current.retain(|key, _| key.to_ascii_lowercase().starts_with("aws:"));
+                }
+                TagWrite::Delete => current.retain(|key, value| {
+                    tags.get(key).is_none_or(|expected| {
+                        expected.as_ref().is_some_and(|expected| expected != value)
+                    })
+                }),
+            }
+            if current.len() > MAX_TAGS {
+                return Err(Ec2Error::new(
+                    "TagLimitExceeded",
+                    "EC2 resource tag limit exceeded",
+                ));
+            }
+            next.push(resource);
+        }
+        let changes = next
+            .iter()
+            .map(TagResource::change)
+            .collect::<Result<Vec<_>, _>>()?;
+        let scope = states.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
+        self.persist(&key, &changes)?;
+        for resource in next {
+            resource.publish(scope);
+        }
+        Ok("<return>true</return>".into())
     }
 }

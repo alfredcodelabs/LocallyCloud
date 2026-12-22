@@ -1205,8 +1205,8 @@ impl Ec2Handler {
             "DescribeDhcpOptions" => self.describe_dhcp_options(key, req, input),
             "AssociateDhcpOptions" => self.associate_dhcp_options(key, req, input),
             "DeleteDhcpOptions" => self.delete_dhcp_options(key, input),
-            "CreateTags" => self.write_dhcp_tags(key, input, dhcp::TagWrite::Create),
-            "DeleteTags" => self.write_dhcp_tags(key, input, dhcp::TagWrite::Delete),
+            "CreateTags" => self.write_tags(key, input, security_group_tags::TagWrite::Create),
+            "DeleteTags" => self.write_tags(key, input, security_group_tags::TagWrite::Delete),
             "DeleteVpc" => {
                 input.allow(&["Action", "Version", "VpcId", "DryRun"])?;
                 input.dry_run()?;

@@ -123,6 +123,7 @@ impl Ec2Handler {
             "CreateDhcpOptions" => input.dhcp_tags()?,
             "CreateSubnet" => input.subnet_tags()?,
             "CreateSecurityGroup" => input.security_group_tags()?,
+            "CreateVpcEndpoint" => input.vpc_endpoint_tags()?,
             "RunInstances" => input.instance_tags()?,
             _ => BTreeMap::new(),
         };
@@ -133,12 +134,12 @@ impl Ec2Handler {
             }
         }
         let tag_write = match action {
-            "CreateTags" => Some(dhcp::TagWrite::Create),
-            "DeleteTags" => Some(dhcp::TagWrite::Delete),
+            "CreateTags" => Some(security_group_tags::TagWrite::Create),
+            "DeleteTags" => Some(security_group_tags::TagWrite::Delete),
             _ => None,
         };
         if let Some(write) = tag_write {
-            let tags = input.direct_dhcp_tags(write)?;
+            let tags = input.direct_tags(write)?;
             context.insert("aws:TagKeys".into(), tags.keys().cloned().collect());
             for (key, value) in tags {
                 if let Some(value) = value {
@@ -193,7 +194,8 @@ impl Ec2Handler {
                 }
                 "CreateTags" | "DeleteTags" => {
                     for id in input.indexed("ResourceId")? {
-                        resources.push(arn(dhcp::RECORD, &id));
+                        let kind = security_group_tags::TagResourceKind::parse(&id)?;
+                        resources.push(arn(kind.arn_kind(), &id));
                     }
                 }
                 "CreateSubnet" => {
@@ -231,7 +233,10 @@ impl Ec2Handler {
                     }
                 }
                 "CreateVpcEndpoint" => {
-                    resources.push(arn("vpc-endpoint", &input.resource_id("vpce")));
+                    resources.push(arn(
+                        endpoints::ARN_KIND,
+                        &input.resource_id(endpoints::ID_PREFIX),
+                    ));
                     resources.push(arn("vpc", input.required("VpcId")?));
                 }
                 "DeleteVpc" | "ModifyVpcAttribute" => {
@@ -291,11 +296,11 @@ impl Ec2Handler {
                     resources.push(arn("natgateway", input.required("NatGatewayId")?))
                 }
                 "ModifyVpcEndpoint" => {
-                    resources.push(arn("vpc-endpoint", input.required("VpcEndpointId")?))
+                    resources.push(arn(endpoints::ARN_KIND, input.required("VpcEndpointId")?))
                 }
                 "DeleteVpcEndpoints" => {
                     for id in input.indexed("VpcEndpointId")? {
-                        resources.push(arn("vpc-endpoint", &id));
+                        resources.push(arn(endpoints::ARN_KIND, &id));
                     }
                 }
                 "TerminateInstances" | "StartInstances" => {
@@ -395,6 +400,7 @@ impl Ec2Handler {
                         let scope = scope?;
                         match kind {
                             dhcp::RECORD => scope.dhcp_options.get(id).map(|set| &set.tags),
+                            endpoints::ARN_KIND => scope.vpc_endpoints.get(id).map(|ep| &ep.tags),
                             "vpc" => scope
                                 .vpcs
                                 .get(id)
@@ -434,6 +440,7 @@ impl Ec2Handler {
                 "CreateDhcpOptions" => (dhcp::RECORD, dhcp::PREFIX),
                 "CreateSubnet" => ("subnet", "subnet"),
                 "RunInstances" => ("instance", "i"),
+                "CreateVpcEndpoint" => (endpoints::ARN_KIND, endpoints::ID_PREFIX),
                 _ => ("security-group", "sg"),
             };
             evaluator
@@ -931,6 +938,68 @@ mod tests {
         );
         assert_eq!(tags.context.get("aws:TagKeys"), Some(&vec!["Owner".into()]));
     }
+    #[tokio::test]
+    async fn endpoint_tags_require_resource_permissions_before_publishing() {
+        let registry = Arc::new(ServiceRegistry::new());
+        let handler = register(&registry);
+        let (_, created) = crate::tests::call(
+            &handler,
+            "111",
+            "us-east-1",
+            "Action=CreateVpc&CidrBlock=10.96.0.0%2F16",
+        )
+        .await;
+        let vpc = crate::tests::id(&created, "vpcId");
+        let (_, created) = crate::tests::call(
+            &handler,
+            "111",
+            "us-east-1",
+            &format!("Action=CreateRouteTable&VpcId={vpc}"),
+        )
+        .await;
+        let table = crate::tests::id(&created, "routeTableId");
+        let policy = policy(&registry, handler.clone());
+        let prefix = "arn:aws:ec2:us-east-1:111";
+        policy.allowed.lock().unwrap().extend([
+            (
+                "ec2:CreateVpcEndpoint".into(),
+                format!("{prefix}:vpc-endpoint/*"),
+            ),
+            (
+                "ec2:CreateVpcEndpoint".into(),
+                format!("{prefix}:vpc/{vpc}"),
+            ),
+        ]);
+        let create = format!("Action=CreateVpcEndpoint&VpcId={vpc}&ServiceName=com.amazonaws.us-east-1.s3&RouteTableId.1={table}&TagSpecification.1.ResourceType=vpc-endpoint&TagSpecification.1.Tag.1.Key=Owner&TagSpecification.1.Tag.1.Value=Accounting");
+        let (status, _) = response(&handler, request(&create)).await;
+        assert_eq!(status, 403);
+        assert!(
+            handler.scopes.lock().unwrap()[&("111".into(), "us-east-1".into())]
+                .vpc_endpoints
+                .is_empty()
+        );
+        policy
+            .allowed
+            .lock()
+            .unwrap()
+            .push(("ec2:CreateTags".into(), format!("{prefix}:vpc-endpoint/*")));
+        let (status, created) = response(&handler, request(&create)).await;
+        assert_eq!(status, 200, "{created}");
+        let endpoint = crate::tests::id(&created, "vpcEndpointId");
+        let update = format!(
+            "Action=CreateTags&ResourceId.1={endpoint}&Tag.1.Key=Owner&Tag.1.Value=Platform"
+        );
+        assert_eq!(response(&handler, request(&update)).await.0, 200);
+        let calls = policy.calls.lock().unwrap();
+        let tagged = calls
+            .iter()
+            .rev()
+            .find(|call| call.action == "ec2:CreateTags")
+            .unwrap();
+        assert_eq!(tagged.resource, format!("{prefix}:vpc-endpoint/{endpoint}"));
+        assert_eq!(tagged.context["aws:ResourceTag/Owner"], vec!["Accounting"]);
+    }
+
     #[tokio::test]
     async fn vpc_and_subnet_tag_on_create_require_create_tags_before_mutation() {
         for (action, resource_type, id_kind) in [

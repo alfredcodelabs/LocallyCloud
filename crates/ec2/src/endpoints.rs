@@ -16,6 +16,8 @@ pub(super) struct VpcEndpoint {
     pub(super) network_interface_ids: Vec<String>,
     #[serde(default = "default_endpoint_policy")]
     pub(super) policy_document: String,
+    #[serde(default)]
+    pub(super) tags: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24,6 +26,9 @@ pub(super) enum EndpointKind {
     Interface,
 }
 
+pub(super) const RECORD: &str = "endpoint";
+pub(super) const ARN_KIND: &str = "vpc-endpoint";
+pub(super) const ID_PREFIX: &str = "vpce";
 const AVAILABLE_ENDPOINT_STATE: &str = "available";
 const DEFAULT_ENDPOINT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"*","Resource":"*"}]}"#;
 
@@ -305,27 +310,7 @@ impl Ec2Handler {
         region: &str,
         input: &Input,
     ) -> Result<String, Ec2Error> {
-        for name in input.fields.keys() {
-            if [
-                "Action",
-                "Version",
-                "DryRun",
-                "VpcId",
-                "ServiceName",
-                "VpcEndpointType",
-                "PrivateDnsEnabled",
-                "ClientToken",
-                "PolicyDocument",
-            ]
-            .contains(&name.as_str())
-                || indexed_key(name, "RouteTableId").is_some()
-                || indexed_key(name, "SubnetId").is_some()
-                || indexed_key(name, "SecurityGroupId").is_some()
-            {
-                continue;
-            }
-            return Err(Ec2Error::unsupported(name));
-        }
+        let tags = input.vpc_endpoint_tags()?;
         input.dry_run()?;
         let vpc_id = input.required("VpcId")?;
         let service_name = input.required("ServiceName")?;
@@ -503,7 +488,7 @@ impl Ec2Handler {
                 "Endpoint security group is outside the VPC",
             ));
         }
-        let id = input.resource_id("vpce");
+        let id = input.resource_id(ID_PREFIX);
         let enis = endpoint_enis(scope, &key.0, vpc_id, &subnet_ids, &group_ids)?;
         let endpoint = VpcEndpoint {
             id: id.clone(),
@@ -517,8 +502,9 @@ impl Ec2Handler {
             private_dns,
             network_interface_ids: enis.iter().map(|eni| eni.id.clone()).collect(),
             policy_document,
+            tags,
         };
-        let mut changes = vec![Change::put("endpoint", &id, &endpoint)?];
+        let mut changes = vec![Change::put(RECORD, &id, &endpoint)?];
         for eni in &enis {
             changes.push(Change::put("eni", &eni.id, eni)?);
         }
@@ -800,7 +786,7 @@ impl Ec2Handler {
         endpoint.subnet_ids = final_subnets;
         endpoint.group_ids = final_groups;
         endpoint.route_table_ids = final_routes;
-        let mut changes = vec![Change::put("endpoint", id, &endpoint)?];
+        let mut changes = vec![Change::put(RECORD, id, &endpoint)?];
         for eni in &enis {
             changes.push(Change::put("eni", &eni.id, eni)?);
         }
@@ -840,6 +826,7 @@ impl Ec2Handler {
                 "service-region",
                 "ip-address-type",
                 "vpc-endpoint-state",
+                "tag-key",
             ],
             &["MaxResults", "NextToken"],
         )?;
@@ -888,7 +875,7 @@ impl Ec2Handler {
                     "vpc-endpoint-type" => {
                         values.iter().any(|value| value == endpoint_kind(ep.kind))
                     }
-                    _ => false,
+                    name => security_group_tags::tag_filter(&ep.tags, name, values),
                 })
         });
         let mut last = None;
@@ -928,32 +915,51 @@ impl Ec2Handler {
             return Err(Ec2Error::unsupported(name));
         }
         input.dry_run()?;
-        let ids = input.indexed("VpcEndpointId")?;
-        if ids.is_empty() || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
-        {
+        let mut ids = input.indexed("VpcEndpointId")?;
+        if ids.is_empty() {
             return Err(Ec2Error::new(
                 "InvalidParameterValue",
-                "VpcEndpointId list must be nonempty and unique",
+                "VpcEndpointId list must be nonempty",
             ));
         }
-        let mut state = self.scopes.lock().unwrap();
-        let scope = state.get_mut(&key).ok_or_else(|| {
-            Ec2Error::new(
-                "InvalidVpcEndpointId.NotFound",
-                "The VPC endpoint does not exist",
-            )
-        })?;
-        if ids.iter().any(|id| !scope.vpc_endpoints.contains_key(id)) {
+        if ids.iter().any(|id| !security_group_tags::xml_text(id)) {
             return Err(Ec2Error::new(
-                "InvalidVpcEndpointId.NotFound",
-                "The VPC endpoint does not exist",
+                "InvalidParameterValue",
+                "VpcEndpointId contains invalid characters",
             ));
         }
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        let mut state = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let scope = state.get_mut(&key);
+        let (existing, missing): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| {
+            scope
+                .as_ref()
+                .is_some_and(|scope| scope.vpc_endpoints.contains_key(id))
+        });
+        let mut failures = String::new();
+        for id in missing {
+            let id = escape(&id);
+            failures.push_str(&format!(
+                "<item><resourceId>{id}</resourceId><error><code>InvalidVpcEndpoint.NotFound</code><message>The Vpc Endpoint Id &apos;{id}&apos; does not exist</message></error></item>"
+            ));
+        }
+        let response = if failures.is_empty() {
+            "<unsuccessful/>".into()
+        } else {
+            format!("<unsuccessful>{failures}</unsuccessful>")
+        };
+        let Some(scope) = scope.filter(|_| !existing.is_empty()) else {
+            return Ok(response);
+        };
         let mut changes = Vec::new();
         let mut tables = BTreeMap::new();
-        for id in &ids {
+        for id in &existing {
             let endpoint = scope.vpc_endpoints.get(id).expect("validated endpoint");
-            changes.push(Change::delete("endpoint", id));
+            changes.push(Change::delete(RECORD, id));
             changes.extend(
                 endpoint
                     .network_interface_ids
@@ -983,7 +989,7 @@ impl Ec2Handler {
         for (id, table) in tables {
             scope.route_tables.insert(id, table);
         }
-        for id in ids {
+        for id in existing {
             if let Some(endpoint) = scope.vpc_endpoints.remove(&id) {
                 for eni in endpoint.network_interface_ids {
                     scope.network_interfaces.remove(&eni);
@@ -993,7 +999,7 @@ impl Ec2Handler {
                 .vpc_endpoint_tokens
                 .retain(|_, (_, endpoint_id)| endpoint_id != &id);
         }
-        Ok("<unsuccessful/>".into())
+        Ok(response)
     }
 
     /// Whether a Lambda in `subnet_id` can reach a regional AWS service through a VPC endpoint.
@@ -1182,7 +1188,7 @@ fn endpoint_xml(ep: &VpcEndpoint, scope: &ScopeState) -> String {
             ));
         }
     }
-    format!("<vpcEndpointId>{}</vpcEndpointId><vpcEndpointType>{}</vpcEndpointType><vpcId>{}</vpcId><serviceName>{}</serviceName><state>{AVAILABLE_ENDPOINT_STATE}</state><routeTableIdSet>{routes}</routeTableIdSet><subnetIdSet>{subnets}</subnetIdSet><groupSet>{groups}</groupSet><networkInterfaceIdSet>{enis}</networkInterfaceIdSet><dnsEntrySet>{dns}</dnsEntrySet><policyDocument>{}</policyDocument><privateDnsEnabled>{}</privateDnsEnabled>", escape(&ep.id), endpoint_kind(ep.kind), escape(&ep.vpc_id), escape(&ep.service_name), escape(&ep.policy_document), ep.private_dns)
+    format!("<vpcEndpointId>{}</vpcEndpointId><vpcEndpointType>{}</vpcEndpointType><vpcId>{}</vpcId><serviceName>{}</serviceName><state>{AVAILABLE_ENDPOINT_STATE}</state><routeTableIdSet>{routes}</routeTableIdSet><subnetIdSet>{subnets}</subnetIdSet><groupSet>{groups}</groupSet><networkInterfaceIdSet>{enis}</networkInterfaceIdSet><dnsEntrySet>{dns}</dnsEntrySet><policyDocument>{}</policyDocument><privateDnsEnabled>{}</privateDnsEnabled>{}", escape(&ep.id), endpoint_kind(ep.kind), escape(&ep.vpc_id), escape(&ep.service_name), escape(&ep.policy_document), ep.private_dns, tags_xml(&ep.tags))
 }
 
 impl Ec2Handler {

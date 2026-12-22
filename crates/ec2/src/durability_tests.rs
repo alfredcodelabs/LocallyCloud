@@ -1292,6 +1292,78 @@ async fn vpc_subnet_tags_restore_and_filter_without_retagging_default_resources(
 }
 
 #[tokio::test]
+async fn endpoint_tags_restore_filter_update_and_disappear_on_delete() {
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let (vpc, _, _) = base(&handler).await;
+    let table = id(
+        &ok(&handler, &format!("Action=CreateRouteTable&VpcId={vpc}")).await,
+        "routeTableId",
+    );
+    let create = format!(
+        "Action=CreateVpcEndpoint&VpcId={vpc}&ServiceName=com.amazonaws.us-east-1.s3&RouteTableId.1={table}&ClientToken=tagged&TagSpecification.1.ResourceType=vpc-endpoint&TagSpecification.1.Tag.1.Key=Owner&TagSpecification.1.Tag.1.Value=A%26B"
+    );
+    let created = ok(&handler, &create).await;
+    let endpoint = id(&created, "vpcEndpointId");
+    assert!(created.contains("<key>Owner</key><value>A&amp;B</value>"));
+    assert_eq!(id(&ok(&handler, &create).await, "vpcEndpointId"), endpoint);
+    drop(handler);
+    let handler = db.handler(7).unwrap();
+    let filter = format!("Action=DescribeVpcEndpoints&Filter.1.Name=tag%3AOwner&Filter.1.Value.1=A%26B&Filter.2.Name=vpc-id&Filter.2.Value.1={vpc}");
+    assert_eq!(id(&ok(&handler, &filter).await, "vpcEndpointId"), endpoint);
+    let (status, foreign) = call(&handler, "222", "us-east-1", &filter).await;
+    assert_eq!(status, 200);
+    assert!(!foreign.contains(&endpoint));
+
+    let (status, _) = call(&handler, "111", "us-east-1", &format!(
+        "Action=CreateTags&ResourceId.1={endpoint}&ResourceId.2=vpce-12345678&Tag.1.Key=Owner&Tag.1.Value=Changed"
+    )).await;
+    assert_eq!(status, 400);
+    assert!(ok(&handler, &filter).await.contains(&endpoint));
+    ok(
+        &handler,
+        &format!("Action=CreateTags&ResourceId.1={endpoint}&Tag.1.Key=Owner&Tag.1.Value=Changed"),
+    )
+    .await;
+    assert!(!ok(&handler, &filter).await.contains(&endpoint));
+    let by_key = "Action=DescribeVpcEndpoints&Filter.1.Name=tag-key&Filter.1.Value.1=Owner";
+    assert!(ok(&handler, by_key)
+        .await
+        .contains("<value>Changed</value>"));
+    ok(
+        &handler,
+        &format!("Action=DeleteTags&ResourceId.1={endpoint}&Tag.1.Key=Owner&Tag.1.Value=A%26B"),
+    )
+    .await;
+    assert!(ok(&handler, by_key).await.contains(&endpoint));
+    ok(
+        &handler,
+        &format!("Action=DeleteTags&ResourceId.1={endpoint}&Tag.1.Key=Owner"),
+    )
+    .await;
+    assert!(!ok(&handler, by_key).await.contains(&endpoint));
+
+    let deletion = ok(
+        &handler,
+        &format!("Action=DeleteVpcEndpoints&VpcEndpointId.1={endpoint}&VpcEndpointId.2=vpce-12345678&VpcEndpointId.3={endpoint}"),
+    )
+    .await;
+    assert_eq!(deletion.matches("<resourceId>").count(), 1);
+    assert!(deletion.contains("<resourceId>vpce-12345678</resourceId>"));
+    assert!(deletion.contains("<code>InvalidVpcEndpoint.NotFound</code>"));
+    ok(
+        &handler,
+        &format!("Action=DeleteRouteTable&RouteTableId={table}"),
+    )
+    .await;
+    drop(handler);
+    let handler = db.handler(7).unwrap();
+    assert!(!ok(&handler, "Action=DescribeVpcEndpoints")
+        .await
+        .contains(&endpoint));
+}
+
+#[tokio::test]
 async fn endpoints_persisted_by_0_1_2_restore_with_default_policy_and_stable_enis() {
     let db = TestDb::new();
     let handler = db.handler(7).unwrap();

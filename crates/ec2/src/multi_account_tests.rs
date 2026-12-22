@@ -313,7 +313,7 @@ async fn remaining_foreign_mutations(
         (format!("Action=CreateNatGateway&AvailabilityMode=regional&VpcId={vpc}"), "InvalidVpcID.NotFound"),
         (format!("Action=DeleteNatGateway&NatGatewayId={nat}"), "NatGatewayNotFound"),
         (format!("Action=CreateVpcEndpoint&VpcId={vpc}&VpcEndpointType=Gateway&ServiceName=com.amazonaws.us-east-1.s3&RouteTableId.1={table}&ClientToken=owner-endpoint"), "InvalidVpcID.NotFound"),
-        (format!("Action=DeleteVpcEndpoints&VpcEndpointId.1={endpoint}"), "InvalidVpcEndpointId.NotFound"),
+        (format!("Action=DeleteVpcEndpoints&VpcEndpointId.1={endpoint}"), "InvalidVpcEndpoint.NotFound"),
         (format!("Action=ModifyVpcEndpoint&VpcEndpointId={endpoint}&ResetPolicy=true"), "InvalidVpcEndpointId.NotFound"),
         (format!("Action=CreateNatGateway&AvailabilityMode=regional&VpcId={vpc}&SubnetId={subnet}"), "InvalidParameterCombination"),
         (format!("Action=CreateNatGateway&VpcId={vpc}&SubnetId={subnet}&AllocationId={address}"), "InvalidParameterCombination"),
@@ -346,9 +346,16 @@ async fn all_existing_resource_mutations_reject_foreign_scopes_before_side_effec
                 &format!("com.amazonaws.{region}."),
             );
             let (status, body) = call(&handler, account, region, &form).await;
-            assert_eq!(status, 400, "{form}: {body}");
+            // Bulk endpoint deletion reports an unresolved ID within a successful response.
+            let (expected_status, code_tag) = if *expected_code == "InvalidVpcEndpoint.NotFound" {
+                assert!(body.contains("<unsuccessful><item>"), "{form}: {body}");
+                (200, "code")
+            } else {
+                (400, "Code")
+            };
+            assert_eq!(status, expected_status, "{form}: {body}");
             assert!(
-                body.contains(&format!("<Code>{expected_code}</Code>")),
+                body.contains(&format!("<{code_tag}>{expected_code}</{code_tag}>")),
                 "{form}: {body}"
             );
             assert!(

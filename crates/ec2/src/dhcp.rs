@@ -7,8 +7,6 @@ pub(super) const ASSOCIATION: &str = "dhcp-association";
 pub(super) const PREFIX: &str = "dopt";
 const DEFAULT: &str = "default";
 const PROVIDED_DNS: &str = "AmazonProvidedDNS";
-const MAX_TAGS: usize = 50;
-const MAX_TAG_REQUEST_MEMBERS: usize = 1000;
 const MAX_DHCP_OPTIONS: usize = 6;
 const MAX_DNS_SERVERS: usize = 4;
 const MAX_NETBIOS_SERVERS: usize = 4;
@@ -23,12 +21,6 @@ pub(super) struct DhcpOptions {
     pub(super) id: String,
     options: BTreeMap<String, Vec<String>>,
     pub(super) tags: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum TagWrite {
-    Create,
-    Delete,
 }
 
 fn invalid(message: &str) -> Ec2Error {
@@ -123,53 +115,6 @@ impl Input {
             return Err(invalid("NetBIOS name servers require a NetBIOS node type"));
         }
         Ok(options)
-    }
-
-    pub(super) fn direct_dhcp_tags(
-        &self,
-        write: TagWrite,
-    ) -> Result<BTreeMap<String, Option<String>>, Ec2Error> {
-        let mut indexes = std::collections::BTreeSet::new();
-        for name in self.fields.keys() {
-            if QUERY_MEMBERS.contains(&name.as_str()) || indexed_key(name, "ResourceId").is_some() {
-                continue;
-            }
-            let (index, field) = name
-                .strip_prefix("Tag.")
-                .and_then(|tail| tail.split_once('.'))
-                .ok_or_else(|| Ec2Error::unsupported(name))?;
-            let index = index
-                .parse::<usize>()
-                .ok()
-                .filter(|number| {
-                    (1..=MAX_TAG_REQUEST_MEMBERS).contains(number) && number.to_string() == index
-                })
-                .ok_or_else(|| invalid("Invalid tag list index"))?;
-            if !matches!(field, "Key" | "Value") {
-                return Err(Ec2Error::unsupported(name));
-            }
-            indexes.insert(index);
-        }
-        if indexes.is_empty() && matches!(write, TagWrite::Create) {
-            return Err(Ec2Error::new("MissingParameter", "Tag is required"));
-        }
-        let mut tags = BTreeMap::new();
-        for (position, index) in indexes.into_iter().enumerate() {
-            if position + 1 != index {
-                return Err(invalid("Tag indexes must be consecutive"));
-            }
-            let key = self.required(&format!("Tag.{index}.Key"))?;
-            let value = self.one(&format!("Tag.{index}.Value"))?;
-            security_group_tags::validate_tag(key, value.unwrap_or_default())?;
-            let value = match write {
-                TagWrite::Create => Some(value.unwrap_or_default().into()),
-                TagWrite::Delete => value.map(str::to_owned),
-            };
-            if tags.insert(key.into(), value).is_some() {
-                return Err(invalid("Duplicate tag key"));
-            }
-        }
-        Ok(tags)
     }
 }
 
@@ -381,66 +326,6 @@ impl Ec2Handler {
         }
         self.persist(&key, &[Change::delete(RECORD, id)])?;
         scope.dhcp_options.remove(id);
-        Ok("<return>true</return>".into())
-    }
-
-    pub(super) fn write_dhcp_tags(
-        &self,
-        key: (String, String),
-        input: &Input,
-        write: TagWrite,
-    ) -> Result<String, Ec2Error> {
-        let tags = input.direct_dhcp_tags(write)?;
-        let ids = input.indexed("ResourceId")?;
-        if ids.is_empty() {
-            return Err(Ec2Error::new("MissingParameter", "ResourceId is required"));
-        }
-        if ids.len() > MAX_TAG_REQUEST_MEMBERS {
-            return Err(invalid("Too many tag resource IDs"));
-        }
-        if ids.iter().any(|id| !valid_id(id)) {
-            return Err(Ec2Error::unsupported("Tagging resource type"));
-        }
-        input.dry_run()?;
-        let mut states = self
-            .scopes
-            .lock()
-            .map_err(|_| Self::sharing_unavailable())?;
-        let scope = states.get_mut(&key).ok_or_else(not_found)?;
-        let mut next = Vec::new();
-        for id in &ids {
-            let mut options = scope.dhcp_options.get(id).cloned().ok_or_else(not_found)?;
-            match write {
-                TagWrite::Create => options.tags.extend(tags.iter().filter_map(|(key, value)| {
-                    value.as_ref().map(|value| (key.clone(), value.clone()))
-                })),
-                TagWrite::Delete if tags.is_empty() => {
-                    options
-                        .tags
-                        .retain(|key, _| key.to_ascii_lowercase().starts_with("aws:"));
-                }
-                TagWrite::Delete => options.tags.retain(|key, value| {
-                    tags.get(key).is_none_or(|expected| {
-                        expected.as_ref().is_some_and(|expected| expected != value)
-                    })
-                }),
-            }
-            if options.tags.len() > MAX_TAGS {
-                return Err(Ec2Error::new(
-                    "TagLimitExceeded",
-                    "DHCP options tag limit exceeded",
-                ));
-            }
-            next.push(options);
-        }
-        let changes = next
-            .iter()
-            .map(|set| Change::put(RECORD, &set.id, set))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.persist(&key, &changes)?;
-        for set in next {
-            scope.dhcp_options.insert(set.id.clone(), set);
-        }
         Ok("<return>true</return>".into())
     }
 }
