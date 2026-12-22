@@ -1,0 +1,876 @@
+//! Container instance inventory bound to a verified native EC2 boot.
+use super::*;
+use locallycloud_core::integration::ecs::{
+    ContainerInstanceVerificationError, VerifiedContainerInstance,
+};
+use serde::Serialize;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) const ENTITY_KIND: &str = "4container-instance";
+// ListContainerInstances and DescribeContainerInstances AWS request limits.
+pub(super) const MAX_CONTAINER_INSTANCES: usize = 100;
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum ContainerInstanceStatus {
+    Active,
+    Inactive,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum ListStatus {
+    Active,
+    Draining,
+    Registering,
+    Deregistering,
+    #[serde(rename = "REGISTRATION_FAILED")]
+    RegistrationFailed,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Attribute {
+    name: String,
+    value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_type: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VersionInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    docker_version: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+enum ResourceName {
+    #[serde(rename = "CPU")]
+    Cpu,
+    #[serde(rename = "MEMORY")]
+    Memory,
+    #[serde(rename = "PORTS")]
+    Ports,
+    #[serde(rename = "PORTS_UDP")]
+    PortsUdp,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum ResourceType {
+    Integer,
+    #[serde(rename = "STRINGSET")]
+    StringSet,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Resource {
+    name: ResourceName,
+    #[serde(rename = "type")]
+    kind: ResourceType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    integer_value: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    string_set_value: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    double_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    long_value: Option<i64>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub(super) struct ContainerInstanceRecord {
+    id: Uuid,
+    cluster: String,
+    instance_id: String,
+    boot_id: String,
+    registered_at: u64,
+    version: u64,
+    attributes: Vec<Attribute>,
+    resources: Vec<Resource>,
+    version_info: Option<VersionInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RegisterContainerInstance {
+    cluster: Option<String>,
+    container_instance_arn: Option<String>,
+    instance_identity_document: Option<String>,
+    instance_identity_document_signature: Option<String>,
+    #[serde(default)]
+    attributes: Vec<Attribute>,
+    #[serde(default)]
+    total_resources: Vec<Resource>,
+    version_info: Option<VersionInfo>,
+    #[serde(default)]
+    platform_devices: Vec<Value>,
+    #[serde(default)]
+    tags: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ListContainerInstances {
+    cluster: Option<String>,
+    filter: Option<String>,
+    max_results: Option<usize>,
+    next_token: Option<String>,
+    status: Option<ListStatus>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum Include {
+    Tags,
+    ContainerInstanceHealth,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct DescribeContainerInstances {
+    cluster: Option<String>,
+    container_instances: Vec<String>,
+    #[serde(default)]
+    include: Vec<Include>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct DeregisterContainerInstance {
+    cluster: Option<String>,
+    container_instance: String,
+    // With no task placement yet, there are no attached tasks to force past.
+    #[serde(default, rename = "force")]
+    _force: bool,
+}
+
+impl Scope {
+    fn container_instance_prefix(&self, cluster: &str) -> String {
+        format!(
+            "arn:aws:ecs:{}:{}:container-instance/{cluster}/",
+            self.region, self.account
+        )
+    }
+
+    pub(super) fn container_instance_arn(&self, cluster: &str, id: Uuid) -> String {
+        format!("{}{}", self.container_instance_prefix(cluster), id.simple())
+    }
+
+    pub(super) fn container_instance_id(&self, cluster: &str, identifier: &str) -> Option<Uuid> {
+        let id = identifier
+            .strip_prefix(&self.container_instance_prefix(cluster))
+            .unwrap_or(identifier);
+        Uuid::parse_str(id).ok()
+    }
+}
+
+impl State {
+    pub(super) fn cluster_container_instances<'a>(
+        &'a self,
+        scope: &Scope,
+        cluster: &str,
+    ) -> impl Iterator<Item = &'a ContainerInstanceRecord> {
+        let first = (scope.clone(), cluster.to_owned(), Uuid::nil());
+        let last = (scope.clone(), cluster.to_owned(), Uuid::max());
+        self.container_instances
+            .range(first..=last)
+            .map(|(_, record)| record)
+    }
+
+    fn container_instance_for_ec2(
+        &self,
+        scope: &Scope,
+        instance_id: &str,
+    ) -> Option<&ContainerInstanceRecord> {
+        let (cluster, id) = self
+            .container_instances_by_ec2
+            .get(&(scope.clone(), instance_id.to_owned()))?;
+        self.container_instances
+            .get(&(scope.clone(), cluster.clone(), *id))
+    }
+
+    fn insert_container_instance(&mut self, scope: Scope, record: ContainerInstanceRecord) {
+        let location = (record.cluster.clone(), record.id);
+        self.container_instances_by_ec2.insert(
+            (scope.clone(), record.instance_id.clone()),
+            location.clone(),
+        );
+        self.container_instances
+            .insert((scope, location.0, location.1), record);
+    }
+
+    pub(super) fn restore_container_instance(
+        &mut self,
+        scope: Scope,
+        name: &str,
+        record: ContainerInstanceRecord,
+    ) -> std::io::Result<()> {
+        if name != record.row_name()
+            || record.instance_id.is_empty()
+            || record.boot_id.is_empty()
+            || active_cluster(self, &scope, &record.cluster).is_err()
+            || self
+                .container_instance_for_ec2(&scope, &record.instance_id)
+                .is_some()
+        {
+            return Err(std::io::Error::other(
+                "invalid ECS container instance state",
+            ));
+        }
+        self.insert_container_instance(scope, record);
+        Ok(())
+    }
+}
+
+impl ContainerInstanceRecord {
+    fn row_name(&self) -> String {
+        format!("{}/{}", self.cluster, self.id.simple())
+    }
+
+    fn response(
+        &self,
+        scope: &Scope,
+        status: ContainerInstanceStatus,
+        connected: bool,
+        tags_requested: bool,
+    ) -> Value {
+        let mut instance = json!({
+            "containerInstanceArn": scope.container_instance_arn(&self.cluster, self.id),
+            "ec2InstanceId": self.instance_id,
+            "registeredAt": self.registered_at,
+            "registeredResources": self.resources,
+            "remainingResources": self.resources,
+            "agentConnected": connected,
+            "status": status,
+            "runningTasksCount": 0,
+            "pendingTasksCount": 0,
+            "attributes": self.attributes,
+            "version": self.version,
+        });
+        if let Some(version) = &self.version_info {
+            instance["versionInfo"] = json!(version);
+        }
+        if tags_requested {
+            instance["tags"] = json!([]);
+        }
+        instance
+    }
+}
+
+fn registered_resources(
+    requested: Vec<Resource>,
+    verified: &VerifiedContainerInstance,
+) -> Result<Vec<Resource>, EcsError> {
+    let mut resources = BTreeMap::new();
+    for resource in requested {
+        let supported = match (resource.name, resource.kind) {
+            (ResourceName::Cpu, ResourceType::Integer) => resource
+                .integer_value
+                .is_some_and(|n| n <= verified.cpu_units),
+            (ResourceName::Memory, ResourceType::Integer) => resource
+                .integer_value
+                .is_some_and(|n| n <= verified.memory_mib),
+            (ResourceName::Ports | ResourceName::PortsUdp, ResourceType::StringSet) => {
+                resource.string_set_value.as_ref().is_none_or(|ports| {
+                    ports
+                        .iter()
+                        .all(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
+                })
+            }
+            (ResourceName::Cpu | ResourceName::Memory, ResourceType::StringSet)
+            | (ResourceName::Ports | ResourceName::PortsUdp, ResourceType::Integer) => false,
+        };
+        if !supported || resources.insert(resource.name, resource).is_some() {
+            return Err(EcsError::InvalidParameter(
+                "Invalid or excessive container instance resources".into(),
+            ));
+        }
+    }
+    for (name, amount) in [
+        (ResourceName::Cpu, verified.cpu_units),
+        (ResourceName::Memory, verified.memory_mib),
+    ] {
+        resources.entry(name).or_insert(Resource {
+            name,
+            kind: ResourceType::Integer,
+            integer_value: Some(amount),
+            string_set_value: None,
+            double_value: None,
+            long_value: None,
+        });
+    }
+    Ok(resources.into_values().collect())
+}
+
+impl EcsHandler {
+    pub(super) async fn register_container_instance(
+        &self,
+        mut input: RegisterContainerInstance,
+        request: &ServiceRequest,
+    ) -> Result<Value, EcsError> {
+        if !input.platform_devices.is_empty() {
+            return Err(EcsError::UnsupportedMember("platformDevices"));
+        }
+        if !input.tags.is_empty() {
+            return Err(EcsError::UnsupportedMember("tags"));
+        }
+        if input
+            .attributes
+            .iter()
+            .any(|a| a.target_id.is_some() || a.target_type.is_some())
+        {
+            return Err(EcsError::UnsupportedMember("attributes target"));
+        }
+        let scope = Scope::new(request);
+        let cluster = cluster_name(&scope, input.cluster.as_deref().unwrap_or("default"))?;
+        let document = input
+            .instance_identity_document
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                EcsError::InvalidParameter("instanceIdentityDocument is required".into())
+            })?;
+        let signature = input
+            .instance_identity_document_signature
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                EcsError::InvalidParameter("instanceIdentityDocumentSignature is required".into())
+            })?;
+        let runtime = self
+            .container_runtime
+            .as_ref()
+            .ok_or(EcsError::UnsupportedMember(
+                "native EC2 container instances",
+            ))?;
+        let guard = self.reconcile_lock.clone().lock_owned().await;
+        let verified = runtime
+            .verify_registration(request, document, signature)
+            .await
+            .map_err(|error| match error {
+                ContainerInstanceVerificationError::InvalidIdentity => {
+                    EcsError::InvalidParameter("Invalid EC2 instance identity".into())
+                }
+                ContainerInstanceVerificationError::AccessDenied => EcsError::AccessDenied,
+                ContainerInstanceVerificationError::Unavailable => EcsError::Internal,
+            })?;
+        let resources =
+            registered_resources(std::mem::take(&mut input.total_resources), &verified)?;
+        // Retain only inventory fields before the durable write.
+        let requested_arn = input.container_instance_arn.take();
+        let version_info = input.version_info.take();
+        let attributes = std::mem::take(&mut input.attributes);
+        let handler = self.fork();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let mut state = handler.state.lock().map_err(|_| EcsError::Internal)?;
+            active_cluster(&state, &scope, &cluster)?;
+            let existing = state.container_instance_for_ec2(&scope, &verified.instance_id);
+            if existing.is_some_and(|record| record.cluster != cluster) {
+                return Err(EcsError::InvalidParameter(
+                    "EC2 instance is registered in a different cluster".into(),
+                ));
+            }
+            if requested_arn.is_some_and(|arn| {
+                existing
+                    .is_none_or(|record| scope.container_instance_arn(&cluster, record.id) != arn)
+            }) {
+                return Err(EcsError::InvalidParameter(
+                    "containerInstanceArn does not identify this EC2 instance".into(),
+                ));
+            }
+            let mut record = ContainerInstanceRecord {
+                id: existing.map_or_else(Uuid::new_v4, |record| record.id),
+                registered_at: match existing {
+                    Some(record) => record.registered_at,
+                    None => SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| EcsError::Internal)?
+                        .as_secs(),
+                },
+                version: existing.map_or(0, |record| record.version),
+                cluster: cluster.clone(),
+                instance_id: verified.instance_id,
+                boot_id: verified.boot_id,
+                attributes,
+                resources,
+                version_info,
+            };
+            let changed = existing != Some(&record);
+            if changed {
+                record.version += 1;
+                handler.persist_sync(&scope, ENTITY_KIND, &record.row_name(), &json!(record))?;
+            }
+            let response = record.response(&scope, ContainerInstanceStatus::Active, true, false);
+            if changed {
+                state.insert_container_instance(scope, record);
+            }
+            Ok(json!({"containerInstance": response}))
+        })
+        .await
+        .map_err(|_| EcsError::Internal)?
+    }
+
+    pub(super) fn list_container_instances(
+        &self,
+        input: ListContainerInstances,
+        scope: &Scope,
+    ) -> Result<Value, EcsError> {
+        if input
+            .filter
+            .as_deref()
+            .is_some_and(|filter| !filter.is_empty())
+        {
+            return Err(EcsError::UnsupportedMember("filter"));
+        }
+        let maximum = input.max_results.unwrap_or(MAX_CONTAINER_INSTANCES);
+        if !(1..=MAX_CONTAINER_INSTANCES).contains(&maximum) {
+            return Err(EcsError::InvalidParameter(format!(
+                "maxResults must be 1 to {MAX_CONTAINER_INSTANCES}"
+            )));
+        }
+        let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
+        let after = input
+            .next_token
+            .as_deref()
+            .map(|token| {
+                token
+                    .strip_prefix(&scope.container_instance_prefix(&cluster))
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .ok_or_else(|| EcsError::InvalidParameter("Invalid nextToken".into()))
+            })
+            .transpose()?;
+        let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+        active_cluster(&state, scope, &cluster)?;
+        let mut matches = state
+            .cluster_container_instances(scope, &cluster)
+            .filter(|record| {
+                matches!(input.status, None | Some(ListStatus::Active))
+                    && after.is_none_or(|id| record.id > id)
+            });
+        let page: Vec<_> = matches
+            .by_ref()
+            .take(maximum)
+            .map(|record| scope.container_instance_arn(&cluster, record.id))
+            .collect();
+        let token = if matches.next().is_some() {
+            page.last()
+        } else {
+            None
+        };
+        Ok(json!({"containerInstanceArns": page, "nextToken": token}))
+    }
+
+    pub(super) async fn describe_container_instances(
+        &self,
+        input: DescribeContainerInstances,
+        scope: &Scope,
+    ) -> Result<Value, EcsError> {
+        if input.container_instances.is_empty()
+            || input.container_instances.len() > MAX_CONTAINER_INSTANCES
+        {
+            return Err(EcsError::InvalidParameter(format!(
+                "containerInstances must contain 1 to {MAX_CONTAINER_INSTANCES} entries"
+            )));
+        }
+        if input
+            .include
+            .iter()
+            .any(|include| matches!(include, Include::ContainerInstanceHealth))
+        {
+            return Err(EcsError::UnsupportedMember(
+                "include CONTAINER_INSTANCE_HEALTH",
+            ));
+        }
+        let tags_requested = input
+            .include
+            .iter()
+            .any(|include| matches!(include, Include::Tags));
+        let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
+        let (records, failures) = {
+            let scope = scope.clone();
+            let state = self.state.clone();
+            tokio::task::spawn_blocking(move || {
+                let state = state.lock().map_err(|_| EcsError::Internal)?;
+                active_cluster(&state, &scope, &cluster)?;
+                let mut records = Vec::new();
+                let mut failures = Vec::new();
+                for identifier in input.container_instances {
+                    let record =
+                        scope
+                            .container_instance_id(&cluster, &identifier)
+                            .and_then(|id| {
+                                state
+                                    .container_instances
+                                    .get(&(scope.clone(), cluster.clone(), id))
+                            });
+                    match record {
+                        Some(record) => records.push(record.clone()),
+                        None => failures.push(json!({"arn": identifier, "reason": "MISSING"})),
+                    }
+                }
+                Ok::<_, EcsError>((records, failures))
+            })
+            .await
+            .map_err(|_| EcsError::Internal)??
+        };
+        let mut instances = Vec::with_capacity(records.len());
+        for record in records {
+            let connected = match &self.container_runtime {
+                Some(runtime) => {
+                    runtime
+                        .is_connected(
+                            &scope.account,
+                            &scope.region,
+                            &record.instance_id,
+                            &record.boot_id,
+                        )
+                        .await
+                }
+                None => false,
+            };
+            instances.push(record.response(
+                scope,
+                ContainerInstanceStatus::Active,
+                connected,
+                tags_requested,
+            ));
+        }
+        Ok(json!({"containerInstances": instances, "failures": failures}))
+    }
+
+    pub(super) fn deregister_container_instance(
+        &self,
+        input: DeregisterContainerInstance,
+        scope: &Scope,
+    ) -> Result<Value, EcsError> {
+        let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
+        let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+        active_cluster(&state, scope, &cluster)?;
+        let missing = || EcsError::InvalidParameter("Container instance was not found".into());
+        let id = scope
+            .container_instance_id(&cluster, &input.container_instance)
+            .ok_or_else(missing)?;
+        let key = (scope.clone(), cluster, id);
+        let record = state.container_instances.get(&key).ok_or_else(missing)?;
+        if let Some(store) = &self.persistence {
+            store
+                .delete(scope, ENTITY_KIND, &record.row_name())
+                .map_err(|_| EcsError::Internal)?;
+        }
+        let mut record = state
+            .container_instances
+            .remove(&key)
+            .ok_or(EcsError::Internal)?;
+        state
+            .container_instances_by_ec2
+            .remove(&(scope.clone(), record.instance_id.clone()));
+        record.version += 1;
+        Ok(
+            json!({"containerInstance": record.response(scope, ContainerInstanceStatus::Inactive, false, false)}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ACCOUNT: &str = "111111111111";
+    const REGION: &str = "us-east-1";
+
+    struct Runtime {
+        boot: Mutex<Option<String>>,
+        verified: tokio::sync::Notify,
+    }
+
+    impl Runtime {
+        fn new(boot: &str) -> Self {
+            Self {
+                boot: Mutex::new(Some(boot.into())),
+                verified: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ContainerInstanceRuntime for Runtime {
+        async fn verify_registration(
+            &self,
+            request: &ServiceRequest,
+            document: &str,
+            signature: &str,
+        ) -> Result<VerifiedContainerInstance, ContainerInstanceVerificationError> {
+            let boot = self.boot.lock().unwrap();
+            if request.account_id != ACCOUNT
+                || request.region != REGION
+                || boot.as_deref() != Some(signature)
+            {
+                return Err(ContainerInstanceVerificationError::AccessDenied);
+            }
+            self.verified.notify_one();
+            Ok(VerifiedContainerInstance {
+                instance_id: document.to_owned(),
+                boot_id: signature.into(),
+                cpu_units: 2048,
+                memory_mib: 1024,
+            })
+        }
+
+        async fn is_connected(&self, account: &str, region: &str, _: &str, boot: &str) -> bool {
+            account == ACCOUNT
+                && region == REGION
+                && self.boot.lock().unwrap().as_deref() == Some(boot)
+        }
+    }
+
+    async fn call(handler: &EcsHandler, operation: &str, input: Value) -> (u16, Value) {
+        let response = handler
+            .handle(super::super::tests::request(
+                operation, input, ACCOUNT, REGION,
+            ))
+            .await;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn registration(cluster: &str, id: &str, proof: &str) -> Value {
+        json!({
+            "cluster": cluster,
+            "instanceIdentityDocument": id,
+            "instanceIdentityDocumentSignature": proof,
+        })
+    }
+
+    #[tokio::test]
+    async fn registration_is_durable_scoped_and_bound_to_current_boot() {
+        // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_RegisterContainerInstance.html
+        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let database =
+            Arc::new(locallycloud_state::StateDb::open(dir.path().join("state.sqlite3")).unwrap());
+        let persistence = Arc::new(
+            Persistence::new(
+                database,
+                locallycloud_state::StateCipher::ephemeral().unwrap(),
+            )
+            .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::new("boot-a"));
+        let mut handler = EcsHandler::new();
+        handler.container_runtime = Some(runtime.clone());
+        handler.persistence = Some(persistence.clone());
+        for cluster in ["hosts", "other"] {
+            assert_eq!(
+                call(&handler, "CreateCluster", json!({"clusterName": cluster}))
+                    .await
+                    .0,
+                200
+            );
+        }
+        let mut request = registration("hosts", "i-local", "boot-a");
+        request["totalResources"] = json!([{"name":"CPU", "type":"INTEGER", "integerValue":2049}]);
+        assert_eq!(
+            call(&handler, "RegisterContainerInstance", request.clone())
+                .await
+                .0,
+            400
+        );
+        let list = call(
+            &handler,
+            "ListContainerInstances",
+            json!({"cluster":"hosts"}),
+        )
+        .await;
+        assert_eq!(
+            list,
+            (200, json!({"containerInstanceArns":[], "nextToken":null}))
+        );
+        request["totalResources"][0]["integerValue"] = json!(1024);
+        let (status, first) = call(&handler, "RegisterContainerInstance", request.clone()).await;
+        assert_eq!(status, 200, "{first}");
+        let arn = first["containerInstance"]["containerInstanceArn"].clone();
+        assert_eq!(
+            first["containerInstance"]["registeredResources"][0]["integerValue"],
+            1024
+        );
+        assert_eq!(
+            call(&handler, "RegisterContainerInstance", request.clone()).await,
+            (200, first)
+        );
+        assert_eq!(
+            call(
+                &handler,
+                "RegisterContainerInstance",
+                registration("other", "i-local", "boot-a")
+            )
+            .await
+            .0,
+            400
+        );
+        assert_eq!(
+            call(&handler, "DeleteCluster", json!({"cluster":"hosts"}))
+                .await
+                .1["__type"],
+            "ClusterContainsContainerInstancesException"
+        );
+        let cluster = call(&handler, "DescribeClusters", json!({"clusters":["hosts"]}))
+            .await
+            .1;
+        assert_eq!(
+            cluster["clusters"][0]["registeredContainerInstancesCount"],
+            1
+        );
+        let (status, _) = call(
+            &handler,
+            "RegisterContainerInstance",
+            registration("hosts", "i-second", "boot-a"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let page = call(
+            &handler,
+            "ListContainerInstances",
+            json!({"cluster":"hosts","maxResults":1}),
+        )
+        .await
+        .1;
+        let second = call(
+            &handler,
+            "ListContainerInstances",
+            json!({"cluster":"hosts","maxResults":1,"nextToken": page["nextToken"]}),
+        )
+        .await
+        .1;
+        assert_eq!(second["containerInstanceArns"].as_array().unwrap().len(), 1);
+        assert_ne!(
+            page["containerInstanceArns"],
+            second["containerInstanceArns"]
+        );
+        assert!(second["nextToken"].is_null());
+
+        let mut restored = EcsHandler::new();
+        restored.state = Arc::new(Mutex::new(persistence.restore().unwrap()));
+        restored.persistence = Some(persistence.clone());
+        restored.container_runtime = Some(runtime.clone());
+        *runtime.boot.lock().unwrap() = Some("boot-b".into());
+        let describe = json!({"cluster":"hosts", "containerInstances":[arn.clone()]});
+        assert_eq!(
+            call(&restored, "DescribeContainerInstances", describe.clone())
+                .await
+                .1["containerInstances"][0]["agentConnected"],
+            false
+        );
+        assert_eq!(
+            call(&restored, "RegisterContainerInstance", request.clone())
+                .await
+                .0,
+            400
+        );
+        request["instanceIdentityDocumentSignature"] = json!("boot-b");
+        request["containerInstanceArn"] = arn.clone();
+        assert_eq!(
+            call(&restored, "RegisterContainerInstance", request)
+                .await
+                .1["containerInstance"]["containerInstanceArn"],
+            arn
+        );
+        assert_eq!(
+            call(&restored, "DescribeContainerInstances", describe.clone())
+                .await
+                .1["containerInstances"][0]["agentConnected"],
+            true
+        );
+        assert_eq!(
+            call(
+                &restored,
+                "DeregisterContainerInstance",
+                json!({"cluster":"hosts", "containerInstance": arn})
+            )
+            .await
+            .1["containerInstance"]["status"],
+            "INACTIVE"
+        );
+        restored.state = Arc::new(Mutex::new(persistence.restore().unwrap()));
+        assert_eq!(
+            call(&restored, "DescribeContainerInstances", describe)
+                .await
+                .1["failures"][0]["reason"],
+            "MISSING"
+        );
+    }
+
+    #[test]
+    fn cancelled_registration_holds_mutation_order_until_its_write_finishes() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let runtime = Arc::new(Runtime::new("boot-a"));
+                let mut handler = EcsHandler::new();
+                handler.container_runtime = Some(runtime.clone());
+                let handler = Arc::new(handler);
+                assert_eq!(
+                    call(&handler, "CreateCluster", json!({"clusterName":"hosts"}))
+                        .await
+                        .0,
+                    200
+                );
+
+                let (unblock, blocked) = tokio::sync::oneshot::channel();
+                let occupied = tokio::task::spawn_blocking(|| blocked.blocking_recv());
+                let old_handler = handler.clone();
+                let old = tokio::spawn(async move {
+                    call(
+                        &old_handler,
+                        "RegisterContainerInstance",
+                        registration("hosts", "i-local", "boot-a"),
+                    )
+                    .await
+                });
+                // This current-thread receiver runs after verification queued its blocking write.
+                runtime.verified.notified().await;
+                old.abort();
+                assert!(old.await.unwrap_err().is_cancelled());
+                let still_ordered = handler.reconcile_lock.try_lock().is_err();
+                *runtime.boot.lock().unwrap() = Some("boot-b".into());
+                unblock.send(()).unwrap();
+                occupied.await.unwrap().unwrap();
+
+                assert!(still_ordered);
+                let fresh = call(
+                    &handler,
+                    "RegisterContainerInstance",
+                    registration("hosts", "i-local", "boot-b"),
+                )
+                .await;
+                assert_eq!(fresh.0, 200);
+                let arn = &fresh.1["containerInstance"]["containerInstanceArn"];
+                assert_eq!(
+                    call(
+                        &handler,
+                        "DescribeContainerInstances",
+                        json!({"cluster":"hosts","containerInstances":[arn]})
+                    )
+                    .await
+                    .1["containerInstances"][0]["agentConnected"],
+                    true
+                );
+            });
+    }
+}

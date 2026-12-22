@@ -141,6 +141,13 @@ impl Persistence {
                     state.tasks.insert((scope.clone(), arn.clone()), record);
                     state.task_tokens.insert((scope, name), (fingerprint, arn));
                 }
+                container_instances::ENTITY_KIND => {
+                    state.restore_container_instance(
+                        scope,
+                        &name,
+                        serde_json::from_slice(&clear)?,
+                    )?;
+                }
                 _ => return Err(std::io::Error::other("unsupported ECS entity kind").into()),
             }
         }

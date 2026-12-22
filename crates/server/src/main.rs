@@ -865,10 +865,11 @@ async fn main() {
     if let Some(handler) = &lambda_handler {
         handler.attach_private_connections(ecs_runtime.clone());
     }
-    let ecs_recovery = match locallycloud_ecs::register_with_state(
+    let ecs_recovery = match locallycloud_ecs::register_with_state_and_container_instances(
         &registry,
         Some(ecs_runtime.clone()),
         state.clone(),
+        ec2_runtime.clone(),
     )
     .await
     {

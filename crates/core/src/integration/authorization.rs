@@ -384,9 +384,15 @@ pub trait AuthorizationEvaluator: Send + Sync {
         _account: &str,
         _region: &str,
         _instance_id: &str,
+        _boot_id: &str,
         _profile: &Ec2InstanceProfile,
     ) -> Result<ServiceRoleCredentials, AuthorizationError> {
         Err(AuthorizationError::Denied)
+    }
+
+    /// Check server-issued EC2 boot provenance after authenticating the wire request.
+    fn ec2_session_matches_boot(&self, _caller: &RequestIdentity, _boot_id: &str) -> bool {
+        false
     }
 
     /// Issue credentials bound to a role trusted by the named service.
@@ -532,6 +538,25 @@ pub fn verified_caller(
         }
     }
     Ok((request_identity, delegated_identity))
+}
+
+/// Require a signed external request instead of a service-delegated identity.
+pub fn verified_external_caller(
+    evaluator: &dyn AuthorizationEvaluator,
+    request: &crate::handler::ServiceRequest,
+) -> Result<RequestIdentity, AuthorizationError> {
+    if request
+        .headers
+        .get("x-locallycloud-verified-external-sigv4")
+        .is_none_or(|value| value != "1")
+    {
+        return Err(AuthorizationError::Denied);
+    }
+    let (caller, delegated) = verified_caller(evaluator, request)?;
+    if delegated.is_some() {
+        return Err(AuthorizationError::Denied);
+    }
+    Ok(caller)
 }
 
 /// Authenticate an explicit IAM-protected execute-api route using its original wire request.

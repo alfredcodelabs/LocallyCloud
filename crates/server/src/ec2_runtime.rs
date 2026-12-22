@@ -9,6 +9,10 @@ use std::time::Duration;
 
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
 use locallycloud_compute::youki::YoukiRuntime;
+use locallycloud_core::handler::ServiceRequest;
+use locallycloud_core::integration::ecs::{
+    ContainerInstanceRuntime, ContainerInstanceVerificationError, VerifiedContainerInstance,
+};
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{InstanceLaunchIdentity, InstanceRuntime, InstanceSpec};
 use tokio::net::TcpStream;
@@ -16,6 +20,11 @@ use tokio::net::TcpStream;
 #[path = "ec2_metadata.rs"]
 mod metadata;
 use metadata::MetadataSetup;
+
+const DEMO_MEMORY_MIB: u32 = 1024;
+const DEMO_VCPU_COUNT: u32 = 2;
+const CPU_UNITS_PER_VCPU: u32 = 1024;
+const DEMO_CPU_UNITS: u32 = DEMO_VCPU_COUNT * CPU_UNITS_PER_VCPU;
 
 fn configured_path<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -116,6 +125,17 @@ impl Ec2OciRuntime {
         }
         Ok(runtime.as_ref().expect("runtime initialized").clone())
     }
+
+    fn metadata_for(&self, instance_id: &str) -> Option<Arc<MetadataSetup>> {
+        self.metadata.lock().ok()?.get(instance_id).cloned()
+    }
+
+    async fn current_boot_is_running(&self, instance_id: &str, setup: &Arc<MetadataSetup>) -> bool {
+        self.instance_running(instance_id).await
+            && self
+                .metadata_for(instance_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, setup))
+    }
 }
 
 #[async_trait::async_trait]
@@ -154,18 +174,17 @@ impl InstanceRuntime for Ec2OciRuntime {
             image: rootfs.display().to_string(),
             command: vec!["/bin/httpd".into(), spec.guest_port.to_string()],
             env: Default::default(),
-            memory_mb: 1024,
-            vcpu_count: 2,
+            memory_mb: DEMO_MEMORY_MIB,
+            vcpu_count: DEMO_VCPU_COUNT,
         };
         let setup = Arc::new(MetadataSetup::new(spec, identity, self.registry.clone())?);
-        let cpu_units = task.vcpu_count * 1024;
         runtime
             .start_isolated_service_with_setup(
                 &spec.instance_id,
                 &task,
                 spec.guest_port,
                 Duration::from_secs(self.config.startup_timeout_secs),
-                cpu_units,
+                DEMO_CPU_UNITS,
                 setup.clone(),
             )
             .await
@@ -220,11 +239,7 @@ impl InstanceRuntime for Ec2OciRuntime {
         let Ok(runtime) = self.runtime() else {
             return false;
         };
-        let previous = self
-            .metadata
-            .lock()
-            .ok()
-            .and_then(|workers| workers.get(instance_id).cloned());
+        let previous = self.metadata_for(instance_id);
         let running = matches!(
             runtime.task_state(instance_id).await,
             Ok(TaskState::Running)
@@ -240,6 +255,55 @@ impl InstanceRuntime for Ec2OciRuntime {
             }
         }
         running
+    }
+}
+
+#[async_trait::async_trait]
+impl ContainerInstanceRuntime for Ec2OciRuntime {
+    async fn verify_registration(
+        &self,
+        request: &ServiceRequest,
+        document: &str,
+        signature: &str,
+    ) -> Result<VerifiedContainerInstance, ContainerInstanceVerificationError> {
+        use ContainerInstanceVerificationError::InvalidIdentity;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct InstanceDocument {
+            instance_id: String,
+        }
+
+        let InstanceDocument { instance_id } =
+            serde_json::from_str(document).map_err(|_| InvalidIdentity)?;
+        let setup = self.metadata_for(&instance_id).ok_or(InvalidIdentity)?;
+        setup.verify_registration(request, document, signature)?;
+        let boot_id = setup
+            .boot_id(&request.account_id, &request.region)
+            .ok_or(InvalidIdentity)?;
+        if !self.current_boot_is_running(&instance_id, &setup).await {
+            return Err(InvalidIdentity);
+        }
+        Ok(VerifiedContainerInstance {
+            instance_id,
+            boot_id: boot_id.to_owned(),
+            cpu_units: DEMO_CPU_UNITS,
+            memory_mib: DEMO_MEMORY_MIB,
+        })
+    }
+
+    async fn is_connected(
+        &self,
+        account: &str,
+        region: &str,
+        instance_id: &str,
+        boot_id: &str,
+    ) -> bool {
+        let Some(setup) = self.metadata_for(instance_id) else {
+            return false;
+        };
+        setup.boot_id(account, region) == Some(boot_id)
+            && self.current_boot_is_running(instance_id, &setup).await
     }
 }
 

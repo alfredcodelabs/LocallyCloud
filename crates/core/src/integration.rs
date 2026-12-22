@@ -38,6 +38,7 @@ pub mod correlation;
 pub mod delivery;
 pub mod dynamodb;
 pub mod ecr;
+pub mod ecs;
 pub mod email;
 pub mod guest;
 pub mod iam;
@@ -1025,10 +1026,17 @@ impl InternalDispatcher {
                 && execute_api_management_path(uri.path()));
         // Private ingress authenticates the exact Authorization scheme at its mandatory
         // endpoint-policy gate, including in permissive mode. Bearer tokens stay anonymous.
-        let verify_external = strict_external
+        let ecs_boot_registration = decision.service_name.as_str() == "ecs"
+            && x_amz_target.as_deref() == Some(ecs::REGISTER_CONTAINER_INSTANCE_TARGET);
+        let verify_external = scope.is_none()
             && private_ingress.is_none()
-            && (!public_request
-                || claims_sigv4_identity(authorization.as_deref(), x_amz_credential.as_deref()));
+            && (ecs_boot_registration
+                || (strict_external
+                    && (!public_request
+                        || claims_sigv4_identity(
+                            authorization.as_deref(),
+                            x_amz_credential.as_deref(),
+                        ))));
         let admitted_account = if verify_ecr_token || verify_external {
             let signing_service = match decision.service_name.as_str() {
                 "streams.dynamodb" => "dynamodb",
@@ -1143,7 +1151,7 @@ impl InternalDispatcher {
                                 }
                             }
                             native_headers.remove("x-locallycloud-verified-ecr-sigv4");
-                            // Only Core can attest that an external caller passed strict SigV4.
+                            // Only Core can attest that an external caller passed SigV4.
                             // Strip any client-supplied value before native dispatch.
                             native_headers.remove("x-locallycloud-verified-external-sigv4");
                             native_headers.remove("x-locallycloud-verified-internal-scope");
@@ -1165,7 +1173,7 @@ impl InternalDispatcher {
                                     HeaderValue::from_static("1"),
                                 );
                             }
-                            if strict_external && verify_external {
+                            if verify_external {
                                 native_headers.insert(
                                     "x-locallycloud-verified-external-sigv4",
                                     HeaderValue::from_static("1"),
@@ -2985,6 +2993,23 @@ mod tests {
                     } else {
                         200
                     }
+                );
+                headers.insert(
+                    "x-amz-target",
+                    HeaderValue::from_static(ecs::REGISTER_CONTAINER_INSTANCE_TARGET),
+                );
+                let registration = dispatcher
+                    .dispatch(
+                        &Method::POST,
+                        &"/".parse().unwrap(),
+                        &headers,
+                        Bytes::from_static(b"{}"),
+                        "ecs-boot-registration",
+                    )
+                    .await;
+                assert_eq!(
+                    registration.status(),
+                    if accepts_signature { 200 } else { 403 }
                 );
             }
         }

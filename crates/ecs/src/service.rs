@@ -11,6 +11,7 @@ use http::{HeaderMap, Method};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
+use locallycloud_core::integration::ecs::ContainerInstanceRuntime;
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 #[cfg(test)]
 use locallycloud_core::integration::InternalDispatcher;
@@ -26,6 +27,9 @@ const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const MAX_BODY: usize = 1024 * 1024;
 #[path = "authorization.rs"]
 mod authorization;
+#[path = "container_instances.rs"]
+mod container_instances;
+use container_instances::ContainerInstanceRecord;
 #[path = "persistence.rs"]
 mod persistence;
 use persistence::{PersistError, Persistence};
@@ -65,6 +69,8 @@ impl Scope {
 #[derive(Default)]
 struct State {
     clusters: BTreeMap<(Scope, String), ClusterRecord>,
+    container_instances: BTreeMap<(Scope, String, Uuid), ContainerInstanceRecord>,
+    container_instances_by_ec2: BTreeMap<(Scope, String), (String, Uuid)>,
     definitions: BTreeMap<(Scope, String), Vec<Value>>,
     tasks: BTreeMap<(Scope, String), TaskRecord>,
     task_tokens: BTreeMap<(Scope, String), (String, String)>,
@@ -238,6 +244,7 @@ struct ServiceRecord {
 pub(crate) struct EcsHandler {
     state: Arc<Mutex<State>>,
     runtime: Option<Arc<dyn TaskRuntime>>,
+    pub(crate) container_runtime: Option<Arc<dyn ContainerInstanceRuntime>>,
     reconcile_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     dispatcher: Option<Arc<InternalDispatcher>>,
@@ -255,6 +262,7 @@ impl EcsHandler {
         Self {
             state: Arc::new(Mutex::new(State::default())),
             runtime,
+            container_runtime: None,
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             dispatcher: None,
@@ -305,6 +313,7 @@ impl EcsHandler {
         Self {
             state: self.state.clone(),
             runtime: self.runtime.clone(),
+            container_runtime: self.container_runtime.clone(),
             reconcile_lock: self.reconcile_lock.clone(),
             #[cfg(test)]
             dispatcher: self.dispatcher.clone(),
@@ -717,7 +726,13 @@ impl EcsHandler {
                 self.describe_capacity_providers(decode(&request.body)?, &scope)
             }
             "ListClusters" => self.list_clusters(decode(&request.body)?, &scope),
+            "ListContainerInstances" => {
+                self.list_container_instances(decode(&request.body)?, &scope)
+            }
             "DeleteCluster" => self.delete_cluster(decode(&request.body)?, &scope),
+            "DeregisterContainerInstance" => {
+                self.deregister_container_instance(decode(&request.body)?, &scope)
+            }
             "RegisterTaskDefinition" => {
                 let input: RegisterTaskDefinition = decode(&request.body)?;
                 self.authorize_roles(
@@ -784,6 +799,14 @@ impl EcsHandler {
                     .await
             }
             "ListTasks" => self.list_tasks(decode(&request.body)?, &Scope::new(request)),
+            "RegisterContainerInstance" => {
+                self.register_container_instance(decode(&request.body)?, request)
+                    .await
+            }
+            "DescribeContainerInstances" => {
+                self.describe_container_instances(decode(&request.body)?, &Scope::new(request))
+                    .await
+            }
             _ => {
                 if self.persistence.is_none() {
                     return self.process(request);
@@ -2312,6 +2335,13 @@ impl EcsHandler {
         let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
         let mut record = active_cluster(&state, scope, &name)?.clone();
         if state
+            .cluster_container_instances(scope, &name)
+            .next()
+            .is_some()
+        {
+            return Err(EcsError::ClusterContainsContainerInstances);
+        }
+        if state
             .services
             .iter()
             .any(|((service_scope, service_cluster, _), _)| {
@@ -2674,7 +2704,7 @@ fn cluster_value(state: &State, scope: &Scope, name: &str, record: &ClusterRecor
     };
     json!({"clusterArn": scope.cluster_arn(name), "clusterName": name,
         "status": if record.active {"ACTIVE"} else {"INACTIVE"},
-        "registeredContainerInstancesCount": 0,
+        "registeredContainerInstancesCount": state.cluster_container_instances(scope, name).count(),
         "runningTasksCount": tasks().filter(|(_, task)| task.status == "RUNNING").count(),
         "pendingTasksCount": tasks().filter(|(_, task)| task.status == "PENDING").count(),
         "activeServicesCount": active_services,
@@ -3024,6 +3054,8 @@ enum EcsError {
     Client(String),
     InvalidParameter(String),
     ClusterNotFound(String),
+    ClusterContainsContainerInstances,
+    UnsupportedMember(&'static str),
     ResourceInUse(String),
     UnknownOperation,
     Internal,
@@ -3062,6 +3094,16 @@ impl From<EcsError> for AwsError {
             EcsError::ClusterNotFound(name) => AwsError::new(
                 "ClusterNotFoundException",
                 format!("Cluster {name} was not found"),
+                400,
+            ),
+            EcsError::ClusterContainsContainerInstances => AwsError::new(
+                "ClusterContainsContainerInstancesException",
+                "Cluster contains registered container instances",
+                400,
+            ),
+            EcsError::UnsupportedMember(member) => AwsError::new(
+                "UnsupportedOperation",
+                format!("ECS does not support {member}"),
                 400,
             ),
             EcsError::ResourceInUse(message) => {
@@ -3132,7 +3174,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
 
-    fn request(op: &str, body: Value, account: &str, region: &str) -> ServiceRequest {
+    pub(super) fn request(op: &str, body: Value, account: &str, region: &str) -> ServiceRequest {
         let mut headers = HeaderMap::new();
         headers.insert(http::header::CONTENT_TYPE, CONTENT_TYPE.parse().unwrap());
         headers.insert(

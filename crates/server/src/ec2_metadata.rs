@@ -10,20 +10,27 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::Router;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use hmac::{Hmac, Mac};
 use http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use locallycloud_compute::runtime::RuntimeError;
 use locallycloud_compute::youki::{IsolatedGuestSetup, YoukiRuntime};
 use locallycloud_core::integration::authorization::{
-    AuthorizationError, AuthorizationEvaluator, Ec2InstanceProfile,
+    verified_external_caller, AuthorizationError, AuthorizationEvaluator, Ec2InstanceProfile,
     ServiceRoleAuthorizationRequest, ServiceRoleCredentials,
 };
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
+use locallycloud_core::{
+    handler::ServiceRequest, integration::ecs::ContainerInstanceVerificationError,
+};
 use locallycloud_ec2::{InstanceLaunchIdentity, InstanceSpec};
+use sha2::Sha256;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::ecs_guest::LimitedListener;
 
@@ -36,6 +43,8 @@ const MAX_ACTIVE_SESSIONS: usize = 64;
 const MAX_METADATA_CONNECTIONS: usize = 8;
 const CREDENTIAL_REFRESH_WINDOW: time::Duration = time::Duration::minutes(5);
 const EC2_PRINCIPAL: &str = "ec2.amazonaws.com";
+const DOCUMENT_MAC_BYTES: usize = 32;
+type DocumentMac = Hmac<Sha256>;
 
 struct CachedCredentials {
     credentials: ServiceRoleCredentials,
@@ -48,12 +57,21 @@ struct ProfileMetadata {
     account: String,
     region: String,
     instance_id: String,
+    boot_id: String,
+    document_key: Zeroizing<[u8; 16]>,
     attached_at: String,
     registry: Weak<ServiceRegistry>,
     credentials: tokio::sync::Mutex<Option<CachedCredentials>>,
 }
 
 impl ProfileMetadata {
+    fn document_mac(&self, document: &str) -> DocumentMac {
+        let mut mac = DocumentMac::new_from_slice(self.document_key.as_ref())
+            .expect("HMAC accepts every key length");
+        mac.update(document.as_bytes());
+        mac
+    }
+
     fn evaluator(&self) -> Result<Arc<dyn AuthorizationEvaluator>, StatusCode> {
         self.registry
             .upgrade()
@@ -112,6 +130,15 @@ impl Metadata {
         Router::new()
             .route("/latest/api/token", put(issue_token))
             .route("/latest/dynamic/instance-identity/document", get(document))
+            .route("/latest/dynamic/instance-identity/document/", get(document))
+            .route(
+                "/latest/dynamic/instance-identity/signature",
+                get(signature),
+            )
+            .route(
+                "/latest/dynamic/instance-identity/signature/",
+                get(signature),
+            )
             .route("/latest/meta-data/iam/info", get(profile_info))
             .route("/latest/meta-data/iam/security-credentials", get(role_name))
             .route(
@@ -213,6 +240,24 @@ fn iam_metadata_response(value: String) -> Response {
     response
 }
 
+async fn signature(
+    State(metadata): State<Arc<Metadata>>,
+    version: Version,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Result<Response, StatusCode> {
+    let profile = profile_from_request(&metadata, version, &headers, method, &uri)?;
+    Ok(iam_metadata_response(
+        STANDARD.encode(
+            profile
+                .document_mac(&metadata.document)
+                .finalize()
+                .into_bytes(),
+        ),
+    ))
+}
+
 async fn profile_info(
     State(metadata): State<Arc<Metadata>>,
     version: Version,
@@ -274,6 +319,7 @@ async fn role_credentials(
                 &worker_profile.account,
                 &worker_profile.region,
                 &worker_profile.instance_id,
+                &worker_profile.boot_id,
                 &worker_profile.binding,
             )
         })
@@ -362,6 +408,8 @@ impl MetadataSetup {
                 account: identity.account_id.to_owned(),
                 region: identity.region.to_owned(),
                 instance_id: spec.instance_id.clone(),
+                boot_id: Uuid::new_v4().to_string(),
+                document_key: Zeroizing::new(*Uuid::new_v4().as_bytes()),
                 attached_at: pending_time,
                 registry,
                 credentials: tokio::sync::Mutex::new(None),
@@ -376,6 +424,59 @@ impl MetadataSetup {
             closed: Arc::new(AtomicBool::new(false)),
             server: Mutex::new(None),
         })
+    }
+
+    pub(super) fn boot_id(&self, account: &str, region: &str) -> Option<&str> {
+        self.metadata.profile.as_ref().and_then(|profile| {
+            (profile.account == account && profile.region == region)
+                .then_some(profile.boot_id.as_str())
+        })
+    }
+
+    pub(super) fn verify_registration(
+        &self,
+        request: &ServiceRequest,
+        document: &str,
+        signature: &str,
+    ) -> Result<(), ContainerInstanceVerificationError> {
+        use ContainerInstanceVerificationError::{AccessDenied, InvalidIdentity, Unavailable};
+
+        let profile = self.metadata.profile.as_ref().ok_or(InvalidIdentity)?;
+        if self.boot_id(&request.account_id, &request.region).is_none()
+            || document != self.metadata.document
+        {
+            return Err(InvalidIdentity);
+        }
+        let mut bytes = [0; DOCUMENT_MAC_BYTES];
+        let len = STANDARD
+            .decode_slice(signature.trim(), &mut bytes)
+            .map_err(|_| InvalidIdentity)?;
+        if len != bytes.len() {
+            return Err(InvalidIdentity);
+        }
+        profile
+            .document_mac(document)
+            .verify_slice(&bytes)
+            .map_err(|_| InvalidIdentity)?;
+
+        let evaluator = profile.evaluator().map_err(|_| Unavailable)?;
+        let caller =
+            verified_external_caller(evaluator.as_ref(), request).map_err(|_| AccessDenied)?;
+        if !evaluator.ec2_session_matches_boot(&caller, &profile.boot_id) {
+            return Err(AccessDenied);
+        }
+        profile
+            .verify_binding(evaluator.as_ref())
+            .map_err(|status| match status {
+                StatusCode::SERVICE_UNAVAILABLE => Unavailable,
+                _ => AccessDenied,
+            })?;
+        profile
+            .verify_trust(evaluator.as_ref())
+            .map_err(|error| match error {
+                AuthorizationError::Unavailable | AuthorizationError::Internal => Unavailable,
+                AuthorizationError::Denied | AuthorizationError::InvalidRequest => AccessDenied,
+            })
     }
 }
 
@@ -534,6 +635,7 @@ mod tests {
             _: &str,
             _: &str,
             _: &str,
+            _: &str,
             _: &Ec2InstanceProfile,
         ) -> Result<ServiceRoleCredentials, AuthorizationError> {
             self.issued.fetch_add(1, Ordering::Relaxed);
@@ -573,6 +675,8 @@ mod tests {
             account: "111122223333".into(),
             region: "us-east-1".into(),
             instance_id: "i-0123456789abcdef0".into(),
+            boot_id: Uuid::new_v4().to_string(),
+            document_key: Zeroizing::new(*Uuid::new_v4().as_bytes()),
             attached_at: "2026-12-22T00:00:00Z".into(),
             registry: Arc::downgrade(&registry),
             credentials: tokio::sync::Mutex::new(None),

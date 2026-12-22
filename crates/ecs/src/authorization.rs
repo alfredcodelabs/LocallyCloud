@@ -50,6 +50,22 @@ impl EcsHandler {
                 vec![scope.cluster_arn(&cluster_name(&scope, required(&input, "cluster")?)?)]
             }
             "DescribeCapacityProviders" => vec![scope.fargate_provider_arn()],
+            "RegisterContainerInstance"
+            | "ListContainerInstances"
+            | "DeregisterContainerInstance" => {
+                vec![scope.cluster_arn(&cluster()?)]
+            }
+            "DescribeContainerInstances" => {
+                let cluster = cluster()?;
+                strings(
+                    &input["containerInstances"],
+                    container_instances::MAX_CONTAINER_INSTANCES,
+                )?
+                .into_iter()
+                .filter_map(|identifier| scope.container_instance_id(&cluster, identifier))
+                .map(|id| scope.container_instance_arn(&cluster, id))
+                .collect()
+            }
             "DescribeClusters" => match input.get("clusters") {
                 Some(values) => strings(values, 100)?
                     .into_iter()
@@ -98,6 +114,7 @@ impl EcsHandler {
                 | "StopTask"
                 | "DescribeTasks"
                 | "ListTasks"
+                | "DescribeContainerInstances"
         ) {
             context.insert("ecs:cluster".into(), vec![scope.cluster_arn(&cluster()?)]);
         }

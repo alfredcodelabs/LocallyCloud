@@ -24,6 +24,8 @@ pub(crate) struct SessionAttributes {
     pub(crate) source_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ec2_role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ec2_boot_id: Option<String>,
 }
 
 pub(crate) struct AssumeRoleAttributes {
@@ -66,6 +68,7 @@ impl AssumeRoleAttributes {
                 .collect(),
             source_identity,
             ec2_role_id: None,
+            ec2_boot_id: None,
         };
         if let Some(inherited) = inherited {
             for (key, value) in &inherited.tags {

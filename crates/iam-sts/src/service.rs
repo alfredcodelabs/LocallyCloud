@@ -1065,6 +1065,7 @@ impl AuthorizationEvaluator for IamStsState {
         account: &str,
         region: &str,
         instance_id: &str,
+        boot_id: &str,
         profile: &Ec2InstanceProfile,
     ) -> Result<ServiceRoleCredentials, AuthorizationError> {
         let profile_name = profile
@@ -1111,6 +1112,7 @@ impl AuthorizationEvaluator for IamStsState {
         )?;
         let attrs = crate::session_attributes::SessionAttributes {
             ec2_role_id: Some(role.role_id.clone()),
+            ec2_boot_id: Some(boot_id.into()),
             ..Default::default()
         };
         let creds =
@@ -1122,6 +1124,17 @@ impl AuthorizationEvaluator for IamStsState {
             session_token: creds.session_token,
             expiration: creds.expiration,
         })
+    }
+
+    fn ec2_session_matches_boot(&self, caller: &RequestIdentity, boot_id: &str) -> bool {
+        caller
+            .access_key_id
+            .as_deref()
+            .and_then(|key| self.sessions.resolve(key))
+            .is_some_and(|session| {
+                session.account == caller.account_id
+                    && session.attributes.ec2_boot_id.as_deref() == Some(boot_id)
+            })
     }
 
     fn issue_service_role_credentials(
@@ -3297,6 +3310,7 @@ mod tests {
         let account = "111122223333";
         let region = "us-east-1";
         let instance_id = "i-0123456789abcdef0";
+        let boot_id = "first-boot";
         let store = Arc::new(IamStore::new());
         let state = IamStsState::new(store.clone(), Arc::new(SessionStore::new()));
         let create_profile = QueryRequest::parse(b"InstanceProfileName=daemon&Path=/compute/");
@@ -3342,7 +3356,7 @@ mod tests {
             );
         }
         let credentials = state
-            .issue_ec2_instance_profile_credentials(account, region, instance_id, &profile)
+            .issue_ec2_instance_profile_credentials(account, region, instance_id, boot_id, &profile)
             .unwrap();
         let session = state.sessions.resolve(&credentials.access_key_id).unwrap();
         assert_eq!(
@@ -3352,12 +3366,25 @@ mod tests {
         assert!(state
             .signing_credentials(account, &credentials.access_key_id)
             .is_some());
+        let caller = RequestIdentity {
+            account_id: account.into(),
+            access_key_id: Some(credentials.access_key_id.clone()),
+            arn: None,
+        };
+        assert!(state.ec2_session_matches_boot(&caller, boot_id));
+        assert!(!state.ec2_session_matches_boot(&caller, "second-boot"));
 
         store.remove_instance_profile(account, "daemon").unwrap();
         iam::create_instance_profile(&store, account, &create_profile).unwrap();
         iam::add_role_to_instance_profile(&store, account, &associate).unwrap();
         assert!(matches!(
-            state.issue_ec2_instance_profile_credentials(account, region, instance_id, &profile),
+            state.issue_ec2_instance_profile_credentials(
+                account,
+                region,
+                instance_id,
+                boot_id,
+                &profile
+            ),
             Err(AuthorizationError::Denied)
         ));
         let replacement = state
@@ -3370,6 +3397,7 @@ mod tests {
                 account,
                 region,
                 instance_id,
+                boot_id,
                 &replacement
             ),
             Err(AuthorizationError::Denied)

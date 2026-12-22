@@ -122,6 +122,7 @@ time.workspace = true
 libc = "0.2"
 reqwest.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 zeroize.workspace = true
 base64.workspace = true
 
@@ -133,6 +134,3 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs
 
 [build-dependencies]
 flate2.workspace = true
-
-[dev-dependencies]
-hmac.workspace = true
