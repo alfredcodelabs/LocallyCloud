@@ -39,6 +39,7 @@ mod bridge_network;
 use bridge_network::BridgeNetwork;
 pub use bridge_network::BridgeNetworkError;
 mod instance_profile;
+mod network_acl;
 use instance_profile::InstanceProfileBinding;
 use locallycloud_core::integration::authorization::Ec2InstanceProfile;
 mod security_group_tags;
@@ -1209,6 +1210,7 @@ impl Ec2Handler {
             "ModifyVpcAttribute" => self.modify_vpc_attribute(key, input),
             "DescribeVpcAttribute" => self.describe_vpc_attribute(key, input),
             "DescribeVpcs" => self.describe_visible_vpcs(req, input),
+            "DescribeNetworkAcls" => self.describe_network_acls(key, req, input),
             "CreateDhcpOptions" => self.create_dhcp_options(key, input),
             "DescribeDhcpOptions" => self.describe_dhcp_options(key, req, input),
             "AssociateDhcpOptions" => self.associate_dhcp_options(key, req, input),
@@ -3472,6 +3474,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "CreateTags",
         "DeleteTags",
         "DescribeVpcs",
+        "DescribeNetworkAcls",
         "ModifyVpcAttribute",
         "DescribeVpcAttribute",
         "DeleteVpc",
@@ -3527,6 +3530,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
 }
 
 enum QueryPageResource {
+    NetworkAcls,
     Instances,
     DhcpOptions,
     NetworkInterfaces,
@@ -3569,6 +3573,12 @@ impl<'a> QueryPage<'a> {
                 "network-interfaces",
                 "eni-",
                 "Pagination cannot be combined with network interface IDs",
+                Self::MIN_RESULTS,
+            ),
+            QueryPageResource::NetworkAcls => (
+                "network-acls",
+                network_acl::ID_PREFIX,
+                "Pagination cannot be combined with network ACL IDs",
                 Self::MIN_RESULTS,
             ),
             QueryPageResource::VpcEndpoints => (
@@ -3616,14 +3626,7 @@ impl<'a> QueryPage<'a> {
             .map(|value| {
                 value
                     .strip_prefix(&prefix)
-                    .and_then(|id| {
-                        id.strip_prefix(id_prefix)
-                            .filter(|suffix| {
-                                matches!(suffix.len(), 8 | 17)
-                                    && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-                            })
-                            .map(|_| id)
-                    })
+                    .filter(|id| ec2_id_suffix(id, id_prefix).is_some())
                     .ok_or_else(|| Ec2Error::new("InvalidNextToken", "Invalid pagination token"))
             })
             .transpose()?;
@@ -4308,6 +4311,12 @@ fn overlaps(a: Ipv4Net, b: Ipv4Net) -> bool {
 
 fn resource_id(prefix: &str) -> String {
     format!("{prefix}-{}", &Uuid::new_v4().simple().to_string()[..17])
+}
+
+fn ec2_id_suffix<'a>(id: &'a str, prefix: &str) -> Option<&'a str> {
+    id.strip_prefix(prefix).filter(|suffix| {
+        matches!(suffix.len(), 8 | 17) && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 fn escape(value: &str) -> String {
