@@ -11,12 +11,19 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::identity::{trusted_role, CallerIdentity, IdentityPropagator};
+use locallycloud_core::integration::request_context::verified_request_context;
+use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+mod origin_access_control;
+use origin_access_control::OriginAccessControl;
 
 const API: &str = "/2020-05-31";
 const NS: &str = "http://cloudfront.amazonaws.com/doc/2020-05-31/";
@@ -35,6 +42,7 @@ struct Config {
     caller_reference: String,
     origin_bucket: String,
     origin_region: String,
+    origin_access_control_id: Option<String>,
     enabled: bool,
     default_root_object: Option<String>,
     ttl: Duration,
@@ -70,6 +78,7 @@ struct Cached {
 struct State {
     distributions: BTreeMap<String, Distribution>,
     caller_refs: HashMap<(String, String), String>,
+    origin_access_controls: HashMap<String, BTreeMap<String, OriginAccessControl>>,
 }
 
 pub struct CloudFrontHandler {
@@ -99,6 +108,9 @@ impl CloudFrontHandler {
             return error("InvalidArgument", 400);
         }
         let path = request.uri.path().trim_end_matches('/');
+        if let Some(response) = self.origin_access_control(request, path) {
+            return response;
+        }
         if path == format!("{API}/distribution") {
             return match request.method {
                 Method::POST => self.create(request),
@@ -133,7 +145,46 @@ impl CloudFrontHandler {
         }
     }
 
+    fn authorize_control_plane(
+        &self,
+        request: &ServiceRequest,
+        action: &str,
+        resource: String,
+    ) -> bool {
+        let Some(registry) = self.registry.upgrade() else {
+            return false;
+        };
+        let Some(evaluator) = registry.authorization_evaluator(&ServiceName::new("iam")) else {
+            return true;
+        };
+        if !evaluator.strict_sigv4_required() {
+            return true;
+        }
+        let identity = RequestIdentity {
+            account_id: request.account_id.clone(),
+            access_key_id: request
+                .headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(RequestIdentity::access_key_from_authorization),
+            arn: None,
+        };
+        evaluator
+            .authorize(AuthorizationRequest {
+                request_identity: identity,
+                delegated_identity: trusted_role(request),
+                source_service: "cloudfront".into(),
+                action: action.into(),
+                resource,
+                context: verified_request_context(request),
+            })
+            .is_ok()
+    }
+
     fn create(&self, request: &ServiceRequest) -> Response {
+        if !self.authorize_control_plane(request, "cloudfront:CreateDistribution", "*".into()) {
+            return error("AccessDenied", 403);
+        }
         let config = match parse_config(&request.body) {
             Ok(config) => config,
             Err(code) => return error(code, 400),
@@ -142,6 +193,9 @@ impl CloudFrontHandler {
             Ok(state) => state,
             Err(_) => return error("InternalError", 500),
         };
+        if !state.accepts_origin_access_control(&request.account_id, &config) {
+            return error("InvalidOriginAccessControl", 400);
+        }
         if state
             .caller_refs
             .contains_key(&(request.account_id.clone(), config.caller_reference.clone()))
@@ -224,6 +278,13 @@ impl CloudFrontHandler {
     }
 
     fn update(&self, request: &ServiceRequest, id: &str) -> Response {
+        if !self.authorize_control_plane(
+            request,
+            "cloudfront:UpdateDistribution",
+            distribution_arn(&request.account_id, id),
+        ) {
+            return error("AccessDenied", 403);
+        }
         let config = match parse_config(&request.body) {
             Ok(config) => config,
             Err(code) => return error(code, 400),
@@ -239,6 +300,9 @@ impl CloudFrontHandler {
             Ok(state) => state,
             Err(_) => return error("InternalError", 500),
         };
+        if !state.accepts_origin_access_control(&request.account_id, &config) {
+            return error("InvalidOriginAccessControl", 400);
+        }
         let Some(dist) = state
             .distributions
             .get_mut(id)
@@ -268,6 +332,13 @@ impl CloudFrontHandler {
     }
 
     fn delete(&self, request: &ServiceRequest, id: &str) -> Response {
+        if !self.authorize_control_plane(
+            request,
+            "cloudfront:DeleteDistribution",
+            distribution_arn(&request.account_id, id),
+        ) {
+            return error("AccessDenied", 403);
+        }
         let Some(match_etag) = request
             .headers
             .get("if-match")
@@ -457,7 +528,7 @@ impl CloudFrontHandler {
         else {
             return viewer_error(404);
         };
-        let (bucket, key, account, region, cached, revision, cache_generation) = {
+        let (bucket, key, account, region, private_origin, cached, revision, cache_generation) = {
             let mut state = match self.state.lock() {
                 Ok(state) => state,
                 Err(_) => return viewer_error(503),
@@ -480,16 +551,18 @@ impl CloudFrontHandler {
             if path.contains("..") || path.len() > 1024 || request.uri.query().is_some() {
                 return viewer_error(400);
             }
+            let private_origin = dist.config.origin_access_control_id.is_some();
             let cached = dist
                 .cache
                 .get(&path)
-                .filter(|entry| entry.expires > Instant::now())
+                .filter(|entry| !private_origin && entry.expires > Instant::now())
                 .cloned();
             (
                 dist.config.origin_bucket.clone(),
                 path,
                 dist.account.clone(),
                 dist.config.origin_region.clone(),
+                private_origin,
                 cached,
                 dist.etag,
                 dist.cache_generation,
@@ -515,6 +588,29 @@ impl CloudFrontHandler {
             Err(_) => return viewer_error(502),
         };
         headers.insert("host", host_value);
+        if private_origin {
+            if !registry
+                .authorization_evaluator(&ServiceName::new("iam"))
+                .is_some_and(|evaluator| evaluator.strict_sigv4_required())
+                || registry.native_handler(&ServiceName::new("s3")).is_none()
+            {
+                return viewer_error(403);
+            }
+            IdentityPropagator::attach(
+                &mut headers,
+                &CallerIdentity::ServicePrincipal {
+                    service: "cloudfront".into(),
+                },
+            );
+            let Ok(source_arn) = HeaderValue::from_str(&distribution_arn(&account, id)) else {
+                return viewer_error(502);
+            };
+            let Ok(source_account) = HeaderValue::from_str(&account) else {
+                return viewer_error(502);
+            };
+            headers.insert("x-locallycloud-source-arn", source_arn);
+            headers.insert("x-locallycloud-source-account", source_account);
+        }
         let response = dispatcher
             .dispatch_scoped(
                 &request.method,
@@ -540,7 +636,9 @@ impl CloudFrontHandler {
                 result = result.header(name, value);
             }
         }
-        if status == StatusCode::OK
+        // Protected reads re-evaluate the bucket policy on every request.
+        if !private_origin
+            && status == StatusCode::OK
             && request.method == Method::GET
             && body.len() <= MAX_OBJECT_BYTES
             && origin_headers.get("set-cookie").is_none()
@@ -619,6 +717,9 @@ fn timestamp() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .expect("RFC3339 timestamp")
+}
+fn distribution_arn(account: &str, id: &str) -> String {
+    format!("arn:aws:cloudfront::{account}:distribution/{id}")
 }
 fn domain(id: &str) -> String {
     format!("{id}.cloudfront.localhost")
@@ -724,11 +825,14 @@ impl Node {
     }
 }
 fn parse_xml(body: &[u8]) -> Result<Node, &'static str> {
+    parse_xml_with_text(body, true)
+}
+fn parse_xml_with_text(body: &[u8], trim_text: bool) -> Result<Node, &'static str> {
     if body.is_empty() || body.len() > MAX_BODY {
         return Err("InvalidArgument");
     }
     let mut reader = Reader::from_reader(body);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(trim_text);
     let mut stack: Vec<Node> = Vec::new();
     let mut result = None;
     let mut count = 0;
@@ -769,6 +873,21 @@ fn parse_xml(body: &[u8]) -> Result<Node, &'static str> {
                 } else if !text.trim().is_empty() {
                     return Err("InvalidArgument");
                 }
+            }
+            Event::GeneralRef(reference) => {
+                let parent = stack.last_mut().ok_or("InvalidArgument")?;
+                let character = match reference.as_ref() {
+                    "amp" => '&',
+                    "lt" => '<',
+                    "gt" => '>',
+                    "apos" => '\'',
+                    "quot" => '"',
+                    _ => reference
+                        .resolve_char_ref()
+                        .map_err(|_| "InvalidArgument")?
+                        .ok_or("InvalidArgument")?,
+                };
+                parent.text.push(character);
             }
             Event::CData(event) => {
                 let text = event.as_ref();
@@ -914,9 +1033,6 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
     if origin.child("S3OriginConfig").is_none()
         || origin.child("CustomOriginConfig").is_some()
         || origin
-            .child("OriginAccessControlId")
-            .is_some_and(|n| !n.text.is_empty())
-        || origin
             .child("OriginPath")
             .is_some_and(|n| !n.text.is_empty())
         || origin.child("CustomHeaders").is_some()
@@ -1005,6 +1121,10 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
         caller_reference: caller_reference.to_owned(),
         origin_bucket: bucket.to_owned(),
         origin_region: region.to_owned(),
+        origin_access_control_id: origin
+            .child("OriginAccessControlId")
+            .map(|n| n.text.clone())
+            .filter(|id| !id.is_empty()),
         enabled,
         default_root_object,
         ttl: Duration::from_secs(ttl),
@@ -1066,7 +1186,7 @@ mod tests {
         }
     }
 
-    fn request(
+    pub(super) fn request(
         method: Method,
         path: &str,
         body: impl Into<Bytes>,
@@ -1105,6 +1225,7 @@ mod tests {
                     caller_reference: "boundary".to_owned(),
                     origin_bucket: String::new(),
                     origin_region: String::new(),
+                    origin_access_control_id: None,
                     enabled: true,
                     default_root_object: None,
                     ttl: Duration::ZERO,

@@ -63,6 +63,8 @@ struct Subnet {
     guard: Arc<()>,
     #[serde(default)]
     tags: BTreeMap<String, String>,
+    #[serde(default)]
+    map_public_ip_on_launch: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1300,6 +1302,7 @@ impl Ec2Handler {
                     owner: req.account_id.clone(),
                     guard: Arc::new(()),
                     tags,
+                    map_public_ip_on_launch: false,
                 };
                 self.persist(&key, &[Change::put("subnet", &id, &subnet)?])?;
                 scope.subnets.insert(id, subnet.clone());
@@ -1309,6 +1312,7 @@ impl Ec2Handler {
                 ))
             }
             "DescribeSubnets" => self.describe_visible_subnets(req, input),
+            "ModifySubnetAttribute" => self.modify_subnet_attribute(key, input),
             "DeleteSubnet" => {
                 input.allow(&["Action", "Version", "SubnetId", "DryRun"])?;
                 input.dry_run()?;
@@ -2629,6 +2633,48 @@ impl Ec2Handler {
         Ok(xml)
     }
 
+    fn modify_subnet_attribute(
+        &self,
+        key: (String, String),
+        input: &Input,
+    ) -> Result<String, Ec2Error> {
+        input.allow(&[
+            "Action",
+            "Version",
+            "SubnetId",
+            "MapPublicIpOnLaunch.Value",
+            "DryRun",
+        ])?;
+        let id = input.required("SubnetId")?;
+        let enabled = input
+            .required("MapPublicIpOnLaunch.Value")?
+            .parse::<bool>()
+            .map_err(|_| {
+                Ec2Error::new(
+                    "InvalidParameterValue",
+                    "MapPublicIpOnLaunch must be true or false",
+                )
+            })?;
+        let mut states = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let subnet = states
+            .get_mut(&key)
+            .and_then(|scope| scope.subnets.get_mut(id))
+            .ok_or_else(|| {
+                Ec2Error::new("InvalidSubnetID.NotFound", "The subnet does not exist")
+            })?;
+        input.dry_run()?;
+        if subnet.map_public_ip_on_launch != enabled {
+            let mut proposed = subnet.clone();
+            proposed.map_public_ip_on_launch = enabled;
+            self.persist(&key, &[Change::put("subnet", id, &proposed)?])?;
+            *subnet = proposed;
+        }
+        Ok("<return>true</return>".into())
+    }
+
     async fn describe_instances(
         &self,
         req: &ServiceRequest,
@@ -3312,6 +3358,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "DeleteVpc",
         "CreateSubnet",
         "DescribeSubnets",
+        "ModifySubnetAttribute",
         "DeleteSubnet",
         "CreateSecurityGroup",
         "DescribeSecurityGroups",
@@ -3363,6 +3410,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
 enum QueryPageResource {
     Instances,
     DhcpOptions,
+    NetworkInterfaces,
 }
 
 struct QueryPage<'a> {
@@ -3393,6 +3441,11 @@ impl<'a> QueryPage<'a> {
                 dhcp::RECORD,
                 "dopt-",
                 "Pagination cannot be combined with DHCP options IDs",
+            ),
+            QueryPageResource::NetworkInterfaces => (
+                "network-interfaces",
+                "eni-",
+                "Pagination cannot be combined with network interface IDs",
             ),
         };
         let size = input.one("MaxResults")?;
@@ -3946,7 +3999,46 @@ fn group_xml(group: &SecurityGroup) -> String {
         escape(&group.owner), escape(&group.id), escape(&group.name), escape(&group.description), escape(&group.vpc_id), tags_xml(&group.tags))
 }
 
+struct NetworkInterfaceProjection {
+    endpoint_owned: bool,
+    status: &'static str,
+}
+
+impl NetworkInterfaceProjection {
+    fn new(eni: &NetworkInterface, scope: &ScopeState) -> Self {
+        let endpoint_owned = scope
+            .vpc_endpoints
+            .values()
+            .any(|endpoint| endpoint.network_interface_ids.contains(&eni.id));
+        let status = if endpoint_owned || scope.task_networks.contains_key(&eni.id) {
+            "in-use"
+        } else {
+            "available"
+        };
+        Self {
+            endpoint_owned,
+            status,
+        }
+    }
+
+    fn interface_type(&self) -> &'static str {
+        if self.endpoint_owned {
+            "vpc_endpoint"
+        } else {
+            "interface"
+        }
+    }
+}
+
 fn eni_xml(eni: &NetworkInterface, scope: &ScopeState, _region: &str) -> String {
+    eni_xml_with_projection(eni, scope, NetworkInterfaceProjection::new(eni, scope))
+}
+
+fn eni_xml_with_projection(
+    eni: &NetworkInterface,
+    scope: &ScopeState,
+    projection: NetworkInterfaceProjection,
+) -> String {
     let groups = eni
         .group_ids
         .iter()
@@ -3959,17 +4051,9 @@ fn eni_xml(eni: &NetworkInterface, scope: &ScopeState, _region: &str) -> String 
             )
         })
         .collect::<String>();
-    let endpoint_owned = scope
-        .vpc_endpoints
-        .values()
-        .any(|endpoint| endpoint.network_interface_ids.contains(&eni.id));
-    let status = if endpoint_owned || scope.task_networks.contains_key(&eni.id) {
-        "in-use"
-    } else {
-        "available"
-    };
-    format!("<networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId><vpcId>{}</vpcId><availabilityZone>{}</availabilityZone><description>{}</description><ownerId>{}</ownerId><requesterManaged>{endpoint_owned}</requesterManaged><interfaceType>{}</interfaceType><status>{status}</status><privateIpAddress>{}</privateIpAddress><sourceDestCheck>true</sourceDestCheck><groupSet>{groups}</groupSet><tagSet/><privateIpAddressesSet><item><privateIpAddress>{}</privateIpAddress><primary>true</primary></item></privateIpAddressesSet><ipv6AddressesSet/>",
-        escape(&eni.id), escape(&eni.subnet_id), escape(&eni.vpc_id), escape(&eni.zone), escape(&eni.description), escape(&eni.owner), if endpoint_owned { "vpc_endpoint" } else { "interface" }, eni.private_ip, eni.private_ip)
+    let endpoint_owned = projection.endpoint_owned;
+    format!("<networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId><vpcId>{}</vpcId><availabilityZone>{}</availabilityZone><description>{}</description><ownerId>{}</ownerId><requesterManaged>{endpoint_owned}</requesterManaged><interfaceType>{}</interfaceType><status>{}</status><privateIpAddress>{}</privateIpAddress><sourceDestCheck>true</sourceDestCheck><groupSet>{groups}</groupSet><tagSet/><privateIpAddressesSet><item><privateIpAddress>{}</privateIpAddress><primary>true</primary></item></privateIpAddressesSet><ipv6AddressesSet/>",
+        escape(&eni.id), escape(&eni.subnet_id), escape(&eni.vpc_id), escape(&eni.zone), escape(&eni.description), escape(&eni.owner), projection.interface_type(), projection.status, eni.private_ip, eni.private_ip)
 }
 
 // Small scopes keep the cheaper scan; larger occupied scopes use a bounded bitmap.
@@ -4104,8 +4188,8 @@ fn subnet_xml(subnet: &Subnet, region: &str, scope: &ScopeState) -> String {
             .filter(|nat| nat.subnet_id.as_deref() == Some(&subnet.id))
             .count()) as u32;
     let available = (1_u32 << (32 - subnet.cidr.prefix_len())) - 5 - used;
-    format!("<subnetId>{}</subnetId><subnetArn>arn:aws:ec2:{}:{}:subnet/{}</subnetArn><state>available</state><ownerId>{}</ownerId><vpcId>{}</vpcId><cidrBlock>{}</cidrBlock><availableIpAddressCount>{available}</availableIpAddressCount><availabilityZone>{}</availabilityZone><defaultForAz>false</defaultForAz><mapPublicIpOnLaunch>false</mapPublicIpOnLaunch><assignIpv6AddressOnCreation>false</assignIpv6AddressOnCreation><ipv6CidrBlockAssociationSet/>{}",
-        escape(&subnet.id), escape(region), escape(&subnet.owner), escape(&subnet.id), escape(&subnet.owner), escape(&subnet.vpc_id), subnet.cidr, escape(&subnet.zone), tags_xml(&subnet.tags))
+    format!("<subnetId>{}</subnetId><subnetArn>arn:aws:ec2:{}:{}:subnet/{}</subnetArn><state>available</state><ownerId>{}</ownerId><vpcId>{}</vpcId><cidrBlock>{}</cidrBlock><availableIpAddressCount>{available}</availableIpAddressCount><availabilityZone>{}</availabilityZone><defaultForAz>false</defaultForAz><mapPublicIpOnLaunch>{}</mapPublicIpOnLaunch><assignIpv6AddressOnCreation>false</assignIpv6AddressOnCreation><ipv6CidrBlockAssociationSet/>{}",
+        escape(&subnet.id), escape(region), escape(&subnet.owner), escape(&subnet.id), escape(&subnet.owner), escape(&subnet.vpc_id), subnet.cidr, escape(&subnet.zone), subnet.map_public_ip_on_launch, tags_xml(&subnet.tags))
 }
 
 #[cfg(test)]

@@ -16,8 +16,8 @@ use locallycloud_state::{StateCipher, StateDb};
 pub use persistence::EcrStateError;
 use persistence::Persistence;
 
-use std::collections::HashSet;
-use std::sync::{Arc, Weak};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -45,6 +45,9 @@ pub type ImageBlobs = (bytes::Bytes, Vec<(bytes::Bytes, bool)>);
 const TARGET_PREFIX: &str = "AmazonEC2ContainerRegistry_V20150921";
 const DEFAULT_PAGE_SIZE: usize = 100;
 const MAX_BATCH_IMAGE_IDS: usize = 100;
+const MAX_RESOURCE_TAGS: usize = 50;
+const MAX_TAG_KEY_CHARS: usize = 128;
+const MAX_TAG_VALUE_CHARS: usize = 256;
 const TOKEN_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_ACTIVE_TOKENS: usize = 4096;
 
@@ -58,6 +61,8 @@ struct Repository {
     kms_key: Option<String>,
     #[serde(default)]
     policy: Option<String>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
     #[serde(skip)]
     effective_policy: Option<Arc<str>>,
 }
@@ -75,6 +80,7 @@ struct RegistryToken {
 pub struct EcrHandler {
     // key: "{account}:{region}:{name}"
     repos: Arc<DashMap<String, Repository>>,
+    repository_metadata: Arc<Mutex<()>>,
     registry_v2: Arc<registry_v2::RegistryV2Handler>,
     tokens: Arc<DashMap<String, RegistryToken>>,
     registry: Option<Weak<ServiceRegistry>>,
@@ -85,6 +91,7 @@ impl EcrHandler {
     fn new() -> Self {
         Self {
             repos: Arc::new(DashMap::new()),
+            repository_metadata: Arc::new(Mutex::new(())),
             registry_v2: Arc::new(registry_v2::RegistryV2Handler::new()),
             tokens: Arc::new(DashMap::new()),
             registry: None,
@@ -359,6 +366,27 @@ impl EcrHandler {
         operation: &str,
         body: &Map<String, Value>,
     ) -> Result<Value, AwsError> {
+        // Resource-tag authorization and repository metadata writes must use the same state.
+        let _metadata_guard = if matches!(
+            operation,
+            "CreateRepository"
+                | "DeleteRepository"
+                | "ListTagsForResource"
+                | "TagResource"
+                | "UntagResource"
+                | "SetRepositoryPolicy"
+                | "DeleteRepositoryPolicy"
+        ) {
+            Some(self.repository_metadata.lock().map_err(|_| {
+                AwsError::new(
+                    "ServerException",
+                    "ECR repository metadata unavailable",
+                    500,
+                )
+            })?)
+        } else {
+            None
+        };
         self.authorize_control_plane(request, operation, body)?;
         let region = request.region.as_str();
         let account = request.account_id.as_str();
@@ -378,6 +406,9 @@ impl EcrHandler {
             "DescribeRepositories" => self.describe_repositories(body, region, account),
             "DeleteRepository" => self.delete_repository(body, region, account),
             "ListImages" => self.list_images(body, region, account),
+            "ListTagsForResource" | "TagResource" | "UntagResource" => {
+                self.repository_tags(operation, body, region, account)
+            }
             "BatchDeleteImage" => self.batch_delete_image(body, region, account),
             "GetRepositoryPolicy" => self.repository_policy(request, body, "GetRepositoryPolicy"),
             "SetRepositoryPolicy" => self.repository_policy(request, body, "SetRepositoryPolicy"),
@@ -399,14 +430,11 @@ impl EcrHandler {
         validate_registry_id(body, account)?;
         let name = required_repository_name(body)?;
 
-        if let Some(tags) = body.get("tags") {
-            let tags = tags
-                .as_array()
-                .ok_or_else(|| invalid("tags must be an array"))?;
-            if !tags.is_empty() {
-                return Err(invalid("tags are not supported"));
-            }
-        }
+        let tags = body
+            .get("tags")
+            .map(parse_resource_tags)
+            .transpose()?
+            .unwrap_or_default();
 
         let image_tag_mutability = optional_enum(
             body,
@@ -425,6 +453,7 @@ impl EcrHandler {
             encryption_type: encryption_type.to_owned(),
             kms_key,
             policy: None,
+            tags,
             effective_policy: None,
         };
         let key = Self::key(account, region, name);
@@ -448,6 +477,60 @@ impl EcrHandler {
                 }))
             }
         }
+    }
+
+    fn repository_tags(
+        &self,
+        operation: &str,
+        body: &Map<String, Value>,
+        region: &str,
+        account: &str,
+    ) -> Result<Value, AwsError> {
+        let name = repository_from_arn(body, region, account)?;
+        let key = Self::key(account, region, name);
+        if operation == "ListTagsForResource" {
+            let repo = self
+                .repos
+                .get(&key)
+                .ok_or_else(|| repository_not_found(name, account))?;
+            let tags: Vec<_> = repo
+                .tags
+                .iter()
+                .map(|(key, value)| json!({"Key":key,"Value":value}))
+                .collect();
+            return Ok(json!({"tags":tags}));
+        }
+
+        let mut repo = self
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| repository_not_found(name, account))?;
+        let mut updated = repo.clone();
+        match operation {
+            "TagResource" => {
+                updated.tags.extend(parse_resource_tags(
+                    body.get("tags")
+                        .ok_or_else(|| invalid("tags is required"))?,
+                )?);
+                if updated.tags.len() > MAX_RESOURCE_TAGS {
+                    return Err(too_many_resource_tags());
+                }
+            }
+            "UntagResource" => {
+                for key in removal_keys(body)? {
+                    updated.tags.remove(key);
+                }
+            }
+            _ => return Err(unknown_operation("Unsupported tag operation".into())),
+        }
+
+        let unavailable = || AwsError::new("ServerException", "ECR persistence unavailable", 500);
+        let metadata = serde_json::to_vec(&updated).map_err(|_| unavailable())?;
+        self.registry_v2
+            .save_repository_metadata(account, region, name, &metadata)
+            .map_err(|_| unavailable())?;
+        *repo = updated;
+        Ok(json!({}))
     }
 
     fn describe_repositories(
@@ -718,6 +801,76 @@ fn validate_registry_id(body: &Map<String, Value>, account: &str) -> Result<(), 
         return Err(invalid("registryId must match the request account"));
     }
     Ok(())
+}
+
+fn repository_from_arn<'a>(
+    body: &'a Map<String, Value>,
+    region: &str,
+    account: &str,
+) -> Result<&'a str, AwsError> {
+    let prefix = format!("arn:aws:ecr:{region}:{account}:repository/");
+    let name = body
+        .get("resourceArn")
+        .and_then(Value::as_str)
+        .and_then(|arn| arn.strip_prefix(&prefix))
+        .ok_or_else(|| {
+            invalid("resourceArn must identify a repository in this account and Region")
+        })?;
+    validate_repository_name(name)?;
+    Ok(name)
+}
+
+fn valid_tag_key(key: &str) -> bool {
+    !key.is_empty() && key.chars().count() <= MAX_TAG_KEY_CHARS && !key.starts_with("aws:")
+}
+
+fn too_many_resource_tags() -> AwsError {
+    AwsError::new(
+        "TooManyTagsException",
+        "A repository can have at most 50 tags",
+        400,
+    )
+}
+
+fn removal_keys(body: &Map<String, Value>) -> Result<Vec<&str>, AwsError> {
+    let keys = body
+        .get("tagKeys")
+        .and_then(Value::as_array)
+        .filter(|keys| keys.len() <= MAX_RESOURCE_TAGS)
+        .ok_or_else(|| invalid("tagKeys must be an array of at most 50 keys"))?;
+    keys.iter()
+        .map(|key| {
+            key.as_str()
+                .filter(|key| valid_tag_key(key))
+                .ok_or_else(|| invalid("Invalid tag key"))
+        })
+        .collect()
+}
+
+fn parse_resource_tags(input: &Value) -> Result<BTreeMap<String, String>, AwsError> {
+    let input = input
+        .as_array()
+        .ok_or_else(|| invalid("tags must be an array"))?;
+    if input.len() > MAX_RESOURCE_TAGS {
+        return Err(too_many_resource_tags());
+    }
+    let mut tags = BTreeMap::new();
+    for entry in input {
+        let key = entry
+            .get("Key")
+            .and_then(Value::as_str)
+            .filter(|key| valid_tag_key(key))
+            .ok_or_else(|| invalid("Invalid tag key"))?;
+        let value = entry
+            .get("Value")
+            .and_then(Value::as_str)
+            .filter(|value| value.chars().count() <= MAX_TAG_VALUE_CHARS)
+            .ok_or_else(|| invalid("Invalid tag value"))?;
+        if tags.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(invalid("Duplicate tag key"));
+        }
+    }
+    Ok(tags)
 }
 
 fn validate_repository_name(name: &str) -> Result<(), AwsError> {
@@ -1450,6 +1603,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repository_tags_support_the_terraform_lifecycle() {
+        let handler = EcrHandler::new();
+        let (status, created) = call(
+            &handler,
+            "CreateRepository",
+            json!({
+                "repositoryName":"app","tags":[{"Key":"project","Value":"test"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{created}");
+        let arn = &created["repository"]["repositoryArn"];
+
+        let (status, tags) =
+            call(&handler, "ListTagsForResource", json!({"resourceArn":arn})).await;
+        assert_eq!(status, 200);
+        assert_eq!(tags["tags"], json!([{"Key":"project","Value":"test"}]));
+        let (status, body) = call(&handler, "TagResource", json!({
+            "resourceArn":arn,"tags":[{"Key":"project","Value":"updated"},{"Key":"owner","Value":"ops"}]
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            call(
+                &handler,
+                "UntagResource",
+                json!({"resourceArn":arn,"tagKeys":["owner"]})
+            )
+            .await
+            .0,
+            200
+        );
+        let (status, tags) =
+            call(&handler, "ListTagsForResource", json!({"resourceArn":arn})).await;
+        assert_eq!(status, 200);
+        assert_eq!(tags["tags"], json!([{"Key":"project","Value":"updated"}]));
+        assert_eq!(
+            call(
+                &handler,
+                "DeleteRepository",
+                json!({"repositoryName":"app"})
+            )
+            .await
+            .0,
+            200
+        );
+        let (status, missing) =
+            call(&handler, "ListTagsForResource", json!({"resourceArn":arn})).await;
+        assert_eq!(status, 400);
+        assert_error(&missing, "RepositoryNotFoundException");
+    }
+
+    #[tokio::test]
     async fn duplicate_create_is_atomic_and_preserves_metadata() {
         let handler = EcrHandler::new();
         let create = json!({
@@ -1529,7 +1734,7 @@ mod tests {
             json!({ "repositoryName": "repo-three", "imageScanningConfiguration": {} }),
             json!({ "repositoryName": "repo-four", "encryptionConfiguration": { "encryptionType": "KMS" } }),
             json!({ "repositoryName": "repo-five", "encryptionConfiguration": { "encryptionType": "AES256", "kmsKey": "x" } }),
-            json!({ "repositoryName": "repo-six", "tags": [{ "Key": "x", "Value": "y" }] }),
+            json!({ "repositoryName": "repo-six", "tags": [{ "Key": "", "Value": "y" }] }),
         ];
         for body in invalid_bodies {
             let (status, response_body) = call(&handler, "CreateRepository", body).await;

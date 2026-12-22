@@ -20,6 +20,22 @@ fn refused(refusal: Refusal) -> AwsError {
     )
 }
 
+fn add_request_tags(authorization: &mut AuthorizationRequest, tags: &BTreeMap<String, String>) {
+    if tags.is_empty() {
+        return;
+    }
+    authorization
+        .context
+        .insert("aws:tagkeys".into(), tags.keys().cloned().collect());
+    for (key, value) in tags {
+        authorization
+            .context
+            .entry(format!("aws:requesttag/{}", key.to_ascii_lowercase()))
+            .or_default()
+            .push(value.clone());
+    }
+}
+
 fn unavailable() -> AwsError {
     AwsError::new("ServerException", "ECR authorization is unavailable", 500)
 }
@@ -252,14 +268,76 @@ impl EcrHandler {
             }
             "CreateRepository" => {
                 let name = required_repository_name(body)?;
-                evaluator
-                    .authorize_explained(Self::authorization_request(
+                let tags = body
+                    .get("tags")
+                    .map(parse_resource_tags)
+                    .transpose()?
+                    .unwrap_or_default();
+                let actions = if tags.is_empty() {
+                    &[operation][..]
+                } else {
+                    &[operation, "TagResource"][..]
+                };
+                for action in actions {
+                    let mut authorization = Self::authorization_request(
                         request,
-                        identity,
-                        delegated,
-                        operation,
+                        identity.clone(),
+                        delegated.clone(),
+                        action,
                         Self::repository_arn(request, name),
-                    ))
+                    );
+                    add_request_tags(&mut authorization, &tags);
+                    evaluator
+                        .authorize_explained(authorization)
+                        .map_err(refused)?;
+                }
+                Ok(())
+            }
+            "ListTagsForResource" | "TagResource" | "UntagResource" => {
+                let name = repository_from_arn(body, &request.region, &request.account_id)?;
+                let mut authorization = Self::authorization_request(
+                    request,
+                    identity,
+                    delegated,
+                    operation,
+                    Self::repository_arn(request, name),
+                );
+                match operation {
+                    "TagResource" => {
+                        let tags = parse_resource_tags(
+                            body.get("tags")
+                                .ok_or_else(|| invalid("tags is required"))?,
+                        )?;
+                        add_request_tags(&mut authorization, &tags);
+                    }
+                    "UntagResource" => {
+                        let keys = removal_keys(body)?;
+                        authorization.context.insert(
+                            "aws:tagkeys".into(),
+                            keys.into_iter().map(str::to_owned).collect(),
+                        );
+                    }
+                    _ => {}
+                }
+                let policy = self
+                    .repos
+                    .get(&Self::key(&request.account_id, &request.region, name))
+                    .and_then(|repository| {
+                        for (key, value) in &repository.tags {
+                            authorization
+                                .context
+                                .entry(format!("aws:resourcetag/{}", key.to_ascii_lowercase()))
+                                .or_default()
+                                .push(value.clone());
+                        }
+                        repository.effective_policy.clone()
+                    });
+                evaluator
+                    .authorize_resource_policy_explained(
+                        authorization,
+                        policy.as_deref(),
+                        &request.account_id,
+                    )
                     .map_err(refused)
             }
             "DeleteRepository"

@@ -534,6 +534,7 @@ mod tests {
                 caller_reference: "test".into(),
                 comment: String::new(),
                 records,
+                tags: Default::default(),
             },
         );
         service
@@ -692,6 +693,7 @@ mod tests {
                         id: id.into(),
                         caller_reference: id.into(),
                         routing_control_arn: id.into(),
+                        tags: Default::default(),
                     },
                 );
             }

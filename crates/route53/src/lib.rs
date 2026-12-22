@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 mod persistence;
+mod tags;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -206,6 +207,8 @@ struct HealthCheck {
     id: String,
     caller_reference: String,
     routing_control_arn: String,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -215,6 +218,7 @@ struct Zone {
     caller_reference: String,
     comment: String,
     records: BTreeMap<RecordKey, Record>,
+    tags: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -248,6 +252,7 @@ pub struct Route53Service {
     alias_target: Arc<Mutex<Option<AliasTargetResolver>>>,
     health_gate: Arc<Mutex<()>>,
     database: Option<Arc<locallycloud_state::StateDb>>,
+    registry: Option<Weak<ServiceRegistry>>,
 }
 
 impl Default for Route53Service {
@@ -258,6 +263,7 @@ impl Default for Route53Service {
             alias_target: Arc::new(Mutex::new(None)),
             health_gate: Arc::new(Mutex::new(())),
             database: None,
+            registry: None,
         }
     }
 }
@@ -394,6 +400,8 @@ impl Route53Service {
             ("GET", ["2013-04-01", "hostedzone", id, "rrset"]) => {
                 self.list_records(account_id, id, request.uri.query())
             }
+            ("GET", ["2013-04-01", "tags", kind, id]) => self.list_tags(request, kind, id),
+            ("POST", ["2013-04-01", "tags", kind, id]) => self.change_tags(request, kind, id),
             ("GET", ["2013-04-01", "change", id]) => self.get_change(account_id, id),
             ("POST", ["2013-04-01", "healthcheck"]) => {
                 self.create_health_check(account_id, &request.body)
@@ -478,6 +486,7 @@ impl Route53Service {
             id: id.clone(),
             caller_reference: caller.to_owned(),
             routing_control_arn: arn.to_owned(),
+            tags: BTreeMap::new(),
         };
         let xml = format!("<HealthCheck>{}</HealthCheck>", health_check_fields(&check));
         drop(accounts);
@@ -653,6 +662,7 @@ impl Route53Service {
             caller_reference: caller.to_owned(),
             comment,
             records: default_records(&name),
+            tags: BTreeMap::new(),
         };
         let change = new_change(account);
         account.caller_refs.insert(caller.to_owned(), id.clone());
@@ -923,7 +933,7 @@ impl NativeHandler for Route53Service {
 }
 
 pub fn register(registry: &Arc<ServiceRegistry>) -> Arc<Route53Service> {
-    register_service(registry, Arc::new(Route53Service::new()))
+    register_service(registry, Route53Service::new())
 }
 
 pub fn register_with_state(
@@ -933,18 +943,20 @@ pub fn register_with_state(
     let accounts = persistence::restore(&database)?;
     Ok(register_service(
         registry,
-        Arc::new(Route53Service {
+        Route53Service {
             accounts: Arc::new(Mutex::new(accounts)),
             database: Some(database),
             ..Route53Service::default()
-        }),
+        },
     ))
 }
 
 fn register_service(
     registry: &Arc<ServiceRegistry>,
-    service: Arc<Route53Service>,
+    mut service: Route53Service,
 ) -> Arc<Route53Service> {
+    service.registry = Some(Arc::downgrade(registry));
+    let service = Arc::new(service);
     registry.register_native(
         ServiceName::new("route53"),
         ServiceMetadata::new(AwsProtocol::RestXml, None),
@@ -1510,6 +1522,137 @@ mod tests {
 
     fn create_xml() -> String {
         format!("<CreateHostedZoneRequest xmlns=\"{XMLNS}\"><Name>example.test</Name><CallerReference>ref-one</CallerReference></CreateHostedZoneRequest>")
+    }
+
+    #[tokio::test]
+    async fn hosted_zone_resource_tags_are_scoped_and_support_updates() {
+        let service = Route53Service::new();
+        let account = "123456789012";
+        let region = "us-east-1";
+        let (_, created) = call(
+            &service,
+            request(
+                Method::POST,
+                "/2013-04-01/hostedzone",
+                account,
+                region,
+                &create_xml(),
+            ),
+        )
+        .await;
+        assert!(created.contains("/hostedzone/Z0000000000001"));
+
+        let path = "/2013-04-01/tags/hostedzone/Z0000000000001";
+        let add = format!("<ChangeTagsForResourceRequest xmlns=\"{XMLNS}\"><AddTags><Tag><Key>project</Key><Value>a&amp;b</Value></Tag></AddTags></ChangeTagsForResourceRequest>");
+        assert_eq!(
+            call(&service, request(Method::POST, path, account, region, &add))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (status, result) =
+            call(&service, request(Method::GET, path, account, region, "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(result.contains("<Key>project</Key><Value>a&amp;b</Value>"));
+        let (status, result) = call(
+            &service,
+            request(Method::GET, path, "222222222222", region, ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(result.contains("<Code>NoSuchHostedZone</Code>"));
+
+        let remove = format!("<ChangeTagsForResourceRequest xmlns=\"{XMLNS}\"><RemoveTagKeys><Key>project</Key></RemoveTagKeys></ChangeTagsForResourceRequest>");
+        assert_eq!(
+            call(
+                &service,
+                request(Method::POST, path, account, region, &remove)
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, result) = call(&service, request(Method::GET, path, account, region, "")).await;
+        assert!(result.contains("<Tags></Tags>"));
+    }
+
+    #[tokio::test]
+    async fn strict_route53_tag_mutation_requires_action_and_resource() {
+        use locallycloud_core::integration::authorization::{
+            AuthorizationError, AuthorizationEvaluator, AuthorizationRequest,
+        };
+
+        #[derive(Default)]
+        struct ReadOnlyIam(Mutex<Vec<AuthorizationRequest>>);
+
+        impl AuthorizationEvaluator for ReadOnlyIam {
+            fn strict_sigv4_required(&self) -> bool {
+                true
+            }
+            fn authorize(&self, request: AuthorizationRequest) -> Result<(), AuthorizationError> {
+                let allowed = request.action == "route53:ListTagsForResource"
+                    && request.resource == "arn:aws:route53:::hostedzone/Z0000000000001";
+                self.0.lock().unwrap().push(request);
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(AuthorizationError::Denied)
+                }
+            }
+        }
+
+        #[async_trait]
+        impl NativeHandler for ReadOnlyIam {
+            async fn handle(&self, _: ServiceRequest) -> Response {
+                Response::new(Body::empty())
+            }
+        }
+
+        let registry = Arc::new(ServiceRegistry::new());
+        let iam = Arc::new(ReadOnlyIam::default());
+        registry.register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            iam.clone(),
+            iam.clone(),
+        );
+        let service = register(&registry);
+        let account = "123456789012";
+        let region = "us-east-1";
+        assert_eq!(
+            call(
+                &service,
+                request(
+                    Method::POST,
+                    "/2013-04-01/hostedzone",
+                    account,
+                    region,
+                    &create_xml()
+                )
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let path = "/2013-04-01/tags/hostedzone/Z0000000000001";
+        let body = format!("<ChangeTagsForResourceRequest xmlns=\"{XMLNS}\"><AddTags><Tag><Key>owner</Key><Value>ops</Value></Tag></AddTags></ChangeTagsForResourceRequest>");
+        let (status, denial) = call(
+            &service,
+            request(Method::POST, path, account, region, &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(denial.contains("<Code>AccessDenied</Code>"));
+        let (status, response) =
+            call(&service, request(Method::GET, path, account, region, "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(response.contains("<Tags></Tags>"));
+        let observed = iam.0.lock().unwrap();
+        assert_eq!(observed[0].context["aws:requesttag/owner"], ["ops"]);
+        assert_eq!(
+            observed[0].resource,
+            "arn:aws:route53:::hostedzone/Z0000000000001"
+        );
     }
 
     fn change_xml(items: &str) -> String {

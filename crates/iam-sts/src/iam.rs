@@ -718,11 +718,30 @@ pub fn seed_aws_managed_policies(store: &IamStore) {
     // A wildcard action here lets a basic Lambda role access unrelated services.
     const MANAGED: &[(&str, &str, &str)] = &[
         ("AmazonAPIGatewayPushToCloudWatchLogs", "v1", "logs:CreateLogGroup,logs:CreateLogStream,logs:DescribeLogGroups,logs:DescribeLogStreams,logs:PutLogEvents,logs:GetLogEvents,logs:FilterLogEvents"),
+        // https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonECSTaskExecutionRolePolicy.html
+        ("AmazonECSTaskExecutionRolePolicy", "v1", "ecr:GetAuthorizationToken,ecr:BatchCheckLayerAvailability,ecr:GetDownloadUrlForLayer,ecr:BatchGetImage,logs:CreateLogStream,logs:PutLogEvents"),
         ("AWSLambdaBasicExecutionRole", "v1", "logs:CreateLogGroup,logs:CreateLogStream,logs:PutLogEvents"),
         ("AWSLambdaVPCAccessExecutionRole", "v3", "logs:CreateLogGroup,logs:CreateLogStream,logs:PutLogEvents,ec2:CreateNetworkInterface,ec2:DescribeNetworkInterfaces,ec2:DescribeSubnets,ec2:DeleteNetworkInterface,ec2:AssignPrivateIpAddresses,ec2:UnassignPrivateIpAddresses"),
         ("AWSLambdaSQSQueueExecutionRole", "v1", "sqs:ReceiveMessage,sqs:DeleteMessage,sqs:GetQueueAttributes,logs:CreateLogGroup,logs:CreateLogStream,logs:PutLogEvents"),
         ("AWSLambdaDynamoDBExecutionRole", "v1", "dynamodb:DescribeStream,dynamodb:GetRecords,dynamodb:GetShardIterator,dynamodb:ListStreams,logs:CreateLogGroup,logs:CreateLogStream,logs:PutLogEvents"),
         ("AWSLambdaKinesisExecutionRole", "v2", "kinesis:DescribeStream,kinesis:DescribeStreamSummary,kinesis:GetRecords,kinesis:GetShardIterator,kinesis:ListShards,kinesis:ListStreams,kinesis:SubscribeToShard,logs:CreateLogGroup,logs:CreateLogStream,logs:PutLogEvents"),
+    ];
+    // AWS managed policy reference default versions. Preserve statement-level restrictions.
+    // https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonEC2ContainerServiceforEC2Role.html
+    // https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonSSMManagedInstanceCore.html
+    let managed_instance_roles = [
+        (
+            "/service-role/",
+            "AmazonEC2ContainerServiceforEC2Role",
+            "v10",
+            include_str!("managed_policies/AmazonEC2ContainerServiceforEC2Role-v10.json"),
+        ),
+        (
+            "/",
+            "AmazonSSMManagedInstanceCore",
+            "v2",
+            include_str!("managed_policies/AmazonSSMManagedInstanceCore-v2.json"),
+        ),
     ];
     let now = now_iso8601();
     let service_role = MANAGED.iter().map(|(name, version, actions)| {
@@ -734,7 +753,7 @@ pub fn seed_aws_managed_policies(store: &IamStore) {
                 "Resource": "*"
             }]
         });
-        ("/service-role/", *name, *version, document)
+        ("/service-role/", *name, *version, document.to_string())
     });
     // Document as published in the AWS managed policy reference (default version v2).
     let xray_write_only = (
@@ -754,17 +773,25 @@ pub fn seed_aws_managed_policies(store: &IamStore) {
                 ],
                 "Resource": ["*"]
             }]
-        }),
+        })
+        .to_string(),
     );
-    let linked = crate::service_linked::managed_policies()
-        .into_iter()
-        .map(|(name, version, document)| ("/aws-service-role/", name, version, document));
+    let linked =
+        crate::service_linked::managed_policies()
+            .into_iter()
+            .map(|(name, version, document)| {
+                ("/aws-service-role/", name, version, document.to_string())
+            });
     for (path, name, version, document) in service_role
         .chain(std::iter::once(xray_write_only))
         .chain(linked)
+        .chain(
+            managed_instance_roles
+                .into_iter()
+                .map(|(path, name, version, document)| (path, name, version, document.to_owned())),
+        )
     {
         let arn = format!("arn:aws:iam::aws:policy{path}{name}");
-        let document = document.to_string();
         store.seed_policy(
             "aws",
             IamPolicy {
@@ -1533,6 +1560,66 @@ fn principal_policy_documents(
 #[cfg(test)]
 mod managed_policy_tests {
     use super::*;
+
+    #[test]
+    fn ecs_and_ssm_managed_policies_have_the_published_arns_and_grants() {
+        const ACCOUNT: &str = "111122223333";
+        let store = IamStore::new();
+        seed_aws_managed_policies(&store);
+        for (path, version, action) in [
+            (
+                "service-role/AmazonECSTaskExecutionRolePolicy",
+                "v1",
+                "ecr:BatchGetImage",
+            ),
+            (
+                "service-role/AmazonEC2ContainerServiceforEC2Role",
+                "v10",
+                "ecs:RegisterContainerInstance",
+            ),
+            ("AmazonSSMManagedInstanceCore", "v2", "ssm:GetParameter"),
+        ] {
+            let arn = format!("arn:aws:iam::aws:policy/{path}");
+            let request = QueryRequest::parse(format!("PolicyArn={arn}").as_bytes());
+            assert!(get_policy(&store, ACCOUNT, &request)
+                .unwrap()
+                .contains(&format!("<DefaultVersionId>{version}</DefaultVersionId>")));
+            let policy = store.get_policy("aws", &arn).unwrap();
+            let document =
+                PolicyDocument::parse(&policy.default_version().unwrap().document).unwrap();
+            let check = |action: &str, resource: &str| {
+                evaluate(
+                    std::slice::from_ref(&document),
+                    None,
+                    None,
+                    &EvalRequest {
+                        action: action.into(),
+                        resource: resource.into(),
+                        context: BTreeMap::new(),
+                    },
+                )
+            };
+            assert_eq!(check(action, "*"), Decision::Allowed);
+            assert_eq!(check("iam:CreateUser", "*"), Decision::ImplicitDeny);
+            if version == "v10" {
+                assert_eq!(check("ecs:TagResource", "*"), Decision::ImplicitDeny);
+                assert_eq!(
+                    check(
+                        "ecs:ListTagsForResource",
+                        "arn:aws:ecs:us-east-1:111122223333:cluster/web"
+                    ),
+                    Decision::ImplicitDeny
+                );
+                assert_eq!(
+                    check(
+                        "ecs:ListTagsForResource",
+                        "arn:aws:ecs:us-east-1:111122223333:task/web/012345"
+                    ),
+                    Decision::Allowed
+                );
+            }
+        }
+    }
 
     #[test]
     fn aws_read_only_snapshot_is_listed_and_preserves_session_mode_conditions() {

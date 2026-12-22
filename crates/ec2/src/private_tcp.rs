@@ -428,6 +428,7 @@ mod tests {
                 zone: "us-east-1a".into(),
                 owner: "111".into(),
                 guard: Arc::new(()),
+                map_public_ip_on_launch: false,
             },
         );
         scope.security_groups.insert(

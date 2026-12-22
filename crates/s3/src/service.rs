@@ -39,6 +39,9 @@ use crate::select;
 use crate::store::AccountStore;
 use crate::{S3Config, S3CredentialSources};
 
+#[path = "control_tags.rs"]
+mod control_tags;
+
 mod replication;
 
 mod lifecycle;
@@ -960,6 +963,17 @@ impl S3Handler {
         action: &str,
         resource: &str,
     ) -> Result<(), S3Error> {
+        self.authorize_action_with_context(req, action, resource, BTreeMap::new())
+            .await
+    }
+
+    async fn authorize_action_with_context(
+        &self,
+        req: &ServiceRequest,
+        action: &str,
+        resource: &str,
+        mut context: BTreeMap<String, Vec<String>>,
+    ) -> Result<(), S3Error> {
         let evaluator = self
             .registry
             .upgrade()
@@ -1011,8 +1025,7 @@ impl S3Handler {
             },
             None => (None, None),
         };
-        let mut context =
-            BTreeMap::from([("aws:requestedregion".into(), vec![req.region.clone()])]);
+        context.insert("aws:requestedregion".into(), vec![req.region.clone()]);
         let tagging_query = (req.method == Method::GET
             && matches!(action, GET_OBJECT_TAGGING | GET_OBJECT_VERSION_TAGGING))
         .then(|| QueryParams::parse(req.uri.query()));
@@ -1028,6 +1041,20 @@ impl S3Handler {
         } else if let Some(bucket) = bucket {
             if let Some((owner, state)) = self.store.resource_bucket(bucket) {
                 let state = state.read().await;
+                if matches!(
+                    action,
+                    "s3:ListTagsForResource" | "s3:TagResource" | "s3:UntagResource"
+                ) {
+                    for (key, value) in state.bucket_tags.iter().flat_map(|tags| tags.iter()) {
+                        let key = key.to_ascii_lowercase();
+                        for condition in ["aws:resourcetag", "s3:buckettag"] {
+                            context
+                                .entry(format!("{condition}/{key}"))
+                                .or_default()
+                                .push(value.clone());
+                        }
+                    }
+                }
                 // Evaluate IAM before returning a missing object or version error.
                 if let Some((object, _)) = tagging_key
                     .and_then(|key| ops::selected_object(&state, key, tagging_version).ok())
@@ -1547,6 +1574,9 @@ impl S3Handler {
             }),
         };
         if is_s3_control(req, host) {
+            if let Some(arn) = control_tags::resource_arn(req.uri.path()) {
+                return self.control_tags(req, arn, &q, host).await;
+            }
             if self.strict_request(req) {
                 return Err(S3Error::NotImplemented(
                     "strict IAM authorization is not mapped for S3 Control".into(),
@@ -1813,8 +1843,27 @@ impl S3Handler {
             }
             (&Method::PUT, Shape::Bucket(b)) => {
                 let resource = format!("arn:aws:s3:::{b}");
-                self.authorize_action(req, "s3:CreateBucket", &resource)
-                    .await?;
+                let configuration = crate::endpoint::create_configuration(&req.body)?;
+                let context = configuration
+                    .tags
+                    .as_ref()
+                    .map(control_tags::request_tag_context)
+                    .unwrap_or_default();
+                self.authorize_action_with_context(
+                    req,
+                    "s3:CreateBucket",
+                    &resource,
+                    context.clone(),
+                )
+                .await?;
+                if configuration
+                    .tags
+                    .as_ref()
+                    .is_some_and(|tags| !tags.is_empty())
+                {
+                    self.authorize_action_with_context(req, "s3:TagResource", &resource, context)
+                        .await?;
+                }
                 if req
                     .headers
                     .get("x-amz-bucket-object-lock-enabled")
@@ -1826,7 +1875,7 @@ impl S3Handler {
                     self.authorize_action(req, PUT_BUCKET_VERSIONING, &resource)
                         .await?;
                 }
-                ops::create_bucket(&ctx, b, &req.headers, &req.body).await
+                ops::create_bucket(&ctx, b, &req.headers, configuration).await
             }
             (&Method::DELETE, Shape::Bucket(b)) if q.has("encryption") => {
                 self.authorize_action(
@@ -2426,10 +2475,10 @@ impl NativeHandler for S3Handler {
         }
         let storage_account = self.storage_account(&request, &shape);
         let gate = match &shape {
-            Shape::Bucket(name) | Shape::Object(name, _) => {
+            Shape::Bucket(name) | Shape::Object(name, _) if !is_s3_control(&request, host) => {
                 self.store.transaction_gate(&storage_account, name)
             }
-            Shape::Service => None,
+            _ => None,
         };
         let _bucket_write = if mutating {
             match &gate {
@@ -7949,6 +7998,63 @@ mod tests {
             .await
             .status(),
             404
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_control_resource_tags_share_the_bucket_tag_set() {
+        let handler = S3Handler::new();
+        let create = "<CreateBucketConfiguration><Tags><Tag><Key>stage</Key><Value>local</Value></Tag></Tags></CreateBucketConfiguration>";
+        assert_eq!(
+            handler
+                .handle(req(Method::PUT, "/tagged-bucket", create, &[]))
+                .await
+                .status(),
+            200
+        );
+        let path = "/v20180820/tags/arn%3Aaws%3As3%3A%3A%3Atagged-bucket";
+        let account = [("x-amz-account-id", "000000000000")];
+        let result = handler.handle(req(Method::GET, path, "", &account)).await;
+        let (status, body) = body_string(result).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<Key>stage</Key><Value>local</Value>"));
+        let add = "<TagResourceRequest><Tags><Tag><Key>owner</Key><Value>ops</Value></Tag></Tags></TagResourceRequest>";
+        assert_eq!(
+            handler
+                .handle(req(Method::POST, path, add, &account))
+                .await
+                .status(),
+            204
+        );
+        let (_, body) = body_string(
+            handler
+                .handle(req(Method::GET, "/tagged-bucket?tagging", "", &[]))
+                .await,
+        )
+        .await;
+        assert!(body.contains("<Key>owner</Key><Value>ops</Value>"));
+        let remove = format!("{path}?tagKeys=stage&tagKeys=owner");
+        assert_eq!(
+            handler
+                .handle(req(Method::DELETE, &remove, "", &account))
+                .await
+                .status(),
+            204
+        );
+        let (_, body) =
+            body_string(handler.handle(req(Method::GET, path, "", &account)).await).await;
+        assert!(body.contains("<Tags></Tags>"));
+        assert_eq!(
+            handler
+                .handle(req(
+                    Method::GET,
+                    path,
+                    "",
+                    &[("x-amz-account-id", "123456789012")]
+                ))
+                .await
+                .status(),
+            403
         );
     }
 

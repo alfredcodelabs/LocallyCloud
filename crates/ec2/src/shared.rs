@@ -737,6 +737,7 @@ impl Ec2Handler {
                 "availability-zone",
                 "owner-id",
                 "tag-key",
+                "map-public-ip-on-launch",
             ],
         )?;
         let ids = input.indexed("SubnetId")?;
@@ -766,6 +767,9 @@ impl Ec2Handler {
                 "state" => vals.iter().any(|value| value == "available"),
                 "availability-zone" => vals.contains(&subnet.zone),
                 "owner-id" => vals.contains(&subnet.owner),
+                "map-public-ip-on-launch" => vals.iter().any(|value| {
+                    value.parse::<bool>().ok() == Some(subnet.map_public_ip_on_launch)
+                }),
                 name => security_group_tags::tag_filter(&subnet.tags, name, vals),
             }) {
                 body.push_str(&format!(
@@ -877,7 +881,7 @@ impl Ec2Handler {
         req: &ServiceRequest,
         input: &Input,
     ) -> Result<String, Ec2Error> {
-        input.allow_describe(
+        input.allow_describe_with_members(
             "NetworkInterfaceId",
             &[
                 "network-interface-id",
@@ -888,10 +892,30 @@ impl Ec2Handler {
                 "status",
                 "availability-zone",
                 "owner-id",
+                "description",
+                "interface-type",
+                "requester-managed",
             ],
+            &["MaxResults", "NextToken"],
         )?;
         let ids = input.indexed("NetworkInterfaceId")?;
+        let page = QueryPage::parse(
+            req,
+            input,
+            !ids.is_empty(),
+            QueryPageResource::NetworkInterfaces,
+        )?;
         let filters = input.filters()?;
+        let descriptions: Vec<_> = filters
+            .iter()
+            .filter(|(name, _)| name == "description")
+            .map(|(_, values)| {
+                values
+                    .iter()
+                    .map(|value| DescriptionPattern::parse(value))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let state = self
             .scopes
             .lock()
@@ -901,39 +925,117 @@ impl Ec2Handler {
             &ids,
             "InvalidNetworkInterfaceID.NotFound",
         )?;
-        let mut body = String::new();
-        for (id, key) in selected {
-            let Some(scope) = state.get(&key) else {
-                continue;
-            };
-            let Some(eni) = scope.network_interfaces.get(&id) else {
-                continue;
-            };
-            if filters.iter().all(|(name, vals)| match name.as_str() {
+        let mut entries = selected.iter().filter_map(|(id, key)| {
+            if page.after.is_some_and(|after| id.as_str() <= after) {
+                return None;
+            }
+            let scope = state.get(key)?;
+            let eni = scope.network_interfaces.get(id)?;
+            let projection = NetworkInterfaceProjection::new(eni, scope);
+            let matches = filters.iter().all(|(name, vals)| match name.as_str() {
                 "network-interface-id" => vals.contains(&eni.id),
                 "subnet-id" => vals.contains(&eni.subnet_id),
                 "vpc-id" => vals.contains(&eni.vpc_id),
                 "private-ip-address" => vals.contains(&eni.private_ip.to_string()),
                 "group-id" => eni.group_ids.iter().any(|id| vals.contains(id)),
-                "status" => vals.iter().any(|value| {
-                    value
-                        == if scope.task_networks.contains_key(&eni.id) {
-                            "in-use"
-                        } else {
-                            "available"
-                        }
-                }),
+                "status" => vals.iter().any(|value| value == projection.status),
+                "interface-type" => vals
+                    .iter()
+                    .any(|value| value == projection.interface_type()),
+                "requester-managed" => vals
+                    .iter()
+                    .any(|value| value.parse::<bool>().ok() == Some(projection.endpoint_owned)),
+                "description" => true,
                 "availability-zone" => vals.contains(&eni.zone),
                 "owner-id" => vals.contains(&eni.owner),
                 _ => false,
-            }) {
-                body.push_str(&format!(
-                    "<item>{}</item>",
-                    eni_xml(eni, scope, &req.region)
-                ));
+            }) && descriptions.iter().all(|values| {
+                values
+                    .iter()
+                    .any(|pattern| pattern.matches(&eni.description))
+            });
+            matches.then_some((eni, scope, projection))
+        });
+        let mut body = String::new();
+        let mut last = None;
+        for (eni, scope, projection) in entries.by_ref().take(page.limit) {
+            body.push_str(&format!(
+                "<item>{}</item>",
+                eni_xml_with_projection(eni, scope, projection)
+            ));
+            last = Some(eni.id.as_str());
+        }
+        let cursor = match (last, entries.next()) {
+            (Some(last), Some(_)) => format!(
+                "<nextToken>{}{}</nextToken>",
+                escape(&page.prefix),
+                escape(last)
+            ),
+            _ => String::new(),
+        };
+        Ok(format!(
+            "<networkInterfaceSet>{body}</networkInterfaceSet>{cursor}"
+        ))
+    }
+}
+
+#[derive(PartialEq)]
+enum DescriptionPart {
+    Literal(char),
+    AnyCharacter,
+    AnySequence,
+}
+
+struct DescriptionPattern(Vec<DescriptionPart>);
+
+impl DescriptionPattern {
+    fn parse(value: &str) -> Self {
+        let mut input = value.chars();
+        let mut parts = Vec::new();
+        while let Some(character) = input.next() {
+            parts.push(match character {
+                '*' => DescriptionPart::AnySequence,
+                '?' => DescriptionPart::AnyCharacter,
+                '\\' => DescriptionPart::Literal(input.next().unwrap_or('\\')),
+                character => DescriptionPart::Literal(character),
+            });
+        }
+        Self(parts)
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        let mut text = value.chars();
+        let mut parts = self.0.as_slice();
+        let mut retry = None;
+        while let Some(character) = text.clone().next() {
+            match parts.split_first() {
+                Some((DescriptionPart::AnySequence, rest)) => {
+                    retry = Some((text.clone(), rest));
+                    parts = rest;
+                }
+                Some((DescriptionPart::AnyCharacter, rest)) => {
+                    text.next();
+                    parts = rest;
+                }
+                Some((DescriptionPart::Literal(expected), rest)) if *expected == character => {
+                    text.next();
+                    parts = rest;
+                }
+                _ => {
+                    let Some((tail, rest)) = &mut retry else {
+                        return false;
+                    };
+                    if tail.next().is_none() {
+                        return false;
+                    }
+                    text = tail.clone();
+                    parts = rest;
+                }
             }
         }
-        Ok(format!("<networkInterfaceSet>{body}</networkInterfaceSet>"))
+        parts
+            .iter()
+            .all(|part| *part == DescriptionPart::AnySequence)
     }
 }
 

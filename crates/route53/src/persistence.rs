@@ -70,3 +70,18 @@ pub(super) fn delete(database: &StateDb, account: &str, id: &str) -> Result<(), 
         .map_err(|_| Error::internal())?;
     Ok(())
 }
+
+pub(super) fn update(database: &StateDb, account: &str, check: &HealthCheck) -> Result<(), Error> {
+    let connection = database.connection().map_err(|_| Error::internal())?;
+    let payload = serde_json::to_vec(check).map_err(|_| Error::internal())?;
+    let updated = connection
+        .execute(
+            "UPDATE route53_health_checks SET payload=?3 WHERE account=?1 AND id=?2",
+            params![account, check.id, payload],
+        )
+        .map_err(|_| Error::internal())?;
+    if updated != 1 {
+        return Err(Error::internal());
+    }
+    Ok(())
+}

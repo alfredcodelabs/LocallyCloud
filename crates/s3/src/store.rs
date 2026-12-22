@@ -618,13 +618,24 @@ impl AccountStore {
         )
     }
 
-    /// Reserve a bucket name across accounts and regions atomically.
     pub fn create(
         &self,
         account: &str,
         name: &str,
         region: &str,
         object_lock_enabled: bool,
+    ) -> Result<(), S3Error> {
+        self.create_with_tags(account, name, region, object_lock_enabled, None)
+    }
+
+    /// Reserve a bucket name and publish its initial tags atomically.
+    pub(crate) fn create_with_tags(
+        &self,
+        account: &str,
+        name: &str,
+        region: &str,
+        object_lock_enabled: bool,
+        tags: Option<BTreeMap<String, String>>,
     ) -> Result<(), S3Error> {
         use dashmap::mapref::entry::Entry;
         match self.buckets.entry(name.to_string()) {
@@ -648,7 +659,7 @@ impl AccountStore {
                         region: region.to_string(),
                         creation_date: OffsetDateTime::now_utc(),
                         notification_configuration: NotificationConfiguration::default(),
-                        bucket_tags: None,
+                        bucket_tags: tags,
                         cors: None,
                         policy: None,
                         website: None,

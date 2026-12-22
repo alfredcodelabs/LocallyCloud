@@ -38,6 +38,13 @@ impl QueryParams {
             .filter(|v| !v.is_empty())
     }
 
+    pub(crate) fn values<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> {
+        self.pairs
+            .iter()
+            .filter(move |(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
     /// Operational allowlist; SigV4 fields are verified separately and do not select actions.
     pub fn only_keys(&self, allowed: &[&str]) -> bool {
         const AUTH: &[&str] = &[

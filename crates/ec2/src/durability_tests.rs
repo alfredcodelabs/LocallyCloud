@@ -1420,3 +1420,99 @@ async fn dhcp_options_association_and_tags_are_scoped_and_durable() {
     ok(&handler, &delete).await;
     assert_eq!(db.count(), 0);
 }
+
+#[tokio::test]
+async fn subnet_public_ip_setting_survives_restart_and_rejects_failed_writes() {
+    // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ModifySubnetAttribute.html
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let (_, subnets, _) = base(&handler).await;
+    let subnet = &subnets[0];
+    let read = format!("Action=DescribeSubnets&SubnetId.1={subnet}");
+    let update =
+        format!("Action=ModifySubnetAttribute&SubnetId={subnet}&MapPublicIpOnLaunch.Value=");
+    let field = |value| format!("<mapPublicIpOnLaunch>{value}</mapPublicIpOnLaunch>");
+    assert!(ok(&handler, &read).await.contains(&field(false)));
+    for (suffix, error) in [
+        ("true&DryRun=true", "DryRunOperation"),
+        ("invalid", "InvalidParameterValue"),
+        (
+            "true&AssignIpv6AddressOnCreation.Value=true",
+            "UnsupportedOperation",
+        ),
+    ] {
+        let (status, body) = call(&handler, "111", "us-east-1", &format!("{update}{suffix}")).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains(error), "{body}");
+        assert!(ok(&handler, &read).await.contains(&field(false)));
+    }
+    let (_, wrong_owner) = call(&handler, "222", "us-east-1", &format!("{update}true")).await;
+    assert!(
+        wrong_owner.contains("InvalidSubnetID.NotFound"),
+        "{wrong_owner}"
+    );
+    ok(&handler, &format!("{update}true")).await;
+    drop(handler);
+    let restored = db.handler(7).unwrap();
+    assert!(ok(&restored, &read).await.contains(&field(true)));
+    db.sql("CREATE TRIGGER reject_subnet_before_update BEFORE UPDATE ON ec2_records BEGIN SELECT RAISE(ABORT, 'injected failure'); END;");
+    assert_ne!(
+        call(&restored, "111", "us-east-1", &format!("{update}false"))
+            .await
+            .0,
+        200
+    );
+    assert!(ok(&restored, &read).await.contains(&field(true)));
+    db.sql("DROP TRIGGER reject_subnet_before_update;");
+    ok(&restored, &format!("{update}false")).await;
+    assert!(ok(&db.handler(7).unwrap(), &read)
+        .await
+        .contains(&field(false)));
+}
+
+#[tokio::test]
+async fn network_interface_cleanup_filters_page_over_matching_interfaces() {
+    // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeNetworkInterfaces.html
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let (_, subnets, groups) = base(&handler).await;
+    let mut match_ids = Vec::new();
+    for index in 0..7 {
+        let (description, group) = if index == 6 {
+            ("Unrelated", &groups[1])
+        } else {
+            ("AWS%20Lambda%20VPC%20ENI", &groups[0])
+        };
+        let body = ok(&handler, &format!(
+            "Action=CreateNetworkInterface&SubnetId={}&SecurityGroupId.1={group}&Description={description}",
+            subnets[0]
+        )).await;
+        if index < 6 {
+            match_ids.push(id(&body, "networkInterfaceId"));
+        }
+    }
+    match_ids.sort();
+    let request = format!(
+        "Action=DescribeNetworkInterfaces&Filter.1.Name=description&Filter.1.Value.1=AWS%20Lambda%20VPC%20ENI*&Filter.2.Name=group-id&Filter.2.Value.1={}&Filter.3.Name=subnet-id&Filter.3.Value.1={}&Filter.4.Name=requester-managed&Filter.4.Value.1=false&Filter.5.Name=interface-type&Filter.5.Value.1=interface&MaxResults=5",
+        groups[0], subnets[0]
+    );
+    let first = ok(&handler, &request).await;
+    let cursor = id(&first, "nextToken");
+    let second = ok(&handler, &format!("{request}&NextToken={cursor}")).await;
+    for eni in &match_ids[..5] {
+        assert!(first.contains(eni));
+        assert!(!second.contains(eni));
+    }
+    assert!(!first.contains(&match_ids[5]));
+    assert!(second.contains(&match_ids[5]));
+    assert!(!second.contains("nextToken"));
+    let (status, body) = call(
+        &handler,
+        "222",
+        "us-east-1",
+        &format!("{request}&NextToken={cursor}"),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("InvalidNextToken"));
+}

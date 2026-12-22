@@ -7,32 +7,47 @@ const LEGACY_GLOBAL_HOST: &str = "s3.amazonaws.com";
 pub(crate) const LEGACY_GLOBAL_REGION: &str = "us-east-1";
 const MAX_REGION_LENGTH: usize = 32;
 
-pub(crate) fn create_location(body: &[u8]) -> Result<Option<String>, S3Error> {
+#[derive(Default)]
+pub(crate) struct BucketCreation {
+    pub(crate) location: Option<String>,
+    pub(crate) tags: Option<std::collections::BTreeMap<String, String>>,
+}
+
+pub(crate) fn create_configuration(body: &[u8]) -> Result<BucketCreation, S3Error> {
     if body.is_empty() {
-        return Ok(None);
+        return Ok(BucketCreation::default());
     }
     let root = crate::xml::parse(body)?;
     if root.name != "CreateBucketConfiguration" || !root.text.trim().is_empty() {
         return Err(S3Error::MalformedXML);
     }
+    let mut configuration = BucketCreation::default();
     for child in &root.children {
-        if child.name != "LocationConstraint" {
-            return Err(S3Error::NotImplemented(format!(
-                "CreateBucketConfiguration.{} is unsupported",
-                child.name
-            )));
+        match child.name.as_str() {
+            "LocationConstraint"
+                if configuration.location.is_none() && child.children.is_empty() =>
+            {
+                configuration.location = Some(parse_location(&child.text)?);
+            }
+            "Tags" if configuration.tags.is_none() => {
+                configuration.tags = Some(crate::ops::parse_tag_elements(
+                    child,
+                    crate::ops::MAX_BUCKET_TAGS,
+                )?);
+            }
+            "LocationConstraint" | "Tags" => return Err(S3Error::MalformedXML),
+            other => {
+                return Err(S3Error::NotImplemented(format!(
+                    "CreateBucketConfiguration.{other} is unsupported",
+                )))
+            }
         }
     }
-    if root.children.len() > 1 {
-        return Err(S3Error::MalformedXML);
-    }
-    let Some(location) = root.children.first() else {
-        return Ok(None);
-    };
-    if !location.children.is_empty() {
-        return Err(S3Error::MalformedXML);
-    }
-    let region = match location.text.as_str() {
+    Ok(configuration)
+}
+
+fn parse_location(region: &str) -> Result<String, S3Error> {
+    let region = match region {
         "EU" => "eu-west-1",
         LEGACY_GLOBAL_REGION => return Err(S3Error::InvalidLocationConstraint),
         region => region,
@@ -47,7 +62,7 @@ pub(crate) fn create_location(body: &[u8]) -> Result<Option<String>, S3Error> {
     {
         return Err(S3Error::InvalidLocationConstraint);
     }
-    Ok(Some(region.into()))
+    Ok(region.into())
 }
 
 enum Endpoint<'a> {

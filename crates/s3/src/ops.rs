@@ -549,8 +549,14 @@ fn decode_form_component(value: &str) -> String {
     crate::addr::percent_decode(&value.replace('+', " "))
 }
 
-fn validate_tags(tags: &BTreeMap<String, String>) -> Result<(), S3Error> {
-    if tags.len() > 10
+pub(crate) const MAX_BUCKET_TAGS: usize = 50;
+const MAX_OBJECT_TAGS: usize = 10;
+
+pub(crate) fn validate_tag_set(
+    tags: &BTreeMap<String, String>,
+    limit: usize,
+) -> Result<(), S3Error> {
+    if tags.len() > limit
         || tags
             .iter()
             .any(|(key, value)| key.chars().count() > 128 || value.chars().count() > 256)
@@ -573,17 +579,30 @@ fn parse_tagging_header(value: Option<&str>) -> Result<BTreeMap<String, String>,
             return Err(S3Error::InvalidTag);
         }
     }
-    validate_tags(&tags)?;
+    validate_tag_set(&tags, MAX_OBJECT_TAGS)?;
     Ok(tags)
 }
 
-fn parse_tagging_xml(body: &[u8]) -> Result<BTreeMap<String, String>, S3Error> {
+fn parse_tagging_xml_with_limit(
+    body: &[u8],
+    limit: usize,
+) -> Result<BTreeMap<String, String>, S3Error> {
     let root = parse_xml(body)?;
     if root.name != "Tagging" || !root.text.is_empty() || root.children.len() != 1 {
         return Err(S3Error::MalformedXML);
     }
     let tag_set = &root.children[0];
     if tag_set.name != "TagSet" || !tag_set.text.is_empty() {
+        return Err(S3Error::MalformedXML);
+    }
+    parse_tag_elements(tag_set, limit)
+}
+
+pub(crate) fn parse_tag_elements(
+    tag_set: &XmlNode,
+    limit: usize,
+) -> Result<BTreeMap<String, String>, S3Error> {
+    if !tag_set.text.trim().is_empty() {
         return Err(S3Error::MalformedXML);
     }
     let mut tags = BTreeMap::new();
@@ -597,8 +616,12 @@ fn parse_tagging_xml(body: &[u8]) -> Result<BTreeMap<String, String>, S3Error> {
             return Err(S3Error::InvalidTag);
         }
     }
-    validate_tags(&tags)?;
+    validate_tag_set(&tags, limit)?;
     Ok(tags)
+}
+
+fn parse_tagging_xml(body: &[u8]) -> Result<BTreeMap<String, String>, S3Error> {
+    parse_tagging_xml_with_limit(body, MAX_OBJECT_TAGS)
 }
 
 fn tagging_xml(tags: &BTreeMap<String, String>) -> String {
@@ -636,15 +659,14 @@ pub async fn list_buckets(ctx: &Ctx<'_>) -> Result<Response, S3Error> {
     Ok(xml_ok(body, ctx.request_id))
 }
 
-pub async fn create_bucket(
+pub(crate) async fn create_bucket(
     ctx: &Ctx<'_>,
     name: &str,
     headers: &HeaderMap,
-    body: &[u8],
+    configuration: crate::endpoint::BucketCreation,
 ) -> Result<Response, S3Error> {
     crate::addr::validate_bucket_name(name)?;
-    let location = crate::endpoint::create_location(body)?;
-    let region = location.as_deref().unwrap_or(ctx.region);
+    let region = configuration.location.as_deref().unwrap_or(ctx.region);
     let account_regional = match headers.get("x-amz-bucket-namespace") {
         None => false,
         Some(value) if value == "global" => false,
@@ -684,8 +706,13 @@ pub async fn create_bucket(
             ));
         }
     };
-    ctx.store
-        .create(ctx.account, name, region, object_lock_enabled)?;
+    ctx.store.create_with_tags(
+        ctx.account,
+        name,
+        region,
+        object_lock_enabled,
+        configuration.tags,
+    )?;
     Ok(Response::builder()
         .status(200)
         .header("Location", format!("/{name}"))
@@ -980,7 +1007,7 @@ pub async fn put_bucket_tagging(
     name: &str,
     body: &[u8],
 ) -> Result<Response, S3Error> {
-    let tags = parse_tagging_xml(body)?;
+    let tags = parse_tagging_xml_with_limit(body, MAX_BUCKET_TAGS)?;
     let b = bucket(ctx, name).await?;
     b.write().await.bucket_tags = Some(tags);
     Ok(status_only(204, ctx.request_id))
@@ -2915,7 +2942,7 @@ pub async fn copy_object(
     } else {
         source_object.tags.clone()
     };
-    validate_tags(&tags)?;
+    validate_tag_set(&tags, MAX_OBJECT_TAGS)?;
     let source_body = open_body(
         ctx,
         &src_bucket,

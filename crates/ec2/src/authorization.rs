@@ -88,6 +88,18 @@ impl Ec2Handler {
             format!("arn:aws:ec2:{}:{}:{kind}/{id}", request.region, owner)
         };
         let mut context = BTreeMap::from([("ec2:Region".into(), vec![request.region.clone()])]);
+        let public_ip_attribute = if action == "ModifySubnetAttribute" {
+            input.one("MapPublicIpOnLaunch.Value")?
+        } else {
+            None
+        };
+        if let Some(value) = public_ip_attribute {
+            context.insert("ec2:Attribute".into(), vec!["mapPublicIpOnLaunch".into()]);
+            context.insert(
+                "ec2:Attribute/mapPublicIpOnLaunch".into(),
+                vec![value.into()],
+            );
+        }
         let tags = match action {
             "CreateVpc" => input.vpc_tags()?,
             "CreateDhcpOptions" => input.dhcp_tags()?,
@@ -207,7 +219,9 @@ impl Ec2Handler {
                 "DeleteVpc" | "ModifyVpcAttribute" => {
                     resources.push(arn("vpc", input.required("VpcId")?))
                 }
-                "DeleteSubnet" => resources.push(arn("subnet", input.required("SubnetId")?)),
+                "DeleteSubnet" | "ModifySubnetAttribute" => {
+                    resources.push(arn("subnet", input.required("SubnetId")?))
+                }
                 "DeleteSecurityGroup"
                 | "AuthorizeSecurityGroupIngress"
                 | "RevokeSecurityGroupIngress"
