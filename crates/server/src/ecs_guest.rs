@@ -1047,7 +1047,7 @@ async fn forward_logs(
 }
 
 #[derive(Clone)]
-struct GuestConnection(ConnectionInfo);
+pub(super) struct GuestConnection(pub(super) ConnectionInfo);
 impl
     axum::extract::connect_info::Connected<
         axum::serve::IncomingStream<'_, LimitedListener<DomainListener>>,

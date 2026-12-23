@@ -6,22 +6,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::body::{to_bytes, Bytes};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::Router;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hmac::{Hmac, Mac};
 use http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use locallycloud_compute::runtime::RuntimeError;
 use locallycloud_compute::youki::{IsolatedGuestSetup, YoukiRuntime};
+use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::integration::authorization::{
     verified_external_caller, AuthorizationError, AuthorizationEvaluator, Ec2InstanceProfile,
     ServiceRoleAuthorizationRequest, ServiceRoleCredentials,
 };
-use locallycloud_core::integration::RequestIdentity;
-use locallycloud_core::registry::{ServiceName, ServiceRegistry};
+use locallycloud_core::integration::{ecs::REGISTER_CONTAINER_INSTANCE_TARGET, RequestIdentity};
+use locallycloud_core::registry::{AwsProtocol, ServiceName, ServiceRegistry};
+use locallycloud_core::router::{
+    extract_region_from_credential_scope, extract_service_from_credential_scope,
+};
+use locallycloud_core::tls::{normalize_http2_authority, DomainListener, GuestCallbackTls};
 use locallycloud_core::{
     handler::ServiceRequest, integration::ecs::ContainerInstanceVerificationError,
 };
@@ -33,10 +38,14 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::ecs_guest::LimitedListener;
+use crate::ecs_guest::{GuestConnection, LimitedListener};
 
 const METADATA_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 const METADATA_PORT: u16 = 80;
+const ECS_REGISTRATION_PORT: u16 = 443;
+const ECS_REGISTRATION_METADATA_PATH: &str = "/latest/locallycloud/ecs/registration";
+const MAX_REGISTRATION_BODY: usize = 256 * 1024;
+const REGISTRATION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const TOKEN_TTL_HEADER: &str = "x-aws-ec2-metadata-token-ttl-seconds";
 const TOKEN_HEADER: &str = "x-aws-ec2-metadata-token";
 const USER_DATA_PATH: &str = "/latest/user-data";
@@ -64,6 +73,7 @@ struct ProfileMetadata {
     attached_at: String,
     registry: Weak<ServiceRegistry>,
     credentials: tokio::sync::Mutex<Option<CachedCredentials>>,
+    registration_tls: Option<Arc<GuestCallbackTls>>,
 }
 
 impl ProfileMetadata {
@@ -133,6 +143,7 @@ impl Metadata {
         Router::new()
             .route("/latest/api/token", put(issue_token))
             .route(USER_DATA_PATH, get(user_data))
+            .route(ECS_REGISTRATION_METADATA_PATH, get(registration_endpoint))
             .route("/latest/dynamic/instance-identity/document", get(document))
             .route("/latest/dynamic/instance-identity/document/", get(document))
             .route(
@@ -276,6 +287,133 @@ async fn signature(
     ))
 }
 
+async fn registration_endpoint(
+    State(metadata): State<Arc<Metadata>>,
+    version: Version,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Result<Response, StatusCode> {
+    let profile = profile_from_request(&metadata, version, &headers, method, &uri)?;
+    let tls = profile
+        .registration_tls
+        .as_ref()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(private_metadata_response(axum::Json(serde_json::json!({
+        "endpointUrl": format!("https://{METADATA_IP}:{ECS_REGISTRATION_PORT}"),
+        "caCertificate": tls.ca_pem(),
+    }))))
+}
+
+async fn register_instance(
+    State(profile): State<Arc<ProfileMetadata>>,
+    ConnectInfo(GuestConnection(connection)): ConnectInfo<GuestConnection>,
+    mut request: Request,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    let error = |code, status, message| {
+        AwsError::new(code, message, status)
+            .with_request_id(request_id.clone())
+            .render(AwsProtocol::Json11)
+            .into_response()
+    };
+    let denied = || {
+        error(
+            "AccessDeniedException",
+            403,
+            "EC2 registration requires this boot's instance profile and HTTPS endpoint",
+        )
+    };
+    let expected_host = METADATA_IP.to_string();
+    let explicit_port = format!("{expected_host}:{ECS_REGISTRATION_PORT}");
+    if !connection.secure_transport
+        || request.uri().query().is_some()
+        || request
+            .uri()
+            .scheme_str()
+            .is_some_and(|scheme| scheme != "https")
+        || normalize_http2_authority(&mut request).is_err()
+        || request
+            .headers()
+            .keys()
+            .any(|name| name.as_str().starts_with("x-locallycloud-"))
+    {
+        return denied();
+    }
+    let headers = request.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    if !matches!(host, Some(host) if host == expected_host || host == explicit_port)
+        || headers.get_all(header::HOST).iter().count() != 1
+        || request
+            .uri()
+            .authority()
+            .is_some_and(|authority| Some(authority.as_str()) != host)
+        || headers.get_all("x-amz-target").iter().count() != 1
+        || headers
+            .get("x-amz-target")
+            .and_then(|value| value.to_str().ok())
+            != Some(REGISTER_CONTAINER_INSTANCE_TARGET)
+        || headers.get_all(header::AUTHORIZATION).iter().count() != 1
+    {
+        return denied();
+    }
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    let service = ServiceName::new("ecs");
+    if extract_service_from_credential_scope(authorization, None).as_ref() != Some(&service)
+        || extract_region_from_credential_scope(authorization, None).as_deref()
+            != Some(&profile.region)
+    {
+        return denied();
+    }
+    let caller = RequestIdentity {
+        account_id: profile.account.clone(),
+        access_key_id: authorization.and_then(RequestIdentity::access_key_from_authorization),
+        arn: None,
+    };
+    let unavailable = || error("ServerException", 500, "ECS registration is unavailable");
+    let Ok(evaluator) = profile.evaluator() else {
+        return unavailable();
+    };
+    // This is an ownership filter. The external dispatcher still verifies the signature.
+    if !evaluator.ec2_session_matches_boot(&caller, &profile.boot_id) {
+        return denied();
+    }
+    let Some(dispatcher) = profile.registry.upgrade().and_then(|registry| {
+        registry.native_handler(&service)?;
+        registry.internal_dispatcher()
+    }) else {
+        return unavailable();
+    };
+    let (parts, body) = request.into_parts();
+    let Ok(Ok(bytes)) = tokio::time::timeout(
+        REGISTRATION_READ_TIMEOUT,
+        to_bytes(body, MAX_REGISTRATION_BODY),
+    )
+    .await
+    else {
+        return error(
+            "InvalidParameterException",
+            400,
+            "Invalid ECS registration request body",
+        );
+    };
+    dispatcher
+        .dispatch_verified_connection(
+            &parts.method,
+            &parts.uri,
+            &parts.headers,
+            bytes,
+            &request_id,
+            connection.peer.ip(),
+            connection.secure_transport,
+        )
+        .await
+}
+
 async fn profile_info(
     State(metadata): State<Arc<Metadata>>,
     version: Version,
@@ -399,6 +537,7 @@ impl MetadataSetup {
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
         registry: Weak<ServiceRegistry>,
+        registration_tls: Option<Arc<GuestCallbackTls>>,
     ) -> Result<Self, String> {
         let pending_time = OffsetDateTime::now_utc()
             .format(&Rfc3339)
@@ -431,6 +570,7 @@ impl MetadataSetup {
                 attached_at: pending_time,
                 registry,
                 credentials: tokio::sync::Mutex::new(None),
+                registration_tls,
             })
         });
         Ok(Self {
@@ -443,6 +583,13 @@ impl MetadataSetup {
             closed: Arc::new(AtomicBool::new(false)),
             server: Mutex::new(None),
         })
+    }
+
+    pub(super) async fn registration_tls() -> Result<Arc<GuestCallbackTls>, String> {
+        GuestCallbackTls::for_hostname(METADATA_IP.to_string())
+            .await
+            .map(Arc::new)
+            .map_err(|_| "EC2 registration TLS is unavailable".to_owned())
     }
 
     pub(super) fn boot_id(&self, account: &str, region: &str) -> Option<&str> {
@@ -509,6 +656,26 @@ impl IsolatedGuestSetup for MetadataSetup {
         let router = self.metadata.clone().router();
         let listener =
             LimitedListener::new(listener, MAX_METADATA_CONNECTIONS, self.closed.clone());
+        let registration = if let Some((profile, tls)) =
+            self.metadata.profile.as_ref().and_then(|profile| {
+                profile
+                    .registration_tls
+                    .as_ref()
+                    .map(|tls| (profile.clone(), tls.clone()))
+            }) {
+            let listener = runtime
+                .bind_isolated_private_tcp(task_id, METADATA_IP, ECS_REGISTRATION_PORT)
+                .await?;
+            let listener = DomainListener::new(listener, Some(tls)).with_plain_http(false);
+            let listener =
+                LimitedListener::new(listener, MAX_METADATA_CONNECTIONS, self.closed.clone());
+            let router = Router::new()
+                .route("/", post(register_instance))
+                .with_state(profile);
+            Some((listener, router))
+        } else {
+            None
+        };
         let mut server = self
             .server
             .lock()
@@ -516,7 +683,18 @@ impl IsolatedGuestSetup for MetadataSetup {
                 reason: "EC2 metadata ownership state is unavailable".into(),
             })?;
         *server = Some(tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let metadata = axum::serve(listener, router);
+            if let Some((listener, router)) = registration {
+                let _ = tokio::join!(
+                    metadata,
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<GuestConnection>()
+                    )
+                );
+            } else {
+                let _ = metadata.await;
+            }
         }));
         Ok(())
     }
@@ -536,7 +714,10 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-    use locallycloud_core::integration::authorization::AuthorizationRequest;
+    use locallycloud_core::integration::{
+        authorization::{AuthorizationRequest, SigningCredentials},
+        sigv4, InternalDispatcher,
+    };
     use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -677,6 +858,16 @@ mod tests {
         issued: AtomicUsize,
     }
 
+    const FIXTURE_KEY: &str = "fixture-key";
+    const FIXTURE_BOOT: &str = "fixture-boot";
+
+    fn signing_credentials() -> SigningCredentials {
+        SigningCredentials {
+            secret_access_key: "fixture-secret".into(),
+            session_token: Some("fixture-session".into()),
+        }
+    }
+
     #[async_trait::async_trait]
     impl NativeHandler for Issuer {
         async fn handle(&self, _: ServiceRequest) -> Response {
@@ -685,6 +876,29 @@ mod tests {
     }
 
     impl AuthorizationEvaluator for Issuer {
+        fn credential_account(&self, key: &str) -> Result<Option<String>, AuthorizationError> {
+            Ok((key == FIXTURE_KEY).then(|| "111122223333".into()))
+        }
+
+        fn ec2_session_matches_boot(&self, caller: &RequestIdentity, boot_id: &str) -> bool {
+            caller.access_key_id.as_deref() == Some(FIXTURE_KEY) && boot_id == FIXTURE_BOOT
+        }
+
+        fn verify_sigv4(
+            &self,
+            _: &str,
+            method: &Method,
+            uri: &Uri,
+            headers: &HeaderMap,
+            body: &[u8],
+            region: &str,
+            service: &str,
+        ) -> bool {
+            sigv4::verify(method, uri, headers, body, region, service, |key| {
+                (key == FIXTURE_KEY).then(signing_credentials)
+            })
+        }
+
         fn authorize(&self, _: AuthorizationRequest) -> Result<(), AuthorizationError> {
             Err(AuthorizationError::Denied)
         }
@@ -714,9 +928,9 @@ mod tests {
         ) -> Result<ServiceRoleCredentials, AuthorizationError> {
             self.issued.fetch_add(1, Ordering::Relaxed);
             Ok(ServiceRoleCredentials {
-                access_key_id: "fixture-key".into(),
-                secret_access_key: "fixture-secret".into(),
-                session_token: "fixture-session".into(),
+                access_key_id: FIXTURE_KEY.into(),
+                secret_access_key: signing_credentials().secret_access_key,
+                session_token: signing_credentials().session_token.unwrap(),
                 expiration: (OffsetDateTime::now_utc() + time::Duration::hours(1))
                     .format(&Rfc3339)
                     .unwrap(),
@@ -749,11 +963,12 @@ mod tests {
             account: "111122223333".into(),
             region: "us-east-1".into(),
             instance_id: "i-0123456789abcdef0".into(),
-            boot_id: Uuid::new_v4().to_string(),
+            boot_id: FIXTURE_BOOT.into(),
             document_key: Zeroizing::new(*Uuid::new_v4().as_bytes()),
             attached_at: "2026-12-22T00:00:00Z".into(),
             registry: Arc::downgrade(&registry),
             credentials: tokio::sync::Mutex::new(None),
+            registration_tls: Some(MetadataSetup::registration_tls().await.unwrap()),
         });
         let (addr, _, worker) = isolated_server(Some(profile.clone()), None).await;
         let issued = request(
@@ -767,6 +982,18 @@ mod tests {
         let auth = format!("X-aws-ec2-metadata-token: {token}\r\n");
         let role = "/latest/meta-data/iam/security-credentials/demo-role";
 
+        let discovery = request(addr, Method::GET, ECS_REGISTRATION_METADATA_PATH, "").await;
+        assert!(discovery.starts_with("HTTP/1.1 401"));
+        let discovery = request(addr, Method::GET, ECS_REGISTRATION_METADATA_PATH, &auth).await;
+        assert!(discovery.starts_with("HTTP/1.1 200"));
+        let (_, body) = discovery.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["endpointUrl"], "https://169.254.169.254:443");
+        assert_eq!(
+            body["caCertificate"],
+            profile.registration_tls.as_ref().unwrap().ca_pem()
+        );
+
         let (one, two) = tokio::join!(
             request(addr, Method::GET, role, &auth),
             request(addr, Method::GET, role, &auth),
@@ -777,6 +1004,8 @@ mod tests {
             assert!(result.contains("fixture-session"));
         }
         assert_eq!(issuer.issued.load(Ordering::Relaxed), 1);
+
+        assert_registration_gateway(&registry, profile.clone(), issuer.clone()).await;
 
         profile.credentials.lock().await.as_mut().unwrap().expires = OffsetDateTime::now_utc();
         assert!(request(addr, Method::GET, role, &auth)
@@ -790,5 +1019,105 @@ mod tests {
         assert!(!result.contains("fixture-session"));
         assert_eq!(issuer.issued.load(Ordering::Relaxed), 2);
         worker.abort();
+    }
+
+    async fn assert_registration_gateway(
+        registry: &Arc<ServiceRegistry>,
+        profile: Arc<ProfileMetadata>,
+        handler: Arc<Issuer>,
+    ) {
+        registry.register_native(
+            ServiceName::new("ecs"),
+            ServiceMetadata::new(AwsProtocol::Json11, Some(locallycloud_ecs::TARGET_PREFIX)),
+            handler,
+        );
+        InternalDispatcher::ensure_standalone(registry);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls = profile.registration_tls.as_ref().unwrap().clone();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .timeout(Duration::from_secs(2))
+            .add_root_certificate(reqwest::Certificate::from_pem(tls.ca_pem().as_bytes()).unwrap())
+            .build()
+            .unwrap();
+        let listener = DomainListener::new(listener, Some(tls)).with_plain_http(false);
+        let listener = LimitedListener::new(
+            listener,
+            MAX_METADATA_CONNECTIONS,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let router = Router::new()
+            .route("/", post(register_instance))
+            .with_state(profile);
+        let worker = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<GuestConnection>(),
+            )
+            .await
+            .unwrap();
+        });
+        let body = "{}";
+        let send = |key, target: &'static str, payload: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, METADATA_IP.to_string().parse().unwrap());
+            headers.insert("x-amz-target", HeaderValue::from_static(target));
+            sigv4::sign(
+                &Method::POST,
+                &Uri::from_static("/"),
+                &mut headers,
+                body.as_bytes(),
+                "us-east-1",
+                "ecs",
+                key,
+                &signing_credentials(),
+            )
+            .unwrap();
+            client
+                .post(format!("https://{addr}/"))
+                .headers(headers)
+                .body(payload)
+                .send()
+        };
+        assert_eq!(
+            send(FIXTURE_KEY, REGISTER_CONTAINER_INSTANCE_TARGET, body)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                FIXTURE_KEY,
+                REGISTER_CONTAINER_INSTANCE_TARGET,
+                "{\"changed\":true}"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("foreign-key", REGISTER_CONTAINER_INSTANCE_TARGET, body)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                FIXTURE_KEY,
+                "AmazonEC2ContainerServiceV20141113.CreateCluster",
+                body
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        worker.abort();
+        let _ = worker.await;
     }
 }

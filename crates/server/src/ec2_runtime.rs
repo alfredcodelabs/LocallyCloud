@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -111,6 +112,7 @@ pub struct Ec2OciRuntime {
 
 struct InstanceBoot {
     metadata: Arc<MetadataSetup>,
+    starting: AtomicBool,
     vpc_id: String,
     zone: String,
     placement: Arc<tokio::sync::Mutex<()>>,
@@ -181,7 +183,8 @@ impl Ec2OciRuntime {
     }
 
     async fn current_boot_is_running(&self, instance_id: &str, boot: &Arc<InstanceBoot>) -> bool {
-        self.instance_running(instance_id).await
+        !*boot.stopping.borrow()
+            && self.instance_running(instance_id).await
             && self
                 .boot_for(instance_id)
                 .is_some_and(|current| Arc::ptr_eq(&current, boot))
@@ -289,31 +292,59 @@ impl InstanceRuntime for Ec2OciRuntime {
             vcpu_count: LOCAL_IMAGE_HTTP_VCPUS,
         };
         let zone = identity.availability_zone.to_owned();
-        let setup = Arc::new(MetadataSetup::new(spec, identity, self.registry.clone())?);
-        runtime
+        let tls = if identity.profile.is_some() {
+            Some(MetadataSetup::registration_tls().await?)
+        } else {
+            None
+        };
+        let setup = Arc::new(MetadataSetup::new(
+            spec,
+            identity,
+            self.registry.clone(),
+            tls,
+        )?);
+        let boot = Arc::new(InstanceBoot {
+            metadata: setup.clone(),
+            starting: AtomicBool::new(true),
+            vpc_id: spec.vpc_id.clone(),
+            zone,
+            placement: Arc::new(tokio::sync::Mutex::new(())),
+            stopping: tokio::sync::watch::channel(false).0,
+        });
+        {
+            use std::collections::hash_map::Entry;
+            let mut boots = self
+                .boots
+                .lock()
+                .map_err(|_| "EC2 metadata ownership state is unavailable".to_owned())?;
+            let Entry::Vacant(entry) = boots.entry(spec.instance_id.clone()) else {
+                return Err("EC2 instance already has an active boot".into());
+            };
+            entry.insert(boot.clone());
+        }
+        let result = runtime
             .start_isolated_service_with_setup(
                 &spec.instance_id,
                 &task,
                 spec.guest_port,
                 Duration::from_secs(self.config.startup_timeout_secs),
                 DEMO_CPU_UNITS,
-                setup.clone(),
+                setup,
             )
-            .await
-            .map_err(|error| error.to_string())?;
-        self.boots
-            .lock()
-            .map_err(|_| "EC2 metadata ownership state is unavailable".to_owned())?
-            .insert(
-                spec.instance_id.clone(),
-                Arc::new(InstanceBoot {
-                    metadata: setup,
-                    vpc_id: spec.vpc_id.clone(),
-                    zone,
-                    placement: Arc::new(tokio::sync::Mutex::new(())),
-                    stopping: tokio::sync::watch::channel(false).0,
-                }),
-            );
+            .await;
+        if let Err(error) = result {
+            boot.stopping.send_replace(true);
+            if let Ok(mut boots) = self.boots.lock() {
+                if boots
+                    .get(&spec.instance_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &boot))
+                {
+                    boots.remove(&spec.instance_id);
+                }
+            }
+            return Err(error.to_string());
+        }
+        boot.starting.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -369,7 +400,9 @@ impl InstanceRuntime for Ec2OciRuntime {
         let Ok(runtime) = self.runtime() else {
             return false;
         };
-        let previous = self.boot_for(instance_id);
+        let previous = self
+            .boot_for(instance_id)
+            .filter(|boot| !boot.starting.load(Ordering::Acquire));
         let running = matches!(
             runtime.task_state(instance_id).await,
             Ok(TaskState::Running)
