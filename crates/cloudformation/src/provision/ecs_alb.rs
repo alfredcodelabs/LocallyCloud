@@ -1,4 +1,4 @@
-//! Bounded Fargate and IPv4 HTTP ALB lifecycle through the owning AWS handlers.
+//! Bounded ECS and IPv4 HTTP ALB lifecycle through the owning AWS handlers.
 use super::*;
 use locallycloud_core::integration::ecs::{
     DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS, DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT,
@@ -28,6 +28,8 @@ pub(super) const DEFINITION: &str = "AWS::ECS::TaskDefinition";
 const SERVICE: &str = "AWS::ECS::Service";
 const ALB: &str = "AWS::ElasticLoadBalancingV2::LoadBalancer";
 const GROUP: &str = "AWS::ElasticLoadBalancingV2::TargetGroup";
+const AWSVPC: &str = "awsvpc";
+const BRIDGE: &str = "bridge";
 const LISTENER: &str = "AWS::ElasticLoadBalancingV2::Listener";
 const EC2: &str = "EC2";
 const FARGATE: &str = "FARGATE";
@@ -348,9 +350,10 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 )))
             }
         };
-        if props["NetworkMode"] != "awsvpc" {
+        let bridge = compatibility == EC2 && props["NetworkMode"] == BRIDGE;
+        if props["NetworkMode"] != AWSVPC && !bridge {
             return Err(CfnError::Validation(format!(
-                "{id} requires awsvpc networking"
+                "{id} requires awsvpc networking or bridge networking on EC2"
             )));
         }
         for (property, member) in [("Cpu", "cpu"), ("Memory", "memory")] {
@@ -402,16 +405,18 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                     100,
                 )?;
             }
-            container["portMappings"] = array_map(
-                id,
-                &original["PortMappings"],
-                &[
-                    ("ContainerPort", "containerPort"),
-                    ("HostPort", "hostPort"),
-                    ("Protocol", "protocol"),
-                ],
-                1,
-            )?;
+            if !bridge || original.get("PortMappings").is_some() {
+                container["portMappings"] = array_map(
+                    id,
+                    &original["PortMappings"],
+                    &[
+                        ("ContainerPort", "containerPort"),
+                        ("HostPort", "hostPort"),
+                        ("Protocol", "protocol"),
+                    ],
+                    1,
+                )?;
+            }
             if let Some(log) = original.get("LogConfiguration") {
                 container["logConfiguration"] = object(
                     id,
@@ -486,44 +491,46 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
             )));
         }
         body["desiredCount"] = desired.into();
-        let network = object(
-            id,
-            &props["NetworkConfiguration"],
-            &[("AwsvpcConfiguration", "awsvpcConfiguration")],
-        )?;
-        let awsvpc = object(
-            id,
-            &network["awsvpcConfiguration"],
-            &[
-                ("Subnets", "subnets"),
-                ("SecurityGroups", "securityGroups"),
-                ("AssignPublicIp", "assignPublicIp"),
-            ],
-        )?;
-        if awsvpc["subnets"]
-            .as_array()
-            .is_none_or(|values| values.len() != 1)
-            || awsvpc
-                .get("assignPublicIp")
-                .is_some_and(|value| value != "DISABLED")
-        {
-            return Err(CfnError::Validation(format!(
-                "{id} requires one private subnet"
-            )));
+        if props.get("NetworkConfiguration").is_some() || props["LaunchType"] != EC2 {
+            let network = object(
+                id,
+                &props["NetworkConfiguration"],
+                &[("AwsvpcConfiguration", "awsvpcConfiguration")],
+            )?;
+            let awsvpc = object(
+                id,
+                &network["awsvpcConfiguration"],
+                &[
+                    ("Subnets", "subnets"),
+                    ("SecurityGroups", "securityGroups"),
+                    ("AssignPublicIp", "assignPublicIp"),
+                ],
+            )?;
+            if awsvpc["subnets"]
+                .as_array()
+                .is_none_or(|values| values.len() != 1)
+                || awsvpc
+                    .get("assignPublicIp")
+                    .is_some_and(|value| value != "DISABLED")
+            {
+                return Err(CfnError::Validation(format!(
+                    "{id} requires one private subnet"
+                )));
+            }
+            if props["LaunchType"] == EC2
+                && awsvpc["securityGroups"].as_array().is_none_or(|groups| {
+                    groups.is_empty()
+                        || groups
+                            .iter()
+                            .any(|group| group.as_str().is_none_or(str::is_empty))
+                })
+            {
+                return Err(CfnError::Validation(format!(
+                    "{id} requires explicit security groups for EC2"
+                )));
+            }
+            body["networkConfiguration"] = json!({"awsvpcConfiguration":awsvpc});
         }
-        if props["LaunchType"] == EC2
-            && awsvpc["securityGroups"].as_array().is_none_or(|groups| {
-                groups.is_empty()
-                    || groups
-                        .iter()
-                        .any(|group| group.as_str().is_none_or(str::is_empty))
-            })
-        {
-            return Err(CfnError::Validation(format!(
-                "{id} requires explicit security groups for EC2"
-            )));
-        }
-        body["networkConfiguration"] = json!({"awsvpcConfiguration":awsvpc});
         if let Some(groups) = props.get("LoadBalancers") {
             body["loadBalancers"] = array_map(
                 id,
@@ -544,6 +551,30 @@ fn text<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
         .1
         .split_once(&format!("</{key}>"))
         .map(|(value, _)| value)
+}
+
+fn bridge_host_port(task: &Value, container_name: &str, container_port: u16) -> Option<u16> {
+    task["containers"]
+        .as_array()?
+        .iter()
+        .find(|container| container["name"] == container_name)?["networkBindings"]
+        .as_array()?
+        .iter()
+        .find(|binding| {
+            binding["containerPort"] == container_port && binding["protocol"] == "tcp"
+        })?["hostPort"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+}
+
+fn task_private_ip(task: &Value) -> Option<&str> {
+    task["attachments"]
+        .as_array()?
+        .iter()
+        .flat_map(|attachment| attachment["details"].as_array().into_iter().flatten())
+        .find(|detail| detail["name"] == "privateIPv4Address")?["value"]
+        .as_str()
 }
 fn actual(xml: &str, key: &str, id: &str) -> Result<String, CfnError> {
     text(xml, key)
@@ -613,16 +644,21 @@ fn elb_fields(
             }
         }
         GROUP => {
-            if props["Protocol"] != "HTTP" || props["TargetType"] != "ip" {
+            if props["Protocol"] != "HTTP"
+                || props
+                    .get("TargetType")
+                    .is_some_and(|target| !matches!(target.as_str(), Some("ip" | "instance")))
+            {
                 return Err(CfnError::Validation(format!(
-                    "{id} supports HTTP IP target groups"
+                    "{id} supports HTTP IP or instance target groups"
                 )));
             }
             fields.push(("Name".into(), name.into()));
-            for key in ["VpcId", "Port", "Protocol", "TargetType"] {
+            for key in ["VpcId", "Port", "Protocol"] {
                 fields.push((key.into(), query_value(id, props, key)?));
             }
             for key in [
+                "TargetType",
                 "HealthCheckProtocol",
                 "HealthCheckPort",
                 "HealthCheckPath",
@@ -856,18 +892,17 @@ impl Provisioner {
                         .await?;
                     let task_values = tasks["tasks"].as_array().ok_or(CfnError::Internal)?;
                     ready &= task_values.len() == desired as usize;
+                    let bridge =
+                        props["LaunchType"] == EC2 && props.get("NetworkConfiguration").is_none();
                     for task in task_values {
-                        let ip = task["attachments"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|attachment| {
-                                attachment["details"].as_array().into_iter().flatten()
-                            })
-                            .find(|detail| detail["name"] == "privateIPv4Address")
-                            .and_then(|detail| detail["value"].as_str())
-                            .ok_or(CfnError::Internal)?;
                         for group in props["LoadBalancers"].as_array().into_iter().flatten() {
+                            let Some((target, port)) = self
+                                .ecs_health_target(id, props, task, group, bridge)
+                                .await?
+                            else {
+                                ready = false;
+                                continue;
+                            };
                             let health = self
                                 .elb_call(
                                     "DescribeTargetHealth",
@@ -876,11 +911,8 @@ impl Provisioner {
                                             "TargetGroupArn".into(),
                                             required_property(group, "TargetGroupArn", id)?,
                                         ),
-                                        ("Targets.member.1.Id".into(), ip.into()),
-                                        (
-                                            "Targets.member.1.Port".into(),
-                                            query_value(id, group, "ContainerPort")?,
-                                        ),
+                                        ("Targets.member.1.Id".into(), target),
+                                        ("Targets.member.1.Port".into(), port),
                                     ],
                                     id,
                                 )
@@ -903,6 +935,42 @@ impl Provisioner {
             }
             tokio::time::sleep(SERVICE_POLL_INTERVAL).await;
         }
+    }
+
+    async fn ecs_health_target(
+        &self,
+        id: &str,
+        props: &Value,
+        task: &Value,
+        group: &Value,
+        bridge: bool,
+    ) -> Result<Option<(String, String)>, CfnError> {
+        let port = query_value(id, group, "ContainerPort")?;
+        if !bridge {
+            return Ok(task_private_ip(task).map(|ip| (ip.to_owned(), port)));
+        }
+        let name = required_property(group, "ContainerName", id)?;
+        let container_port = port.parse().map_err(|_| CfnError::Internal)?;
+        let Some(host_port) = bridge_host_port(task, &name, container_port) else {
+            return Ok(None);
+        };
+        let Some(instance_arn) = task["containerInstanceArn"].as_str() else {
+            return Ok(None);
+        };
+        let instances = self
+            .ecs_call(
+                "DescribeContainerInstances",
+                json!({"cluster":props["Cluster"],"containerInstances":[instance_arn]}),
+                id,
+            )
+            .await?;
+        let instance_id = instances["containerInstances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|instance| instance["containerInstanceArn"] == instance_arn)
+            .and_then(|instance| instance["ec2InstanceId"].as_str());
+        Ok(instance_id.map(|value| (value.to_owned(), host_port.to_string())))
     }
     pub(super) async fn ecs_alb_resource(
         &self,
@@ -1510,7 +1578,7 @@ mod tests {
     }
 
     #[test]
-    fn ec2_replica_mapping_accepts_container_resources_and_rejects_unsupported_modes() {
+    fn ec2_replica_mapping_preserves_fixed_and_dynamic_port_requests() {
         let definition = json!({
             "NetworkMode": "awsvpc", "RequiresCompatibilities": ["EC2"],
             "ContainerDefinitions": [{
@@ -1533,6 +1601,14 @@ mod tests {
         );
         let mut bridge = definition.clone();
         bridge["NetworkMode"] = "bridge".into();
+        bridge["ContainerDefinitions"][0]["PortMappings"][0]["HostPort"] = 0.into();
+        let body = ecs_body("Task", DEFINITION, &bridge).unwrap();
+        assert_eq!(body["networkMode"], "bridge");
+        assert_eq!(
+            body["containerDefinitions"][0]["portMappings"][0]["hostPort"],
+            0
+        );
+        bridge["RequiresCompatibilities"] = json!(["FARGATE"]);
         assert!(ecs_body("Task", DEFINITION, &bridge).is_err());
 
         let mut props = json!({
@@ -1546,6 +1622,15 @@ mod tests {
         let mut missing_groups = props.clone();
         missing_groups["NetworkConfiguration"]["AwsvpcConfiguration"]["SecurityGroups"] = json!([]);
         assert!(ecs_body("Service", SERVICE, &missing_groups).is_err());
+        let mut bridge_service = props.clone();
+        bridge_service
+            .as_object_mut()
+            .unwrap()
+            .remove("NetworkConfiguration");
+        let bridge_body = ecs_body("Service", SERVICE, &bridge_service).unwrap();
+        assert!(bridge_body.get("networkConfiguration").is_none());
+        bridge_service["LaunchType"] = "FARGATE".into();
+        assert!(ecs_body("Service", SERVICE, &bridge_service).is_err());
         props["CapacityProviderStrategy"] = json!([{ "CapacityProvider": "FARGATE", "Weight": 1 }]);
         assert!(ecs_body("Service", SERVICE, &props).is_err());
         props
@@ -1554,6 +1639,116 @@ mod tests {
             .remove("CapacityProviderStrategy");
         props["SchedulingStrategy"] = "DAEMON".into();
         assert!(ecs_body("Service", SERVICE, &props).is_err());
+    }
+
+    #[test]
+    fn bridge_target_uses_the_named_containers_assigned_tcp_host_port() {
+        // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_PortMapping.html
+        let task = json!({"containers":[
+            {"name":"sidecar","networkBindings":[{"containerPort":8080,"hostPort":32768,"protocol":"tcp"}]},
+            {"name":"app","networkBindings":[
+                {"containerPort":8080,"hostPort":32769,"protocol":"udp"},
+                {"containerPort":8080,"hostPort":32770,"protocol":"tcp"},
+                {"containerPort":9090,"hostPort":0,"protocol":"tcp"}
+            ]}
+        ]});
+        assert_eq!(bridge_host_port(&task, "app", 8080), Some(32770));
+        assert_eq!(bridge_host_port(&task, "app", 9090), None);
+        assert_eq!(bridge_host_port(&task, "missing", 8080), None);
+        let fields = elb_fields(
+            "Target",
+            GROUP,
+            &json!({"VpcId":"vpc-test","Port":8080,"Protocol":"HTTP","TargetType":"instance"}),
+            "web",
+        )
+        .unwrap();
+        assert!(fields
+            .iter()
+            .any(|(key, value)| key == "TargetType" && value == "instance"));
+        let default_target = json!({"VpcId":"vpc-test","Port":8080,"Protocol":"HTTP"});
+        assert!(elb_fields("Target", GROUP, &default_target, "web")
+            .unwrap()
+            .iter()
+            .all(|(key, _)| key != "TargetType"));
+    }
+
+    #[tokio::test]
+    async fn bridge_service_waits_for_instance_target_health() {
+        use locallycloud_core::handler::NativeHandler;
+        use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct HealthProbe(AtomicBool);
+
+        #[async_trait]
+        impl NativeHandler for HealthProbe {
+            async fn handle(&self, request: ServiceRequest) -> axum::response::Response {
+                use axum::response::IntoResponse;
+
+                let Some(target) = request.headers.get("x-amz-target") else {
+                    let form = String::from_utf8_lossy(&request.body);
+                    assert!(form.contains("Action=DescribeTargetHealth"));
+                    assert!(form.contains("Targets.member.1.Id=i-test"));
+                    assert!(form.contains("Targets.member.1.Port=32770"));
+                    self.0.store(true, Ordering::Relaxed);
+                    return "<State>healthy</State>".into_response();
+                };
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let (_, operation) = target.to_str().unwrap().split_once('.').unwrap();
+                let payload = match operation {
+                    "DescribeServices" => {
+                        json!({"services":[{"status":"ACTIVE","runningCount":1,"pendingCount":0}]})
+                    }
+                    "ListTasks" => json!({"taskArns":["task-test"]}),
+                    "DescribeTasks" => json!({"tasks":[{
+                        "containerInstanceArn":"container-instance-test",
+                        "containers":[{"name":"web","networkBindings":[{
+                            "containerPort":8080,"hostPort":32770,"protocol":"tcp"
+                        }]}]
+                    }]}),
+                    "DescribeContainerInstances" => {
+                        assert_eq!(body["cluster"], "test");
+                        assert_eq!(
+                            body["containerInstances"],
+                            json!(["container-instance-test"])
+                        );
+                        json!({"containerInstances":[{
+                            "containerInstanceArn":"container-instance-test","ec2InstanceId":"i-test"
+                        }]})
+                    }
+                    other => panic!("unexpected ECS operation {other}"),
+                };
+                axum::Json(payload).into_response()
+            }
+        }
+
+        let registry = ServiceRegistry::with_known_services();
+        let probe = Arc::new(HealthProbe::default());
+        for (service, protocol) in [
+            ("ecs", AwsProtocol::Json11),
+            ("elasticloadbalancing", AwsProtocol::Query),
+        ] {
+            registry.register_native(
+                ServiceName::new(service),
+                ServiceMetadata::new(protocol, None),
+                probe.clone(),
+            );
+        }
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "111111111111".into(),
+        );
+        let props = json!({
+            "Cluster":"test", "LaunchType":"EC2",
+            "LoadBalancers":[{"TargetGroupArn":"target-test","ContainerName":"web","ContainerPort":8080}]
+        });
+        provisioner
+            .wait_ecs_service("Service", "service-test", &props, 1)
+            .await
+            .unwrap();
+        assert!(probe.0.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

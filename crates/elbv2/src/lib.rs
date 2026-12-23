@@ -84,6 +84,17 @@ pub trait VpcPreflight: Send + Sync {
 /// Map an AWS private target address to an endpoint owned by the local runtime.
 /// The returned socket must be loopback; arbitrary network destinations are rejected.
 pub trait TargetEndpointResolver: Send + Sync {
+    /// Resolve only a current instance owned by the supplied account, Region and VPC.
+    fn instance_private_ip(
+        &self,
+        _account: &str,
+        _region: &str,
+        _vpc_id: &str,
+        _instance_id: &str,
+    ) -> Option<Ipv4Addr> {
+        None
+    }
+
     fn resolve(
         &self,
         account: &str,
@@ -113,6 +124,7 @@ pub struct AlbTargetConnection<'a> {
     pub source_security_groups: &'a [String],
     pub target_ip: Ipv4Addr,
     pub target_port: u16,
+    pub target_instance_id: Option<&'a str>,
 }
 
 pub enum AlbNetworkError {
@@ -349,7 +361,7 @@ struct AlbState {
 
 #[derive(Clone)]
 struct RegisteredTarget {
-    ip: Ipv4Addr,
+    id: TargetId,
     port: u16,
     generation: Uuid,
     health: HealthState,
@@ -358,6 +370,63 @@ struct RegisteredTarget {
     next_probe: Instant,
     probing: bool,
     draining_until: Option<Instant>,
+}
+
+// Serialize both variants as their AWS wire IDs, retaining the original IP snapshot shape.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum TargetId {
+    Ip(Ipv4Addr),
+    Instance(String),
+}
+
+impl TargetId {
+    fn parse(kind: &str, id: &str) -> Result<Self, Error> {
+        match kind {
+            "ip" => private_target_ip(id).map(Self::Ip),
+            "instance"
+                if id.strip_prefix("i-").is_some_and(|suffix| {
+                    matches!(suffix.len(), 8 | 17)
+                        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) =>
+            {
+                Ok(Self::Instance(id.to_owned()))
+            }
+            _ => Err(Error::new(
+                "InvalidTarget",
+                "Invalid EC2 target instance ID",
+            )),
+        }
+    }
+
+    fn private_ip(
+        &self,
+        resolver: &dyn TargetEndpointResolver,
+        account: &str,
+        region: &str,
+        vpc: &str,
+    ) -> Option<Ipv4Addr> {
+        match self {
+            Self::Ip(ip) => Some(*ip),
+            Self::Instance(id) => resolver.instance_private_ip(account, region, vpc, id),
+        }
+    }
+
+    fn instance_id(&self) -> Option<&str> {
+        match self {
+            Self::Ip(_) => None,
+            Self::Instance(id) => Some(id),
+        }
+    }
+}
+
+impl std::fmt::Display for TargetId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ip(ip) => std::fmt::Display::fmt(ip, f),
+            Self::Instance(id) => std::fmt::Display::fmt(id, f),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,9 +557,9 @@ impl HealthSettings {
 }
 
 impl RegisteredTarget {
-    fn new(ip: Ipv4Addr, port: u16) -> Self {
+    fn new(id: TargetId, port: u16) -> Self {
         Self {
-            ip,
+            id,
             port,
             generation: Uuid::new_v4(),
             health: HealthState::Initial,
@@ -500,6 +569,9 @@ impl RegisteredTarget {
             probing: false,
             draining_until: None,
         }
+    }
+    fn key(&self) -> (TargetId, u16) {
+        (self.id.clone(), self.port)
     }
     fn observe(&mut self, result: ProbeHealth, settings: &HealthSettings) {
         if result == ProbeHealth::Healthy {
@@ -531,7 +603,7 @@ impl RegisteredTarget {
         let reason = reason
             .map(|reason| format!("<Reason>{reason}</Reason>"))
             .unwrap_or_default();
-        format!("<member><Target><Id>{}</Id><Port>{}</Port></Target><HealthCheckPort>{}</HealthCheckPort><TargetHealth><State>{state}</State>{reason}</TargetHealth></member>", self.ip, self.port, health_port)
+        format!("<member><Target><Id>{}</Id><Port>{}</Port></Target><HealthCheckPort>{}</HealthCheckPort><TargetHealth><State>{state}</State>{reason}</TargetHealth></member>", self.id, self.port, health_port)
     }
 }
 
@@ -542,7 +614,7 @@ struct TargetGroup {
     port: u16,
     target_type: String,
     _vpc_lease: Arc<dyn Send + Sync>,
-    targets: BTreeMap<(Ipv4Addr, u16), RegisteredTarget>,
+    targets: BTreeMap<(TargetId, u16), RegisteredTarget>,
     routing_cursor: usize,
     associated_lb: Option<String>,
     health: HealthSettings,
@@ -550,12 +622,12 @@ struct TargetGroup {
 }
 
 impl TargetGroup {
-    fn next_routing_target(&mut self) -> Option<(Ipv4Addr, u16)> {
+    fn next_routing_target(&mut self) -> Option<(TargetId, u16)> {
         let eligible = routing_targets(self.targets.values().cloned().collect());
         let index = self.routing_cursor.checked_rem(eligible.len())?;
         let target = eligible.get(index)?;
         self.routing_cursor = self.routing_cursor.wrapping_add(1);
-        Some((target.ip, target.port))
+        Some(target.key())
     }
 
     fn xml(&self) -> String {
@@ -680,13 +752,15 @@ impl Elbv2Handler {
             .and_then(|v| v.restore_vpc_lease(&scope.0, &scope.1, &saved.vpc_id))
             .ok_or("restored target group VPC is unavailable")?;
         let mut targets = BTreeMap::new();
-        for (ip, port) in saved.targets {
-            private_target_ip(&ip.to_string())?;
+        for (id, port) in saved.targets {
+            if TargetId::parse(&saved.target_type, &id.to_string())? != id {
+                return Err("invalid restored target ID".into());
+            }
             if port == 0 {
                 return Err("invalid restored target port".into());
             }
-            let target = RegisteredTarget::new(ip, port);
-            if targets.insert((ip, port), target).is_some() {
+            let target = RegisteredTarget::new(id, port);
+            if targets.insert(target.key(), target).is_some() {
                 return Err("duplicate restored target".into());
             }
         }
@@ -817,7 +891,7 @@ impl Elbv2Handler {
                 .find(|g| g.arn == arn)?;
             group
                 .targets
-                .get(&(ip, port))
+                .get(&(TargetId::Ip(ip), port))
                 .filter(|t| t.draining_until.is_none())?;
             group.vpc_id.clone()
         };
@@ -1321,12 +1395,6 @@ impl Elbv2Handler {
             .get_mut(&scope)
             .and_then(|items| items.values_mut().find(|tg| tg.arn == tg_arn))
             .ok_or_else(Error::not_found)?;
-        if tg.target_type != "ip" {
-            return Err(Error::new(
-                "InvalidTarget",
-                "Only IP target groups are supported",
-            ));
-        }
         if tg
             .associated_lb
             .as_deref()
@@ -1713,20 +1781,20 @@ impl Elbv2Handler {
             .as_ref()
             .ok_or_else(|| Error::invalid("Target endpoint integration is unavailable"))?;
         let scope = (req.account_id.clone(), req.region.clone());
-        let (vpc_id, default_port) = {
+        let (vpc_id, default_port, target_type) = {
             let state = self.groups.lock().map_err(|_| Error::internal())?;
             let group = state
                 .get(&scope)
                 .and_then(|groups| groups.values().find(|g| g.arn == arn))
                 .ok_or_else(Error::not_found)?;
-            if group.target_type != "ip" {
-                return Err(Error::new("InvalidTarget", "Only IP targets are supported"));
-            }
-            (group.vpc_id.clone(), group.port)
+            (group.vpc_id.clone(), group.port, group.target_type.clone())
         };
         let mut resolved = Vec::new();
         for target in targets {
-            let ip = private_target_ip(&target.id)?;
+            let id = TargetId::parse(&target_type, &target.id)?;
+            let ip = id
+                .private_ip(resolver.as_ref(), &req.account_id, &req.region, &vpc_id)
+                .ok_or_else(|| Error::new("InvalidTarget", "Target instance is unavailable"))?;
             let port = target.port.unwrap_or(default_port);
             let endpoint = resolver
                 .resolve(&req.account_id, &req.region, &vpc_id, ip, port)
@@ -1734,7 +1802,7 @@ impl Elbv2Handler {
             if endpoint.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) {
                 return Err(Error::new("InvalidTarget", "Target endpoint must be local"));
             }
-            resolved.push(RegisteredTarget::new(ip, port));
+            resolved.push(RegisteredTarget::new(id, port));
         }
         let mut state = self.groups.lock().map_err(|_| Error::internal())?;
         let group = state
@@ -1744,7 +1812,7 @@ impl Elbv2Handler {
         if group.targets.len()
             + resolved
                 .iter()
-                .filter(|t| !group.targets.contains_key(&(t.ip, t.port)))
+                .filter(|t| !group.targets.contains_key(&t.key()))
                 .count()
             > MAX_TARGETS
         {
@@ -1753,7 +1821,7 @@ impl Elbv2Handler {
         let changed = resolved.iter().any(|target| {
             group
                 .targets
-                .get(&(target.ip, target.port))
+                .get(&target.key())
                 .is_none_or(|old| old.draining_until.is_some())
         });
         if !changed {
@@ -1762,14 +1830,14 @@ impl Elbv2Handler {
         if let Some(persistence) = &self.persistence {
             let mut saved = SavedGroup::from_group(group);
             for target in &resolved {
-                if !saved.targets.contains(&(target.ip, target.port)) {
-                    saved.targets.push((target.ip, target.port));
+                if !saved.targets.contains(&target.key()) {
+                    saved.targets.push(target.key());
                 }
             }
             persistence.save(&scope, "group", &group.name, &saved)?;
         }
         for target in resolved {
-            let key = (target.ip, target.port);
+            let key = target.key();
             if group
                 .targets
                 .get(&key)
@@ -1791,14 +1859,11 @@ impl Elbv2Handler {
             .get_mut(&scope)
             .and_then(|groups| groups.values_mut().find(|g| g.arn == arn))
             .ok_or_else(Error::not_found)?;
-        if group.target_type != "ip" {
-            return Err(Error::new("InvalidTarget", "Only IP targets are supported"));
-        }
         let keys = targets
             .into_iter()
             .map(|target| {
-                let ip = private_target_ip(&target.id)?;
-                Ok((ip, target.port.unwrap_or(group.port)))
+                let id = TargetId::parse(&group.target_type, &target.id)?;
+                Ok((id, target.port.unwrap_or(group.port)))
             })
             .collect::<Result<Vec<_>, Error>>()?;
         if !keys.iter().any(|key| {
@@ -1838,18 +1903,24 @@ impl Elbv2Handler {
             .targets
             .retain(|_, t| t.draining_until.is_none_or(|until| until > Instant::now()));
         let keys = if targets.is_empty() {
-            group.targets.keys().copied().collect::<Vec<_>>()
+            group.targets.keys().cloned().collect::<Vec<_>>()
         } else {
             targets
                 .into_iter()
-                .map(|t| Ok((private_target_ip(&t.id)?, t.port.unwrap_or(group.port))))
+                .map(|t| {
+                    Ok((
+                        TargetId::parse(&group.target_type, &t.id)?,
+                        t.port.unwrap_or(group.port),
+                    ))
+                })
                 .collect::<Result<Vec<_>, Error>>()?
         };
         let mut body = String::new();
-        for (ip, port) in keys {
-            let (target, health) = match group.targets.get(&(ip, port)) {
+        for key in keys {
+            let port = key.1;
+            let (target, health) = match group.targets.get(&key) {
                 None => (
-                    RegisteredTarget::new(ip, port),
+                    RegisteredTarget::new(key.0, port),
                     ("unused", Some("Target.NotRegistered")),
                 ),
                 Some(t) => {
@@ -2261,7 +2332,7 @@ struct ProbeReset {
     groups: Arc<Mutex<BTreeMap<Scope, Groups>>>,
     scope: Scope,
     arn: String,
-    key: (Ipv4Addr, u16),
+    key: (TargetId, u16),
     generation: Uuid,
 }
 impl Drop for ProbeReset {
@@ -2299,7 +2370,12 @@ struct ListenerContext {
 const MAX_LISTENER_TASKS: usize = 64;
 
 impl ListenerContext {
-    fn connection(&self, ip: Ipv4Addr, port: u16) -> AlbTargetConnection<'_> {
+    fn connection<'a>(
+        &'a self,
+        id: &'a TargetId,
+        ip: Ipv4Addr,
+        port: u16,
+    ) -> AlbTargetConnection<'a> {
         AlbTargetConnection {
             network_id: &self.network_id,
             account: &self.account,
@@ -2309,15 +2385,22 @@ impl ListenerContext {
             source_security_groups: &self.group_ids,
             target_ip: ip,
             target_port: port,
+            target_instance_id: id.instance_id(),
         }
     }
 
-    async fn connect(&self, ip: Ipv4Addr, port: u16) -> Option<TcpStream> {
+    async fn connect(&self, id: &TargetId, port: u16) -> Option<TcpStream> {
+        let ip = id.private_ip(
+            self.resolver.as_ref(),
+            &self.account,
+            &self.region,
+            &self.vpc_id,
+        )?;
         let endpoint = self
             .resolver
             .resolve(&self.account, &self.region, &self.vpc_id, ip, port)
             .filter(|endpoint| endpoint.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))?;
-        let connection = self.connection(ip, port);
+        let connection = self.connection(id, ip, port);
         if !self.network.allows_target_route(
             &self.account,
             &self.region,
@@ -2328,10 +2411,18 @@ impl ListenerContext {
         {
             return None;
         }
-        self.network
+        let stream = self
+            .network
             .connect_target(&connection, endpoint)
             .await
-            .ok()
+            .ok()?;
+        (id.private_ip(
+            self.resolver.as_ref(),
+            &self.account,
+            &self.region,
+            &self.vpc_id,
+        ) == Some(ip))
+        .then_some(stream)
     }
 
     async fn connect_request(&self, host: &str, path: &str) -> Option<TcpStream> {
@@ -2345,7 +2436,7 @@ impl ListenerContext {
                 || self.target_group_arn.clone(),
                 |rule| rule.target_group_arn.clone(),
             );
-        let (ip, port) = self
+        let (id, port) = self
             .groups
             .lock()
             .ok()?
@@ -2353,7 +2444,7 @@ impl ListenerContext {
             .values_mut()
             .find(|group| group.arn == arn)?
             .next_routing_target()?;
-        self.connect(ip, port).await
+        self.connect(&id, port).await
     }
 
     fn due_probes(
@@ -2392,7 +2483,7 @@ impl ListenerContext {
                             groups: self.groups.clone(),
                             scope: scope.clone(),
                             arn: group.arn.clone(),
-                            key: (target.ip, target.port),
+                            key: target.key(),
                             generation: target.generation,
                         },
                         target.clone(),
@@ -2407,7 +2498,7 @@ impl ListenerContext {
     async fn probe(&self, reset: ProbeReset, target: RegisteredTarget, settings: HealthSettings) {
         let check = async {
             match self
-                .connect(target.ip, settings.port.unwrap_or(target.port))
+                .connect(&target.id, settings.port.unwrap_or(target.port))
                 .await
             {
                 Some(stream) => probe_stream(stream, &settings).await,
@@ -2911,6 +3002,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn instance_target_uses_its_current_address_and_never_reuses_a_stale_id() {
+        const ID: &str = "i-0123456789abcdef0";
+        struct InstanceResolver {
+            endpoint: TestResolver,
+            running: AtomicBool,
+        }
+        impl TargetEndpointResolver for InstanceResolver {
+            fn instance_private_ip(
+                &self,
+                account: &str,
+                region: &str,
+                vpc: &str,
+                instance_id: &str,
+            ) -> Option<Ipv4Addr> {
+                (self.running.load(Ordering::Relaxed)
+                    && account == "111111111111"
+                    && region == "us-east-1"
+                    && vpc == "vpc-12345678"
+                    && instance_id == ID)
+                    .then_some(Ipv4Addr::new(10, 0, 0, 10))
+            }
+
+            fn resolve(
+                &self,
+                account: &str,
+                region: &str,
+                vpc: &str,
+                ip: Ipv4Addr,
+                port: u16,
+            ) -> Option<SocketAddr> {
+                self.endpoint.resolve(account, region, vpc, ip, port)
+            }
+        }
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let resolver = Arc::new(InstanceResolver {
+            endpoint: TestResolver(backend.local_addr().unwrap()),
+            running: AtomicBool::new(true),
+        });
+        let handler =
+            Elbv2Handler::with_integrations(Arc::new(TestVpc::default()), resolver.clone());
+        let create = CREATE.replace("TargetType=ip", "TargetType=instance");
+        let (status, created) = run(&handler, &create, "111111111111", "us-east-1").await;
+        assert_eq!(status, 200, "{created}");
+        let arn = created
+            .split_once("<TargetGroupArn>")
+            .unwrap()
+            .1
+            .split_once("</TargetGroupArn>")
+            .unwrap()
+            .0;
+        let register = format!("Action=RegisterTargets&Version=2015-12-01&TargetGroupArn={arn}&Targets.member.1.Id={ID}&Targets.member.1.Port=8080");
+        assert_eq!(
+            run(&handler, &register, "111111111111", "us-east-1")
+                .await
+                .0,
+            200
+        );
+        let health = register.replace("Action=RegisterTargets", "Action=DescribeTargetHealth");
+        let (_, described) = run(&handler, &health, "111111111111", "us-east-1").await;
+        assert!(described.contains(&format!("<Id>{ID}</Id><Port>8080</Port>")));
+        assert!(described.contains("Target.NotInUse"));
+        let context = ListenerContext {
+            groups: handler.groups.clone(),
+            network: Arc::new(TestAlbNetwork(true)),
+            resolver: resolver.clone(),
+            account: "111111111111".into(),
+            region: "us-east-1".into(),
+            group_ids: vec!["sg-1".into()],
+            vpc_id: "vpc-12345678".into(),
+            source_subnets: vec!["subnet-a".into(), "subnet-b".into()],
+            network_id: "test-alb".into(),
+            ready: Arc::new(AtomicBool::new(true)),
+            target_group_arn: arn.into(),
+            rules: Arc::new(Mutex::new(rules::Rules::new())),
+            port: 8080,
+        };
+        let target = TargetId::Instance(ID.into());
+        let stream = context.connect(&target, 8080).await.unwrap();
+        let (accepted, _) = backend.accept().await.unwrap();
+        drop((stream, accepted));
+        resolver.running.store(false, Ordering::Relaxed);
+        assert!(context.connect(&target, 8080).await.is_none());
+        assert!(timeout(Duration::from_millis(25), backend.accept())
+            .await
+            .is_err());
+        let deregister = register.replace("Action=RegisterTargets", "Action=DeregisterTargets");
+        assert_eq!(
+            run(&handler, &deregister, "111111111111", "us-east-1")
+                .await
+                .0,
+            200
+        );
+
+        let legacy: (TargetId, u16) = serde_json::from_str(r#"["10.0.0.10",8080]"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"["10.0.0.10",8080]"#
+        );
+    }
+
+    #[tokio::test]
     async fn private_target_registration_and_real_http_probe() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
@@ -3325,7 +3517,7 @@ mod tests {
         let query = Query::parse(b"HealthCheckPath=%2Fready&HealthCheckIntervalSeconds=5&HealthCheckTimeoutSeconds=2&HealthyThresholdCount=3&UnhealthyThresholdCount=2&Matcher.HttpCode=200-204%2C301").unwrap_or_else(|_|panic!("settings"));
         let settings = HealthSettings::parse(&query).unwrap_or_else(|_| panic!("settings"));
         assert_eq!(settings.path, "/ready");
-        let mut target = RegisteredTarget::new("10.0.0.1".parse().unwrap(), 80);
+        let mut target = RegisteredTarget::new(TargetId::Ip("10.0.0.1".parse().unwrap()), 80);
         target.observe(ProbeHealth::Healthy, &settings);
         assert_eq!(target.health, HealthState::Healthy);
         target.observe(ProbeHealth::ResponseCodeMismatch, &settings);
@@ -3385,15 +3577,15 @@ mod tests {
     }
     #[test]
     fn routing_distinguishes_empty_initial_healthy_unhealthy_and_draining() {
-        let mut first = RegisteredTarget::new("10.0.0.1".parse().unwrap(), 80);
-        let mut second = RegisteredTarget::new("10.0.0.2".parse().unwrap(), 80);
+        let mut first = RegisteredTarget::new(TargetId::Ip("10.0.0.1".parse().unwrap()), 80);
+        let mut second = RegisteredTarget::new(TargetId::Ip("10.0.0.2".parse().unwrap()), 80);
         assert!(routing_targets(Vec::new()).is_empty());
         assert!(routing_targets(vec![first.clone(), second.clone()]).is_empty());
         first.health = HealthState::Healthy;
         second.health = HealthState::Unhealthy(ProbeHealth::ResponseCodeMismatch);
         let selected = routing_targets(vec![first.clone(), second.clone()]);
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].ip, first.ip);
+        assert_eq!(selected[0].id, first.id);
         first.health = HealthState::Unhealthy(ProbeHealth::FailedHealthChecks);
         assert_eq!(
             routing_targets(vec![first.clone(), second.clone()]).len(),
@@ -3402,7 +3594,7 @@ mod tests {
         first.draining_until = Some(Instant::now() + Duration::from_secs(300));
         let selected = routing_targets(vec![first, second.clone()]);
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].ip, second.ip);
+        assert_eq!(selected[0].id, second.id);
         second.draining_until = Some(Instant::now() + Duration::from_secs(300));
         assert!(routing_targets(vec![second]).is_empty());
     }
@@ -3413,9 +3605,9 @@ mod tests {
                 .into_iter()
                 .map(|host| {
                     let ip = Ipv4Addr::new(10, 0, prefix, host);
-                    let mut target = RegisteredTarget::new(ip, 80);
+                    let mut target = RegisteredTarget::new(TargetId::Ip(ip), 80);
                     target.health = HealthState::Healthy;
-                    ((ip, 80), target)
+                    (target.key(), target)
                 })
                 .collect();
             TargetGroup {
@@ -3437,7 +3629,7 @@ mod tests {
             for (group, prefix) in groups.iter_mut().zip([1, 2]) {
                 assert_eq!(
                     group.next_routing_target(),
-                    Some((Ipv4Addr::new(10, 0, prefix, host), 80))
+                    Some((TargetId::Ip(Ipv4Addr::new(10, 0, prefix, host)), 80))
                 );
             }
         }
@@ -3490,10 +3682,8 @@ mod tests {
             group.health.interval = 1;
             group.health.timeout = 2;
             group.health.healthy = 2;
-            group.targets.insert(
-                ("10.0.0.10".parse().unwrap(), 8080),
-                RegisteredTarget::new("10.0.0.10".parse().unwrap(), 8080),
-            );
+            let target = RegisteredTarget::new(TargetId::Ip("10.0.0.10".parse().unwrap()), 8080);
+            group.targets.insert(target.key(), target);
             group.arn.clone()
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

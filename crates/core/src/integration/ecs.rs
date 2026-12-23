@@ -59,13 +59,15 @@ pub trait ContainerInstanceRuntime: Send + Sync {
         false
     }
 
-    /// Check live EC2 capacity for a host port. Zero requests a dynamic port.
+    /// Check live EC2 capacity for a host port in the target group's VPC, when specified.
+    /// Zero requests a dynamic port.
     async fn can_place_bridge(
         &self,
         _account: &str,
         _region: &str,
         _placement: &Ec2TaskPlacement,
         _host_port: Option<u16>,
+        _vpc_id: Option<&str>,
     ) -> bool {
         false
     }

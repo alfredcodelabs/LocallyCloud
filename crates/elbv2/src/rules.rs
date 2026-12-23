@@ -312,9 +312,9 @@ fn validate_target(groups: Option<&Groups>, lb: &LoadBalancer, arn: &str) -> Res
     let group = groups
         .and_then(|items| items.values().find(|group| group.arn == arn))
         .ok_or_else(Error::not_found)?;
-    if group.vpc_id != lb.network.vpc_id || group.target_type != "ip" {
+    if group.vpc_id != lb.network.vpc_id {
         return Err(Error::invalid(
-            "Rule requires an IP target group in the load balancer VPC",
+            "Rule requires a target group in the load balancer VPC",
         ));
     }
     if group

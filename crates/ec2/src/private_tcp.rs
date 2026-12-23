@@ -495,7 +495,55 @@ pub struct PrivateConnectionTarget {
     pub owner: PrivateTargetOwner,
 }
 
+impl ScopeState {
+    fn instance_target_ip(&self, account: &str, vpc_id: &str, id: &str) -> Option<Ipv4Addr> {
+        let (instance, eni) = self.running_instance_network(id)?;
+        (instance.owner == account && eni.vpc_id == vpc_id && instance.endpoint.is_some())
+            .then_some(eni.private_ip)
+    }
+
+    fn endpoint_owner(
+        &self,
+        vpc_id: &str,
+        ip: Ipv4Addr,
+        port: u16,
+        endpoint: SocketAddr,
+    ) -> Option<PrivateTargetOwner> {
+        self.instances
+            .values()
+            .find(|instance| {
+                instance.state == InstanceState::Running
+                    && instance.spec.vpc_id == vpc_id
+                    && instance.spec.private_ip == ip
+                    && instance.spec.guest_port == port
+                    && instance.endpoint == Some(endpoint)
+            })
+            .map(|instance| PrivateTargetOwner::Instance(instance.spec.instance_id.clone()))
+            .or_else(|| {
+                self.task_endpoints
+                    .get(&(vpc_id.into(), ip, port))
+                    .filter(|entry| entry.address == endpoint)
+                    .map(|entry| entry.owner.clone())
+            })
+    }
+}
+
 impl Ec2Handler {
+    pub fn instance_target_ip(
+        &self,
+        account: &str,
+        region: &str,
+        vpc_id: &str,
+        instance_id: &str,
+    ) -> Option<Ipv4Addr> {
+        let state = self.scopes.lock().ok()?;
+        let key =
+            self.owned_resource_key(&state, account, region, ResourceKind::Instance, instance_id)?;
+        state
+            .get(&key)?
+            .instance_target_ip(account, vpc_id, instance_id)
+    }
+
     /// Authorize using an owned ALB ENI, never a client header or host loopback identity.
     /// All lease clones must remain alive while the ALB accepts connections.
     pub fn alb_target_access(
@@ -506,13 +554,32 @@ impl Ec2Handler {
         target_ip: Ipv4Addr,
         port: u16,
     ) -> Option<SocketAddr> {
+        self.alb_connection_target(account, region, source, target_ip, port, None)
+            .map(|target| target.endpoint)
+    }
+
+    /// Resolve ALB policy, instance identity and transport ownership under the same topology lock.
+    pub fn alb_connection_target(
+        &self,
+        account: &str,
+        region: &str,
+        source: &AlbNetworkLease,
+        target_ip: Ipv4Addr,
+        port: u16,
+        expected_instance: Option<&str>,
+    ) -> Option<PrivateConnectionTarget> {
         let state = self.scopes.lock().ok()?;
         let key = source.source_networks.first()?.key.clone();
         if key.1 != region {
             return None;
         }
         let scope = state.get(&key)?;
-        source.source_networks.iter().find_map(|network| {
+        if expected_instance.is_some_and(|id| {
+            scope.instance_target_ip(account, &source.vpc_id, id) != Some(target_ip)
+        }) {
+            return None;
+        }
+        let endpoint = source.source_networks.iter().find_map(|network| {
             if network.key != key
                 || !Arc::ptr_eq(&network.scopes, &self.scopes)
                 || network.vpc_id != source.vpc_id
@@ -525,7 +592,9 @@ impl Ec2Handler {
                 return None;
             }
             scope.private_tcp_access(&network.eni_id, target_ip, port)
-        })
+        })?;
+        let owner = scope.endpoint_owner(&source.vpc_id, target_ip, port, endpoint)?;
+        Some(PrivateConnectionTarget { endpoint, owner })
     }
 
     /// Resolve policy and current transport ownership atomically for a retained source lease.
@@ -551,24 +620,7 @@ impl Ec2Handler {
             return None;
         }
         let endpoint = scope.private_tcp_access(&source.eni_id, target_ip, port)?;
-        let owner = scope
-            .instances
-            .values()
-            .find(|instance| {
-                instance.state == InstanceState::Running
-                    && instance.spec.vpc_id == source_eni.vpc_id
-                    && instance.spec.private_ip == target_ip
-                    && instance.spec.guest_port == port
-                    && instance.endpoint == Some(endpoint)
-            })
-            .map(|instance| PrivateTargetOwner::Instance(instance.spec.instance_id.clone()))
-            .or_else(|| {
-                scope
-                    .task_endpoints
-                    .get(&(source_eni.vpc_id.clone(), target_ip, port))
-                    .filter(|entry| entry.address == endpoint)
-                    .map(|entry| entry.owner.clone())
-            })?;
+        let owner = scope.endpoint_owner(&source_eni.vpc_id, target_ip, port, endpoint)?;
         Some(PrivateConnectionTarget { endpoint, owner })
     }
 
@@ -582,24 +634,7 @@ impl Ec2Handler {
     ) -> Option<PrivateTargetOwner> {
         let state = self.scopes.lock().ok()?;
         let scope = state.get(&(account.to_owned(), region.to_owned()))?;
-        scope.resolve_target(vpc_id, target_ip, port)?;
-        if let Some(instance) = scope.instances.values().find(|instance| {
-            instance.state == InstanceState::Running
-                && instance.spec.vpc_id == vpc_id
-                && instance.spec.private_ip == target_ip
-                && instance.spec.guest_port == port
-                && instance.endpoint.is_some()
-        }) {
-            return Some(PrivateTargetOwner::Instance(
-                instance.spec.instance_id.clone(),
-            ));
-        }
-        Some(
-            scope
-                .task_endpoints
-                .get(&(vpc_id.into(), target_ip, port))?
-                .owner
-                .clone(),
-        )
+        let endpoint = scope.resolve_target(vpc_id, target_ip, port)?;
+        scope.endpoint_owner(vpc_id, target_ip, port, endpoint)
     }
 }

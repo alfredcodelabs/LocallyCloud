@@ -21,7 +21,10 @@ pub enum BridgeNetworkError {
 }
 
 impl ScopeState {
-    fn bridge_instance(&self, id: &str) -> Option<(&Instance, &NetworkInterface)> {
+    pub(super) fn running_instance_network(
+        &self,
+        id: &str,
+    ) -> Option<(&Instance, &NetworkInterface)> {
         let instance = self.instances.get(id)?;
         let eni = self.network_interfaces.get(&instance.eni_id)?;
         (instance.state == InstanceState::Running
@@ -34,7 +37,7 @@ impl ScopeState {
 
     pub(super) fn active_bridge(&self, task: &str) -> Option<&BridgeNetwork> {
         let bridge = self.bridge_networks.get(task)?;
-        let (_, eni) = self.bridge_instance(&bridge.instance_id)?;
+        let (_, eni) = self.running_instance_network(&bridge.instance_id)?;
         (bridge.eni_id == eni.id).then_some(bridge)
     }
 
@@ -119,7 +122,7 @@ impl Ec2Handler {
         };
         state.get(&key).is_some_and(|scope| {
             scope
-                .bridge_instance(instance_id)
+                .running_instance_network(instance_id)
                 .is_some_and(|(instance, _)| scope.select_bridge_port(instance, host_port).is_ok())
         })
     }
@@ -144,7 +147,7 @@ impl Ec2Handler {
             return Err(Internal);
         }
         let (instance, eni) = scope
-            .bridge_instance(instance_id)
+            .running_instance_network(instance_id)
             .ok_or(InstanceUnavailable)?;
         let bridge = BridgeNetwork {
             eni_id: eni.id.clone(),
@@ -232,6 +235,29 @@ mod tests {
     async fn bridge_embeds_host_identity_and_releases_only_its_reserved_port() {
         use BridgeNetworkError::{InstanceUnavailable, PortUnavailable};
         let handler = fixture();
+        let key = (ACCOUNT.into(), REGION.into());
+        handler
+            .scopes
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .instances
+            .get_mut(INSTANCE)
+            .unwrap()
+            .endpoint = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 10501)));
+        assert_eq!(
+            handler.instance_target_ip(ACCOUNT, REGION, VPC, INSTANCE),
+            Some(HOST_IP)
+        );
+        assert_eq!(
+            handler.instance_target_ip(ACCOUNT, REGION, "vpc-other", INSTANCE),
+            None
+        );
+        assert_eq!(
+            handler.instance_target_ip("222222222222", REGION, VPC, INSTANCE),
+            None
+        );
         let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, 10500));
         let reserve =
             |task, port| handler.reserve_bridge_task_network(ACCOUNT, REGION, INSTANCE, task, port);
@@ -283,7 +309,6 @@ mod tests {
         let replacement = reserve("replacement", Some(HOST_PORT)).unwrap();
         assert!(replacement.set_isolated_endpoint(HOST_PORT, endpoint));
 
-        let key = (ACCOUNT.into(), REGION.into());
         {
             let state = handler.scopes.lock().unwrap();
             let scope = &state[&key];
@@ -294,6 +319,10 @@ mod tests {
             .record_shutdown_state(&key, INSTANCE, InstanceState::Stopped)
             .await
             .unwrap();
+        assert_eq!(
+            handler.instance_target_ip(ACCOUNT, REGION, VPC, INSTANCE),
+            None
+        );
         assert!(!replacement.is_active());
         assert!(matches!(reserve("late", None), Err(InstanceUnavailable)));
         assert_eq!(

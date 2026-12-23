@@ -455,10 +455,11 @@ impl ContainerInstanceRuntime for Ec2OciRuntime {
         region: &str,
         placement: &Ec2TaskPlacement,
         host_port: Option<u16>,
+        vpc_id: Option<&str>,
     ) -> bool {
         self.eligible_boot(account, region, placement, None)
             .await
-            .is_some()
+            .is_some_and(|boot| vpc_id.is_none_or(|vpc_id| boot.vpc_id == vpc_id))
             && self
                 .topology
                 .get()

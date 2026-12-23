@@ -317,12 +317,13 @@ impl locallycloud_elbv2::AlbNetworkPreflight for Ec2AlbNetworkPreflight {
     ) -> bool {
         self.owned_lease(connection).is_some_and(|lease| {
             self.ec2
-                .alb_target_access(
+                .alb_connection_target(
                     connection.account,
                     connection.region,
                     &lease,
                     connection.target_ip,
                     connection.target_port,
+                    connection.target_instance_id,
                 )
                 .is_some()
         })
@@ -335,27 +336,19 @@ impl locallycloud_elbv2::AlbNetworkPreflight for Ec2AlbNetworkPreflight {
     ) -> std::io::Result<tokio::net::TcpStream> {
         let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let lease = self.owned_lease(connection).ok_or_else(denied)?;
-        if self.ec2.alb_target_access(
-            connection.account,
-            connection.region,
-            &lease,
-            connection.target_ip,
-            connection.target_port,
-        ) != Some(endpoint)
-        {
-            return Err(denied());
-        }
-        let owner = self
+        let target = self
             .ec2
-            .private_target_owner(
-                lease.network_owner_account_id(),
+            .alb_connection_target(
+                connection.account,
                 connection.region,
-                connection.vpc_id,
+                &lease,
                 connection.target_ip,
                 connection.target_port,
+                connection.target_instance_id,
             )
+            .filter(|target| target.endpoint == endpoint)
             .ok_or_else(denied)?;
-        match owner {
+        match target.owner {
             locallycloud_ec2::PrivateTargetOwner::Task(id) => {
                 self.ecs_runtime
                     .connect_registered_task(&id, connection.target_ip, connection.target_port)
@@ -391,6 +384,17 @@ impl locallycloud_elbv2::TargetEndpointResolver for Ec2TargetResolver {
         let network = self.0.existing_vpc_lease(account, region, vpc_id)?;
         self.0
             .resolve_target(network.network_owner_account_id(), region, vpc_id, ip, port)
+    }
+
+    fn instance_private_ip(
+        &self,
+        account: &str,
+        region: &str,
+        vpc_id: &str,
+        instance_id: &str,
+    ) -> Option<Ipv4Addr> {
+        self.0
+            .instance_target_ip(account, region, vpc_id, instance_id)
     }
 }
 

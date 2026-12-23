@@ -327,10 +327,34 @@ struct TaskRecord {
 }
 
 impl TaskRecord {
+    fn target_fields(&self, lb: &LoadBalancer) -> Result<[(&'static str, String); 3], EcsError> {
+        let (id, port) = match (&self.network, &self.bridge_binding, &self.ec2) {
+            (Some(network), None, _) => (network.private_ip.to_string(), lb.container_port),
+            (None, Some(binding), Some(reservation))
+                if binding.container_port == lb.container_port =>
+            {
+                (reservation.placement.instance_id.clone(), binding.host_port)
+            }
+            _ => return Err(EcsError::Internal),
+        };
+        Ok([
+            ("TargetGroupArn", lb.target_group_arn.clone()),
+            ("Targets.member.1.Id", id),
+            ("Targets.member.1.Port", port.to_string()),
+        ])
+    }
+
     fn retain_runtime_completion(&mut self, current: &Self) {
         self.runtime_completed |= current.runtime_completed;
         self.exit_code = self.exit_code.or(current.exit_code);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetHealth {
+    Healthy,
+    Unhealthy,
+    Other,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
@@ -359,6 +383,8 @@ struct ServiceRecord {
     definition: String,
     desired: usize,
     network: NetworkConfiguration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge_target_vpc: Option<String>,
     #[serde(skip)]
     tasks: Vec<String>,
     status: String,
@@ -706,7 +732,6 @@ impl EcsHandler {
         task: &TaskRecord,
         register: bool,
     ) -> Result<(), EcsError> {
-        let network = task.network.as_ref().ok_or(EcsError::Internal)?;
         self.query(
             scope,
             "elasticloadbalancing",
@@ -715,14 +740,64 @@ impl EcsHandler {
             } else {
                 "DeregisterTargets"
             },
-            &[
-                ("TargetGroupArn", lb.target_group_arn.clone()),
-                ("Targets.member.1.Id", network.private_ip.to_string()),
-                ("Targets.member.1.Port", lb.container_port.to_string()),
-            ],
+            &task.target_fields(lb)?,
         )
         .await?;
         Ok(())
+    }
+
+    async fn target_health(
+        &self,
+        scope: &Scope,
+        lb: &LoadBalancer,
+        task: &TaskRecord,
+    ) -> Result<TargetHealth, EcsError> {
+        let health = self
+            .query(
+                scope,
+                "elasticloadbalancing",
+                "DescribeTargetHealth",
+                &task.target_fields(lb)?,
+            )
+            .await?;
+        Ok(match xml_text(&health, "State") {
+            Some("healthy") => TargetHealth::Healthy,
+            Some("unhealthy") => TargetHealth::Unhealthy,
+            _ => TargetHealth::Other,
+        })
+    }
+
+    async fn preflight_service_image(
+        &self,
+        scope: &Scope,
+        execution_role: Option<&str>,
+        image: &str,
+        network: Option<&AwsvpcConfiguration>,
+    ) -> Result<(), EcsError> {
+        self.authorize_image_execution(scope, execution_role, image)?;
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| EcsError::Client("ECS task runtime is unavailable".into()))?;
+        match network {
+            Some(network) => {
+                runtime
+                    .preflight(
+                        image,
+                        &scope.account,
+                        &scope.region,
+                        &network.subnets,
+                        network.security_groups.as_deref().unwrap_or(&[]),
+                    )
+                    .await
+            }
+            None => {
+                runtime
+                    .preflight_bridge(image, &scope.account, &scope.region)
+                    .await
+            }
+        }
+        .map_err(EcsError::Client)
     }
     fn operation<'a>(&self, request: &'a ServiceRequest) -> Result<&'a str, EcsError> {
         if request.method != Method::POST
@@ -1363,7 +1438,10 @@ impl EcsHandler {
                     runtime
                         .preflight_bridge(&task.image, &task.account, &task.region)
                         .await,
-                    Ec2PlacementNetwork::Bridge(host_port),
+                    Ec2PlacementNetwork::Bridge {
+                        host_port,
+                        target_vpc: input.bridge_target_vpc.as_deref(),
+                    },
                 )
             } else {
                 let subnet = task.subnets.first().ok_or(EcsError::Internal)?;
@@ -1682,7 +1760,10 @@ impl EcsHandler {
         if input._reason.is_some() {
             record.stopped_reason = input._reason.clone();
         }
-        if !associations.is_empty() && record.network.is_some() && record.status != "STOPPED" {
+        if !associations.is_empty()
+            && (record.network.is_some() || record.bridge_binding.is_some())
+            && record.status != "STOPPED"
+        {
             if record.drain_until.is_none() {
                 let mut delay = 0;
                 for lb in &associations {
@@ -1829,18 +1910,16 @@ impl EcsHandler {
             .transpose()?
             .unwrap_or_default();
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
-        let network = input
-            .network_configuration
-            .ok_or_else(|| EcsError::Client("Network configuration is required".into()))?;
-        if network
-            .awsvpc_configuration
-            .as_ref()
-            .is_none_or(|v| v.subnets.len() != 1)
-        {
-            return Err(EcsError::Client("One private subnet is required".into()));
-        }
         let (family, revision) = task_identifier(scope, &input.task_definition)?;
-        let (image, pinned_definition, container_name, container_port, execution_role, strategy) = {
+        let (
+            image,
+            pinned_definition,
+            container_name,
+            container_port,
+            execution_role,
+            strategy,
+            bridge,
+        ) = {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
             let cluster_record = active_cluster(&state, scope, &cluster)?;
             let strategy = match launch_type {
@@ -1892,40 +1971,61 @@ impl EcsHandler {
                     .as_str()
                     .ok_or(EcsError::Internal)?
                     .to_owned(),
-                container["portMappings"][0]["containerPort"]
-                    .as_u64()
-                    .ok_or(EcsError::Internal)?,
+                container["portMappings"][0]["containerPort"].as_u64(),
                 definition["executionRoleArn"].as_str().map(str::to_owned),
                 strategy,
+                definition["networkMode"] == BRIDGE,
             )
         };
         if let Some(request) = request {
             self.authorize_operator(request, Some(&pinned_definition), !strategy.is_empty())?;
         }
-        let awsvpc = network
-            .awsvpc_configuration
-            .as_ref()
-            .ok_or(EcsError::Internal)?;
+        let network = match (bridge, input.network_configuration) {
+            (true, None) => NetworkConfiguration {
+                awsvpc_configuration: None,
+            },
+            (true, Some(_)) => {
+                return Err(EcsError::InvalidParameter(
+                    "networkConfiguration is only supported with awsvpc".into(),
+                ))
+            }
+            (false, Some(network))
+                if network
+                    .awsvpc_configuration
+                    .as_ref()
+                    .is_some_and(|config| config.subnets.len() == 1) =>
+            {
+                network
+            }
+            (false, Some(_)) => {
+                return Err(EcsError::Client("One private subnet is required".into()))
+            }
+            (false, None) => {
+                return Err(EcsError::Client("Network configuration is required".into()))
+            }
+        };
+        let awsvpc = network.awsvpc_configuration.as_ref();
         if launch_type == ServiceLaunchType::Ec2 {
             if self.container_runtime.is_none() {
                 return Err(EcsError::UnsupportedMember(
                     "native EC2 container instances",
                 ));
             }
-            if awsvpc
-                .assign_public_ip
-                .as_deref()
-                .is_some_and(|value| value != "DISABLED")
-                || awsvpc.security_groups.as_ref().is_none_or(|groups| {
-                    groups.is_empty()
-                        || groups.len() > MAX_AWSVPC_SECURITY_GROUPS
-                        || groups
-                            .iter()
-                            .collect::<std::collections::BTreeSet<_>>()
-                            .len()
-                            != groups.len()
-                })
-            {
+            if awsvpc.is_some_and(|config| {
+                config
+                    .assign_public_ip
+                    .as_deref()
+                    .is_some_and(|value| value != "DISABLED")
+                    || config.security_groups.as_ref().is_none_or(|groups| {
+                        groups.is_empty()
+                            || groups.len() > MAX_AWSVPC_SECURITY_GROUPS
+                            || groups
+                                .iter()
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .len()
+                                != groups.len()
+                    })
+            }) {
                 return Err(EcsError::InvalidParameter(
                     "EC2 services require a private subnet and explicit security groups".into(),
                 ));
@@ -1978,9 +2078,10 @@ impl EcsHandler {
                 return Ok(json!({"service": service_value(&state, scope, service)}));
             }
         }
+        let mut bridge_target_vpc = None;
         for lb in &load_balancers {
             if lb.container_name != container_name
-                || u64::from(lb.container_port) != container_port
+                || Some(u64::from(lb.container_port)) != container_port
                 || !lb.target_group_arn.starts_with(&format!(
                     "arn:aws:elasticloadbalancing:{}:{}:targetgroup/",
                     scope.region, scope.account
@@ -1998,49 +2099,45 @@ impl EcsHandler {
                     &[("TargetGroupArns.member.1", lb.target_group_arn.clone())],
                 )
                 .await?;
-            if !group.contains("<TargetType>ip</TargetType>")
-                || !group.contains("<Protocol>HTTP</Protocol>")
+            let (target_type, requirement) = if bridge {
+                ("instance", "Service requires an HTTP instance target group")
+            } else {
+                ("ip", "Service requires an HTTP IP target group")
+            };
+            if xml_text(&group, "TargetType") != Some(target_type)
+                || xml_text(&group, "Protocol") != Some("HTTP")
             {
-                return Err(EcsError::Client(
-                    "Service requires an HTTP IP target group".into(),
-                ));
+                return Err(EcsError::Client(requirement.into()));
             }
             if !group.contains("<LoadBalancerArns><member>") {
                 return Err(EcsError::InvalidParameter(
                     "Target group must be associated with a load balancer listener".into(),
                 ));
             }
-            let subnet = self
-                .query(
-                    scope,
-                    "ec2",
-                    "DescribeSubnets",
-                    &[(
-                        "SubnetId.1",
-                        awsvpc.subnets.first().ok_or(EcsError::Internal)?.clone(),
-                    )],
-                )
-                .await?;
             let vpc = xml_text(&group, "VpcId").ok_or(EcsError::Internal)?;
-            if xml_text(&subnet, "vpcId") != Some(vpc) {
-                return Err(EcsError::Client(
-                    "Target group and subnet must share a VPC".into(),
-                ));
+            if let Some(awsvpc) = awsvpc {
+                let subnet = self
+                    .query(
+                        scope,
+                        "ec2",
+                        "DescribeSubnets",
+                        &[(
+                            "SubnetId.1",
+                            awsvpc.subnets.first().ok_or(EcsError::Internal)?.clone(),
+                        )],
+                    )
+                    .await?;
+                if xml_text(&subnet, "vpcId") != Some(vpc) {
+                    return Err(EcsError::Client(
+                        "Target group and subnet must share a VPC".into(),
+                    ));
+                }
+            } else {
+                bridge_target_vpc = Some(vpc.to_owned());
             }
         }
-        self.authorize_image_execution(scope, execution_role.as_deref(), &image)?;
-        self.runtime
-            .as_ref()
-            .ok_or_else(|| EcsError::Client("Fargate runtime is unavailable".into()))?
-            .preflight(
-                &image,
-                &scope.account,
-                &scope.region,
-                &awsvpc.subnets,
-                awsvpc.security_groups.as_deref().unwrap_or(&[]),
-            )
-            .await
-            .map_err(EcsError::Client)?;
+        self.preflight_service_image(scope, execution_role.as_deref(), &image, awsvpc)
+            .await?;
         let key = (scope.clone(), cluster.clone(), input.service_name.clone());
         {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
@@ -2059,6 +2156,7 @@ impl EcsHandler {
             definition: pinned_definition,
             desired: input.desired_count as usize,
             network,
+            bridge_target_vpc,
             tasks: Vec::new(),
             status: match launch_type {
                 ServiceLaunchType::Fargate => "PROVISIONING",
@@ -2276,24 +2374,19 @@ impl EcsHandler {
                 }
             }
             let image = container["image"].as_str().ok_or(EcsError::Internal)?;
-            let network = service
-                .network
-                .awsvpc_configuration
-                .as_ref()
-                .ok_or(EcsError::Internal)?;
-            self.authorize_image_execution(scope, definition["executionRoleArn"].as_str(), image)?;
-            self.runtime
-                .as_ref()
-                .ok_or(EcsError::Internal)?
-                .preflight(
-                    image,
-                    &scope.account,
-                    &scope.region,
-                    &network.subnets,
-                    network.security_groups.as_deref().unwrap_or(&[]),
-                )
-                .await
-                .map_err(EcsError::Client)?;
+            let network = service.network.awsvpc_configuration.as_ref();
+            if (definition["networkMode"] == BRIDGE) != network.is_none() {
+                return Err(EcsError::InvalidParameter(
+                    "A service task revision cannot change networkMode".into(),
+                ));
+            }
+            self.preflight_service_image(
+                scope,
+                definition["executionRoleArn"].as_str(),
+                image,
+                network,
+            )
+            .await?;
             service.definition = definition_arn;
         }
         if let Some(strategy) = input.capacity_provider_strategy {
@@ -2587,21 +2680,8 @@ impl EcsHandler {
                 && record.started_at.elapsed().as_secs() >= u64::from(service.health_grace_seconds)
             {
                 for lb in &service.load_balancers {
-                    if let Some(network) = &record.network {
-                        let health = self
-                            .query(
-                                scope,
-                                "elasticloadbalancing",
-                                "DescribeTargetHealth",
-                                &[
-                                    ("TargetGroupArn", lb.target_group_arn.clone()),
-                                    ("Targets.member.1.Id", network.private_ip.to_string()),
-                                    ("Targets.member.1.Port", lb.container_port.to_string()),
-                                ],
-                            )
-                            .await?;
-                        unhealthy |= xml_text(&health, "State") == Some("unhealthy");
-                    }
+                    unhealthy |=
+                        self.target_health(scope, lb, &record).await? == TargetHealth::Unhealthy;
                 }
             }
             let task_id = arn.rsplit_once('/').ok_or(EcsError::Internal)?.1;
@@ -2790,7 +2870,12 @@ impl EcsHandler {
                         client_token: None,
                         resolved_definition: None,
                         service_name: Some(service.name.clone()),
-                        network_configuration: Some(service.network.clone()),
+                        network_configuration: service
+                            .network
+                            .awsvpc_configuration
+                            .as_ref()
+                            .map(|_| service.network.clone()),
+                        bridge_target_vpc: service.bridge_target_vpc.clone(),
                     },
                     scope,
                     None,
@@ -2936,28 +3021,16 @@ impl EcsHandler {
             return Ok(true);
         }
         for arn in replacements {
-            let network = self
+            let task = self
                 .state
                 .lock()
                 .map_err(|_| EcsError::Internal)?
                 .tasks
                 .get(&(scope.clone(), arn.clone()))
-                .and_then(|task| task.network.clone())
+                .cloned()
                 .ok_or(EcsError::Internal)?;
             for lb in load_balancers {
-                let health = self
-                    .query(
-                        scope,
-                        "elasticloadbalancing",
-                        "DescribeTargetHealth",
-                        &[
-                            ("TargetGroupArn", lb.target_group_arn.clone()),
-                            ("Targets.member.1.Id", network.private_ip.to_string()),
-                            ("Targets.member.1.Port", lb.container_port.to_string()),
-                        ],
-                    )
-                    .await?;
-                if xml_text(&health, "State") != Some("healthy") {
+                if self.target_health(scope, lb, &task).await? != TargetHealth::Healthy {
                     return Ok(false);
                 }
             }
@@ -3388,11 +3461,11 @@ fn service_container(
             launch_type.as_str()
         )));
     }
-    if definition["networkMode"] != AWSVPC {
-        return Err(EcsError::UnsupportedMember(
-            "service networkMode other than awsvpc",
-        ));
-    }
+    let bridge = match (launch_type, definition["networkMode"].as_str()) {
+        (_, Some(AWSVPC)) => false,
+        (ServiceLaunchType::Ec2, Some(BRIDGE)) => true,
+        _ => return Err(EcsError::UnsupportedMember("service networkMode")),
+    };
     let containers = definition["containerDefinitions"]
         .as_array()
         .ok_or(EcsError::Internal)?;
@@ -3401,22 +3474,22 @@ fn service_container(
             "Service requires one container and TCP port".into(),
         ));
     };
-    let Some([mapping]) = container["portMappings"].as_array().map(Vec::as_slice) else {
-        return Err(EcsError::Client(
-            "Service requires one container and TCP port".into(),
-        ));
-    };
-    if mapping["containerPort"]
-        .as_u64()
-        .is_none_or(|port| port == 0 || port > u64::from(u16::MAX))
-        || mapping["protocol"]
-            .as_str()
-            .is_some_and(|protocol| protocol != "tcp")
-    {
-        return Err(EcsError::InvalidParameter(format!(
-            "{} service requires a valid TCP port mapping",
-            launch_type.as_str()
-        )));
+    match container["portMappings"].as_array().map(Vec::as_slice) {
+        Some([mapping])
+            if mapping["containerPort"]
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .is_some_and(|port| port != 0)
+                && mapping["protocol"]
+                    .as_str()
+                    .is_none_or(|protocol| protocol == "tcp") => {}
+        None | Some([]) if bridge => {}
+        _ => {
+            return Err(EcsError::InvalidParameter(format!(
+                "{} service requires a valid TCP port mapping",
+                launch_type.as_str()
+            )))
+        }
     }
     if launch_type == ServiceLaunchType::Ec2 {
         Ec2TaskSize::from_definition(definition, container, true)?;
@@ -3548,6 +3621,11 @@ fn service_value(state: &State, scope: &Scope, service: &ServiceRecord) -> Value
         "deploymentController": {"type": "ECS"},
         "deploymentConfiguration": service.rolling_deployment,
         "enableECSManagedTags": false, "propagateTags": "NONE", "deployments":[],"events":service.last_error.as_ref().map(|message| vec![json!({"id":"locallycloud-reconcile","message":message})]).unwrap_or_default(),"enableExecuteCommand":false});
+    if service.network.awsvpc_configuration.is_none() {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("networkConfiguration");
+        }
+    }
     match service.launch_type {
         ServiceLaunchType::Fargate => value["platformVersion"] = json!("1.4.0"),
         ServiceLaunchType::Ec2 => {
@@ -3891,6 +3969,8 @@ struct RunTask {
     resolved_definition: Option<String>,
     #[serde(skip)]
     service_name: Option<String>,
+    #[serde(skip)]
+    bridge_target_vpc: Option<String>,
 }
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

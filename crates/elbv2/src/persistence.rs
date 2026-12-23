@@ -16,7 +16,7 @@ pub(crate) struct SavedGroup {
     pub target_type: String,
     pub health: HealthSettings,
     pub delay: u64,
-    pub targets: Vec<(Ipv4Addr, u16)>,
+    pub targets: Vec<(TargetId, u16)>,
 }
 impl SavedGroup {
     pub fn from_group(group: &TargetGroup) -> Self {
@@ -32,7 +32,7 @@ impl SavedGroup {
                 .targets
                 .values()
                 .filter(|t| t.draining_until.is_none())
-                .map(|t| (t.ip, t.port))
+                .map(RegisteredTarget::key)
                 .collect(),
         }
     }

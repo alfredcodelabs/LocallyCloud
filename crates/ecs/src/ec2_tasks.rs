@@ -68,7 +68,10 @@ pub(super) struct Ec2Reservation {
 #[derive(Clone, Copy)]
 pub(super) enum Ec2PlacementNetwork<'a> {
     AwsVpc(&'a str),
-    Bridge(Option<u16>),
+    Bridge {
+        host_port: Option<u16>,
+        target_vpc: Option<&'a str>,
+    },
 }
 
 pub(super) enum PlacementOutcome {
@@ -125,10 +128,13 @@ impl EcsHandler {
                     let usage =
                         state.container_instance_usage(scope, &placement.container_instance_arn);
                     let port_reserved = match network {
-                        Ec2PlacementNetwork::Bridge(Some(port)) if port != DYNAMIC_HOST_PORT => {
-                            record.reserves_tcp_port(port, &usage)
+                        Ec2PlacementNetwork::Bridge {
+                            host_port: Some(port),
+                            ..
+                        } if port != DYNAMIC_HOST_PORT => record.reserves_tcp_port(port, &usage),
+                        Ec2PlacementNetwork::AwsVpc(_) | Ec2PlacementNetwork::Bridge { .. } => {
+                            false
                         }
-                        Ec2PlacementNetwork::AwsVpc(_) | Ec2PlacementNetwork::Bridge(_) => false,
                     };
                     (placement, record.remaining_size(&usage), port_reserved)
                 })
@@ -157,9 +163,18 @@ impl EcsHandler {
                     .can_place(&scope.account, &scope.region, &placement, subnet)
                     .await)
                     .then_some(PlacementFailure::Network),
-                Ec2PlacementNetwork::Bridge(host_port) => (port_reserved
+                Ec2PlacementNetwork::Bridge {
+                    host_port,
+                    target_vpc,
+                } => (port_reserved
                     || !runtime
-                        .can_place_bridge(&scope.account, &scope.region, &placement, host_port)
+                        .can_place_bridge(
+                            &scope.account,
+                            &scope.region,
+                            &placement,
+                            host_port,
+                            target_vpc,
+                        )
                         .await)
                     .then_some(PlacementFailure::Ports),
             };

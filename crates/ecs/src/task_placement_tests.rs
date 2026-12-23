@@ -7,6 +7,7 @@ use locallycloud_core::integration::ecs::{
 const ACCOUNT: &str = "111122223333";
 const REGION: &str = "us-east-1";
 const SUBNET: &str = "subnet-placement";
+const PLACEMENT_VPC: &str = "vpc-placement";
 
 #[derive(Default)]
 struct Runtime {
@@ -51,9 +52,12 @@ impl ContainerInstanceRuntime for Runtime {
         region: &str,
         placement: &Ec2TaskPlacement,
         _: Option<u16>,
+        expected_vpc: Option<&str>,
     ) -> bool {
-        self.is_connected(account, region, &placement.instance_id, &placement.boot_id)
-            .await
+        expected_vpc.is_none_or(|vpc| vpc == PLACEMENT_VPC)
+            && self
+                .is_connected(account, region, &placement.instance_id, &placement.boot_id)
+                .await
     }
 }
 
@@ -111,6 +115,141 @@ impl TaskRuntime for Runtime {
     async fn status(&self, task_id: &str) -> TaskRuntimeStatus {
         self.tasks.lock().unwrap()[task_id]
     }
+}
+
+#[derive(Default)]
+struct BridgeTargets {
+    calls: Mutex<Vec<String>>,
+    refuse_deregistration: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl NativeHandler for BridgeTargets {
+    async fn handle(&self, request: ServiceRequest) -> Response {
+        use std::sync::atomic::Ordering;
+
+        let body = String::from_utf8(request.body.to_vec()).unwrap();
+        let action = body
+            .split('&')
+            .next()
+            .unwrap()
+            .strip_prefix("Action=")
+            .unwrap();
+        let response = match action {
+            "DescribeTargetGroups" => {
+                return Response::new(Body::from(format!(
+                    "<VpcId>{PLACEMENT_VPC}</VpcId><TargetType>instance</TargetType><Protocol>HTTP</Protocol><LoadBalancerArns><member>fixture</member></LoadBalancerArns>"
+                )));
+            }
+            "DescribeTargetGroupAttributes" => {
+                "<Key>deregistration_delay.timeout_seconds</Key><Value>0</Value>"
+            }
+            "RegisterTargets" | "DescribeTargetHealth" | "DeregisterTargets" => {
+                assert!(body.contains("Targets.member.1.Id=i-placement"), "{body}");
+                assert!(body.contains("Targets.member.1.Port=49152"), "{body}");
+                self.calls.lock().unwrap().push(action.into());
+                if action == "DeregisterTargets"
+                    && self.refuse_deregistration.load(Ordering::SeqCst)
+                {
+                    return Response::builder().status(503).body(Body::empty()).unwrap();
+                }
+                "<State>healthy</State>"
+            }
+            _ => panic!("unexpected action {action}"),
+        };
+        Response::new(Body::from(response))
+    }
+}
+
+// https://docs.aws.amazon.com/AmazonECS/latest/developerguide/alb.html
+#[tokio::test]
+async fn bridge_service_uses_the_instance_and_allocated_port_until_deregistered() {
+    use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
+    use locallycloud_core::registry::{ServiceMetadata, ServiceName, ServiceRegistry};
+    use std::sync::atomic::Ordering;
+
+    let registry = ServiceRegistry::with_known_services();
+    let targets = Arc::new(BridgeTargets::default());
+    registry.register_native(
+        ServiceName::new("elasticloadbalancing"),
+        ServiceMetadata::new(AwsProtocol::Query, None),
+        targets.clone(),
+    );
+    let dispatcher = Arc::new(InternalDispatcher::new(
+        registry.clone(),
+        ProxyConfig {
+            backend_url: "http://127.0.0.1:1".into(),
+            upstream_timeout: std::time::Duration::from_secs(1),
+        },
+        LegacyHealth::new(false),
+        REGION.into(),
+        ACCOUNT.into(),
+    ));
+    let runtime = Arc::new(Runtime::default());
+    let mut handler =
+        EcsHandler::with_dispatcher(Some(runtime.clone()), dispatcher, Arc::downgrade(&registry));
+    handler.container_runtime = Some(runtime);
+    call(
+        &handler,
+        "CreateCluster",
+        json!({"clusterName":"placement"}),
+    )
+    .await;
+    call(
+        &handler,
+        "RegisterContainerInstance",
+        json!({"cluster":"placement","instanceIdentityDocument":"fixture-document","instanceIdentityDocumentSignature":"fixture-proof"}),
+    ).await;
+    call(&handler, "RegisterTaskDefinition", json!({
+        "family":"bridge-worker","requiresCompatibilities":["EC2"],"networkMode":"bridge",
+        "cpu":"512","memory":"384","containerDefinitions":[{
+            "name":"main","image":"fixture:latest","portMappings":[{"containerPort":8080,"hostPort":0}]
+        }]
+    })).await;
+    let created = call(&handler, "CreateService", json!({
+        "cluster":"placement","serviceName":"bridge","launchType":"EC2","taskDefinition":"bridge-worker",
+        "desiredCount":1,"loadBalancers":[{
+            "targetGroupArn":format!("arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:targetgroup/web/1234"),
+            "containerName":"main","containerPort":8080
+        }]
+    })).await;
+    assert!(created["service"].get("networkConfiguration").is_none());
+    let scope = Scope {
+        account: ACCOUNT.into(),
+        region: REGION.into(),
+    };
+    let key = (scope.clone(), "placement".into(), "bridge".into());
+    let _guard = handler.reconcile_lock.lock().await;
+    handler.reconcile_service(&key).await.unwrap();
+    let arn = {
+        let state = handler.state.lock().unwrap();
+        let service = &state.services[&key];
+        assert!(service.deployment_ready);
+        assert_eq!(service.bridge_target_vpc.as_deref(), Some(PLACEMENT_VPC));
+        service.tasks[0].clone()
+    };
+    let stop = || StopTask {
+        cluster: Some("placement".into()),
+        task: arn.clone(),
+        _reason: None,
+    };
+    targets.refuse_deregistration.store(true, Ordering::SeqCst);
+    assert!(handler.stop_task(stop(), &scope).await.is_err());
+    assert!(
+        handler.state.lock().unwrap().tasks[&(scope.clone(), arn.clone())].holds_ec2_capacity()
+    );
+    targets.refuse_deregistration.store(false, Ordering::SeqCst);
+    handler.stop_task(stop(), &scope).await.unwrap();
+    assert!(!handler.state.lock().unwrap().tasks[&(scope, arn)].holds_ec2_capacity());
+    assert_eq!(
+        *targets.calls.lock().unwrap(),
+        [
+            "RegisterTargets",
+            "DescribeTargetHealth",
+            "DeregisterTargets",
+            "DeregisterTargets"
+        ]
+    );
 }
 
 async fn call(handler: &EcsHandler, operation: &str, input: Value) -> Value {
@@ -493,9 +632,7 @@ async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
                 REGION,
             ))
             .await,
-        Err(EcsError::UnsupportedMember(
-            "service networkMode other than awsvpc"
-        ))
+        Err(EcsError::InvalidParameter(_))
     ));
     let check_durable_definition = |expected: Value| {
         let store = store.clone();

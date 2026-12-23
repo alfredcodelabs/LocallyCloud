@@ -5182,6 +5182,16 @@ mod tests {
             assert_eq!(status, expected, "{body}");
         }
         assert_eq!(access(), Some(endpoint));
+        assert!(h
+            .alb_connection_target(
+                "111",
+                "us-east-1",
+                &lease,
+                target.private_ip,
+                8080,
+                Some("i-0123456789abcdef0"),
+            )
+            .is_none());
         let source = lease.source_networks[0].as_ref();
         let connection =
             || h.private_connection_target("111", "us-east-1", source, target.private_ip, 8080);
