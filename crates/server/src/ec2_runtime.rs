@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
-use locallycloud_compute::youki::YoukiRuntime;
+use locallycloud_compute::youki::{IsolatedServiceStartError, YoukiRuntime};
 use locallycloud_core::handler::ServiceRequest;
 use locallycloud_core::integration::ecs::{
     ContainerInstanceRuntime, ContainerInstanceVerificationError, Ec2TaskPlacement,
@@ -17,9 +17,8 @@ use locallycloud_core::integration::ecs::{
 };
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{
-    InstanceLaunchIdentity, InstanceRuntime, InstanceSpec, LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_ID,
-    LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_MEMORY_MIB, LOCAL_IMAGE_HTTP_PORT,
-    LOCAL_IMAGE_HTTP_VCPUS,
+    InstanceLaunchIdentity, InstanceRuntime, InstanceSpec, InstanceStartError, IMAGE_ROOTFS_ENV,
+    LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_MEMORY_MIB, LOCAL_IMAGE_HTTP_VCPUS,
 };
 use tokio::net::TcpStream;
 
@@ -61,7 +60,7 @@ impl Ec2RuntimeConfig {
         get: &dyn Fn(&str) -> Option<OsString>,
         current_dir: &Path,
     ) -> Result<Self, String> {
-        if let Some(path) = get("LOCALLYCLOUD_EC2_IMAGE_ROOTFS") {
+        if let Some(path) = get(IMAGE_ROOTFS_ENV) {
             self.image_rootfs = Some(path.into());
         }
         for (name, target) in [
@@ -161,15 +160,15 @@ impl Ec2OciRuntime {
             ..Self::default()
         }
     }
-    fn runtime(&self) -> Result<Arc<YoukiRuntime>, String> {
+    fn runtime(&self) -> Result<Arc<YoukiRuntime>, InstanceStartError> {
         let mut runtime = self
             .runtime
             .lock()
-            .map_err(|_| "EC2 runtime state is unavailable".to_owned())?;
+            .map_err(|_| InstanceStartError::RuntimeUnavailable)?;
         if runtime.is_none() {
-            *runtime = Some(Arc::new(YoukiRuntime::discover().ok_or_else(|| {
-                "crun or youki is required for EC2 instances".to_owned()
-            })?));
+            *runtime = Some(Arc::new(
+                YoukiRuntime::discover().ok_or(InstanceStartError::RuntimeUnavailable)?,
+            ));
         }
         Ok(runtime.as_ref().expect("runtime initialized").clone())
     }
@@ -254,27 +253,26 @@ impl InstanceRuntime for Ec2OciRuntime {
         &self,
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), InstanceStartError> {
         if !LOCAL_IMAGE_HTTP.supports_launch(&spec.image_id, &spec.instance_type)
             || spec.guest_port != LOCAL_IMAGE_HTTP.port
         {
-            return Err(format!(
-                "Only {LOCAL_IMAGE_HTTP_ID} on {LOCAL_IMAGE_HTTP_INSTANCE_TYPE} port {LOCAL_IMAGE_HTTP_PORT} is supported"
-            ));
+            return Err(InstanceStartError::UnsupportedImage);
         }
-        let configured = self.config.image_rootfs.as_ref().ok_or_else(|| {
-            "Configure ec2.image_rootfs or LOCALLYCLOUD_EC2_IMAGE_ROOTFS to run EC2 instances"
-                .to_owned()
-        })?;
+        let configured = self
+            .config
+            .image_rootfs
+            .as_ref()
+            .ok_or(InstanceStartError::RootfsNotConfigured)?;
         let rootfs = tokio::fs::canonicalize(configured)
             .await
-            .map_err(|_| "EC2 image rootfs is unavailable".to_owned())?;
+            .map_err(|_| InstanceStartError::RootfsUnavailable)?;
         if !tokio::fs::metadata(&rootfs)
             .await
-            .map_err(|_| "EC2 image rootfs is unavailable".to_owned())?
+            .map_err(|_| InstanceStartError::RootfsUnavailable)?
             .is_dir()
         {
-            return Err("EC2 image rootfs must be a directory".into());
+            return Err(InstanceStartError::RootfsNotDirectory);
         }
         let runtime = self.runtime()?;
         let task = TaskSpec {
@@ -293,16 +291,18 @@ impl InstanceRuntime for Ec2OciRuntime {
         };
         let zone = identity.availability_zone.to_owned();
         let tls = if identity.profile.is_some() {
-            Some(MetadataSetup::registration_tls().await?)
+            Some(
+                MetadataSetup::registration_tls()
+                    .await
+                    .map_err(|_| InstanceStartError::MetadataUnavailable)?,
+            )
         } else {
             None
         };
-        let setup = Arc::new(MetadataSetup::new(
-            spec,
-            identity,
-            self.registry.clone(),
-            tls,
-        )?);
+        let setup = Arc::new(
+            MetadataSetup::new(spec, identity, self.registry.clone(), tls)
+                .map_err(|_| InstanceStartError::MetadataUnavailable)?,
+        );
         let boot = Arc::new(InstanceBoot {
             metadata: setup.clone(),
             starting: AtomicBool::new(true),
@@ -316,9 +316,9 @@ impl InstanceRuntime for Ec2OciRuntime {
             let mut boots = self
                 .boots
                 .lock()
-                .map_err(|_| "EC2 metadata ownership state is unavailable".to_owned())?;
+                .map_err(|_| InstanceStartError::MetadataUnavailable)?;
             let Entry::Vacant(entry) = boots.entry(spec.instance_id.clone()) else {
-                return Err("EC2 instance already has an active boot".into());
+                return Err(InstanceStartError::BootAlreadyActive);
             };
             entry.insert(boot.clone());
         }
@@ -342,7 +342,13 @@ impl InstanceRuntime for Ec2OciRuntime {
                     boots.remove(&spec.instance_id);
                 }
             }
-            return Err(error.to_string());
+            return Err(match error {
+                IsolatedServiceStartError::Launch(RuntimeError::OciRuntimeNotFound { .. }) => {
+                    InstanceStartError::RuntimeUnavailable
+                }
+                IsolatedServiceStartError::Launch(_) => InstanceStartError::GuestLaunchFailed,
+                IsolatedServiceStartError::Readiness(_) => InstanceStartError::GuestPortNotReady,
+            });
         }
         boot.starting.store(false, Ordering::Release);
         Ok(())
@@ -353,7 +359,8 @@ impl InstanceRuntime for Ec2OciRuntime {
         instance_id: &str,
         guest_port: u16,
     ) -> Result<TcpStream, String> {
-        self.runtime()?
+        self.runtime()
+            .map_err(|error| error.to_string())?
             .connect_isolated_tcp(
                 instance_id,
                 guest_port,
@@ -555,7 +562,7 @@ mod tests {
         };
         let runtime = Ec2OciRuntime::new(Ec2RuntimeConfig::default(), Weak::new());
         let error = runtime.start_instance(&spec, identity()).await.unwrap_err();
-        assert!(error.contains("ec2.image_rootfs"));
+        assert_eq!(error, InstanceStartError::RootfsNotConfigured);
         let config = Ec2RuntimeConfig {
             image_rootfs: Some(
                 std::env::temp_dir()
@@ -568,6 +575,6 @@ mod tests {
             .start_instance(&spec, identity())
             .await
             .unwrap_err();
-        assert_eq!(error, "EC2 image rootfs is unavailable");
+        assert_eq!(error, InstanceStartError::RootfsUnavailable);
     }
 }

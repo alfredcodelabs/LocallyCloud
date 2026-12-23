@@ -479,8 +479,8 @@ impl InstanceRuntime for UnusedRuntime {
         &self,
         _: &InstanceSpec,
         _: InstanceLaunchIdentity<'_>,
-    ) -> Result<(), String> {
-        Err("not started by this test".into())
+    ) -> Result<(), InstanceStartError> {
+        Err(InstanceStartError::GuestLaunchFailed)
     }
     async fn connect_instance(&self, _: &str, _: u16) -> Result<TcpStream, String> {
         Err("not started by this test".into())
@@ -666,7 +666,10 @@ async fn start_failures_retain_stopped_configuration_without_endpoint_and_allow_
     let runtime = super::tests::mock_runtime(true).await;
     let (db, handler, spec) = stopped_fixture(runtime.clone()).await;
     let request = format!("Action=StartInstances&InstanceId.1={}", spec.instance_id);
-    assert_eq!(call(&handler, "111", "us-east-1", &request).await.0, 500);
+    let (status, error) = call(&handler, "111", "us-east-1", &request).await;
+    assert_eq!(status, 500);
+    assert!(error.contains("<Code>InternalError</Code>"));
+    assert!(error.contains("Configure ec2.image_rootfs or LOCALLYCLOUD_EC2_IMAGE_ROOTFS"));
     assert!(ok(
         &handler,
         &format!("Action=DescribeInstances&InstanceId.1={}", spec.instance_id)
@@ -727,7 +730,7 @@ impl InstanceRuntime for BarrierRuntime {
         &self,
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), InstanceStartError> {
         self.entered.notify_one();
         self.release.notified().await;
         self.inner.start_instance(spec, identity).await

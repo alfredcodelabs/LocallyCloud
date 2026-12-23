@@ -139,24 +139,17 @@ impl Ec2Handler {
             return Ok(state_change(&id, old.state, old.state));
         };
         let result = async {
-            runtime
-                .start_instance(
-                    &old.spec,
-                    InstanceLaunchIdentity {
-                        account_id: &old.owner,
-                        region: &key.1,
-                        availability_zone: &zone,
-                        profile: profile.as_ref(),
-                    },
-                )
-                .await
-                .map_err(|_| Ec2Error::new("InternalError", "Instance runtime failed to start"))?;
-            if !probe_instance(runtime.as_ref(), &old.spec).await {
-                return Err(Ec2Error::new(
-                    "InternalError",
-                    "Instance runtime failed to start a healthy HTTP service",
-                ));
-            }
+            start_instance_guest(
+                runtime.as_ref(),
+                &old.spec,
+                InstanceLaunchIdentity {
+                    account_id: &old.owner,
+                    region: &key.1,
+                    availability_zone: &zone,
+                    profile: profile.as_ref(),
+                },
+            )
+            .await?;
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .map_err(|_| Ec2Error::new("InternalError", "Could not bind instance proxy"))?;

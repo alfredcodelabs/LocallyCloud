@@ -54,6 +54,20 @@ impl TaskRecord {
 
 type Slot = Arc<Mutex<TaskRecord>>;
 
+#[derive(Debug)]
+pub enum IsolatedServiceStartError {
+    Launch(RuntimeError),
+    Readiness(RuntimeError),
+}
+
+impl IsolatedServiceStartError {
+    fn into_runtime_error(self) -> RuntimeError {
+        match self {
+            Self::Launch(error) | Self::Readiness(error) => error,
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "youki/stop_race_tests.rs"]
 mod stop_race_tests;
@@ -792,6 +806,7 @@ impl YoukiRuntime {
             None,
         )
         .await
+        .map_err(IsolatedServiceStartError::into_runtime_error)
     }
 
     /// Install owned guest endpoints before the image entrypoint is allowed to execute.
@@ -803,7 +818,7 @@ impl YoukiRuntime {
         readiness_timeout: Duration,
         cpu_units: u32,
         setup: Arc<dyn IsolatedGuestSetup>,
-    ) -> Result<TaskHandle, RuntimeError> {
+    ) -> Result<TaskHandle, IsolatedServiceStartError> {
         self.start_service(
             task_id,
             spec,
@@ -860,15 +875,19 @@ impl YoukiRuntime {
         readiness_timeout: Duration,
         cpu_units: u32,
         setup: Option<Arc<dyn IsolatedGuestSetup>>,
-    ) -> Result<TaskHandle, RuntimeError> {
+    ) -> Result<TaskHandle, IsolatedServiceStartError> {
         if guest_port == 0 {
-            return Err(exec_failed("guest TCP port must be nonzero"));
+            return Err(IsolatedServiceStartError::Launch(exec_failed(
+                "guest TCP port must be nonzero",
+            )));
         }
         let handle = self
             .start_task_with_network_and_cpu(task_id, spec, BundleMode::Isolated, cpu_units, setup)
-            .await?;
+            .await
+            .map_err(IsolatedServiceStartError::Launch)?;
         self.wait_for_readiness(handle, guest_port, readiness_timeout)
             .await
+            .map_err(IsolatedServiceStartError::Readiness)
     }
 
     async fn wait_for_readiness(

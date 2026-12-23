@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 const XMLNS: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
 const INSTANCE_PLACEMENT_ZONE: &str = "Placement.AvailabilityZone";
+pub const IMAGE_ROOTFS_ENV: &str = "LOCALLYCLOUD_EC2_IMAGE_ROOTFS";
 
 mod dhcp;
 mod images;
@@ -178,13 +179,54 @@ pub struct InstanceLaunchIdentity<'a> {
     pub profile: Option<&'a Ec2InstanceProfile>,
 }
 
+/// Launch diagnostics that may be returned by the EC2 Query API.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InstanceStartError {
+    UnsupportedImage,
+    RootfsNotConfigured,
+    RootfsUnavailable,
+    RootfsNotDirectory,
+    RuntimeUnavailable,
+    MetadataUnavailable,
+    BootAlreadyActive,
+    GuestLaunchFailed,
+    GuestPortNotReady,
+    GuestUnhealthy,
+}
+
+impl std::fmt::Display for InstanceStartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnsupportedImage => "The EC2 runtime does not support this image configuration",
+            Self::RootfsNotConfigured => {
+                return write!(
+                    formatter,
+                    "Configure ec2.image_rootfs or {IMAGE_ROOTFS_ENV} to run EC2 instances"
+                )
+            }
+            Self::RootfsUnavailable => "The configured EC2 image rootfs is unavailable",
+            Self::RootfsNotDirectory => "The configured EC2 image rootfs must be a directory",
+            Self::RuntimeUnavailable => "The EC2 guest requires an available crun or youki runtime",
+            Self::MetadataUnavailable => "The EC2 guest metadata service could not be prepared",
+            Self::BootAlreadyActive => "The EC2 instance already has an active boot",
+            Self::GuestLaunchFailed => "The rootless OCI runtime could not start the EC2 guest",
+            Self::GuestPortNotReady => {
+                "The EC2 guest did not become ready on its configured TCP port"
+            }
+            Self::GuestUnhealthy => {
+                "The EC2 guest did not return a successful HTTP health response"
+            }
+        })
+    }
+}
+
 #[async_trait]
 pub trait InstanceRuntime: Send + Sync {
     async fn start_instance(
         &self,
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
-    ) -> Result<(), String>;
+    ) -> Result<(), InstanceStartError>;
     async fn connect_instance(
         &self,
         instance_id: &str,
@@ -192,6 +234,18 @@ pub trait InstanceRuntime: Send + Sync {
     ) -> Result<TcpStream, String>;
     async fn stop_instance(&self, instance_id: &str) -> Result<(), String>;
     async fn instance_running(&self, instance_id: &str) -> bool;
+}
+
+async fn start_instance_guest(
+    runtime: &dyn InstanceRuntime,
+    spec: &InstanceSpec,
+    identity: InstanceLaunchIdentity<'_>,
+) -> Result<(), Ec2Error> {
+    runtime.start_instance(spec, identity).await?;
+    if !probe_instance(runtime, spec).await {
+        return Err(InstanceStartError::GuestUnhealthy.into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2707,28 +2761,21 @@ impl Ec2Handler {
                 .ok_or_else(Self::sharing_unavailable)?;
             (key, zone)
         };
-        let started = runtime
-            .start_instance(
-                &spec,
-                InstanceLaunchIdentity {
-                    account_id: &req.account_id,
-                    region: &req.region,
-                    availability_zone: &zone,
-                    profile: profile.as_ref(),
-                },
-            )
-            .await;
-        let failure = match started {
-            Err(_) => Some("Instance runtime could not start the EC2 guest"),
-            Ok(()) if !probe_instance(runtime.as_ref(), &spec).await => {
-                Some("EC2 guest did not return a successful HTTP health response")
-            }
-            Ok(()) => None,
-        };
-        if let Some(message) = failure {
+        if let Err(error) = start_instance_guest(
+            runtime.as_ref(),
+            &spec,
+            InstanceLaunchIdentity {
+                account_id: &req.account_id,
+                region: &req.region,
+                availability_zone: &zone,
+                profile: profile.as_ref(),
+            },
+        )
+        .await
+        {
             self.cleanup_failed_start(&key, &spec.instance_id, runtime.as_ref())
                 .await;
-            return Err(Ec2Error::new("InternalError", message));
+            return Err(error);
         }
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
@@ -3743,6 +3790,12 @@ impl<'a> QueryPage<'a> {
 struct Ec2Error {
     code: &'static str,
     message: String,
+}
+
+impl From<InstanceStartError> for Ec2Error {
+    fn from(error: InstanceStartError) -> Self {
+        Self::new("InternalError", error.to_string())
+    }
 }
 
 impl Ec2Error {
@@ -6156,12 +6209,12 @@ mod tests {
             &self,
             _: &InstanceSpec,
             identity: InstanceLaunchIdentity<'_>,
-        ) -> Result<(), String> {
+        ) -> Result<(), InstanceStartError> {
             self.starts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             *self.profile.lock().unwrap() = identity.profile.cloned();
             if self.fail_start.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err("failed".into());
+                return Err(InstanceStartError::RootfsNotConfigured);
             }
             let database = self.persistence_failure.lock().unwrap().clone();
             if let Some(database) = database {
@@ -6394,13 +6447,35 @@ mod tests {
 
     #[tokio::test]
     async fn instance_runtime_failure_rolls_back_eni_and_token() {
+        use std::sync::atomic::Ordering;
+
         let runtime = mock_runtime(true).await;
-        let h = Ec2Handler::with_instance_runtime(runtime);
+        let h = Ec2Handler::with_instance_runtime(runtime.clone());
         let (_, subnet, _) = instance_network(&h).await;
         let request = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&ClientToken=failed");
-        assert_eq!(call(&h, "111", "us-east-1", &request).await.0, 500);
+        let (status, error) = call(&h, "111", "us-east-1", &request).await;
+        assert_eq!(status, 500);
+        assert!(error.contains("<Code>InternalError</Code>"));
+        assert!(error.contains("Configure ec2.image_rootfs or LOCALLYCLOUD_EC2_IMAGE_ROOTFS"));
         let (_, body) = call(&h, "111", "us-east-1", "Action=DescribeNetworkInterfaces").await;
         assert!(body.contains("<networkInterfaceSet></networkInterfaceSet>"));
+
+        runtime.fail_start.store(false, Ordering::SeqCst);
+        let (status, body) = call(&h, "111", "us-east-1", &request).await;
+        assert_eq!(status, 200, "{body}");
+        let instance = id(&body, "instanceId");
+        let (status, replay) = call(&h, "111", "us-east-1", &request).await;
+        assert_eq!(status, 200, "{replay}");
+        assert_eq!(id(&replay, "instanceId"), instance);
+        assert_eq!(runtime.starts.load(Ordering::SeqCst), 2);
+        let (status, body) = call(
+            &h,
+            "111",
+            "us-east-1",
+            &format!("Action=TerminateInstances&InstanceId.1={instance}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
         assert_eq!(
             call(
                 &h,
