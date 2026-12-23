@@ -65,8 +65,8 @@ pub fn parse(group: &str, args: &[String]) -> Result<Options, String> {
                 opts.multiplier = value
                     .parse()
                     .ok()
-                    .filter(|v| (1..=MAX_MULTIPLIER).contains(v))
-                    .ok_or("Use a multiplier between 1 and 10000")?
+                    .filter(|v| *v <= MAX_MULTIPLIER)
+                    .ok_or("Use a multiplier between 0 and 10000")?
             }
             _ => return Err("Unknown option for this command".into()),
         }
@@ -149,9 +149,16 @@ pub async fn execute(opts: Options, config: &StartupConfig) -> Result<(), &'stat
             let mut report: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid report")?;
             if opts.action == Action::Estimate {
                 report["multiplier"] = json!(opts.multiplier);
-                report["scenarioUsd"] = json!(report["eventUsd"]
-                    .as_f64()
-                    .map(|v| v * f64::from(opts.multiplier)));
+                let variable = if opts.multiplier == 0 {
+                    Some(0.0)
+                } else {
+                    report["eventUsd"]
+                        .as_f64()
+                        .map(|v| v * f64::from(opts.multiplier))
+                };
+                let base = report["resourceMonthlyUsd"].as_f64();
+                report["scenarioVariableUsd"] = json!(variable);
+                report["scenarioUsd"] = json!(locallycloud_finops::sum_known([base, variable]));
                 report
                     .as_object_mut()
                     .ok_or("Invalid report")?
@@ -186,6 +193,7 @@ mod tests {
         };
         assert!(options("report --days 0").is_err());
         assert!(options("estimate --multiplier 10001").is_err());
+        assert!(options("estimate --multiplier 0").is_ok());
         assert!(options("report --stack a --stack b").is_err());
         assert!(options("estimate --days 90 --multiplier 10000").is_ok());
     }

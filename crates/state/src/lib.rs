@@ -1,6 +1,7 @@
 //! Shared SQLite connection settings for durable local service state.
 
 mod cipher;
+pub mod resource_lifetimes;
 pub use cipher::{StateCipher, StateCipherError};
 
 use std::ffi::OsString;

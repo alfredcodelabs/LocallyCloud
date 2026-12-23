@@ -2,6 +2,46 @@ use super::*;
 use serde_json::{json, Value};
 const ACCOUNT: &str = "111111111111";
 const REGION: &str = "us-east-1";
+
+#[tokio::test]
+async fn resource_time_is_independent_of_requests_and_survives_restart() {
+    use locallycloud_state::resource_lifetimes::{now_ms, Resource, ResourceKind};
+    let (_tmp, db) = database();
+    let ledger = open(&db);
+    let arn = "arn:aws:secretsmanager:us-east-1:111111111111:secret:metered-example";
+    let secret = Resource {
+        account: ACCOUNT,
+        region: REGION,
+        kind: ResourceKind::Secret,
+        arn,
+    };
+    let mut conn = db.connection().unwrap();
+    let tx = conn.transaction().unwrap();
+    let start = now_ms() - 1000;
+    secret.start(&tx, start).unwrap();
+    secret.start(&tx, now_ms()).unwrap();
+    tx.commit().unwrap();
+    let topology = json!({
+        "nodes":[{"type":"AWS::SecretsManager::Secret","physicalId":arn}],
+        "scope":{"stack":"metered"}
+    });
+    let idle = ledger
+        .report(ACCOUNT.into(), REGION.into(), 2, Some(topology.clone()))
+        .await
+        .unwrap();
+    assert_eq!(idle["requests"], 0);
+    assert_eq!(idle["resourceMonthlyUsd"], 0.40);
+    assert!(idle["resourceUsd"].as_f64().unwrap() > 0.0);
+    let tx = conn.transaction().unwrap();
+    secret.end(&tx, now_ms()).unwrap();
+    tx.commit().unwrap();
+    let after = open(&db)
+        .report(ACCOUNT.into(), REGION.into(), 2, Some(topology))
+        .await
+        .unwrap();
+    assert_eq!(after["resourceMonthlyUsd"], 0.0);
+    assert!(after["resourceUsd"].as_f64().unwrap() >= idle["resourceUsd"].as_f64().unwrap());
+}
 pub(super) fn database() -> (tempfile::TempDir, Arc<StateDb>) {
     let tmp = tempfile::tempdir().unwrap();
     let db = StateDb::open(tmp.path().join("private/state.db")).unwrap();

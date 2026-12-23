@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
-use locallycloud_state::StateDb;
+use locallycloud_state::{
+    resource_lifetimes::{self, Resource, ResourceKind},
+    StateDb,
+};
 use rusqlite::params;
 use uuid::Uuid;
 
@@ -95,6 +98,21 @@ pub(crate) struct SecretStore {
     mutation: Mutex<()>,
 }
 
+fn active_arn(record: Option<&SecretRecord>) -> Option<&str> {
+    record
+        .filter(|record| record.deleted_date.is_none())
+        .map(|record| record.arn.as_str())
+}
+
+fn secret_resource<'a>(scope: &'a Scope, arn: &'a str) -> Resource<'a> {
+    Resource {
+        account: &scope.account_id,
+        region: &scope.region,
+        kind: ResourceKind::Secret,
+        arn,
+    }
+}
+
 impl SecretStore {
     pub(crate) fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
         let mut regions = Vec::new();
@@ -163,13 +181,14 @@ impl SecretStore {
                 current.clone()
             };
             let previous_name = candidate.as_ref().map(|record| record.name.clone());
+            let previous_active = active_arn(candidate.as_ref()).map(str::to_owned);
             let result = change(&mut candidate)?;
             if let Some(name) = candidate
                 .as_ref()
                 .map(|record| record.name.as_str())
                 .or(previous_name.as_deref())
             {
-                store.persist(&scope, name, candidate.as_ref())?;
+                store.persist(&scope, name, previous_active.as_deref(), candidate.as_ref())?;
             }
             *slot.lock().map_err(|_| SecretsError::Internal)? = candidate;
             Ok(Some(result))
@@ -223,6 +242,7 @@ impl SecretStore {
         &self,
         scope: &Scope,
         name: &str,
+        previous_active: Option<&str>,
         record: Option<&SecretRecord>,
     ) -> Result<(), SecretsError> {
         let Some(state) = &self.state else {
@@ -244,6 +264,20 @@ impl SecretStore {
                 .map_err(|_| SecretsError::Persistence)?;
             }
         }
+        let current_active = active_arn(record);
+        if previous_active != current_active {
+            let now = resource_lifetimes::now_ms();
+            if let Some(arn) = previous_active {
+                secret_resource(scope, arn)
+                    .end(&tx, now)
+                    .map_err(|_| SecretsError::Persistence)?;
+            }
+            if let Some(arn) = current_active {
+                secret_resource(scope, arn)
+                    .start(&tx, now)
+                    .map_err(|_| SecretsError::Persistence)?;
+            }
+        }
         tx.commit().map_err(|_| SecretsError::Persistence)
     }
 
@@ -251,9 +285,11 @@ impl SecretStore {
         let Some(state) = &self.state else {
             return Ok(());
         };
-        let db = state.connection().map_err(|_| SecretsError::Internal)?;
+        let mut db = state.connection().map_err(|_| SecretsError::Internal)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS sm_secrets (account_id TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, record BLOB NOT NULL, PRIMARY KEY(account_id,region,name))").map_err(|_| SecretsError::Internal)?;
-        let mut query = db
+        resource_lifetimes::initialize(&db).map_err(|_| SecretsError::Internal)?;
+        let tx = db.transaction().map_err(|_| SecretsError::Internal)?;
+        let mut query = tx
             .prepare("SELECT account_id,region,name,record FROM sm_secrets")
             .map_err(|_| SecretsError::Internal)?;
         let records = query
@@ -268,6 +304,7 @@ impl SecretStore {
             .map_err(|_| SecretsError::Internal)?;
         self.secrets.clear();
         *self.pages.lock().map_err(|_| SecretsError::Internal)? = FrozenPages::default();
+        let now = resource_lifetimes::now_ms();
         for row in records {
             let (account, region, name, json) = row.map_err(|_| SecretsError::Internal)?;
             let mut record: SecretRecord =
@@ -277,19 +314,23 @@ impl SecretStore {
                     occurrence.in_flight = false;
                 }
             }
-            if record.name != name
-                || !record
-                    .arn
-                    .starts_with(&Scope::new(&account, &region).arn_prefix())
-            {
+            let scope = Scope::new(&account, &region);
+            if record.name != name || !record.arn.starts_with(&scope.arn_prefix()) {
                 return Err(SecretsError::Internal);
             }
+            if let Some(arn) = active_arn(Some(&record)) {
+                // Older state cannot prove that the secret was continuously active.
+                secret_resource(&scope, arn)
+                    .start(&tx, now)
+                    .map_err(|_| SecretsError::Internal)?;
+            }
             self.secrets.insert(
-                StoreKey::new(&Scope::new(&account, &region), &name),
+                StoreKey::new(&scope, &name),
                 Arc::new(Mutex::new(Some(record))),
             );
         }
-        Ok(())
+        drop(query);
+        tx.commit().map_err(|_| SecretsError::Internal)
     }
 
     pub(crate) fn slot_for_name(

@@ -1,11 +1,11 @@
 //! Bounded daily rollups. Only identifiers needed for attribution enter the encrypted envelope.
 use crate::{catalog::Catalog, Result};
-use locallycloud_state::{StateCipher, StateDb};
+use locallycloud_state::{resource_lifetimes, StateCipher, StateDb};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
-use time::Date;
+use time::{Date, OffsetDateTime};
 
 pub const HISTORY_DAYS: i64 = 90;
 const MAX_DAILY_ROWS: i64 = 4096;
@@ -61,6 +61,7 @@ impl Store {
     pub fn open(db: Arc<StateDb>, cipher: StateCipher) -> Result<Self> {
         let store = Self { db, cipher };
         let mut conn = store.connection()?;
+        resource_lifetimes::initialize(&conn)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS finops_daily(
           day INTEGER NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,
@@ -93,6 +94,25 @@ impl Store {
     fn connection(&self) -> Result<rusqlite::Connection> {
         Ok(self.db.connection()?)
     }
+    pub(crate) fn secret_lifetimes(
+        &self,
+        account: &str,
+        region: &str,
+        start: OffsetDateTime,
+    ) -> Result<Vec<resource_lifetimes::Lifetime>> {
+        let rows = resource_lifetimes::load(
+            &self.connection()?,
+            account,
+            region,
+            resource_lifetimes::ResourceKind::Secret,
+            epoch_ms(start),
+            i64::try_from(MAX_REPORT_ROWS + 1)?,
+        )?;
+        if rows.len() > MAX_REPORT_ROWS {
+            return Err("too many resource lifetimes in period".into());
+        }
+        Ok(rows)
+    }
     fn decode(&self, id: String, payload: Vec<u8>) -> Result<Dimension> {
         Ok(serde_json::from_slice(
             &self.cipher.open(&["finops", &id], &payload)?,
@@ -106,6 +126,7 @@ impl Store {
             "DELETE FROM finops_daily WHERE day < ?1",
             [earliest.to_julian_day()],
         )?;
+        resource_lifetimes::prune(&tx, epoch_ms(earliest.midnight().assume_utc()))?;
         let mut counts = BTreeMap::new();
         let mut omitted = 0;
         let mut update=tx.prepare("UPDATE finops_daily SET requests=requests+?5,bytes=bytes+?6,errors=errors+?7,latency=latency+?8,memory=memory+?9,billable_units=billable_units+?10,measured_requests=measured_requests+?11
@@ -234,4 +255,8 @@ impl Store {
             None => Catalog::baseline(region),
         }
     }
+}
+
+pub(crate) fn epoch_ms(time: OffsetDateTime) -> i64 {
+    (time.unix_timestamp_nanos() / 1_000_000) as i64
 }

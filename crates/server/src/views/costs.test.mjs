@@ -134,3 +134,16 @@ test("an extras-only comparison keeps the unknown base distinct from zero", () =
   assert.equal(lines[0].base, null);
   assert.equal(lines[0].total, 3);
 });
+
+test("storage stays constant when usage doubles or reaches zero", () => {
+  const rows = [{ service: "secretsmanager", operation: "GetSecretValue", usage: { requests: 1 }, usd: 0.000005 }];
+  const resources = [{ service: "secretsmanager", active: 1, monthlyUsd: 0.40 }];
+  for (const [volume, expected] of [[0, 0.40], [100000, 0.90], [200000, 1.40]]) {
+    const model = forecast(rows, 1, volume, 30, {}, resources);
+    assert.ok(Math.abs(model.total - expected) < 1e-12);
+    assert.equal(model.fixed, 0.40);
+    const comparison = compareTraffic(model, volume);
+    assert.equal(comparison.find(line => line.volume === 100000).total, 0.90);
+  }
+  assert.equal(forecast([], NaN, 0, 30, {}, resources).total, 0.40);
+});

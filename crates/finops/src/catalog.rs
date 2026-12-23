@@ -11,6 +11,8 @@ use std::time::Duration;
 const BASE: &str = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws";
 const MAX_OFFER_BYTES: usize = 16 * 1024 * 1024;
 const BYTES_PER_PRICED_GB: f64 = (1024 * 1024 * 1024) as f64;
+const SECRETS_OFFER: &str = "AWSSecretsManager";
+const STORED_SECRET: &str = "AWSSecretsManager-Secrets";
 const OFFERS: &[(&str, &[&str])] = &[
     (
         "AWSLambda",
@@ -30,7 +32,10 @@ const OFFERS: &[(&str, &[&str])] = &[
         "AmazonApiGateway",
         &["ApiGatewayRequest", "ApiGatewayHttpRequest"],
     ),
-    ("AWSSecretsManager", &["AWSSecretsManagerAPIRequest"]),
+    (
+        SECRETS_OFFER,
+        &["AWSSecretsManagerAPIRequest", STORED_SECRET],
+    ),
     ("awskms", &["KMS-Requests"]),
     ("AmazonCloudWatch", &["DataProcessing-Bytes"]),
     ("AmazonKinesisFirehose", &["BilledBytes"]),
@@ -98,6 +103,10 @@ fn matches_usage(actual: &str, kind: &str) -> bool {
             matches_suffix(actual, "Requests-FIFO-RBP")
                 || matches_suffix(actual, "Requests-FIFO-Tier1")
         }
+        STORED_SECRET => {
+            matches_suffix(actual, STORED_SECRET)
+                || matches_suffix(actual, "AWSSecretsManager-Secret")
+        }
         _ => matches_suffix(actual, kind),
     }
 }
@@ -114,6 +123,10 @@ fn matches_suffix(actual: &str, suffix: &str) -> bool {
             })
 }
 impl Catalog {
+    pub(crate) fn stored_secret_month(&self) -> Option<f64> {
+        self.rate(SECRETS_OFFER, STORED_SECRET).map(|rate| rate.usd)
+    }
+
     fn rate(&self, code: &str, kind: &str) -> Option<&Rate> {
         self.rates.iter().find(|rate| {
             rate.service_code == code

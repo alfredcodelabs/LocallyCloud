@@ -10,6 +10,7 @@ use locallycloud_core::{
     registry::ServiceRegistry,
 };
 use locallycloud_state::{StateCipher, StateDb};
+pub use report::sum_known;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,

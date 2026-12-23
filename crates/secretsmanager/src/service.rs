@@ -1030,6 +1030,7 @@ mod kms_boundary_tests {
 
     #[tokio::test]
     async fn persisted_secret_survives_handler_restart_with_metadata_and_ciphertext() {
+        use locallycloud_state::resource_lifetimes::{self, ResourceKind};
         let (_, _, registry) = setup();
         let path = std::env::temp_dir()
             .join(format!("locallycloud-sm-{}", uuid::Uuid::new_v4()))
@@ -1041,9 +1042,22 @@ mod kms_boundary_tests {
         assert_eq!(created.status(), http::StatusCode::OK);
         let policy = handler.handle(request("PutResourcePolicy", json!({"SecretId":"durable","ResourcePolicy":"{\"Version\":\"2012-10-17\",\"Statement\":[]}"}))).await;
         assert_eq!(policy.status(), http::StatusCode::OK);
+        let lifetimes = || {
+            resource_lifetimes::load(
+                &state.connection().unwrap(),
+                "000000000000",
+                "us-east-1",
+                ResourceKind::Secret,
+                0,
+                10,
+            )
+            .unwrap()
+        };
+        assert_eq!(lifetimes().len(), 1);
         drop(handler);
         let restarted =
-            SecretsManagerHandler::with_state(Arc::downgrade(&registry), state).unwrap();
+            SecretsManagerHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
+        assert_eq!(lifetimes().len(), 1);
         let value = restarted
             .handle(request("GetSecretValue", json!({"SecretId":"durable"})))
             .await;
@@ -1064,6 +1078,27 @@ mod kms_boundary_tests {
         assert_eq!(record.tags.get("team").map(String::as_str), Some("data"));
         assert!(record.resource_policy.is_some());
         drop(guard);
+        let deleted = restarted
+            .handle(request(
+                "DeleteSecret",
+                json!({"SecretId":"durable","RecoveryWindowInDays":7}),
+            ))
+            .await;
+        assert_eq!(deleted.status(), http::StatusCode::OK);
+        assert!(lifetimes()[0].ended_ms.is_some());
+        let restored = restarted
+            .handle(request("RestoreSecret", json!({"SecretId":"durable"})))
+            .await;
+        assert_eq!(restored.status(), http::StatusCode::OK);
+        let intervals = lifetimes();
+        assert_eq!(intervals.len(), 2);
+        assert_eq!(
+            intervals
+                .iter()
+                .filter(|row| row.ended_ms.is_none())
+                .count(),
+            1
+        );
         drop(restarted);
         drop(path);
     }

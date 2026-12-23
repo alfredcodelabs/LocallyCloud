@@ -123,6 +123,14 @@
       "published": "2026-12-10T17:54:28Z"
     },
     {
+      "serviceCode": "AWSSecretsManager",
+      "usageType": "USE1-AWSSecretsManager-Secrets",
+      "operation": "",
+      "unit": "Secrets",
+      "usd": 0.40,
+      "published": "2026-12-10T17:54:28Z"
+    },
+    {
       "serviceCode": "awskms",
       "usageType": "us-east-1-KMS-Requests",
       "operation": "",
