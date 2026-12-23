@@ -185,6 +185,7 @@ pub struct TaskLaunch {
     pub image: String,
     pub entry_point: Option<Vec<String>>,
     pub command: Option<Vec<String>>,
+    pub user: Option<String>,
     pub readonly_root_filesystem: bool,
     pub environment: HashMap<String, String>,
     pub memory_mb: u32,
@@ -201,6 +202,20 @@ pub struct TaskLaunch {
 
 impl TaskLaunch {
     pub const NO_APPLICATION_PORT: u16 = 0;
+    pub const MAX_USER_BYTES: usize = 256;
+}
+
+fn valid_container_user(identity: &str) -> bool {
+    let mut parts = identity.split(':');
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.chars().any(char::is_control)
+            && (!part.bytes().all(|byte| byte.is_ascii_digit()) || part.parse::<i32>().is_ok())
+    };
+    identity.len() <= TaskLaunch::MAX_USER_BYTES
+        && parts.next().is_some_and(valid_part)
+        && parts.next().is_none_or(valid_part)
+        && parts.next().is_none()
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -1298,6 +1313,7 @@ impl EcsHandler {
             image,
             entry_point: arguments("entryPoint"),
             command: arguments("command"),
+            user: container["user"].as_str().map(str::to_owned),
             readonly_root_filesystem: container["readonlyRootFilesystem"]
                 .as_bool()
                 .unwrap_or_default(),
@@ -3087,6 +3103,13 @@ impl EcsHandler {
         let mut names = std::collections::BTreeSet::new();
         for container in &input.container_definitions {
             valid_name(&container.name)?;
+            if container
+                .user
+                .as_deref()
+                .is_some_and(|user| !valid_container_user(user))
+            {
+                return Err(EcsError::InvalidParameter("Invalid container user".into()));
+            }
             if matches!(network_mode, AWSVPC | "host")
                 && container.port_mappings.iter().flatten().any(|mapping| {
                     mapping
@@ -3665,6 +3688,8 @@ struct ContainerDefinition {
     command: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     entry_point: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     docker_labels: Option<BTreeMap<String, String>>,
     #[serde(

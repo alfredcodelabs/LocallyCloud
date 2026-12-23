@@ -1337,6 +1337,69 @@ async fn task_root_filesystem_mode_survives_registration_and_launch() {
 }
 
 #[tokio::test]
+async fn container_user_round_trips_and_reaches_task_runtime() {
+    let (handler, runtime, _) = fixture();
+    let definition = |user| {
+        json!({
+            "family":"explicit-user",
+            "containerDefinitions":[{"name":"app","image":"example.com/app:1","user":user}],
+            "requiresCompatibilities":["FARGATE"],"networkMode":"awsvpc","cpu":"256","memory":"512"
+        })
+    };
+    for user in [
+        "",
+        ":70",
+        "postgres:",
+        "postgres:70:70",
+        "2147483648",
+        "postgres\n",
+    ] {
+        assert!(matches!(
+            handler
+                .process_async(&wire_request("RegisterTaskDefinition", definition(user)))
+                .await,
+            Err(EcsError::InvalidParameter(_))
+        ));
+    }
+    let registered = handler
+        .process_async(&wire_request(
+            "RegisterTaskDefinition",
+            definition("postgres:70"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(registered["taskDefinition"]["revision"], 1);
+    assert_eq!(
+        registered["taskDefinition"]["containerDefinitions"][0]["user"],
+        "postgres:70"
+    );
+    let described = handler
+        .process_async(&wire_request(
+            "DescribeTaskDefinition",
+            json!({"taskDefinition":"explicit-user:1"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        described["taskDefinition"]["containerDefinitions"][0]["user"],
+        "postgres:70"
+    );
+    let result = handler
+        .process_async(&wire_request(
+            "RunTask",
+            json!({"cluster":"web","launchType":"FARGATE","taskDefinition":"explicit-user:1",
+                "networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result["failures"], json!([]));
+    assert_eq!(
+        runtime.launches.lock().unwrap()[0].user.as_deref(),
+        Some("postgres:70")
+    );
+}
+
+#[tokio::test]
 async fn lists_definition_revisions_and_round_trips_container_labels() {
     let (handler, _, _) = fixture();
     let labels =

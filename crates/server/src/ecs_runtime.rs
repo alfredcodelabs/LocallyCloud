@@ -593,8 +593,9 @@ impl EcsOciRuntime {
             armed: true,
         };
         let root_for_build = root.clone();
+        let task_user = task.user.clone();
         let materialized = tokio::task::spawn_blocking(move || {
-            let result = materialize(&root_for_build, &config, &layers);
+            let result = materialize(&root_for_build, &config, &layers, task_user.as_deref());
             (result, start_lock)
         })
         .await;
@@ -1034,7 +1035,6 @@ impl ImageDefaults {
 }
 
 const MAX_IMAGE_IDENTITY_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_IMAGE_IDENTITY_BYTES: usize = 256;
 const MAX_IMAGE_WORK_DIR_BYTES: usize = libc::PATH_MAX as usize - 1;
 
 fn image_identity_file(root: &Path, file: &str) -> Result<String, String> {
@@ -1145,6 +1145,7 @@ fn materialize(
     root: &Path,
     config: &[u8],
     layers: &[(impl AsRef<[u8]>, bool)],
+    task_user: Option<&str>,
 ) -> Result<ImageDefaults, String> {
     let image: Value = serde_json::from_slice(config).map_err(|_| "Invalid OCI image config")?;
     let architecture = match std::env::consts::ARCH {
@@ -1156,10 +1157,12 @@ fn materialize(
         return Err("OCI image must be Linux and match the host architecture".into());
     }
     let config = image.get("config").ok_or("OCI image config is missing")?;
-    let identity = match config.get("User") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(user)) if user.len() <= MAX_IMAGE_IDENTITY_BYTES => user,
-        Some(_) => return Err("Invalid OCI image User".into()),
+    let identity = match (task_user, config.get("User")) {
+        (Some(user), _) if !user.is_empty() && user.len() <= TaskLaunch::MAX_USER_BYTES => user,
+        (Some(_), _) => return Err("Invalid ECS container user".into()),
+        (None, None | Some(Value::Null)) => "",
+        (None, Some(Value::String(user))) if user.len() <= TaskLaunch::MAX_USER_BYTES => user,
+        (None, Some(_)) => return Err("Invalid OCI image User".into()),
     };
     let working_dir = match config.get("WorkingDir") {
         None | Some(Value::Null) => None,
@@ -1396,8 +1399,8 @@ mod cleanup_tests {
             } else {
                 image["config"][field] = value;
             }
-            let error =
-                materialize(&root, &serde_json::to_vec(&image).unwrap(), &layers).unwrap_err();
+            let error = materialize(&root, &serde_json::to_vec(&image).unwrap(), &layers, None)
+                .unwrap_err();
             assert!(error.contains(message), "{error}");
             assert!(!root.exists());
         }
@@ -1416,8 +1419,9 @@ mod cleanup_tests {
             "config": {"User": "10001:10002", "WorkingDir": "/app"}
         });
         let layers: [(Vec<u8>, bool); 0] = [];
-        let result = materialize(&root, &serde_json::to_vec(&config).unwrap(), &layers);
-        fs::remove_dir_all(root).unwrap();
+        let config = serde_json::to_vec(&config).unwrap();
+        let result = materialize(&root, &config, &layers, None);
+        fs::remove_dir_all(&root).unwrap();
         let image = result.unwrap();
         assert_eq!(
             image.user,
@@ -1427,6 +1431,15 @@ mod cleanup_tests {
             })
         );
         assert_eq!(image.working_dir.as_deref(), Some("/app"));
+        let overridden = materialize(&root, &config, &layers, Some("20001:20002"));
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            overridden.unwrap().user,
+            Some(TaskUser {
+                uid: 20001,
+                gid: 20002
+            })
+        );
     }
 
     #[test]

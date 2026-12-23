@@ -2379,9 +2379,11 @@ impl RdsHandler {
                 400,
             ));
         }
-        if input.get("ApplyImmediately") != Some("true") {
-            return Err(Error::invalid("ApplyImmediately=true is required"));
-        }
+        let apply_immediately = match input.get("ApplyImmediately") {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(Error::invalid("ApplyImmediately must be true or false")),
+        };
         for field in [
             "DBSubnetGroupName",
             "VpcSecurityGroupIds.member.1",
@@ -2410,6 +2412,17 @@ impl RdsHandler {
         }
         if let Some(enabled) = auto_minor_version_upgrade(input)? {
             updated.auto_minor_version_upgrade = enabled;
+        }
+        // AutoMinorVersionUpgrade takes effect regardless of ApplyImmediately. A class
+        // or storage change needs a maintenance window when the flag is false.
+        // https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ModifyInstance.Settings.html
+        if !apply_immediately {
+            if updated.class != original.class {
+                return Err(Error::unsupported("Deferred DBInstanceClass changes"));
+            }
+            if updated.storage != original.storage {
+                return Err(Error::unsupported("Deferred AllocatedStorage changes"));
+            }
         }
         if updated.class == original.class
             && updated.storage == original.storage
@@ -4987,23 +5000,77 @@ mod instance_configuration_tests {
         let directory = handler.directory(&instance);
         tokio::fs::create_dir_all(&directory).await.unwrap();
         handler.instances.lock().await.insert(key.clone(), instance);
-        let modify = |value: &str, class: &str| {
-            ServiceRequest {
+        let modify = |parameters: &str| ServiceRequest {
             method: axum::http::Method::POST,
             uri: "/".parse().unwrap(),
             headers: Default::default(),
-            body: format!(
-                "Action=ModifyDBInstance&DBInstanceIdentifier=ledger&ApplyImmediately=true&AutoMinorVersionUpgrade={value}&DBInstanceClass={class}"
-            )
-            .into(),
+            body: format!("Action=ModifyDBInstance&DBInstanceIdentifier=ledger&{parameters}")
+                .into(),
             account_id: key.0.clone(),
             region: key.1.clone(),
             request_id: "auto-minor".into(),
-        }
         };
-        let response = handler.handle(modify("maybe", "db.t4g.micro")).await;
+        let response = handler
+            .handle(modify(
+                "ApplyImmediately=true&AutoMinorVersionUpgrade=maybe&DBInstanceClass=db.t4g.micro",
+            ))
+            .await;
         assert_eq!(response.status(), 400);
-        let response = handler.handle(modify("false", "db.t4g.micro")).await;
+        for (request, unsupported) in [
+            (
+                "ApplyImmediately=false&AutoMinorVersionUpgrade=false&DBInstanceClass=db.t4g.micro",
+                "DBInstanceClass",
+            ),
+            (
+                "AutoMinorVersionUpgrade=false&AllocatedStorage=25",
+                "AllocatedStorage",
+            ),
+        ] {
+            let response = handler.handle(modify(request)).await;
+            assert_eq!(response.status(), 400);
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains("<Code>UnsupportedOperation</Code>"), "{body}");
+            assert!(body.contains(unsupported), "{body}");
+            assert!(handler.instances.lock().await[&key].auto_minor_version_upgrade);
+            assert!(!tokio::fs::try_exists(directory.join("meta.json"))
+                .await
+                .unwrap());
+        }
+        let response = handler
+            .handle(modify(
+                "ApplyImmediately=maybe&AutoMinorVersionUpgrade=false",
+            ))
+            .await;
+        assert_eq!(response.status(), 400);
+        for (request, enabled) in [
+            (
+                "ApplyImmediately=false&AutoMinorVersionUpgrade=false",
+                false,
+            ),
+            ("AutoMinorVersionUpgrade=true", true),
+        ] {
+            let response = handler.handle(modify(request)).await;
+            assert_eq!(response.status(), 200);
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains(&format!(
+                    "<AutoMinorVersionUpgrade>{enabled}</AutoMinorVersionUpgrade>"
+                )),
+                "{body}"
+            );
+            let saved = tokio::fs::read(directory.join("meta.json")).await.unwrap();
+            let saved: Instance = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(saved.auto_minor_version_upgrade, enabled);
+            assert_eq!(saved.class, "db.t3.micro");
+            assert_eq!(saved.storage, 20);
+        }
+        let response = handler
+            .handle(modify(
+                "ApplyImmediately=true&AutoMinorVersionUpgrade=false&DBInstanceClass=db.t4g.micro",
+            ))
+            .await;
         let status = response.status();
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let body = String::from_utf8_lossy(&body);
@@ -5011,7 +5078,11 @@ mod instance_configuration_tests {
         assert!(body.contains("<AutoMinorVersionUpgrade>false</AutoMinorVersionUpgrade>"));
         assert!(body.contains("<DBInstanceClass>db.t4g.micro</DBInstanceClass>"));
         assert!(!handler.instances.lock().await[&key].auto_minor_version_upgrade);
-        let response = handler.handle(modify("true", "db.t4g.2xlarge")).await;
+        let response = handler
+            .handle(modify(
+                "ApplyImmediately=true&AutoMinorVersionUpgrade=true&DBInstanceClass=db.t4g.2xlarge",
+            ))
+            .await;
         assert_eq!(response.status(), 400);
         let saved = tokio::fs::read(directory.join("meta.json")).await.unwrap();
         let saved: Instance = serde_json::from_slice(&saved).unwrap();

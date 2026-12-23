@@ -1,4 +1,4 @@
-//! Bounded Fargate/internal HTTP ALB lifecycle through the owning AWS handlers.
+//! Bounded Fargate and IPv4 HTTP ALB lifecycle through the owning AWS handlers.
 use super::*;
 
 const CLUSTER: &str = "AWS::ECS::Cluster";
@@ -123,6 +123,7 @@ pub(crate) fn validate_ecs_alb_property_names(
                     "Essential",
                     "Command",
                     "EntryPoint",
+                    "User",
                     "DockerLabels",
                     "ReadonlyRootFilesystem",
                     "Environment",
@@ -346,6 +347,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ("Essential", "essential"),
                 ("Command", "command"),
                 ("EntryPoint", "entryPoint"),
+                ("User", "user"),
                 ("DockerLabels", "dockerLabels"),
                 ("ReadonlyRootFilesystem", "readonlyRootFilesystem"),
                 ("Environment", "environment"),
@@ -510,20 +512,29 @@ fn elb_fields(
             if props
                 .get("Type")
                 .is_some_and(|value| value != "application")
-                || props["Scheme"] != "internal"
                 || props
                     .get("IpAddressType")
                     .is_some_and(|value| value != "ipv4")
             {
                 return Err(CfnError::Validation(format!(
-                    "{id} supports internal IPv4 application load balancers"
+                    "{id} supports IPv4 application load balancers"
                 )));
             }
             fields.extend([
                 ("Name".into(), name.into()),
                 ("Type".into(), "application".into()),
-                ("Scheme".into(), "internal".into()),
             ]);
+            // Leave the CreateLoadBalancer default with the owning service.
+            // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-elasticloadbalancingv2-loadbalancer.html
+            if let Some(value) = props.get("Scheme") {
+                let scheme = value
+                    .as_str()
+                    .filter(|value| matches!(*value, "internal" | "internet-facing"))
+                    .ok_or_else(|| {
+                        CfnError::Validation(format!("{id} has an invalid ALB scheme"))
+                    })?;
+                fields.push(("Scheme".into(), scheme.into()));
+            }
             for (key, max) in [("Subnets", 2), ("SecurityGroups", 5)] {
                 let values = props[key]
                     .as_array()
@@ -1387,11 +1398,13 @@ mod tests {
         let mut props = definition();
         for readonly in [true, false] {
             props["ContainerDefinitions"][0]["ReadonlyRootFilesystem"] = readonly.into();
+            props["ContainerDefinitions"][0]["User"] = "postgres".into();
             let body = ecs_body("Task", DEFINITION, &props).unwrap();
             assert_eq!(
                 body["containerDefinitions"][0]["readonlyRootFilesystem"],
                 readonly
             );
+            assert_eq!(body["containerDefinitions"][0]["user"], "postgres");
         }
     }
 
@@ -1647,6 +1660,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cluster["defaultCapacityProviderStrategy"][0]["weight"], 2);
+    }
+
+    #[test]
+    fn alb_scheme_is_forwarded_only_when_specified() {
+        let mut props = json!({"Subnets": ["a", "b"], "SecurityGroups": ["sg"]});
+        let scheme = |props: &Value| {
+            elb_fields("ALB", ALB, props, "web")
+                .unwrap()
+                .into_iter()
+                .find_map(|(key, value)| (key == "Scheme").then_some(value))
+        };
+        assert_eq!(scheme(&props), None);
+        for name in ["internal", "internet-facing"] {
+            props["Scheme"] = name.into();
+            assert_eq!(scheme(&props).as_deref(), Some(name));
+        }
+        props["Scheme"] = false.into();
+        assert!(elb_fields("ALB", ALB, &props, "web").is_err());
     }
 
     #[test]

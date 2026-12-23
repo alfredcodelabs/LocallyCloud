@@ -255,10 +255,35 @@ impl AlbEndpointAllocator for LoopbackAlbEndpointAllocator {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum AlbScheme {
+    #[default]
+    Internal,
+    InternetFacing,
+}
+
+impl AlbScheme {
+    fn parse(value: Option<&str>) -> Result<Self, Error> {
+        match value {
+            Some("internal") => Ok(Self::Internal),
+            None | Some("internet-facing") => Ok(Self::InternetFacing),
+            Some(_) => Err(Error::new("InvalidScheme", "Invalid load balancer scheme")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Internal => "internal",
+            Self::InternetFacing => "internet-facing",
+        }
+    }
+}
+
 struct LoadBalancer {
     arn: String,
     name: String,
-    scheme: String,
+    scheme: AlbScheme,
     network: AlbNetworkLease,
     endpoint: AlbEndpoint,
     listeners: BTreeMap<u16, Listener>,
@@ -300,7 +325,7 @@ impl LoadBalancer {
             .iter()
             .map(|group| format!("<member>{}</member>", xml(group)))
             .collect::<String>();
-        format!("<member><LoadBalancerArn>{}</LoadBalancerArn><DNSName>{}</DNSName><LoadBalancerName>{}</LoadBalancerName><Scheme>{}</Scheme><VpcId>{}</VpcId><State><Code>active</Code></State><Type>application</Type><AvailabilityZones>{zones}</AvailabilityZones><SecurityGroups>{groups}</SecurityGroups><IpAddressType>ipv4</IpAddressType></member>", xml(&self.arn), xml(&self.endpoint.dns_name), xml(&self.name), xml(&self.scheme), xml(&self.network.vpc_id))
+        format!("<member><LoadBalancerArn>{}</LoadBalancerArn><DNSName>{}</DNSName><LoadBalancerName>{}</LoadBalancerName><Scheme>{}</Scheme><VpcId>{}</VpcId><State><Code>active</Code></State><Type>application</Type><AvailabilityZones>{zones}</AvailabilityZones><SecurityGroups>{groups}</SecurityGroups><IpAddressType>ipv4</IpAddressType></member>", xml(&self.arn), xml(&self.endpoint.dns_name), xml(&self.name), self.scheme.as_str(), xml(&self.network.vpc_id))
     }
 }
 
@@ -699,7 +724,7 @@ impl Elbv2Handler {
         let alb = LoadBalancer {
             arn: saved.arn.clone(),
             name: saved.name.clone(),
-            scheme: "internal".into(),
+            scheme: saved.scheme,
             network,
             endpoint,
             listeners: BTreeMap::new(),
@@ -817,28 +842,26 @@ impl Elbv2Handler {
         q: &Query,
     ) -> Result<(String, Vec<JoinHandle<()>>), Error> {
         let action = ElbAction::parse(q.required("Action")?)?;
-        let planned = match action {
-            ElbAction::CreateTargetGroup => Some(self.planned_group_arn(req, q)?),
-            ElbAction::CreateLoadBalancer => Some(self.planned_alb_arn(req, q)?),
-            _ => None,
-        };
+        let planned = matches!(action, ElbAction::CreateTargetGroup)
+            .then(|| self.planned_group_arn(req, q))
+            .transpose()?;
         let priorities = if matches!(action, ElbAction::SetRulePriorities) {
             let updates = rules::priority_updates(q)?;
             for (arn, _) in &updates {
-                self.authorize_operator(req, q, action, Some(arn))?;
+                self.authorize_operator(req, q, action, Some(arn), None)?;
             }
             updates
         } else {
-            self.authorize_operator(req, q, action, planned.as_deref())?;
+            if !matches!(action, ElbAction::CreateLoadBalancer) {
+                self.authorize_operator(req, q, action, planned.as_deref(), None)?;
+            }
             Vec::new()
         };
         let result = match action {
             ElbAction::CreateTargetGroup => {
                 self.create(req, q, planned.as_deref().ok_or_else(Error::internal)?)
             }
-            ElbAction::CreateLoadBalancer => {
-                self.create_alb(req, q, planned.as_deref().ok_or_else(Error::internal)?)
-            }
+            ElbAction::CreateLoadBalancer => self.create_alb(req, q),
             ElbAction::DescribeTargetGroups => self.describe(req, q),
             ElbAction::DeleteTargetGroup => self.delete(req, q),
             ElbAction::RegisterTargets => self.register_targets(req, q),
@@ -883,26 +906,13 @@ impl Elbv2Handler {
         ))
     }
 
-    fn planned_alb_arn(&self, req: &ServiceRequest, q: &Query) -> Result<String, Error> {
-        let name = q.required("Name")?;
-        if !valid_name(name) {
-            return Err(Error::invalid("Invalid load balancer name"));
-        }
-        let suffix = Uuid::new_v4().simple().to_string();
-        Ok(format!(
-            "arn:aws:elasticloadbalancing:{}:{}:loadbalancer/app/{name}/{}",
-            req.region,
-            req.account_id,
-            &suffix[..16]
-        ))
-    }
-
     fn authorize_operator(
         &self,
         req: &ServiceRequest,
         q: &Query,
         action: ElbAction,
         planned: Option<&str>,
+        scheme: Option<AlbScheme>,
     ) -> Result<(), Error> {
         let Some(evaluator) = self
             .registry
@@ -947,10 +957,10 @@ impl Elbv2Handler {
             | ElbAction::DescribeTargetGroupAttributes => "*",
         };
         let mut context = BTreeMap::new();
-        if matches!(action, ElbAction::CreateLoadBalancer) {
+        if let Some(scheme) = scheme {
             context.insert(
                 "elasticloadbalancing:scheme".into(),
-                vec![q.get("Scheme").unwrap_or("internet-facing").into()],
+                vec![scheme.as_str().into()],
             );
             context.insert(
                 "elasticloadbalancing:subnet".into(),
@@ -981,12 +991,7 @@ impl Elbv2Handler {
             .map_err(Error::from)
     }
 
-    fn create_alb(
-        &self,
-        req: &ServiceRequest,
-        q: &Query,
-        planned_arn: &str,
-    ) -> Result<String, Error> {
+    fn create_alb(&self, req: &ServiceRequest, q: &Query) -> Result<String, Error> {
         q.only_list(
             &[
                 "Action",
@@ -1002,16 +1007,14 @@ impl Elbv2Handler {
         if !valid_name(name) {
             return Err(Error::invalid("Invalid load balancer name"));
         }
+        let scheme = AlbScheme::parse(q.get("Scheme"))?;
         if q.get("Type").unwrap_or("application") != "application" {
             return Err(Error::invalid(
                 "Only application load balancers are supported",
             ));
         }
-        if q.get("Scheme") != Some("internal") || q.get("IpAddressType").unwrap_or("ipv4") != "ipv4"
-        {
-            return Err(Error::invalid(
-                "Only internal IPv4 load balancers are supported",
-            ));
+        if q.get("IpAddressType").unwrap_or("ipv4") != "ipv4" {
+            return Err(Error::invalid("Only IPv4 load balancers are supported"));
         }
         let subnets = q.list("Subnets.member")?;
         let security_groups = q.list("SecurityGroups.member")?;
@@ -1024,6 +1027,52 @@ impl Elbv2Handler {
                 "Two subnets and a security group are required",
             ));
         }
+        let scope = (req.account_id.clone(), req.region.clone());
+        let mut state = self.albs.lock().map_err(|_| Error::internal())?;
+        if let Some(existing) = state
+            .load_balancers
+            .get(&scope)
+            .and_then(|albs| albs.get(name))
+        {
+            self.authorize_operator(
+                req,
+                q,
+                ElbAction::CreateLoadBalancer,
+                Some(&existing.arn),
+                Some(scheme),
+            )?;
+            let existing_subnets: BTreeSet<_> =
+                existing.network.subnets.iter().map(|(id, _)| id).collect();
+            let existing_groups: BTreeSet<_> = existing.network.security_groups.iter().collect();
+            if existing.scheme != scheme
+                || existing_subnets != subnets.iter().collect()
+                || existing_groups != security_groups.iter().collect()
+            {
+                return Err(Error::new(
+                    "DuplicateLoadBalancerName",
+                    "A load balancer with this name already exists",
+                ));
+            }
+            return Ok(envelope(
+                "CreateLoadBalancer",
+                &format!("<LoadBalancers>{}</LoadBalancers>", existing.xml()),
+                &req.request_id,
+            ));
+        }
+        let suffix = Uuid::new_v4().simple().to_string();
+        let arn = format!(
+            "arn:aws:elasticloadbalancing:{}:{}:loadbalancer/app/{name}/{}",
+            req.region,
+            req.account_id,
+            &suffix[..16]
+        );
+        self.authorize_operator(
+            req,
+            q,
+            ElbAction::CreateLoadBalancer,
+            Some(&arn),
+            Some(scheme),
+        )?;
         let network_provider = self
             .alb_network
             .as_ref()
@@ -1053,6 +1102,7 @@ impl Elbv2Handler {
                 "ALB subnets must be in distinct zones of one VPC",
             ));
         }
+        // Both schemes use the emulator's loopback transport and VPC checks.
         let endpoint = endpoint_provider
             .reserve(&req.account_id, &req.region, name)
             .ok_or_else(|| Error::invalid("ALB endpoint is unavailable"))?;
@@ -1062,33 +1112,23 @@ impl Elbv2Handler {
         {
             return Err(Error::invalid("ALB endpoint is not locally reachable"));
         }
-        let scope = (req.account_id.clone(), req.region.clone());
-        let mut state = self.albs.lock().map_err(|_| Error::internal())?;
-        let albs = state.load_balancers.entry(scope).or_default();
-        if albs.contains_key(name) {
-            return Err(Error::new(
-                "DuplicateLoadBalancerName",
-                "A load balancer with this name already exists",
-            ));
-        }
         let alb = LoadBalancer {
-            arn: planned_arn.to_owned(),
+            arn,
             name: name.to_owned(),
-            scheme: "internal".to_owned(),
+            scheme,
             network,
             endpoint,
             listeners: BTreeMap::new(),
         };
         let result = format!("<LoadBalancers>{}</LoadBalancers>", alb.xml());
         if let Some(persistence) = &self.persistence {
-            persistence.save(
-                &(req.account_id.clone(), req.region.clone()),
-                "alb",
-                name,
-                &SavedAlb::from_alb(&alb),
-            )?;
+            persistence.save(&scope, "alb", name, &SavedAlb::from_alb(&alb))?;
         }
-        albs.insert(name.to_owned(), alb);
+        state
+            .load_balancers
+            .entry(scope)
+            .or_default()
+            .insert(name.to_owned(), alb);
         Ok(envelope("CreateLoadBalancer", &result, &req.request_id))
     }
 
@@ -1284,7 +1324,7 @@ impl Elbv2Handler {
         }
         let socket = SocketAddr::from((alb.endpoint.bind_ip, port));
         let bound = std::net::TcpListener::bind(socket)
-            .map_err(|_| Error::invalid("Listener endpoint cannot bind"))?;
+            .map_err(|error| listener_bind_error(error.kind()))?;
         bound.set_nonblocking(true).map_err(|_| Error::internal())?;
         let listener = TcpListener::from_std(bound).map_err(|_| Error::internal())?;
         let suffix = Uuid::new_v4().simple().to_string();
@@ -1506,7 +1546,13 @@ impl Elbv2Handler {
         let groups = state.entry(scope).or_default();
         if let Some(existing) = groups.get(name) {
             if existing.arn != planned_arn {
-                self.authorize_operator(req, q, ElbAction::CreateTargetGroup, Some(&existing.arn))?;
+                self.authorize_operator(
+                    req,
+                    q,
+                    ElbAction::CreateTargetGroup,
+                    Some(&existing.arn),
+                    None,
+                )?;
             }
             if existing.vpc_id != vpc_id
                 || existing.port != port
@@ -2090,6 +2136,25 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+fn listener_bind_error(kind: std::io::ErrorKind) -> Error {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+    Error::invalid(match kind {
+        PermissionDenied => {
+            "The host denied binding this listener port. Use a port available to the LocallyCloud user."
+        }
+        AddrInUse => "The listener endpoint and port are already in use on the host.",
+        _ => "Listener endpoint cannot bind",
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn privileged_listener_error_identifies_host_permissions() {
+    let error = listener_bind_error(std::io::ErrorKind::PermissionDenied);
+    assert_eq!(error.code, "InvalidConfigurationRequest");
+    assert!(error.message.contains("host denied binding"));
+}
 
 #[derive(Clone)]
 struct TargetInput {
@@ -4000,13 +4065,8 @@ mod tests {
     #[tokio::test]
     async fn encrypted_graph_restart_and_failed_persistence_preserve_live_state() {
         let (db, directory) = tokio::task::spawn_blocking(|| {
-            let base =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.kiro/localcloud-tmp");
-            std::fs::create_dir_all(&base).unwrap();
-            let directory = base
-                .canonicalize()
-                .unwrap()
-                .join(format!("alb-state-{}", Uuid::new_v4().simple()));
+            let directory =
+                std::env::temp_dir().join(format!("alb-state-{}", Uuid::new_v4().simple()));
             let db = locallycloud_state::StateDb::open(directory.join("state.sqlite3")).unwrap();
             (Arc::new(db), directory)
         })
@@ -4022,8 +4082,33 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
-        let create_lb = "Action=CreateLoadBalancer&Version=2015-12-01&Name=my-alb&Type=application&Scheme=internal&IpAddressType=ipv4&Subnets.member.1=subnet-a&Subnets.member.2=subnet-b&SecurityGroups.member.1=sg-1";
-        let (_, created) = run(&handler, create_lb, "111111111111", "us-east-1").await;
+        // CreateLoadBalancer defaults to internet-facing when Scheme is omitted.
+        // https://docs.aws.amazon.com/elasticloadbalancing/latest/APIReference/API_CreateLoadBalancer.html
+        let create_lb = "Action=CreateLoadBalancer&Version=2015-12-01&Name=my-alb&Type=application&IpAddressType=ipv4&Subnets.member.1=subnet-a&Subnets.member.2=subnet-b&SecurityGroups.member.1=sg-1";
+        let invalid_scheme = format!("{create_lb}&Scheme=invalid");
+        let (code, error) = run(&handler, &invalid_scheme, "111111111111", "us-east-1").await;
+        assert_eq!(code, 400);
+        assert!(error.contains("<Code>InvalidScheme</Code>"));
+        let ((code, created), (concurrent_code, concurrent)) = tokio::join!(
+            run(&handler, create_lb, "111111111111", "us-east-1"),
+            run(&handler, create_lb, "111111111111", "us-east-1"),
+        );
+        assert_eq!(code, 200, "{created}");
+        assert_eq!(concurrent_code, 200, "{concurrent}");
+        assert_eq!(concurrent, created);
+        assert!(created.contains("<Scheme>internet-facing</Scheme>"));
+        assert!(created.contains("<DNSName>127.1.1.1</DNSName>"));
+        let retry = create_lb.replace(
+            "Subnets.member.1=subnet-a&Subnets.member.2=subnet-b",
+            "Scheme=internet-facing&Subnets.member.1=subnet-b&Subnets.member.2=subnet-a",
+        );
+        let (code, retried) = run(&handler, &retry, "111111111111", "us-east-1").await;
+        assert_eq!(code, 200, "{retried}");
+        assert_eq!(retried, created);
+        let conflict = format!("{create_lb}&Scheme=internal");
+        let (code, error) = run(&handler, &conflict, "111111111111", "us-east-1").await;
+        assert_eq!(code, 400);
+        assert!(error.contains("<Code>DuplicateLoadBalancerName</Code>"));
         let lb_arn = created
             .split("<LoadBalancerArn>")
             .nth(1)
@@ -4034,8 +4119,12 @@ mod tests {
             .to_owned();
         let free = std::net::TcpListener::bind("127.1.1.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
-        drop(free);
         let listener_query = format!("Action=CreateListener&Version=2015-12-01&LoadBalancerArn={lb_arn}&Protocol=HTTP&Port={port}&DefaultActions.member.1.Type=forward&DefaultActions.member.1.TargetGroupArn={group_arn}");
+        let (code, conflict) = run(&handler, &listener_query, "111111111111", "us-east-1").await;
+        assert_eq!(code, 400);
+        assert!(conflict.contains("<Code>InvalidConfigurationRequest</Code>"));
+        assert!(conflict.contains("already in use on the host"));
+        drop(free);
         let (code, listener) = run(&handler, &listener_query, "111111111111", "us-east-1").await;
         assert_eq!(code, 200, "{listener}");
         let listener_arn = listener
@@ -4133,6 +4222,13 @@ mod tests {
             "wrong key must fail startup"
         );
         let restored = persistent_handler(db.clone(), 7).await.unwrap();
+        let describe_alb = format!(
+            "Action=DescribeLoadBalancers&Version={VERSION}&LoadBalancerArns.member.1={lb_arn}"
+        );
+        let (code, description) = run(&restored, &describe_alb, "111111111111", "us-east-1").await;
+        assert_eq!(code, 200);
+        assert!(description.contains("<Scheme>internet-facing</Scheme>"));
+        assert!(description.contains("<DNSName>127.1.1.1</DNSName>"));
         let query =
             format!("Action=DescribeTargetHealth&Version=2015-12-01&TargetGroupArn={group_arn}");
         let (_, restored_health) = run(&restored, &query, "111111111111", "us-east-1").await;
@@ -4342,6 +4438,11 @@ mod tests {
             403
         );
         assert_eq!(vpc.active.load(Ordering::SeqCst), 1);
+        let omitted_scheme = create_lb.replace("&Scheme=internal", "");
+        assert_eq!(
+            operator_call(&handler, &omitted_scheme, &key, None).await.0,
+            403
+        );
         let (code, alb) = operator_call(&handler, create_lb, &key, None).await;
         assert_eq!(code, 200, "{alb}");
         let alb_arn = alb
@@ -4363,6 +4464,14 @@ mod tests {
             .0,
             403
         );
+        assert_eq!(allocator.used.lock().unwrap().len(), 1);
+        operator_policy(
+            &store,
+            json!({"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":"elasticloadbalancing:CreateLoadBalancer","Resource":alb_arn}}),
+        );
+        let (code, replay) = operator_call(&handler, create_lb, &key, None).await;
+        assert_eq!(code, 200, "{replay}");
+        assert!(replay.contains(&alb_arn));
         assert_eq!(allocator.used.lock().unwrap().len(), 1);
         let free = std::net::TcpListener::bind("127.1.1.1:0").unwrap();
         let port = free.local_addr().unwrap().port();

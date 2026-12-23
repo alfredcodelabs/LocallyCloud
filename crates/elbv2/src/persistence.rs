@@ -49,6 +49,9 @@ pub(crate) struct SavedListener {
 pub(crate) struct SavedAlb {
     pub arn: String,
     pub name: String,
+    // Before the scheme was stored, every ALB was internal.
+    #[serde(default)]
+    pub scheme: AlbScheme,
     pub subnets: Vec<String>,
     pub groups: Vec<String>,
     pub bind_ip: Ipv4Addr,
@@ -59,6 +62,7 @@ impl SavedAlb {
         Self {
             arn: alb.arn.clone(),
             name: alb.name.clone(),
+            scheme: alb.scheme,
             subnets: alb
                 .network
                 .subnets
@@ -83,6 +87,17 @@ impl SavedAlb {
                 .collect(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_alb_without_scheme_restores_as_internal() {
+    let saved: SavedAlb = serde_json::from_value(serde_json::json!({
+        "arn": "fixture", "name": "fixture", "subnets": [], "groups": [],
+        "bind_ip": "127.1.1.1", "listeners": []
+    }))
+    .unwrap();
+    assert!(matches!(saved.scheme, AlbScheme::Internal));
 }
 
 pub(crate) struct Persistence {
