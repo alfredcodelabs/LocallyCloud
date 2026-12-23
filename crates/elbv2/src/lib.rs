@@ -1459,6 +1459,16 @@ impl Elbv2Handler {
             target_group_arn: target_group_arn.clone(),
             rules: rules.clone(),
             port,
+            traffic: self.registry.upgrade().and_then(|registry| {
+                registry.usage.get().map(|observer| {
+                    Arc::new(http_forward::TrafficTarget {
+                        observer: observer.clone(),
+                        account: req.account_id.clone(),
+                        region: req.region.clone(),
+                        load_balancer_arn: lb_arn_owned.clone(),
+                    })
+                })
+            }),
         };
         if let Some(persistence) = &self.persistence {
             let mut saved = SavedAlb::from_alb(alb);
@@ -2102,7 +2112,8 @@ pub async fn register_with_state_and_alb_integrations(
     endpoint: Arc<dyn AlbEndpointAllocator>,
     state: Arc<locallycloud_state::StateDb>,
 ) -> Result<Arc<Elbv2Handler>, PersistError> {
-    let handler = Elbv2Handler::with_alb_integrations(vpc, resolver, network, endpoint);
+    let mut handler = Elbv2Handler::with_alb_integrations(vpc, resolver, network, endpoint);
+    Arc::make_mut(&mut handler).registry = Arc::downgrade(registry);
     handler.ready.store(false, Ordering::Release);
     let restored = tokio::task::spawn_blocking(move || -> Result<Elbv2Handler, PersistError> {
         let persistence = Arc::new(Persistence::new(
@@ -2365,6 +2376,7 @@ struct ListenerContext {
     target_group_arn: String,
     rules: Arc<Mutex<rules::Rules>>,
     port: u16,
+    traffic: Option<Arc<http_forward::TrafficTarget>>,
 }
 
 const MAX_LISTENER_TASKS: usize = 64;
@@ -2551,10 +2563,11 @@ async fn run_listener(listener: TcpListener, context: ListenerContext) {
                 }
                 let context = context.clone();
                 tasks.spawn(async move {
+                    let traffic = context.traffic.clone();
                     http_forward::serve(client, move |host, path| {
                         let context = context.clone();
                         async move { context.connect_request(&host, &path).await }
-                    }).await;
+                    }, traffic).await;
                 });
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
@@ -3077,6 +3090,7 @@ mod tests {
             target_group_arn: arn.into(),
             rules: Arc::new(Mutex::new(rules::Rules::new())),
             port: 8080,
+            traffic: None,
         };
         let target = TargetId::Instance(ID.into());
         let stream = context.connect(&target, 8080).await.unwrap();
@@ -3704,6 +3718,7 @@ mod tests {
                 target_group_arn: arn.clone(),
                 rules: Arc::new(Mutex::new(rules::Rules::new())),
                 port: socket.port(),
+                traffic: None,
             },
         ));
         async fn wait_health(handler: &Elbv2Handler, expected: HealthState) {

@@ -523,6 +523,9 @@ export function mount(root, ui) {
     for (const reason of missingResourceCharges) {
       content.push(msg("costResourceGap_" + reason));
     }
+    if (data.albTrafficCoverage === "processedBytesOnly") {
+      content.push(msg("costAlbProcessedBytesOnly"));
+    }
     if (name) content.push(msg("costUnassigned", { n: fmtInt(data.unassigned) }));
     if (data.omitted) content.push(msg("costOmitted", { n: fmtInt(data.omitted) }));
     if (data.spike) content.push(h("p", { cls: "notice", role: "status", text: t("costSpike") }));

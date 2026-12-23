@@ -49,9 +49,22 @@ pub struct LambdaUsage<'a> {
     pub failed: bool,
 }
 
+pub const ALB_HTTP_TRAFFIC: &str = "HttpTrafficBytes";
+
+pub struct AlbTraffic<'a> {
+    pub account: &'a str,
+    pub region: &'a str,
+    pub load_balancer_arn: &'a str,
+    pub started_at: std::time::SystemTime,
+    pub requests: u64,
+    pub received_bytes: u64,
+    pub sent_bytes: u64,
+}
+
 /// Receives completed workload requests, including internal dispatch. Never block on I/O.
 pub trait UsageObserver: Send + Sync {
     fn lambda(&self, invocation: LambdaUsage<'_>);
+    fn alb_traffic(&self, _traffic: AlbTraffic<'_>) {}
     fn record(
         &self,
         outcome: &crate::audit::DispatchOutcome,

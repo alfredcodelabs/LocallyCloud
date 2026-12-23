@@ -4,6 +4,39 @@ const ACCOUNT: &str = "111111111111";
 const REGION: &str = "us-east-1";
 
 #[tokio::test]
+async fn prices_only_alb_client_bytes_for_the_selected_stack() {
+    let (_tmp, db) = database();
+    let ledger = open(&db);
+    let observer = Collector(ledger.clone());
+    let alb = "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/metered/123";
+    let other = "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/other/456";
+    for load_balancer_arn in [alb, other] {
+        observer.alb_traffic(AlbTraffic {
+            account: ACCOUNT,
+            region: REGION,
+            load_balancer_arn,
+            started_at: std::time::SystemTime::now(),
+            requests: 4,
+            received_bytes: 400_000_000,
+            sent_bytes: 600_000_000,
+        });
+    }
+    let topology = json!({"nodes":[
+        {"type":"AWS::ElasticLoadBalancingV2::LoadBalancer", "physicalId":alb}
+    ]});
+    let report = ledger
+        .report(ACCOUNT.into(), REGION.into(), 1, Some(topology))
+        .await
+        .unwrap();
+    assert_eq!(report["albTrafficCoverage"], "processedBytesOnly");
+    assert_eq!(report["eventUsd"], 0.008);
+    assert_eq!(report["requests"], 4);
+    assert_eq!(report["rows"][0]["resource"], alb);
+    assert_eq!(report["rows"][0]["usage"]["bytesIn"], 400_000_000);
+    assert_eq!(report["rows"][0]["usage"]["billableUnits"], 1_000_000_000);
+}
+
+#[tokio::test]
 async fn resource_time_is_independent_of_requests_and_survives_restart() {
     use locallycloud_state::resource_lifetimes::{now_ms, Resource, ResourceKind};
     let (_tmp, db) = database();

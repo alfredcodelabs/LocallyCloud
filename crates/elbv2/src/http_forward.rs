@@ -7,11 +7,17 @@ use http_body_util::Limited;
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use locallycloud_core::metering::{AlbTraffic, UsageObserver};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::task::{Context, Poll};
+use std::time::SystemTime;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Duration};
@@ -23,13 +29,121 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) async fn serve<F, Fut>(client: TcpStream, connect: F)
+pub(super) struct TrafficTarget {
+    pub observer: Arc<dyn UsageObserver>,
+    pub account: String,
+    pub region: String,
+    pub load_balancer_arn: String,
+}
+
+struct Traffic {
+    target: Arc<TrafficTarget>,
+    started_at: SystemTime,
+    requests: AtomicU64,
+    received: AtomicU64,
+    sent: AtomicU64,
+}
+
+impl Drop for Traffic {
+    fn drop(&mut self) {
+        let requests = *self.requests.get_mut();
+        if requests == 0 {
+            return;
+        }
+        self.target.observer.alb_traffic(AlbTraffic {
+            account: &self.target.account,
+            region: &self.target.region,
+            load_balancer_arn: &self.target.load_balancer_arn,
+            started_at: self.started_at,
+            requests,
+            received_bytes: *self.received.get_mut(),
+            sent_bytes: *self.sent.get_mut(),
+        });
+    }
+}
+
+struct ClientIo {
+    socket: TcpStream,
+    traffic: Option<Arc<Traffic>>,
+}
+
+impl ClientIo {
+    fn count_write(&self, result: &Poll<std::io::Result<usize>>) {
+        if let (Some(traffic), Poll::Ready(Ok(bytes))) = (&self.traffic, result) {
+            traffic.sent.fetch_add(*bytes as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+impl AsyncRead for ClientIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.socket).poll_read(cx, buf);
+        if let (Some(traffic), Poll::Ready(Ok(()))) = (&self.traffic, &result) {
+            let bytes = buf.filled().len().saturating_sub(before);
+            traffic.received.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl AsyncWrite for ClientIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.socket).poll_write(cx, buf);
+        self.count_write(&result);
+        result
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.socket).poll_write_vectored(cx, bufs);
+        self.count_write(&result);
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+pub(super) async fn serve<F, Fut>(client: TcpStream, connect: F, target: Option<Arc<TrafficTarget>>)
 where
     F: Fn(String, String) -> Fut + Send + Sync,
     Fut: Future<Output = Option<TcpStream>> + Send,
 {
+    let traffic = target.map(|target| {
+        Arc::new(Traffic {
+            target,
+            started_at: SystemTime::now(),
+            requests: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+        })
+    });
     let tunnel = Mutex::new(None);
     let service = hyper::service::service_fn(|request| {
+        if let Some(traffic) = &traffic {
+            traffic.requests.fetch_add(1, Ordering::Relaxed);
+        }
         let connect = &connect;
         let tunnel = &tunnel;
         async move { Ok::<_, Infallible>(forward(request, connect, tunnel).await) }
@@ -38,7 +152,13 @@ where
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
         .max_buf_size(MAX_HEAD_BYTES)
-        .serve_connection(TokioIo::new(client), service)
+        .serve_connection(
+            TokioIo::new(ClientIo {
+                socket: client,
+                traffic: traffic.clone(),
+            }),
+            service,
+        )
         .with_upgrades();
     let _ = timeout(CONNECTION_TIMEOUT, async {
         if connection.await.is_ok() {
@@ -385,14 +505,18 @@ mod tests {
         let address = incoming.local_addr().unwrap();
         let proxy = async {
             let (client, _) = incoming.accept().await.unwrap();
-            serve(client, |host, path| async move {
-                let target = match (host.as_str(), path.as_str()) {
-                    ("one.example", "/first") => a,
-                    ("two.example", "/second") => b,
-                    _ => return None,
-                };
-                TcpStream::connect(target).await.ok()
-            })
+            serve(
+                client,
+                |host, path| async move {
+                    let target = match (host.as_str(), path.as_str()) {
+                        ("one.example", "/first") => a,
+                        ("two.example", "/second") => b,
+                        _ => return None,
+                    };
+                    TcpStream::connect(target).await.ok()
+                },
+                None,
+            )
             .await;
         };
         let client = async {
@@ -448,11 +572,15 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let proxy = async {
             let (client, _) = listener.accept().await.unwrap();
-            serve(client, |host, path| async move {
-                assert_eq!(host, "ws.example");
-                assert_eq!(path, "/ws");
-                TcpStream::connect(target_address).await.ok()
-            })
+            serve(
+                client,
+                |host, path| async move {
+                    assert_eq!(host, "ws.example");
+                    assert_eq!(path, "/ws");
+                    TcpStream::connect(target_address).await.ok()
+                },
+                None,
+            )
             .await;
         };
         let backend = async {
@@ -509,6 +637,81 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn meters_http_wire_bytes_on_the_client_side_once() {
+        use locallycloud_core::{
+            audit::DispatchOutcome,
+            metering::{BillableUnits, LambdaUsage},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<(u64, u64, u64)>>);
+        impl UsageObserver for Recorder {
+            fn lambda(&self, _: LambdaUsage<'_>) {}
+            fn record(
+                &self,
+                _: &DispatchOutcome,
+                _: &str,
+                _: Option<&str>,
+                _: u64,
+                _: Option<BillableUnits>,
+            ) {
+            }
+            fn alb_traffic(&self, sample: AlbTraffic<'_>) {
+                assert_eq!(sample.load_balancer_arn, "test-alb");
+                self.0.lock().unwrap().push((
+                    sample.requests,
+                    sample.received_bytes,
+                    sample.sent_bytes,
+                ));
+            }
+        }
+
+        let recorder = Arc::new(Recorder::default());
+        let traffic = Arc::new(TrafficTarget {
+            observer: recorder.clone(),
+            account: "111111111111".into(),
+            region: "us-east-1".into(),
+            load_balancer_arn: "test-alb".into(),
+        });
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let ingress = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = ingress.local_addr().unwrap();
+        let request = b"POST /meter HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";
+        let proxy = async {
+            let (socket, _) = ingress.accept().await.unwrap();
+            serve(
+                socket,
+                |_, _| async { TcpStream::connect(target_addr).await.ok() },
+                Some(traffic),
+            )
+            .await;
+        };
+        let client = async {
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            socket.write_all(request).await.unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).await.unwrap();
+            assert!(response.ends_with(b"received"));
+            response.len()
+        };
+        let (_, response_len, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                proxy,
+                client,
+                echo_target(target, "/meter", "data", "received")
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            vec![(1, request.len() as u64, response_len as u64)]
+        );
     }
 
     async fn echo_target(

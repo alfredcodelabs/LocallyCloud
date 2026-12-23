@@ -4,6 +4,7 @@ use crate::{
     Result,
 };
 use locallycloud_core::egress::{EgressClient, EgressSettings};
+use locallycloud_core::metering::ALB_HTTP_TRAFFIC;
 use locallycloud_state::resource_lifetimes::ResourceKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +17,8 @@ const SECRETS_OFFER: &str = "AWSSecretsManager";
 const STORED_SECRET: &str = "AWSSecretsManager-Secrets";
 const ELB_OFFER: &str = "AWSELB";
 const ALB_HOURS: &str = "LoadBalancerUsage";
+const ALB_LCU: &str = "LCUUsage";
+const ALB_BYTES_PER_LCU: f64 = 1_000_000_000.0;
 const VPC_OFFER: &str = "AmazonVPC";
 const PUBLIC_IPV4_HOURS: &str = "PublicIPv4:IdleAddress";
 const EC2_OFFER: &str = "AmazonEC2";
@@ -47,7 +50,7 @@ const OFFERS: &[(&str, &[&str])] = &[
     ("awskms", &["KMS-Requests"]),
     ("AmazonCloudWatch", &["DataProcessing-Bytes"]),
     ("AmazonKinesisFirehose", &["BilledBytes"]),
-    (ELB_OFFER, &[ALB_HOURS]),
+    (ELB_OFFER, &[ALB_HOURS, ALB_LCU]),
     (VPC_OFFER, &[PUBLIC_IPV4_HOURS]),
 ];
 
@@ -58,7 +61,7 @@ fn priced_operation(code: &str, kind: &str) -> Option<&'static str> {
         ("AmazonApiGateway", "ApiGatewayHttpRequest") => Some("ApiGatewayHttpApi"),
         ("AmazonCloudWatch", "DataProcessing-Bytes") => Some("PutLogEvents"),
         ("AmazonKinesisFirehose", "BilledBytes") => Some("PutRecord"),
-        (ELB_OFFER, ALB_HOURS) => Some("LoadBalancing:Application"),
+        (ELB_OFFER, ALB_HOURS | ALB_LCU) => Some("LoadBalancing:Application"),
         _ => None,
     }
 }
@@ -73,6 +76,7 @@ fn regional_usage(actual: &str, kind: &str, region: &str) -> bool {
 
 fn measured_rate(dimension: &Dimension) -> Option<(&'static str, &'static str)> {
     match (dimension.service.as_str(), dimension.operation.as_str()) {
+        ("elasticloadbalancing", ALB_HTTP_TRAFFIC) => Some((ELB_OFFER, ALB_LCU)),
         ("events", "PutEvents") => Some(("AWSEvents", "Event-64K-Chunks")),
         ("apigateway" | "execute-api", "InvokeRestApi") => {
             Some(("AmazonApiGateway", "ApiGatewayRequest"))
@@ -118,7 +122,7 @@ fn matches_usage(actual: &str, kind: &str) -> bool {
             matches_suffix(actual, STORED_SECRET)
                 || matches_suffix(actual, "AWSSecretsManager-Secret")
         }
-        ALB_HOURS => actual == ALB_HOURS,
+        ALB_HOURS | ALB_LCU => actual == kind,
         _ => matches_suffix(actual, kind),
     }
 }
@@ -313,10 +317,10 @@ impl Catalog {
             }
             let rate = self.rate(code, kind)?;
             let units = u.billable_units as f64;
-            let amount = if rate.unit == "GB" {
-                units / BYTES_PER_PRICED_GB
-            } else {
-                units
+            let amount = match (kind, rate.unit.as_str()) {
+                (ALB_LCU, _) => units / ALB_BYTES_PER_LCU,
+                (_, "GB") => units / BYTES_PER_PRICED_GB,
+                _ => units,
             };
             return Some((rate.usd * amount, u.measured_requests));
         }

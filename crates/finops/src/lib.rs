@@ -6,7 +6,7 @@ mod wire;
 
 use locallycloud_core::{
     audit::DispatchOutcome,
-    metering::{BillableUnits, LambdaUsage, UsageObserver},
+    metering::{AlbTraffic, BillableUnits, LambdaUsage, UsageObserver, ALB_HTTP_TRAFFIC},
     registry::ServiceRegistry,
 };
 use locallycloud_state::{StateCipher, StateDb};
@@ -126,6 +126,33 @@ fn local_source(account: &str, region: &str) -> Option<String> {
 }
 
 impl UsageObserver for Collector {
+    fn alb_traffic(&self, traffic: AlbTraffic<'_>) {
+        let limit = i64::MAX as u64;
+        self.push(
+            Key {
+                account: traffic.account.into(),
+                region: traffic.region.into(),
+                day: OffsetDateTime::from(traffic.started_at).date(),
+                dimension: Dimension {
+                    service: "elasticloadbalancing".into(),
+                    operation: ALB_HTTP_TRAFFIC.into(),
+                    resource: Some(traffic.load_balancer_arn.into()),
+                    source_arn: None,
+                },
+            },
+            Usage {
+                requests: traffic.requests.min(limit),
+                bytes_in: traffic.received_bytes.min(limit),
+                billable_units: traffic
+                    .received_bytes
+                    .saturating_add(traffic.sent_bytes)
+                    .min(limit),
+                measured_requests: traffic.requests.min(limit),
+                ..Usage::default()
+            },
+        );
+    }
+
     fn record(
         &self,
         o: &DispatchOutcome,

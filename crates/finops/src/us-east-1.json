@@ -148,6 +148,14 @@
     },
     {
       "serviceCode": "AWSELB",
+      "usageType": "LCUUsage",
+      "operation": "LoadBalancing:Application",
+      "unit": "LCU-Hrs",
+      "usd": 0.008,
+      "published": "2026-12-10T17:54:11Z"
+    },
+    {
+      "serviceCode": "AWSELB",
       "usageType": "LoadBalancerUsage",
       "operation": "LoadBalancing:Application",
       "unit": "Hrs",

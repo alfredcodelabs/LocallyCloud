@@ -1,4 +1,5 @@
 use super::*;
+use locallycloud_core::metering::ALB_HTTP_TRAFFIC;
 use locallycloud_state::resource_lifetimes::{self, ResourceKind};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -328,7 +329,10 @@ fn build(
     let mut event_cost = None;
     let mut polls = 0;
     let mut requests = 0;
+    let mut alb_traffic_observed = false;
     for (dimension, usage) in groups {
+        alb_traffic_observed |=
+            dimension.service == "elasticloadbalancing" && dimension.operation == ALB_HTTP_TRAFFIC;
         let quote = catalog.quote(&dimension, usage);
         let usd = quote.map(|(amount, _)| amount);
         requests += usage.requests;
@@ -401,6 +405,7 @@ fn build(
         "requests":requests, "pricedRequests":priced, "usd":estimate,
         "resourceCosts":resource_costs, "resourceUsd":resource_usd,
         "resourceMonthlyUsd":resource_monthly_usd, "totalUsd":sum_known([estimate,resource_usd]),
+        "albTrafficCoverage":alb_traffic_observed.then_some("processedBytesOnly"),
         "catalogId":catalog_id, "unitRates":catalog.scenario_rates(),
         "pollRequests":polls, "eventUsd":event_cost,
         "inventory":filter.as_ref().map(|ids| &ids.counts),
