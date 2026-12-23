@@ -1114,14 +1114,111 @@ async fn deregistered_revision_keeps_existing_service_scaling_but_rejects_new_ad
         .await
         .is_err());
     handler
-        .update_service(
-            serde_json::from_value(json!({"cluster":"web","service":"web","desiredCount":2}))
-                .unwrap(),
-            &scope(),
-        )
+        .process_async(&wire_request(
+            "UpdateService",
+            json!({"cluster":"web","service":"web","desiredCount":2}),
+        ))
         .await
         .unwrap();
     assert_eq!(runtime.live.lock().unwrap().len(), 2);
+}
+
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_UpdateService.html
+#[tokio::test]
+async fn service_task_revision_rolls_out_after_role_and_port_validation() {
+    let (mut handler, _, query, _directory, _) = persistent_fixture().await;
+    let runtime = enable_execution(&mut handler);
+    let policy = Arc::new(RolePolicy::default());
+    handler
+        .registry
+        .upgrade()
+        .unwrap()
+        .register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            query.clone(),
+            policy.clone(),
+        );
+    handler
+        .process_async(&wire_request("CreateService", input()))
+        .await
+        .unwrap();
+    let key = (scope(), "web".to_owned(), "web".to_owned());
+    let initial = handler.state.lock().unwrap().services[&key].tasks[0].clone();
+    let register = |port| {
+        wire_request(
+            "RegisterTaskDefinition",
+            json!({
+                "family":"web","networkMode":"awsvpc","requiresCompatibilities":["FARGATE"],
+                "cpu":"256","memory":"512", "executionRoleArn":"arn:aws:iam::111111111111:role/execution",
+                "containerDefinitions":[{"name":"app","image":"111111111111.dkr.ecr.us-east-1.amazonaws.com/web:2","portMappings":[{"containerPort":port}]}]
+            }),
+        )
+    };
+    handler.process_async(&register(8081)).await.unwrap();
+    let update = |definition| {
+        wire_request(
+            "UpdateService",
+            json!({"cluster":"web","service":"web","taskDefinition":definition}),
+        )
+    };
+    assert!(matches!(
+        handler.process_async(&update("web:2")).await,
+        Err(EcsError::InvalidParameter(_))
+    ));
+    handler.process_async(&register(8080)).await.unwrap();
+    policy.deny_assignment.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        handler.process_async(&update("web")).await,
+        Err(EcsError::AccessDenied)
+    ));
+    assert_eq!(
+        handler
+            .persistence
+            .as_ref()
+            .unwrap()
+            .restore()
+            .unwrap()
+            .services[&key]
+            .definition,
+        scope().task_arn("web", 1)
+    );
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1);
+    policy.deny_assignment.store(false, Ordering::SeqCst);
+    query.initial_health.store(true, Ordering::SeqCst);
+    let result = handler.process_async(&update("web")).await.unwrap();
+    let revision = scope().task_arn("web", 3);
+    assert_eq!(result["service"]["taskDefinition"], revision);
+    assert_eq!(
+        result["service"]["deployments"][0]["rolloutState"],
+        "IN_PROGRESS"
+    );
+    assert_eq!(
+        policy
+            .operator_calls
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .context["ecs:task-definition"],
+        vec![revision.clone()]
+    );
+    assert!(runtime.running(initial.rsplit('/').next().unwrap()).await);
+    query.initial_health.store(false, Ordering::SeqCst);
+    {
+        let _guard = handler.reconcile_lock.lock().await;
+        handler.reconcile_service(&key).await.unwrap();
+    }
+    let replay = handler.process_async(&update("web:3")).await.unwrap();
+    assert_eq!(
+        replay["service"]["deployments"][0]["id"],
+        result["service"]["deployments"][0]["id"]
+    );
+    assert_eq!(
+        replay["service"]["deployments"][0]["rolloutState"],
+        "COMPLETED"
+    );
+    assert!(!runtime.running(initial.rsplit('/').next().unwrap()).await);
 }
 
 fn enable_execution(handler: &mut EcsHandler) -> Arc<Runtime> {

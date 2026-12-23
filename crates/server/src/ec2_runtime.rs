@@ -16,7 +16,7 @@ use locallycloud_core::integration::ecs::{
 };
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{
-    InstanceLaunchIdentity, InstanceRuntime, InstanceSpec, LOCAL_IMAGE_HTTP_ID,
+    InstanceLaunchIdentity, InstanceRuntime, InstanceSpec, LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_ID,
     LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_MEMORY_MIB, LOCAL_IMAGE_HTTP_PORT,
     LOCAL_IMAGE_HTTP_VCPUS,
 };
@@ -252,9 +252,8 @@ impl InstanceRuntime for Ec2OciRuntime {
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
     ) -> Result<(), String> {
-        if spec.image_id != LOCAL_IMAGE_HTTP_ID
-            || spec.instance_type != LOCAL_IMAGE_HTTP_INSTANCE_TYPE
-            || spec.guest_port != LOCAL_IMAGE_HTTP_PORT
+        if !LOCAL_IMAGE_HTTP.supports_launch(&spec.image_id, &spec.instance_type)
+            || spec.guest_port != LOCAL_IMAGE_HTTP.port
         {
             return Err(format!(
                 "Only {LOCAL_IMAGE_HTTP_ID} on {LOCAL_IMAGE_HTTP_INSTANCE_TYPE} port {LOCAL_IMAGE_HTTP_PORT} is supported"
@@ -281,7 +280,10 @@ impl InstanceRuntime for Ec2OciRuntime {
             user: None,
             name: spec.instance_id.clone(),
             image: rootfs.display().to_string(),
-            command: vec!["/bin/httpd".into(), spec.guest_port.to_string()],
+            command: vec![
+                LOCAL_IMAGE_HTTP.executable.into(),
+                spec.guest_port.to_string(),
+            ],
             env: Default::default(),
             memory_mb: LOCAL_IMAGE_HTTP_MEMORY_MIB,
             vcpu_count: LOCAL_IMAGE_HTTP_VCPUS,

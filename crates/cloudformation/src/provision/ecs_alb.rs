@@ -1,5 +1,9 @@
 //! Bounded Fargate and IPv4 HTTP ALB lifecycle through the owning AWS handlers.
 use super::*;
+use locallycloud_core::integration::ecs::{
+    DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS, DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT,
+    DEFAULT_MINIMUM_HEALTHY_PERCENT,
+};
 
 const CLUSTER: &str = "AWS::ECS::Cluster";
 pub(crate) const ASSOCIATION: &str = "AWS::ECS::ClusterCapacityProviderAssociations";
@@ -28,6 +32,11 @@ const LISTENER: &str = "AWS::ElasticLoadBalancingV2::Listener";
 const EC2: &str = "EC2";
 const FARGATE: &str = "FARGATE";
 const REPLICA: &str = "REPLICA";
+const DEPLOYMENT_CONFIGURATION_FIELDS: &[(&str, &str)] = &[
+    ("MinimumHealthyPercent", "minimumHealthyPercent"),
+    ("MaximumPercent", "maximumPercent"),
+    ("Strategy", "strategy"),
+];
 
 /// Local gate for an ECS service to reach its desired running count.
 const SERVICE_STABILIZE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -69,6 +78,7 @@ pub(crate) fn validate_ecs_alb_property_names(
             "TaskDefinition",
             "LaunchType",
             "CapacityProviderStrategy",
+            "DeploymentConfiguration",
             "DesiredCount",
             "NetworkConfiguration",
             "LoadBalancers",
@@ -160,6 +170,21 @@ pub(crate) fn validate_ecs_alb_property_names(
             &["CapacityProvider", "Base", "Weight"],
         )?,
         SERVICE => {
+            if let Some(configuration) = props.get("DeploymentConfiguration") {
+                let supported: Vec<_> = DEPLOYMENT_CONFIGURATION_FIELDS
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect();
+                // A conditional object is checked again after intrinsic resolution.
+                let unresolved = configuration.as_object().is_some_and(|object| {
+                    object.len() == 1
+                        && (object.contains_key("Fn::If")
+                            || object.get("Ref").and_then(Value::as_str) == Some("AWS::NoValue"))
+                });
+                if !unresolved {
+                    ensure_known_properties(id, kind, configuration, &supported)?;
+                }
+            }
             list(
                 &props["CapacityProviderStrategy"],
                 &["CapacityProvider", "Base", "Weight"],
@@ -276,6 +301,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ("LaunchType", "launchType"),
                 ("SchedulingStrategy", "schedulingStrategy"),
                 ("CapacityProviderStrategy", "capacityProviderStrategy"),
+                ("DeploymentConfiguration", "deploymentConfiguration"),
                 ("DesiredCount", "desiredCount"),
                 ("NetworkConfiguration", "networkConfiguration"),
                 ("LoadBalancers", "loadBalancers"),
@@ -398,6 +424,39 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
     } else if kind == SERVICE {
         required_property(props, "Cluster", id)?;
         required_property(props, "TaskDefinition", id)?;
+        if let Some(configuration) = props.get("DeploymentConfiguration") {
+            let configuration = object(id, configuration, DEPLOYMENT_CONFIGURATION_FIELDS)?;
+            for (property, field) in DEPLOYMENT_CONFIGURATION_FIELDS
+                .iter()
+                .filter(|(_, field)| *field != "strategy")
+            {
+                if configuration
+                    .get(*field)
+                    .is_some_and(|value| !value.is_u64())
+                {
+                    return Err(CfnError::Validation(format!(
+                        "{id} requires an integer for DeploymentConfiguration.{property}"
+                    )));
+                }
+            }
+            if configuration
+                .get("strategy")
+                .is_some_and(|value| !value.is_string())
+            {
+                return Err(CfnError::Validation(format!(
+                    "{id} requires a string for DeploymentConfiguration.Strategy"
+                )));
+            }
+            body["deploymentConfiguration"] = configuration;
+        }
+        if body
+            .get("healthCheckGracePeriodSeconds")
+            .is_some_and(|value| !value.is_u64())
+        {
+            return Err(CfnError::Validation(format!(
+                "{id} requires an integer for HealthCheckGracePeriodSeconds"
+            )));
+        }
         let desired = match props.get("DesiredCount") {
             None => 1,
             Some(value) => value
@@ -1093,6 +1152,8 @@ impl Provisioner {
         for field in [
             "DesiredCount",
             "CapacityProviderStrategy",
+            "DeploymentConfiguration",
+            "HealthCheckGracePeriodSeconds",
             "LaunchType",
             "SchedulingStrategy",
         ] {
@@ -1107,7 +1168,7 @@ impl Provisioner {
         }
         if before != after {
             return Err(CfnError::ResourceFailed(format!(
-                "{id} supports desired-count and Fargate capacity strategy updates only"
+                "{id} supports in-place updates for DesiredCount, CapacityProviderStrategy, DeploymentConfiguration and HealthCheckGracePeriodSeconds"
             )));
         }
         let body = ecs_body(id, kind, props)?;
@@ -1199,6 +1260,37 @@ impl Provisioner {
         let mut update =
             json!({"cluster":body["cluster"],"service":current.ref_value,"desiredCount":desired});
         let mut rollback = json!({"cluster":body["cluster"],"service":current.ref_value,"desiredCount":previous_count});
+        if previous.get("DeploymentConfiguration") != props.get("DeploymentConfiguration") {
+            let mut configuration = match body.get("deploymentConfiguration") {
+                Some(configuration) => configuration.as_object().ok_or(CfnError::Internal)?.clone(),
+                None => serde_json::Map::new(),
+            };
+            configuration
+                .entry("minimumHealthyPercent")
+                .or_insert_with(|| DEFAULT_MINIMUM_HEALTHY_PERCENT.into());
+            configuration
+                .entry("maximumPercent")
+                .or_insert_with(|| DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT.into());
+            update["deploymentConfiguration"] = Value::Object(configuration);
+            rollback["deploymentConfiguration"] = service
+                .get("deploymentConfiguration")
+                .filter(|value| value.is_object())
+                .ok_or(CfnError::Internal)?
+                .clone();
+        }
+        if previous.get("HealthCheckGracePeriodSeconds")
+            != props.get("HealthCheckGracePeriodSeconds")
+        {
+            update["healthCheckGracePeriodSeconds"] = body
+                .get("healthCheckGracePeriodSeconds")
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS.into());
+            rollback["healthCheckGracePeriodSeconds"] = service
+                .get("healthCheckGracePeriodSeconds")
+                .filter(|value| value.is_u64())
+                .ok_or(CfnError::Internal)?
+                .clone();
+        }
         if let Some(strategy) = requested_strategy {
             update["capacityProviderStrategy"] = strategy;
             if actual_strategy.as_array().is_some_and(Vec::is_empty)
@@ -1506,28 +1598,93 @@ mod tests {
             .ecs_alb_resource("Task", "stack", DEFINITION, &definition())
             .await
             .unwrap();
-        let props = json!({"ServiceName":"web","Cluster":cluster.ref_value,"TaskDefinition":definition.ref_value,"LaunchType":"FARGATE","DesiredCount":0,"NetworkConfiguration":{"AwsvpcConfiguration":{"Subnets":["subnet-test"]}}});
+        let props = json!({
+            "ServiceName":"web","Cluster":cluster.ref_value,"TaskDefinition":definition.ref_value,
+            "LaunchType":"FARGATE","DesiredCount":0,
+            "NetworkConfiguration":{"AwsvpcConfiguration":{"Subnets":["subnet-test"]}},
+            "DeploymentConfiguration":{"MinimumHealthyPercent":50,"MaximumPercent":150,"Strategy":"ROLLING"},
+            "HealthCheckGracePeriodSeconds":90
+        });
         let service = provisioner
             .ecs_alb_resource("Service", "stack", SERVICE, &props)
             .await
             .unwrap();
         assert!(service.ref_value.ends_with("service/web/web"));
-        let mut scaled = props.clone();
-        scaled["DesiredCount"] = 1.into();
-        let error = provisioner
-            .update_ecs_alb("Service", SERVICE, &service, &props, &scaled)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("injected image start failure"));
-        let actual = provisioner
-            .ecs_call(
+        let describe = || {
+            provisioner.ecs_call(
                 "DescribeServices",
                 json!({"cluster":"web","services":[service.ref_value]}),
                 "service",
             )
+        };
+        let actual = describe().await.unwrap();
+        assert_eq!(
+            actual["services"][0]["deploymentConfiguration"],
+            json!({"minimumHealthyPercent":50,"maximumPercent":150})
+        );
+        assert_eq!(actual["services"][0]["healthCheckGracePeriodSeconds"], 90);
+
+        let mut reset = props.clone();
+        reset
+            .as_object_mut()
+            .unwrap()
+            .remove("HealthCheckGracePeriodSeconds");
+        reset["DeploymentConfiguration"] = json!({"MaximumPercent": 180});
+        provisioner
+            .update_ecs_alb("Service", SERVICE, &service, &props, &reset)
             .await
             .unwrap();
-        assert_eq!(actual["services"][0]["desiredCount"], 0);
+        let actual = describe().await.unwrap();
+        assert_eq!(
+            actual["services"][0]["deploymentConfiguration"],
+            json!({"minimumHealthyPercent":100,"maximumPercent":180})
+        );
+        assert_eq!(actual["services"][0]["healthCheckGracePeriodSeconds"], 0);
+
+        let mut unsupported = reset.clone();
+        unsupported["DeploymentConfiguration"]["Alarms"] = json!({
+            "AlarmNames": ["Alarm"],
+            "Enable": true,
+            "Rollback": true
+        });
+        let error = provisioner
+            .update_ecs_alb("Service", SERVICE, &service, &reset, &unsupported)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unsupported property Alarms"));
+        assert_eq!(describe().await.unwrap(), actual);
+
+        let actual = provisioner
+            .ecs_call(
+                "UpdateService",
+                json!({
+                    "cluster":"web","service":service.ref_value,
+                    "deploymentConfiguration":{"minimumHealthyPercent":40,"maximumPercent":160},
+                    "healthCheckGracePeriodSeconds":120
+                }),
+                "service",
+            )
+            .await
+            .unwrap();
+        let mut scaled = reset.clone();
+        scaled["DesiredCount"] = 1.into();
+        scaled["DeploymentConfiguration"] = json!({"MinimumHealthyPercent":20});
+        scaled["HealthCheckGracePeriodSeconds"] = 60.into();
+        let error = provisioner
+            .update_ecs_alb("Service", SERVICE, &service, &reset, &scaled)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("injected image start failure"));
+        let restored = describe().await.unwrap();
+        assert_eq!(restored["services"][0]["desiredCount"], 0);
+        assert_eq!(
+            restored["services"][0]["deploymentConfiguration"],
+            actual["service"]["deploymentConfiguration"]
+        );
+        assert_eq!(
+            restored["services"][0]["healthCheckGracePeriodSeconds"],
+            120
+        );
         provisioner
             .delete_ecs_alb(SERVICE, &service.ref_value, &props)
             .await

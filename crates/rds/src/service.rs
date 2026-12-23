@@ -29,7 +29,7 @@ use oci::{Command as DatabaseCommand, Engine as OciEngine, Runtime as DatabaseRu
 
 #[path = "storage_maintenance.rs"]
 mod storage_maintenance;
-use storage_maintenance::{Maintenance, PendingStorage, Window, MINIMUM_WINDOW_MINUTES};
+use storage_maintenance::{Maintenance, PendingModification, Window, MINIMUM_WINDOW_MINUTES};
 
 const XMLNS: &str = "http://rds.amazonaws.com/doc/2014-10-31/";
 const DEFAULT_POSTGRES_CLASS: &str = "db.t3.micro";
@@ -75,8 +75,12 @@ struct Instance {
     auto_minor_version_upgrade: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preferred_maintenance_window: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_storage: Option<PendingStorage>,
+    #[serde(
+        default,
+        alias = "pending_storage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pending_modification: Option<PendingModification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     master_user_secret: Option<ManagedPassword>,
 }
@@ -627,7 +631,7 @@ impl RdsHandler {
             .lock()
             .await
             .values()
-            .any(|instance| instance.pending_storage.is_some())
+            .any(|instance| instance.pending_modification.is_some())
         {
             self.maintenance.start(self);
         }
@@ -1169,7 +1173,7 @@ impl RdsHandler {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: auto_upgrade,
             preferred_maintenance_window: None,
-            pending_storage: None,
+            pending_modification: None,
             master_user_secret: None,
         };
         let directory = self.directory(&instance);
@@ -1425,7 +1429,7 @@ impl RdsHandler {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: auto_upgrade,
             preferred_maintenance_window,
-            pending_storage: None,
+            pending_modification: None,
             master_user_secret: managed.then(|| ManagedPassword {
                 ownership_token: uuid::Uuid::new_v4().to_string(),
                 state: ManagedPasswordState::Provisioning(None),
@@ -1664,7 +1668,7 @@ impl RdsHandler {
             replica.error = None;
             replica.replica_source = Some(source_id.to_owned());
             replica.preferred_maintenance_window = None;
-            replica.pending_storage = None;
+            replica.pending_modification = None;
             if state.contains_key(&key) {
                 return Err(Error::new(
                     "DBInstanceAlreadyExists",
@@ -2318,7 +2322,7 @@ impl RdsHandler {
         instance.dbi_resource_id = new_dbi_resource_id();
         instance.port = free_port().await.map_err(Error::internal)?;
         instance.preferred_maintenance_window = None;
-        instance.pending_storage = None;
+        instance.pending_modification = None;
         instance.status = "restoring".to_owned();
         instance.error = None;
         instance.master_user_secret = None;
@@ -2450,73 +2454,74 @@ impl RdsHandler {
         if let Some(window) = window {
             updated.preferred_maintenance_window = Some(window.to_owned());
         }
-        if let Some(class) = input.get("DBInstanceClass") {
-            updated.class = postgres_class(class)?.to_owned();
-        }
-        if let Some(value) = input.get("AllocatedStorage") {
-            let storage = value
-                .parse::<u32>()
-                .map_err(|_| Error::invalid("AllocatedStorage must be an integer"))?;
-            if !(20..=100).contains(&storage) || storage < original.storage {
-                return Err(Error::invalid(
-                    "AllocatedStorage must be 20..100 GiB and cannot decrease",
-                ));
-            }
-            if apply_immediately || storage == original.storage {
-                updated.storage = storage;
-                updated.pending_storage = None;
-            } else {
-                if original.replica_source.is_some() {
-                    return Err(Error::unsupported(
-                        "Deferred AllocatedStorage for read replicas",
+        let class = input
+            .get("DBInstanceClass")
+            .map(postgres_class)
+            .transpose()?;
+        let storage = input
+            .get("AllocatedStorage")
+            .map(|value| -> Result<u32, Error> {
+                let storage = value
+                    .parse()
+                    .map_err(|_| Error::invalid("AllocatedStorage must be an integer"))?;
+                if !(20..=100).contains(&storage) || storage < original.storage {
+                    return Err(Error::invalid(
+                        "AllocatedStorage must be 20..100 GiB and cannot decrease",
                     ));
                 }
-                let selected = updated
-                    .preferred_maintenance_window
-                    .as_deref()
-                    .and_then(Window::parse)
-                    .ok_or_else(|| {
-                        Error::unsupported(
-                            "Deferred AllocatedStorage requires PreferredMaintenanceWindow",
-                        )
-                    })?;
-                let apply_at = original.pending_storage.as_ref().map_or_else(
-                    || selected.next(storage_maintenance::unix_now(), false),
-                    |pending| pending.apply_at,
-                );
-                updated.pending_storage = Some(PendingStorage {
-                    amount: storage,
-                    apply_at,
-                });
+                Ok(storage)
+            })
+            .transpose()?;
+        let mut pending = updated.pending_modification.take().unwrap_or_default();
+        if let Some(class) = class {
+            pending.class = (class != original.class).then(|| class.to_owned());
+        }
+        if let Some(storage) = storage {
+            pending.storage = (storage != original.storage).then_some(storage);
+        }
+
+        if apply_immediately {
+            pending.apply(&mut updated);
+        } else if !pending.is_empty() {
+            let field = if pending.storage.is_some() {
+                "AllocatedStorage"
+            } else {
+                "DBInstanceClass"
+            };
+            if original.replica_source.is_some() {
+                return Err(Error::unsupported(&format!(
+                    "Deferred {field} for read replicas"
+                )));
             }
+            let selected = updated
+                .preferred_maintenance_window
+                .as_deref()
+                .and_then(Window::parse)
+                .ok_or_else(|| {
+                    Error::unsupported(&format!(
+                        "Deferred {field} requires PreferredMaintenanceWindow"
+                    ))
+                })?;
+            let window_changed =
+                updated.preferred_maintenance_window != original.preferred_maintenance_window;
+            if original.pending_modification.is_none() || window_changed {
+                let include_current = original.pending_modification.is_some();
+                pending.apply_at = selected.next(storage_maintenance::unix_now(), include_current);
+            }
+            updated.pending_modification = Some(pending);
         }
         if let Some(enabled) = auto_minor_version_upgrade(input)? {
             updated.auto_minor_version_upgrade = enabled;
         }
-        if !apply_immediately && updated.class != original.class {
-            return Err(Error::unsupported("Deferred DBInstanceClass changes"));
-        }
-        if apply_immediately {
-            if let Some(pending) = updated.pending_storage.take() {
-                updated.storage = pending.amount;
-            }
-        } else if original.pending_storage.is_some()
-            && updated.preferred_maintenance_window != original.preferred_maintenance_window
-        {
-            if let (Some(pending), Some(window)) =
-                (&mut updated.pending_storage, window.and_then(Window::parse))
-            {
-                pending.apply_at = window.next(storage_maintenance::unix_now(), true);
-            }
-        }
         if updated.class == original.class
             && updated.storage == original.storage
-            && updated.pending_storage == original.pending_storage
+            && updated.pending_modification == original.pending_modification
             && updated.auto_minor_version_upgrade == original.auto_minor_version_upgrade
             && updated.preferred_maintenance_window == original.preferred_maintenance_window
         {
             return if window.is_some()
-                || (input.get("AllocatedStorage").is_some() && updated.pending_storage.is_some())
+                || ((class.is_some() || storage.is_some())
+                    && updated.pending_modification.is_some())
             {
                 Ok(format!(
                     "<DBInstance>{}</DBInstance>",
@@ -2531,7 +2536,7 @@ impl RdsHandler {
         let root_lease = self.root_lease.clone();
         let changed = self.maintenance.changed.clone();
         let (respond, response) = oneshot::channel();
-        if updated.pending_storage.is_some() {
+        if updated.pending_modification.is_some() {
             self.maintenance.start(self);
         }
         // Keep the status reservation and atomic write owned by the service even if
@@ -3675,11 +3680,18 @@ fn instance_xml(instance: &Instance) -> String {
     if let Some(version) = instance.engine_version {
         xml.push_str(&format!("<EngineVersion>{version}</EngineVersion>"));
     }
-    if let Some(pending) = &instance.pending_storage {
-        xml.push_str(&format!(
-            "<PendingModifiedValues><AllocatedStorage>{}</AllocatedStorage></PendingModifiedValues>",
-            pending.amount
-        ));
+    if let Some(pending) = &instance.pending_modification {
+        xml.push_str("<PendingModifiedValues>");
+        if let Some(storage) = pending.storage {
+            xml.push_str(&format!("<AllocatedStorage>{storage}</AllocatedStorage>"));
+        }
+        if let Some(class) = &pending.class {
+            xml.push_str(&format!(
+                "<DBInstanceClass>{}</DBInstanceClass>",
+                escape(class)
+            ));
+        }
+        xml.push_str("</PendingModifiedValues>");
     }
     if let Some(window) = &instance.preferred_maintenance_window {
         xml.push_str(&format!(
@@ -4161,7 +4173,7 @@ mod process_status_tests {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
             preferred_maintenance_window: None,
-            pending_storage: None,
+            pending_modification: None,
             master_user_secret: None,
         };
         let key = (
@@ -4287,7 +4299,7 @@ mod ownership_tests {
                 dbi_resource_id: new_dbi_resource_id(),
                 auto_minor_version_upgrade: true,
                 preferred_maintenance_window: None,
-                pending_storage: None,
+                pending_modification: None,
                 master_user_secret: None,
             },
             status: "creating".into(),
@@ -4751,7 +4763,7 @@ mod vpc_tests {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
             preferred_maintenance_window: None,
-            pending_storage: None,
+            pending_modification: None,
             master_user_secret: None,
         };
         let socket = prepare_socket_dir(&instance).await.unwrap();
@@ -4916,7 +4928,7 @@ mod inventory_tests {
                 dbi_resource_id: new_dbi_resource_id(),
                 auto_minor_version_upgrade: true,
                 preferred_maintenance_window: None,
-                pending_storage: None,
+                pending_modification: None,
                 master_user_secret: None,
             },
             status: "failed".into(),
@@ -5023,7 +5035,7 @@ mod instance_configuration_tests {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
             preferred_maintenance_window: None,
-            pending_storage: None,
+            pending_modification: None,
             master_user_secret: None,
         }
     }
@@ -5148,7 +5160,7 @@ mod instance_configuration_tests {
     }
 
     #[tokio::test]
-    async fn deferred_storage_cancels_applies_and_recovers_durable_work() {
+    async fn deferred_class_and_storage_cancel_apply_and_recover_together() {
         let root = std::env::temp_dir().join(format!("rds-maintenance-{}", uuid::Uuid::new_v4()));
         let handler = RdsHandler::new(root.clone()).unwrap();
         let mut database = instance();
@@ -5184,16 +5196,36 @@ mod instance_configuration_tests {
         assert!(response.contains("<AllocatedStorage>20</AllocatedStorage>"));
         assert!(response.contains("<PendingModifiedValues><AllocatedStorage>25</AllocatedStorage>"));
         let deadline = handler.instances.lock().await[&key]
-            .pending_storage
+            .pending_modification
             .clone()
             .unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
+                .unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("pending_modification");
+        legacy["pending_storage"] =
+            serde_json::json!({"amount": 25, "apply_at": deadline.apply_at});
+        let decoded: Instance = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.pending_modification, Some(deadline.clone()));
+
+        let class_pending = "<DBInstanceClass>db.t4g.micro</DBInstanceClass>";
+        let response = modify_response("DBInstanceClass=db.t4g.micro").await;
+        assert!(response.contains("<DBInstanceClass>db.t3.micro</DBInstanceClass>"));
+        assert!(response.contains(&format!(
+            "<AllocatedStorage>25</AllocatedStorage>{class_pending}</PendingModifiedValues>"
+        )));
         let response = modify_response("AllocatedStorage=26").await;
-        assert!(response.contains("<PendingModifiedValues><AllocatedStorage>26</AllocatedStorage>"));
+        assert!(response.contains(&format!(
+            "<AllocatedStorage>26</AllocatedStorage>{class_pending}</PendingModifiedValues>"
+        )));
         assert_eq!(response, modify_response("AllocatedStorage=26").await);
         let before_failed_write = tokio::fs::read(directory.join("meta.json")).await.unwrap();
         let obstruction = directory.join("meta.json.tmp");
         tokio::fs::create_dir(&obstruction).await.unwrap();
-        let failed = request("AllocatedStorage=27");
+        let failed = request("AllocatedStorage=27&DBInstanceClass=db.t3.micro");
         assert!(handler
             .modify(&failed, &Input::parse(&failed))
             .await
@@ -5204,35 +5236,39 @@ mod instance_configuration_tests {
         );
         assert_eq!(
             handler.instances.lock().await[&key]
-                .pending_storage
+                .pending_modification
                 .as_ref()
-                .unwrap()
-                .amount,
-            26
+                .unwrap(),
+            &PendingModification {
+                storage: Some(26),
+                class: Some("db.t4g.micro".into()),
+                apply_at: deadline.apply_at,
+            }
         );
         tokio::fs::remove_dir(obstruction).await.unwrap();
-        assert_eq!(
-            handler.instances.lock().await[&key]
-                .pending_storage
-                .as_ref()
-                .unwrap()
-                .apply_at,
-            deadline.apply_at
-        );
         let response = modify_response("AllocatedStorage=20").await;
+        assert!(response.contains(&format!(
+            "<PendingModifiedValues>{class_pending}</PendingModifiedValues>"
+        )));
+        let response = modify_response("DBInstanceClass=db.t3.micro").await;
         assert!(!response.contains("<PendingModifiedValues>"));
-        modify_response("AllocatedStorage=26").await;
+        modify_response("AllocatedStorage=26&DBInstanceClass=db.t4g.micro").await;
         let response = modify_response("ApplyImmediately=true").await;
         assert!(response.contains("<AllocatedStorage>26</AllocatedStorage>"));
+        assert!(response.contains(class_pending));
         assert!(!response.contains("<PendingModifiedValues>"));
-        modify_response("AllocatedStorage=30").await;
+        modify_response("AllocatedStorage=30&DBInstanceClass=db.t3.micro").await;
         handler.maintenance.shutdown().await;
         let mut durable: Instance =
             serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
                 .unwrap();
         assert_eq!(durable.storage, 26);
-        assert_eq!(durable.pending_storage.as_ref().unwrap().amount, 30);
-        durable.pending_storage.as_mut().unwrap().apply_at = 0;
+        assert_eq!(durable.class, "db.t4g.micro");
+        assert_eq!(
+            durable.pending_modification.as_ref().unwrap().storage,
+            Some(30)
+        );
+        durable.pending_modification.as_mut().unwrap().apply_at = 0;
         persist(&directory, &durable).await.unwrap();
         drop(handler);
 
@@ -5242,15 +5278,19 @@ mod instance_configuration_tests {
             let mut state = restarted.instances.lock().await;
             let current = state.get_mut(&key).unwrap();
             assert_eq!(current.status, "restarting");
-            assert_eq!(current.pending_storage.as_ref().unwrap().amount, 30);
+            assert_eq!(
+                current.pending_modification.as_ref().unwrap().storage,
+                Some(30)
+            );
             current.status = "available".into();
         }
         restarted.maintenance.changed.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let current = restarted.instances.lock().await[&key].clone();
-                if current.pending_storage.is_none() {
+                if current.pending_modification.is_none() {
                     assert_eq!(current.storage, 30);
+                    assert_eq!(current.class, "db.t3.micro");
                     assert_eq!(current.status, "available");
                     break;
                 }
@@ -5264,7 +5304,8 @@ mod instance_configuration_tests {
             serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
                 .unwrap();
         assert_eq!(durable.storage, 30);
-        assert!(durable.pending_storage.is_none());
+        assert_eq!(durable.class, "db.t3.micro");
+        assert!(durable.pending_modification.is_none());
         drop(restarted);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
@@ -5421,16 +5462,13 @@ mod instance_configuration_tests {
         assert!(!saved.auto_minor_version_upgrade);
         let window = "sun:23:45-mon:00:15";
         let previous = tokio::fs::read(directory.join("meta.json")).await.unwrap();
-        for parameters in [
-            format!("PreferredMaintenanceWindow={window}&DBInstanceClass=db.t3.micro"),
-            "PreferredMaintenanceWindow=mon:00:00-mon:00:29&AutoMinorVersionUpgrade=true".into(),
-        ] {
-            assert_eq!(handler.handle(modify(&parameters)).await.status(), 400);
-            assert_eq!(
-                tokio::fs::read(directory.join("meta.json")).await.unwrap(),
-                previous
-            );
-        }
+        let invalid_window =
+            "PreferredMaintenanceWindow=mon:00:00-mon:00:29&DBInstanceClass=db.t3.micro&AutoMinorVersionUpgrade=true";
+        assert_eq!(handler.handle(modify(invalid_window)).await.status(), 400);
+        assert_eq!(
+            tokio::fs::read(directory.join("meta.json")).await.unwrap(),
+            previous
+        );
         let parameters = format!("ApplyImmediately=false&PreferredMaintenanceWindow={window}");
         for _ in 0..2 {
             let response = handler.handle(modify(&parameters)).await;

@@ -10,10 +10,28 @@ use tokio::time::Instant;
 
 use super::{instance_directory, persist, Instance, Key, RdsHandler};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct PendingStorage {
-    pub(super) amount: u32,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PendingModification {
+    #[serde(default, alias = "amount", skip_serializing_if = "Option::is_none")]
+    pub(super) storage: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) class: Option<String>,
     pub(super) apply_at: u64,
+}
+
+impl PendingModification {
+    pub(super) fn is_empty(&self) -> bool {
+        self.class.is_none() && self.storage.is_none()
+    }
+
+    pub(super) fn apply(self, instance: &mut Instance) {
+        if let Some(storage) = self.storage {
+            instance.storage = storage;
+        }
+        if let Some(class) = self.class {
+            instance.class = class;
+        }
+    }
 }
 
 const SECONDS_PER_MINUTE: u64 = 60;
@@ -173,28 +191,27 @@ async fn maintain(
             let next = state
                 .iter_mut()
                 .filter_map(|(key, instance)| {
-                    let pending = instance.pending_storage.clone()?;
+                    let apply_at = instance.pending_modification.as_ref()?.apply_at;
                     (instance.status == "available" && !failed.contains(key))
-                        .then_some((key, instance, pending))
+                        .then_some((key, instance, apply_at))
                 })
-                .min_by_key(|(_, _, pending)| pending.apply_at);
+                .min_by_key(|(_, _, apply_at)| *apply_at);
             match next {
-                Some((key, instance, pending)) if pending.apply_at <= now => {
+                Some((key, instance, apply_at)) if apply_at <= now => {
                     let previous = instance.clone();
                     instance.status = "modifying".into();
-                    (Some((key.clone(), previous, pending.amount)), None)
+                    (Some((key.clone(), previous)), None)
                 }
-                Some((_, _, pending)) => (None, Some(Duration::from_secs(pending.apply_at - now))),
+                Some((_, _, apply_at)) => (None, Some(Duration::from_secs(apply_at - now))),
                 None => (None, None),
             }
         };
-        if let Some((key, previous, amount)) = due {
+        if let Some((key, previous)) = due {
             let directory = instance_directory(&root, &previous);
-            let updated = Instance {
-                storage: amount,
-                pending_storage: None,
-                ..previous.clone()
-            };
+            let mut updated = previous.clone();
+            if let Some(pending) = updated.pending_modification.take() {
+                pending.apply(&mut updated);
+            }
             let applied = persist(&directory, &updated).await.is_ok();
             if !applied {
                 failed.insert(key.clone());
@@ -203,7 +220,7 @@ async fn maintain(
                     "rds",
                     Some("ModifyDBInstance"),
                     &locallycloud_core::observability::new_request_id(),
-                    "deferred_storage_persist_failed",
+                    "deferred_modification_persist_failed",
                     500,
                 );
             }

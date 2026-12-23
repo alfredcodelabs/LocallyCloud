@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 pub const REGISTER_CONTAINER_INSTANCE_TARGET: &str =
     "AmazonEC2ContainerServiceV20141113.RegisterContainerInstance";
 
+pub const DEFAULT_MINIMUM_HEALTHY_PERCENT: u32 = 100;
+pub const DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT: u32 = 200;
+pub const DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS: u32 = 0;
+
 pub struct VerifiedContainerInstance {
     pub instance_id: String,
     pub boot_id: String,

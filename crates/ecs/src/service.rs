@@ -11,7 +11,10 @@ use http::{HeaderMap, Method};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
-use locallycloud_core::integration::ecs::{ContainerInstanceRuntime, Ec2TaskPlacement};
+use locallycloud_core::integration::ecs::{
+    ContainerInstanceRuntime, Ec2TaskPlacement, DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS,
+    DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT, DEFAULT_MINIMUM_HEALTHY_PERCENT,
+};
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 #[cfg(test)]
 use locallycloud_core::integration::InternalDispatcher;
@@ -26,8 +29,6 @@ use crate::TARGET_PREFIX;
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_CREATE_SERVICE_TOKEN_BYTES: usize = 36;
-const DEFAULT_MINIMUM_HEALTHY_PERCENT: u32 = 100;
-const DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT: u32 = 200;
 const MIN_DEPLOYMENT_MAXIMUM_PERCENT: u32 = 100;
 const MAX_DEPLOYMENT_PERCENT: u32 = 200;
 const MAX_HEALTH_CHECK_GRACE_SECONDS: u32 = i32::MAX as u32;
@@ -935,7 +936,7 @@ impl EcsHandler {
     }
     async fn process_async(&self, request: &ServiceRequest) -> Result<Value, EcsError> {
         let operation = self.operation(request)?;
-        if !matches!(operation, "RunTask" | "CreateService") {
+        if !matches!(operation, "RunTask" | "CreateService" | "UpdateService") {
             self.authorize_operator(request, None, false)?;
         }
         match operation {
@@ -1017,10 +1018,10 @@ impl EcsHandler {
             }
             "UpdateService" => {
                 let input = decode(&request.body)?;
-                let scope = Scope::new(request);
+                let request = request.clone();
                 let handler = self.fork();
                 // Finish publishing desired state even if the request is cancelled mid-write.
-                tokio::spawn(async move { handler.update_service(input, &scope).await })
+                tokio::spawn(async move { handler.update_service(input, &request).await })
                     .await
                     .map_err(|_| EcsError::Internal)?
             }
@@ -1877,52 +1878,9 @@ impl EcsHandler {
                     }
                 })
                 .ok_or_else(|| EcsError::Client("Task definition was not found".into()))?;
-            if definition["status"] != "ACTIVE" {
-                return Err(EcsError::Client("Task definition is inactive".into()));
-            }
-            if !definition["compatibilities"]
-                .as_array()
-                .is_some_and(|values| values.iter().any(|value| value == launch_type.as_str()))
-            {
-                return Err(EcsError::InvalidParameter(format!(
-                    "Task definition is not compatible with {}",
-                    launch_type.as_str()
-                )));
-            }
-            if definition["networkMode"] != AWSVPC {
-                return Err(EcsError::UnsupportedMember(
-                    "service networkMode other than awsvpc",
-                ));
-            }
-            let containers = definition["containerDefinitions"]
-                .as_array()
-                .ok_or(EcsError::Internal)?;
-            if containers.len() != 1
-                || containers[0]["portMappings"]
-                    .as_array()
-                    .is_none_or(|ports| ports.len() != 1)
-            {
-                return Err(EcsError::Client(
-                    "Service requires one container and TCP port".into(),
-                ));
-            }
-            if launch_type == ServiceLaunchType::Ec2 {
-                let mapping = &containers[0]["portMappings"][0];
-                if mapping["containerPort"]
-                    .as_u64()
-                    .is_none_or(|port| port == 0 || port > u64::from(u16::MAX))
-                    || mapping["protocol"]
-                        .as_str()
-                        .is_some_and(|protocol| protocol != "tcp")
-                {
-                    return Err(EcsError::InvalidParameter(
-                        "EC2 service requires a valid TCP port mapping".into(),
-                    ));
-                }
-                Ec2TaskSize::from_definition(definition, &containers[0], true)?;
-            }
+            let container = service_container(definition, launch_type)?;
             (
-                containers[0]["image"]
+                container["image"]
                     .as_str()
                     .ok_or(EcsError::Internal)?
                     .to_owned(),
@@ -1930,11 +1888,11 @@ impl EcsHandler {
                     .as_str()
                     .ok_or(EcsError::Internal)?
                     .to_owned(),
-                containers[0]["name"]
+                container["name"]
                     .as_str()
                     .ok_or(EcsError::Internal)?
                     .to_owned(),
-                containers[0]["portMappings"][0]["containerPort"]
+                container["portMappings"][0]["containerPort"]
                     .as_u64()
                     .ok_or(EcsError::Internal)?,
                 definition["executionRoleArn"].as_str().map(str::to_owned),
@@ -1973,8 +1931,11 @@ impl EcsHandler {
                 ));
             }
         }
-        let health_grace_seconds =
-            health_check_grace(input.health_check_grace_period_seconds.unwrap_or_default())?;
+        let health_grace_seconds = health_check_grace(
+            input
+                .health_check_grace_period_seconds
+                .unwrap_or(DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS),
+        )?;
         let load_balancers = input.load_balancers.unwrap_or_default();
         if load_balancers.len() > 1 {
             return Err(EcsError::Client(
@@ -2236,8 +2197,19 @@ impl EcsHandler {
         }
         Ok(json!({"services":services,"failures":failures}))
     }
-    async fn update_service(&self, input: UpdateService, scope: &Scope) -> Result<Value, EcsError> {
+    async fn update_service(
+        &self,
+        input: UpdateService,
+        request: &ServiceRequest,
+    ) -> Result<Value, EcsError> {
         let _guard = self.reconcile_lock.lock().await;
+        let scope = &Scope::new(request);
+        let requested_definition = input
+            .task_definition
+            .as_deref()
+            .map(|identifier| self.authorize_definition(request, identifier))
+            .transpose()?;
+        self.authorize_operator(request, requested_definition.as_deref(), false)?;
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
         let name = service_name(scope, &cluster, &input.service)?;
         let key = (scope.clone(), cluster, name);
@@ -2245,6 +2217,7 @@ impl EcsHandler {
             && input.capacity_provider_strategy.is_none()
             && input.deployment_configuration.is_none()
             && input.health_check_grace_period_seconds.is_none()
+            && requested_definition.is_none()
             && !input.force_new_deployment
         {
             return Err(EcsError::Client(
@@ -2277,6 +2250,55 @@ impl EcsHandler {
         if let Some(grace) = input.health_check_grace_period_seconds {
             service.health_grace_seconds = health_check_grace(grace)?;
         }
+        let definition_changed = requested_definition
+            .as_deref()
+            .is_some_and(|definition| definition != service.definition);
+        let deploy = definition_changed || input.force_new_deployment;
+        if let Some(definition_arn) = requested_definition.filter(|_| definition_changed) {
+            if service.launch_type != ServiceLaunchType::Fargate {
+                return Err(EcsError::UnsupportedMember("EC2 taskDefinition update"));
+            }
+            let result = self.describe_task_definition(
+                DescribeTaskDefinition {
+                    task_definition: definition_arn.clone(),
+                    include: None,
+                },
+                scope,
+            )?;
+            let definition = &result["taskDefinition"];
+            let container = service_container(definition, service.launch_type)?;
+            for lb in &service.load_balancers {
+                if container["name"].as_str() != Some(lb.container_name.as_str())
+                    || container["portMappings"][0]["containerPort"].as_u64()
+                        != Some(u64::from(lb.container_port))
+                {
+                    return Err(EcsError::InvalidParameter(
+                        "Target group container and port must match the updated task definition"
+                            .into(),
+                    ));
+                }
+            }
+            let image = container["image"].as_str().ok_or(EcsError::Internal)?;
+            let network = service
+                .network
+                .awsvpc_configuration
+                .as_ref()
+                .ok_or(EcsError::Internal)?;
+            self.authorize_image_execution(scope, definition["executionRoleArn"].as_str(), image)?;
+            self.runtime
+                .as_ref()
+                .ok_or(EcsError::Internal)?
+                .preflight(
+                    image,
+                    &scope.account,
+                    &scope.region,
+                    &network.subnets,
+                    network.security_groups.as_deref().unwrap_or(&[]),
+                )
+                .await
+                .map_err(EcsError::Client)?;
+            service.definition = definition_arn;
+        }
         if let Some(strategy) = input.capacity_provider_strategy {
             if service.launch_type == ServiceLaunchType::Ec2 {
                 return Err(EcsError::UnsupportedMember("EC2 capacityProviderStrategy"));
@@ -2297,7 +2319,7 @@ impl EcsHandler {
             }
             service.capacity_provider_strategy = strategy;
         }
-        if input.force_new_deployment {
+        if deploy {
             service.deployment_id = Some(format!("ecs-svc/{}", uuid::Uuid::new_v4()));
             service.deployment_ready = false;
             service.last_error = None;
@@ -2320,7 +2342,7 @@ impl EcsHandler {
         let service_launch_type = service.launch_type;
         {
             let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
-            if input.force_new_deployment {
+            if deploy {
                 for arn in &service.tasks {
                     if let Some(task) = state.tasks.get_mut(&(scope.clone(), arn.clone())) {
                         task.replacement_pending = true;
@@ -2335,7 +2357,7 @@ impl EcsHandler {
         };
         let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
         if let Err(error) = reconciliation {
-            if !input.force_new_deployment {
+            if !deploy {
                 return Err(error);
             }
             // The rollout was accepted durably. The worker retries startup while
@@ -3352,6 +3374,58 @@ impl EcsHandler {
     }
 }
 
+fn service_container(
+    definition: &Value,
+    launch_type: ServiceLaunchType,
+) -> Result<&Value, EcsError> {
+    if definition["status"] != "ACTIVE" {
+        return Err(EcsError::Client("Task definition is inactive".into()));
+    }
+    if !definition["compatibilities"]
+        .as_array()
+        .is_some_and(|values| values.iter().any(|value| value == launch_type.as_str()))
+    {
+        return Err(EcsError::InvalidParameter(format!(
+            "Task definition is not compatible with {}",
+            launch_type.as_str()
+        )));
+    }
+    if definition["networkMode"] != AWSVPC {
+        return Err(EcsError::UnsupportedMember(
+            "service networkMode other than awsvpc",
+        ));
+    }
+    let containers = definition["containerDefinitions"]
+        .as_array()
+        .ok_or(EcsError::Internal)?;
+    let [container] = containers.as_slice() else {
+        return Err(EcsError::Client(
+            "Service requires one container and TCP port".into(),
+        ));
+    };
+    let Some([mapping]) = container["portMappings"].as_array().map(Vec::as_slice) else {
+        return Err(EcsError::Client(
+            "Service requires one container and TCP port".into(),
+        ));
+    };
+    if mapping["containerPort"]
+        .as_u64()
+        .is_none_or(|port| port == 0 || port > u64::from(u16::MAX))
+        || mapping["protocol"]
+            .as_str()
+            .is_some_and(|protocol| protocol != "tcp")
+    {
+        return Err(EcsError::InvalidParameter(format!(
+            "{} service requires a valid TCP port mapping",
+            launch_type.as_str()
+        )));
+    }
+    if launch_type == ServiceLaunchType::Ec2 {
+        Ec2TaskSize::from_definition(definition, container, true)?;
+    }
+    Ok(container)
+}
+
 fn task_definition_value(record: &Value) -> Value {
     let mut value = record.clone();
     if value["networkMode"] == AWSVPC {
@@ -4050,6 +4124,7 @@ struct UpdateService {
     capacity_provider_strategy: Option<Vec<CapacityProviderStrategyItem>>,
     deployment_configuration: Option<ServiceDeploymentConfiguration>,
     health_check_grace_period_seconds: Option<u32>,
+    task_definition: Option<String>,
     #[serde(default)]
     force_new_deployment: bool,
 }

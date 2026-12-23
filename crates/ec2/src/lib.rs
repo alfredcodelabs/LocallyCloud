@@ -22,8 +22,8 @@ mod images;
 mod instance_describe;
 mod instance_user_data;
 pub use images::{
-    LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_MEMORY_MIB,
-    LOCAL_IMAGE_HTTP_PORT, LOCAL_IMAGE_HTTP_VCPUS,
+    LocalImage, LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_INSTANCE_TYPE,
+    LOCAL_IMAGE_HTTP_MEMORY_MIB, LOCAL_IMAGE_HTTP_PORT, LOCAL_IMAGE_HTTP_VCPUS,
 };
 #[cfg(test)]
 mod durability_tests;
@@ -2394,7 +2394,7 @@ impl Ec2Handler {
         input.dry_run()?;
         let image = input.required("ImageId")?;
         let kind = input.required("InstanceType")?;
-        if image != LOCAL_IMAGE_HTTP_ID || kind != LOCAL_IMAGE_HTTP_INSTANCE_TYPE {
+        if !LOCAL_IMAGE_HTTP.supports_launch(image, kind) {
             return Err(Ec2Error::new(
                 "UnsupportedOperation",
                 format!(
