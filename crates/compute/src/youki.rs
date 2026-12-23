@@ -815,32 +815,26 @@ impl YoukiRuntime {
         .await
     }
 
-    /// Start an isolated workload with its own unpacked image directory.
+    /// Start an ECS workload with its own unpacked image directory.
+    ///
+    /// A mapped port does not gate task startup. The application may listen
+    /// later, while ingress and target health checks observe it independently.
     pub async fn start_isolated_task(
         &self,
         task_id: &str,
         spec: &TaskSpec,
         cpu_units: u32,
         setup: Arc<dyn IsolatedGuestSetup>,
-        readiness: Option<(u16, Duration)>,
         root_filesystem: TaskRootFilesystem,
     ) -> Result<TaskHandle, RuntimeError> {
-        if readiness.is_some_and(|(port, _)| port == 0) {
-            return Err(exec_failed("guest TCP port must be nonzero"));
-        }
-        let handle = self
-            .start_task_with_network_and_cpu(
-                task_id,
-                spec,
-                BundleMode::Task(root_filesystem),
-                cpu_units,
-                Some(setup),
-            )
-            .await?;
-        match readiness {
-            Some((port, timeout)) => self.wait_for_readiness(handle, port, timeout).await,
-            None => Ok(handle),
-        }
+        self.start_task_with_network_and_cpu(
+            task_id,
+            spec,
+            BundleMode::Task(root_filesystem),
+            cpu_units,
+            Some(setup),
+        )
+        .await
     }
 
     /// Observe owned process completion after its output readers have drained.

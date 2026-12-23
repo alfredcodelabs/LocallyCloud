@@ -791,15 +791,13 @@ impl EcsOciRuntime {
             .get_mut(&task_id)
             .expect("startup lifecycle owns tracked root")
             .network = Some(network.clone());
-        let readiness = (boot.is_none() && advertised_port.is_some())
-            .then_some((task.port, Duration::from_secs(5)));
         let root_filesystem = if task.readonly_root_filesystem {
             TaskRootFilesystem::ReadOnly
         } else {
             TaskRootFilesystem::Writable
         };
         let launch = runtime
-            .start_isolated_task(&task_id, &spec, task.cpu, setup, readiness, root_filesystem)
+            .start_isolated_task(&task_id, &spec, task.cpu, setup, root_filesystem)
             .await;
         if let Err(error) = launch {
             let reason = if boot.is_some() {

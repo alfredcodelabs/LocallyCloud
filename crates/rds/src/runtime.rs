@@ -193,7 +193,7 @@ fn parse_version(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDir(PathBuf);
@@ -213,14 +213,14 @@ mod tests {
         fn bin(&self, version: &str) -> PathBuf {
             let dir = self.0.join("bin");
             std::fs::create_dir_all(&dir).unwrap();
+            let executable = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/postgres-tool-version.sh");
             for tool in TOOLS {
-                let file = dir.join(tool);
-                std::fs::write(
-                    &file,
-                    format!("#!/bin/sh\necho '{tool} (PostgreSQL) {version}'\n"),
-                )
-                .unwrap();
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::write(dir.join(format!("{tool}.version")), format!("{version}\n"))
+                    .unwrap();
+                // Another test can fork while a writable fixture is open. Execute
+                // the checked-in script and write only its version data.
+                symlink(&executable, dir.join(tool)).unwrap();
             }
             dir
         }
@@ -250,11 +250,7 @@ mod tests {
         let bin = temp.bin("17.2");
         let runtime = resolve(None, Some(bin.as_os_str()), &[]).await.unwrap();
         assert_eq!(runtime.version, "17.2");
-        std::fs::write(
-            bin.join("psql"),
-            "#!/bin/sh\necho 'psql (PostgreSQL) 15.9'\n",
-        )
-        .unwrap();
+        std::fs::write(bin.join("psql.version"), "15.9\n").unwrap();
         assert!(matches!(
             resolve(None, Some(bin.as_os_str()), &[]).await,
             Err(RuntimeError::Missing)
