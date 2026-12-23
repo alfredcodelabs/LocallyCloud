@@ -14,6 +14,12 @@ struct Rule {
 
 const RULES: &[Rule] = &[
     Rule {
+        resource_type: super::ecs_alb::DEFINITION,
+        // Updating a task definition registers a revision, including in the same family.
+        name: None,
+        create_only: &[("", None)],
+    },
+    Rule {
         resource_type: super::ecs_alb::ASSOCIATION,
         name: None,
         create_only: &[("/Cluster", None)],

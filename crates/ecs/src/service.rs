@@ -2255,9 +2255,6 @@ impl EcsHandler {
             .is_some_and(|definition| definition != service.definition);
         let deploy = definition_changed || input.force_new_deployment;
         if let Some(definition_arn) = requested_definition.filter(|_| definition_changed) {
-            if service.launch_type != ServiceLaunchType::Fargate {
-                return Err(EcsError::UnsupportedMember("EC2 taskDefinition update"));
-            }
             let result = self.describe_task_definition(
                 DescribeTaskDefinition {
                     task_definition: definition_arn.clone(),
@@ -2345,7 +2342,8 @@ impl EcsHandler {
             if deploy {
                 for arn in &service.tasks {
                     if let Some(task) = state.tasks.get_mut(&(scope.clone(), arn.clone())) {
-                        task.replacement_pending = true;
+                        task.replacement_pending =
+                            input.force_new_deployment || task.definition != service.definition;
                     }
                 }
             }

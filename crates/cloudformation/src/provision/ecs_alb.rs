@@ -24,7 +24,7 @@ struct CapacityProviderItem {
     #[serde(default)]
     weight: i64,
 }
-const DEFINITION: &str = "AWS::ECS::TaskDefinition";
+pub(super) const DEFINITION: &str = "AWS::ECS::TaskDefinition";
 const SERVICE: &str = "AWS::ECS::Service";
 const ALB: &str = "AWS::ElasticLoadBalancingV2::LoadBalancer";
 const GROUP: &str = "AWS::ElasticLoadBalancingV2::TargetGroup";
@@ -1150,6 +1150,7 @@ impl Provisioner {
         let mut before = previous.clone();
         let mut after = props.clone();
         for field in [
+            "TaskDefinition",
             "DesiredCount",
             "CapacityProviderStrategy",
             "DeploymentConfiguration",
@@ -1168,7 +1169,7 @@ impl Provisioner {
         }
         if before != after {
             return Err(CfnError::ResourceFailed(format!(
-                "{id} supports in-place updates for DesiredCount, CapacityProviderStrategy, DeploymentConfiguration and HealthCheckGracePeriodSeconds"
+                "{id} supports in-place updates for TaskDefinition, DesiredCount, CapacityProviderStrategy, DeploymentConfiguration and HealthCheckGracePeriodSeconds"
             )));
         }
         let body = ecs_body(id, kind, props)?;
@@ -1260,6 +1261,12 @@ impl Provisioner {
         let mut update =
             json!({"cluster":body["cluster"],"service":current.ref_value,"desiredCount":desired});
         let mut rollback = json!({"cluster":body["cluster"],"service":current.ref_value,"desiredCount":previous_count});
+        let definition_changed = previous.get("TaskDefinition") != props.get("TaskDefinition");
+        if definition_changed {
+            update["taskDefinition"] = required_property(props, "TaskDefinition", id)?.into();
+            rollback["taskDefinition"] =
+                required_response_string(service, "taskDefinition", id)?.into();
+        }
         if previous.get("DeploymentConfiguration") != props.get("DeploymentConfiguration") {
             let mut configuration = match body.get("deploymentConfiguration") {
                 Some(configuration) => configuration.as_object().ok_or(CfnError::Internal)?.clone(),
@@ -1319,10 +1326,12 @@ impl Provisioner {
         }
         .await;
         if let Err(error) = result {
-            let forced_rollback = rollback["forceNewDeployment"] == true;
+            let wait_for_rollback = definition_changed
+                || rollback["forceNewDeployment"] == true
+                || previous["LaunchType"] == EC2;
             let restored = async {
                 self.ecs_call("UpdateService", rollback, id).await?;
-                if forced_rollback || previous["LaunchType"] == EC2 {
+                if wait_for_rollback {
                     self.wait_ecs_service(id, &current.ref_value, previous, previous_count)
                         .await?;
                 }
@@ -1594,8 +1603,9 @@ mod tests {
             .ecs_alb_resource("Other", "other", CLUSTER, &json!({"ClusterName":"web"}))
             .await
             .is_err());
+        let definition_properties = definition();
         let definition = provisioner
-            .ecs_alb_resource("Task", "stack", DEFINITION, &definition())
+            .ecs_alb_resource("Task", "stack", DEFINITION, &definition_properties)
             .await
             .unwrap();
         let props = json!({
@@ -1685,8 +1695,51 @@ mod tests {
             restored["services"][0]["healthCheckGracePeriodSeconds"],
             120
         );
+
+        let mut next_definition = definition_properties.clone();
+        next_definition["ContainerDefinitions"][0]["Image"] = "example.com/web:2".into();
+        let revision = provisioner
+            .update(
+                "Task",
+                DEFINITION,
+                &definition,
+                &definition_properties,
+                &next_definition,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        assert!(revision.ref_value.ends_with("task-definition/web:2"));
+        assert_eq!(
+            provisioner
+                .ecs_call(
+                    "DescribeTaskDefinition",
+                    json!({"taskDefinition":definition.ref_value}),
+                    "task",
+                )
+                .await
+                .unwrap()["taskDefinition"]["status"],
+            "ACTIVE"
+        );
+        let mut revised = reset.clone();
+        revised["TaskDefinition"] = revision.ref_value.clone().into();
+        let updated = provisioner
+            .update_ecs_alb("Service", SERVICE, &service, &reset, &revised)
+            .await
+            .unwrap();
+        assert_eq!(updated.ref_value, service.ref_value);
+        let actual = describe().await.unwrap();
+        assert_eq!(actual["services"][0]["taskDefinition"], revision.ref_value);
+        assert_eq!(
+            actual["services"][0]["deployments"][0]["rolloutState"],
+            "COMPLETED"
+        );
         provisioner
-            .delete_ecs_alb(SERVICE, &service.ref_value, &props)
+            .delete_ecs_alb(SERVICE, &service.ref_value, &revised)
+            .await
+            .unwrap();
+        provisioner
+            .delete_ecs_alb(DEFINITION, &revision.ref_value, &Value::Null)
             .await
             .unwrap();
         provisioner

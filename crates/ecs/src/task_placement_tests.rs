@@ -376,7 +376,7 @@ async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
             "requiresCompatibilities": ["EC2"],
             "networkMode": "awsvpc",
             "cpu": "512",
-            "memory": "768",
+            "memory": "384",
             "containerDefinitions": [{
                 "name": "main", "image": "fixture:latest",
                 "portMappings": [{"containerPort": 8080}]
@@ -463,11 +463,166 @@ async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
         described["services"][0]["deployments"][0]["rolloutState"],
         "COMPLETED"
     );
+    // The ECS deployment controller replaces tasks using the existing capacity limits.
+    // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_UpdateService.html
+    let previous = described["services"][0]["taskDefinition"].clone();
+    let original = restored.state.lock().unwrap().services[&key].tasks[0].clone();
+    let register_revision = |family: &str, network_mode: &str| {
+        json!({
+            "family": family, "requiresCompatibilities": ["EC2"], "networkMode": network_mode,
+            "cpu": "512", "memory": "384",
+            "containerDefinitions": [{
+                "name": "main", "image": "fixture:next",
+                "portMappings": [{"containerPort": 8080}]
+            }]
+        })
+    };
+    call(
+        &restored,
+        "RegisterTaskDefinition",
+        register_revision("bridge-worker", "bridge"),
+    )
+    .await;
+    let update_revision = |definition: &str| json!({"cluster": "placement", "service": "replica", "taskDefinition": definition});
+    assert!(matches!(
+        restored
+            .process_async(&tests::request(
+                "UpdateService",
+                update_revision("bridge-worker"),
+                ACCOUNT,
+                REGION,
+            ))
+            .await,
+        Err(EcsError::UnsupportedMember(
+            "service networkMode other than awsvpc"
+        ))
+    ));
+    let check_durable_definition = |expected: Value| {
+        let store = store.clone();
+        let key = key.clone();
+        async move {
+            let saved = tokio::task::spawn_blocking(move || store.restore().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(json!(saved.services[&key].definition), expected);
+        }
+    };
+    check_durable_definition(previous.clone()).await;
+    let original_only = std::slice::from_ref(&original);
+    assert_eq!(
+        restored.state.lock().unwrap().services[&key]
+            .tasks
+            .as_slice(),
+        original_only
+    );
+
+    let blocker = call(
+        &restored,
+        "RunTask",
+        json!({
+            "cluster": "placement", "launchType": "EC2", "taskDefinition": previous,
+            "networkConfiguration": {"awsvpcConfiguration": {
+                "subnets": [SUBNET], "securityGroups": ["sg-service"]
+            }}
+        }),
+    )
+    .await;
+    let blocker = blocker["tasks"][0]["taskArn"].as_str().unwrap().to_owned();
+    let revision = call(
+        &restored,
+        "RegisterTaskDefinition",
+        register_revision("service-worker", "awsvpc"),
+    )
+    .await;
+    let revision_arn = &revision["taskDefinition"]["taskDefinitionArn"];
+    let accepted = call(
+        &restored,
+        "UpdateService",
+        update_revision("service-worker"),
+    )
+    .await;
+    assert_eq!(&accepted["service"]["taskDefinition"], revision_arn);
+    assert_eq!(
+        accepted["service"]["deployments"][0]["rolloutState"],
+        "IN_PROGRESS"
+    );
+    check_durable_definition(revision_arn.clone()).await;
+    {
+        let _guard = restored.reconcile_lock.lock().await;
+        assert!(matches!(
+            restored.reconcile_service(&key).await,
+            Err(EcsError::Client(_))
+        ));
+        let state = restored.state.lock().unwrap();
+        assert_eq!(state.services[&key].tasks.as_slice(), original_only);
+        assert_eq!(
+            state.tasks[&(key.0.clone(), original.clone())].status,
+            "RUNNING"
+        );
+    }
+
+    call(
+        &restored,
+        "UpdateService",
+        update_revision(previous.as_str().unwrap()),
+    )
+    .await;
+    {
+        let _guard = restored.reconcile_lock.lock().await;
+        restored.reconcile_service(&key).await.unwrap();
+        let state = restored.state.lock().unwrap();
+        let service = &state.services[&key];
+        assert_eq!(service.tasks.as_slice(), original_only);
+        assert!(service.deployment_ready);
+    }
+    check_durable_definition(previous).await;
+    let accepted = call(
+        &restored,
+        "UpdateService",
+        update_revision("service-worker:2"),
+    )
+    .await;
+    call(
+        &restored,
+        "StopTask",
+        json!({"cluster": "placement", "task": blocker}),
+    )
+    .await;
+    {
+        let _guard = restored.reconcile_lock.lock().await;
+        restored.reconcile_service(&key).await.unwrap();
+        restored.reconcile_service(&key).await.unwrap();
+        let state = restored.state.lock().unwrap();
+        assert_eq!(state.tasks[&(key.0.clone(), original)].status, "STOPPED");
+        let [replacement] = state.services[&key].tasks.as_slice() else {
+            panic!("expected exactly one replacement");
+        };
+        assert_eq!(
+            &json!(state.tasks[&(key.0.clone(), replacement.clone())].definition),
+            revision_arn
+        );
+    }
+    let replay = call(
+        &restored,
+        "UpdateService",
+        update_revision("service-worker:2"),
+    )
+    .await;
+    assert_eq!(
+        replay["service"]["deployments"][0]["id"],
+        accepted["service"]["deployments"][0]["id"]
+    );
+    assert_eq!(
+        replay["service"]["deployments"][0]["rolloutState"],
+        "COMPLETED"
+    );
+
     let _guard = restored.reconcile_lock.lock().await;
     let (running, mut stopped) = {
         let state = restored.state.lock().unwrap();
-        let running = state.tasks.first_key_value().unwrap();
-        (running.0.clone(), running.1.clone())
+        let running = (key.0.clone(), state.services[&key].tasks[0].clone());
+        let task = state.tasks[&running].clone();
+        (running, task)
     };
     stopped.status = "STOPPED".into();
     for index in 0..36 {
@@ -481,7 +636,11 @@ async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
     {
         let state = restored.state.lock().unwrap();
         assert_eq!(
-            state.tasks.len(),
+            state
+                .tasks
+                .values()
+                .filter(|task| task.service_name.as_deref() == Some("replica"))
+                .count(),
             33,
             "retain 32 stopped tasks plus the running task"
         );
@@ -503,9 +662,9 @@ async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
         assert_eq!(projection["runningCount"], 0);
         assert_eq!(projection["deployments"][0]["rolloutState"], "IN_PROGRESS");
     }
-    assert!(
-        tokio::task::spawn_blocking(move || store.restore().unwrap().tasks.is_empty())
-            .await
-            .unwrap()
-    );
+    let persisted = tokio::task::spawn_blocking(move || store.restore().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(persisted.tasks.len(), 1);
+    assert_eq!(persisted.tasks[&(key.0.clone(), blocker)].status, "STOPPED");
 }
