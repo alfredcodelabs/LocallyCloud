@@ -510,8 +510,9 @@ fn fragment<'a>(
         } else if token.word("END") {
             cases = cases.checked_sub(1).ok_or_else(invalid)?;
         }
-        match [b'(', b'[', b'{', b')', b']', b'}']
-            .into_iter()
+        match b"([{)]}"
+            .iter()
+            .copied()
             .find(|symbol| token.symbol(*symbol))
         {
             Some(b'(') => brackets.push(b')'),

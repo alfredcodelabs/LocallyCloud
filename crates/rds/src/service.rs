@@ -70,6 +70,8 @@ struct Instance {
     #[serde(default = "enabled")]
     auto_minor_version_upgrade: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferred_maintenance_window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     master_user_secret: Option<ManagedPassword>,
 }
 
@@ -124,6 +126,50 @@ fn auto_minor_version_upgrade(input: &Input) -> Result<Option<bool>, Error> {
         Some(_) => Err(Error::invalid(
             "AutoMinorVersionUpgrade must be true or false",
         )),
+    }
+}
+
+// https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_CreateDBInstance.html
+fn preferred_maintenance_window(input: &Input) -> Result<Option<&str>, Error> {
+    const PARAMETER: &str = "PreferredMaintenanceWindow";
+    const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    const MINUTES_PER_HOUR: u32 = 60;
+    const HOURS_PER_DAY: u32 = 24;
+    const MINUTES_PER_DAY: u32 = HOURS_PER_DAY * MINUTES_PER_HOUR;
+    const MINUTES_PER_WEEK: u32 = 7 * MINUTES_PER_DAY;
+    const MINIMUM_DURATION: u32 = 30;
+
+    let Some(raw) = input.get(PARAMETER) else {
+        return Ok(None);
+    };
+    if input.get("PreferredBackupWindow").is_some() {
+        return Err(Error::unsupported("PreferredBackupWindow"));
+    }
+    let two_digits = |field: &str| {
+        (field.len() == 2 && field.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| field.parse::<u32>().ok())
+            .flatten()
+    };
+    let minute_of_week = |endpoint: &str| {
+        let (day, time) = endpoint.split_once(':')?;
+        let (hour, minute) = time.split_once(':')?;
+        let day = DAYS.iter().position(|&value| value == day)? as u32;
+        let hour = two_digits(hour)?;
+        let minute = two_digits(minute)?;
+        (hour < HOURS_PER_DAY && minute < MINUTES_PER_HOUR)
+            .then_some(day * MINUTES_PER_DAY + hour * MINUTES_PER_HOUR + minute)
+    };
+    let valid = raw.split_once('-').and_then(|(start, end)| {
+        let start = minute_of_week(start)?;
+        let end = minute_of_week(end)?;
+        Some((end + MINUTES_PER_WEEK - start) % MINUTES_PER_WEEK >= MINIMUM_DURATION)
+    });
+    if valid == Some(true) {
+        Ok(Some(raw))
+    } else {
+        Err(Error::invalid(format!(
+            "{PARAMETER} must be a UTC window in ddd:hh24:mi-ddd:hh24:mi format lasting at least {MINIMUM_DURATION} minutes"
+        )))
     }
 }
 
@@ -1133,6 +1179,7 @@ impl RdsHandler {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: auto_upgrade,
+            preferred_maintenance_window: None,
             master_user_secret: None,
         };
         let directory = self.directory(&instance);
@@ -1218,12 +1265,18 @@ impl RdsHandler {
         validate_id(id)?;
         let engine = input.required("Engine")?;
         if engine == "aurora-postgresql" {
+            if input.get("PreferredMaintenanceWindow").is_some() {
+                return Err(Error::unsupported(
+                    "PreferredMaintenanceWindow for Aurora DB instances",
+                ));
+            }
             return self.create_aurora_writer(req, input).await;
         }
         let auto_upgrade = auto_minor_version_upgrade(input)?.unwrap_or(true);
         if engine != "postgres" {
             return Err(Error::invalid("Only Engine=postgres is supported"));
         }
+        let preferred_maintenance_window = preferred_maintenance_window(input)?.map(str::to_owned);
         let requested = requested_version(input)?;
         for field in ["KmsKeyId", "DBClusterIdentifier"] {
             if input.get(field).is_some() {
@@ -1381,6 +1434,7 @@ impl RdsHandler {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: auto_upgrade,
+            preferred_maintenance_window,
             master_user_secret: managed.then(|| ManagedPassword {
                 ownership_token: uuid::Uuid::new_v4().to_string(),
                 state: ManagedPasswordState::Provisioning(None),
@@ -1618,6 +1672,7 @@ impl RdsHandler {
             replica.status = "creating".to_owned();
             replica.error = None;
             replica.replica_source = Some(source_id.to_owned());
+            replica.preferred_maintenance_window = None;
             if state.contains_key(&key) {
                 return Err(Error::new(
                     "DBInstanceAlreadyExists",
@@ -2267,6 +2322,7 @@ impl RdsHandler {
         instance.socket_token = new_socket_token();
         instance.dbi_resource_id = new_dbi_resource_id();
         instance.port = free_port().await.map_err(Error::internal)?;
+        instance.preferred_maintenance_window = None;
         instance.status = "restoring".to_owned();
         instance.error = None;
         instance.master_user_secret = None;
@@ -2362,13 +2418,11 @@ impl RdsHandler {
         reject_managed_password_options(input)?;
         let id = input.required("DBInstanceIdentifier")?;
         let key = (req.account_id.clone(), req.region.clone(), id.to_owned());
-        let original = self
-            .instances
-            .lock()
-            .await
-            .get(&key)
-            .cloned()
+        let mut state = self.instances.lock().await;
+        let current = state
+            .get_mut(&key)
             .ok_or_else(|| Error::new("DBInstanceNotFound", "DB instance not found", 404))?;
+        let original = current.clone();
         if original.cluster_id.is_some() {
             return Err(Error::invalid("ModifyDBInstance for Aurora is unsupported"));
         }
@@ -2395,7 +2449,11 @@ impl RdsHandler {
                 return Err(Error::invalid(format!("{field} is unsupported")));
             }
         }
+        let window = preferred_maintenance_window(input)?;
         let mut updated = original.clone();
+        if let Some(window) = window {
+            updated.preferred_maintenance_window = Some(window.to_owned());
+        }
         if let Some(class) = input.get("DBInstanceClass") {
             updated.class = postgres_class(class)?.to_owned();
         }
@@ -2427,27 +2485,19 @@ impl RdsHandler {
         if updated.class == original.class
             && updated.storage == original.storage
             && updated.auto_minor_version_upgrade == original.auto_minor_version_upgrade
+            && updated.preferred_maintenance_window == original.preferred_maintenance_window
         {
-            return Err(Error::invalid("No supported modification requested"));
+            return if window.is_some() {
+                Ok(format!(
+                    "<DBInstance>{}</DBInstance>",
+                    instance_xml(&original)
+                ))
+            } else {
+                Err(Error::invalid("No supported modification requested"))
+            };
         }
-        {
-            let mut state = self.instances.lock().await;
-            let current = state
-                .get_mut(&key)
-                .ok_or_else(|| Error::new("DBInstanceNotFound", "DB instance not found", 404))?;
-            if current.status != "available"
-                || current.class != original.class
-                || current.storage != original.storage
-                || current.auto_minor_version_upgrade != original.auto_minor_version_upgrade
-            {
-                return Err(Error::new(
-                    "InvalidDBInstanceState",
-                    "DB instance changed during modification",
-                    400,
-                ));
-            }
-            current.status = "modifying".to_owned();
-        }
+        current.status = "modifying".to_owned();
+        drop(state);
         let directory = self.directory(&updated);
         if let Err(reason) = persist(&directory, &updated).await {
             self.instances.lock().await.insert(key, original);
@@ -3560,6 +3610,12 @@ fn instance_xml(instance: &Instance) -> String {
     if let Some(version) = instance.engine_version {
         xml.push_str(&format!("<EngineVersion>{version}</EngineVersion>"));
     }
+    if let Some(window) = &instance.preferred_maintenance_window {
+        xml.push_str(&format!(
+            "<PreferredMaintenanceWindow>{}</PreferredMaintenanceWindow>",
+            escape(window)
+        ));
+    }
     if let Some(vpc) = &instance.vpc {
         xml.push_str(&format!("<DBSubnetGroup><DBSubnetGroupName>{}</DBSubnetGroupName><SubnetGroupStatus>Complete</SubnetGroupStatus></DBSubnetGroup><VpcSecurityGroups>", escape(&vpc.subnet_group)));
         for id in &vpc.security_group_ids {
@@ -4033,6 +4089,7 @@ mod process_status_tests {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
+            preferred_maintenance_window: None,
             master_user_secret: None,
         };
         let key = (
@@ -4157,6 +4214,7 @@ mod ownership_tests {
                 socket_token: new_socket_token(),
                 dbi_resource_id: new_dbi_resource_id(),
                 auto_minor_version_upgrade: true,
+                preferred_maintenance_window: None,
                 master_user_secret: None,
             },
             status: "creating".into(),
@@ -4619,6 +4677,7 @@ mod vpc_tests {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
+            preferred_maintenance_window: None,
             master_user_secret: None,
         };
         let socket = prepare_socket_dir(&instance).await.unwrap();
@@ -4782,6 +4841,7 @@ mod inventory_tests {
                 socket_token: new_socket_token(),
                 dbi_resource_id: new_dbi_resource_id(),
                 auto_minor_version_upgrade: true,
+                preferred_maintenance_window: None,
                 master_user_secret: None,
             },
             status: "failed".into(),
@@ -4887,6 +4947,7 @@ mod instance_configuration_tests {
             socket_token: new_socket_token(),
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
+            preferred_maintenance_window: None,
             master_user_secret: None,
         }
     }
@@ -4981,6 +5042,33 @@ mod instance_configuration_tests {
         );
         drop(handler);
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn maintenance_window_validates_utc_syntax_and_week_rollover() {
+        for (value, valid) in [
+            ("wed:11:03-wed:11:33", true),
+            ("sun:23:45-mon:00:15", true),
+            ("sun:23:45-mon:00:14", false),
+            ("thu:14:20-thu:14:20", false),
+            ("wed:11:03-wed:11:32", false),
+            ("wed:24:00-thu:00:45", false),
+            ("wed:10:60-wed:12:00", false),
+            ("wed:+1:05-wed:12:00", false),
+            ("wed:9:05-wed:12:00", false),
+            ("foo:09:05-wed:12:00", false),
+            ("wed:09:05-wed:12:00+00:00", false),
+        ] {
+            let input = Input(BTreeMap::from([(
+                "PreferredMaintenanceWindow".into(),
+                vec![value.into()],
+            )]));
+            assert_eq!(
+                preferred_maintenance_window(&input).is_ok(),
+                valid,
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5088,6 +5176,33 @@ mod instance_configuration_tests {
         let saved: Instance = serde_json::from_slice(&saved).unwrap();
         assert_eq!(saved.class, "db.t4g.micro");
         assert!(!saved.auto_minor_version_upgrade);
+        let window = "sun:23:45-mon:00:15";
+        let previous = tokio::fs::read(directory.join("meta.json")).await.unwrap();
+        for parameters in [
+            format!("PreferredMaintenanceWindow={window}&AllocatedStorage=25"),
+            "PreferredMaintenanceWindow=mon:00:00-mon:00:29&AutoMinorVersionUpgrade=true".into(),
+        ] {
+            assert_eq!(handler.handle(modify(&parameters)).await.status(), 400);
+            assert_eq!(
+                tokio::fs::read(directory.join("meta.json")).await.unwrap(),
+                previous
+            );
+        }
+        let parameters = format!("ApplyImmediately=false&PreferredMaintenanceWindow={window}");
+        for _ in 0..2 {
+            let response = handler.handle(modify(&parameters)).await;
+            assert_eq!(response.status(), 200);
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains(&format!(
+                "<PreferredMaintenanceWindow>{window}</PreferredMaintenanceWindow>"
+            )));
+        }
+        let saved: Instance =
+            serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
+                .unwrap();
+        assert_eq!(saved.preferred_maintenance_window.as_deref(), Some(window));
+        assert!(!saved.auto_minor_version_upgrade);
+        assert_eq!(saved.storage, 20);
         drop(handler);
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }

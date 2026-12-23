@@ -61,6 +61,60 @@ mod stop_race_tests;
 /// Guest loopback port reserved for the host-owned transparent IPv4 TCP relay.
 pub const VPC_EGRESS_PORT: u16 = 49152;
 
+/// Keep network administration across exec when the user namespace maps the
+/// emulator's UID to a non-root guest UID. Call only in the helper child after
+/// joining both guest namespaces. The workload uses a separate OCI process.
+unsafe fn retain_guest_network_admin() -> std::io::Result<()> {
+    if libc::geteuid() == 0 {
+        return Ok(());
+    }
+
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const CAP_NET_ADMIN: u32 = 12;
+    const NETWORK_ADMIN_MASK: u32 = 1 << CAP_NET_ADMIN;
+
+    #[repr(C)]
+    struct CapabilityHeader {
+        version: u32,
+        pid: libc::pid_t,
+    }
+    #[repr(C)]
+    struct CapabilityWord {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    let header = CapabilityHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let capabilities = [
+        CapabilityWord {
+            effective: NETWORK_ADMIN_MASK,
+            permitted: NETWORK_ADMIN_MASK,
+            inheritable: NETWORK_ADMIN_MASK,
+        },
+        CapabilityWord {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
+    if libc::syscall(libc::SYS_capset, &header, capabilities.as_ptr()) != 0
+        || libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong,
+            CAP_NET_ADMIN as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ) != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum EgressCapture {
     PublicOnly,
@@ -1031,7 +1085,7 @@ impl YoukiRuntime {
                 command.args(args).kill_on_drop(true);
                 let user_fd = user_ns.as_raw_fd();
                 let net_fd = net_ns.as_raw_fd();
-                // SAFETY: pre_exec invokes only async-signal-safe setns calls.
+                // SAFETY: pre_exec uses namespace and capability syscalls without allocating.
                 unsafe {
                     command.pre_exec(move || {
                         if libc::setns(user_fd, libc::CLONE_NEWUSER) != 0
@@ -1039,7 +1093,7 @@ impl YoukiRuntime {
                         {
                             return Err(std::io::Error::last_os_error());
                         }
-                        Ok(())
+                        retain_guest_network_admin()
                     });
                 }
                 let output = tokio::time::timeout(Duration::from_secs(5), command.output())
