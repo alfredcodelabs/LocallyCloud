@@ -1,4 +1,7 @@
-use super::{escape, Ec2Error, Input, ServiceRequest};
+use super::{ec2_id_suffix, escape, Ec2Error, Ec2Handler, Input, ServiceRequest};
+use axum::http::StatusCode;
+use locallycloud_core::integration::authorization::AuthorizationError;
+use serde::Deserialize;
 
 pub struct LocalImage {
     pub id: &'static str,
@@ -42,6 +45,9 @@ const PUBLIC: &str = "false";
 const OWNER_ALIASES: &[&str] = &["self", "amazon", "aws-backup-vault", "aws-marketplace"];
 const INCLUDE_DEPRECATED: &str = "IncludeDeprecated";
 const INCLUDE_DISABLED: &str = "IncludeDisabled";
+const SSM_IMAGE_PREFIX: &str = "resolve:ssm:";
+const SSM_REFERENCE_PREFIX: &str = "aws/reference/";
+const MAX_SSM_RESPONSE_BYTES: usize = 64 * 1024;
 // The local OCI image has no virtual block devices or public SSM alias.
 const ABSENT_IMAGE_FILTERS: &[&str] = &[
     "block-device-mapping.delete-on-termination",
@@ -54,6 +60,113 @@ const ABSENT_IMAGE_FILTERS: &[&str] = &[
     "root-device-name",
     "root-device-type",
 ];
+
+impl Ec2Handler {
+    pub(super) async fn resolve_instance_image_alias(
+        &self,
+        request: &ServiceRequest,
+        input: &mut Input,
+    ) -> Result<(), Ec2Error> {
+        let Some(name) = input
+            .one("ImageId")?
+            .and_then(|image| image.strip_prefix(SSM_IMAGE_PREFIX))
+        else {
+            return Ok(());
+        };
+        let name = name.trim();
+        if name.starts_with("arn:")
+            || name
+                .trim_start_matches('/')
+                .starts_with(SSM_REFERENCE_PREFIX)
+        {
+            return Err(Ec2Error::unsupported(
+                "ImageId SSM parameter references outside the local parameter namespace",
+            ));
+        }
+        if name.is_empty() {
+            return Err(invalid_ssm_parameter(name));
+        }
+        let dispatcher = self
+            .registry
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|registry| registry.internal_dispatcher())
+            .ok_or_else(ssm_unavailable)?;
+        let response = dispatcher
+            .forward_ec2_image_parameter_read(request, name)
+            .await
+            .map_err(|error| match error {
+                AuthorizationError::Denied => ssm_access_denied(),
+                AuthorizationError::InvalidRequest => invalid_ssm_parameter(name),
+                AuthorizationError::Unavailable | AuthorizationError::Internal => ssm_unavailable(),
+            })?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::FORBIDDEN => return Err(ssm_access_denied()),
+            StatusCode::BAD_REQUEST => return Err(invalid_ssm_parameter(name)),
+            _ => return Err(ssm_unavailable()),
+        }
+        let body = axum::body::to_bytes(response.into_body(), MAX_SSM_RESPONSE_BYTES)
+            .await
+            .map_err(|_| ssm_unavailable())?;
+        let response: ParameterLookup =
+            serde_json::from_slice(&body).map_err(|_| ssm_unavailable())?;
+        let [parameter] = response.parameters.as_slice() else {
+            return Err(invalid_ssm_parameter(name));
+        };
+        if parameter.kind != "String" {
+            return Err(invalid_ssm_parameter(name));
+        }
+        if parameter.value != LOCAL_IMAGE_HTTP.id
+            && ec2_id_suffix(&parameter.value, "ami-").is_none()
+        {
+            return Err(Ec2Error::new(
+                "InvalidAMIID.Malformed",
+                "The SSM parameter does not contain an AMI ID",
+            ));
+        }
+        // EC2 authorizes the resolved image and fingerprints it for ClientToken replay.
+        input
+            .fields
+            .insert("ImageId".into(), vec![parameter.value.clone()]);
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ParameterLookup {
+    parameters: Vec<ImageParameter>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ImageParameter {
+    #[serde(rename = "Type")]
+    kind: String,
+    value: String,
+}
+
+fn invalid_ssm_parameter(name: &str) -> Ec2Error {
+    Ec2Error::new(
+        "SsmInvalidParameter",
+        format!("The following aliases are invalid: {name}"),
+    )
+}
+
+fn ssm_access_denied() -> Ec2Error {
+    Ec2Error::new(
+        "UnauthorizedOperation",
+        "You are not authorized to read the SSM image parameter",
+    )
+}
+
+fn ssm_unavailable() -> Ec2Error {
+    Ec2Error::new(
+        "InternalError",
+        "SSM image parameter resolution is unavailable",
+    )
+}
 
 pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String, Ec2Error> {
     let attrs = [
@@ -120,10 +233,7 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
         if id == LOCAL_IMAGE_HTTP_ID {
             continue;
         }
-        let well_formed = id.strip_prefix("ami-").is_some_and(|suffix| {
-            matches!(suffix.len(), 8 | 17) && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-        });
-        let code = if well_formed {
+        let code = if ec2_id_suffix(&id, "ami-").is_some() {
             "InvalidAMIID.NotFound"
         } else {
             "InvalidAMIID.Malformed"

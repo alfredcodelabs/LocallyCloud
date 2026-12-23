@@ -7,15 +7,31 @@ use http::{HeaderMap, HeaderValue};
 use crate::handler::ServiceRequest;
 
 const TRUSTED_PEER_IP: &str = "x-locallycloud-trusted-peer-ip";
-const SSM_FORWARDING: &str = "x-locallycloud-ssm-forward-access";
+const FORWARD_ACCESS: &str = "x-locallycloud-forward-access";
 
 #[derive(Clone, Copy)]
-pub(super) struct SsmForwarding {
-    source_ip: Option<IpAddr>,
+pub(super) enum ForwardingService {
+    Ec2,
+    Ssm,
 }
 
-impl SsmForwarding {
-    pub(super) fn from_request(request: &ServiceRequest) -> Self {
+impl ForwardingService {
+    const fn principal(self) -> &'static str {
+        match self {
+            Self::Ec2 => "ec2.amazonaws.com",
+            Self::Ssm => "ssm.amazonaws.com",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ForwardAccess {
+    source_ip: Option<IpAddr>,
+    service: ForwardingService,
+}
+
+impl ForwardAccess {
+    pub(super) fn from_request(request: &ServiceRequest, service: ForwardingService) -> Self {
         let external = request
             .headers
             .get("x-locallycloud-verified-external-sigv4")
@@ -25,11 +41,14 @@ impl SsmForwarding {
         } else {
             None
         };
-        Self { source_ip }
+        Self { source_ip, service }
     }
 
     pub(super) fn attach(self, headers: &mut HeaderMap) {
-        headers.insert(SSM_FORWARDING, HeaderValue::from_static("1"));
+        headers.insert(
+            FORWARD_ACCESS,
+            HeaderValue::from_static(self.service.principal()),
+        );
         if let Some(value) = self
             .source_ip
             .and_then(|ip| HeaderValue::from_str(&ip.to_string()).ok())
@@ -39,8 +58,8 @@ impl SsmForwarding {
     }
 }
 
-pub(super) fn strip_ssm_forwarding(headers: &mut HeaderMap) {
-    headers.remove(SSM_FORWARDING);
+pub(super) fn strip_forward_access(headers: &mut HeaderMap) {
+    headers.remove(FORWARD_ACCESS);
 }
 
 fn peer_ip(headers: &HeaderMap) -> Option<IpAddr> {
@@ -48,8 +67,8 @@ fn peer_ip(headers: &HeaderMap) -> Option<IpAddr> {
 }
 
 /// Core strips client-supplied values for these reserved headers before native dispatch.
-/// Generic internal calls have no network context. The typed SSM forwarding path carries
-/// the public caller's attested source IP and its own forwarding identity.
+/// Generic internal calls have no network context. Parameter references can carry the
+/// public caller's attested source IP and the forwarding service identity.
 pub fn verified_request_context(request: &ServiceRequest) -> BTreeMap<String, Vec<String>> {
     let mut context =
         BTreeMap::from([("aws:requestedregion".into(), vec![request.region.clone()])]);
@@ -58,14 +77,18 @@ pub fn verified_request_context(request: &ServiceRequest) -> BTreeMap<String, Ve
         .get("x-locallycloud-verified-internal-scope")
         .is_some_and(|value| value == "1")
     {
-        if request
+        if let Some(principal) = request
             .headers
-            .get(SSM_FORWARDING)
-            .is_some_and(|value| value == "1")
+            .get(FORWARD_ACCESS)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| {
+                [ForwardingService::Ec2, ForwardingService::Ssm]
+                    .into_iter()
+                    .any(|service| service.principal() == *value)
+            })
         {
-            const SSM_PRINCIPAL: &str = "ssm.amazonaws.com";
             for key in ["aws:calledvia", "aws:calledviafirst", "aws:calledvialast"] {
-                context.insert(key.into(), vec![SSM_PRINCIPAL.into()]);
+                context.insert(key.into(), vec![principal.into()]);
             }
             context.insert("aws:viaawsservice".into(), vec!["true".into()]);
             if let Some(ip) = peer_ip(&request.headers) {
@@ -147,14 +170,18 @@ mod tests {
     }
 
     #[test]
-    fn only_attested_ssm_forwarding_carries_the_public_source() {
+    fn only_attested_forwarding_carries_the_public_source_and_service() {
         let mut public = request();
         public
             .headers
             .insert(TRUSTED_PEER_IP, "192.0.2.10".parse().unwrap());
-        public.headers.insert(SSM_FORWARDING, "1".parse().unwrap());
+        public
+            .headers
+            .insert(FORWARD_ACCESS, "ec2.amazonaws.com".parse().unwrap());
         assert!(!verified_request_context(&public).contains_key("aws:viaawsservice"));
-        assert!(SsmForwarding::from_request(&public).source_ip.is_none());
+        assert!(ForwardAccess::from_request(&public, ForwardingService::Ec2)
+            .source_ip
+            .is_none());
 
         public.headers.insert(
             "x-locallycloud-verified-external-sigv4",
@@ -165,12 +192,19 @@ mod tests {
             "x-locallycloud-verified-internal-scope",
             "1".parse().unwrap(),
         );
-        SsmForwarding::from_request(&public).attach(&mut internal.headers);
-        let context = verified_request_context(&internal);
-        assert_eq!(context["aws:sourceip"], ["192.0.2.10"]);
-        assert_eq!(context["aws:calledvia"], ["ssm.amazonaws.com"]);
-        assert_eq!(context["aws:viaawsservice"], ["true"]);
-        strip_ssm_forwarding(&mut internal.headers);
+        for (service, expected) in [
+            (ForwardingService::Ec2, "ec2.amazonaws.com"),
+            (ForwardingService::Ssm, "ssm.amazonaws.com"),
+        ] {
+            ForwardAccess::from_request(&public, service).attach(&mut internal.headers);
+            let context = verified_request_context(&internal);
+            assert_eq!(context["aws:sourceip"], ["192.0.2.10"]);
+            assert_eq!(context["aws:calledvia"], [expected]);
+            assert_eq!(context["aws:calledviafirst"], [expected]);
+            assert_eq!(context["aws:calledvialast"], [expected]);
+            assert_eq!(context["aws:viaawsservice"], ["true"]);
+        }
+        strip_forward_access(&mut internal.headers);
         assert_eq!(verified_request_context(&internal).len(), 1);
     }
 

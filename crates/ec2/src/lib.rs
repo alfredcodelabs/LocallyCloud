@@ -3441,6 +3441,14 @@ impl NativeHandler for Ec2Handler {
             Ok(input) => input,
             Err(error) => return error.into_response(&request.request_id, None),
         };
+        if matches!(input.one("Action"), Ok(Some("RunInstances"))) {
+            if let Err(error) = self
+                .resolve_instance_image_alias(&request, &mut input)
+                .await
+            {
+                return error.into_response(&request.request_id, Some("RunInstances"));
+            }
+        }
         let profile = match self.authorize_input(&request, &mut input) {
             Ok(profile) => profile,
             Err(error) => return error.into_response(&request.request_id, None),

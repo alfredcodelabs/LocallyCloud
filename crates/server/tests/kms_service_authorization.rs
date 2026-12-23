@@ -230,6 +230,125 @@ impl Fixture {
     }
 }
 
+// https://docs.aws.amazon.com/systems-manager/latest/userguide/parameter-store-ec2-aliases.html
+#[tokio::test]
+async fn ec2_image_alias_requires_original_callers_ssm_and_image_permissions() {
+    let fixture = Fixture::new();
+    let ec2 = locallycloud_ec2::register(&fixture.registry);
+    let query = |key: &str, form: String| {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-locallycloud-verified-external-sigv4",
+            "1".parse().unwrap(),
+        );
+        headers.insert(http::header::AUTHORIZATION, format!("AWS4-HMAC-SHA256 Credential={key}/20261116/us-east-1/ec2/aws4_request, SignedHeaders=host, Signature=test").parse().unwrap());
+        let handler: Arc<dyn locallycloud_core::handler::NativeHandler> = ec2.clone();
+        async move {
+            let response = handler
+                .handle(ServiceRequest {
+                    method: http::Method::POST,
+                    uri: "/".parse().unwrap(),
+                    headers,
+                    body: form.into(),
+                    region: "us-east-1".into(),
+                    account_id: ACCOUNT.into(),
+                    request_id: "ec2-image-alias".into(),
+                })
+                .await;
+            let status = response.status().as_u16();
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let xml_value = |body: &str, name: &str| {
+        body.split_once(&format!("<{name}>"))
+            .unwrap()
+            .1
+            .split_once(&format!("</{name}>"))
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let (status, vpc) = query(ADMIN, "Action=CreateVpc&CidrBlock=10.9.0.0/16".into()).await;
+    assert_eq!(status, 200, "{vpc}");
+    let vpc = xml_value(&vpc, "vpcId");
+    let (status, subnet) = query(
+        ADMIN,
+        format!("Action=CreateSubnet&VpcId={vpc}&CidrBlock=10.9.1.0/24"),
+    )
+    .await;
+    assert_eq!(status, 200, "{subnet}");
+    let subnet = xml_value(&subnet, "subnetId");
+    let name = "/images/local";
+    let image = locallycloud_ec2::LOCAL_IMAGE_HTTP_ID;
+    fixture
+        .ok(
+            ADMIN,
+            "ssm",
+            "PutParameter",
+            json!({"Name":name,"Type":"String","Value":image}),
+        )
+        .await;
+    fixture
+        .ok(
+            ADMIN,
+            "ssm",
+            "PutParameter",
+            json!({"Name":name,"Type":"String","Value":"not-an-ami","Overwrite":true}),
+        )
+        .await;
+    let launch = |alias: &str| {
+        format!("Action=RunInstances&ImageId=resolve:ssm:{alias}&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&DryRun=true")
+    };
+
+    let policy = |service: &str| {
+        json!([
+            {"Effect":"Allow","Action":"ec2:RunInstances","Resource":[
+                format!("arn:aws:ec2:us-east-1::image/{image}"),
+                format!("arn:aws:ec2:us-east-1:{ACCOUNT}:instance/*"),
+                format!("arn:aws:ec2:us-east-1:{ACCOUNT}:network-interface/*"),
+                format!("arn:aws:ec2:us-east-1:{ACCOUNT}:subnet/{subnet}"),
+                format!("arn:aws:ec2:us-east-1:{ACCOUNT}:security-group/*")
+            ]},
+            {"Effect":"Allow","Action":"ssm:GetParameters",
+                "Resource":format!("arn:aws:ssm:us-east-1:{ACCOUNT}:parameter{name}"),
+                "Condition":{"StringEquals":{"aws:CalledVia":service}}}
+        ])
+    };
+    fixture.actor_policy(policy("ssm.amazonaws.com"));
+    let (status, denied) = query(ACTOR, launch("/images/local:1")).await;
+    assert_eq!(status, 403, "{denied}");
+    assert!(
+        denied.contains("<Code>UnauthorizedOperation</Code>"),
+        "{denied}"
+    );
+
+    fixture.actor_policy(policy("ec2.amazonaws.com"));
+    let (status, direct) = fixture
+        .call(ACTOR, "ssm", "GetParameters", json!({"Names":[name]}))
+        .await;
+    assert_eq!(status, 403, "{direct}");
+    let (status, dry_run) = query(ACTOR, launch("/images/local:1")).await;
+    assert_eq!(status, 400, "{dry_run}");
+    assert!(
+        dry_run.contains("<Code>DryRunOperation</Code>"),
+        "{dry_run}"
+    );
+    let (status, malformed) = query(ACTOR, launch(name)).await;
+    assert_eq!(status, 400, "{malformed}");
+    assert!(
+        malformed.contains("<Code>InvalidAMIID.Malformed</Code>"),
+        "{malformed}"
+    );
+    assert!(!malformed.contains("not-an-ami"), "{malformed}");
+    let (status, missing) = query(ADMIN, launch("/images/missing")).await;
+    assert_eq!(status, 400, "{missing}");
+    assert!(
+        missing.contains("<Code>SsmInvalidParameter</Code>"),
+        "{missing}"
+    );
+}
+
 // https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/SubscriptionFilters.html
 #[tokio::test]
 async fn log_subscription_assumes_scoped_role_and_delivers_gzip_to_kinesis() {

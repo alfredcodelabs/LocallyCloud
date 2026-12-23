@@ -1,7 +1,7 @@
-//! Forward access for the Parameter Store reference to Secrets Manager.
+//! Forward parameter references without changing the caller or account scope.
 use super::authorization::{verified_caller, AuthorizationError};
 use super::identity::{IdentityPropagator, PRINCIPAL_HEADER};
-use super::request_context::SsmForwarding;
+use super::request_context::{ForwardAccess, ForwardingService};
 use super::{DispatchScope, InternalDispatcher};
 use crate::handler::ServiceRequest;
 use crate::registry::ServiceName;
@@ -18,23 +18,58 @@ impl InternalDispatcher {
         request: &ServiceRequest,
         body: Bytes,
     ) -> Result<Response, AuthorizationError> {
-        const TARGET: &str = "secretsmanager";
+        self.forward_parameter_reference(
+            request,
+            ForwardingService::Ssm,
+            "secretsmanager",
+            "secretsmanager.GetSecretValue",
+            body,
+        )
+        .await
+    }
+
+    /// Resolve an EC2 image alias with the original caller's ssm:GetParameters access.
+    pub async fn forward_ec2_image_parameter_read(
+        &self,
+        request: &ServiceRequest,
+        name: &str,
+    ) -> Result<Response, AuthorizationError> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "Names": [name],
+            "WithDecryption": false
+        }))
+        .map_err(|_| AuthorizationError::Internal)?;
+        self.forward_parameter_reference(
+            request,
+            ForwardingService::Ec2,
+            "ssm",
+            "AmazonSSM.GetParameters",
+            body.into(),
+        )
+        .await
+    }
+
+    async fn forward_parameter_reference(
+        &self,
+        request: &ServiceRequest,
+        caller: ForwardingService,
+        service: &'static str,
+        target: &'static str,
+        body: Bytes,
+    ) -> Result<Response, AuthorizationError> {
         let registry = self
             .registry
             .upgrade()
             .ok_or(AuthorizationError::Unavailable)?;
         registry
-            .native_handler(&ServiceName::new(TARGET))
+            .native_handler(&ServiceName::new(service))
             .ok_or(AuthorizationError::Unavailable)?;
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-amz-json-1.1"),
         );
-        headers.insert(
-            "x-amz-target",
-            HeaderValue::from_static("secretsmanager.GetSecretValue"),
-        );
+        headers.insert("x-amz-target", HeaderValue::from_static(target));
         if let Some(evaluator) = registry
             .authorization_evaluator(&ServiceName::new("iam"))
             .filter(|evaluator| evaluator.strict_sigv4_required())
@@ -56,7 +91,7 @@ impl InternalDispatcher {
                 headers.insert(
                     http::header::AUTHORIZATION,
                     HeaderValue::from_str(&format!(
-                        "AWS4-HMAC-SHA256 Credential={key_id}/19700101/{}/{TARGET}/aws4_request",
+                        "AWS4-HMAC-SHA256 Credential={key_id}/19700101/{}/{service}/aws4_request",
                         request.region
                     ))
                     .map_err(|_| AuthorizationError::InvalidRequest)?,
@@ -74,7 +109,7 @@ impl InternalDispatcher {
                     account: &request.account_id,
                     region: &request.region,
                     source_arn: None,
-                    ssm_forwarding: Some(SsmForwarding::from_request(request)),
+                    forward_access: Some(ForwardAccess::from_request(request, caller)),
                 }),
                 false,
                 None,

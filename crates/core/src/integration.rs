@@ -60,7 +60,7 @@ struct DispatchScope<'a> {
     account: &'a str,
     region: &'a str,
     source_arn: Option<&'a str>,
-    ssm_forwarding: Option<request_context::SsmForwarding>,
+    forward_access: Option<request_context::ForwardAccess>,
 }
 
 pub struct InternalDispatcher {
@@ -703,7 +703,7 @@ impl InternalDispatcher {
                 account: account_id,
                 region,
                 source_arn,
-                ssm_forwarding: None,
+                forward_access: None,
             }),
             false,
             None,
@@ -735,7 +735,7 @@ impl InternalDispatcher {
                 account: account_id,
                 region,
                 source_arn: None,
-                ssm_forwarding: None,
+                forward_access: None,
             }),
             true,
             None,
@@ -1156,8 +1156,8 @@ impl InternalDispatcher {
                             // Strip any client-supplied value before native dispatch.
                             native_headers.remove("x-locallycloud-verified-external-sigv4");
                             native_headers.remove("x-locallycloud-verified-internal-scope");
-                            request_context::strip_ssm_forwarding(&mut native_headers);
-                            if let Some(context) = scope.and_then(|scope| scope.ssm_forwarding) {
+                            request_context::strip_forward_access(&mut native_headers);
+                            if let Some(context) = scope.and_then(|scope| scope.forward_access) {
                                 context.attach(&mut native_headers);
                             }
                             if scope.is_none() {

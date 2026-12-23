@@ -34,6 +34,9 @@ use storage_maintenance::{Maintenance, PendingModification, Window, MINIMUM_WIND
 const XMLNS: &str = "http://rds.amazonaws.com/doc/2014-10-31/";
 const DEFAULT_POSTGRES_CLASS: &str = "db.t3.micro";
 const GRAVITON_POSTGRES_CLASS: &str = "db.t4g.micro";
+const MIN_LOCAL_STORAGE_GIB: u32 = 20;
+const MAX_LOCAL_STORAGE_GIB: u32 = 100;
+const MIN_STORAGE_INCREASE_PERCENT: u32 = 10;
 const INTERNAL_POSTGRES_ROLE: &str = "__locallycloud_admin";
 const RDS_SUPERUSER_ROLE: &str = "rds_superuser";
 type Key = (String, String, String);
@@ -1308,11 +1311,14 @@ impl RdsHandler {
         )?;
         let storage = input
             .get("AllocatedStorage")
-            .unwrap_or("20")
-            .parse::<u32>()
-            .map_err(|_| Error::invalid("AllocatedStorage must be an integer"))?;
-        if !(20..=100).contains(&storage) {
-            return Err(Error::invalid("AllocatedStorage must be 20..100 GiB"));
+            .map(str::parse::<u32>)
+            .transpose()
+            .map_err(|_| Error::invalid("AllocatedStorage must be an integer"))?
+            .unwrap_or(MIN_LOCAL_STORAGE_GIB);
+        if !(MIN_LOCAL_STORAGE_GIB..=MAX_LOCAL_STORAGE_GIB).contains(&storage) {
+            return Err(Error::invalid(format!(
+                "AllocatedStorage must be {MIN_LOCAL_STORAGE_GIB}..{MAX_LOCAL_STORAGE_GIB} GiB"
+            )));
         }
         if input.get("PubliclyAccessible") == Some("true") {
             return Err(Error::invalid(
@@ -2462,12 +2468,24 @@ impl RdsHandler {
             .get("AllocatedStorage")
             .map(|value| -> Result<u32, Error> {
                 let storage = value
-                    .parse()
+                    .parse::<u32>()
                     .map_err(|_| Error::invalid("AllocatedStorage must be an integer"))?;
-                if !(20..=100).contains(&storage) || storage < original.storage {
-                    return Err(Error::invalid(
-                        "AllocatedStorage must be 20..100 GiB and cannot decrease",
-                    ));
+                if !(MIN_LOCAL_STORAGE_GIB..=MAX_LOCAL_STORAGE_GIB).contains(&storage)
+                    || storage < original.storage
+                {
+                    return Err(Error::invalid(format!(
+                        "AllocatedStorage must be {MIN_LOCAL_STORAGE_GIB}..{MAX_LOCAL_STORAGE_GIB} GiB and cannot decrease"
+                    )));
+                }
+                if storage == original.storage {
+                    return Ok(storage);
+                }
+                let minimum_increase = (original.storage * MIN_STORAGE_INCREASE_PERCENT).div_ceil(100);
+                let storage = storage.max(original.storage + minimum_increase);
+                if storage > MAX_LOCAL_STORAGE_GIB {
+                    return Err(Error::invalid(format!(
+                        "AllocatedStorage exceeds the local {MAX_LOCAL_STORAGE_GIB} GiB limit after rounding"
+                    )));
                 }
                 Ok(storage)
             })
@@ -5192,9 +5210,10 @@ mod instance_configuration_tests {
             let handler = &handler;
             async move { handler.modify(&req, &Input::parse(&req)).await.unwrap() }
         };
-        let response = modify_response("AllocatedStorage=25").await;
+        // https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_ModifyDBInstance.html
+        let response = modify_response("AllocatedStorage=21").await;
         assert!(response.contains("<AllocatedStorage>20</AllocatedStorage>"));
-        assert!(response.contains("<PendingModifiedValues><AllocatedStorage>25</AllocatedStorage>"));
+        assert!(response.contains("<PendingModifiedValues><AllocatedStorage>22</AllocatedStorage>"));
         let deadline = handler.instances.lock().await[&key]
             .pending_modification
             .clone()
@@ -5207,7 +5226,7 @@ mod instance_configuration_tests {
             .unwrap()
             .remove("pending_modification");
         legacy["pending_storage"] =
-            serde_json::json!({"amount": 25, "apply_at": deadline.apply_at});
+            serde_json::json!({"amount": 22, "apply_at": deadline.apply_at});
         let decoded: Instance = serde_json::from_value(legacy).unwrap();
         assert_eq!(decoded.pending_modification, Some(deadline.clone()));
 
@@ -5215,7 +5234,7 @@ mod instance_configuration_tests {
         let response = modify_response("DBInstanceClass=db.t4g.micro").await;
         assert!(response.contains("<DBInstanceClass>db.t3.micro</DBInstanceClass>"));
         assert!(response.contains(&format!(
-            "<AllocatedStorage>25</AllocatedStorage>{class_pending}</PendingModifiedValues>"
+            "<AllocatedStorage>22</AllocatedStorage>{class_pending}</PendingModifiedValues>"
         )));
         let response = modify_response("AllocatedStorage=26").await;
         assert!(response.contains(&format!(
@@ -5257,7 +5276,8 @@ mod instance_configuration_tests {
         assert!(response.contains("<AllocatedStorage>26</AllocatedStorage>"));
         assert!(response.contains(class_pending));
         assert!(!response.contains("<PendingModifiedValues>"));
-        modify_response("AllocatedStorage=30&DBInstanceClass=db.t3.micro").await;
+        let response = modify_response("AllocatedStorage=27&DBInstanceClass=db.t3.micro").await;
+        assert!(response.contains("<PendingModifiedValues><AllocatedStorage>29</AllocatedStorage>"));
         handler.maintenance.shutdown().await;
         let mut durable: Instance =
             serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
@@ -5266,7 +5286,7 @@ mod instance_configuration_tests {
         assert_eq!(durable.class, "db.t4g.micro");
         assert_eq!(
             durable.pending_modification.as_ref().unwrap().storage,
-            Some(30)
+            Some(29)
         );
         durable.pending_modification.as_mut().unwrap().apply_at = 0;
         persist(&directory, &durable).await.unwrap();
@@ -5280,7 +5300,7 @@ mod instance_configuration_tests {
             assert_eq!(current.status, "restarting");
             assert_eq!(
                 current.pending_modification.as_ref().unwrap().storage,
-                Some(30)
+                Some(29)
             );
             current.status = "available".into();
         }
@@ -5289,7 +5309,7 @@ mod instance_configuration_tests {
             loop {
                 let current = restarted.instances.lock().await[&key].clone();
                 if current.pending_modification.is_none() {
-                    assert_eq!(current.storage, 30);
+                    assert_eq!(current.storage, 29);
                     assert_eq!(current.class, "db.t3.micro");
                     assert_eq!(current.status, "available");
                     break;
@@ -5299,13 +5319,36 @@ mod instance_configuration_tests {
         })
         .await
         .unwrap();
-        restarted.maintenance.shutdown().await;
         let durable: Instance =
             serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
                 .unwrap();
-        assert_eq!(durable.storage, 30);
+        assert_eq!(durable.storage, 29);
         assert_eq!(durable.class, "db.t3.micro");
         assert!(durable.pending_modification.is_none());
+        assert_eq!(
+            restarted
+                .handle(request("AllocatedStorage=92&ApplyImmediately=true"))
+                .await
+                .status(),
+            200
+        );
+        let previous = tokio::fs::read(directory.join("meta.json")).await.unwrap();
+        let response = restarted
+            .handle(request(
+                "AllocatedStorage=93&DBInstanceClass=db.t4g.micro&AutoMinorVersionUpgrade=false&ApplyImmediately=true",
+            ))
+            .await;
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            tokio::fs::read(directory.join("meta.json")).await.unwrap(),
+            previous
+        );
+        let state = restarted.instances.lock().await;
+        assert_eq!(state[&key].storage, 92);
+        assert_eq!(state[&key].class, "db.t3.micro");
+        assert!(state[&key].auto_minor_version_upgrade);
+        drop(state);
+        restarted.maintenance.shutdown().await;
         drop(restarted);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
