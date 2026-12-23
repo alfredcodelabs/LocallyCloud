@@ -109,7 +109,7 @@ fn secret_resource<'a>(scope: &'a Scope, arn: &'a str) -> Resource<'a> {
         account: &scope.account_id,
         region: &scope.region,
         kind: ResourceKind::Secret,
-        arn,
+        identity: arn,
     }
 }
 

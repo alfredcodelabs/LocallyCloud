@@ -6349,7 +6349,24 @@ mod tests {
 
     #[tokio::test]
     async fn public_nat_routes_require_igw_eip_and_egress_then_clean_up() {
-        let h = Ec2Handler::default();
+        use locallycloud_state::resource_lifetimes::{self, ResourceKind as BillingKind};
+        let directory = std::env::temp_dir().join(resource_id("ec2-nat-billing"));
+        let db = Arc::new(StateDb::open(directory.join("state.sqlite3")).unwrap());
+        let persistence = Arc::new(
+            persistence::Persistence::new(
+                db.clone(),
+                locallycloud_state::StateCipher::with_key(&[3; 32]),
+            )
+            .unwrap(),
+        );
+        let h = Ec2Handler {
+            persistence: Some(persistence.clone()),
+            ..Ec2Handler::default()
+        };
+        let intervals = |kind| {
+            resource_lifetimes::load(&db.connection().unwrap(), "111", "us-east-1", kind, 0, 10)
+                .unwrap()
+        };
         let (_, body) = call(
             &h,
             "111",
@@ -6393,6 +6410,8 @@ mod tests {
         let (_, body) = call(&h, "111", "us-east-1", &create_nat).await;
         let nat = id(&body, "natGatewayId");
         assert!(body.contains("<availabilityMode>zonal</availabilityMode>"));
+        assert_eq!(intervals(BillingKind::ElasticIpv4).len(), 1);
+        assert_eq!(intervals(BillingKind::ZonalNatGateway).len(), 1);
         let (_, retry) = call(&h, "111", "us-east-1", &create_nat).await;
         assert_eq!(id(&retry, "natGatewayId"), nat);
         let (_, mismatch) = call(&h, "111", "us-east-1", &format!("Action=CreateNatGateway&SubnetId={private_subnet}&AllocationId={eip}&ClientToken=nat-once")).await;
@@ -6463,6 +6482,12 @@ mod tests {
         )));
         assert!(!h.public_tcp_access("111", "us-east-1", &eni, destination, 443));
         assert!(!h.public_nat_route("111", "us-east-1", &eni));
+        let address_intervals = intervals(BillingKind::ElasticIpv4);
+        assert_eq!(address_intervals.len(), 1);
+        assert!(address_intervals[0].ended_ms.is_none());
+        assert!(intervals(BillingKind::ZonalNatGateway)[0]
+            .ended_ms
+            .is_some());
         assert_eq!(call(&h, "111", "us-east-1", &format!("Action=DeleteRoute&RouteTableId={private_table}&DestinationCidrBlock=0.0.0.0%2F0")).await.0, 200);
         assert_eq!(
             call(
@@ -6475,6 +6500,14 @@ mod tests {
             .0,
             200
         );
+        drop(h);
+        persistence.restore(&Ec2Handler::default()).unwrap();
+        let addresses = intervals(BillingKind::ElasticIpv4);
+        assert_eq!(addresses.len(), 1);
+        assert!(addresses[0].ended_ms.is_some());
+        assert_eq!(intervals(BillingKind::ZonalNatGateway).len(), 1);
+        drop((persistence, db));
+        tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
     #[tokio::test]

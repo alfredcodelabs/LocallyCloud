@@ -1,5 +1,6 @@
 //! Incremental EC2 topology. Persist proposed entities while the scope mutex is held.
 use super::*;
+use locallycloud_state::resource_lifetimes::{self, Resource, ResourceKind as BillingKind};
 use rusqlite::params;
 
 pub type Ec2StateError = Box<dyn std::error::Error + Send + Sync>;
@@ -10,6 +11,7 @@ pub(super) struct Change {
     id: String,
     payload: Option<Vec<u8>>,
     token_identity: Option<TokenIdentity>,
+    billable: Option<BillingKind>,
 }
 impl Change {
     pub(super) fn put(
@@ -29,6 +31,7 @@ impl Change {
             id: id.into(),
             payload: Some(payload),
             token_identity: None,
+            billable: None,
         })
     }
     pub(super) fn delete_instance_token(
@@ -41,6 +44,7 @@ impl Change {
             id: id.into(),
             payload: None,
             token_identity: Some(token_identity),
+            billable: None,
         }
     }
 
@@ -84,7 +88,13 @@ impl Change {
             id: id.into(),
             payload: None,
             token_identity: None,
+            billable: None,
         }
+    }
+
+    pub(super) fn billable(mut self, kind: BillingKind) -> Self {
+        self.billable = Some(kind);
+        self
     }
 }
 
@@ -103,7 +113,9 @@ fn invalid() -> Ec2StateError {
 }
 impl Persistence {
     pub(super) fn new(database: Arc<StateDb>, cipher: StateCipher) -> Result<Self, Ec2StateError> {
-        database.connection()?.execute_batch("CREATE TABLE IF NOT EXISTS ec2_records(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(account,region,kind,id));")?;
+        let connection = database.connection()?;
+        resource_lifetimes::initialize(&connection)?;
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS ec2_records(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(account,region,kind,id));")?;
         Ok(Self { database, cipher })
     }
     fn save_scoped<'a>(
@@ -112,6 +124,7 @@ impl Persistence {
     ) -> Result<(), Ec2StateError> {
         let mut connection = self.database.connection()?;
         let transaction = connection.transaction()?;
+        let now = resource_lifetimes::now_ms();
         for (key, changes) in groups {
             for change in changes {
                 match &change.payload {
@@ -123,6 +136,14 @@ impl Persistence {
                     }
                     None => {
                         transaction.execute("DELETE FROM ec2_records WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![key.0,key.1,change.kind,change.id])?;
+                    }
+                }
+                if let Some(kind) = change.billable {
+                    let resource = billing_resource(key, kind, &change.id);
+                    if change.payload.is_some() {
+                        resource.start(&transaction, now)?;
+                    } else {
+                        resource.end(&transaction, now)?;
                     }
                 }
             }
@@ -464,8 +485,30 @@ impl Persistence {
                 .chain(&migrated_groups)
                 .map(|(key, changes)| (key, changes.as_slice())),
         )?;
+        let mut connection = self.database.connection()?;
+        let transaction = connection.transaction()?;
+        let now = resource_lifetimes::now_ms();
+        for (key, scope) in state.iter() {
+            for id in scope.elastic_ips.keys() {
+                billing_resource(key, BillingKind::ElasticIpv4, id).start(&transaction, now)?;
+            }
+            for gateway in scope.nat_gateways.values() {
+                billing_resource(key, gateway.billing_kind(), &gateway.id)
+                    .start(&transaction, now)?;
+            }
+        }
+        transaction.commit()?;
         *handler.resource_index.lock().map_err(|_| invalid())? = index;
         Ok(())
+    }
+}
+
+fn billing_resource<'a>(key: &'a (String, String), kind: BillingKind, id: &'a str) -> Resource<'a> {
+    Resource {
+        account: &key.0,
+        region: &key.1,
+        kind,
+        identity: id,
     }
 }
 

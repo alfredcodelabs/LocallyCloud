@@ -110,7 +110,8 @@ export function forecast(rows, sample, volume, days, extras = {}, resources = []
   for (const resource of resources) {
     if (!resource.active || resource.monthlyUsd == null) continue;
     fixed += resource.monthlyUsd;
-    add(resource.service, "costStoredResources", resource.monthlyUsd, undefined, resource.active);
+    add(resource.service, "costResourceKind_" + (resource.kind ?? "secret"),
+      resource.monthlyUsd, undefined, resource.active);
   }
   for (const row of rows) {
     if (!validSample || isPoll(row)) continue;
@@ -272,7 +273,7 @@ function simulator(data, ui, run) {
     }
     const warning = h("span", { cls: "cost-note", text: t("costPartial") });
     totals.replaceChildren(summary);
-    const fmtDriver = driver => inputs.has(driver) || driver === "costStoredResources" ? t(driver) : driver;
+    const fmtDriver = driver => inputs.has(driver) || driver.startsWith("costResourceKind_") ? t(driver) : driver;
     const breakdown = h("div", { cls: "cost-bars" }, h("h3", { text: t("costByService") }));
     const serviceKeys = { "CloudWatch Logs": "logs", "CloudTrail": "cloudtrail", KMS: "kms",
       EventBridge: "events", "Step Functions Express": "states" };
@@ -472,7 +473,7 @@ export function mount(root, ui) {
       stat(run ? "costRun" : "costObserved", h("b", { text: usd(data.usd) })),
       stat("costCoverage", h("b", { text: fmtInt(data.pricedRequests) + " / " + fmtInt(data.requests) })));
     if (!run && data.resourceUsd != null) {
-      stats.append(stat("costStoredResources", h("b", { text: usd(data.resourceUsd) })));
+      stats.append(stat("costResourceTime", h("b", { text: usd(data.resourceUsd) })));
     }
     const groups = new Map(), advice = [];
     for (const row of data.rows) {
@@ -517,8 +518,10 @@ export function mount(root, ui) {
     if (pollNote) content.push(pollNote);
     if (run && !data.requests) content.push(msg("costEmptyRun"));
     if (!data.published) content.push(msg("costMissing", { region: data.region }));
-    else if (data.resourceCosts?.some(row => row.monthlyUsd == null)) {
-      content.push(msg("costResourceRateMissing"));
+    const missingResourceCharges = new Set(data.resourceCosts
+      ?.map(row => row.unpricedReason).filter(Boolean));
+    for (const reason of missingResourceCharges) {
+      content.push(msg("costResourceGap_" + reason));
     }
     if (name) content.push(msg("costUnassigned", { n: fmtInt(data.unassigned) }));
     if (data.omitted) content.push(msg("costOmitted", { n: fmtInt(data.omitted) }));

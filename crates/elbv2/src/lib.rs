@@ -1226,7 +1226,7 @@ impl Elbv2Handler {
         };
         let result = format!("<LoadBalancers>{}</LoadBalancers>", alb.xml());
         if let Some(persistence) = &self.persistence {
-            persistence.save(&scope, "alb", name, &SavedAlb::from_alb(&alb))?;
+            persistence.create_alb(&scope, &SavedAlb::from_alb(&alb))?;
         }
         state
             .load_balancers
@@ -1332,7 +1332,7 @@ impl Elbv2Handler {
                     .map(|lb| lb.name.clone())
             });
             if let (Some(persistence), Some(name)) = (&self.persistence, &selected_name) {
-                persistence.delete(&scope, "alb", name)?;
+                persistence.delete_alb(&scope, name, arn)?;
             }
             let removed = selected_name.and_then(|name| {
                 state
@@ -4316,6 +4316,7 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_graph_restart_and_failed_persistence_preserve_live_state() {
+        use locallycloud_state::resource_lifetimes::{self, ResourceKind};
         let (db, directory) = tokio::task::spawn_blocking(|| {
             let directory =
                 std::env::temp_dir().join(format!("alb-state-{}", Uuid::new_v4().simple()));
@@ -4325,6 +4326,17 @@ mod tests {
         .await
         .unwrap();
         let handler = persistent_handler(db.clone(), 7).await.unwrap();
+        let alb_intervals = || {
+            resource_lifetimes::load(
+                &db.connection().unwrap(),
+                "111111111111",
+                "us-east-1",
+                ResourceKind::ApplicationLoadBalancer,
+                0,
+                10,
+            )
+            .unwrap()
+        };
         let (_, created) = run(&handler, CREATE, "111111111111", "us-east-1").await;
         let group_arn = created
             .split("<TargetGroupArn>")
@@ -4348,6 +4360,7 @@ mod tests {
         assert_eq!(code, 200, "{created}");
         assert_eq!(concurrent_code, 200, "{concurrent}");
         assert_eq!(concurrent, created);
+        assert_eq!(alb_intervals().len(), 1);
         assert!(created.contains("<Scheme>internet-facing</Scheme>"));
         assert!(created.contains("<DNSName>127.1.1.1</DNSName>"));
         let retry = create_lb.replace(
@@ -4443,6 +4456,7 @@ mod tests {
                 .0,
             500
         );
+        assert!(alb_intervals()[0].ended_ms.is_none());
         {
             let state = handler.groups.lock().unwrap();
             let group = state.values().next().unwrap().values().next().unwrap();
@@ -4486,6 +4500,7 @@ mod tests {
         let (code, retried) = run(&restored, create_lb, "111111111111", "us-east-1").await;
         assert_eq!(code, 200, "{retried}");
         assert!(retried.contains(&format!("<LoadBalancerArn>{lb_arn}</LoadBalancerArn>")));
+        assert_eq!(alb_intervals().len(), 1);
         let new_public_alb = create_lb.replace("Name=my-alb", "Name=new-alb");
         let (code, missing_gateway) =
             run(&restored, &new_public_alb, "111111111111", "us-east-1").await;
@@ -4561,7 +4576,7 @@ mod tests {
             200
         );
         drop(restored);
-        let restored = persistent_handler(db, 7).await.unwrap();
+        let restored = persistent_handler(db.clone(), 7).await.unwrap();
         assert!(restored
             .groups
             .lock()
@@ -4575,7 +4590,11 @@ mod tests {
             .load_balancers
             .values()
             .all(|albs| albs.is_empty()));
+        let intervals = alb_intervals();
+        assert_eq!(intervals.len(), 2);
+        assert!(intervals.iter().all(|row| row.ended_ms.is_some()));
         drop(restored);
+        drop(db);
         tokio::task::spawn_blocking(move || std::fs::remove_dir_all(directory))
             .await
             .unwrap()

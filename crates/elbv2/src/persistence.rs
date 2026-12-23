@@ -1,6 +1,9 @@
 //! Per-resource encrypted ALB configuration. All methods run on a blocking worker.
 use crate::*;
-use locallycloud_state::{StateCipher, StateDb};
+use locallycloud_state::{
+    resource_lifetimes::{self, Resource, ResourceKind},
+    StateCipher, StateDb,
+};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -106,7 +109,9 @@ pub(crate) struct Persistence {
 }
 impl Persistence {
     pub fn new(db: Arc<StateDb>, cipher: StateCipher) -> Result<Self, PersistError> {
-        db.connection()?.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_resources(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,version INTEGER NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(account,region,kind,name));")?;
+        let connection = db.connection()?;
+        resource_lifetimes::initialize(&connection)?;
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_resources(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,version INTEGER NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(account,region,kind,name));")?;
         Ok(Self { db, cipher })
     }
     pub fn save<T: Serialize>(
@@ -115,6 +120,21 @@ impl Persistence {
         kind: &str,
         name: &str,
         value: &T,
+    ) -> Result<(), Error> {
+        self.save_record(scope, kind, name, value, None)
+    }
+
+    pub fn create_alb(&self, scope: &Scope, value: &SavedAlb) -> Result<(), Error> {
+        self.save_record(scope, "alb", &value.name, value, Some(&value.arn))
+    }
+
+    fn save_record(
+        &self,
+        scope: &Scope,
+        kind: &str,
+        name: &str,
+        value: &impl Serialize,
+        new_alb: Option<&str>,
     ) -> Result<(), Error> {
         let bytes = serde_json::to_vec(value).map_err(|_| Error::internal())?;
         if bytes.len() > 256 * 1024 {
@@ -126,17 +146,51 @@ impl Persistence {
             .cipher
             .seal(&["elbv2", &scope.0, &scope.1, kind, name], &bytes)
             .map_err(|_| Error::internal())?;
-        self.db.connection().map_err(|_|Error::internal())?.execute("INSERT INTO elbv2_resources(account,region,kind,name,version,payload) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET payload=excluded.payload",params![scope.0,scope.1,kind,name,payload]).map_err(|_|Error::internal())?;
-        Ok(())
+        let mut connection = self.db.connection().map_err(|_| Error::internal())?;
+        let tx = connection.transaction().map_err(|_| Error::internal())?;
+        tx.execute("INSERT INTO elbv2_resources(account,region,kind,name,version,payload) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET payload=excluded.payload",params![scope.0,scope.1,kind,name,payload]).map_err(|_|Error::internal())?;
+        if let Some(arn) = new_alb {
+            alb_resource(scope, arn)
+                .start(&tx, resource_lifetimes::now_ms())
+                .map_err(|_| Error::internal())?;
+        }
+        tx.commit().map_err(|_| Error::internal())
     }
     pub fn delete(&self, scope: &Scope, kind: &str, name: &str) -> Result<(), Error> {
-        self.db.connection().map_err(|_|Error::internal())?.execute("DELETE FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![scope.0,scope.1,kind,name]).map_err(|_|Error::internal())?;
-        Ok(())
+        self.delete_record(scope, kind, name, None)
+    }
+
+    pub fn delete_alb(&self, scope: &Scope, name: &str, arn: &str) -> Result<(), Error> {
+        self.delete_record(scope, "alb", name, Some(arn))
+    }
+
+    fn delete_record(
+        &self,
+        scope: &Scope,
+        kind: &str,
+        name: &str,
+        deleted_alb: Option<&str>,
+    ) -> Result<(), Error> {
+        let mut connection = self.db.connection().map_err(|_| Error::internal())?;
+        let tx = connection.transaction().map_err(|_| Error::internal())?;
+        tx.execute(
+            "DELETE FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
+            params![scope.0, scope.1, kind, name],
+        )
+        .map_err(|_| Error::internal())?;
+        if let Some(arn) = deleted_alb {
+            alb_resource(scope, arn)
+                .end(&tx, resource_lifetimes::now_ms())
+                .map_err(|_| Error::internal())?;
+        }
+        tx.commit().map_err(|_| Error::internal())
     }
     pub fn restore(&self, handler: &Elbv2Handler) -> Result<(), PersistError> {
-        let connection = self.db.connection()?;
+        let mut connection = self.db.connection()?;
+        let tx = connection.transaction()?;
+        let now = resource_lifetimes::now_ms();
         for kind in ["group", "alb"] {
-            let mut query = connection.prepare("SELECT account,region,name,version,payload,length(payload) FROM elbv2_resources WHERE kind=?1 ORDER BY account,region,name")?;
+            let mut query = tx.prepare("SELECT account,region,name,version,payload,length(payload) FROM elbv2_resources WHERE kind=?1 ORDER BY account,region,name")?;
             let mut rows = query.query([kind])?;
             while let Some(row) = rows.next()? {
                 let scope = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
@@ -152,11 +206,25 @@ impl Persistence {
                     "group" => {
                         handler.restore_group(&scope, &name, serde_json::from_slice(&clear)?)?
                     }
-                    "alb" => handler.restore_alb(&scope, &name, serde_json::from_slice(&clear)?)?,
+                    "alb" => {
+                        let alb: SavedAlb = serde_json::from_slice(&clear)?;
+                        alb_resource(&scope, &alb.arn).start(&tx, now)?;
+                        handler.restore_alb(&scope, &name, alb)?;
+                    }
                     _ => return Err("invalid ALB state kind".into()),
                 }
             }
         }
+        tx.commit()?;
         Ok(())
+    }
+}
+
+fn alb_resource<'a>(scope: &'a Scope, arn: &'a str) -> Resource<'a> {
+    Resource {
+        account: &scope.0,
+        region: &scope.1,
+        kind: ResourceKind::ApplicationLoadBalancer,
+        identity: arn,
     }
 }

@@ -6,12 +6,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone, Copy)]
 pub enum ResourceKind {
     Secret,
+    ApplicationLoadBalancer,
+    ZonalNatGateway,
+    RegionalNatGateway,
+    ElasticIpv4,
 }
 
 impl ResourceKind {
     fn key(self) -> &'static str {
         match self {
             Self::Secret => "secret",
+            Self::ApplicationLoadBalancer => "alb",
+            Self::ZonalNatGateway => "zonal-nat",
+            Self::RegionalNatGateway => "regional-nat",
+            Self::ElasticIpv4 => "elastic-ipv4",
         }
     }
 }
@@ -20,7 +28,7 @@ pub struct Resource<'a> {
     pub account: &'a str,
     pub region: &'a str,
     pub kind: ResourceKind,
-    pub arn: &'a str,
+    pub identity: &'a str,
 }
 
 pub struct Lifetime {
@@ -35,8 +43,8 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-pub fn id(arn: &str) -> Vec<u8> {
-    digest(&SHA256, arn.as_bytes()).as_ref().to_vec()
+pub fn id(identity: &str) -> Vec<u8> {
+    digest(&SHA256, identity.as_bytes()).as_ref().to_vec()
 }
 
 pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -64,7 +72,7 @@ impl Resource<'_> {
                 self.account,
                 self.region,
                 self.kind.key(),
-                id(self.arn),
+                id(self.identity),
                 now
             ],
         )?;
@@ -79,7 +87,7 @@ impl Resource<'_> {
                 self.account,
                 self.region,
                 self.kind.key(),
-                id(self.arn),
+                id(self.identity),
                 now
             ],
         )?;

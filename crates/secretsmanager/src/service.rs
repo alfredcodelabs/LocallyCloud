@@ -1073,11 +1073,12 @@ mod kms_boundary_tests {
             .store
             .resolve(&Scope::new("000000000000", "us-east-1"), "durable")
             .unwrap();
-        let guard = lock(&slot).unwrap();
-        let record = guard.as_ref().unwrap();
-        assert_eq!(record.tags.get("team").map(String::as_str), Some("data"));
-        assert!(record.resource_policy.is_some());
-        drop(guard);
+        {
+            let guard = lock(&slot).unwrap();
+            let record = guard.as_ref().unwrap();
+            assert_eq!(record.tags.get("team").map(String::as_str), Some("data"));
+            assert!(record.resource_policy.is_some());
+        }
         let deleted = restarted
             .handle(request(
                 "DeleteSecret",

@@ -1,6 +1,6 @@
 {
   "region": "us-east-1",
-  "source": "AWS Price List (bundled)",
+  "source": "AWS public pricing (bundled)",
   "rates": [
     {
       "serviceCode": "AWSLambda",
@@ -145,6 +145,30 @@
       "unit": "GB",
       "usd": 0.5,
       "published": "2026-12-17T17:17:58Z"
+    },
+    {
+      "serviceCode": "AWSELB",
+      "usageType": "LoadBalancerUsage",
+      "operation": "LoadBalancing:Application",
+      "unit": "Hrs",
+      "usd": 0.0225,
+      "published": "2026-12-10T17:54:11Z"
+    },
+    {
+      "serviceCode": "AmazonVPC",
+      "usageType": "USE1-PublicIPv4:IdleAddress",
+      "operation": "",
+      "unit": "Hrs",
+      "usd": 0.005,
+      "published": "2026-12-14T17:14:13Z"
+    },
+    {
+      "serviceCode": "AmazonEC2",
+      "usageType": "USE1-NatGateway-Hours",
+      "operation": "NatGateway",
+      "unit": "Hrs",
+      "usd": 0.045,
+      "published": "2023-07-28T00:00:00Z"
     },
     {
       "serviceCode": "AmazonKinesisFirehose",

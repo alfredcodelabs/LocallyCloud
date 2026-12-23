@@ -94,17 +94,18 @@ impl Store {
     fn connection(&self) -> Result<rusqlite::Connection> {
         Ok(self.db.connection()?)
     }
-    pub(crate) fn secret_lifetimes(
+    pub(crate) fn resource_lifetimes(
         &self,
         account: &str,
         region: &str,
+        kind: resource_lifetimes::ResourceKind,
         start: OffsetDateTime,
     ) -> Result<Vec<resource_lifetimes::Lifetime>> {
         let rows = resource_lifetimes::load(
             &self.connection()?,
             account,
             region,
-            resource_lifetimes::ResourceKind::Secret,
+            kind,
             epoch_ms(start),
             i64::try_from(MAX_REPORT_ROWS + 1)?,
         )?;

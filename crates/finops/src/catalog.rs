@@ -4,6 +4,7 @@ use crate::{
     Result,
 };
 use locallycloud_core::egress::{EgressClient, EgressSettings};
+use locallycloud_state::resource_lifetimes::ResourceKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -13,6 +14,13 @@ const MAX_OFFER_BYTES: usize = 16 * 1024 * 1024;
 const BYTES_PER_PRICED_GB: f64 = (1024 * 1024 * 1024) as f64;
 const SECRETS_OFFER: &str = "AWSSecretsManager";
 const STORED_SECRET: &str = "AWSSecretsManager-Secrets";
+const ELB_OFFER: &str = "AWSELB";
+const ALB_HOURS: &str = "LoadBalancerUsage";
+const VPC_OFFER: &str = "AmazonVPC";
+const PUBLIC_IPV4_HOURS: &str = "PublicIPv4:IdleAddress";
+const EC2_OFFER: &str = "AmazonEC2";
+const NAT_HOURS: &str = "NatGateway-Hours";
+const BUNDLED_ONLY: &[(&str, &[&str])] = &[(EC2_OFFER, &[NAT_HOURS])];
 const OFFERS: &[(&str, &[&str])] = &[
     (
         "AWSLambda",
@@ -39,6 +47,8 @@ const OFFERS: &[(&str, &[&str])] = &[
     ("awskms", &["KMS-Requests"]),
     ("AmazonCloudWatch", &["DataProcessing-Bytes"]),
     ("AmazonKinesisFirehose", &["BilledBytes"]),
+    (ELB_OFFER, &[ALB_HOURS]),
+    (VPC_OFFER, &[PUBLIC_IPV4_HOURS]),
 ];
 
 fn priced_operation(code: &str, kind: &str) -> Option<&'static str> {
@@ -48,6 +58,7 @@ fn priced_operation(code: &str, kind: &str) -> Option<&'static str> {
         ("AmazonApiGateway", "ApiGatewayHttpRequest") => Some("ApiGatewayHttpApi"),
         ("AmazonCloudWatch", "DataProcessing-Bytes") => Some("PutLogEvents"),
         ("AmazonKinesisFirehose", "BilledBytes") => Some("PutRecord"),
+        (ELB_OFFER, ALB_HOURS) => Some("LoadBalancing:Application"),
         _ => None,
     }
 }
@@ -107,6 +118,7 @@ fn matches_usage(actual: &str, kind: &str) -> bool {
             matches_suffix(actual, STORED_SECRET)
                 || matches_suffix(actual, "AWSSecretsManager-Secret")
         }
+        ALB_HOURS => actual == ALB_HOURS,
         _ => matches_suffix(actual, kind),
     }
 }
@@ -123,8 +135,15 @@ fn matches_suffix(actual: &str, suffix: &str) -> bool {
             })
 }
 impl Catalog {
-    pub(crate) fn stored_secret_month(&self) -> Option<f64> {
-        self.rate(SECRETS_OFFER, STORED_SECRET).map(|rate| rate.usd)
+    pub(crate) fn resource_rate(&self, kind: ResourceKind) -> Option<f64> {
+        let (offer, usage) = match kind {
+            ResourceKind::Secret => (SECRETS_OFFER, STORED_SECRET),
+            ResourceKind::ApplicationLoadBalancer => (ELB_OFFER, ALB_HOURS),
+            ResourceKind::ZonalNatGateway => (EC2_OFFER, NAT_HOURS),
+            ResourceKind::ElasticIpv4 => (VPC_OFFER, PUBLIC_IPV4_HOURS),
+            ResourceKind::RegionalNatGateway => return None,
+        };
+        self.rate(offer, usage).map(|rate| rate.usd)
     }
 
     fn rate(&self, code: &str, kind: &str) -> Option<&Rate> {
@@ -137,7 +156,7 @@ impl Catalog {
 
     pub(crate) fn add_bundled_dimensions(&mut self) -> Result<()> {
         let bundled = Self::baseline(&self.region)?;
-        for (code, kinds) in OFFERS {
+        for (code, kinds) in OFFERS.iter().chain(BUNDLED_ONLY) {
             for kind in *kinds {
                 if self.rate(code, kind).is_none() {
                     if let Some(rate) = bundled.rate(code, kind) {
@@ -362,6 +381,51 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_rates_choose_standard_alb_and_keep_nat_regional() {
+        let mut catalog = Catalog::baseline("us-east-1").unwrap();
+        let standard = catalog.rate(ELB_OFFER, ALB_HOURS).unwrap().clone();
+        catalog.rates.splice(
+            0..0,
+            [
+                Rate {
+                    usage_type: "TS-LoadBalancerUsage".into(),
+                    usd: 0.005,
+                    ..standard.clone()
+                },
+                Rate {
+                    operation: "LoadBalancing:Network".into(),
+                    usd: 0.01,
+                    ..standard
+                },
+            ],
+        );
+        assert_eq!(
+            catalog.resource_rate(ResourceKind::ApplicationLoadBalancer),
+            Some(0.0225)
+        );
+        assert_eq!(
+            catalog.resource_rate(ResourceKind::ElasticIpv4),
+            Some(0.005)
+        );
+        let mut downloaded = Catalog::baseline("us-east-1").unwrap();
+        downloaded
+            .rates
+            .retain(|rate| rate.service_code != EC2_OFFER);
+        downloaded.add_bundled_dimensions().unwrap();
+        assert_eq!(
+            downloaded.resource_rate(ResourceKind::ZonalNatGateway),
+            Some(0.045)
+        );
+        let mut other_region = Catalog::baseline("us-east-2").unwrap();
+        other_region.add_bundled_dimensions().unwrap();
+        assert_eq!(
+            other_region.resource_rate(ResourceKind::ZonalNatGateway),
+            None
+        );
+    }
+
     #[test]
     fn regional_sqs_codes_distinguish_standard_fifo_and_fair() {
         for (kind, standard, fifo) in [

@@ -1,4 +1,15 @@
 use super::*;
+use locallycloud_state::resource_lifetimes::ResourceKind as BillingKind;
+
+impl NatGateway {
+    pub(super) fn billing_kind(&self) -> BillingKind {
+        if self.regional {
+            BillingKind::RegionalNatGateway
+        } else {
+            BillingKind::ZonalNatGateway
+        }
+    }
+}
 
 fn route_table_for_subnet<'a>(scope: &'a ScopeState, subnet: &Subnet) -> Option<&'a RouteTable> {
     scope
@@ -319,7 +330,10 @@ impl Ec2Handler {
             public_ip: ip,
             nat_gateway_id: None,
         };
-        self.persist(&key, &[Change::put("eip", &id, &address)?])?;
+        self.persist(
+            &key,
+            &[Change::put("eip", &id, &address)?.billable(BillingKind::ElasticIpv4)],
+        )?;
         scopes
             .entry(key)
             .or_default()
@@ -478,7 +492,10 @@ impl Ec2Handler {
                 "The address is associated with a NAT gateway",
             ));
         }
-        self.persist(&key, &[Change::delete("eip", id)])?;
+        self.persist(
+            &key,
+            &[Change::delete("eip", id).billable(BillingKind::ElasticIpv4)],
+        )?;
         scope.elastic_ips.remove(id);
         Ok("<return>true</return>".into())
     }
@@ -626,7 +643,8 @@ impl Ec2Handler {
             private_ip,
             regional,
         };
-        let mut changes = vec![Change::put("nat", &gateway.id, &gateway)?];
+        let mut changes =
+            vec![Change::put("nat", &gateway.id, &gateway)?.billable(gateway.billing_kind())];
         let address = allocation_id
             .as_ref()
             .and_then(|id| scope.elastic_ips.get(id))
@@ -721,13 +739,13 @@ impl Ec2Handler {
                 format!("The NAT gateway ID '{id}' does not exist"),
             )
         })?;
-        if !scope.nat_gateways.contains_key(id) {
-            return Err(Ec2Error::new(
+        let gateway = scope.nat_gateways.get(id).ok_or_else(|| {
+            Ec2Error::new(
                 "NatGatewayNotFound",
                 format!("The NAT gateway ID '{id}' does not exist"),
-            ));
-        }
-        let mut changes = vec![Change::delete("nat", id)];
+            )
+        })?;
+        let mut changes = vec![Change::delete("nat", id).billable(gateway.billing_kind())];
         let mut tables = Vec::new();
         for table in scope.route_tables.values().filter(|table| {
             table

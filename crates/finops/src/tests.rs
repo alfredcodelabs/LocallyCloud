@@ -13,7 +13,7 @@ async fn resource_time_is_independent_of_requests_and_survives_restart() {
         account: ACCOUNT,
         region: REGION,
         kind: ResourceKind::Secret,
-        arn,
+        identity: arn,
     };
     let mut conn = db.connection().unwrap();
     let tx = conn.transaction().unwrap();
@@ -46,6 +46,67 @@ pub(super) fn database() -> (tempfile::TempDir, Arc<StateDb>) {
     let tmp = tempfile::tempdir().unwrap();
     let db = StateDb::open(tmp.path().join("private/state.db")).unwrap();
     (tmp, Arc::new(db))
+}
+
+#[tokio::test]
+async fn idle_network_report_prices_active_resources_and_explains_gaps() {
+    use locallycloud_state::resource_lifetimes::{now_ms, Resource, ResourceKind};
+    let (_tmp, db) = database();
+    let ledger = open(&db);
+    let alb = "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/example/123";
+    let eip = "eipalloc-example";
+    let zonal = "nat-zonal";
+    let regional = "nat-regional";
+    let now = now_ms();
+    let mut conn = db.connection().unwrap();
+    let tx = conn.transaction().unwrap();
+    for (kind, identity) in [
+        (ResourceKind::ApplicationLoadBalancer, alb),
+        (ResourceKind::ZonalNatGateway, zonal),
+        (ResourceKind::RegionalNatGateway, regional),
+        (ResourceKind::ElasticIpv4, eip),
+    ] {
+        Resource {
+            account: ACCOUNT,
+            region: REGION,
+            kind,
+            identity,
+        }
+        .start(&tx, now - 1000)
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let idle = ledger
+        .report(ACCOUNT.into(), REGION.into(), 2, None)
+        .await
+        .unwrap();
+    let quotes = idle["resourceCosts"].as_array().unwrap();
+    let quote = |name: &str| quotes.iter().find(|line| line["kind"] == name).unwrap();
+    assert_eq!(idle["requests"], 0);
+    assert!((idle["resourceMonthlyUsd"].as_f64().unwrap() - 52.20).abs() < 1e-10);
+    assert_eq!(quote("alb")["observedUsd"], 0.0225);
+    assert_eq!(quote("zonalNat")["observedUsd"], 0.045);
+    assert!((quote("elasticIpv4")["observedUsd"].as_f64().unwrap() - 0.005 / 60.0).abs() < 1e-10);
+    assert!(quote("regionalNat")["monthlyUsd"].is_null());
+    assert_eq!(quote("regionalNat")["unpricedReason"], "missingAzCount");
+
+    let topology = json!({"nodes":[
+        {"type":"AWS::ElasticLoadBalancingV2::LoadBalancer", "physicalId":alb},
+        {"type":"AWS::EC2::NatGateway", "physicalId":zonal},
+        {"type":"AWS::EC2::EIP", "physicalId":"198.51.100.1"}
+    ]});
+    let stack = ledger
+        .report(ACCOUNT.into(), REGION.into(), 2, Some(topology))
+        .await
+        .unwrap();
+    assert!((stack["resourceMonthlyUsd"].as_f64().unwrap() - 48.60).abs() < 1e-10);
+    assert!(stack["resourceCosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(
+            |line| line["kind"] == "elasticIpv4" && line["unpricedReason"] == "missingAllocationId"
+        ));
 }
 fn open(db: &Arc<StateDb>) -> Arc<Ledger> {
     Ledger::new(Store::open(db.clone(), StateCipher::with_key(&[1; 32])).unwrap())

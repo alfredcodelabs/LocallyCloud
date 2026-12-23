@@ -1,5 +1,5 @@
 use super::*;
-use locallycloud_state::resource_lifetimes;
+use locallycloud_state::resource_lifetimes::{self, ResourceKind};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +10,18 @@ const SPIKE_FACTOR: f64 = 2.0;
 const MIN_BASELINE_DAYS: usize = 3;
 const MAX_GROUPS: usize = 2000;
 const FORECAST_MONTH: time::Duration = time::Duration::days(30);
+const RESOURCE_RATES: &[(ResourceKind, &str, &str)] = &[
+    (ResourceKind::Secret, "secretsmanager", "secret"),
+    (
+        ResourceKind::ApplicationLoadBalancer,
+        "elasticloadbalancing",
+        "alb",
+    ),
+    (ResourceKind::ZonalNatGateway, "ec2", "zonalNat"),
+    (ResourceKind::RegionalNatGateway, "ec2", "regionalNat"),
+    (ResourceKind::ElasticIpv4, "ec2", "elasticIpv4"),
+];
+const IPV4_MINIMUM_SECONDS: i64 = 60;
 
 #[derive(Default)]
 struct StackResources {
@@ -18,6 +30,7 @@ struct StackResources {
     counts: BTreeMap<String, usize>,
     missing: BTreeMap<String, usize>,
     logged_workflows: usize,
+    eips_without_allocation_id: usize,
 }
 
 // Internal consumers use AWS queue URLs, whereas CloudFormation returns the local endpoint.
@@ -79,6 +92,8 @@ fn stack_resources(topology: &Value, account: &str, region: &str) -> Result<Stac
             Some("AWS::CloudWatch::Alarm") => "monitoring",
             Some("AWS::KMS::Key") => "kms",
             Some("AWS::SecretsManager::Secret") => "secretsmanager",
+            Some("AWS::ElasticLoadBalancingV2::LoadBalancer") => "elasticloadbalancing",
+            Some("AWS::EC2::NatGateway" | "AWS::EC2::EIP") => "ec2",
             Some("AWS::KinesisFirehose::DeliveryStream") => "firehose",
             Some("AWS::Lambda::EventSourceMapping") => "eventSources",
             Some("AWS::Pipes::Pipe") => "pipes",
@@ -86,6 +101,11 @@ fn stack_resources(topology: &Value, account: &str, region: &str) -> Result<Stac
         };
         if let Some(id) = node["physicalId"].as_str().filter(|id| !id.is_empty()) {
             *ids.counts.entry(service.into()).or_default() += 1;
+            if node["type"] == "AWS::EC2::EIP" && !id.starts_with("eipalloc-") {
+                // CloudFormation reports the public address, which can be reused by another allocation.
+                ids.eips_without_allocation_id += 1;
+                continue;
+            }
             if service == "states"
                 && node["facts"].as_array().is_some_and(|facts| {
                     facts
@@ -122,6 +142,23 @@ fn stack_resources(topology: &Value, account: &str, region: &str) -> Result<Stac
     Ok(ids)
 }
 
+fn billed_units(kind: ResourceKind, elapsed_ms: i64) -> f64 {
+    if elapsed_ms <= 0 {
+        return 0.0;
+    }
+    let hours = elapsed_ms as f64 / time::Duration::HOUR.whole_milliseconds() as f64;
+    match kind {
+        ResourceKind::Secret => elapsed_ms as f64 / FORECAST_MONTH.whole_milliseconds() as f64,
+        ResourceKind::ApplicationLoadBalancer | ResourceKind::ZonalNatGateway => hours.ceil(),
+        ResourceKind::ElasticIpv4 => {
+            let seconds = elapsed_ms as f64 / time::Duration::SECOND.whole_milliseconds() as f64;
+            seconds.ceil().max(IPV4_MINIMUM_SECONDS as f64)
+                / time::Duration::HOUR.whole_seconds() as f64
+        }
+        ResourceKind::RegionalNatGateway => 0.0,
+    }
+}
+
 fn resource_costs(
     store: &Store,
     catalog: &catalog::Catalog,
@@ -132,38 +169,83 @@ fn resource_costs(
     now_ms: i64,
 ) -> Result<Vec<Value>> {
     let stack_ids = filter.map(|resources| {
-        resources
-            .destinations
-            .iter()
-            .filter(|(service, _)| service == "secretsmanager")
-            .map(|(_, arn)| resource_lifetimes::id(arn))
-            .collect::<BTreeSet<_>>()
+        let mut by_service = BTreeMap::<&str, BTreeSet<_>>::new();
+        for (service, identity) in &resources.destinations {
+            by_service
+                .entry(service)
+                .or_default()
+                .insert(resource_lifetimes::id(identity));
+        }
+        by_service
     });
     let start_ms = store::epoch_ms(start);
-    let mut active = 0;
-    let mut elapsed = 0_i128;
-    let mut observed = false;
-    for row in store.secret_lifetimes(account, region, start)? {
-        if stack_ids.as_ref().is_some_and(|ids| !ids.contains(&row.id)) {
+    let mut costs = Vec::new();
+    for &(kind, service, label) in RESOURCE_RATES {
+        if stack_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.contains_key(service))
+        {
             continue;
         }
-        let covered = row.ended_ms.unwrap_or(now_ms).min(now_ms) - row.started_ms.max(start_ms);
-        elapsed += i128::from(covered.max(0));
-        active += u64::from(row.ended_ms.is_none());
-        observed = true;
+        let mut active = 0;
+        let mut units = 0.0;
+        let mut observed = false;
+        for row in store.resource_lifetimes(account, region, kind, start)? {
+            if stack_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.get(service).is_some_and(|ids| ids.contains(&row.id)))
+            {
+                continue;
+            }
+            let end = row.ended_ms.unwrap_or(now_ms).min(now_ms);
+            let elapsed = if end >= row.started_ms {
+                // A provisioned resource can start and end within one clock tick.
+                end.saturating_sub(row.started_ms).max(1)
+            } else {
+                0
+            };
+            let before_window = start_ms.saturating_sub(row.started_ms);
+            // Billing increments are assigned to the interval in which they began.
+            units += (billed_units(kind, elapsed) - billed_units(kind, before_window)).max(0.0);
+            active += u64::from(row.ended_ms.is_none());
+            observed = true;
+        }
+        if observed {
+            let rate = catalog.resource_rate(kind);
+            let monthly_units = billed_units(kind, FORECAST_MONTH.whole_milliseconds() as i64);
+            let reason = match (kind, rate.is_none()) {
+                (ResourceKind::RegionalNatGateway, _) => Some("missingAzCount"),
+                (_, true) => Some("missingRate"),
+                (_, false) => None,
+            };
+            let mut line = json!({
+                "service": service, "kind": label, "active": active,
+                "observedUnits": (!matches!(kind, ResourceKind::RegionalNatGateway)).then_some(units),
+                "unit": match kind {
+                    ResourceKind::Secret => "secret-month",
+                    ResourceKind::RegionalNatGateway => "zone-hour",
+                    ResourceKind::ApplicationLoadBalancer
+                    | ResourceKind::ZonalNatGateway
+                    | ResourceKind::ElasticIpv4 => "hour",
+                },
+                "observedUsd": rate.map(|r| r * units),
+                "monthlyUsd": rate.map(|r| r * monthly_units * active as f64),
+                "unpricedReason": reason,
+            });
+            if matches!(kind, ResourceKind::Secret) {
+                line["observedResourceMonths"] = json!(units);
+            }
+            costs.push(line);
+        }
     }
-    if !observed {
-        return Ok(Vec::new());
+    if let Some(stack) = filter.filter(|stack| stack.eips_without_allocation_id != 0) {
+        costs.push(json!({
+            "service": "ec2", "kind": "elasticIpv4",
+            "unattributed": stack.eips_without_allocation_id,
+            "unpricedReason": "missingAllocationId",
+        }));
     }
-    let rate = catalog.stored_secret_month();
-    let months = elapsed as f64 / FORECAST_MONTH.whole_milliseconds() as f64;
-    Ok(vec![json!({
-        "service": "secretsmanager",
-        "active": active,
-        "observedResourceMonths": months,
-        "observedUsd": rate.map(|r| r * months),
-        "monthlyUsd": rate.map(|r| r * active as f64),
-    })])
+    Ok(costs)
 }
 
 pub fn sum_known(amounts: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
