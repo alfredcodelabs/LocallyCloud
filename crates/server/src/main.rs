@@ -250,6 +250,28 @@ impl locallycloud_elbv2::AlbNetworkPreflight for Ec2AlbNetworkPreflight {
         )
     }
 
+    fn reserve_public(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        group_ids: &[String],
+    ) -> Result<locallycloud_elbv2::AlbNetworkLease, locallycloud_elbv2::AlbNetworkError> {
+        let lease = self
+            .ec2
+            .public_alb_network_lease(account, region, subnet_ids, group_ids)
+            .map_err(|error| match error {
+                locallycloud_ec2::AlbNetworkError::Unavailable => {
+                    locallycloud_elbv2::AlbNetworkError::Unavailable
+                }
+                locallycloud_ec2::AlbNetworkError::InternetGatewayMissing(vpc_id) => {
+                    locallycloud_elbv2::AlbNetworkError::InternetGatewayMissing(vpc_id)
+                }
+            })?;
+        self.retain_network(account, region, lease)
+            .ok_or(locallycloud_elbv2::AlbNetworkError::Unavailable)
+    }
+
     fn restore(
         &self,
         account: &str,

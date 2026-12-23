@@ -499,6 +499,12 @@ pub struct LambdaNetworkLease {
     _group_guards: Vec<Arc<()>>,
 }
 
+#[derive(Debug)]
+pub enum AlbNetworkError {
+    Unavailable,
+    InternetGatewayMissing(String),
+}
+
 /// Atomic reference to an ALB network selection. Dropping all clones releases its dependencies.
 #[derive(Clone)]
 pub struct AlbNetworkLease {
@@ -1008,6 +1014,26 @@ impl Ec2Handler {
             subnet_ids,
             security_group_ids,
             NetworkAdmission::NewResource,
+            false,
+        )
+        .ok()
+    }
+
+    /// Create an internet-facing ALB lease only when its VPC has an attached gateway.
+    pub fn public_alb_network_lease(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        security_group_ids: &[String],
+    ) -> Result<AlbNetworkLease, AlbNetworkError> {
+        self.alb_network_lease_impl(
+            account,
+            region,
+            subnet_ids,
+            security_group_ids,
+            NetworkAdmission::NewResource,
+            true,
         )
     }
 
@@ -1025,7 +1051,9 @@ impl Ec2Handler {
             subnet_ids,
             security_group_ids,
             NetworkAdmission::ExistingResource,
+            false,
         )
+        .ok()
     }
 
     fn alb_network_lease_impl(
@@ -1035,46 +1063,63 @@ impl Ec2Handler {
         subnet_ids: &[String],
         security_group_ids: &[String],
         admission: NetworkAdmission,
-    ) -> Option<AlbNetworkLease> {
+        requires_gateway: bool,
+    ) -> Result<AlbNetworkLease, AlbNetworkError> {
+        use AlbNetworkError::Unavailable;
         if subnet_ids.len() < 2 || security_group_ids.is_empty() {
-            return None;
+            return Err(Unavailable);
         }
-        let mut state = self.scopes.lock().ok()?;
-        let key =
-            self.subnet_network_key(&state, account, region, subnet_ids.first()?, admission)?;
-        let scope = state.get_mut(&key)?;
+        let mut state = self.scopes.lock().map_err(|_| Unavailable)?;
+        let key = self
+            .subnet_network_key(
+                &state,
+                account,
+                region,
+                subnet_ids.first().ok_or(Unavailable)?,
+                admission,
+            )
+            .ok_or(Unavailable)?;
+        let scope = state.get_mut(&key).ok_or(Unavailable)?;
         let mut vpc_id: Option<&str> = None;
         let mut zones = std::collections::HashSet::new();
         let mut subnets = Vec::with_capacity(subnet_ids.len());
         let mut subnet_guards = Vec::with_capacity(subnet_ids.len());
         for id in subnet_ids {
-            let subnet = scope.subnets.get(id)?;
+            let subnet = scope.subnets.get(id).ok_or(Unavailable)?;
             if admission == NetworkAdmission::NewResource
                 && !self.subnet_shared(&key.0, account, region, id)
             {
-                return None;
+                return Err(Unavailable);
             }
             if vpc_id.is_some_and(|vpc| vpc != subnet.vpc_id) || !zones.insert(subnet.zone.as_str())
             {
-                return None;
+                return Err(Unavailable);
             }
             vpc_id = Some(&subnet.vpc_id);
             subnets.push((subnet.id.clone(), subnet.zone.clone()));
             subnet_guards.push(subnet.guard.clone());
         }
-        let vpc_id = vpc_id?;
-        let vpc = scope.vpcs.get(vpc_id)?.clone();
+        let vpc_id = vpc_id.ok_or(Unavailable)?;
+        let vpc = scope.vpcs.get(vpc_id).ok_or(Unavailable)?.clone();
         let mut seen_groups = std::collections::HashSet::new();
         let mut group_guards = Vec::with_capacity(security_group_ids.len());
         for id in security_group_ids {
             if !seen_groups.insert(id.as_str()) {
-                return None;
+                return Err(Unavailable);
             }
-            let group = scope.security_groups.get(id)?;
+            let group = scope.security_groups.get(id).ok_or(Unavailable)?;
             if group.vpc_id != vpc_id || group.owner != account {
-                return None;
+                return Err(Unavailable);
             }
             group_guards.push(group.guard.clone());
+        }
+        if requires_gateway
+            && !scope
+                .internet_gateways
+                .values()
+                .any(|gateway| gateway.vpc_id.as_deref() == Some(vpc_id))
+        {
+            return Err(AlbNetworkError::InternetGatewayMissing(vpc_id.to_owned()));
         }
         let vpc_id = vpc_id.to_owned();
         // Plan every address before mutation so a full subnet cannot leave partial ENIs.
@@ -1085,8 +1130,9 @@ impl Ec2Handler {
                 let ip = first_available_private_ip(subnet.cidr, scope.occupied_private_ips(id))?;
                 Some((subnet.clone(), ip))
             })
-            .collect::<Option<Vec<_>>>()?;
-        let mut index = self.resource_index.lock().ok()?;
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Unavailable)?;
+        let mut index = self.resource_index.lock().map_err(|_| Unavailable)?;
         let mut source_networks = Vec::with_capacity(planned.len());
         for (subnet, private_ip) in planned {
             let eni_id = resource_id("eni");
@@ -1119,7 +1165,7 @@ impl Ec2Handler {
                 resource_index: self.resource_index.clone(),
             }));
         }
-        Some(AlbNetworkLease {
+        Ok(AlbNetworkLease {
             network_owner_account_id: key.0,
             vpc_id: vpc_id.to_owned(),
             subnets,
@@ -5403,13 +5449,29 @@ mod tests {
                 std::slice::from_ref(&sg)
             )
             .is_none());
+        let subnets = [a.clone(), b.clone()];
+        let groups = std::slice::from_ref(&sg);
+        let (status, gateway_body) =
+            call(&h, "111", "us-east-1", "Action=CreateInternetGateway").await;
+        assert_eq!(status, 200);
+        let gateway = id(&gateway_body, "internetGatewayId");
+        assert!(matches!(
+            h.public_alb_network_lease("111", "us-east-1", &subnets, groups),
+            Err(AlbNetworkError::InternetGatewayMissing(vpc_id)) if vpc_id == vpc
+        ));
+        let (_, interfaces) =
+            call(&h, "111", "us-east-1", "Action=DescribeNetworkInterfaces").await;
+        assert!(!interfaces.contains("Managed ALB source network interface"));
+        let (status, body) = call(
+            &h,
+            "111",
+            "us-east-1",
+            &format!("Action=AttachInternetGateway&InternetGatewayId={gateway}&VpcId={vpc}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
         let lease = h
-            .alb_network_lease(
-                "111",
-                "us-east-1",
-                &[a.clone(), b.clone()],
-                std::slice::from_ref(&sg),
-            )
+            .public_alb_network_lease("111", "us-east-1", &subnets, groups)
             .unwrap();
         assert_eq!(lease.vpc_id, vpc);
         assert_eq!(
@@ -5495,6 +5557,22 @@ mod tests {
             .0,
             200
         );
+        let (status, body) = call(
+            &h,
+            "111",
+            "us-east-1",
+            &format!("Action=DetachInternetGateway&InternetGatewayId={gateway}&VpcId={vpc}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call(
+            &h,
+            "111",
+            "us-east-1",
+            &format!("Action=DeleteInternetGateway&InternetGatewayId={gateway}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
         assert_eq!(
             call(
                 &h,

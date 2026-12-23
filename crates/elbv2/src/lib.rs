@@ -115,6 +115,11 @@ pub struct AlbTargetConnection<'a> {
     pub target_port: u16,
 }
 
+pub enum AlbNetworkError {
+    Unavailable,
+    InternetGatewayMissing(String),
+}
+
 #[async_trait]
 pub trait AlbNetworkPreflight: Send + Sync {
     fn allows_target_connection(&self, _connection: &AlbTargetConnection<'_>) -> bool {
@@ -137,6 +142,14 @@ pub trait AlbNetworkPreflight: Send + Sync {
         subnet_ids: &[String],
         group_ids: &[String],
     ) -> Option<AlbNetworkLease>;
+    fn reserve_public(
+        &self,
+        account: &str,
+        region: &str,
+        subnet_ids: &[String],
+        group_ids: &[String],
+    ) -> Result<AlbNetworkLease, AlbNetworkError>;
+
     /// Rebuild only dependencies of an authenticated persisted load balancer.
     fn restore(
         &self,
@@ -1081,9 +1094,26 @@ impl Elbv2Handler {
             .alb_endpoint
             .as_ref()
             .ok_or_else(|| Error::invalid("ALB endpoint integration is unavailable"))?;
-        let network = network_provider
-            .reserve(&req.account_id, &req.region, &subnets, &security_groups)
-            .ok_or_else(|| Error::invalid("ALB subnet or security group is unavailable"))?;
+        let network = match scheme {
+            AlbScheme::InternetFacing => network_provider.reserve_public(
+                &req.account_id,
+                &req.region,
+                &subnets,
+                &security_groups,
+            ),
+            AlbScheme::Internal => network_provider
+                .reserve(&req.account_id, &req.region, &subnets, &security_groups)
+                .ok_or(AlbNetworkError::Unavailable),
+        }
+        .map_err(|error| match error {
+            AlbNetworkError::Unavailable => {
+                Error::invalid("ALB subnet or security group is unavailable")
+            }
+            AlbNetworkError::InternetGatewayMissing(vpc_id) => Error::new(
+                "InvalidSubnet",
+                format!("VPC {vpc_id} has no internet gateway"),
+            ),
+        })?;
         if network.network_id.is_empty()
             || network.vpc_id.is_empty()
             || network.subnets.len() != subnets.len()
@@ -2104,7 +2134,7 @@ impl From<Refusal> for Error {
     }
 }
 impl Error {
-    fn new(code: &'static str, message: &'static str) -> Self {
+    fn new(code: &'static str, message: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -3026,7 +3056,7 @@ mod tests {
         assert!(!described.contains("<member>"));
     }
 
-    struct TestAlbNetwork;
+    struct TestAlbNetwork(bool);
     #[async_trait]
     impl AlbNetworkPreflight for TestAlbNetwork {
         fn allows_target_connection(&self, _: &AlbTargetConnection<'_>) -> bool {
@@ -3065,6 +3095,23 @@ mod tests {
                 guard: Arc::new(()),
             })
         }
+        fn reserve_public(
+            &self,
+            account: &str,
+            region: &str,
+            subnets: &[String],
+            groups: &[String],
+        ) -> Result<AlbNetworkLease, AlbNetworkError> {
+            let lease = self
+                .reserve(account, region, subnets, groups)
+                .ok_or(AlbNetworkError::Unavailable)?;
+            if self.0 {
+                Ok(lease)
+            } else {
+                Err(AlbNetworkError::InternetGatewayMissing(lease.vpc_id))
+            }
+        }
+
         fn allows_ingress(
             &self,
             account: &str,
@@ -3104,7 +3151,7 @@ mod tests {
         let handler = Elbv2Handler::with_alb_integrations(
             Arc::new(TestVpc::default()),
             Arc::new(TestResolver(backend_addr)),
-            Arc::new(TestAlbNetwork),
+            Arc::new(TestAlbNetwork(true)),
             allocator,
         );
         let free = std::net::TcpListener::bind("127.1.1.1:0").unwrap();
@@ -3455,7 +3502,7 @@ mod tests {
             listener,
             ListenerContext {
                 groups: handler.groups.clone(),
-                network: Arc::new(TestAlbNetwork),
+                network: Arc::new(TestAlbNetwork(true)),
                 resolver: resolver.clone(),
                 account: scope.0.clone(),
                 region: scope.1.clone(),
@@ -3584,7 +3631,7 @@ mod tests {
             db,
             key,
             Arc::new(TestResolver("127.0.0.1:9".parse().unwrap())),
-            Arc::new(TestAlbNetwork),
+            Arc::new(TestAlbNetwork(true)),
         )
         .await
     }
@@ -3627,8 +3674,19 @@ mod tests {
             subnets: &[String],
             groups: &[String],
         ) -> Option<AlbNetworkLease> {
-            TestAlbNetwork.reserve(account, region, subnets, groups)
+            TestAlbNetwork(true).reserve(account, region, subnets, groups)
         }
+        fn reserve_public(
+            &self,
+            account: &str,
+            region: &str,
+            subnets: &[String],
+            groups: &[String],
+        ) -> Result<AlbNetworkLease, AlbNetworkError> {
+            self.reserve(account, region, subnets, groups)
+                .ok_or(AlbNetworkError::Unavailable)
+        }
+
         fn allows_ingress(
             &self,
             account: &str,
@@ -3637,7 +3695,7 @@ mod tests {
             source: Ipv4Addr,
             port: u16,
         ) -> bool {
-            TestAlbNetwork.allows_ingress(account, region, groups, source, port)
+            TestAlbNetwork(true).allows_ingress(account, region, groups, source, port)
         }
         fn allows_target_connection(&self, _: &AlbTargetConnection<'_>) -> bool {
             self.0.load(Ordering::SeqCst)
@@ -3737,7 +3795,7 @@ mod tests {
             db.clone(),
             19,
             resolver.clone(),
-            Arc::new(TestAlbNetwork),
+            Arc::new(TestAlbNetwork(true)),
         )
         .await
         .unwrap();
@@ -3801,10 +3859,14 @@ mod tests {
         })
         .await
         .unwrap();
-        let handler =
-            persistent_handler_with_network(db.clone(), 19, resolver, Arc::new(TestAlbNetwork))
-                .await
-                .unwrap();
+        let handler = persistent_handler_with_network(
+            db.clone(),
+            19,
+            resolver,
+            Arc::new(TestAlbNetwork(true)),
+        )
+        .await
+        .unwrap();
         let body = success(
             &handler,
             "DescribeRules",
@@ -4221,7 +4283,33 @@ mod tests {
             persistent_handler(db.clone(), 8).await.is_err(),
             "wrong key must fail startup"
         );
-        let restored = persistent_handler(db.clone(), 7).await.unwrap();
+        // A previously persisted public ALB can restore even if its IGW is now detached.
+        // https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-application-load-balancer.html
+        let restored = persistent_handler_with_network(
+            db.clone(),
+            7,
+            Arc::new(TestResolver("127.0.0.1:9".parse().unwrap())),
+            Arc::new(TestAlbNetwork(false)),
+        )
+        .await
+        .unwrap();
+        let (code, retried) = run(&restored, create_lb, "111111111111", "us-east-1").await;
+        assert_eq!(code, 200, "{retried}");
+        assert!(retried.contains(&format!("<LoadBalancerArn>{lb_arn}</LoadBalancerArn>")));
+        let new_public_alb = create_lb.replace("Name=my-alb", "Name=new-alb");
+        let (code, missing_gateway) =
+            run(&restored, &new_public_alb, "111111111111", "us-east-1").await;
+        assert_eq!(code, 400);
+        assert!(missing_gateway.contains("<Code>InvalidSubnet</Code>"));
+        assert!(missing_gateway.contains("VPC vpc-12345678 has no internet gateway"));
+        let internal_alb = format!("{new_public_alb}&Scheme=internal");
+        let (code, internal) = run(&restored, &internal_alb, "111111111111", "us-east-1").await;
+        assert_eq!(code, 200, "{internal}");
+        let internal_arn = internal
+            .split_once("<LoadBalancerArn>")
+            .and_then(|(_, rest)| rest.split_once("</LoadBalancerArn>"))
+            .map(|(arn, _)| arn)
+            .unwrap();
         let describe_alb = format!(
             "Action=DescribeLoadBalancers&Version={VERSION}&LoadBalancerArns.member.1={lb_arn}"
         );
@@ -4262,6 +4350,14 @@ mod tests {
             .contains("Target.NotRegistered"));
         assert_eq!(
             run(&restored, &delete_lb, "111111111111", "us-east-1")
+                .await
+                .0,
+            200
+        );
+        let delete_internal =
+            format!("Action=DeleteLoadBalancer&Version={VERSION}&LoadBalancerArn={internal_arn}");
+        assert_eq!(
+            run(&restored, &delete_internal, "111111111111", "us-east-1")
                 .await
                 .0,
             200
@@ -4399,7 +4495,7 @@ mod tests {
             &registry,
             vpc.clone(),
             Arc::new(TestResolver("127.0.0.1:9".parse().unwrap())),
-            Arc::new(TestAlbNetwork),
+            Arc::new(TestAlbNetwork(true)),
             allocator.clone(),
         );
         operator_policy(

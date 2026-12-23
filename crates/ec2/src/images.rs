@@ -17,6 +17,18 @@ const PUBLIC: &str = "false";
 const OWNER_ALIASES: &[&str] = &["self", "amazon", "aws-backup-vault", "aws-marketplace"];
 const INCLUDE_DEPRECATED: &str = "IncludeDeprecated";
 const INCLUDE_DISABLED: &str = "IncludeDisabled";
+// The local OCI image has no virtual block devices or public SSM alias.
+const ABSENT_IMAGE_FILTERS: &[&str] = &[
+    "block-device-mapping.delete-on-termination",
+    "block-device-mapping.device-name",
+    "block-device-mapping.encrypted",
+    "block-device-mapping.snapshot-id",
+    "block-device-mapping.volume-size",
+    "block-device-mapping.volume-type",
+    "public-ssm-parameter-name",
+    "root-device-name",
+    "root-device-type",
+];
 
 pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String, Ec2Error> {
     let attrs = [
@@ -28,7 +40,11 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
         ("is-public", PUBLIC),
         ("owner-id", request.account_id.as_str()),
     ];
-    let filters = attrs.map(|(key, _)| key);
+    let filters = attrs
+        .iter()
+        .map(|(key, _)| *key)
+        .chain(ABSENT_IMAGE_FILTERS.iter().copied())
+        .collect::<Vec<_>>();
     input.validate_describe(
         &["ImageId", "Owner"],
         &filters,
@@ -184,6 +200,22 @@ mod tests {
             .await;
             assert_eq!(status, 200, "{body}");
             assert!(body.contains("<imagesSet/>"), "{body}");
+        }
+    }
+
+    // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html
+    #[tokio::test]
+    async fn device_and_public_alias_filters_exclude_local_oci_image() {
+        let handler = Ec2Handler::default();
+        for filter in ABSENT_IMAGE_FILTERS {
+            let query = format!(
+                "Action=DescribeImages&ImageId.1={LOCAL_IMAGE_HTTP_ID}&Owner.1=self&\
+                 Filter.1.Name=name&Filter.1.Value.1={LOCAL_IMAGE_HTTP_ID}&\
+                 Filter.2.Name={filter}&Filter.2.Value.1=unmatched&Filter.2.Value.2=%2A"
+            );
+            let (status, body) = call(&handler, ACCOUNT, REGION, &query).await;
+            assert_eq!(status, 200, "{filter}: {body}");
+            assert!(body.contains("<imagesSet/>"), "{filter}: {body}");
         }
     }
 

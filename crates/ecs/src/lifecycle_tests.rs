@@ -1,13 +1,14 @@
 use super::*;
 use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
 use locallycloud_core::registry::{ServiceMetadata, ServiceName, ServiceRegistry};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[derive(Default)]
 struct Runtime {
     live: Mutex<std::collections::BTreeSet<String>>,
     launches: Mutex<Vec<TaskLaunch>>,
+    peak_live: AtomicUsize,
     roles_enabled: bool,
     logs_enabled: bool,
     fail_start: AtomicBool,
@@ -35,6 +36,7 @@ impl TaskRuntime for Runtime {
     async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String> {
         let mut live = self.live.lock().unwrap();
         live.insert(task.task_id.clone());
+        self.peak_live.fetch_max(live.len(), Ordering::SeqCst);
         self.launches.lock().unwrap().push(task.clone());
         if self.fail_start.load(Ordering::SeqCst) {
             return Err("injected task startup failure".into());
@@ -519,6 +521,82 @@ async fn terraform_create_service_defaults_replay_across_restore_and_read_back()
     assert_eq!(service["deploymentConfiguration"]["maximumPercent"], 200);
     assert_eq!(service["desiredCount"], 0);
     assert!(runtime.launches.lock().unwrap().is_empty());
+}
+
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DeploymentConfiguration.html
+#[tokio::test]
+async fn fargate_rolling_deployment_respects_a_no_surge_budget() {
+    let (handler, runtime, _, _directory, _) = persistent_fixture().await;
+    let mut create = input();
+    create["clientToken"] = "rolling-service".into();
+    create["deploymentConfiguration"] = json!({"maximumPercent":100});
+    let request = |operation, input| wire_request(operation, input);
+    let created = handler
+        .process_async(&request("CreateService", create.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        created["service"]["deploymentConfiguration"],
+        json!({"minimumHealthyPercent":100,"maximumPercent":100})
+    );
+    let key = (scope(), "web".to_owned(), "web".to_owned());
+    let original = handler.state.lock().unwrap().services[&key].tasks[0].clone();
+    let rolling = handler
+        .process_async(&request(
+            "UpdateService",
+            json!({"cluster":"web","service":"web","forceNewDeployment":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        rolling["service"]["deployments"][0]["rolloutState"],
+        "IN_PROGRESS"
+    );
+    assert!(rolling["service"]["events"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("neither launching nor stopping"));
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1);
+    assert!(runtime.running(original.rsplit('/').next().unwrap()).await);
+
+    let updated = handler.process_async(&request("UpdateService", json!({"cluster":"web","service":"web","deploymentConfiguration":{"minimumHealthyPercent":0},"healthCheckGracePeriodSeconds":600}))).await.unwrap();
+    assert_eq!(
+        updated["service"]["deployments"][0]["id"],
+        rolling["service"]["deployments"][0]["id"]
+    );
+    assert_eq!(
+        updated["service"]["deploymentConfiguration"],
+        json!({"minimumHealthyPercent":0,"maximumPercent":100})
+    );
+    assert_eq!(updated["service"]["healthCheckGracePeriodSeconds"], 600);
+    assert!(!runtime.running(original.rsplit('/').next().unwrap()).await);
+    assert_eq!(runtime.launches.lock().unwrap().len(), 2);
+    assert_eq!(runtime.peak_live.load(Ordering::SeqCst), 1);
+    assert_eq!(handler.state.lock().unwrap().services[&key].tasks.len(), 1);
+    let stored = handler.persistence.as_ref().unwrap().restore().unwrap();
+    assert_eq!(
+        stored.services[&key].rolling_deployment,
+        RollingDeployment {
+            minimum_healthy_percent: 0,
+            maximum_percent: 100
+        }
+    );
+    assert_eq!(stored.services[&key].health_grace_seconds, 600);
+    let replay = handler
+        .process_async(&request("CreateService", create.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay["service"]["serviceArn"],
+        created["service"]["serviceArn"]
+    );
+    create["deploymentConfiguration"]["maximumPercent"] = 200.into();
+    assert!(matches!(
+        handler
+            .process_async(&request("CreateService", create))
+            .await,
+        Err(EcsError::InvalidParameter(_))
+    ));
 }
 
 // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DeleteService.html

@@ -28,6 +28,9 @@ const MAX_BODY: usize = 1024 * 1024;
 const MAX_CREATE_SERVICE_TOKEN_BYTES: usize = 36;
 const DEFAULT_MINIMUM_HEALTHY_PERCENT: u32 = 100;
 const DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT: u32 = 200;
+const MIN_DEPLOYMENT_MAXIMUM_PERCENT: u32 = 100;
+const MAX_DEPLOYMENT_PERCENT: u32 = 200;
+const MAX_HEALTH_CHECK_GRACE_SECONDS: u32 = i32::MAX as u32;
 #[path = "authorization.rs"]
 mod authorization;
 #[path = "container_instances.rs"]
@@ -362,6 +365,8 @@ struct ServiceRecord {
     deletion: Option<ServiceDeletion>,
     load_balancers: Vec<LoadBalancer>,
     health_grace_seconds: u32,
+    #[serde(default)]
+    rolling_deployment: RollingDeployment,
     #[serde(default)]
     capacity_provider_strategy: Vec<CapacityProviderStrategyItem>,
     #[serde(default)]
@@ -1817,6 +1822,11 @@ impl EcsHandler {
             Some(EC2) => ServiceLaunchType::Ec2,
             _ => ServiceLaunchType::Fargate,
         };
+        let rolling_deployment = input
+            .deployment_configuration
+            .map(|configuration| configuration.resolve(RollingDeployment::default(), launch_type))
+            .transpose()?
+            .unwrap_or_default();
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
         let network = input
             .network_configuration
@@ -1963,21 +1973,16 @@ impl EcsHandler {
                 ));
             }
         }
-        let health_grace_seconds = input.health_check_grace_period_seconds.unwrap_or(0);
-        if health_grace_seconds > 300 {
-            return Err(EcsError::Client(
-                "Local health grace is limited to 300 seconds".into(),
-            ));
-        }
+        let health_grace_seconds =
+            health_check_grace(input.health_check_grace_period_seconds.unwrap_or_default())?;
         let load_balancers = input.load_balancers.unwrap_or_default();
         if load_balancers.len() > 1 {
             return Err(EcsError::Client(
                 "Only one target group is supported".into(),
             ));
         }
-        let create_token = input.client_token.map(|value| ServiceCreateToken {
-            value,
-            parameters: json!({
+        let create_token = input.client_token.map(|value| {
+            let mut parameters = json!({
                 "serviceName": input.service_name,
                 "taskDefinition": pinned_definition,
                 "launchType": launch_type,
@@ -1986,7 +1991,11 @@ impl EcsHandler {
                 "loadBalancers": load_balancers,
                 "healthCheckGracePeriodSeconds": health_grace_seconds,
                 "capacityProviderStrategy": strategy,
-            }),
+            });
+            if rolling_deployment != RollingDeployment::default() {
+                parameters["deploymentConfiguration"] = json!(rolling_deployment);
+            }
+            ServiceCreateToken { value, parameters }
         });
         if let Some(token) = &create_token {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
@@ -2097,6 +2106,7 @@ impl EcsHandler {
             .into(),
             load_balancers,
             health_grace_seconds,
+            rolling_deployment,
             capacity_provider_strategy: strategy,
             deployment_id: (launch_type == ServiceLaunchType::Ec2)
                 .then(|| format!("ecs-svc/{}", Uuid::new_v4())),
@@ -2233,10 +2243,12 @@ impl EcsHandler {
         let key = (scope.clone(), cluster, name);
         if input.desired_count.is_none()
             && input.capacity_provider_strategy.is_none()
+            && input.deployment_configuration.is_none()
+            && input.health_check_grace_period_seconds.is_none()
             && !input.force_new_deployment
         {
             return Err(EcsError::Client(
-                "desiredCount, capacityProviderStrategy, or forceNewDeployment is required".into(),
+                "A supported service update is required".into(),
             ));
         }
         if input
@@ -2257,6 +2269,13 @@ impl EcsHandler {
             .ok_or_else(|| EcsError::Client("Service was not found".into()))?;
         if service.status != "ACTIVE" {
             return Err(EcsError::Client("Service is draining".into()));
+        }
+        if let Some(configuration) = input.deployment_configuration {
+            service.rolling_deployment =
+                configuration.resolve(service.rolling_deployment, service.launch_type)?;
+        }
+        if let Some(grace) = input.health_check_grace_period_seconds {
+            service.health_grace_seconds = health_check_grace(grace)?;
         }
         if let Some(strategy) = input.capacity_provider_strategy {
             if service.launch_type == ServiceLaunchType::Ec2 {
@@ -2656,6 +2675,63 @@ impl EcsHandler {
                 return Ok(());
             }
         }
+        let (minimum_healthy, maximum_tasks) = service.rolling_deployment.bounds(service.desired);
+        if let Some(arn) = retiring
+            .first()
+            .filter(|_| service.desired > 0 && active.len() == maximum_tasks)
+            .cloned()
+        {
+            if active.len() <= minimum_healthy {
+                self.state
+                    .lock()
+                    .map_err(|_| EcsError::Internal)?
+                    .services
+                    .get_mut(key)
+                    .ok_or(EcsError::Internal)?
+                    .last_error = Some(
+                    "Deployment configuration permits neither launching nor stopping a task".into(),
+                );
+                return Ok(());
+            }
+            if minimum_healthy > 0 {
+                let survivors = {
+                    let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+                    active
+                        .iter()
+                        .filter(|task| {
+                            **task != arn
+                                && state
+                                    .tasks
+                                    .get(&(scope.clone(), (*task).clone()))
+                                    .is_some_and(|record| record.status == "RUNNING")
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                if survivors.len() < minimum_healthy
+                    || !self
+                        .replacements_ready(scope, &service.load_balancers, &survivors, &[])
+                        .await?
+                {
+                    return Ok(());
+                }
+            }
+            let stopped = self
+                .stop_task(
+                    StopTask {
+                        cluster: Some(cluster.clone()),
+                        task: arn.clone(),
+                        _reason: None,
+                    },
+                    scope,
+                )
+                .await?;
+            if stopped["task"]["lastStatus"] != "STOPPED" {
+                return Ok(());
+            }
+            active.retain(|task| task != &arn);
+            retiring.retain(|task| task != &arn);
+        }
         // Existing targets are retried too: a lost registration response cannot orphan a task.
         for arn in &active {
             let record = self
@@ -2674,8 +2750,9 @@ impl EcsHandler {
         }
         // Keep one extra task during a rolling deployment, so existing targets stay
         // registered while the new target starts and passes its health checks.
-        let target_count =
-            service.desired + usize::from(service.desired > 0 && !retiring.is_empty());
+        let target_count = (service.desired
+            + usize::from(service.desired > 0 && !retiring.is_empty()))
+        .min(maximum_tasks);
         while active.len() < target_count {
             let result = self
                 .run_task(
@@ -3397,10 +3474,7 @@ fn service_value(state: &State, scope: &Scope, service: &ServiceRecord) -> Value
         "loadBalancers":service.load_balancers,"healthCheckGracePeriodSeconds":service.health_grace_seconds,
         "networkConfiguration": service.network, "schedulingStrategy": "REPLICA",
         "deploymentController": {"type": "ECS"},
-        "deploymentConfiguration": {
-            "minimumHealthyPercent": DEFAULT_MINIMUM_HEALTHY_PERCENT,
-            "maximumPercent": DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT
-        },
+        "deploymentConfiguration": service.rolling_deployment,
         "enableECSManagedTags": false, "propagateTags": "NONE", "deployments":[],"events":service.last_error.as_ref().map(|message| vec![json!({"id":"locallycloud-reconcile","message":message})]).unwrap_or_default(),"enableExecuteCommand":false});
     match service.launch_type {
         ServiceLaunchType::Fargate => value["platformVersion"] = json!("1.4.0"),
@@ -3839,12 +3913,6 @@ impl CreateService {
                     }),
                 "deploymentController",
             ),
-            (
-                self.deployment_configuration
-                    .as_ref()
-                    .is_some_and(|deployment| !deployment.is_default()),
-                "non-default deploymentConfiguration",
-            ),
         ] {
             if enabled {
                 return Err(EcsError::UnsupportedMember(option));
@@ -3863,16 +3931,71 @@ struct ServiceDeploymentConfiguration {
 }
 
 impl ServiceDeploymentConfiguration {
-    fn is_default(&self) -> bool {
-        self.minimum_healthy_percent
-            .unwrap_or(DEFAULT_MINIMUM_HEALTHY_PERCENT)
-            == DEFAULT_MINIMUM_HEALTHY_PERCENT
-            && self
-                .maximum_percent
-                .unwrap_or(DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT)
-                == DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT
-            && matches!(self.strategy.as_deref(), None | Some("ROLLING"))
+    fn resolve(
+        self,
+        current: RollingDeployment,
+        launch_type: ServiceLaunchType,
+    ) -> Result<RollingDeployment, EcsError> {
+        if !matches!(self.strategy.as_deref(), None | Some("ROLLING")) {
+            return Err(EcsError::UnsupportedMember(
+                "deploymentConfiguration.strategy",
+            ));
+        }
+        let resolved = RollingDeployment {
+            minimum_healthy_percent: self
+                .minimum_healthy_percent
+                .unwrap_or(current.minimum_healthy_percent),
+            maximum_percent: self.maximum_percent.unwrap_or(current.maximum_percent),
+        };
+        if resolved.minimum_healthy_percent > DEFAULT_MINIMUM_HEALTHY_PERCENT
+            || !(MIN_DEPLOYMENT_MAXIMUM_PERCENT..=MAX_DEPLOYMENT_PERCENT)
+                .contains(&resolved.maximum_percent)
+        {
+            return Err(EcsError::InvalidParameter(format!(
+                "minimumHealthyPercent must be 0..={DEFAULT_MINIMUM_HEALTHY_PERCENT} and maximumPercent must be {MIN_DEPLOYMENT_MAXIMUM_PERCENT}..={MAX_DEPLOYMENT_PERCENT}"
+            )));
+        }
+        if launch_type == ServiceLaunchType::Ec2 && resolved != RollingDeployment::default() {
+            return Err(EcsError::UnsupportedMember(
+                "non-default EC2 deploymentConfiguration",
+            ));
+        }
+        Ok(resolved)
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RollingDeployment {
+    minimum_healthy_percent: u32,
+    maximum_percent: u32,
+}
+
+impl Default for RollingDeployment {
+    fn default() -> Self {
+        Self {
+            minimum_healthy_percent: DEFAULT_MINIMUM_HEALTHY_PERCENT,
+            maximum_percent: DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT,
+        }
+    }
+}
+
+impl RollingDeployment {
+    fn bounds(self, desired: usize) -> (usize, usize) {
+        (
+            (desired * self.minimum_healthy_percent as usize).div_ceil(100),
+            desired * self.maximum_percent as usize / 100,
+        )
+    }
+}
+
+fn health_check_grace(seconds: u32) -> Result<u32, EcsError> {
+    if seconds > MAX_HEALTH_CHECK_GRACE_SECONDS {
+        return Err(EcsError::InvalidParameter(format!(
+            "healthCheckGracePeriodSeconds must be 0..={MAX_HEALTH_CHECK_GRACE_SECONDS}"
+        )));
+    }
+    Ok(seconds)
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -3925,6 +4048,8 @@ struct UpdateService {
     service: String,
     desired_count: Option<u32>,
     capacity_provider_strategy: Option<Vec<CapacityProviderStrategyItem>>,
+    deployment_configuration: Option<ServiceDeploymentConfiguration>,
+    health_check_grace_period_seconds: Option<u32>,
     #[serde(default)]
     force_new_deployment: bool,
 }

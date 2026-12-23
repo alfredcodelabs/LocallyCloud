@@ -27,6 +27,10 @@ use crate::version::EngineVersion;
 mod oci;
 use oci::{Command as DatabaseCommand, Engine as OciEngine, Runtime as DatabaseRuntime};
 
+#[path = "storage_maintenance.rs"]
+mod storage_maintenance;
+use storage_maintenance::{Maintenance, PendingStorage, Window, MINIMUM_WINDOW_MINUTES};
+
 const XMLNS: &str = "http://rds.amazonaws.com/doc/2014-10-31/";
 const DEFAULT_POSTGRES_CLASS: &str = "db.t3.micro";
 const GRAVITON_POSTGRES_CLASS: &str = "db.t4g.micro";
@@ -71,6 +75,8 @@ struct Instance {
     auto_minor_version_upgrade: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preferred_maintenance_window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_storage: Option<PendingStorage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     master_user_secret: Option<ManagedPassword>,
 }
@@ -132,43 +138,17 @@ fn auto_minor_version_upgrade(input: &Input) -> Result<Option<bool>, Error> {
 // https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_CreateDBInstance.html
 fn preferred_maintenance_window(input: &Input) -> Result<Option<&str>, Error> {
     const PARAMETER: &str = "PreferredMaintenanceWindow";
-    const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-    const MINUTES_PER_HOUR: u32 = 60;
-    const HOURS_PER_DAY: u32 = 24;
-    const MINUTES_PER_DAY: u32 = HOURS_PER_DAY * MINUTES_PER_HOUR;
-    const MINUTES_PER_WEEK: u32 = 7 * MINUTES_PER_DAY;
-    const MINIMUM_DURATION: u32 = 30;
-
     let Some(raw) = input.get(PARAMETER) else {
         return Ok(None);
     };
     if input.get("PreferredBackupWindow").is_some() {
         return Err(Error::unsupported("PreferredBackupWindow"));
     }
-    let two_digits = |field: &str| {
-        (field.len() == 2 && field.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| field.parse::<u32>().ok())
-            .flatten()
-    };
-    let minute_of_week = |endpoint: &str| {
-        let (day, time) = endpoint.split_once(':')?;
-        let (hour, minute) = time.split_once(':')?;
-        let day = DAYS.iter().position(|&value| value == day)? as u32;
-        let hour = two_digits(hour)?;
-        let minute = two_digits(minute)?;
-        (hour < HOURS_PER_DAY && minute < MINUTES_PER_HOUR)
-            .then_some(day * MINUTES_PER_DAY + hour * MINUTES_PER_HOUR + minute)
-    };
-    let valid = raw.split_once('-').and_then(|(start, end)| {
-        let start = minute_of_week(start)?;
-        let end = minute_of_week(end)?;
-        Some((end + MINUTES_PER_WEEK - start) % MINUTES_PER_WEEK >= MINIMUM_DURATION)
-    });
-    if valid == Some(true) {
+    if Window::parse(raw).is_some() {
         Ok(Some(raw))
     } else {
         Err(Error::invalid(format!(
-            "{PARAMETER} must be a UTC window in ddd:hh24:mi-ddd:hh24:mi format lasting at least {MINIMUM_DURATION} minutes"
+            "{PARAMETER} must be a UTC window in ddd:hh24:mi-ddd:hh24:mi format lasting at least {MINIMUM_WINDOW_MINUTES} minutes"
         )))
     }
 }
@@ -243,6 +223,7 @@ pub struct RdsHandler {
     managed_secrets: Option<Arc<dyn RdsManagedSecrets>>,
     registry: Weak<ServiceRegistry>,
     jobs: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    maintenance: Maintenance,
 }
 
 impl RdsHandler {
@@ -456,6 +437,7 @@ impl RdsHandler {
             managed_secrets: None,
             registry: Weak::new(),
             jobs: std::sync::Mutex::new(Vec::new()),
+            maintenance: Maintenance::default(),
         })
     }
 
@@ -602,11 +584,13 @@ impl RdsHandler {
 
     fn spawn_job(&self, job: impl std::future::Future<Output = ()> + Send + 'static) {
         let root_lease = self.root_lease.clone();
+        let maintenance_changed = self.maintenance.changed.clone();
         let mut jobs = self.jobs.lock().expect("RDS jobs lock");
         jobs.retain(|job| !job.is_finished());
         jobs.push(tokio::spawn(async move {
             let _root_lease = root_lease;
             job.await;
+            maintenance_changed.notify_one();
         }));
     }
 
@@ -637,6 +621,15 @@ impl RdsHandler {
                 self.instances.lock().await.insert(key.clone(), instance);
                 self.network_leases.lock().await.insert(key, lease);
             }
+        }
+        if self
+            .instances
+            .lock()
+            .await
+            .values()
+            .any(|instance| instance.pending_storage.is_some())
+        {
+            self.maintenance.start(self);
         }
     }
 
@@ -825,11 +818,7 @@ impl RdsHandler {
     }
 
     fn directory(&self, instance: &Instance) -> PathBuf {
-        self.root
-            .join(&instance.account)
-            .join(&instance.region)
-            .join("instances")
-            .join(&instance.id)
+        instance_directory(&self.root, instance)
     }
 
     fn cluster_directory(&self, cluster: &Cluster) -> PathBuf {
@@ -1180,6 +1169,7 @@ impl RdsHandler {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: auto_upgrade,
             preferred_maintenance_window: None,
+            pending_storage: None,
             master_user_secret: None,
         };
         let directory = self.directory(&instance);
@@ -1435,6 +1425,7 @@ impl RdsHandler {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: auto_upgrade,
             preferred_maintenance_window,
+            pending_storage: None,
             master_user_secret: managed.then(|| ManagedPassword {
                 ownership_token: uuid::Uuid::new_v4().to_string(),
                 state: ManagedPasswordState::Provisioning(None),
@@ -1673,6 +1664,7 @@ impl RdsHandler {
             replica.error = None;
             replica.replica_source = Some(source_id.to_owned());
             replica.preferred_maintenance_window = None;
+            replica.pending_storage = None;
             if state.contains_key(&key) {
                 return Err(Error::new(
                     "DBInstanceAlreadyExists",
@@ -1830,6 +1822,7 @@ impl RdsHandler {
             instance.status = "failed".to_owned();
             instance.error = Some(format!("Unable to persist DB instance status: {error}"));
         }
+        self.maintenance.changed.notify_one();
         Some(instance.clone())
     }
 
@@ -2117,6 +2110,7 @@ impl RdsHandler {
                     .lock()
                     .await
                     .insert(source_key.clone(), source);
+                self.maintenance.changed.notify_one();
                 return Err(Error::new(
                     "DBSnapshotAlreadyExists",
                     "DB snapshot already exists",
@@ -2144,6 +2138,7 @@ impl RdsHandler {
         if let Err(reason) = prepared {
             self.snapshots.lock().await.remove(&snapshot_key);
             self.instances.lock().await.insert(source_key, source);
+            self.maintenance.changed.notify_one();
             let _ = tokio::fs::remove_dir_all(&target_dir).await;
             return Err(Error::internal(reason));
         }
@@ -2323,6 +2318,7 @@ impl RdsHandler {
         instance.dbi_resource_id = new_dbi_resource_id();
         instance.port = free_port().await.map_err(Error::internal)?;
         instance.preferred_maintenance_window = None;
+        instance.pending_storage = None;
         instance.status = "restoring".to_owned();
         instance.error = None;
         instance.master_user_secret = None;
@@ -2466,28 +2462,62 @@ impl RdsHandler {
                     "AllocatedStorage must be 20..100 GiB and cannot decrease",
                 ));
             }
-            updated.storage = storage;
+            if apply_immediately || storage == original.storage {
+                updated.storage = storage;
+                updated.pending_storage = None;
+            } else {
+                if original.replica_source.is_some() {
+                    return Err(Error::unsupported(
+                        "Deferred AllocatedStorage for read replicas",
+                    ));
+                }
+                let selected = updated
+                    .preferred_maintenance_window
+                    .as_deref()
+                    .and_then(Window::parse)
+                    .ok_or_else(|| {
+                        Error::unsupported(
+                            "Deferred AllocatedStorage requires PreferredMaintenanceWindow",
+                        )
+                    })?;
+                let apply_at = original.pending_storage.as_ref().map_or_else(
+                    || selected.next(storage_maintenance::unix_now(), false),
+                    |pending| pending.apply_at,
+                );
+                updated.pending_storage = Some(PendingStorage {
+                    amount: storage,
+                    apply_at,
+                });
+            }
         }
         if let Some(enabled) = auto_minor_version_upgrade(input)? {
             updated.auto_minor_version_upgrade = enabled;
         }
-        // AutoMinorVersionUpgrade takes effect regardless of ApplyImmediately. A class
-        // or storage change needs a maintenance window when the flag is false.
-        // https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ModifyInstance.Settings.html
-        if !apply_immediately {
-            if updated.class != original.class {
-                return Err(Error::unsupported("Deferred DBInstanceClass changes"));
+        if !apply_immediately && updated.class != original.class {
+            return Err(Error::unsupported("Deferred DBInstanceClass changes"));
+        }
+        if apply_immediately {
+            if let Some(pending) = updated.pending_storage.take() {
+                updated.storage = pending.amount;
             }
-            if updated.storage != original.storage {
-                return Err(Error::unsupported("Deferred AllocatedStorage changes"));
+        } else if original.pending_storage.is_some()
+            && updated.preferred_maintenance_window != original.preferred_maintenance_window
+        {
+            if let (Some(pending), Some(window)) =
+                (&mut updated.pending_storage, window.and_then(Window::parse))
+            {
+                pending.apply_at = window.next(storage_maintenance::unix_now(), true);
             }
         }
         if updated.class == original.class
             && updated.storage == original.storage
+            && updated.pending_storage == original.pending_storage
             && updated.auto_minor_version_upgrade == original.auto_minor_version_upgrade
             && updated.preferred_maintenance_window == original.preferred_maintenance_window
         {
-            return if window.is_some() {
+            return if window.is_some()
+                || (input.get("AllocatedStorage").is_some() && updated.pending_storage.is_some())
+            {
                 Ok(format!(
                     "<DBInstance>{}</DBInstance>",
                     instance_xml(&original)
@@ -2496,21 +2526,49 @@ impl RdsHandler {
                 Err(Error::invalid("No supported modification requested"))
             };
         }
+        let directory = self.directory(&updated);
+        let instances = self.instances.clone();
+        let root_lease = self.root_lease.clone();
+        let changed = self.maintenance.changed.clone();
+        let (respond, response) = oneshot::channel();
+        if updated.pending_storage.is_some() {
+            self.maintenance.start(self);
+        }
+        // Keep the status reservation and atomic write owned by the service even if
+        // the client drops the response. Shutdown waits for submitted commits.
+        let submitted = self.maintenance.spawn_commit(async move {
+            let _root_lease = root_lease;
+            let result = persist(&directory, &updated).await;
+            let body = match result {
+                Ok(()) => {
+                    let xml = format!("<DBInstance>{}</DBInstance>", instance_xml(&updated));
+                    instances.lock().await.insert(key, updated);
+                    Ok(xml)
+                }
+                Err(reason) => {
+                    instances.lock().await.insert(key, original);
+                    Err(Error::internal(reason))
+                }
+            };
+            changed.notify_one();
+            let _ = respond.send(body);
+        });
+        if !submitted {
+            return Err(Error::new(
+                "InvalidDBInstanceState",
+                "RDS is shutting down",
+                400,
+            ));
+        }
         current.status = "modifying".to_owned();
         drop(state);
-        let directory = self.directory(&updated);
-        if let Err(reason) = persist(&directory, &updated).await {
-            self.instances.lock().await.insert(key, original);
-            return Err(Error::internal(reason));
-        }
-        self.instances.lock().await.insert(key, updated.clone());
-        Ok(format!(
-            "<DBInstance>{}</DBInstance>",
-            instance_xml(&updated)
-        ))
+        response
+            .await
+            .map_err(|_| Error::internal("RDS modification did not complete"))?
     }
 
     pub async fn shutdown(&self) {
+        self.maintenance.shutdown().await;
         let jobs = std::mem::take(&mut *self.jobs.lock().expect("RDS jobs lock"));
         for job in &jobs {
             job.abort();
@@ -3338,6 +3396,13 @@ async fn execute(cmd: DatabaseCommand) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+fn instance_directory(root: &Path, instance: &Instance) -> PathBuf {
+    root.join(&instance.account)
+        .join(&instance.region)
+        .join("instances")
+        .join(&instance.id)
+}
+
 async fn persist(directory: &Path, instance: &Instance) -> Result<(), String> {
     let bytes = serde_json::to_vec(instance).map_err(|error| error.to_string())?;
     let temp = directory.join("meta.json.tmp");
@@ -3609,6 +3674,12 @@ fn instance_xml(instance: &Instance) -> String {
     let mut xml = format!("<DBInstanceIdentifier>{}</DBInstanceIdentifier><DBInstanceClass>{}</DBInstanceClass><Engine>{}</Engine><DBInstanceStatus>{}</DBInstanceStatus><MasterUsername>{}</MasterUsername><AllocatedStorage>{}</AllocatedStorage><DBName>{}</DBName><Port>{}</Port>", escape(&instance.id), escape(&instance.class), engine, escape(visible_status), escape(&instance.username), instance.storage, escape(&instance.db_name), visible_port);
     if let Some(version) = instance.engine_version {
         xml.push_str(&format!("<EngineVersion>{version}</EngineVersion>"));
+    }
+    if let Some(pending) = &instance.pending_storage {
+        xml.push_str(&format!(
+            "<PendingModifiedValues><AllocatedStorage>{}</AllocatedStorage></PendingModifiedValues>",
+            pending.amount
+        ));
     }
     if let Some(window) = &instance.preferred_maintenance_window {
         xml.push_str(&format!(
@@ -4090,6 +4161,7 @@ mod process_status_tests {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
             preferred_maintenance_window: None,
+            pending_storage: None,
             master_user_secret: None,
         };
         let key = (
@@ -4215,6 +4287,7 @@ mod ownership_tests {
                 dbi_resource_id: new_dbi_resource_id(),
                 auto_minor_version_upgrade: true,
                 preferred_maintenance_window: None,
+                pending_storage: None,
                 master_user_secret: None,
             },
             status: "creating".into(),
@@ -4678,6 +4751,7 @@ mod vpc_tests {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
             preferred_maintenance_window: None,
+            pending_storage: None,
             master_user_secret: None,
         };
         let socket = prepare_socket_dir(&instance).await.unwrap();
@@ -4842,6 +4916,7 @@ mod inventory_tests {
                 dbi_resource_id: new_dbi_resource_id(),
                 auto_minor_version_upgrade: true,
                 preferred_maintenance_window: None,
+                pending_storage: None,
                 master_user_secret: None,
             },
             status: "failed".into(),
@@ -4948,6 +5023,7 @@ mod instance_configuration_tests {
             dbi_resource_id: new_dbi_resource_id(),
             auto_minor_version_upgrade: true,
             preferred_maintenance_window: None,
+            pending_storage: None,
             master_user_secret: None,
         }
     }
@@ -5072,6 +5148,173 @@ mod instance_configuration_tests {
     }
 
     #[tokio::test]
+    async fn deferred_storage_cancels_applies_and_recovers_durable_work() {
+        let root = std::env::temp_dir().join(format!("rds-maintenance-{}", uuid::Uuid::new_v4()));
+        let handler = RdsHandler::new(root.clone()).unwrap();
+        let mut database = instance();
+        let now = storage_maintenance::unix_now();
+        let window = ["mon:00:00-mon:00:30", "fri:00:00-fri:00:30"]
+            .into_iter()
+            .max_by_key(|value| Window::parse(value).unwrap().next(now, false))
+            .unwrap();
+        database.preferred_maintenance_window = Some(window.to_owned());
+        let key = (
+            database.account.clone(),
+            database.region.clone(),
+            database.id.clone(),
+        );
+        let directory = handler.directory(&database);
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        handler.instances.lock().await.insert(key.clone(), database);
+        let request = |options: &str| ServiceRequest {
+            method: axum::http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: Default::default(),
+            body: format!("Action=ModifyDBInstance&DBInstanceIdentifier=ledger&{options}").into(),
+            account_id: key.0.clone(),
+            region: key.1.clone(),
+            request_id: "scheduled-storage".into(),
+        };
+        let modify_response = |options: &str| {
+            let req = request(options);
+            let handler = &handler;
+            async move { handler.modify(&req, &Input::parse(&req)).await.unwrap() }
+        };
+        let response = modify_response("AllocatedStorage=25").await;
+        assert!(response.contains("<AllocatedStorage>20</AllocatedStorage>"));
+        assert!(response.contains("<PendingModifiedValues><AllocatedStorage>25</AllocatedStorage>"));
+        let deadline = handler.instances.lock().await[&key]
+            .pending_storage
+            .clone()
+            .unwrap();
+        let response = modify_response("AllocatedStorage=26").await;
+        assert!(response.contains("<PendingModifiedValues><AllocatedStorage>26</AllocatedStorage>"));
+        assert_eq!(response, modify_response("AllocatedStorage=26").await);
+        let before_failed_write = tokio::fs::read(directory.join("meta.json")).await.unwrap();
+        let obstruction = directory.join("meta.json.tmp");
+        tokio::fs::create_dir(&obstruction).await.unwrap();
+        let failed = request("AllocatedStorage=27");
+        assert!(handler
+            .modify(&failed, &Input::parse(&failed))
+            .await
+            .is_err());
+        assert_eq!(
+            tokio::fs::read(directory.join("meta.json")).await.unwrap(),
+            before_failed_write
+        );
+        assert_eq!(
+            handler.instances.lock().await[&key]
+                .pending_storage
+                .as_ref()
+                .unwrap()
+                .amount,
+            26
+        );
+        tokio::fs::remove_dir(obstruction).await.unwrap();
+        assert_eq!(
+            handler.instances.lock().await[&key]
+                .pending_storage
+                .as_ref()
+                .unwrap()
+                .apply_at,
+            deadline.apply_at
+        );
+        let response = modify_response("AllocatedStorage=20").await;
+        assert!(!response.contains("<PendingModifiedValues>"));
+        modify_response("AllocatedStorage=26").await;
+        let response = modify_response("ApplyImmediately=true").await;
+        assert!(response.contains("<AllocatedStorage>26</AllocatedStorage>"));
+        assert!(!response.contains("<PendingModifiedValues>"));
+        modify_response("AllocatedStorage=30").await;
+        handler.maintenance.shutdown().await;
+        let mut durable: Instance =
+            serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
+                .unwrap();
+        assert_eq!(durable.storage, 26);
+        assert_eq!(durable.pending_storage.as_ref().unwrap().amount, 30);
+        durable.pending_storage.as_mut().unwrap().apply_at = 0;
+        persist(&directory, &durable).await.unwrap();
+        drop(handler);
+
+        let restarted = RdsHandler::new(root.clone()).unwrap();
+        restarted.maintenance.start(&restarted);
+        {
+            let mut state = restarted.instances.lock().await;
+            let current = state.get_mut(&key).unwrap();
+            assert_eq!(current.status, "restarting");
+            assert_eq!(current.pending_storage.as_ref().unwrap().amount, 30);
+            current.status = "available".into();
+        }
+        restarted.maintenance.changed.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = restarted.instances.lock().await[&key].clone();
+                if current.pending_storage.is_none() {
+                    assert_eq!(current.storage, 30);
+                    assert_eq!(current.status, "available");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        restarted.maintenance.shutdown().await;
+        let durable: Instance =
+            serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
+                .unwrap();
+        assert_eq!(durable.storage, 30);
+        assert!(durable.pending_storage.is_none());
+        drop(restarted);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn modify_commit_survives_request_cancellation() {
+        let root = std::env::temp_dir().join(format!("rds-cancel-modify-{}", uuid::Uuid::new_v4()));
+        let handler = RdsHandler::new(root.clone()).unwrap();
+        let database = instance();
+        let key = (
+            database.account.clone(),
+            database.region.clone(),
+            database.id.clone(),
+        );
+        let directory = handler.directory(&database);
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        handler.instances.lock().await.insert(key.clone(), database);
+        let request = ServiceRequest {
+            method: axum::http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: Default::default(),
+            body:
+                "Action=ModifyDBInstance&DBInstanceIdentifier=ledger&AutoMinorVersionUpgrade=false"
+                    .into(),
+            account_id: key.0.clone(),
+            region: key.1.clone(),
+            request_id: "cancel-modify".into(),
+        };
+        let input = Input::parse(&request);
+        // Poll the request until its first suspension on the response, then drop
+        // that response future before the runtime can run the submitted commit.
+        tokio::select! {
+            biased;
+            _ = handler.modify(&request, &input) => panic!("modify replied before its commit"),
+            _ = std::future::ready(()) => {}
+        }
+        handler.maintenance.shutdown().await;
+        let memory = handler.instances.lock().await[&key].clone();
+        assert_eq!(memory.status, "available");
+        assert!(!memory.auto_minor_version_upgrade);
+        let saved: Instance =
+            serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
+                .unwrap();
+        assert_eq!(saved.status, "available");
+        assert!(!saved.auto_minor_version_upgrade);
+        drop(handler);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn modify_persists_class_and_flag_and_rejects_invalid_values() {
         let root = std::env::temp_dir().join(format!("rds-auto-minor-{}", uuid::Uuid::new_v4()));
         let opening = root.join("rds");
@@ -5179,7 +5422,7 @@ mod instance_configuration_tests {
         let window = "sun:23:45-mon:00:15";
         let previous = tokio::fs::read(directory.join("meta.json")).await.unwrap();
         for parameters in [
-            format!("PreferredMaintenanceWindow={window}&AllocatedStorage=25"),
+            format!("PreferredMaintenanceWindow={window}&DBInstanceClass=db.t3.micro"),
             "PreferredMaintenanceWindow=mon:00:00-mon:00:29&AutoMinorVersionUpgrade=true".into(),
         ] {
             assert_eq!(handler.handle(modify(&parameters)).await.status(), 400);
