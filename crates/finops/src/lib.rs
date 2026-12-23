@@ -1,4 +1,5 @@
 //! Local workload accounting. Collection never waits for storage or a network call.
+mod aws_quote;
 pub mod catalog;
 mod report;
 mod store;

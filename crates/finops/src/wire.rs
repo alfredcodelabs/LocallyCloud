@@ -1,5 +1,6 @@
 //! Native read-only subset of the AWS Cost Explorer and Pricing Calculator JSON APIs.
 use super::*;
+use crate::aws_quote::{MAX_LINES, PUBLIC_RATES};
 use axum::response::{IntoResponse, Response};
 use locallycloud_core::{
     error_mapping::AwsError,
@@ -14,7 +15,6 @@ use std::{
     sync::Weak,
 };
 
-const MAX_LINES: usize = 500;
 const MAX_BODY: usize = 256 * 1024;
 const MAX_GROUPS: usize = 5000;
 #[derive(Clone, Copy)]
@@ -189,7 +189,7 @@ struct Line {
 }
 impl Estimate {
     fn calculate(self, catalog: &catalog::Catalog) -> Reply<Value> {
-        if self.rate_type != "BEFORE_DISCOUNTS" {
+        if self.rate_type != PUBLIC_RATES {
             return Err(Error::Unsupported);
         }
         if !(1..=MAX_LINES).contains(&self.usage.len()) {
@@ -219,7 +219,8 @@ impl Estimate {
             if let Some(rate) = catalog.rates.iter().find(|r| {
                 r.service_code == l.service_code
                     && r.operation == l.operation
-                    && r.usage_type == l.usage_type
+                    && (r.usage_type == l.usage_type
+                        || r.calculator_usage_type(&catalog.region) == l.usage_type)
             }) {
                 let cost = l.amount * rate.usd;
                 total += cost;
@@ -319,7 +320,7 @@ impl Query {
                 }
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             };
-            let Some((cost, _)) = catalog.quote(&d, u) else {
+            let Some(quote) = catalog.quote(&d, u) else {
                 continue;
             };
             let keys: Vec<_> = self
@@ -341,7 +342,7 @@ impl Query {
                     return Err(Error::Unsupported);
                 }
             }
-            *groups.entry(keys).or_default() += cost;
+            *groups.entry(keys).or_default() += quote.usd();
         }
         let metric =
             |amount: f64| json!({"UnblendedCost":{"Amount":format!("{amount:.12}"),"Unit":"USD"}});
@@ -392,6 +393,21 @@ mod tests {
         negative["amount"] = json!(-1);
         assert!(quote(vec![negative]).is_err());
     }
+    #[test]
+    fn prices_both_the_catalog_and_aws_nat_usage_identifiers() {
+        let catalog = catalog::Catalog::baseline("us-east-1").unwrap();
+        let request: Estimate = serde_json::from_value(json!({
+            "rateType": PUBLIC_RATES,
+            "usage": [
+                {"key":"aws","operation":"NatGateway","amount":100,"usageType":"NatGateway-Hours","serviceCode":"AmazonEC2"},
+                {"key":"catalog","operation":"NatGateway","amount":100,"usageType":"USE1-NatGateway-Hours","serviceCode":"AmazonEC2"}
+            ]
+        })).unwrap();
+        let quote = request.calculate(&catalog).unwrap();
+        assert_eq!(quote["totalCost"], 9.0);
+        assert_eq!(quote["errors"], json!([]));
+    }
+
     // https://docs.aws.amazon.com/aws-cost-management/latest/APIReference/API_GetCostAndUsage.html
     #[test]
     fn explorer_filters_account_and_respects_exclusive_end() {

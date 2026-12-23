@@ -110,6 +110,15 @@ async fn prices_hourly_alb_maxima_after_aggregation_and_preserves_legacy_usage()
     assert_eq!(row["usage"]["bytesIn"], 400_000_000);
     assert_eq!(row["usage"]["billableUnits"], 1_000_000_000);
     assert!((row["usd"].as_f64().unwrap() - 0.04).abs() < 1e-12);
+    let basis = &report["awsQuoteBasis"];
+    assert_eq!(basis["monthlyResources"], json!([]));
+    assert_eq!(
+        basis["observedUsage"][0]["usage"],
+        json!([{
+            "serviceCode":"AWSELB", "usageType":"LCUUsage",
+            "operation":"LoadBalancing:Application", "amount":6.0, "key":"0"
+        }])
+    );
 }
 
 #[tokio::test]
@@ -198,6 +207,22 @@ async fn idle_network_report_prices_active_resources_and_explains_gaps() {
     assert!((quote("elasticIpv4")["observedUsd"].as_f64().unwrap() - 0.005 / 60.0).abs() < 1e-10);
     assert!(quote("regionalNat")["monthlyUsd"].is_null());
     assert_eq!(quote("regionalNat")["unpricedReason"], "missingAzCount");
+    let basis = &idle["awsQuoteBasis"];
+    assert_eq!(basis["observedUsage"], json!([]));
+    let monthly = &basis["monthlyResources"][0];
+    assert_eq!(monthly["rateType"], "BEFORE_DISCOUNTS");
+    let lines = monthly["usage"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    let nat = lines
+        .iter()
+        .find(|line| line["serviceCode"] == "AmazonEC2")
+        .unwrap();
+    assert_eq!(nat["usageType"], "NatGateway-Hours");
+    assert_eq!(nat["operation"], "NatGateway");
+    assert_eq!(nat["amount"], 720.0);
+    assert!(!monthly.to_string().contains(eip));
+    assert!(!monthly.to_string().contains(alb));
+    assert!(!monthly.to_string().contains(regional));
 
     let topology = json!({"nodes":[
         {"type":"AWS::ElasticLoadBalancingV2::LoadBalancer", "physicalId":alb},
@@ -301,6 +326,23 @@ async fn measured_units_price_new_traffic_without_estimates_for_older_calls() {
     assert_eq!(bus["usage"]["requests"], 6);
     assert_eq!(bus["usage"]["billableUnits"], 3);
     assert_eq!(bus["pricedRequests"], 1);
+    let usage = report["awsQuoteBasis"]["observedUsage"][0]["usage"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        usage
+            .iter()
+            .find(|line| line["serviceCode"] == "AWSEvents")
+            .unwrap()["amount"],
+        3.0
+    );
+    assert_eq!(
+        usage
+            .iter()
+            .find(|line| line["serviceCode"] == "AmazonCloudWatch")
+            .unwrap()["amount"],
+        1.0
+    );
 }
 #[tokio::test]
 async fn execution_and_stack_scope_survive_restart_without_plaintext_identifiers() {
@@ -525,6 +567,7 @@ async fn regional_queue_polls_match_local_stack_without_scaling_as_events() {
     assert_eq!(data["requests"], 9);
     assert_eq!(data["pollRequests"], 9);
     assert_eq!(data["eventUsd"], Value::Null);
+    assert_eq!(data["awsQuoteBasis"]["observedUsage"], json!([]));
     let url = format!("https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/ingress");
     observer.push(
         key("sqs", "SendMessage", Some(&url)),
@@ -540,4 +583,8 @@ async fn regional_queue_polls_match_local_stack_without_scaling_as_events() {
     assert_eq!(data["requests"], 10);
     assert_eq!(data["eventUsd"], data["unitRates"]["sqs"]);
     assert_eq!(data["eventUsd"], 0.0000004);
+    assert_eq!(
+        data["awsQuoteBasis"]["observedUsage"][0]["usage"][0]["amount"],
+        1.0
+    );
 }

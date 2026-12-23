@@ -1,4 +1,5 @@
 use super::*;
+use crate::aws_quote::QuoteLines;
 use crate::catalog::LEGACY_ALB_BYTES;
 use locallycloud_core::metering::ALB_LCU_USAGE;
 use locallycloud_state::resource_lifetimes::{self, ResourceKind};
@@ -161,15 +162,15 @@ fn billed_units(kind: ResourceKind, elapsed_ms: i64) -> f64 {
     }
 }
 
-fn resource_costs(
+fn resource_costs<'a>(
     store: &Store,
-    catalog: &catalog::Catalog,
+    catalog: &'a catalog::Catalog,
     account: &str,
     region: &str,
     start: OffsetDateTime,
     filter: Option<&StackResources>,
     now_ms: i64,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, QuoteLines<'a>)> {
     let stack_ids = filter.map(|resources| {
         let mut by_service = BTreeMap::<&str, BTreeSet<_>>::new();
         for (service, identity) in &resources.destinations {
@@ -182,6 +183,7 @@ fn resource_costs(
     });
     let start_ms = store::epoch_ms(start);
     let mut costs = Vec::new();
+    let mut monthly_quote = QuoteLines::default();
     for &(kind, service, label) in RESOURCE_RATES {
         if stack_ids
             .as_ref()
@@ -214,7 +216,11 @@ fn resource_costs(
         }
         if observed {
             let rate = catalog.resource_rate(kind);
-            let monthly_units = billed_units(kind, FORECAST_MONTH.whole_milliseconds() as i64);
+            let monthly_units =
+                billed_units(kind, FORECAST_MONTH.whole_milliseconds() as i64) * active as f64;
+            if let Some(rate) = rate {
+                monthly_quote.add(region, rate, monthly_units);
+            }
             let reason = match (kind, rate.is_none()) {
                 (ResourceKind::RegionalNatGateway, _) => Some("missingAzCount"),
                 (_, true) => Some("missingRate"),
@@ -230,8 +236,8 @@ fn resource_costs(
                     | ResourceKind::ZonalNatGateway
                     | ResourceKind::ElasticIpv4 => "hour",
                 },
-                "observedUsd": rate.map(|r| r * units),
-                "monthlyUsd": rate.map(|r| r * monthly_units * active as f64),
+                "observedUsd": rate.map(|r| r.usd * units),
+                "monthlyUsd": rate.map(|r| r.usd * monthly_units),
                 "unpricedReason": reason,
             });
             if matches!(kind, ResourceKind::Secret) {
@@ -247,7 +253,7 @@ fn resource_costs(
             "unpricedReason": "missingAllocationId",
         }));
     }
-    Ok(costs)
+    Ok((costs, monthly_quote))
 }
 
 pub fn sum_known(amounts: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
@@ -271,6 +277,10 @@ impl Ledger {
     }
 }
 
+fn is_poll(dimension: &Dimension) -> bool {
+    dimension.service == "sqs" && dimension.operation == "ReceiveMessage"
+}
+
 fn build(
     store: &Store,
     account: &str,
@@ -286,7 +296,7 @@ fn build(
         .as_ref()
         .map(|t| stack_resources(t, account, region))
         .transpose()?;
-    let resource_costs = resource_costs(
+    let (resource_costs, monthly_quote) = resource_costs(
         store,
         &catalog,
         account,
@@ -298,6 +308,7 @@ fn build(
     let mut groups = BTreeMap::<Dimension, (Usage, Option<(f64, u64)>)>::new();
     let mut daily = BTreeMap::<Date, f64>::new();
     let mut unassigned = 0;
+    let mut observed_quote = QuoteLines::default();
     for (key, usage) in store.load(account, Some(region), start, end)? {
         let mut d = key.dimension;
         if let Some(ids) = &filter {
@@ -317,14 +328,22 @@ fn build(
             }
         }
         let quote = catalog.quote(&d, usage);
+        if let Some(quote) = &quote {
+            if !is_poll(&d) {
+                for charge in quote.charges() {
+                    observed_quote.add(region, charge.rate, charge.amount);
+                }
+            }
+        }
         d.alb_epoch_hour = None;
         let (group_usage, group_quote) = groups.entry(d).or_default();
         group_usage.add(usage);
-        if let Some((usd, priced)) = quote {
+        if let Some(quote) = quote {
+            let usd = quote.usd();
             *daily.entry(key.day).or_default() += usd;
             let (group_usd, group_priced) = group_quote.get_or_insert((0.0, 0));
             *group_usd += usd;
-            *group_priced += priced;
+            *group_priced += quote.priced_requests;
         }
         if groups.len() > MAX_GROUPS {
             return Err("narrow report period".into());
@@ -345,7 +364,7 @@ fn build(
             dimension.service == "elasticloadbalancing" && dimension.operation == ALB_LCU_USAGE;
         let usd = quote.map(|(amount, _)| amount);
         requests += usage.requests;
-        if dimension.service == "sqs" && dimension.operation == "ReceiveMessage" {
+        if is_poll(&dimension) {
             polls += usage.requests;
         } else if let Some(amount) = usd {
             *event_cost.get_or_insert(0.0) += amount;
@@ -411,6 +430,10 @@ fn build(
         "stack":topology.as_ref().map(|t|&t["scope"]["stack"]),
         "unassigned":unassigned, "omitted":omitted,
         "requests":requests, "pricedRequests":priced, "usd":estimate,
+        "awsQuoteBasis": {
+            "observedUsage": observed_quote.batches(),
+            "monthlyResources": monthly_quote.batches(),
+        },
         "resourceCosts":resource_costs, "resourceUsd":resource_usd,
         "resourceMonthlyUsd":resource_monthly_usd, "totalUsd":sum_known([estimate,resource_usd]),
         "albTrafficCoverage":match (legacy_alb, hourly_alb) {

@@ -149,9 +149,10 @@ export function forecast(rows, sample, volume, days, extras = {}, resources = []
     total: ranked.length ? total : null };
 }
 
+const trafficScenarios = [100_000, 300_000, 500_000, 800_000, 1_000_000];
+
 export function compareTraffic(model, selected) {
-  const volumes = new Set([100000, 1000000, 10000000, selected]);
-  return [...volumes].sort((a, b) => a - b).map(volume => {
+  return trafficScenarios.map(volume => {
     const events = volume * model.eventsPerUnit;
     const base = model.usageRate == null ? null : model.usageRate * events;
     const extra = model.extraRate * events;
@@ -165,17 +166,16 @@ function simulator(data, ui, run) {
   const choice = (value, text) => h("option", { value, text });
   const field = (label, control) => h("label", null, t(label), control);
   const volume = h("select", { id: "cost-volume" },
-    [100000, 1000000, 10000, 10000000, 0].map(n => choice(n, fmtInt(n))), choice("custom", t("customVolume")));
-  const custom = h("input", { type: "number", min: 0, max: 1e9, hidden: true, "aria-label": t("customVolume") });
+    trafficScenarios.map(n => choice(n, fmtInt(n))));
   const cadence = h("select", { id: "cost-cadence" },
-    choice(1, t("perDay")), choice(7, t("perWeek")), choice(30, t("perMonth")));
+    choice(30, t("perMonth")), choice(7, t("perWeek")), choice(1, t("perDay")));
   const sample = h("input", { type: "number", id: "cost-sample", min: 1, max: 1e9, placeholder: "1, 10, 100…" });
   const measured = data.rows.some(row => !isPoll(row) && row.usd != null);
   const mode = h("select", { id: "cost-mode" }, choice("observed", t("fromSample")),
     data.published ? choice("example", t("fromExample")) : null);
   if (data.published && !run && !measured) mode.value = "example";
   const fields = h("div", { cls: "cost-fields" }, field("forecastBasis", mode),
-    field("targetEvents", volume), custom, field("cadence", cadence));
+    field("targetEvents", volume), field("cadence", cadence));
   const sampleField = field("sampleEvents", sample);
   const defaults = exampleUnits(data.inventory);
   const controls = new Map();
@@ -223,7 +223,6 @@ function simulator(data, ui, run) {
     basis.replaceChildren();
     ui.setImpacts(null);
     switchMode();
-    custom.hidden = volume.value !== "custom";
     const extras = {};
     for (const [key, input] of inputs) {
       if (input.value || input.validity.badInput) extras[key] = input.valueAsNumber;
@@ -235,8 +234,9 @@ function simulator(data, ui, run) {
       result.replaceChildren(msg("invalidUnits"));
       return;
     }
+    const traffic = Number(volume.value);
     const model = forecast(rows, manual ? 1 : sample.valueAsNumber,
-      custom.hidden ? Number(volume.value) : custom.valueAsNumber, Number(cadence.value), extras, data.resourceCosts);
+      traffic, Number(cadence.value), extras, data.resourceCosts);
     if (!model) {
       result.replaceChildren(msg(manual || sample.value ? "invalidForecast" : "sampleHint"));
       return;
@@ -309,7 +309,6 @@ function simulator(data, ui, run) {
       breakdown.append(ui.link(ui.contextual(ui.homePath() + "architecture/" + encodeURIComponent(ui.stackName)),
         t("costDetailsMap")));
     }
-    const traffic = custom.hidden ? Number(volume.value) : custom.valueAsNumber;
     const grid = h("div", { cls: "cost-compare" }, h("h3", { text: t("costCompare") }),
       h("div", { cls: "cost-line dim" }, [cadence.selectedOptions[0].textContent, t("costBase"), t("costExtra"), t("costTotal")]
         .map(text => h("span", { text }))));
@@ -324,16 +323,6 @@ function simulator(data, ui, run) {
       grid.append(h("div", { cls: "cost-line" }, pick,
         h("span", { text: line.base == null ? "—" : usd(line.base), title: line.base == null ? t("costNoBase") : null }),
         h("span", { text: usd(line.extra) }), h("strong", { text: usd(line.total) })));
-    }
-    const logInput = inputs.get("logKiB");
-    if (logInput) {
-      const plus = logInput.valueAsNumber >= 10 ? -10 : 10;
-      grid.append(h("button", { type: "button", cls: "cost-quiet", text: t(plus > 0 ? "costAddLogs" : "costUndoLogs"),
-        onclick: () => {
-          logInput.value = Number(logInput.value) + plus;
-          refresh();
-          result.querySelector(".cost-compare button.cost-quiet").focus({ preventScroll: true });
-        } }));
     }
     const advice = h("div", { cls: "cost-advice" }, h("h3", { text: t("costAdvice") }),
       model.ranked.slice(0, 3).map(item => h("article", null,
@@ -387,6 +376,17 @@ function simulator(data, ui, run) {
     h("h3", { text: t("costSimulate") }), fields, sampleBox, totals, basis, h("div", { cls: "cost-controls" }, example, assumptions), result);
   refresh();
   return section;
+}
+
+// These charges need their own usage dimensions even when the service is detected.
+export function relatedCharges({ inventory, rows }) {
+  const hasUsage = service => rows.some(row => row.service === service);
+  return [
+    inventory?.logs || hasUsage("logs") ? "costGapLogStorage" : null,
+    inventory?.monitoring || hasUsage("monitoring") || hasUsage("cloudwatch") ? "costGapMonitoring" : null,
+    inventory?.ec2 || inventory?.elasticloadbalancing || hasUsage("ec2") || hasUsage("elasticloadbalancing") ?
+      "costGapNetwork" : null,
+  ].filter(Boolean);
 }
 
 // Scoped workload report. Simulation never writes state or sends workload data to AWS.
@@ -522,6 +522,11 @@ export function mount(root, ui) {
         data.published ? msg("costSource", { date: new Intl.DateTimeFormat(ui.lang, { timeZone: "UTC" }).format(new Date(data.published)) }) : null,
         msg("costModel")));
     if (pollNote) content.push(pollNote);
+    const charges = relatedCharges(data);
+    if (charges.length) {
+      content.push(h("details", null, h("summary", { text: t("costRelatedCharges") }),
+        h("ul", null, charges.map(key => h("li", { text: t(key) })))));
+    }
     if (run && !data.requests) content.push(msg("costEmptyRun"));
     if (!data.published) content.push(msg("costMissing", { region: data.region }));
     const missingResourceCharges = new Set(data.resourceCosts

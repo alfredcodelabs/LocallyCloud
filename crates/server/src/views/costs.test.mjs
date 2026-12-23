@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { measuredRun, compareTraffic, forecast, exampleUnits, exampleRows } from "./costs.js";
+import { measuredRun, compareTraffic, forecast, exampleUnits, exampleRows, relatedCharges } from "./costs.js";
 
 function snapshot(count) {
   return {
@@ -132,18 +132,18 @@ test("an editable example uses unit prices and does not multiply by installed re
 });
 
 test("traffic comparison preserves weekly cadence and splits out optional costs", () => {
-  const model = forecast(snapshot(3).rows, 1, 250000, 7, { trailCopies: 10 });
-  const lines = compareTraffic(model, 250000);
-  assert.deepEqual(lines.map(line => line.volume), [100000, 250000, 1000000, 10000000]);
+  const model = forecast(snapshot(3).rows, 1, 300000, 7, { trailCopies: 10 });
+  const lines = compareTraffic(model, 300000);
+  assert.deepEqual(lines.map(line => line.volume), [100000, 300000, 500000, 800000, 1000000]);
   assert.equal(lines[1].total, model.total);
   assert.ok(Math.abs(lines[0].base - 3 * 0.0000004 * 100000 * 30 / 7) < 1e-12);
-  assert.ok(Math.abs(lines[2].extra - 10 * 0.10 / 100000 * 1e6 * 30 / 7) < 1e-11);
+  assert.ok(Math.abs(lines[4].extra - 10 * 0.10 / 100000 * 1e6 * 30 / 7) < 1e-11);
   assert.equal(model.ranked[0].lines[0].units, 10 * model.events);
 });
 
 test("an extras-only comparison keeps the unknown base distinct from zero", () => {
   const lines = compareTraffic(forecast([], 1, 100000, 1, { trailCopies: 1 }), 100000);
-  assert.equal(lines.length, 3);
+  assert.equal(lines.length, 5);
   assert.equal(lines[0].base, null);
   assert.equal(lines[0].total, 3);
 });
@@ -159,4 +159,11 @@ test("storage stays constant when usage doubles or reaches zero", () => {
     assert.equal(comparison.find(line => line.volume === 100000).total, 0.90);
   }
   assert.equal(forecast([], NaN, 0, 30, {}, resources).total, 0.40);
+});
+
+test("related charges follow observed services or stack inventory", () => {
+  assert.deepEqual(relatedCharges({ rows: [], inventory: { lambda: 1 } }), []);
+  assert.deepEqual(relatedCharges({ rows: [{ service: "logs", usd: 0.5 }],
+    inventory: { monitoring: 1, ec2: 1 } }), ["costGapLogStorage", "costGapMonitoring", "costGapNetwork"]);
+  assert.deepEqual(relatedCharges({ rows: [{ service: "monitoring" }] }), ["costGapMonitoring"]);
 });

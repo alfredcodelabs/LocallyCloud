@@ -1,5 +1,6 @@
 //! Selected public On-Demand dimensions. Use the first positive tier, excluding free allowances.
 use crate::{
+    aws_quote::{Charge, UsageQuote},
     store::{Dimension, Usage},
     Result,
 };
@@ -27,6 +28,8 @@ const VPC_OFFER: &str = "AmazonVPC";
 const PUBLIC_IPV4_HOURS: &str = "PublicIPv4:IdleAddress";
 const EC2_OFFER: &str = "AmazonEC2";
 const NAT_HOURS: &str = "NatGateway-Hours";
+const NAT_OPERATION: &str = "NatGateway";
+const US_EAST_1_PREFIX: &str = "USE1-";
 const BUNDLED_ONLY: &[(&str, &[&str])] = &[(EC2_OFFER, &[NAT_HOURS])];
 const OFFERS: &[(&str, &[&str])] = &[
     (
@@ -107,6 +110,21 @@ pub struct Rate {
     pub usd: f64,
     pub published: String,
 }
+impl Rate {
+    pub(crate) fn calculator_usage_type(&self, region: &str) -> &str {
+        // The AWS quote API accepts the unprefixed zonal NAT usage type in us-east-1.
+        if region == "us-east-1"
+            && self.service_code == EC2_OFFER
+            && self.operation == NAT_OPERATION
+            && self.usage_type.strip_prefix(US_EAST_1_PREFIX) == Some(NAT_HOURS)
+        {
+            NAT_HOURS
+        } else {
+            &self.usage_type
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Catalog {
     pub region: String,
@@ -143,7 +161,7 @@ fn matches_suffix(actual: &str, suffix: &str) -> bool {
             })
 }
 impl Catalog {
-    pub(crate) fn resource_rate(&self, kind: ResourceKind) -> Option<f64> {
+    pub(crate) fn resource_rate(&self, kind: ResourceKind) -> Option<&Rate> {
         let (offer, usage) = match kind {
             ResourceKind::Secret => (SECRETS_OFFER, STORED_SECRET),
             ResourceKind::ApplicationLoadBalancer => (ELB_OFFER, ALB_HOURS),
@@ -151,7 +169,7 @@ impl Catalog {
             ResourceKind::ElasticIpv4 => (VPC_OFFER, PUBLIC_IPV4_HOURS),
             ResourceKind::RegionalNatGateway => return None,
         };
-        self.rate(offer, usage).map(|rate| rate.usd)
+        self.rate(offer, usage)
     }
 
     fn rate(&self, code: &str, kind: &str) -> Option<&Rate> {
@@ -314,7 +332,7 @@ impl Catalog {
         })
     }
 
-    pub(crate) fn quote(&self, d: &Dimension, u: Usage) -> Option<(f64, u64)> {
+    pub(crate) fn quote(&self, d: &Dimension, u: Usage) -> Option<UsageQuote<'_>> {
         if d.operation == ALB_LCU_USAGE && d.alb_epoch_hour.is_some() {
             let seconds = (HOUR_MS / 1000) as f64;
             let lcus = (u.billable_units as f64 / ALB_BYTES_PER_LCU)
@@ -323,8 +341,9 @@ impl Catalog {
                 .max(
                     u.billed_rule_evaluations as f64 / (ALB_RULE_EVALUATIONS_PER_SECOND * seconds),
                 );
-            return Some((
-                self.rate(ELB_OFFER, ALB_LCU)?.usd * lcus,
+            return Some(UsageQuote::priced(
+                self.rate(ELB_OFFER, ALB_LCU)?,
+                lcus,
                 u.measured_requests,
             ));
         }
@@ -339,7 +358,7 @@ impl Catalog {
                 (_, "GB") => units / BYTES_PER_PRICED_GB,
                 _ => units,
             };
-            return Some((rate.usd * amount, u.measured_requests));
+            return Some(UsageQuote::priced(rate, amount, u.measured_requests));
         }
         let (code, kind) = match (d.service.as_str(), d.operation.as_str()) {
             ("lambda", "Invoke" | "InvokeArm") => {
@@ -349,18 +368,16 @@ impl Catalog {
                     ("Request", "Lambda-GB-Second")
                 };
                 let rate = |kind: &str| {
-                    self.rates
-                        .iter()
-                        .find(|r| {
-                            r.service_code == "AWSLambda" && matches_usage(&r.usage_type, kind)
-                        })
-                        .map(|r| r.usd)
+                    self.rates.iter().find(|r| {
+                        r.service_code == "AWSLambda" && matches_usage(&r.usage_type, kind)
+                    })
                 };
-                return Some((
-                    rate(request)? * u.requests as f64
-                        + rate(duration)? * u.memory_mb_ms as f64 / (1024.0 * 1000.0),
-                    u.requests,
-                ));
+                let mut quote = UsageQuote::priced(rate(request)?, u.requests as f64, u.requests);
+                quote.secondary = Some(Charge {
+                    rate: rate(duration)?,
+                    amount: u.memory_mb_ms as f64 / (1024.0 * 1000.0),
+                });
+                return Some(quote);
             }
             (
                 "sqs",
@@ -395,7 +412,11 @@ impl Catalog {
             }
             _ => return None,
         };
-        Some((self.rate(code, kind)?.usd * u.requests as f64, u.requests))
+        Some(UsageQuote::priced(
+            self.rate(code, kind)?,
+            u.requests as f64,
+            u.requests,
+        ))
     }
 }
 
@@ -423,11 +444,15 @@ mod tests {
             ],
         );
         assert_eq!(
-            catalog.resource_rate(ResourceKind::ApplicationLoadBalancer),
+            catalog
+                .resource_rate(ResourceKind::ApplicationLoadBalancer)
+                .map(|rate| rate.usd),
             Some(0.0225)
         );
         assert_eq!(
-            catalog.resource_rate(ResourceKind::ElasticIpv4),
+            catalog
+                .resource_rate(ResourceKind::ElasticIpv4)
+                .map(|rate| rate.usd),
             Some(0.005)
         );
         let mut downloaded = Catalog::baseline("us-east-1").unwrap();
@@ -436,13 +461,17 @@ mod tests {
             .retain(|rate| rate.service_code != EC2_OFFER);
         downloaded.add_bundled_dimensions().unwrap();
         assert_eq!(
-            downloaded.resource_rate(ResourceKind::ZonalNatGateway),
+            downloaded
+                .resource_rate(ResourceKind::ZonalNatGateway)
+                .map(|rate| rate.usd),
             Some(0.045)
         );
         let mut other_region = Catalog::baseline("us-east-2").unwrap();
         other_region.add_bundled_dimensions().unwrap();
         assert_eq!(
-            other_region.resource_rate(ResourceKind::ZonalNatGateway),
+            other_region
+                .resource_rate(ResourceKind::ZonalNatGateway)
+                .map(|rate| rate.usd),
             None
         );
     }
