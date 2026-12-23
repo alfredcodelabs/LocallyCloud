@@ -255,6 +255,49 @@ pub enum TaskRuntimeStatus {
     CleanupPending,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStartError {
+    ImagePull,
+    ImagePullDenied,
+    ImageConfiguration,
+    MissingCommand,
+    InstanceUnavailable,
+    HostPortUnavailable(Option<u16>),
+    Network,
+    RuntimeUnavailable,
+    RuntimeStart,
+    BridgeUnsupported,
+}
+
+impl std::fmt::Display for TaskStartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::ImagePull => "The task image could not be pulled",
+            Self::ImagePullDenied => "The execution role does not authorize the task image pull",
+            Self::ImageConfiguration => {
+                "The task image could not be unpacked or has an invalid configuration"
+            }
+            Self::MissingCommand => "The task image has no command",
+            Self::InstanceUnavailable => {
+                "The EC2 container instance is disconnected or outside the task placement network"
+            }
+            Self::HostPortUnavailable(Some(DYNAMIC_HOST_PORT) | None) => {
+                "No TCP host port is available on the EC2 container instance"
+            }
+            Self::HostPortUnavailable(Some(port)) => {
+                return write!(
+                    formatter,
+                    "Unable to reserve TCP host port {port} on the EC2 container instance"
+                )
+            }
+            Self::Network => "The task network could not be prepared",
+            Self::RuntimeUnavailable => "The required rootless OCI runtime is unavailable",
+            Self::RuntimeStart => "The rootless OCI runtime could not start the task",
+            Self::BridgeUnsupported => "The task requires bridge networking support",
+        })
+    }
+}
+
 #[async_trait]
 pub trait TaskRuntime: Send + Sync {
     fn supports_execution_identity(&self) -> bool {
@@ -282,13 +325,13 @@ pub trait TaskRuntime: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
-    async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String>;
+    async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, TaskStartError>;
     async fn start_bridge(
         &self,
         _task: &TaskLaunch,
         _host_port: Option<u16>,
-    ) -> Result<Option<TaskNetworkBinding>, String> {
-        Err("Configured ECS runtime does not support bridge tasks".into())
+    ) -> Result<Option<TaskNetworkBinding>, TaskStartError> {
+        Err(TaskStartError::BridgeUnsupported)
     }
     async fn stop(&self, task_id: &str) -> Result<(), String>;
     async fn stop_status(&self, task_id: &str) -> Result<Option<i32>, String> {
@@ -302,6 +345,11 @@ pub trait TaskRuntime: Send + Sync {
             TaskRuntimeStatus::Stopped { exit_code: None }
         }
     }
+}
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+enum TaskStopCode {
+    TaskFailedToStart,
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -321,6 +369,8 @@ struct TaskRecord {
     network: Option<TaskNetworkInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bridge_binding: Option<TaskNetworkBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_code: Option<TaskStopCode>,
     stopped_reason: Option<String>,
     #[serde(skip, default = "std::time::Instant::now")]
     started_at: std::time::Instant,
@@ -1536,6 +1586,7 @@ impl EcsHandler {
             status: "PENDING".into(),
             network: None,
             bridge_binding: None,
+            stop_code: None,
             stopped_reason: None,
             started_at: std::time::Instant::now(),
             drain_until: None,
@@ -1590,6 +1641,7 @@ impl EcsHandler {
             self.authorize_image_execution(scope, task.execution_role_arn.as_deref(), &task.image)
         {
             record.status = "STOPPED".into();
+            record.stop_code = Some(TaskStopCode::TaskFailedToStart);
             record.stopped_reason = Some("Execution role does not authorize the image pull".into());
             if ec2 {
                 self.publish_ec2_status(scope, &arn, &mut record).await?;
@@ -1626,14 +1678,12 @@ impl EcsHandler {
                     "STOPPING"
                 }
                 .into();
-                let reason = match (ec2, cleanup) {
-                    (true, Ok(())) => "Unable to start the EC2 task".into(),
-                    (true, Err(_)) => "Unable to start the EC2 task; cleanup pending".into(),
-                    (false, Ok(())) => reason,
-                    (false, Err(error)) => {
-                        format!("{reason}; cleanup pending for {task_id}: {error}")
-                    }
+                let reason = if cleanup.is_ok() {
+                    reason.to_string()
+                } else {
+                    format!("{reason}; cleanup pending")
                 };
+                record.stop_code = Some(TaskStopCode::TaskFailedToStart);
                 record.stopped_reason = Some(reason.clone());
                 if ec2 {
                     self.publish_ec2_status(scope, &arn, &mut record).await?;
@@ -3629,6 +3679,9 @@ fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
     if let Some(reason) = &record.stopped_reason {
         value["stoppedReason"] = json!(reason);
     }
+    if let Some(code) = record.stop_code {
+        value["stopCode"] = json!(code);
+    }
     value
 }
 
@@ -4464,10 +4517,10 @@ mod tests {
         ) -> Result<(), String> {
             Ok(())
         }
-        async fn start(&self, _: &TaskLaunch) -> Result<TaskNetworkInfo, String> {
+        async fn start(&self, _: &TaskLaunch) -> Result<TaskNetworkInfo, TaskStartError> {
             self.starts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err("OCI readiness failed".into())
+            Err(TaskStartError::RuntimeStart)
         }
         async fn stop(&self, _: &str) -> Result<(), String> {
             if self.cleanup_fails.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4520,8 +4573,8 @@ mod tests {
         assert!(failed["failures"][0]["detail"]
             .as_str()
             .unwrap()
-            .contains("OCI readiness failed"));
-        assert!(failed["failures"][0]["detail"]
+            .contains(&TaskStartError::RuntimeStart.to_string()));
+        assert!(!failed["failures"][0]["detail"]
             .as_str()
             .unwrap()
             .contains("rootfs removal denied"));

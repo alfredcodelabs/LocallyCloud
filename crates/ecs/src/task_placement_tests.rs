@@ -12,6 +12,7 @@ const PLACEMENT_VPC: &str = "vpc-placement";
 #[derive(Default)]
 struct Runtime {
     tasks: Mutex<HashMap<String, TaskRuntimeStatus>>,
+    bridge_start_error: Mutex<Option<TaskStartError>>,
 }
 
 #[async_trait]
@@ -74,7 +75,7 @@ impl TaskRuntime for Runtime {
         Ok(())
     }
 
-    async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String> {
+    async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, TaskStartError> {
         assert_eq!(task.ec2.as_ref().unwrap().instance_id, "i-placement");
         self.tasks
             .lock()
@@ -91,9 +92,12 @@ impl TaskRuntime for Runtime {
         &self,
         task: &TaskLaunch,
         host_port: Option<u16>,
-    ) -> Result<Option<TaskNetworkBinding>, String> {
+    ) -> Result<Option<TaskNetworkBinding>, TaskStartError> {
         assert!(task.ec2.is_some());
         assert!(task.subnets.is_empty() && task.security_groups.is_empty());
+        if let Some(error) = self.bridge_start_error.lock().unwrap().take() {
+            return Err(error);
+        }
         self.tasks
             .lock()
             .unwrap()
@@ -507,6 +511,28 @@ async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
         .unwrap()
         .contains("TCP host port 12345"));
     assert!(runtime.tasks.lock().unwrap().is_empty());
+
+    *runtime.bridge_start_error.lock().unwrap() =
+        Some(TaskStartError::HostPortUnavailable(Some(18080)));
+    let failed = call(&handler, "RunTask", launch("static", "raced")).await;
+    let task = &failed["failures"][0];
+    assert_eq!(task["reason"], "RESOURCE:INIT_ERROR");
+    assert_eq!(
+        task["detail"],
+        "Unable to reserve TCP host port 18080 on the EC2 container instance"
+    );
+    let described = call(
+        &handler,
+        "DescribeTasks",
+        json!({"cluster":"placement", "tasks":[task["arn"]]}),
+    )
+    .await;
+    assert_eq!(described["tasks"][0]["lastStatus"], "STOPPED");
+    assert_eq!(described["tasks"][0]["stoppedReason"], task["detail"]);
+    assert_eq!(described["tasks"][0]["stopCode"], "TaskFailedToStart");
+    let replayed = call(&handler, "RunTask", launch("static", "raced")).await;
+    assert_eq!(replayed["tasks"][0]["taskArn"], task["arn"]);
+    assert_eq!(replayed["tasks"][0]["stoppedReason"], task["detail"]);
 
     let started = call(&handler, "RunTask", launch("static", "first")).await;
     let task = &started["tasks"][0];

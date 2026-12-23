@@ -100,9 +100,9 @@ impl PlacementFailure {
 
     fn detail(&self) -> Option<String> {
         match self {
-            Self::Ports(Some(port)) => Some(format!(
-                "Unable to reserve TCP host port {port} on the EC2 container instance"
-            )),
+            Self::Ports(Some(port)) => {
+                Some(TaskStartError::HostPortUnavailable(Some(*port)).to_string())
+            }
             _ => None,
         }
     }

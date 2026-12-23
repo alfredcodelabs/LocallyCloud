@@ -19,7 +19,7 @@ use locallycloud_core::integration::ecs::Ec2TaskPlacement;
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::InstanceRuntime;
 use locallycloud_ecs::{
-    TaskLaunch, TaskNetworkBinding, TaskNetworkInfo, TaskRuntime, TaskRuntimeStatus,
+    TaskLaunch, TaskNetworkBinding, TaskNetworkInfo, TaskRuntime, TaskRuntimeStatus, TaskStartError,
 };
 use serde_json::Value;
 use tokio::io;
@@ -251,14 +251,16 @@ struct StartupCleanup {
     armed: bool,
 }
 impl StartupCleanup {
-    async fn fail(&mut self, reason: String) -> String {
+    async fn fail(&mut self, reason: TaskStartError) -> TaskStartError {
         self.lock.take();
-        let cleanup = cleanup_task(&self.runtime, &self.roots, &self.task_id).await;
-        self.armed = false;
-        match cleanup {
-            Ok(_) => reason,
-            Err(error) => format!("{reason}; cleanup pending for {}: {error}", self.task_id),
+        if cleanup_task(&self.runtime, &self.roots, &self.task_id)
+            .await
+            .is_err()
+        {
+            tracing::warn!(task_id = %self.task_id, cause_code = "startup_cleanup_pending", "ECS task cleanup pending");
         }
+        self.armed = false;
+        reason
     }
 }
 impl Drop for StartupCleanup {
@@ -268,8 +270,8 @@ impl Drop for StartupCleanup {
             let roots = self.roots.clone();
             let task_id = self.task_id.clone();
             tokio::spawn(async move {
-                if let Err(error) = cleanup_task(&runtime, &roots, &task_id).await {
-                    tracing::warn!(%task_id, %error, "cancelled ECS startup cleanup pending");
+                if cleanup_task(&runtime, &roots, &task_id).await.is_err() {
+                    tracing::warn!(%task_id, cause_code = "startup_cancelled_cleanup_pending", "ECS task cleanup pending");
                 }
             });
         }
@@ -469,11 +471,11 @@ impl TaskRuntime for EcsOciRuntime {
         parse_ecr_image(image, account, region).map(|_| ())
     }
 
-    async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String> {
-        let subnet = task.subnets.first().ok_or("One subnet is required")?;
+    async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, TaskStartError> {
+        let subnet = task.subnets.first().ok_or(TaskStartError::Network)?;
         self.ec2
             .network_selection(&task.account, &task.region, subnet, &task.security_groups)
-            .ok_or("Subnet or security group is unavailable")?;
+            .ok_or(TaskStartError::Network)?;
         self.start_task(task, TaskNetworkMode::Awsvpc(subnet))
             .await
             .map(|started| started.network)
@@ -483,10 +485,13 @@ impl TaskRuntime for EcsOciRuntime {
         &self,
         task: &TaskLaunch,
         host_port: Option<u16>,
-    ) -> Result<Option<TaskNetworkBinding>, String> {
-        let placement = task.ec2.as_ref().ok_or("Bridge requires EC2 placement")?;
+    ) -> Result<Option<TaskNetworkBinding>, TaskStartError> {
+        let placement = task
+            .ec2
+            .as_ref()
+            .ok_or(TaskStartError::InstanceUnavailable)?;
         if host_port.is_some() != (task.port != TaskLaunch::NO_APPLICATION_PORT) {
-            return Err("Bridge host and container ports must be supplied together".into());
+            return Err(TaskStartError::Network);
         }
         self.start_task(
             task,
@@ -539,8 +544,9 @@ impl EcsOciRuntime {
         &self,
         task: &TaskLaunch,
         mode: TaskNetworkMode<'_>,
-    ) -> Result<StartedTask, String> {
-        let (repo, reference) = parse_ecr_image(&task.image, &task.account, &task.region)?;
+    ) -> Result<StartedTask, TaskStartError> {
+        let (repo, reference) = parse_ecr_image(&task.image, &task.account, &task.region)
+            .map_err(|_| TaskStartError::ImageConfiguration)?;
         if let Some(role_arn) = &task.execution_role_arn {
             self.ecr
                 .authorize_image_pull(
@@ -552,7 +558,8 @@ impl EcsOciRuntime {
                         session_name: "ecs".into(),
                     },
                 )
-                .await?;
+                .await
+                .map_err(|_| TaskStartError::ImagePullDenied)?;
         } else if self
             .registry
             .upgrade()
@@ -562,29 +569,32 @@ impl EcsOciRuntime {
             })
             .is_some_and(|evaluator| evaluator.strict_sigv4_required())
         {
-            return Err("An execution role is required to pull an ECR image in strict mode".into());
+            return Err(TaskStartError::ImagePullDenied);
         }
         let (config, layers) = self
             .ecr
             .image_blobs_async(&task.account, &task.region, repo, reference)
-            .await?
-            .ok_or("ECR image was not found or has unsupported layer media type")?;
+            .await
+            .map_err(|_| TaskStartError::ImagePull)?
+            .ok_or(TaskStartError::ImagePull)?;
         let task_id = task.task_id.clone();
         let work = locallycloud_compute::private_dir::work_dir("ecs");
-        locallycloud_compute::private_dir::ensure(&work).map_err(|error| error.to_string())?;
+        locallycloud_compute::private_dir::ensure(&work)
+            .map_err(|_| TaskStartError::RuntimeStart)?;
         let root = work.join(&task_id);
         if root.exists() {
-            return Err("Task rootfs already exists".into());
+            return Err(TaskStartError::RuntimeStart);
         }
         let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
         let start_lock = lifecycle.clone().lock_owned().await;
         self.roots
             .lock()
-            .map_err(|_| "Task ownership unavailable")?
+            .map_err(|_| TaskStartError::RuntimeStart)?
             .register(
                 task_id.clone(),
                 TaskResources::new(root.clone(), lifecycle.clone()),
-            )?;
+            )
+            .map_err(|_| TaskStartError::RuntimeStart)?;
         let mut startup = StartupCleanup {
             runtime: self.runtime.clone(),
             roots: self.roots.clone(),
@@ -601,25 +611,27 @@ impl EcsOciRuntime {
         .await;
         let (result, start_lock) = match materialized {
             Ok(result) => result,
-            Err(error) => return Err(startup.fail(error.to_string()).await),
+            Err(_) => return Err(startup.fail(TaskStartError::RuntimeStart).await),
         };
         startup.lock = Some(start_lock);
         let image = match result {
             Ok(defaults) => defaults,
-            Err(error) => return Err(startup.fail(error).await),
+            Err(_) => return Err(startup.fail(TaskStartError::ImageConfiguration).await),
         };
         let command = image.arguments(task.entry_point.as_deref(), task.command.as_deref());
         if command.is_empty() {
-            return Err(startup.fail("Image has no command".into()).await);
+            return Err(startup.fail(TaskStartError::MissingCommand).await);
         }
         let mut env = image.env;
         env.extend(task.environment.clone());
         let boot = match &task.ec2 {
-            Some(placement) => match self.instances.acquire_task_boot(
-                &task.account, &task.region, placement, mode.subnet(),
-            ).await {
+            Some(placement) => match self
+                .instances
+                .acquire_task_boot(&task.account, &task.region, placement, mode.subnet())
+                .await
+            {
                 Some(boot) => Some(boot),
-                None => return Err(startup.fail("EC2 container instance is disconnected or outside the task subnet's VPC and Availability Zone".into()).await),
+                None => return Err(startup.fail(TaskStartError::InstanceUnavailable).await),
             },
             None => None,
         };
@@ -633,7 +645,7 @@ impl EcsOciRuntime {
                     &task.security_groups,
                     &task_id,
                 )
-                .ok_or("Unable to reserve task network interface"),
+                .ok_or(TaskStartError::Network),
             TaskNetworkMode::Bridge {
                 placement,
                 host_port,
@@ -648,19 +660,17 @@ impl EcsOciRuntime {
                 )
                 .map_err(|error| match error {
                     locallycloud_ec2::BridgeNetworkError::InstanceUnavailable => {
-                        "EC2 instance network is unavailable"
+                        TaskStartError::InstanceUnavailable
                     }
                     locallycloud_ec2::BridgeNetworkError::PortUnavailable => {
-                        "EC2 host port is unavailable"
+                        TaskStartError::HostPortUnavailable(host_port)
                     }
-                    locallycloud_ec2::BridgeNetworkError::Internal => {
-                        "Unable to reserve EC2 task network"
-                    }
+                    locallycloud_ec2::BridgeNetworkError::Internal => TaskStartError::Network,
                 }),
         };
         let network = match network {
             Ok(network) => Arc::new(network),
-            Err(reason) => return Err(startup.fail(reason.into()).await),
+            Err(reason) => return Err(startup.fail(reason).await),
         };
         let hostname = match self
             .endpoint
@@ -670,9 +680,7 @@ impl EcsOciRuntime {
         {
             Some(hostname) => hostname,
             None => {
-                return Err(startup
-                    .fail("Invalid task SDK endpoint hostname".into())
-                    .await)
+                return Err(startup.fail(TaskStartError::Network).await);
             }
         };
         let tls = match self
@@ -685,11 +693,7 @@ impl EcsOciRuntime {
             .await
         {
             Ok(tls) => tls.clone(),
-            Err(error) => {
-                return Err(startup
-                    .fail(format!("Task TLS setup failed: {error}"))
-                    .await)
-            }
+            Err(_) => return Err(startup.fail(TaskStartError::Network).await),
         };
         let prepared = match PreparedGuest::prepare_with_endpoint(
             self.registry.clone(),
@@ -702,7 +706,7 @@ impl EcsOciRuntime {
         .await
         {
             Ok(prepared) => prepared,
-            Err(error) => return Err(startup.fail(error).await),
+            Err(_) => return Err(startup.fail(TaskStartError::Network).await),
         };
         prepared.inject_env(&mut env);
         let setup = Arc::new(GuestSetup {
@@ -732,23 +736,18 @@ impl EcsOciRuntime {
                 &configured,
                 &ca,
             )
-            .map_err(|error| format!("Task trust setup failed: {error}"))?;
-            install_resolver(&root_for_trust)
-                .map_err(|error| format!("Task resolver setup failed: {error}"))?;
+            .map_err(|_| TaskStartError::ImageConfiguration)?;
+            install_resolver(&root_for_trust).map_err(|_| TaskStartError::ImageConfiguration)?;
             for key in ["AWS_CA_BUNDLE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
                 env.insert(key.into(), bundle.into());
             }
-            Ok::<_, String>(env)
+            Ok::<_, TaskStartError>(env)
         })
         .await
         {
             Ok(Ok(env)) => env,
             Ok(Err(error)) => return Err(startup.fail(error).await),
-            Err(error) => {
-                return Err(startup
-                    .fail(format!("Task trust worker failed: {error}"))
-                    .await)
-            }
+            Err(_) => return Err(startup.fail(TaskStartError::RuntimeStart).await),
         };
         let spec = TaskSpec {
             working_dir: image.working_dir,
@@ -763,8 +762,8 @@ impl EcsOciRuntime {
         };
         let runtime = match self.runtime() {
             Ok(runtime) => runtime,
-            Err(error) => {
-                return Err(startup.fail(error).await);
+            Err(_) => {
+                return Err(startup.fail(TaskStartError::RuntimeUnavailable).await);
             }
         };
         let advertised_port = match mode {
@@ -800,10 +799,11 @@ impl EcsOciRuntime {
             .start_isolated_task(&task_id, &spec, task.cpu, setup, root_filesystem)
             .await;
         if let Err(error) = launch {
-            let reason = if boot.is_some() {
-                "Unable to start isolated EC2 task".into()
-            } else {
-                error.to_string()
+            let reason = match error {
+                RuntimeError::OciRuntimeNotFound { .. } => TaskStartError::RuntimeUnavailable,
+                RuntimeError::ExecutionFailed { .. }
+                | RuntimeError::TaskNotFound { .. }
+                | RuntimeError::TaskAlreadyCompleted { .. } => TaskStartError::RuntimeStart,
             };
             return Err(startup.fail(reason).await);
         }
@@ -842,14 +842,14 @@ impl EcsOciRuntime {
         };
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
-            Err(error) => {
-                return Err(startup.fail(error.to_string()).await);
+            Err(_) => {
+                return Err(startup.fail(TaskStartError::Network).await);
             }
         };
         let endpoint = match listener.local_addr() {
             Ok(endpoint) => endpoint,
-            Err(error) => {
-                return Err(startup.fail(error.to_string()).await);
+            Err(_) => {
+                return Err(startup.fail(TaskStartError::Network).await);
             }
         };
         let published = self
@@ -866,7 +866,7 @@ impl EcsOciRuntime {
                 true
             });
         if !published {
-            return Err(startup.fail("Unable to publish task endpoint".into()).await);
+            return Err(startup.fail(TaskStartError::Network).await);
         }
         let proxy = tokio::spawn(serve_task_proxy(
             listener,
@@ -889,7 +889,7 @@ impl EcsOciRuntime {
             resources.proxy = Some(proxy);
         } else {
             proxy.abort();
-            return Err("Task cleanup raced with startup".into());
+            return Err(TaskStartError::RuntimeStart);
         }
         startup.armed = false;
         Ok(started)

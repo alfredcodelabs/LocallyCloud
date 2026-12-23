@@ -33,13 +33,13 @@ impl TaskRuntime for Runtime {
     ) -> Result<(), String> {
         Ok(())
     }
-    async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, String> {
+    async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, TaskStartError> {
         let mut live = self.live.lock().unwrap();
         live.insert(task.task_id.clone());
         self.peak_live.fetch_max(live.len(), Ordering::SeqCst);
         self.launches.lock().unwrap().push(task.clone());
         if self.fail_start.load(Ordering::SeqCst) {
-            return Err("injected task startup failure".into());
+            return Err(TaskStartError::RuntimeStart);
         }
         Ok(TaskNetworkInfo {
             eni_id: format!("eni-{}", task.task_id),
@@ -1869,7 +1869,7 @@ async fn stopped_task_listing_preserves_failed_service_ownership_and_diagnostics
         .await
         .unwrap_err();
     assert!(
-        matches!(error,EcsError::Client(ref message) if message.contains("injected task startup failure"))
+        matches!(error,EcsError::Client(ref message) if message.contains(&TaskStartError::RuntimeStart.to_string()))
     );
     assert!(runtime.live.lock().unwrap().is_empty());
     let all = handler
@@ -1899,7 +1899,7 @@ async fn stopped_task_listing_preserves_failed_service_ownership_and_diagnostics
         .unwrap();
     assert_eq!(
         described["tasks"][0]["stoppedReason"],
-        "injected task startup failure"
+        TaskStartError::RuntimeStart.to_string()
     );
     assert_eq!(described["tasks"][0]["desiredStatus"], "STOPPED");
     assert!(handler
@@ -2102,7 +2102,7 @@ async fn fargate_service_transitions_roll_forward_and_preserve_existing_tasks_on
     assert!(accepted["service"]["events"][0]["message"]
         .as_str()
         .unwrap()
-        .contains("injected"));
+        .contains(&TaskStartError::RuntimeStart.to_string()));
     assert!(runtime.running(original.rsplit('/').next().unwrap()).await);
     let durable = handler.persistence.as_ref().unwrap().restore().unwrap();
     assert_eq!(

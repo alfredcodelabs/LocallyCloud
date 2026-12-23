@@ -10,7 +10,7 @@ pub const TARGET_PREFIX: &str = "AmazonEC2ContainerServiceV20141113";
 
 pub use service::{
     TaskLaunch, TaskLogConfiguration, TaskNetworkBinding, TaskNetworkInfo, TaskRuntime,
-    TaskRuntimeStatus,
+    TaskRuntimeStatus, TaskStartError,
 };
 
 pub fn register(registry: &Arc<ServiceRegistry>) {
