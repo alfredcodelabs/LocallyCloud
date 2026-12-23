@@ -131,6 +131,7 @@ pub(super) fn endpoint_enis(
             description: "VPC Endpoint Interface".into(),
             owner: account.into(),
             group_ids: groups.to_vec(),
+            source_dest_check: default_source_dest_check(),
         });
     }
     Ok(enis)

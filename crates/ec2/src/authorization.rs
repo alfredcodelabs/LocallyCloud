@@ -152,7 +152,28 @@ impl Ec2Handler {
         let state = self.scopes.lock().map_err(|_| {
             Ec2Error::new("InternalError", "EC2 authorization topology unavailable")
         })?;
-        let scope = state.get(&key);
+        let instance_attribute = match action {
+            "ModifyInstanceAttribute" => {
+                let (id, enabled) = instance_describe::source_dest_check_update(input)?;
+                Some((id, Some(enabled)))
+            }
+            "DescribeInstanceAttribute" => {
+                Some((instance_describe::attribute_instance_id(input)?, None))
+            }
+            _ => None,
+        };
+        let scope = match instance_attribute {
+            Some((id, _)) => self
+                .owned_resource_key(
+                    &state,
+                    &request.account_id,
+                    &request.region,
+                    ResourceKind::Instance,
+                    id,
+                )
+                .and_then(|key| state.get(&key)),
+            None => state.get(&key),
+        };
         let mut resources = Vec::new();
         let mut vpc = input.one("VpcId")?.map(str::to_owned);
         if let Some(subnet) = input.one("SubnetId")? {
@@ -175,11 +196,28 @@ impl Ec2Handler {
                     .map(|value| value.vpc_id.clone())
             });
         }
-        if action == "DescribeInstanceAttribute" {
-            resources.push(arn(
-                "instance",
-                instance_describe::attribute_instance_id(input)?,
-            ));
+        if let Some((id, enabled)) = instance_attribute {
+            if let Some(enabled) = enabled {
+                let attribute = instance_describe::SOURCE_DEST_CHECK;
+                context.insert("ec2:Attribute".into(), vec![attribute.into()]);
+                context.insert(
+                    format!("ec2:Attribute/{attribute}"),
+                    vec![enabled.to_string()],
+                );
+            }
+            if let Some((scope, instance)) =
+                scope.and_then(|scope| scope.instances.get(id).map(|instance| (scope, instance)))
+            {
+                context.insert("ec2:InstanceID".into(), vec![id.into()]);
+                context.insert(
+                    "ec2:InstanceType".into(),
+                    vec![instance.spec.instance_type.clone()],
+                );
+                if let Some(subnet) = scope.subnets.get(&instance.spec.subnet_id) {
+                    context.insert("ec2:AvailabilityZone".into(), vec![subnet.zone.clone()]);
+                }
+            }
+            resources.push(arn("instance", id));
         } else if action.starts_with("Describe") || action.starts_with("List") {
             resources.push("*".into());
         } else {
@@ -746,6 +784,21 @@ mod tests {
         assert_eq!(status, 400, "{body}");
         assert!(body.contains("<Code>InvalidParameterValue</Code>"));
         assert_eq!(policy.calls.lock().unwrap().len(), 1);
+
+        let write =
+            format!("Action=ModifyInstanceAttribute&InstanceId={id}&SourceDestCheck.Value=false");
+        assert_eq!(response(&handler, request(&write)).await.0, 403);
+        policy
+            .allowed
+            .lock()
+            .unwrap()
+            .push(("ec2:ModifyInstanceAttribute".into(), arn.clone()));
+        assert_eq!(response(&handler, request(&write)).await.0, 200);
+        let calls = policy.calls.lock().unwrap();
+        let write = calls.last().unwrap();
+        assert_eq!(write.resource, arn);
+        assert_eq!(write.context["ec2:Attribute"], ["sourceDestCheck"]);
+        assert_eq!(write.context["ec2:Attribute/sourceDestCheck"], ["false"]);
     }
 
     #[tokio::test]

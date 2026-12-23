@@ -399,6 +399,7 @@ impl Persistence {
                     description: format!("Primary network interface for {}", spec.instance_id),
                     owner: instance.owner.clone(),
                     group_ids: spec.security_group_ids.clone(),
+                    source_dest_check: default_source_dest_check(),
                 };
                 if let Some(previous) = scope.network_interfaces.get(&instance.eni_id) {
                     if previous.owner != eni.owner

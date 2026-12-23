@@ -145,6 +145,12 @@ struct NetworkInterface {
     description: String,
     owner: String,
     group_ids: Vec<String>,
+    #[serde(default = "default_source_dest_check")]
+    source_dest_check: bool,
+}
+
+const fn default_source_dest_check() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -804,6 +810,7 @@ impl Ec2Handler {
                 description: format!("Primary network interface for managed service {task_id}"),
                 owner: account.into(),
                 group_ids: group_ids.to_vec(),
+                source_dest_check: default_source_dest_check(),
             },
         );
         scope.task_networks.insert(eni_id.clone(), task_id.into());
@@ -1202,6 +1209,7 @@ impl Ec2Handler {
                     description: "Managed ALB source network interface".into(),
                     owner: account.into(),
                     group_ids: security_group_ids.to_vec(),
+                    source_dest_check: default_source_dest_check(),
                 },
             );
             scope.task_networks.insert(eni_id.clone(), task_id.clone());
@@ -1313,6 +1321,7 @@ impl Ec2Handler {
                 Ok(format!("<vpc>{}</vpc>", vpc_xml(&vpc, None)))
             }
             "ModifyVpcAttribute" => self.modify_vpc_attribute(key, input),
+            "ModifyInstanceAttribute" => self.modify_instance_attribute(req, input),
             "DescribeVpcAttribute" => self.describe_vpc_attribute(key, input),
             "DescribeVpcs" => self.describe_visible_vpcs(req, input),
             "DescribeNetworkAcls" => self.describe_network_acls(key, req, input),
@@ -1877,6 +1886,7 @@ impl Ec2Handler {
             description: description.into(),
             owner: account.into(),
             group_ids,
+            source_dest_check: default_source_dest_check(),
         };
         let mut changes = vec![Change::put("eni", &id, &eni)?];
         if let Some(token) = token_key.as_ref() {
@@ -2634,6 +2644,7 @@ impl Ec2Handler {
                 description: format!("Primary network interface for {}", spec.instance_id),
                 owner: req.account_id.clone(),
                 group_ids: ids,
+                source_dest_check: default_source_dest_check(),
             };
             let eni_id = eni.id.clone();
             let instance = Instance {
@@ -3295,23 +3306,27 @@ fn instance_xml(instance: &Instance, scope: &ScopeState) -> String {
                 escape(&profile.id)
             )
         });
-    let interface =
-        scope
-            .network_interfaces
-            .get(&instance.eni_id)
-            .map_or_else(String::new, |eni| {
-                format!(
-                    "<item><networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId>\
+    let eni = scope.network_interfaces.get(&instance.eni_id);
+    let source_dest_check = eni.map_or_else(String::new, |eni| {
+        format!(
+            "<sourceDestCheck>{}</sourceDestCheck>",
+            eni.source_dest_check
+        )
+    });
+    let interface = eni.map_or_else(String::new, |eni| {
+        format!(
+            "<item><networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId>\
                  <vpcId>{}</vpcId><privateIpAddress>{}</privateIpAddress><status>in-use</status>\
+                 {source_dest_check}\
                  <attachment><deviceIndex>0</deviceIndex><status>attached</status>\
                  <deleteOnTermination>true</deleteOnTermination></attachment></item>",
-                    escape(&eni.id),
-                    escape(&eni.subnet_id),
-                    escape(&eni.vpc_id),
-                    eni.private_ip
-                )
-            });
-    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId><groupSet>{groups}</groupSet>{profile}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
+            escape(&eni.id),
+            escape(&eni.subnet_id),
+            escape(&eni.vpc_id),
+            eni.private_ip
+        )
+    });
+    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId>{source_dest_check}<groupSet>{groups}</groupSet>{profile}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
 }
 
 const MAX_HEALTH_STATUS_LINE_BYTES: u64 = 128;
@@ -3601,6 +3616,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "StartInstances",
         "DescribeInstances",
         "DescribeInstanceAttribute",
+        "ModifyInstanceAttribute",
         "DescribeInstanceTypes",
         "DescribeTags",
         "DescribeImages",
@@ -4400,8 +4416,8 @@ fn eni_xml_with_projection(
         })
         .collect::<String>();
     let endpoint_owned = projection.endpoint_owned;
-    format!("<networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId><vpcId>{}</vpcId><availabilityZone>{}</availabilityZone><description>{}</description><ownerId>{}</ownerId><requesterManaged>{endpoint_owned}</requesterManaged><interfaceType>{}</interfaceType><status>{}</status><privateIpAddress>{}</privateIpAddress><sourceDestCheck>true</sourceDestCheck><groupSet>{groups}</groupSet><tagSet/><privateIpAddressesSet><item><privateIpAddress>{}</privateIpAddress><primary>true</primary></item></privateIpAddressesSet><ipv6AddressesSet/>",
-        escape(&eni.id), escape(&eni.subnet_id), escape(&eni.vpc_id), escape(&eni.zone), escape(&eni.description), escape(&eni.owner), projection.interface_type(), projection.status, eni.private_ip, eni.private_ip)
+    format!("<networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId><vpcId>{}</vpcId><availabilityZone>{}</availabilityZone><description>{}</description><ownerId>{}</ownerId><requesterManaged>{endpoint_owned}</requesterManaged><interfaceType>{}</interfaceType><status>{}</status><privateIpAddress>{}</privateIpAddress><sourceDestCheck>{}</sourceDestCheck><groupSet>{groups}</groupSet><tagSet/><privateIpAddressesSet><item><privateIpAddress>{}</privateIpAddress><primary>true</primary></item></privateIpAddressesSet><ipv6AddressesSet/>",
+        escape(&eni.id), escape(&eni.subnet_id), escape(&eni.vpc_id), escape(&eni.zone), escape(&eni.description), escape(&eni.owner), projection.interface_type(), projection.status, eni.private_ip, eni.source_dest_check, eni.private_ip)
 }
 
 // Small scopes keep the cheaper scan; larger occupied scopes use a bounded bitmap.

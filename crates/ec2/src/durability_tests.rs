@@ -617,6 +617,71 @@ async fn stopped_fixture(runtime: Arc<dyn InstanceRuntime>) -> (TestDb, Ec2Handl
 }
 
 #[tokio::test]
+async fn instance_source_dest_check_persists_on_the_primary_interface() {
+    // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ModifyInstanceAttribute.html
+    let (db, handler, spec) = stopped_fixture(super::tests::mock_runtime(false).await).await;
+    let instance = spec.instance_id;
+    let list = format!("Action=DescribeInstances&InstanceId.1={instance}");
+    let read =
+        format!("Action=DescribeInstanceAttribute&InstanceId={instance}&Attribute=sourceDestCheck");
+    let write =
+        format!("Action=ModifyInstanceAttribute&InstanceId={instance}&SourceDestCheck.Value=");
+    assert!(ok(&handler, &read)
+        .await
+        .contains("<sourceDestCheck><value>true</value></sourceDestCheck>"));
+    let (status, body) = call(
+        &handler,
+        "111",
+        "us-east-1",
+        &format!("{write}false&DryRun=true"),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("DryRunOperation"));
+    let (status, body) = call(&handler, "222", "us-east-1", &format!("{write}false")).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("InvalidInstanceID.NotFound"));
+    let (status, body) = call(&handler, "111", "us-east-1", &format!("{write}invalid")).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("InvalidParameterValue"));
+
+    db.sql("CREATE TRIGGER deny_eni_update BEFORE UPDATE ON ec2_records WHEN NEW.kind='eni' BEGIN SELECT RAISE(FAIL,'test ENI write failure'); END;");
+    assert_eq!(
+        call(&handler, "111", "us-east-1", &format!("{write}false"))
+            .await
+            .0,
+        500
+    );
+    assert!(ok(&handler, &read)
+        .await
+        .contains("<sourceDestCheck><value>true</value></sourceDestCheck>"));
+    db.sql("DROP TRIGGER deny_eni_update;");
+
+    assert!(ok(&handler, &format!("{write}false"))
+        .await
+        .contains("<return>true</return>"));
+    drop(handler);
+    let handler = db.handler(7).unwrap();
+    let instance = ok(&handler, &list).await;
+    assert_eq!(
+        instance
+            .matches("<sourceDestCheck>false</sourceDestCheck>")
+            .count(),
+        2
+    );
+    let eni = id(&instance, "networkInterfaceId");
+    let network = ok(
+        &handler,
+        &format!("Action=DescribeNetworkInterfaces&NetworkInterfaceId.1={eni}"),
+    )
+    .await;
+    assert!(network.contains("<sourceDestCheck>false</sourceDestCheck>"));
+    assert!(ok(&handler, &read)
+        .await
+        .contains("<sourceDestCheck><value>false</value></sourceDestCheck>"));
+}
+
+#[tokio::test]
 async fn start_instances_restores_same_identity_network_and_is_idempotent_and_scoped() {
     use std::sync::atomic::Ordering;
     let runtime = super::tests::mock_runtime(false).await;

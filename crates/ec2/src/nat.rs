@@ -1068,6 +1068,7 @@ mod tests {
                 description: String::new(),
                 owner: "111".into(),
                 group_ids: Vec::new(),
+                source_dest_check: default_source_dest_check(),
             },
         );
         for (id, subnet, cidr) in [

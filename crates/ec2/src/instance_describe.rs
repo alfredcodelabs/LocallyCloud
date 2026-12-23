@@ -1,17 +1,21 @@
-//! Query reads for native instance capacity and immutable launch settings.
+//! Query operations for native instance capacity and attributes.
 use std::borrow::Cow;
 
 use super::images::{
     filter_matches, ARCHITECTURE, LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_MEMORY_MIB,
     LOCAL_IMAGE_HTTP_VCPUS,
 };
-use super::{escape, Ec2Error, Ec2Handler, Input, ResourceKind, ServiceRequest};
+use super::{
+    escape, Change, Ec2Error, Ec2Handler, Input, InstanceState, ResourceKind, ServiceRequest,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 const MAX_INSTANCE_TYPES: usize = 100;
 const MIN_PAGE_SIZE: u16 = 5;
 const MAX_PAGE_SIZE: u16 = 100;
 const BURSTABLE: bool = false;
+pub(super) const SOURCE_DEST_CHECK: &str = "sourceDestCheck";
+const SOURCE_DEST_CHECK_VALUE: &str = "SourceDestCheck.Value";
 
 pub(super) fn describe_types(input: &Input) -> Result<String, Ec2Error> {
     let memory = LOCAL_IMAGE_HTTP_MEMORY_MIB.to_string();
@@ -109,7 +113,7 @@ impl Ec2Handler {
             .scopes
             .lock()
             .map_err(|_| Self::sharing_unavailable())?;
-        let instance = self
+        let (scope, instance) = self
             .owned_resource_key(
                 &states,
                 &request.account_id,
@@ -117,7 +121,10 @@ impl Ec2Handler {
                 ResourceKind::Instance,
                 id,
             )
-            .and_then(|key| states.get(&key)?.instances.get(id))
+            .and_then(|key| {
+                let scope = states.get(&key)?;
+                scope.instances.get(id).map(|instance| (scope, instance))
+            })
             .ok_or_else(|| {
                 Ec2Error::new("InvalidInstanceID.NotFound", "The instance does not exist")
             })?;
@@ -126,6 +133,10 @@ impl Ec2Handler {
             // A natural exit of the OCI instance transitions it to Terminated.
             "instanceInitiatedShutdownBehavior" => Some(Cow::Borrowed("terminate")),
             "instanceType" => Some(Cow::Borrowed(instance.spec.instance_type.as_str())),
+            SOURCE_DEST_CHECK => scope
+                .network_interfaces
+                .get(&instance.eni_id)
+                .map(|eni| Cow::Owned(eni.source_dest_check.to_string())),
             "userData" => instance
                 .spec
                 .user_data
@@ -143,6 +154,86 @@ impl Ec2Handler {
         }
         Ok(response)
     }
+
+    pub(super) fn modify_instance_attribute(
+        &self,
+        request: &ServiceRequest,
+        input: &Input,
+    ) -> Result<String, Ec2Error> {
+        let (id, enabled) = source_dest_check_update(input)?;
+        let mut states = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let key = self
+            .owned_resource_key(
+                &states,
+                &request.account_id,
+                &request.region,
+                ResourceKind::Instance,
+                id,
+            )
+            .ok_or_else(|| {
+                Ec2Error::new("InvalidInstanceID.NotFound", "The instance does not exist")
+            })?;
+        let scope = states.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
+        let instance = scope
+            .instances
+            .get(id)
+            .ok_or_else(Self::sharing_unavailable)?;
+        if !matches!(
+            instance.state,
+            InstanceState::Running | InstanceState::Stopped
+        ) {
+            return Err(Ec2Error::new(
+                "IncorrectInstanceState",
+                "The instance must be running or stopped",
+            ));
+        }
+        let eni = scope
+            .network_interfaces
+            .get_mut(&instance.eni_id)
+            .filter(|eni| eni.owner == request.account_id)
+            .ok_or_else(Self::sharing_unavailable)?;
+        Input::check_dry_run(query_alias(input, "DryRun", "dryRun")?)?;
+        if eni.source_dest_check != enabled {
+            let mut proposed = eni.clone();
+            proposed.source_dest_check = enabled;
+            self.persist(&key, &[Change::put("eni", &proposed.id, &proposed)?])?;
+            *eni = proposed;
+        }
+        Ok("<return>true</return>".into())
+    }
+}
+
+pub(super) fn source_dest_check_update(input: &Input) -> Result<(&str, bool), Ec2Error> {
+    input.allow(&[
+        "Action",
+        "Version",
+        "DryRun",
+        "dryRun",
+        "InstanceId",
+        "instanceId",
+        "Attribute",
+        "attribute",
+        SOURCE_DEST_CHECK_VALUE,
+    ])?;
+    if let Some(attribute) = query_alias(input, "Attribute", "attribute")? {
+        if attribute != SOURCE_DEST_CHECK {
+            return Err(Ec2Error::unsupported(attribute));
+        }
+    }
+    let id = attribute_instance_id(input)?;
+    let enabled = input
+        .required(SOURCE_DEST_CHECK_VALUE)?
+        .parse::<bool>()
+        .map_err(|_| {
+            Ec2Error::new(
+                "InvalidParameterValue",
+                "SourceDestCheck must be true or false",
+            )
+        })?;
+    Ok((id, enabled))
 }
 
 pub(super) fn attribute_instance_id(input: &Input) -> Result<&str, Ec2Error> {
