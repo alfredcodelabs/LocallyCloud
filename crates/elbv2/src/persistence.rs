@@ -42,6 +42,8 @@ pub(crate) struct SavedListener {
     pub arn: String,
     pub port: u16,
     pub target_group_arn: String,
+    #[serde(default)]
+    pub rules: rules::Rules,
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SavedAlb {
@@ -72,6 +74,11 @@ impl SavedAlb {
                     arn: l.arn.clone(),
                     port: l.port,
                     target_group_arn: l.target_group_arn.clone(),
+                    rules: l
+                        .rules
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone(),
                 })
                 .collect(),
         }

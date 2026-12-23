@@ -129,6 +129,7 @@ impl EcsHandler {
             .filter(|((owner, cluster_name, name), service)| {
                 owner == scope
                     && cluster_name == &cluster
+                    && service.status != "DRAINING"
                     && cursor.is_none_or(|cursor| name.as_str() > cursor)
                     && !matches!(input.scheduling_strategy, Some(SchedulingStrategy::Daemon))
                     && !matches!(

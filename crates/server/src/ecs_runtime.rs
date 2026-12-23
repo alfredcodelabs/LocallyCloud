@@ -1,11 +1,10 @@
 //! ECR-backed OCI task runtime with bounded OCI image layers.
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -1210,35 +1209,17 @@ fn materialize(
         root,
         UnpackLimits {
             max_entries: MAX_IMAGE_ENTRIES,
-            max_unpacked_bytes: MAX_UNPACKED_IMAGE_BYTES as u64,
+            max_unpacked_bytes: MAX_UNPACKED_IMAGE_BYTES,
         },
     );
-    let mut total_unpacked = 0usize;
+    let mut remaining = MAX_UNPACKED_IMAGE_BYTES;
     for (layer, compressed) in layers {
         let layer = layer.as_ref();
-        let unpacked = if *compressed {
-            let mut bytes = Vec::new();
-            GzDecoder::new(layer)
-                .take(MAX_UNPACKED_LAYER_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "Invalid gzip OCI layer")?;
-            Cow::Owned(bytes)
+        if *compressed {
+            unpack_image_layer(&mut unpacker, MultiGzDecoder::new(layer), &mut remaining)?;
         } else {
-            Cow::Borrowed(layer)
-        };
-        if unpacked.len() > MAX_UNPACKED_LAYER_BYTES {
-            return Err("Layer too large".into());
+            unpack_image_layer(&mut unpacker, layer, &mut remaining)?;
         }
-        total_unpacked += unpacked.len();
-        if total_unpacked > MAX_UNPACKED_IMAGE_BYTES {
-            return Err("Image too large".into());
-        }
-        unpacker
-            .apply_layer(LayerCompression::None, unpacked.as_ref())
-            .map_err(|error| match error {
-                UnpackError::UnsafePath(_) => "Unsafe OCI layer path".into(),
-                _ => error.to_string(),
-            })?;
     }
     Ok(ImageDefaults {
         entry_point,
@@ -1249,14 +1230,83 @@ fn materialize(
     })
 }
 
+fn unpack_image_layer(
+    unpacker: &mut Unpacker,
+    reader: impl Read,
+    remaining: &mut u64,
+) -> Result<(), String> {
+    let limit = *remaining + 1;
+    let mut bounded = reader.take(limit);
+    let extracted = unpacker.apply_layer(LayerCompression::None, &mut bounded);
+    // Read through the gzip footer and charge even bytes beyond the tar end marker.
+    let drained = if extracted.is_ok() {
+        std::io::copy(&mut bounded, &mut std::io::sink()).map(|_| ())
+    } else {
+        Ok(())
+    };
+    let decoded = limit - bounded.limit();
+    if decoded > *remaining {
+        return Err("Image too large".into());
+    }
+    extracted.map_err(|error| match error {
+        UnpackError::UnsafePath(_) => "Unsafe OCI layer path".into(),
+        _ => error.to_string(),
+    })?;
+    drained.map_err(|error| error.to_string())?;
+    *remaining -= decoded;
+    Ok(())
+}
+
 const MAX_LAYERS: usize = 32;
 const MAX_IMAGE_ENTRIES: u64 = 128 * 1024;
-const MAX_UNPACKED_LAYER_BYTES: usize = 128 * 1024 * 1024;
-const MAX_UNPACKED_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+// A disk and CPU safeguard for all decoded layers, including archive metadata.
+const MAX_UNPACKED_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[test]
+    fn image_layer_stream_counts_bytes_after_tar_end_against_shared_budget() {
+        let root = std::env::temp_dir().join(format!("ecs-layer-stream-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let mut unpacker = Unpacker::new(
+            &root,
+            UnpackLimits {
+                max_entries: MAX_IMAGE_ENTRIES,
+                max_unpacked_bytes: MAX_UNPACKED_IMAGE_BYTES,
+            },
+        );
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&[0; 1536]).unwrap();
+        let gzip = encoder.finish().unwrap();
+        let mut remaining = 2048;
+        let first = unpack_image_layer(
+            &mut unpacker,
+            MultiGzDecoder::new(gzip.as_slice()),
+            &mut remaining,
+        );
+        let after_first = remaining;
+        let too_large = unpack_image_layer(
+            &mut unpacker,
+            MultiGzDecoder::new(gzip.as_slice()),
+            &mut remaining,
+        );
+        let mut corrupt = gzip.clone();
+        let footer = corrupt.len() - 8;
+        corrupt[footer] ^= 1;
+        remaining = 2048;
+        let bad_crc = unpack_image_layer(
+            &mut unpacker,
+            MultiGzDecoder::new(corrupt.as_slice()),
+            &mut remaining,
+        );
+        fs::remove_dir(root).unwrap();
+        assert!(first.is_ok());
+        assert_eq!(after_first, 512);
+        assert_eq!(too_large.unwrap_err(), "Image too large");
+        assert!(bad_crc.is_err());
+    }
 
     #[test]
     fn task_arguments_merge_with_image_defaults() {

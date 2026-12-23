@@ -27,6 +27,17 @@ impl Persistence {
         name: &str,
         value: &Value,
     ) -> Result<(), PersistError> {
+        self.save_on(&self.database.connection()?, scope, kind, name, value)
+    }
+
+    fn save_on(
+        &self,
+        connection: &rusqlite::Connection,
+        scope: &Scope,
+        kind: &str,
+        name: &str,
+        value: &Value,
+    ) -> Result<(), PersistError> {
         let clear = serde_json::to_vec(value)?;
         if clear.len() > MAX_BODY {
             return Err(std::io::Error::other("ECS persisted entity is too large").into());
@@ -34,7 +45,27 @@ impl Persistence {
         let payload = self
             .cipher
             .seal(&["ecs", &scope.account, &scope.region, kind, name], &clear)?;
-        self.database.connection()?.execute("INSERT INTO ecs_control(account,region,kind,name,version,payload) VALUES(?1,?2,?3,?4,1,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET payload=excluded.payload", params![scope.account,scope.region,kind,name,payload])?;
+        connection.execute("INSERT INTO ecs_control(account,region,kind,name,version,payload) VALUES(?1,?2,?3,?4,1,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET payload=excluded.payload", params![scope.account,scope.region,kind,name,payload])?;
+        Ok(())
+    }
+
+    pub(super) fn save_inactive_service(
+        &self,
+        scope: &Scope,
+        name: &str,
+        value: &Value,
+        evicted: Option<(Scope, String)>,
+    ) -> Result<(), PersistError> {
+        let mut connection = self.database.connection()?;
+        let transaction = connection.transaction()?;
+        self.save_on(&transaction, scope, "2service", name, value)?;
+        if let Some((scope, name)) = evicted {
+            transaction.execute(
+                "DELETE FROM ecs_control WHERE account=?1 AND region=?2 AND kind='2service' AND name=?3",
+                params![scope.account, scope.region, name],
+            )?;
+        }
+        transaction.commit()?;
         Ok(())
     }
     pub(super) fn delete(&self, scope: &Scope, kind: &str, name: &str) -> Result<(), PersistError> {
@@ -106,11 +137,10 @@ impl Persistence {
                         service.status = "DRAINING".into();
                         service.desired = 0;
                     }
-                    if !matches!(service.status.as_str(), "ACTIVE" | "DRAINING") {
+                    if !matches!(service.status.as_str(), "ACTIVE" | "DRAINING" | "INACTIVE") {
                         return Err(std::io::Error::other("invalid ECS service status").into());
                     }
-                    if state.services.len() >= 64
-                        || name != format!("{}/{}", service.cluster, service.name)
+                    if name != format!("{}/{}", service.cluster, service.name)
                         || service.desired > MAX_SERVICE_REPLICAS as usize
                         || (service.launch_type == ServiceLaunchType::Ec2
                             && !service.capacity_provider_strategy.is_empty())
@@ -121,10 +151,23 @@ impl Persistence {
                     {
                         return Err(std::io::Error::other("invalid ECS service state").into());
                     }
-                    state.services.insert(
-                        (scope, service.cluster.clone(), service.name.clone()),
-                        service,
-                    );
+                    let key = (scope, service.cluster.clone(), service.name.clone());
+                    match (service.status.as_str(), service.deletion) {
+                        ("INACTIVE", Some(ServiceDeletion::Inactive(order)))
+                            if order > 0
+                                && service.desired == 0
+                                && state.inactive_services.len() < MAX_INACTIVE_SERVICES =>
+                        {
+                            state.inactive_services.insert(key, service);
+                        }
+                        ("ACTIVE" | "DRAINING", None)
+                        | ("DRAINING", Some(ServiceDeletion::Requested))
+                            if state.services.len() < 64 =>
+                        {
+                            state.services.insert(key, service);
+                        }
+                        _ => return Err(std::io::Error::other("invalid ECS deletion state").into()),
+                    }
                 }
                 "3token" => {
                     let (fingerprint, arn, record): (String, String, TaskRecord) =

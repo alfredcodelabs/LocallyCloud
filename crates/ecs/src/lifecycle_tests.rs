@@ -520,6 +520,69 @@ async fn terraform_create_service_defaults_replay_across_restore_and_read_back()
     assert_eq!(service["desiredCount"], 0);
     assert!(runtime.launches.lock().unwrap().is_empty());
 }
+
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DeleteService.html
+#[tokio::test]
+async fn deleted_service_is_inactive_after_restore_and_can_be_recreated() {
+    let (handler, runtime, _, _directory, _) = persistent_fixture().await;
+    let mut create = input();
+    create["desiredCount"] = 0.into();
+    let created = handler
+        .process_async(&wire_request("CreateService", create.clone()))
+        .await
+        .unwrap();
+    let arn = &created["service"]["serviceArn"];
+    let deleted = handler
+        .process_async(&wire_request(
+            "DeleteService",
+            json!({"cluster":"web","service":arn}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted["service"]["status"], "INACTIVE");
+    let stored = handler.persistence.as_ref().unwrap().clone();
+    let restored = tokio::task::spawn_blocking(move || stored.restore().unwrap())
+        .await
+        .unwrap();
+    assert!(restored.services.is_empty());
+    *handler.state.lock().unwrap() = restored;
+    let described = handler
+        .process_async(&wire_request(
+            "DescribeServices",
+            json!({"cluster":"web","services":[arn,"unknown"]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(described["services"][0]["status"], "INACTIVE");
+    assert_eq!(described["services"][0]["serviceArn"], *arn);
+    assert_eq!(described["services"][0]["runningCount"], 0);
+    assert_eq!(
+        described["failures"],
+        json!([{"arn":"unknown","reason":"MISSING"}])
+    );
+    let listed = handler
+        .process_async(&wire_request("ListServices", json!({"cluster":"web"})))
+        .await
+        .unwrap();
+    assert_eq!(listed["serviceArns"], json!([]));
+    handler
+        .process_async(&wire_request("DeleteCluster", json!({"cluster":"web"})))
+        .await
+        .unwrap();
+    handler
+        .process_async(&wire_request("CreateCluster", json!({"clusterName":"web"})))
+        .await
+        .unwrap();
+    let recreated = handler
+        .process_async(&wire_request("CreateService", create))
+        .await
+        .unwrap();
+    assert_eq!(recreated["service"]["status"], "ACTIVE");
+    assert_eq!(recreated["service"]["serviceArn"], *arn);
+    assert!(handler.state.lock().unwrap().inactive_services.is_empty());
+    assert!(runtime.launches.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn persistent_service_restores_configuration_without_live_process_evidence() {
     let (handler, runtime, _, _directory, database) = persistent_fixture().await;
@@ -625,6 +688,14 @@ async fn service_delete_drains_without_blocking_or_losing_cleanup_ownership() {
     .await
     .unwrap();
     assert!(runtime.live.lock().unwrap().is_empty());
+    let observed = handler
+        .process_async(&wire_request(
+            "DescribeServices",
+            json!({"cluster":"web","services":["web"]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(observed["services"][0]["status"], "INACTIVE");
 }
 
 #[tokio::test]

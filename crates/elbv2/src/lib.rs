@@ -3,7 +3,7 @@
 use locallycloud_core::integration::authorization::Refusal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
@@ -20,7 +20,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, Duration, Instant};
 use uuid::Uuid;
+mod http_forward;
 mod persistence;
+mod rules;
 pub use persistence::PersistError;
 use persistence::{Persistence, SavedAlb, SavedGroup, SavedListener};
 
@@ -56,7 +58,12 @@ elb_actions!(
     DeleteLoadBalancer,
     CreateListener,
     DescribeListeners,
-    DeleteListener
+    DeleteListener,
+    CreateRule,
+    DescribeRules,
+    ModifyRule,
+    DeleteRule,
+    SetRulePriorities
 );
 
 /// Obtain a scoped VPC lease from EC2. Retaining it prevents VPC deletion
@@ -263,6 +270,7 @@ struct Listener {
     target_group_arn: String,
     port: u16,
     task: JoinHandle<()>,
+    rules: Arc<Mutex<rules::Rules>>,
 }
 
 impl Listener {
@@ -497,12 +505,21 @@ struct TargetGroup {
     target_type: String,
     _vpc_lease: Arc<dyn Send + Sync>,
     targets: BTreeMap<(Ipv4Addr, u16), RegisteredTarget>,
+    routing_cursor: usize,
     associated_lb: Option<String>,
     health: HealthSettings,
     deregistration_delay: u64,
 }
 
 impl TargetGroup {
+    fn next_routing_target(&mut self) -> Option<(Ipv4Addr, u16)> {
+        let eligible = routing_targets(self.targets.values().cloned().collect());
+        let index = self.routing_cursor.checked_rem(eligible.len())?;
+        let target = eligible.get(index)?;
+        self.routing_cursor = self.routing_cursor.wrapping_add(1);
+        Some((target.ip, target.port))
+    }
+
     fn xml(&self) -> String {
         let attached = self
             .associated_lb
@@ -643,6 +660,7 @@ impl Elbv2Handler {
             target_type: saved.target_type,
             _vpc_lease: lease,
             targets,
+            routing_cursor: 0,
             associated_lb: None,
             health: saved.health,
             deregistration_delay: saved.delay,
@@ -736,6 +754,8 @@ impl Elbv2Handler {
                 .and_then(|a| a.listeners.get_mut(&listener.port))
                 .ok_or("restored listener missing")?;
             actual.arn = listener.arn;
+            drop(state);
+            self.restore_listener_rules(scope, name, listener.port, listener.rules)?;
         }
         Ok(())
     }
@@ -802,7 +822,16 @@ impl Elbv2Handler {
             ElbAction::CreateLoadBalancer => Some(self.planned_alb_arn(req, q)?),
             _ => None,
         };
-        self.authorize_operator(req, q, action, planned.as_deref())?;
+        let priorities = if matches!(action, ElbAction::SetRulePriorities) {
+            let updates = rules::priority_updates(q)?;
+            for (arn, _) in &updates {
+                self.authorize_operator(req, q, action, Some(arn))?;
+            }
+            updates
+        } else {
+            self.authorize_operator(req, q, action, planned.as_deref())?;
+            Vec::new()
+        };
         let result = match action {
             ElbAction::CreateTargetGroup => {
                 self.create(req, q, planned.as_deref().ok_or_else(Error::internal)?)
@@ -822,6 +851,11 @@ impl Elbv2Handler {
             ElbAction::CreateListener => self.create_listener(req, q),
             ElbAction::DescribeListeners => self.describe_listeners(req, q),
             ElbAction::DeleteListener => return self.delete_listener(req, q),
+            ElbAction::CreateRule => self.create_rule(req, q),
+            ElbAction::DescribeRules => self.describe_rules(req, q),
+            ElbAction::ModifyRule => self.modify_rule(req, q),
+            ElbAction::DeleteRule => self.delete_rule(req, q),
+            ElbAction::SetRulePriorities => self.set_rule_priorities(req, &priorities),
         };
         result.map(|body| (body, Vec::new()))
     }
@@ -902,9 +936,12 @@ impl Elbv2Handler {
             ElbAction::CreateListener | ElbAction::DeleteLoadBalancer => {
                 q.required("LoadBalancerArn")?
             }
-            ElbAction::DeleteListener => q.required("ListenerArn")?,
+            ElbAction::DeleteListener | ElbAction::CreateRule => q.required("ListenerArn")?,
+            ElbAction::ModifyRule | ElbAction::DeleteRule => q.required("RuleArn")?,
+            ElbAction::SetRulePriorities => planned.ok_or_else(Error::internal)?,
             ElbAction::DescribeLoadBalancers
             | ElbAction::DescribeListeners
+            | ElbAction::DescribeRules
             | ElbAction::DescribeTargetGroups
             | ElbAction::DescribeTargetHealth
             | ElbAction::DescribeTargetGroupAttributes => "*",
@@ -1261,6 +1298,7 @@ impl Elbv2Handler {
         );
         let target_group_arn = tg.arn.clone();
         let lb_arn_owned = alb.arn.clone();
+        let rules = Arc::new(Mutex::new(rules::Rules::new()));
         let context = ListenerContext {
             groups: self.groups.clone(),
             network,
@@ -1281,6 +1319,7 @@ impl Elbv2Handler {
             network_id: alb.network.network_id.clone(),
             ready: self.ready.clone(),
             target_group_arn: target_group_arn.clone(),
+            rules: rules.clone(),
             port,
         };
         if let Some(persistence) = &self.persistence {
@@ -1289,6 +1328,7 @@ impl Elbv2Handler {
                 arn: arn.clone(),
                 port,
                 target_group_arn: target_group_arn.clone(),
+                rules: rules::Rules::new(),
             });
             persistence.save(&scope, "alb", &alb.name, &saved)?;
         }
@@ -1299,6 +1339,7 @@ impl Elbv2Handler {
             target_group_arn,
             port,
             task,
+            rules,
         };
         let result = format!("<Listeners>{}</Listeners>", listener.xml());
         alb.listeners.insert(port, listener);
@@ -1394,19 +1435,7 @@ impl Elbv2Handler {
                 persistence.save(&scope, "alb", &lb.name, &saved)?;
             }
             let listener = lb.listeners.remove(&port).expect("selected listener");
-            if !lb
-                .listeners
-                .values()
-                .any(|other| other.target_group_arn == listener.target_group_arn)
-            {
-                if let Some(tg) = groups.get_mut(&scope).and_then(|items| {
-                    items
-                        .values_mut()
-                        .find(|tg| tg.arn == listener.target_group_arn)
-                }) {
-                    tg.associated_lb = None;
-                }
-            }
+            lb.refresh_rule_groups(groups.get_mut(&scope));
             listener
         };
         listener.task.abort();
@@ -1503,6 +1532,7 @@ impl Elbv2Handler {
             target_type: target_type.to_owned(),
             _vpc_lease: lease,
             targets: BTreeMap::new(),
+            routing_cursor: 0,
             associated_lb: None,
             health,
             deregistration_delay: 300,
@@ -2167,130 +2197,178 @@ struct ListenerContext {
     network_id: String,
     ready: Arc<AtomicBool>,
     target_group_arn: String,
+    rules: Arc<Mutex<rules::Rules>>,
     port: u16,
 }
 
+const MAX_LISTENER_TASKS: usize = 64;
+
+impl ListenerContext {
+    fn connection(&self, ip: Ipv4Addr, port: u16) -> AlbTargetConnection<'_> {
+        AlbTargetConnection {
+            network_id: &self.network_id,
+            account: &self.account,
+            region: &self.region,
+            vpc_id: &self.vpc_id,
+            source_subnets: &self.source_subnets,
+            source_security_groups: &self.group_ids,
+            target_ip: ip,
+            target_port: port,
+        }
+    }
+
+    async fn connect(&self, ip: Ipv4Addr, port: u16) -> Option<TcpStream> {
+        let endpoint = self
+            .resolver
+            .resolve(&self.account, &self.region, &self.vpc_id, ip, port)
+            .filter(|endpoint| endpoint.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))?;
+        let connection = self.connection(ip, port);
+        if !self.network.allows_target_route(
+            &self.account,
+            &self.region,
+            &self.vpc_id,
+            &self.source_subnets,
+            ip,
+        ) || !self.network.allows_target_connection(&connection)
+        {
+            return None;
+        }
+        self.network
+            .connect_target(&connection, endpoint)
+            .await
+            .ok()
+    }
+
+    async fn connect_request(&self, host: &str, path: &str) -> Option<TcpStream> {
+        let arn = self
+            .rules
+            .lock()
+            .ok()?
+            .values()
+            .find(|rule| rule.matches(host, path))
+            .map_or_else(
+                || self.target_group_arn.clone(),
+                |rule| rule.target_group_arn.clone(),
+            );
+        let (ip, port) = self
+            .groups
+            .lock()
+            .ok()?
+            .get_mut(&(self.account.clone(), self.region.clone()))?
+            .values_mut()
+            .find(|group| group.arn == arn)?
+            .next_routing_target()?;
+        self.connect(ip, port).await
+    }
+
+    fn due_probes(
+        &self,
+        capacity: usize,
+    ) -> Option<Vec<(ProbeReset, RegisteredTarget, HealthSettings)>> {
+        let mut arns: BTreeSet<_> = self
+            .rules
+            .lock()
+            .ok()?
+            .values()
+            .map(|rule| rule.target_group_arn.clone())
+            .collect();
+        arns.insert(self.target_group_arn.clone());
+        let scope = (self.account.clone(), self.region.clone());
+        let mut state = self.groups.lock().ok()?;
+        let mut due = Vec::new();
+        let now = Instant::now();
+        for group in state
+            .get_mut(&scope)?
+            .values_mut()
+            .filter(|group| arns.contains(&group.arn))
+        {
+            group
+                .targets
+                .retain(|_, target| target.draining_until.is_none_or(|until| until > now));
+            for target in group.targets.values_mut() {
+                if due.len() >= capacity {
+                    return Some(due);
+                }
+                if target.draining_until.is_none() && !target.probing && target.next_probe <= now {
+                    target.next_probe = now + Duration::from_secs(group.health.interval);
+                    target.probing = true;
+                    due.push((
+                        ProbeReset {
+                            groups: self.groups.clone(),
+                            scope: scope.clone(),
+                            arn: group.arn.clone(),
+                            key: (target.ip, target.port),
+                            generation: target.generation,
+                        },
+                        target.clone(),
+                        group.health.clone(),
+                    ));
+                }
+            }
+        }
+        Some(due)
+    }
+
+    async fn probe(&self, reset: ProbeReset, target: RegisteredTarget, settings: HealthSettings) {
+        let check = async {
+            match self
+                .connect(target.ip, settings.port.unwrap_or(target.port))
+                .await
+            {
+                Some(stream) => probe_stream(stream, &settings).await,
+                None => ProbeHealth::FailedHealthChecks,
+            }
+        };
+        let result = timeout(Duration::from_secs(settings.timeout), check)
+            .await
+            .unwrap_or(ProbeHealth::Timeout);
+        if let Ok(mut state) = self.groups.lock() {
+            if let Some(current) = state
+                .get_mut(&reset.scope)
+                .and_then(|groups| groups.values_mut().find(|group| group.arn == reset.arn))
+                .and_then(|group| group.targets.get_mut(&reset.key))
+            {
+                if current.generation == reset.generation && current.draining_until.is_none() {
+                    current.observe(result, &settings);
+                }
+            }
+        }
+    }
+}
+
 async fn run_listener(listener: TcpListener, context: ListenerContext) {
-    let ListenerContext {
-        groups,
-        network,
-        resolver,
-        account,
-        region,
-        group_ids,
-        vpc_id,
-        source_subnets,
-        network_id,
-        ready,
-        target_group_arn,
-        port,
-    } = context;
-    while !ready.load(Ordering::Acquire) {
+    while !context.ready.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let context = Arc::new(context);
     let mut tasks = JoinSet::new();
-    let next = Arc::new(AtomicUsize::new(0));
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let due = {
-                    let Ok(mut state) = groups.lock() else { break; };
-                    let Some(group) = state.get_mut(&(account.clone(),region.clone())).and_then(|gs|gs.values_mut().find(|g|g.arn == target_group_arn)) else { break; };
-                    group.targets.retain(|_,t| t.draining_until.is_none_or(|until|until > Instant::now()));
-                    let mut due = Vec::new();
-                    for target in group.targets.values_mut() {
-                        if tasks.len() + due.len() >= 64 { break; }
-                        if target.draining_until.is_none() && !target.probing && target.next_probe <= Instant::now() {
-                            target.next_probe = Instant::now() + Duration::from_secs(group.health.interval);
-                            target.probing = true;
-                            due.push((target.clone(),group.health.clone()));
-                        }
-                    }
-                    due
-                };
-                for (target,settings) in due {
-                    let groups = groups.clone(); let network = network.clone(); let resolver = resolver.clone();
-                    let account = account.clone(); let region = region.clone(); let group_ids = group_ids.clone();
-                    let vpc_id = vpc_id.clone(); let network_id = network_id.clone(); let source_subnets = source_subnets.clone(); let arn = target_group_arn.clone();
-                    let reset = ProbeReset { groups: groups.clone(), scope: (account.clone(),region.clone()), arn: arn.clone(), key: (target.ip,target.port), generation: target.generation };
-                    tasks.spawn(async move {
-                        let _reset = reset;
-                        let port = settings.port.unwrap_or(target.port);
-                        let connection = AlbTargetConnection { network_id: &network_id, account: &account, region: &region, vpc_id: &vpc_id,source_subnets: &source_subnets,source_security_groups: &group_ids,target_ip:target.ip,target_port:port };
-                        let endpoint = resolver.resolve(&account,&region,&vpc_id,target.ip,port).filter(|s|s.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
-                        let result = match endpoint {
-                            Some(endpoint) if network.allows_target_route(&account,&region,&vpc_id,&source_subnets,target.ip) && network.allows_target_connection(&connection) => {
-                                let check = async {
-                                    match network.connect_target(&connection,endpoint).await {
-                                        Ok(stream) => probe_stream(stream,&settings).await,
-                                        Err(_) => ProbeHealth::FailedHealthChecks,
-                                    }
-                                };
-                                timeout(Duration::from_secs(settings.timeout),check).await.unwrap_or(ProbeHealth::Timeout)
-                            },
-                            _ => ProbeHealth::FailedHealthChecks,
-                        };
-                        if let Ok(mut state) = groups.lock() {
-                            if let Some(current) = state.get_mut(&(account,region)).and_then(|gs|gs.values_mut().find(|g|g.arn == arn)).and_then(|g|g.targets.get_mut(&(target.ip,target.port))) {
-                                if current.generation == target.generation && current.draining_until.is_none() { current.probing = false; current.observe(result,&settings); }
-                            }
-                        }
-                    });
+                let Some(due) = context.due_probes(MAX_LISTENER_TASKS.saturating_sub(tasks.len())) else { break; };
+                for (reset, target, settings) in due {
+                    let context = context.clone();
+                    tasks.spawn(async move { context.probe(reset, target, settings).await; });
                 }
             }
             accepted = listener.accept() => {
                 let Ok((mut client, source)) = accepted else { break; };
-                if tasks.len() >= 64 {
+                if tasks.len() >= MAX_LISTENER_TASKS {
                     let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     continue;
                 }
-                let (std::net::IpAddr::V4(source_ip), _) = (source.ip(), source.port()) else { continue; };
-                let groups = groups.clone();
-                let network = network.clone();
-                let resolver = resolver.clone();
-                let account = account.clone();
-                let region = region.clone();
-                let group_ids = group_ids.clone();
-                let target_group_arn = target_group_arn.clone();
-                let vpc_id = vpc_id.clone();
-                let source_subnets = source_subnets.clone();
-                let network_id = network_id.clone();
-                let next = next.clone();
+                let std::net::IpAddr::V4(source_ip) = source.ip() else { continue; };
+                if !context.network.allows_ingress(&context.account, &context.region, &context.group_ids, source_ip, context.port) {
+                    continue;
+                }
+                let context = context.clone();
                 tasks.spawn(async move {
-                    if !network.allows_ingress(&account, &region, &group_ids, source_ip, port) {
-                        return;
-                    }
-                    let Some(initial) = read_http_head(&mut client).await else {
-                        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                        return;
-                    };
-                    let targets = {
-                        let Ok(state) = groups.lock() else { return; };
-                        state.get(&(account.clone(), region.clone()))
-                            .and_then(|items| items.values().find(|tg| tg.arn == target_group_arn))
-                            .map(|tg| tg.targets.values().cloned().collect::<Vec<_>>())
-                            .unwrap_or_default()
-                    };
-                    let eligible = routing_targets(targets);
-                    if eligible.is_empty() {
-                        let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                        return;
-                    }
-                    let target = &eligible[next.fetch_add(1, Ordering::Relaxed) % eligible.len()];
-                    let connection = AlbTargetConnection { network_id: &network_id, account: &account, region: &region, vpc_id: &vpc_id, source_subnets: &source_subnets,source_security_groups: &group_ids,target_ip:target.ip,target_port:target.port };
-                    let endpoint = resolver.resolve(&account,&region,&vpc_id,target.ip,target.port).filter(|s| s.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
-                    let Some(endpoint) = endpoint.filter(|_| network.allows_target_route(&account,&region,&vpc_id,&source_subnets,target.ip) && network.allows_target_connection(&connection)) else {
-                        let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                        return;
-                    };
-                    let Ok(Ok(mut backend)) = timeout(Duration::from_secs(2), network.connect_target(&connection,endpoint)).await else {
-                        let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                        return;
-                    };
-                    if backend.write_all(&initial).await.is_err() { return; }
-                    let _ = timeout(Duration::from_secs(30), tokio::io::copy_bidirectional(&mut client, &mut backend)).await;
+                    http_forward::serve(client, move |host, path| {
+                        let context = context.clone();
+                        async move { context.connect_request(&host, &path).await }
+                    }).await;
                 });
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
@@ -2298,6 +2376,7 @@ async fn run_listener(listener: TcpListener, context: ListenerContext) {
     }
 }
 
+#[cfg(test)]
 async fn read_http_head(client: &mut TcpStream) -> Option<Vec<u8>> {
     let read = async {
         let mut bytes = Vec::with_capacity(1024);
@@ -3215,6 +3294,43 @@ mod tests {
         second.draining_until = Some(Instant::now() + Duration::from_secs(300));
         assert!(routing_targets(vec![second]).is_empty());
     }
+    #[test]
+    fn interleaved_groups_advance_their_own_routing_cursors() {
+        let group = |prefix| {
+            let targets = [1, 2]
+                .into_iter()
+                .map(|host| {
+                    let ip = Ipv4Addr::new(10, 0, prefix, host);
+                    let mut target = RegisteredTarget::new(ip, 80);
+                    target.health = HealthState::Healthy;
+                    ((ip, 80), target)
+                })
+                .collect();
+            TargetGroup {
+                arn: format!("target-group-{prefix}"),
+                name: format!("group-{prefix}"),
+                vpc_id: "vpc-test".into(),
+                port: 80,
+                target_type: "ip".into(),
+                _vpc_lease: Arc::new(()),
+                targets,
+                routing_cursor: 0,
+                associated_lb: None,
+                health: HealthSettings::default(),
+                deregistration_delay: 0,
+            }
+        };
+        let mut groups = [group(1), group(2)];
+        for host in [1, 2, 1, 2] {
+            for (group, prefix) in groups.iter_mut().zip([1, 2]) {
+                assert_eq!(
+                    group.next_routing_target(),
+                    Some((Ipv4Addr::new(10, 0, prefix, host), 80))
+                );
+            }
+        }
+    }
+
     struct LiveResolver(Mutex<Option<SocketAddr>>);
     impl TargetEndpointResolver for LiveResolver {
         fn resolve(&self, _: &str, _: &str, _: &str, _: Ipv4Addr, _: u16) -> Option<SocketAddr> {
@@ -3284,6 +3400,7 @@ mod tests {
                 network_id: "test-alb".into(),
                 ready: Arc::new(AtomicBool::new(true)),
                 target_group_arn: arn.clone(),
+                rules: Arc::new(Mutex::new(rules::Rules::new())),
                 port: socket.port(),
             },
         ));
@@ -3470,6 +3587,231 @@ mod tests {
             }
             TcpStream::connect(endpoint).await
         }
+    }
+
+    #[tokio::test]
+    async fn listener_rule_queries_preserve_priorities_and_target_ownership_after_restart() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        const ACCOUNT: &str = "111111111111";
+        const REGION: &str = "us-east-1";
+
+        struct RuleResolver(BTreeMap<Ipv4Addr, SocketAddr>);
+        impl TargetEndpointResolver for RuleResolver {
+            fn resolve(
+                &self,
+                account: &str,
+                region: &str,
+                vpc: &str,
+                ip: Ipv4Addr,
+                _port: u16,
+            ) -> Option<SocketAddr> {
+                if (account, region, vpc) != (ACCOUNT, REGION, "vpc-12345678") {
+                    return None;
+                }
+                self.0.get(&ip).copied()
+            }
+        }
+
+        fn tag<'a>(body: &'a str, name: &str) -> &'a str {
+            body.split(&format!("<{name}>"))
+                .nth(1)
+                .unwrap()
+                .split('<')
+                .next()
+                .unwrap()
+        }
+
+        async fn call(handler: &Elbv2Handler, action: &str, fields: &str) -> (u16, String) {
+            run(
+                handler,
+                &format!("Action={action}&Version={VERSION}&{fields}"),
+                ACCOUNT,
+                REGION,
+            )
+            .await
+        }
+
+        async fn success(handler: &Elbv2Handler, action: &str, fields: &str) -> String {
+            let (status, body) = call(handler, action, fields).await;
+            assert_eq!(status, 200, "{action}: {body}");
+            body
+        }
+
+        let scratch = Scratch(std::env::temp_dir().join(format!("alb-rules-{}", Uuid::new_v4())));
+        let state_path = scratch.0.join("state.sqlite3");
+        let db = tokio::task::spawn_blocking(move || {
+            Arc::new(locallycloud_state::StateDb::open(state_path).unwrap())
+        })
+        .await
+        .unwrap();
+        let mut addresses = BTreeMap::new();
+        let mut backends = JoinSet::new();
+        for (index, payload) in [(10, b"MAIN"), (11, b"RULE")] {
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addresses.insert(
+                Ipv4Addr::new(10, 0, 0, index),
+                backend.local_addr().unwrap(),
+            );
+            backends.spawn(async move {
+                while let Ok((mut stream, _)) = backend.accept().await {
+                    if read_http_head(&mut stream).await.is_some() {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").await;
+                        let _ = stream.write_all(payload).await;
+                    }
+                }
+            });
+        }
+        let resolver = Arc::new(RuleResolver(addresses));
+        let handler = persistent_handler_with_network(
+            db.clone(),
+            19,
+            resolver.clone(),
+            Arc::new(TestAlbNetwork),
+        )
+        .await
+        .unwrap();
+        let mut targets = Vec::new();
+        for name in ["main", "alternate"] {
+            let body = success(
+                &handler,
+                "CreateTargetGroup",
+                &format!("Name={name}&Protocol=HTTP&Port=8080&VpcId=vpc-12345678&TargetType=ip"),
+            )
+            .await;
+            targets.push(tag(&body, "TargetGroupArn").to_owned());
+        }
+        let body = success(&handler, "CreateLoadBalancer", "Name=rule-alb&Type=application&Scheme=internal&IpAddressType=ipv4&Subnets.member.1=subnet-a&Subnets.member.2=subnet-b&SecurityGroups.member.1=sg-1").await;
+        let alb = tag(&body, "LoadBalancerArn");
+        let bound = TcpListener::bind("127.1.1.1:0").await.unwrap();
+        let socket = bound.local_addr().unwrap();
+        drop(bound);
+        let body = success(&handler, "CreateListener", &format!("LoadBalancerArn={alb}&Protocol=HTTP&Port={}&DefaultActions.member.1.Type=forward&DefaultActions.member.1.TargetGroupArn={}", socket.port(), targets[0])).await;
+        let listener = tag(&body, "ListenerArn").to_owned();
+        let condition = "Conditions.member.1.Field=host-header&Conditions.member.1.HostHeaderConfig.Values.member.1=*.example.com&Conditions.member.2.Field=path-pattern&Conditions.member.2.PathPatternConfig.Values.member.1=/api/*";
+        let first = |priority: u16, target: &str| {
+            format!("ListenerArn={listener}&Priority={priority}&Actions.member.1.Type=forward&Actions.member.1.TargetGroupArn={target}&{condition}")
+        };
+        let body = success(&handler, "CreateRule", &first(10, &targets[1])).await;
+        let one = tag(&body, "RuleArn").to_owned();
+        let (_, duplicate) = call(&handler, "CreateRule", &first(10, &targets[0])).await;
+        assert!(duplicate.contains("<Code>PriorityInUse</Code>"));
+        let body = success(&handler, "CreateRule", &first(20, &targets[1])).await;
+        let two = tag(&body, "RuleArn").to_owned();
+        let updates = format!("RulePriorities.member.1.RuleArn={one}&RulePriorities.member.1.Priority=20&RulePriorities.member.2.RuleArn={two}&RulePriorities.member.2.Priority=10");
+        success(&handler, "SetRulePriorities", &updates).await;
+        for (target, ip) in targets.iter().zip(["10.0.0.10", "10.0.0.11"]) {
+            success(
+                &handler,
+                "RegisterTargets",
+                &format!("TargetGroupArn={target}&Targets.member.1.Id={ip}"),
+            )
+            .await;
+        }
+        let (_, in_use) = call(
+            &handler,
+            "DeleteTargetGroup",
+            &format!("TargetGroupArn={}", targets[1]),
+        )
+        .await;
+        assert!(in_use.contains("<Code>ResourceInUse</Code>"));
+        let (_, cross_account) = run(
+            &handler,
+            &format!("Action=DescribeRules&Version={VERSION}&RuleArns.member.1={one}"),
+            "222222222222",
+            REGION,
+        )
+        .await;
+        assert!(cross_account.contains("<Code>RuleNotFound</Code>"));
+        drop(handler);
+        timeout(Duration::from_secs(2), async {
+            while TcpStream::connect(socket).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let handler =
+            persistent_handler_with_network(db.clone(), 19, resolver, Arc::new(TestAlbNetwork))
+                .await
+                .unwrap();
+        let body = success(
+            &handler,
+            "DescribeRules",
+            &format!("ListenerArn={listener}"),
+        )
+        .await;
+        assert!(body.find(&two).unwrap() < body.find(&one).unwrap());
+        assert!(body.contains("<Priority>default</Priority><Conditions>"));
+        timeout(Duration::from_secs(5), async {
+            for target in &targets {
+                loop {
+                    let health = success(&handler, "DescribeTargetHealth", &format!("TargetGroupArn={target}")).await;
+                    if health.contains("<State>healthy</State>") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            let mut stream = TcpStream::connect(socket).await.unwrap();
+            stream.write_all(b"GET /api/status?query=ignored HTTP/1.1\r\nHost: WEB.EXAMPLE.COM\r\n\r\nGET /index HTTP/1.1\r\nHost: web.example.com\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let response = std::str::from_utf8(&bytes).unwrap();
+            assert!(response.contains("\r\n\r\nRULEHTTP/1.1 200"), "{response}");
+            assert!(response.ends_with("\r\n\r\nMAIN"), "{response}");
+        }).await.unwrap();
+        success(
+            &handler,
+            "ModifyRule",
+            &format!(
+                "RuleArn={one}&Actions.member.1.Type=forward&Actions.member.1.TargetGroupArn={}",
+                targets[0]
+            ),
+        )
+        .await;
+        let (_, in_use) = call(
+            &handler,
+            "DeleteTargetGroup",
+            &format!("TargetGroupArn={}", targets[1]),
+        )
+        .await;
+        assert!(in_use.contains("<Code>ResourceInUse</Code>"));
+        success(&handler, "DeleteRule", &format!("RuleArn={two}")).await;
+        success(
+            &handler,
+            "DeleteTargetGroup",
+            &format!("TargetGroupArn={}", targets[1]),
+        )
+        .await;
+        success(&handler, "DeleteRule", &format!("RuleArn={one}")).await;
+        let (_, in_use) = call(
+            &handler,
+            "DeleteTargetGroup",
+            &format!("TargetGroupArn={}", targets[0]),
+        )
+        .await;
+        assert!(in_use.contains("<Code>ResourceInUse</Code>"));
+        success(
+            &handler,
+            "DeleteListener",
+            &format!("ListenerArn={listener}"),
+        )
+        .await;
+        success(
+            &handler,
+            "DeleteTargetGroup",
+            &format!("TargetGroupArn={}", targets[0]),
+        )
+        .await;
+        drop(handler);
+        drop(db);
+        backends.shutdown().await;
     }
 
     #[tokio::test]

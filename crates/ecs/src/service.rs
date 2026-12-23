@@ -95,6 +95,7 @@ struct State {
     tasks: BTreeMap<(Scope, String), TaskRecord>,
     task_tokens: BTreeMap<(Scope, String), (String, String)>,
     services: BTreeMap<(Scope, String, String), ServiceRecord>,
+    inactive_services: BTreeMap<(Scope, String, String), ServiceRecord>,
 }
 
 const FARGATE: &str = "FARGATE";
@@ -104,6 +105,8 @@ const AWSVPC: &str = "awsvpc";
 const BRIDGE: &str = "bridge";
 const DYNAMIC_HOST_PORT: u16 = 0;
 const MAX_SERVICE_REPLICAS: u32 = 2;
+// Bound retained DescribeServices history independently of the active service quota.
+const MAX_INACTIVE_SERVICES: usize = 64;
 const MAX_RUN_TASK_CLIENT_TOKEN: usize = 64;
 const MAX_AWSVPC_SECURITY_GROUPS: usize = 5;
 const MAX_EC2_STOP_REASON_BYTES: usize = 4096;
@@ -340,6 +343,8 @@ struct ServiceRecord {
     #[serde(skip)]
     tasks: Vec<String>,
     status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deletion: Option<ServiceDeletion>,
     load_balancers: Vec<LoadBalancer>,
     health_grace_seconds: u32,
     #[serde(default)]
@@ -352,6 +357,21 @@ struct ServiceRecord {
     deployment_ready: bool,
     #[serde(skip)]
     last_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+enum ServiceDeletion {
+    Requested,
+    Inactive(u64),
+}
+
+impl ServiceRecord {
+    fn inactive_order(&self) -> Option<u64> {
+        match self.deletion {
+            Some(ServiceDeletion::Inactive(order)) => Some(order),
+            Some(ServiceDeletion::Requested) | None => None,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -2065,6 +2085,7 @@ impl EcsHandler {
             deployment_id: (launch_type == ServiceLaunchType::Ec2)
                 .then(|| format!("ecs-svc/{}", Uuid::new_v4())),
             create_token,
+            deletion: None,
             deployment_ready: false,
             last_error: None,
         };
@@ -2075,11 +2096,11 @@ impl EcsHandler {
             Some(serde_json::to_value(&service).map_err(|_| EcsError::Internal)?),
         )
         .await?;
-        self.state
-            .lock()
-            .map_err(|_| EcsError::Internal)?
-            .services
-            .insert(key.clone(), service);
+        {
+            let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            state.inactive_services.remove(&key);
+            state.services.insert(key.clone(), service);
+        }
         if launch_type == ServiceLaunchType::Ec2 {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
             return Ok(json!({"service": service_value(
@@ -2163,30 +2184,26 @@ impl EcsHandler {
             return Err(EcsError::Client("Too many services".into()));
         }
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
+        let state = self.state.lock().map_err(|_| EcsError::Internal)?;
         let mut services = Vec::new();
         let mut failures = Vec::new();
         for id in input.services {
             let name = service_name(scope, &cluster, &id)?;
             let key = (scope.clone(), cluster.clone(), name);
-            if self
-                .state
-                .lock()
-                .map_err(|_| EcsError::Internal)?
+            if let Some(service) = state
                 .services
-                .contains_key(&key)
+                .get(&key)
+                .or_else(|| state.inactive_services.get(&key))
             {
-                let state = self.state.lock().map_err(|_| EcsError::Internal)?;
-                if let Some(service) = state.services.get(&key) {
-                    let mut value = service_value(&state, scope, service);
-                    if input
-                        .include
-                        .iter()
-                        .any(|item| matches!(item, ServiceInclude::Tags))
-                    {
-                        value["tags"] = json!([]);
-                    }
-                    services.push(value);
+                let mut value = service_value(&state, scope, service);
+                if input
+                    .include
+                    .iter()
+                    .any(|item| matches!(item, ServiceInclude::Tags))
+                {
+                    value["tags"] = json!([]);
                 }
+                services.push(value);
             } else {
                 failures.push(json!({"arn":id,"reason":"MISSING"}));
             }
@@ -2300,14 +2317,17 @@ impl EcsHandler {
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
         let name = service_name(scope, &cluster, &input.service)?;
         let key = (scope.clone(), cluster.clone(), name);
-        let service = self
-            .state
-            .lock()
-            .map_err(|_| EcsError::Internal)?
-            .services
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| EcsError::Client("Service was not found".into()))?;
+        let service = {
+            let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            if let Some(service) = state.inactive_services.get(&key) {
+                return Ok(json!({"service":service_value(&state, scope, service)}));
+            }
+            state
+                .services
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| EcsError::Client("Service was not found".into()))?
+        };
         if !input.force.unwrap_or(false)
             && (!service.tasks.is_empty()
                 || (service.launch_type == ServiceLaunchType::Ec2 && service.desired != 0))
@@ -2319,6 +2339,7 @@ impl EcsHandler {
         let mut draining = service.clone();
         draining.desired = 0;
         draining.status = "DRAINING".into();
+        draining.deletion = Some(ServiceDeletion::Requested);
         self.persist(
             scope,
             "2service",
@@ -2349,24 +2370,64 @@ impl EcsHandler {
                 return Ok(json!({"service":service_value(&state, scope,pending)}));
             }
         }
-        self.persist(
-            scope,
-            "2service",
-            &format!("{}/{}", service.cluster, service.name),
-            None,
-        )
-        .await?;
-        self.state
-            .lock()
-            .map_err(|_| EcsError::Internal)?
-            .services
-            .remove(&key);
-        let mut deleted = service;
-        deleted.desired = 0;
-        deleted.tasks.clear();
-        deleted.status = "INACTIVE".into();
+        let deleted = self.finish_service_deletion(&key, service).await?;
         let state = self.state.lock().map_err(|_| EcsError::Internal)?;
         Ok(json!({"service":service_value(&state, scope, &deleted)}))
+    }
+
+    // Callers hold reconcile_lock and have confirmed that the service owns no live tasks.
+    async fn finish_service_deletion(
+        &self,
+        key: &(Scope, String, String),
+        mut service: ServiceRecord,
+    ) -> Result<ServiceRecord, EcsError> {
+        let (oldest, order) = {
+            let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            let entries = &state.inactive_services;
+            let oldest = (entries.len() >= MAX_INACTIVE_SERVICES)
+                .then(|| {
+                    entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.inactive_order())
+                })
+                .flatten()
+                .map(|(key, _)| key.clone());
+            let order = entries
+                .values()
+                .filter_map(ServiceRecord::inactive_order)
+                .max()
+                .unwrap_or_default()
+                .checked_add(1)
+                .ok_or(EcsError::Internal)?;
+            (oldest, order)
+        };
+        service.desired = 0;
+        service.tasks.clear();
+        service.status = "INACTIVE".into();
+        service.deletion = Some(ServiceDeletion::Inactive(order));
+        service.create_token = None;
+        service.last_error = None;
+        if let Some(store) = self.persistence.clone() {
+            let scope = key.0.clone();
+            let name = format!("{}/{}", key.1, key.2);
+            let value = serde_json::to_value(&service).map_err(|_| EcsError::Internal)?;
+            let evicted = oldest
+                .as_ref()
+                .map(|(scope, cluster, service)| (scope.clone(), format!("{cluster}/{service}")));
+            tokio::task::spawn_blocking(move || {
+                store.save_inactive_service(&scope, &name, &value, evicted)
+            })
+            .await
+            .map_err(|_| EcsError::Internal)?
+            .map_err(|_| EcsError::Internal)?;
+        }
+        let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
+        if let Some(oldest) = oldest {
+            state.inactive_services.remove(&oldest);
+        }
+        state.services.remove(key);
+        state.inactive_services.insert(key.clone(), service.clone());
+        Ok(service)
     }
     fn list_tasks(&self, input: ListTasks, scope: &Scope) -> Result<Value, EcsError> {
         let desired =
@@ -2435,7 +2496,7 @@ impl EcsHandler {
             .ok_or(EcsError::Internal)?;
         let runtime = self.runtime.as_ref().ok_or(EcsError::Internal)?;
         let mut active = service.tasks.clone();
-        for arn in service.tasks {
+        for arn in &service.tasks {
             let record = self
                 .state
                 .lock()
@@ -2462,7 +2523,7 @@ impl EcsHandler {
                     .get(&(scope.clone(), arn.clone()))
                     .is_some_and(|task| task.status == "STOPPED")
                 {
-                    active.retain(|task| task != &arn);
+                    active.retain(|task| task != arn);
                 }
                 continue;
             }
@@ -2510,7 +2571,7 @@ impl EcsHandler {
                 }
             } else {
                 matches!(
-                    self.observe_fargate_runtime(scope, &arn, &record).await?,
+                    self.observe_fargate_runtime(scope, arn, &record).await?,
                     TaskRuntimeStatus::Running
                 )
             };
@@ -2539,7 +2600,7 @@ impl EcsHandler {
                     .get(&(scope.clone(), arn.clone()))
                     .is_some_and(|task| task.status == "STOPPED")
                 {
-                    active.retain(|task| task != &arn);
+                    active.retain(|task| task != arn);
                 }
             }
         }
@@ -2715,6 +2776,10 @@ impl EcsHandler {
             service.last_error = None;
         }
         if service.status == "DRAINING" && active.is_empty() {
+            if matches!(service.deletion, Some(ServiceDeletion::Requested)) {
+                self.finish_service_deletion(key, service).await?;
+                return Ok(());
+            }
             self.persist(
                 scope,
                 "2service",
