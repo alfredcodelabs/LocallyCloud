@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use axum::body::to_bytes;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Uri};
@@ -25,6 +27,20 @@ use failure::{FailureKind, TargetFailure};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryFailure;
+
+// The counter outlives the timed delivery future, including when it is dropped.
+#[derive(Default)]
+struct AttemptCounter(AtomicU32);
+
+impl AttemptCounter {
+    fn start(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn retries(&self) -> u32 {
+        self.0.load(Ordering::Relaxed).saturating_sub(1)
+    }
+}
 
 /// One second of the retry clock when no `retry_time_scale` shortens it.
 pub(crate) const UNSCALED_RETRY_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
@@ -253,6 +269,7 @@ pub(crate) async fn deliver_logs(
         loop_depth: 0,
     };
     let attempts = request.retry.maximum_attempts.saturating_add(1);
+    let observed = AttemptCounter::default();
     let mut delivered = false;
     if !event_expired(request, OffsetDateTime::now_utc()) {
         for attempt in 0..attempts {
@@ -273,6 +290,7 @@ pub(crate) async fn deliver_logs(
                 let sink = registry
                     .log_sink(&ServiceName::new("logs"))
                     .ok_or(SinkError::Unavailable)?;
+                observed.start();
                 let group = sink
                     .resolve_group(
                         scope.clone(),
@@ -335,9 +353,9 @@ pub(crate) async fn deliver_logs(
     if let Some(dispatcher) = registry.internal_dispatcher() {
         let engine = DeliveryEngine::new(dispatcher).with_source_arn(request.source_arn.as_deref());
         let failure = if event_expired(request, OffsetDateTime::now_utc()) {
-            TargetFailure::expired(None)
+            TargetFailure::expired(observed.retries())
         } else {
-            TargetFailure::new(FailureKind::Rejected, None)
+            TargetFailure::new(FailureKind::Rejected, observed.retries())
         };
         let _ =
             deliver_dead_letter(&engine, registry, request, (account, region), None, failure).await;
@@ -373,9 +391,10 @@ pub async fn deliver(
     }
     let dispatcher = registry.internal_dispatcher().ok_or(DeliveryFailure)?;
     let engine = DeliveryEngine::new(dispatcher).with_source_arn(request.source_arn.as_deref());
+    let observed = AttemptCounter::default();
     let mut correlation = None;
     let result = if event_expired(request, OffsetDateTime::now_utc()) {
-        Err(TargetFailure::expired(Some(0)))
+        Err(TargetFailure::expired(0))
     } else {
         let call = target_call(request, region, account, InvocationMode::AsyncTarget);
         if request.dead_letter_arn.is_some() {
@@ -383,12 +402,15 @@ pub async fn deliver(
         }
         match call {
             Ok(call) if arn_service(&request.arn) == Some("events") => {
-                let delivery = deliver_event_bus(&engine, registry, request, region, account, call);
+                let delivery =
+                    deliver_event_bus(&engine, registry, request, region, account, call, &observed);
                 tokio::time::timeout(remaining_age_or_max(request), delivery)
                     .await
-                    .map_err(|_| TargetFailure::expired(None))
+                    .map_err(|_| TargetFailure::expired(observed.retries()))
                     .and_then(|result| {
-                        result.map_err(|_| TargetFailure::new(FailureKind::Rejected, None))
+                        result.map_err(|_| {
+                            TargetFailure::new(FailureKind::Rejected, observed.retries())
+                        })
                     })
             }
             Ok(call) => {
@@ -397,26 +419,36 @@ pub async fn deliver(
                     call,
                     &policy,
                     || {
-                        authorize_target(
+                        let allowed = authorize_target(
                             registry,
                             request,
                             InvocationMode::AsyncTarget,
                             account,
                             region,
-                        )
+                        );
+                        if allowed {
+                            observed.start();
+                        }
+                        allowed
                     },
                     retry_backoff(request),
                 );
                 if let Some(remaining) = remaining_age(request) {
                     tokio::time::timeout(remaining, delivery)
                         .await
-                        .map_err(|_| TargetFailure::expired(None))
-                        .and_then(|result| result.map_err(TargetFailure::from))
+                        .map_err(|_| TargetFailure::expired(observed.retries()))
+                        .and_then(|result| {
+                            result.map_err(|error| {
+                                TargetFailure::from_delivery(&error, observed.retries())
+                            })
+                        })
                 } else {
-                    delivery.await.map_err(TargetFailure::from)
+                    delivery
+                        .await
+                        .map_err(|error| TargetFailure::from_delivery(&error, observed.retries()))
                 }
             }
-            Err(()) => Err(TargetFailure::new(FailureKind::InvalidTarget, Some(0))),
+            Err(()) => Err(TargetFailure::new(FailureKind::InvalidTarget, 0)),
         }
     };
     match result {
@@ -615,6 +647,7 @@ async fn deliver_event_bus(
     region: &str,
     account: &str,
     initial: CrossServiceCall,
+    observed: &AttemptCounter,
 ) -> Result<(), ()> {
     let mut call = Some(initial);
     let attempts = request.retry.maximum_attempts.saturating_add(1);
@@ -632,6 +665,7 @@ async fn deliver_event_bus(
             Some(call) => call,
             None => target_call(request, region, account, InvocationMode::AsyncTarget)?,
         };
+        observed.start();
         let response = engine.deliver_sync(next).await;
         let status = response.status().as_u16();
         let bytes = to_bytes(response.into_body(), MAX_EVENT_BUS_RESPONSE_BYTES)

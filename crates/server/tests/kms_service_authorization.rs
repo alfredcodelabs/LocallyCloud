@@ -379,7 +379,10 @@ async fn eventbridge_delivers_to_encrypted_queue_or_its_independently_authorized
     let bad_role_rule = format!("arn:aws:events:us-east-1:{ACCOUNT}:rule/bad-role");
     let mut queues = Vec::new();
     for (queue, granted_rules) in [
-        ("rule-target", vec![allowed_rule.as_str()]),
+        (
+            "rule-target",
+            vec![allowed_rule.as_str(), bad_role_rule.as_str()],
+        ),
         (
             "rule-dlq",
             vec![denied_rule.as_str(), bad_role_rule.as_str()],
@@ -464,6 +467,7 @@ async fn eventbridge_delivers_to_encrypted_queue_or_its_independently_authorized
             assert!(attributes["ERROR_CODE"].is_null());
         } else {
             assert_eq!(attributes["ERROR_CODE"]["StringValue"], "NO_PERMISSIONS");
+            assert_eq!(attributes["RETRY_ATTEMPTS"]["StringValue"], "0");
             assert!(attributes["ERROR_MESSAGE"]["StringValue"]
                 .as_str()
                 .is_some_and(|message| message.contains("KMS")));

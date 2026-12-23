@@ -528,6 +528,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dynamic_prefix_only_adds_default_hour_without_an_explicit_timestamp() {
+        let arrival = time::Date::from_calendar_date(2026, time::Month::December, 22)
+            .unwrap()
+            .with_hms(22, 0, 0)
+            .unwrap()
+            .assume_utc();
+        let partition = [Value::String("2026-12-18".into())];
+        for (template, expected) in [
+            (
+                "raw/date=!{partitionKeyFromQuery:date}/!{timestamp:yyyy-MM-dd}/",
+                "raw/date=2026-12-18/2026-12-22/",
+            ),
+            (
+                "raw/date=!{partitionKeyFromQuery:date}/",
+                "raw/date=2026-12-18/2026/12/22/22/",
+            ),
+        ] {
+            let parts = parse_prefix(template, false).unwrap();
+            assert_eq!(
+                render_prefix(&parts, &partition, arrival).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn partition_retry_deadline_survives_journal_reload() {
         let retry = PartitionRetry::Retrying {
             started_ms: 500,

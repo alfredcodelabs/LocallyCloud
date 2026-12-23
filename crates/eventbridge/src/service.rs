@@ -1237,8 +1237,13 @@ mod tests {
             attributes["EXHAUSTED_RETRY_CONDITION"]["StringValue"],
             "MaximumEventAgeInSeconds"
         );
-        assert!(unavailable.0.load(Ordering::SeqCst) > 1);
-        assert!(unavailable.0.load(Ordering::SeqCst) <= 186);
+        let attempts = unavailable.0.load(Ordering::SeqCst);
+        assert!(attempts > 1);
+        assert!(attempts <= 186);
+        assert_eq!(
+            attributes["RETRY_ATTEMPTS"]["StringValue"],
+            (attempts - 1).to_string()
+        );
     }
 
     #[tokio::test]

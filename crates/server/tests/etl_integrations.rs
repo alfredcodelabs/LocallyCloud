@@ -1015,29 +1015,113 @@ async fn cloudformation_subscription_filter_replaces_the_group_and_delivers_only
 #[tokio::test]
 async fn eventbridge_batch_request_reaches_athena_unload_and_a_readable_s3_object() {
     let registry = registry();
-    locallycloud_eventbridge::register(&registry);
-    s3(&registry, request(Method::PUT, "/etl-data", "")).await;
-    let definition = json!({"StartAt":"Compact","States":{"Compact":{"Type":"Task",
-        "Resource":"arn:aws:states:::athena:startQueryExecution.sync","Parameters":{
-            "QueryString":"UNLOAD (SELECT 1 AS batch) TO 's3://etl-data/data/' WITH (format='PARQUET',compression='SNAPPY')",
-            "ResultConfiguration":{"OutputLocation":"s3://etl-data/results/"}},"End":true}}});
-    let machine = api(&registry,"states","CreateStateMachine",json!({"name":"taxes-event-batch","roleArn":"arn:aws:iam::000000000000:role/etl","definition":definition.to_string()})).await;
-    let arn = &machine["stateMachineArn"];
+    prepare_batch_catalog(&registry).await;
+    assert_batch_unload(&registry, "SELECT 1 AS batch, 'a' AS label", &[("1", "a")]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires official DuckDB CLI, matching avro/iceberg extensions and a fixture KMS key"]
+async fn eventbridge_batch_request_deduplicates_cte_window_into_hive_parquet() {
+    // https://docs.aws.amazon.com/athena/latest/ug/unload.html
+    let executable =
+        std::env::var_os("LOCALLYCLOUD_TEST_DUCKDB_BIN").expect("set LOCALLYCLOUD_TEST_DUCKDB_BIN");
+    let extensions = std::env::var_os("LOCALLYCLOUD_TEST_DUCKDB_EXTENSIONS_DIR")
+        .expect("set LOCALLYCLOUD_TEST_DUCKDB_EXTENSIONS_DIR");
+    struct WorkDirectory(std::path::PathBuf);
+    impl Drop for WorkDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let work =
+        WorkDirectory(std::env::temp_dir().join(format!("athena-batch-{}", uuid::Uuid::new_v4())));
+    locallycloud_state::StateDb::private_dir(&work.0).unwrap();
+    let registry = ServiceRegistry::with_known_services();
+    locallycloud_s3::register(&registry);
+    locallycloud_stepfunctions::register(&registry);
+    let state = Arc::new(locallycloud_state::StateDb::open(work.0.join("state.sqlite3")).unwrap());
+    let engine = Arc::new(locallycloud_analytics::DuckDbEngine::new(
+        executable.into(),
+        extensions.into(),
+        work.0.join("queries"),
+    ));
+    locallycloud_analytics::register_with_state_and_query_engine(&registry, state, Some(engine))
+        .await
+        .unwrap();
+    prepare_batch_catalog(&registry).await;
+    s3(
+        &registry,
+        request(
+            Method::PUT,
+            "/etl-data/input/events.jsonl",
+            "{\"batch\":1,\"label\":\"a\"}\n{\"batch\":2,\"label\":\"a\"}\n{\"batch\":3,\"label\":\"b\"}\n",
+        ),
+    )
+    .await;
     api(
         &registry,
+        "glue",
+        "CreateTable",
+        json!({"DatabaseName":"etl","TableInput":{
+            "Name":"raw_events","PartitionKeys":[],"StorageDescriptor":{
+                "Location":"s3://etl-data/input/",
+                "Columns":[{"Name":"batch","Type":"int"},{"Name":"label","Type":"string"}],
+                "InputFormat":"org.apache.hadoop.mapred.TextInputFormat",
+                "SerdeInfo":{"SerializationLibrary":"org.openx.data.jsonserde.JsonSerDe"}
+            }
+        }}),
+    )
+    .await;
+    assert_batch_unload(
+        &registry,
+        "WITH ranked AS (
+            SELECT batch, label, row_number() OVER (PARTITION BY label ORDER BY batch DESC) AS rn
+            FROM raw_events
+        ) SELECT batch, label FROM ranked WHERE rn = 1 ORDER BY batch",
+        &[("2", "a"), ("3", "b")],
+    )
+    .await;
+}
+
+async fn prepare_batch_catalog(registry: &Arc<ServiceRegistry>) {
+    locallycloud_eventbridge::register(registry);
+    s3(registry, request(Method::PUT, "/etl-data", "")).await;
+    api(
+        registry,
+        "glue",
+        "CreateDatabase",
+        json!({"DatabaseInput":{"Name":"etl"}}),
+    )
+    .await;
+}
+
+async fn assert_batch_unload(
+    registry: &Arc<ServiceRegistry>,
+    query: &str,
+    expected_rows: &[(&str, &str)],
+) {
+    let definition = json!({"StartAt":"Compact","States":{"Compact":{"Type":"Task",
+        "Resource":"arn:aws:states:::athena:startQueryExecution.sync","Parameters":{
+            "QueryString":format!("UNLOAD ({query}) TO 's3://etl-data/data/' WITH (format='PARQUET',compression='SNAPPY')"),
+            "QueryExecutionContext":{"Database":"etl"},
+            "ResultConfiguration":{"OutputLocation":"s3://etl-data/results/"}},"End":true}}});
+    let machine = api(registry,"states","CreateStateMachine",json!({"name":"taxes-event-batch","roleArn":"arn:aws:iam::000000000000:role/etl","definition":definition.to_string()})).await;
+    let arn = &machine["stateMachineArn"];
+    api(
+        registry,
         "events",
         "PutRule",
         json!({"Name":"batch-request","EventPattern":"{\"source\":[\"taxes.regression\"]}"}),
     )
     .await;
-    let targets = api(&registry,"events","PutTargets",json!({"Rule":"batch-request","Targets":[{"Id":"compact","Arn":arn,"RoleArn":"arn:aws:iam::000000000000:role/events","RetryPolicy":{"MaximumRetryAttempts":0}}]})).await;
+    let targets = api(registry,"events","PutTargets",json!({"Rule":"batch-request","Targets":[{"Id":"compact","Arn":arn,"RoleArn":"arn:aws:iam::000000000000:role/events","RetryPolicy":{"MaximumRetryAttempts":0}}]})).await;
     assert_eq!(targets["FailedEntryCount"], 0, "{targets}");
-    let published = api(&registry,"events","PutEvents",json!({"Entries":[{"Source":"taxes.regression","DetailType":"BatchRequested","Detail":"{\"batch\":1}"}]})).await;
+    let published = api(registry,"events","PutEvents",json!({"Entries":[{"Source":"taxes.regression","DetailType":"BatchRequested","Detail":"{\"batch\":1}"}]})).await;
     assert_eq!(published["FailedEntryCount"], 0, "{published}");
     let execution = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let executions = api(
-                &registry,
+                registry,
                 "states",
                 "ListExecutions",
                 json!({"stateMachineArn":arn}),
@@ -1047,7 +1131,7 @@ async fn eventbridge_batch_request_reaches_athena_unload_and_a_readable_s3_objec
                 match execution["status"].as_str().unwrap() {
                     "SUCCEEDED" => {
                         return api(
-                            &registry,
+                            registry,
                             "states",
                             "DescribeExecution",
                             json!({"executionArn":execution["executionArn"]}),
@@ -1070,7 +1154,7 @@ async fn eventbridge_batch_request_reaches_athena_unload_and_a_readable_s3_objec
         .strip_prefix("s3://etl-data/")
         .unwrap();
     let response = s3(
-        &registry,
+        registry,
         request(Method::GET, &format!("/etl-data/{manifest}"), ""),
     )
     .await;
@@ -1083,7 +1167,7 @@ async fn eventbridge_batch_request_reaches_athena_unload_and_a_readable_s3_objec
         .trim_matches('"');
     let key = manifest.strip_prefix("s3://etl-data/").unwrap();
     let response = s3(
-        &registry,
+        registry,
         request(Method::GET, &format!("/etl-data/{key}"), ""),
     )
     .await;
@@ -1094,30 +1178,38 @@ async fn eventbridge_batch_request_reaches_athena_unload_and_a_readable_s3_objec
     assert!(data.ends_with(b"PAR1"));
 
     let (prefix, _) = manifest.rsplit_once('/').unwrap();
-    api(
-        &registry,
-        "glue",
-        "CreateDatabase",
-        json!({"DatabaseInput":{"Name":"etl"}}),
-    )
-    .await;
-    api(&registry, "glue", "CreateTable", json!({"DatabaseName":"etl","TableInput":{
+    api(registry, "glue", "CreateTable", json!({"DatabaseName":"etl","TableInput":{
         "Name":"compacted","PartitionKeys":[],"StorageDescriptor":{
             "Location":format!("{prefix}/"),
-            "Columns":[{"Name":"batch","Type":"int"}],
+            "Columns":[{"Name":"batch","Type":"int"},{"Name":"label","Type":"string"}],
             "InputFormat":"org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
             "SerdeInfo":{"SerializationLibrary":"org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe"}
         }
     }})).await;
-    let readback = execute(&registry, "read-compacted-batch", json!({"StartAt":"Read","States":{
+    let readback = execute(registry, "read-compacted-batch", json!({"StartAt":"Read","States":{
         "Read":{"Type":"Task","Resource":"arn:aws:states:::athena:startQueryExecution.sync",
-            "Parameters":{"QueryString":"SELECT batch FROM compacted","QueryExecutionContext":{"Database":"etl"},
+            "Parameters":{"QueryString":"SELECT batch, label FROM compacted","QueryExecutionContext":{"Database":"etl"},
                 "ResultConfiguration":{"OutputLocation":"s3://etl-data/results/"}},"Next":"GetRows"},
         "GetRows":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:athena:getQueryResults",
             "Parameters":{"QueryExecutionId.$":"$.QueryExecution.QueryExecutionId"},"End":true}
     }})).await;
+    let rows = readback["ResultSet"]["Rows"].as_array().unwrap();
+    let (header, rows) = rows.split_first().unwrap();
     assert_eq!(
-        readback["ResultSet"]["Rows"],
-        json!([{"Data":[{"VarCharValue":"batch"}]},{"Data":[{"VarCharValue":"1"}]}])
+        header,
+        &json!({"Data":[{"VarCharValue":"batch"},{"VarCharValue":"label"}]})
     );
+    let mut rows = rows
+        .iter()
+        .map(|row| {
+            let columns = row["Data"].as_array().unwrap();
+            assert_eq!(columns.len(), 2);
+            (
+                columns[0]["VarCharValue"].as_str().unwrap(),
+                columns[1]["VarCharValue"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(rows, expected_rows);
 }

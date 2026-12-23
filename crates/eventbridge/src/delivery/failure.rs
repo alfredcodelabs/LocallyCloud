@@ -39,7 +39,7 @@ impl FailureKind {
 
 pub(super) struct TargetFailure {
     kind: FailureKind,
-    retries: Option<u32>,
+    retries: u32,
     exhausted: Option<Exhausted>,
 }
 
@@ -50,7 +50,7 @@ enum Exhausted {
 }
 
 impl TargetFailure {
-    pub(super) const fn new(kind: FailureKind, retries: Option<u32>) -> Self {
+    pub(super) const fn new(kind: FailureKind, retries: u32) -> Self {
         Self {
             kind,
             retries,
@@ -58,7 +58,7 @@ impl TargetFailure {
         }
     }
 
-    pub(super) const fn expired(retries: Option<u32>) -> Self {
+    pub(super) const fn expired(retries: u32) -> Self {
         Self {
             kind: FailureKind::TimedOut,
             retries,
@@ -80,12 +80,10 @@ impl TargetFailure {
         if let Some(arn) = &original.source_arn {
             attrs.insert("RULE_ARN".into(), string_attribute(arn));
         }
-        if let Some(retries) = self.retries {
-            attrs.insert(
-                "RETRY_ATTEMPTS".into(),
-                string_attribute(&retries.to_string()),
-            );
-        }
+        attrs.insert(
+            "RETRY_ATTEMPTS".into(),
+            string_attribute(&self.retries.to_string()),
+        );
         if let Some(exhausted) = self.exhausted {
             let condition = match exhausted {
                 Exhausted::Age => "MaximumEventAgeInSeconds",
@@ -98,10 +96,8 @@ impl TargetFailure {
         }
         Value::Object(attrs)
     }
-}
 
-impl From<DeliveryError> for TargetFailure {
-    fn from(error: DeliveryError) -> Self {
+    pub(super) fn from_delivery(error: &DeliveryError, retries: u32) -> Self {
         let kind = match (error.error_code.as_deref(), error.last_status) {
             (Some("KMS.AccessDeniedException" | "KmsAccessDenied"), _) => {
                 FailureKind::KeyUnauthorized
@@ -116,7 +112,7 @@ impl From<DeliveryError> for TargetFailure {
         };
         Self {
             kind,
-            retries: Some(error.attempts.saturating_sub(1)),
+            retries,
             exhausted: (error.class == FailureClass::Retriable).then_some(Exhausted::Attempts),
         }
     }
