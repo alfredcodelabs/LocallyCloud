@@ -242,7 +242,7 @@ mod tests {
                 }),
             },
             role_caller: None,
-            pending: VecDeque::from([vec![1]]),
+            pending: VecDeque::from([vec![1].into()]),
             retained: VecDeque::new(),
             buffered_bytes: 1,
             retry_token: None,
@@ -337,7 +337,14 @@ mod tests {
             assert_eq!(stream.generation, generation);
             assert_eq!(stream.version, 2);
             assert_eq!(stream.in_flight.as_ref().unwrap().token, token);
-            assert_eq!(stream.pending, [b"pending".to_vec()]);
+            assert_eq!(
+                stream
+                    .pending
+                    .iter()
+                    .map(|record| record.payload.as_slice())
+                    .collect::<Vec<_>>(),
+                [b"pending".as_slice()],
+            );
             assert_eq!(stream.delivery_attempts, 2);
             assert_eq!(stream.retry_at, Some(now + Duration::from_secs(15)));
             assert_eq!(stream.retry_started.unwrap().monotonic, now);
@@ -380,12 +387,26 @@ mod tests {
         assert_eq!(stream.version, 2);
         assert_eq!(stream.iceberg_policy().unwrap().interval_seconds, 120);
         assert!(stream.in_flight.is_none());
-        assert_eq!(stream.pending, [b"pending".to_vec()]);
+        assert_eq!(
+            stream
+                .pending
+                .iter()
+                .map(|record| record.payload.as_slice())
+                .collect::<Vec<_>>(),
+            [b"pending".as_slice()],
+        );
         drop(streams);
         let restored = persistence::load(&state).unwrap().remove(&key).unwrap();
         assert_eq!(restored.version, 2);
         assert_eq!(restored.iceberg_policy().unwrap().interval_seconds, 120);
-        assert_eq!(restored.pending, [b"pending".to_vec()]);
+        assert_eq!(
+            restored
+                .pending
+                .iter()
+                .map(|record| record.payload.as_slice())
+                .collect::<Vec<_>>(),
+            [b"pending".as_slice()],
+        );
         assert!(restored.retained.is_empty());
         // Old persisted streams start at version 1; all later writes persist the actual version.
         let connection = state.connection().unwrap();
@@ -604,7 +625,7 @@ mod tests {
                 stream
                     .pending
                     .iter()
-                    .map(|record| record.as_ptr())
+                    .map(|record| record.payload.as_ptr())
                     .collect::<Vec<_>>()
             };
             let request = serde_json::from_value(json!({
@@ -626,8 +647,8 @@ mod tests {
                 .pending
                 .iter()
                 .zip(pending_pointers)
-                .filter(|(record, before)| record.as_ptr() != *before)
-                .map(|(record, _)| record.len())
+                .filter(|(record, before)| record.payload.as_ptr() != *before)
+                .map(|(record, _)| record.payload.len())
                 .sum();
             assert_eq!(copied_pending_bytes, 0);
             assert_eq!(
@@ -642,10 +663,10 @@ mod tests {
             assert_eq!(buffered_usage(stream).1, expected);
             if outcome != 0 {
                 let retained = stream.retained.front().unwrap();
-                let copied_batch_bytes = if retained.as_ptr() == batch_pointer {
+                let copied_batch_bytes = if retained.payload.as_ptr() == batch_pointer {
                     0
                 } else {
-                    retained.len()
+                    retained.payload.len()
                 };
                 assert_eq!(copied_batch_bytes, 0);
                 assert_eq!(stream.retry_token, Some(token));
@@ -695,7 +716,7 @@ mod tests {
                     .inner
                     .append_pending(&key, stream, vec![b"pending".to_vec()])
                     .unwrap();
-                stream.pending[0].as_ptr()
+                stream.pending[0].payload.as_ptr()
             };
             state.connection().unwrap().execute_batch("CREATE TRIGGER reject_completion BEFORE UPDATE ON firehose_streams BEGIN SELECT RAISE(ABORT,'injected completion failure'); END;").unwrap();
             match outcome {
@@ -706,8 +727,8 @@ mod tests {
             {
                 let streams = handler.inner.lock_streams().unwrap();
                 let stream = streams.get(&key).unwrap();
-                assert_eq!(stream.pending[0].as_ptr(), pending_pointer);
-                assert_eq!(stream.retained[0].as_ptr(), batch_pointer);
+                assert_eq!(stream.pending[0].payload.as_ptr(), pending_pointer);
+                assert_eq!(stream.retained[0].payload.as_ptr(), batch_pointer);
                 assert_eq!(buffered_usage(stream), (2, b"batchpending".len()));
                 assert_eq!(stream.delivery_attempts, 0);
                 assert_eq!(stream.retry_token, Some(token));
@@ -793,7 +814,7 @@ mod tests {
         {
             let mut streams = handler.inner.lock_streams().unwrap();
             let stream = streams.get_mut(&key).unwrap();
-            assert_eq!(stream.retained[0].as_ptr(), pointer);
+            assert_eq!(stream.retained[0].payload.as_ptr(), pointer);
             assert_eq!(buffered_usage(stream), (1, b"retry".len()));
             assert!(!stream.terminal_failure);
             stream.terminal_failure = true;
@@ -807,7 +828,7 @@ mod tests {
             let streams = handler.inner.lock_streams().unwrap();
             let stream = streams.get(&key).unwrap();
             assert!(stream.terminal_failure);
-            assert_eq!(stream.retained[0].as_ptr(), pointer);
+            assert_eq!(stream.retained[0].payload.as_ptr(), pointer);
             assert_eq!(stream.retry_token, Some(token));
         }
         state
@@ -819,7 +840,7 @@ mod tests {
         let streams = handler.inner.lock_streams().unwrap();
         let stream = streams.get(&key).unwrap();
         assert!(!stream.terminal_failure);
-        assert_eq!(stream.retained[0].as_ptr(), pointer);
+        assert_eq!(stream.retained[0].payload.as_ptr(), pointer);
         assert_eq!(buffered_usage(stream), (1, b"retry".len()));
         drop(streams);
         drop(handler);
@@ -1168,11 +1189,18 @@ mod tests {
             .is_empty());
         let streams = handler.inner.lock_streams().unwrap();
         assert!(streams[&slow_key].terminal_failure);
-        assert_eq!(streams[&slow_key].retained, [vec![1]]);
+        assert_eq!(
+            streams[&slow_key]
+                .retained
+                .iter()
+                .map(|record| record.payload.as_slice())
+                .collect::<Vec<_>>(),
+            [[1].as_slice()],
+        );
         drop(streams);
 
         let mut sized = stream(now);
-        sized.pending = VecDeque::from([vec![1; 1024 * 1024 - 1]]);
+        sized.pending = VecDeque::from([vec![1; 1024 * 1024 - 1].into()]);
         sized.buffered_bytes = 1024 * 1024 - 1;
         assert_eq!(
             sized.delivery_delay(
@@ -1181,7 +1209,7 @@ mod tests {
             ),
             Some(Duration::from_secs(60))
         );
-        sized.pending.push_back(vec![2]);
+        sized.pending.push_back(vec![2].into());
         sized.buffered_bytes += 1;
         assert_eq!(
             sized.delivery_delay(
@@ -1307,7 +1335,15 @@ mod tests {
         let accepted_ms = accepted.unix_ms;
         let loaded = persistence::load(&state).unwrap().remove(&key).unwrap();
         assert_eq!(loaded.pending_since.unwrap().unix_ms, accepted_ms);
-        assert_eq!(loaded.pending, [b"row".to_vec()]);
+        assert_eq!(loaded.pending[0].arrival_ms, Some(accepted_ms));
+        assert_eq!(
+            loaded
+                .pending
+                .iter()
+                .map(|record| record.payload.as_slice())
+                .collect::<Vec<_>>(),
+            [b"row".as_slice()],
+        );
         assert_eq!(buffered_usage(&loaded), (1, b"row".len()));
         assert_eq!(loaded.iceberg_policy().unwrap().interval_seconds, 60);
         assert_eq!(
@@ -1334,7 +1370,15 @@ mod tests {
         assert!(loaded.retry_started.is_some());
         assert!(loaded.retry_at.is_some());
         assert!(loaded.retry_at.unwrap() > Instant::now());
-        assert_eq!(loaded.retained, [b"row".to_vec()]);
+        assert_eq!(loaded.retained[0].arrival_ms, Some(accepted_ms));
+        assert_eq!(
+            loaded
+                .retained
+                .iter()
+                .map(|record| record.payload.as_slice())
+                .collect::<Vec<_>>(),
+            [b"row".as_slice()],
+        );
         // A committed old first-attempt timestamp cannot acquire a new retry window on restore.
         loaded.retry_started.as_mut().unwrap().unix_ms = accepted_ms.saturating_sub(301_000);
         handler.inner.persist_create(&key, &loaded).unwrap();
@@ -1454,7 +1498,14 @@ mod tests {
             assert!(loaded.terminal_failure);
             assert_eq!(loaded.backup_attempts, MAX_DELIVERY_ATTEMPTS);
             assert_eq!(loaded.phase, DeliveryPhase::Backup);
-            assert_eq!(loaded.retained, [b"original".to_vec()]);
+            assert_eq!(
+                loaded
+                    .retained
+                    .iter()
+                    .map(|record| record.payload.as_slice())
+                    .collect::<Vec<_>>(),
+                [b"original".as_slice()],
+            );
             assert_eq!(loaded.backed_up_records, 0);
             assert_eq!(loaded.primary_failure, failure);
             let mut loaded = loaded;

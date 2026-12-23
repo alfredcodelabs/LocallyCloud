@@ -148,6 +148,23 @@ struct KinesisSource {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct BufferedRecord {
+    payload: Vec<u8>,
+    arrival_ms: Option<u64>,
+}
+
+#[cfg(test)]
+impl From<Vec<u8>> for BufferedRecord {
+    fn from(payload: Vec<u8>) -> Self {
+        Self {
+            payload,
+            arrival_ms: None,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct DeliveryStream {
     source: Option<KinesisSource>,
     generation: Uuid,
@@ -155,8 +172,8 @@ struct DeliveryStream {
     created_at: f64,
     destination: DestinationConfig,
     role_caller: Option<RequestIdentity>,
-    pending: VecDeque<Vec<u8>>,
-    retained: VecDeque<Vec<u8>>,
+    pending: VecDeque<BufferedRecord>,
+    retained: VecDeque<BufferedRecord>,
     /// Includes pending, retained, and records owned by an in-flight batch.
     buffered_bytes: usize,
     retry_token: Option<Uuid>,
@@ -220,11 +237,23 @@ struct Batch {
     s3_key: Option<String>,
     role_caller: Option<RequestIdentity>,
     records: Vec<Vec<u8>>,
+    record_arrivals: Vec<Option<u64>>,
     legacy_kinesis_s3: bool,
     started_ms: Option<u64>,
 }
 
 impl Batch {
+    fn take_buffered_records(&mut self) -> impl Iterator<Item = BufferedRecord> {
+        debug_assert_eq!(self.records.len(), self.record_arrivals.len());
+        std::mem::take(&mut self.records)
+            .into_iter()
+            .zip(std::mem::take(&mut self.record_arrivals))
+            .map(|(payload, arrival_ms)| BufferedRecord {
+                payload,
+                arrival_ms,
+            })
+    }
+
     fn s3_object_key(&self) -> std::borrow::Cow<'_, str> {
         match &self.s3_key {
             Some(key) => std::borrow::Cow::Borrowed(key),
@@ -1546,9 +1575,17 @@ impl Inner {
                     .ok_or(FirehoseError::Internal)
             })?;
         let previous = stream.pending_since;
-        if stream.pending.is_empty() && !records.is_empty() {
-            stream.pending_since = Some(StartedAt::now()?);
+        let accepted = (!records.is_empty()).then(StartedAt::now).transpose()?;
+        if stream.pending.is_empty() {
+            stream.pending_since = accepted.or(previous);
         }
+        let records = records
+            .into_iter()
+            .map(|payload| BufferedRecord {
+                payload,
+                arrival_ms: accepted.map(|start| start.unix_ms),
+            })
+            .collect::<Vec<_>>();
         if let Err(error) = self.persist_append(key, stream, &records) {
             stream.pending_since = previous;
             return Err(error);
@@ -2032,10 +2069,13 @@ impl Inner {
                 stream.retry_token = None;
                 stream.retry_at = None;
                 let records = if queue == "retained" {
-                    stream.retained.drain(..).collect::<Vec<_>>()
+                    stream.retained.drain(..)
                 } else {
-                    stream.pending.drain(..).collect::<Vec<_>>()
+                    stream.pending.drain(..)
                 };
+                let (records, record_arrivals): (Vec<_>, Vec<_>) = records
+                    .map(|record| (record.payload, record.arrival_ms))
+                    .unzip();
                 let (cancel, cancelled) = watch::channel(false);
                 stream.in_flight = Some(InFlight {
                     token,
@@ -2059,6 +2099,7 @@ impl Inner {
                     s3_key: stream.batch_s3_key.clone(),
                     role_caller: stream.role_caller.clone(),
                     records,
+                    record_arrivals,
                     started_ms: stream.retry_started.map(|started| started.unix_ms),
                     legacy_kinesis_s3,
                 })
@@ -2072,7 +2113,11 @@ impl Inner {
         };
         let mut updated = stream.take_for_update();
         let count = updated.retained.len();
-        let discarded_bytes: usize = updated.retained.iter().map(Vec::len).sum();
+        let discarded_bytes: usize = updated
+            .retained
+            .iter()
+            .map(|record| record.payload.len())
+            .sum();
         updated.buffered_bytes = updated.buffered_bytes.saturating_sub(discarded_bytes);
         updated.reset_batch();
         if self.persist_expiry(key, &updated, token, count).is_err() {
@@ -2134,7 +2179,7 @@ impl Inner {
         let mut updated = stream.take_for_update();
         updated.in_flight = None;
         updated.retry_token = Some(batch.token);
-        updated.retained.extend(std::mem::take(&mut batch.records));
+        updated.retained.extend(batch.take_buffered_records());
         updated.retry_at =
             Some(Instant::now() + Duration::from_millis(self.config.source_poll_interval_ms));
         if let Err(_error) = self.persist_complete(&batch.key, &updated, batch.token, count, false)
@@ -2374,7 +2419,7 @@ impl Inner {
             updated.reset_batch();
         } else {
             updated.retry_token = Some(batch.token);
-            updated.retained.extend(std::mem::take(&mut batch.records));
+            updated.retained.extend(batch.take_buffered_records());
             match batch.phase {
                 DeliveryPhase::Backup => {
                     updated.backup_attempts = updated.backup_attempts.saturating_add(1);
@@ -2445,7 +2490,7 @@ impl Inner {
             stream.retained = updated.retained;
             stream.in_flight = None;
             stream.retry_token = Some(batch.token);
-            stream.retained.extend(batch.records);
+            stream.retained.extend(batch.take_buffered_records());
             stream.retry_at =
                 Some(Instant::now() + Duration::from_millis(self.config.source_poll_interval_ms));
             locallycloud_core::observability::log_service_error(
@@ -3249,7 +3294,7 @@ mod tests {
         handler.inner.persist_create(&key, &stream).unwrap();
         handler
             .inner
-            .persist_append(&key, &stream, &[b"record".to_vec()])
+            .persist_append(&key, &stream, &[b"record".to_vec().into()])
             .unwrap();
         handler
             .inner
@@ -3263,7 +3308,7 @@ mod tests {
             .get_mut(&key)
             .unwrap()
             .pending
-            .push_back(b"record".to_vec());
+            .push_back(b"record".to_vec().into());
         handler
             .inner
             .lock_streams()
@@ -3284,7 +3329,9 @@ mod tests {
             let stream = streams.get_mut(&key).unwrap();
             stream.in_flight = None;
             stream.retry_token = Some(token);
-            stream.retained.extend(first.records.iter().cloned());
+            stream
+                .retained
+                .extend(first.records.iter().cloned().map(BufferedRecord::from));
         }
         let reclaimed = handler.inner.take_batches().pop().unwrap();
         assert_eq!(reclaimed.token, token);
@@ -3511,8 +3558,8 @@ mod tests {
                     error_backup: None,
                     logging: None,
                 },
-                pending: VecDeque::from([b"later".to_vec()]),
-                retained: VecDeque::from([b"failed".to_vec()]),
+                pending: VecDeque::from([b"later".to_vec().into()]),
+                retained: VecDeque::from([b"failed".to_vec().into()]),
                 buffered_bytes: b"later".len() + b"failed".len(),
                 retry_token: None,
                 batch_s3_prefix: None,
@@ -3574,7 +3621,7 @@ mod tests {
                     error_backup: None,
                     logging: None,
                 },
-                pending: VecDeque::from([b"first".to_vec()]),
+                pending: VecDeque::from([b"first".to_vec().into()]),
                 retained: VecDeque::new(),
                 buffered_bytes: b"first".len(),
                 retry_token: None,
@@ -3598,7 +3645,7 @@ mod tests {
         {
             let mut streams = handler.inner.lock_streams().unwrap();
             let stream = streams.get_mut(&key).unwrap();
-            stream.pending.push_back(b"second".to_vec());
+            stream.pending.push_back(b"second".to_vec().into());
             stream.buffered_bytes += b"second".len();
             stream.retry_at = Some(Instant::now());
         }

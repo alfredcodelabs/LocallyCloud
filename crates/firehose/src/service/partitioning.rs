@@ -114,9 +114,7 @@ pub(super) fn render_static_destination(
     token: Uuid,
 ) -> Option<(String, String)> {
     let parts = parse_prefix(prefix, false).ok()?;
-    let arrival =
-        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
-            .ok()?;
+    let arrival = arrival_at(timestamp_ms).ok()?;
     let prefix = render_prefix(&parts, &[], arrival)?;
     let key = object_key(&prefix, stream, version, arrival, token);
     Some((prefix, key))
@@ -204,6 +202,33 @@ fn render_prefix(
     safe_key(&prefix).then_some(prefix)
 }
 
+fn arrival_at(timestamp_ms: u64) -> Result<time::OffsetDateTime, FailureCode> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
+        .map_err(|_| FailureCode::InternalError)
+}
+
+fn record_arrival_ms(batch: &Batch, index: usize, legacy_ms: u64) -> u64 {
+    batch
+        .record_arrivals
+        .get(index)
+        .copied()
+        .flatten()
+        .unwrap_or(legacy_ms)
+}
+
+fn oldest_arrival(
+    batch: &Batch,
+    records: &[usize],
+    legacy_ms: u64,
+) -> Result<time::OffsetDateTime, FailureCode> {
+    let timestamp_ms = records
+        .iter()
+        .map(|index| record_arrival_ms(batch, *index, legacy_ms))
+        .min()
+        .ok_or(FailureCode::InternalError)?;
+    arrival_at(timestamp_ms)
+}
+
 // https://docs.aws.amazon.com/firehose/latest/dev/s3-object-name.html
 pub(super) fn object_key(
     prefix: &str,
@@ -261,6 +286,76 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    fn for_partitions(
+        batch: &Batch,
+        prefix: &[Part<'_>],
+        metadata: impl Iterator<Item = (usize, Option<Vec<Value>>)>,
+        mut failed: Vec<usize>,
+    ) -> Result<Self, FailureCode> {
+        let started_ms = batch.started_ms.ok_or(FailureCode::InternalError)?;
+        let reference_arrival = arrival_at(started_ms)?;
+        let mut grouped = BTreeMap::new();
+        // https://docs.aws.amazon.com/firehose/latest/dev/limits.html
+        const MAX_ACTIVE_PARTITIONS: usize = 500;
+        for (index, metadata) in metadata {
+            let Some(keys) = metadata else {
+                failed.push(index);
+                continue;
+            };
+            // Use the same clock for grouping. Each resulting object then uses its own oldest record.
+            match render_prefix(prefix, &keys, reference_arrival) {
+                Some(identity)
+                    if grouped.len() < MAX_ACTIVE_PARTITIONS || grouped.contains_key(&identity) =>
+                {
+                    let (_, records) = grouped
+                        .entry(identity)
+                        .or_insert_with(|| (keys, Vec::new()));
+                    records.push(index);
+                }
+                _ => failed.push(index),
+            }
+        }
+        let mut objects = Vec::with_capacity(grouped.len() + usize::from(!failed.is_empty()));
+        for (identity, (keys, records)) in grouped {
+            let arrival = oldest_arrival(batch, &records, started_ms)?;
+            let prefix = render_prefix(prefix, &keys, arrival).ok_or(FailureCode::InternalError)?;
+            objects.push(Object {
+                key: object_key(
+                    &prefix,
+                    &batch.key.name,
+                    batch.version,
+                    arrival,
+                    routing::prefix_token(batch.token, &identity),
+                ),
+                records,
+                failed: false,
+                acknowledged: false,
+                retry: None,
+            });
+        }
+        if !failed.is_empty() {
+            failed.sort_unstable();
+            let arrival = oldest_arrival(batch, &failed, started_ms)?;
+            objects.push(Object {
+                key: object_key(
+                    &error_prefix(batch, arrival)?,
+                    &batch.key.name,
+                    batch.version,
+                    arrival,
+                    batch.token,
+                ),
+                records: failed,
+                failed: true,
+                acknowledged: false,
+                retry: None,
+            });
+        }
+        Ok(Self {
+            objects,
+            started_ms,
+        })
+    }
+
     fn validate(&self, count: usize) -> bool {
         let mut indices = Vec::with_capacity(count);
         let mut keys = std::collections::BTreeSet::new();
@@ -291,13 +386,8 @@ impl Inner {
         batch: &Batch,
         config: &Config,
     ) -> Result<Plan, FailureCode> {
-        let started_ms = batch.started_ms.ok_or(FailureCode::InternalError)?;
-        let arrival =
-            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(started_ms) * 1_000_000)
-                .map_err(|_| FailureCode::InternalError)?;
         let prefix = parse_prefix(&batch.destination.prefix, false)
             .map_err(|_| FailureCode::InternalError)?;
-        let error_prefix = error_prefix(batch, arrival)?;
 
         // Exclude malformed JSON before passing the batch to jq so one bad record
         // cannot prevent the other records from being partitioned.
@@ -330,59 +420,7 @@ impl Inner {
         if metadata.len() != indices.len() {
             return Err(FailureCode::InternalError);
         }
-        let mut grouped: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        // https://docs.aws.amazon.com/firehose/latest/dev/limits.html
-        const MAX_ACTIVE_PARTITIONS: usize = 500;
-        for (index, metadata) in indices.into_iter().zip(metadata) {
-            match metadata
-                .as_deref()
-                .and_then(|keys| render_prefix(&prefix, keys, arrival))
-            {
-                Some(prefix)
-                    if grouped.len() < MAX_ACTIVE_PARTITIONS || grouped.contains_key(&prefix) =>
-                {
-                    grouped.entry(prefix).or_default().push(index);
-                }
-                _ => failed.push(index),
-            }
-        }
-        let mut objects = grouped
-            .into_iter()
-            .map(|(prefix, records)| Object {
-                key: object_key(
-                    &prefix,
-                    &batch.key.name,
-                    batch.version,
-                    arrival,
-                    routing::prefix_token(batch.token, &prefix),
-                ),
-                records,
-                failed: false,
-                acknowledged: false,
-                retry: None,
-            })
-            .collect::<Vec<_>>();
-        if !failed.is_empty() {
-            failed.sort_unstable();
-            // The error group uses a different token from successful records even if the prefixes coincide.
-            objects.push(Object {
-                key: object_key(
-                    &error_prefix,
-                    &batch.key.name,
-                    batch.version,
-                    arrival,
-                    batch.token,
-                ),
-                records: failed,
-                failed: true,
-                acknowledged: false,
-                retry: None,
-            });
-        }
-        Ok(Plan {
-            objects,
-            started_ms,
-        })
+        Plan::for_partitions(batch, &prefix, indices.into_iter().zip(metadata), failed)
     }
 
     pub(super) async fn deliver_partitioned_s3(
@@ -435,10 +473,7 @@ impl Inner {
                 .as_ref()
                 .and_then(|retry| retry.expired(now_ms, config.retry_seconds))
             {
-                let arrival = time::OffsetDateTime::from_unix_timestamp_nanos(
-                    i128::from(plan.started_ms) * 1_000_000,
-                )
-                .map_err(|_| FailureCode::InternalError)?;
+                let arrival = oldest_arrival(batch, &object.records, plan.started_ms)?;
                 let key = object_key(
                     &error_prefix(batch, arrival)?,
                     &batch.key.name,
@@ -477,7 +512,7 @@ impl Inner {
                     serde_json::to_writer(
                         &mut body,
                         &json!({
-                            "approximateArrivalTimestamp": plan.started_ms,
+                            "approximateArrivalTimestamp": record_arrival_ms(batch, *index, plan.started_ms),
                             "errorCode": code,
                             "errorMessage": message,
                             "rawData": base64::engine::general_purpose::STANDARD.encode(record),
@@ -550,6 +585,81 @@ mod tests {
                 render_prefix(&parts, &partition, arrival).as_deref(),
                 Some(expected)
             );
+        }
+    }
+
+    #[test]
+    fn partition_objects_use_their_own_oldest_record_across_midnight() {
+        // https://docs.aws.amazon.com/firehose/latest/dev/s3-prefixes.html
+        let arrival_ms = |day, hour, minute, second| {
+            let instant = time::Date::from_calendar_date(2026, time::Month::December, day)
+                .unwrap()
+                .with_hms(hour, minute, second)
+                .unwrap()
+                .assume_utc();
+            u64::try_from(instant.unix_timestamp()).unwrap() * 1_000
+        };
+        let before_midnight = arrival_ms(22, 23, 59, 59);
+        let after_midnight = arrival_ms(23, 0, 0, 1);
+        let template = "raw/!{partitionKeyFromQuery:brand}/!{timestamp:yyyy-MM-dd}/";
+        let batch = Batch {
+            phase: DeliveryPhase::Primary,
+            primary_failure: FailureCode::InternalError,
+            first_attempt: true,
+            key: StreamKey::new(
+                &Scope {
+                    account_id: "000000000000".into(),
+                    region: "us-east-1".into(),
+                },
+                "records",
+            ),
+            generation: Uuid::nil(),
+            version: initial_version(),
+            token: Uuid::nil(),
+            cancelled: watch::channel(false).1,
+            destination: serde_json::from_value(json!({
+                "role_arn": "arn:aws:iam::000000000000:role/firehose",
+                "s3_role_arn": "arn:aws:iam::000000000000:role/firehose",
+                "bucket_arn": "arn:aws:s3:::ledger",
+                "bucket": "ledger",
+                "prefix": template,
+                "s3_error_output_prefix": "errors/!{firehose:error-output-type}/!{timestamp:yyyy-MM-dd}/"
+            }))
+            .unwrap(),
+            s3_key: None,
+            role_caller: None,
+            records: vec![Vec::new(); 5],
+            record_arrivals: vec![
+                Some(after_midnight),
+                Some(before_midnight),
+                Some(after_midnight),
+                None,
+                Some(after_midnight),
+            ],
+            legacy_kinesis_s3: false,
+            started_ms: Some(before_midnight),
+        };
+        let metadata = [Some("a"), Some("a"), Some("b"), None, None]
+            .into_iter()
+            .map(|brand| brand.map(|brand| vec![json!(brand)]))
+            .enumerate();
+        let prefix = parse_prefix(template, false).unwrap();
+        let plan = Plan::for_partitions(&batch, &prefix, metadata, Vec::new()).unwrap();
+        let expected = [
+            (
+                &[0, 1][..],
+                "raw/a/2026-12-22/records-1-2026-12-22-23-59-59-",
+            ),
+            (&[2][..], "raw/b/2026-12-23/records-1-2026-12-23-00-00-01-"),
+            (
+                &[3, 4][..],
+                "errors/processing-failed/2026-12-22/records-1-2026-12-22-23-59-59-",
+            ),
+        ];
+        assert_eq!(plan.objects.len(), expected.len());
+        for (object, (records, key_prefix)) in plan.objects.iter().zip(expected) {
+            assert_eq!(object.records, records);
+            assert!(object.key.starts_with(key_prefix), "{}", object.key);
         }
     }
 

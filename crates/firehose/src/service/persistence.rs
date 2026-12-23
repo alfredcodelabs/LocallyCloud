@@ -1,7 +1,7 @@
 //! Durable Firehose queue and delivery journal. The streams mutex is held by every caller.
 
 use super::*;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 
 pub(super) type PersistError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -157,8 +157,9 @@ impl SavedStream {
     }
 }
 
-fn schema(connection: &Connection) -> Result<(), PersistError> {
-    connection.execute_batch(
+fn schema(connection: &mut Connection) -> Result<(), PersistError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS firehose_streams (
             account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
             config TEXT NOT NULL,
@@ -168,7 +169,7 @@ fn schema(connection: &Connection) -> Result<(), PersistError> {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
             state TEXT NOT NULL CHECK(state IN ('pending','retained','inflight')),
-            token TEXT, payload BLOB NOT NULL,
+            token TEXT, payload BLOB NOT NULL, arrival_ms INTEGER,
             FOREIGN KEY(account, region, name)
                 REFERENCES firehose_streams(account, region, name) ON DELETE CASCADE
         );
@@ -181,12 +182,61 @@ fn schema(connection: &Connection) -> Result<(), PersistError> {
         CREATE INDEX IF NOT EXISTS firehose_queue_idx
             ON firehose_records(account, region, name, state, id);",
     )?;
+    let has_arrival_ms: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('firehose_records') WHERE name='arrival_ms')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_arrival_ms {
+        tx.execute(
+            "ALTER TABLE firehose_records ADD COLUMN arrival_ms INTEGER",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn record_arrival_migration_preserves_existing_rows_and_is_repeatable() -> Result<(), PersistError>
+{
+    let mut connection = Connection::open_in_memory()?;
+    connection.execute_batch(
+        "CREATE TABLE firehose_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('pending','retained','inflight')),
+            token TEXT, payload BLOB NOT NULL
+        );
+        INSERT INTO firehose_records(account,region,name,state,payload)
+            VALUES('000000000000','us-east-1','stream','pending',X'01');",
+    )?;
+
+    schema(&mut connection)?;
+    connection.execute(
+        "INSERT INTO firehose_records(account,region,name,state,payload,arrival_ms)
+            VALUES('000000000000','us-east-1','stream','pending',X'02',?1)",
+        [1_800_000_000_123_i64],
+    )?;
+    schema(&mut connection)?;
+
+    let mut query =
+        connection.prepare("SELECT payload,arrival_ms FROM firehose_records ORDER BY id")?;
+    let rows = query.query_map([], |row| {
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<i64>>(1)?))
+    })?;
+    let records = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        records,
+        [(vec![1], None), (vec![2], Some(1_800_000_000_123))]
+    );
     Ok(())
 }
 
 pub(super) fn load(state: &StateDb) -> Result<HashMap<StreamKey, DeliveryStream>, PersistError> {
-    let connection = state.connection()?;
-    schema(&connection)?;
+    let mut connection = state.connection()?;
+    schema(&mut connection)?;
     let mut streams = HashMap::new();
     {
         let mut query =
@@ -213,7 +263,7 @@ pub(super) fn load(state: &StateDb) -> Result<HashMap<StreamKey, DeliveryStream>
     }
     {
         let mut query = connection.prepare(
-            "SELECT account,region,name,state,token,payload FROM firehose_records ORDER BY id",
+            "SELECT account,region,name,state,token,payload,arrival_ms FROM firehose_records ORDER BY id",
         )?;
         let rows = query.query_map([], |row| {
             Ok((
@@ -223,10 +273,15 @@ pub(super) fn load(state: &StateDb) -> Result<HashMap<StreamKey, DeliveryStream>
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Vec<u8>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
             ))
         })?;
         for row in rows {
-            let (account_id, region, name, record_state, token, payload) = row?;
+            let (account_id, region, name, record_state, token, payload, arrival_ms) = row?;
+            let record = BufferedRecord {
+                payload,
+                arrival_ms: arrival_ms.map(u64::try_from).transpose()?,
+            };
             let key = StreamKey {
                 scope: Scope { account_id, region },
                 name,
@@ -236,13 +291,13 @@ pub(super) fn load(state: &StateDb) -> Result<HashMap<StreamKey, DeliveryStream>
             };
             stream.buffered_bytes = stream
                 .buffered_bytes
-                .checked_add(payload.len())
+                .checked_add(record.payload.len())
                 .ok_or_else(|| std::io::Error::other("Firehose buffered byte count overflow"))?;
             match record_state.as_str() {
-                "pending" => stream.pending.push_back(payload),
-                "retained" => stream.retained.push_back(payload),
+                "pending" => stream.pending.push_back(record),
+                "retained" => stream.retained.push_back(record),
                 "inflight" => {
-                    stream.retained.push_back(payload);
+                    stream.retained.push_back(record);
                     if let Some(token) = token {
                         stream.retry_token = Some(Uuid::parse_str(&token)?);
                     }
@@ -357,7 +412,7 @@ impl Inner {
         &self,
         key: &StreamKey,
         stream: &DeliveryStream,
-        records: &[Vec<u8>],
+        records: &[BufferedRecord],
     ) -> Result<(), FirehoseError> {
         let Some(state) = &self.state else {
             return Ok(());
@@ -367,9 +422,14 @@ impl Inner {
             .transaction()
             .map_err(|_| FirehoseError::Persistence)?;
         save_config(&tx, key, stream).map_err(|_| FirehoseError::Persistence)?;
-        for data in records {
-            tx.execute("INSERT INTO firehose_records(account,region,name,state,payload) VALUES(?1,?2,?3,'pending',?4)",
-                params![key.scope.account_id,key.scope.region,key.name,data]).map_err(|_| FirehoseError::Persistence)?;
+        for record in records {
+            let arrival_ms = record
+                .arrival_ms
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| FirehoseError::Persistence)?;
+            tx.execute("INSERT INTO firehose_records(account,region,name,state,payload,arrival_ms) VALUES(?1,?2,?3,'pending',?4,?5)",
+                params![key.scope.account_id,key.scope.region,key.name,record.payload,arrival_ms]).map_err(|_| FirehoseError::Persistence)?;
         }
         tx.commit().map_err(|_| FirehoseError::Persistence)
     }

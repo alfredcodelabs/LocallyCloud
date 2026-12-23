@@ -684,7 +684,13 @@ impl Inner {
     }
 
     pub(super) fn pending_backup_bytes(&self, key: &StreamKey, stream: &DeliveryStream) -> usize {
-        let all_bytes = || stream.retained.iter().map(Vec::len).sum();
+        let all_bytes = || {
+            stream
+                .retained
+                .iter()
+                .map(|record| record.payload.len())
+                .sum()
+        };
         let Some(config) = &stream.destination.routing else {
             return all_bytes();
         };
@@ -696,7 +702,7 @@ impl Inner {
                 .undelivered()
                 .into_iter()
                 .filter_map(|index| stream.retained.get(index))
-                .map(Vec::len)
+                .map(|record| record.payload.len())
                 .sum(),
             Ok(None) => all_bytes(),
             // If the journal is unavailable/corrupt, never claim the size threshold was met.
@@ -1199,7 +1205,12 @@ mod tests {
         assert_eq!(groups.get("errors/sap/"), Some(&vec![1]));
         assert!(!groups.contains_key("errors/present/"));
         let mut retained = sample_stream(batch.destination.clone());
-        retained.retained = VecDeque::from(batch.records.clone());
+        retained.retained = batch
+            .records
+            .iter()
+            .cloned()
+            .map(BufferedRecord::from)
+            .collect();
         retained.buffered_bytes = batch.records.iter().map(Vec::len).sum();
         retained.retry_token = Some(batch.token);
         retained.destination.s3_buffering_hints = Some(BufferingHints {
@@ -1311,9 +1322,13 @@ mod tests {
     fn s3_backup_buffering_honors_interval_and_size_threshold() {
         let now = Instant::now();
         let mut stream = sample_stream(destination());
-        stream.retained.push_back(b"{}".to_vec());
+        stream.retained.push_back(b"{}".to_vec().into());
         stream.buffered_bytes += b"{}".len();
-        let bytes = stream.retained.iter().map(Vec::len).sum();
+        let bytes = stream
+            .retained
+            .iter()
+            .map(|record| record.payload.len())
+            .sum();
         stream.exhaust_primary_at(now, bytes);
         assert_eq!(
             stream.delivery_delay(
@@ -1333,9 +1348,13 @@ mod tests {
             size_in_m_bs: Some(1),
             interval_in_seconds: Some(300),
         });
-        stream.retained = VecDeque::from([vec![0; 1024 * 1024]]);
+        stream.retained = VecDeque::from([vec![0; 1024 * 1024].into()]);
         stream.buffered_bytes = 1024 * 1024;
-        let bytes = stream.retained.iter().map(Vec::len).sum();
+        let bytes = stream
+            .retained
+            .iter()
+            .map(|record| record.payload.len())
+            .sum();
         stream.exhaust_primary_at(now, bytes);
         assert_eq!(
             stream.delivery_delay(
