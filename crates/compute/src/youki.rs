@@ -247,9 +247,9 @@ impl YoukiRuntime {
             .collect();
 
         if let Some(user) = spec.user {
-            if user.uid == 0 || user.gid == 0 || user.uid == u32::MAX || user.gid == u32::MAX {
+            if user.uid == 0 || user.uid == u32::MAX || user.gid == u32::MAX {
                 return Err(exec_failed(
-                    "guest identity must use valid non-root UID and GID",
+                    "guest identity must use a valid non-root UID and a valid GID",
                 ));
             }
             // SAFETY: geteuid/getegid have no arguments or preconditions.
@@ -1724,23 +1724,27 @@ mod tests {
                 .iter()
                 .any(|value| value["type"] == "network"));
         }
-        task.user = Some(crate::runtime::TaskUser { uid: 999, gid: 999 });
-        rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
-            .await
-            .unwrap();
-        let value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
-        assert_eq!(
-            value["process"]["user"],
-            serde_json::json!({"uid":999,"gid":999})
-        );
-        assert_eq!(value["linux"]["uidMappings"][0]["containerID"], 999);
-        assert_eq!(value["linux"]["uidMappings"][0]["size"], 1);
-        assert_eq!(value["process"]["noNewPrivileges"], true);
-        assert_eq!(
-            value["process"]["capabilities"]["effective"],
-            serde_json::json!([])
-        );
+        for gid in [999, 0] {
+            task.user = Some(crate::runtime::TaskUser { uid: 999, gid });
+            rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
+                .await
+                .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
+            assert_eq!(
+                value["process"]["user"],
+                serde_json::json!({"uid":999,"gid":gid})
+            );
+            assert_eq!(value["linux"]["uidMappings"][0]["containerID"], 999);
+            assert_eq!(value["linux"]["uidMappings"][0]["size"], 1);
+            assert_eq!(value["linux"]["gidMappings"][0]["containerID"], gid);
+            assert_eq!(value["linux"]["gidMappings"][0]["size"], 1);
+            assert_eq!(value["process"]["noNewPrivileges"], true);
+            assert_eq!(
+                value["process"]["capabilities"]["effective"],
+                serde_json::json!([])
+            );
+        }
         task.user = Some(crate::runtime::TaskUser { uid: 0, gid: 999 });
         assert!(rt
             .write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)

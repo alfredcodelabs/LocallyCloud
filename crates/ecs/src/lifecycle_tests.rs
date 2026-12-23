@@ -443,6 +443,83 @@ async fn persistent_fixture() -> (
     handler.persistence = Some(store);
     (handler, runtime, query, directory, database)
 }
+// https://github.com/hashicorp/terraform-provider-aws/blob/main/internal/service/ecs/service.go
+#[tokio::test]
+async fn terraform_create_service_defaults_replay_across_restore_and_read_back() {
+    let (handler, runtime, _, _directory, _) = persistent_fixture().await;
+    let request = json!({
+        "cluster": "web",
+        "serviceName": "web",
+        "taskDefinition": "web:1",
+        "launchType": "FARGATE",
+        "schedulingStrategy": "REPLICA",
+        "desiredCount": 0,
+        "networkConfiguration": {"awsvpcConfiguration": {"subnets": ["subnet-test"]}},
+        "clientToken": "terraform-request-1",
+        "deploymentConfiguration": {"minimumHealthyPercent": 100, "maximumPercent": 200},
+        "deploymentController": {"type": "ECS"},
+        "enableECSManagedTags": false,
+        "enableExecuteCommand": false,
+        "capacityProviderStrategy": [],
+        "tags": [],
+        "vpcLatticeConfigurations": []
+    });
+    let mut unsupported = request.clone();
+    unsupported["vpcLatticeConfigurations"] = json!([{"roleArn": "fixture"}]);
+    let response = handler
+        .handle(wire_request("CreateService", unsupported))
+        .await;
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["__type"], "UnsupportedOperation");
+    assert!(handler.state.lock().unwrap().services.is_empty());
+
+    let created = handler
+        .process_async(&wire_request("CreateService", request.clone()))
+        .await
+        .unwrap();
+    let service_arn = &created["service"]["serviceArn"];
+    assert_eq!(*service_arn, scope().service_arn("web", "web"));
+    let stored = handler.persistence.as_ref().unwrap().clone();
+    let restored = tokio::task::spawn_blocking(move || stored.restore().unwrap())
+        .await
+        .unwrap();
+    *handler.state.lock().unwrap() = restored;
+
+    assert_eq!(
+        handler
+            .process_async(&wire_request("CreateService", request.clone()))
+            .await
+            .unwrap()["service"]["serviceArn"],
+        *service_arn
+    );
+    let mut changed = request;
+    changed["desiredCount"] = 1.into();
+    assert!(matches!(
+        handler
+            .process_async(&wire_request("CreateService", changed))
+            .await,
+        Err(EcsError::InvalidParameter(_))
+    ));
+    let readback = handler
+        .process_async(&wire_request(
+            "DescribeServices",
+            json!({"cluster": "web", "services": [service_arn], "include": ["TAGS"]}),
+        ))
+        .await
+        .unwrap();
+    let service = &readback["services"][0];
+    assert_eq!(service["tags"], json!([]));
+    assert_eq!(
+        service["networkConfiguration"]["awsvpcConfiguration"]["subnets"],
+        json!(["subnet-test"])
+    );
+    assert_eq!(service["deploymentConfiguration"]["maximumPercent"], 200);
+    assert_eq!(service["desiredCount"], 0);
+    assert!(runtime.launches.lock().unwrap().is_empty());
+}
 #[tokio::test]
 async fn persistent_service_restores_configuration_without_live_process_evidence() {
     let (handler, runtime, _, _directory, database) = persistent_fixture().await;

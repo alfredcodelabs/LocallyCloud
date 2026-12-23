@@ -30,6 +30,13 @@ pub(super) enum Runtime {
     Oci(Arc<Engine>),
 }
 impl Runtime {
+    pub fn timeouts(&self) -> crate::RdsRuntimeConfig {
+        match self {
+            Self::Host(_, config) => *config,
+            Self::Oci(engine) => engine.config,
+        }
+    }
+
     pub fn command(&self, tool: &str) -> Command {
         Command {
             runtime: self.clone(),
@@ -545,11 +552,11 @@ impl Engine {
                     .map_err(|e| e.to_string())?;
                 let mut rewritten = args.to_vec();
                 replace(&mut rewritten, "-D", "/data")?;
-                replace(&mut rewritten, "--pwfile", "/password")?;
-                let mounts = vec![
-                    mount(data, "/data", false),
-                    mount(directory.join("password"), "/password", true),
-                ];
+                let mut mounts = vec![mount(data, "/data", false)];
+                if args.iter().any(|arg| arg == "--pwfile") {
+                    replace(&mut rewritten, "--pwfile", "/password")?;
+                    mounts.push(mount(directory.join("password"), "/password", true));
+                }
                 self.finite(
                     image,
                     directory.join("oci-image/rootfs"),
@@ -618,7 +625,7 @@ impl Engine {
                             "-p".into(),
                             instance.port.to_string(),
                             "-U".into(),
-                            instance.username,
+                            instance.admin_username().to_owned(),
                             "-d".into(),
                             "postgres".into(),
                             "-c".into(),
@@ -756,7 +763,7 @@ impl Engine {
             config
                 .host(super::socket_dir(&instance).display().to_string())
                 .port(instance.port)
-                .user(&instance.username)
+                .user(instance.admin_username())
                 .dbname("postgres");
             tokio::time::timeout(self.config.startup_timeout(), async {
                 loop {

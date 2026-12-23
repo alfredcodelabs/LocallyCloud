@@ -106,6 +106,8 @@ const MAX_SECURITY_GROUP_RULES: usize = 60;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct IngressRule {
+    #[serde(default)]
+    id: String,
     protocol: String,
     from_port: Option<u16>,
     to_port: Option<u16>,
@@ -1424,6 +1426,7 @@ impl Ec2Handler {
                 self.create_security_group(key, &req.account_id, &req.region, input)
             }
             "DescribeSecurityGroups" => self.describe_visible_security_groups(req, input),
+            "DescribeSecurityGroupRules" => self.describe_security_group_rules(req, input),
             "DeleteSecurityGroup" => self.delete_security_group(key, input),
             "AuthorizeSecurityGroupIngress" => self.authorize_security_group_ingress(key, input),
             "RevokeSecurityGroupIngress" => self.revoke_security_group_ingress(key, input),
@@ -3492,6 +3495,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "DeleteSubnet",
         "CreateSecurityGroup",
         "DescribeSecurityGroups",
+        "DescribeSecurityGroupRules",
         "DeleteSecurityGroup",
         "AuthorizeSecurityGroupIngress",
         "RevokeSecurityGroupIngress",
@@ -3543,6 +3547,7 @@ enum QueryPageResource {
     DhcpOptions,
     NetworkInterfaces,
     VpcEndpoints,
+    SecurityGroupRules,
 }
 
 struct QueryPage<'a> {
@@ -3594,6 +3599,12 @@ impl<'a> QueryPage<'a> {
                 "vpce-",
                 "Pagination cannot be combined with VPC endpoint IDs",
                 1,
+            ),
+            QueryPageResource::SecurityGroupRules => (
+                "security-group-rules",
+                "sgr-",
+                "Pagination cannot be combined with security group rule IDs",
+                Self::MIN_RESULTS,
             ),
         };
         let size = input.one("MaxResults")?;
@@ -4084,6 +4095,7 @@ impl Input {
             ));
         }
         Ok(IngressRule {
+            id: String::new(),
             peer_owner: None,
             protocol: protocol.into(),
             from_port,

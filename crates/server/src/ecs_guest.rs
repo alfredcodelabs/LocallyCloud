@@ -12,7 +12,7 @@ use axum::extract::{ConnectInfo, Request};
 use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
-use http::{Method, StatusCode};
+use http::{Method, StatusCode, Version};
 use locallycloud_compute::runtime::{ComputeRuntime, TaskOutput};
 use locallycloud_compute::youki::{YoukiRuntime, VPC_EGRESS_PORT};
 use locallycloud_core::error_mapping::AwsError;
@@ -29,7 +29,9 @@ use locallycloud_core::router::{
     extract_region_from_credential_scope, extract_service_from_credential_scope, resolve,
     RouteDisposition, RouteInput,
 };
-use locallycloud_core::tls::{ConnectionInfo, DomainListener, GuestCallbackTls};
+use locallycloud_core::tls::{
+    normalize_http2_authority, ConnectionInfo, DomainListener, GuestCallbackTls,
+};
 use locallycloud_ec2::{Ec2Handler, TaskNetworkLease};
 use locallycloud_ecs::TaskLaunch;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -63,6 +65,7 @@ struct GuestState {
     private_ip: Ipv4Addr,
     security_groups: Vec<String>,
     task_role: Option<String>,
+    aws_port: u16,
     credentials: Mutex<Vec<CredentialEntry>>,
     refresh_gate: Semaphore,
     credential_path: String,
@@ -75,7 +78,6 @@ pub struct PreparedGuest {
     logs: Option<PreparedLogs>,
     tls: Arc<GuestCallbackTls>,
     endpoint: String,
-    aws_port: u16,
 }
 
 struct PreparedLogs {
@@ -156,6 +158,7 @@ impl PreparedGuest {
             private_ip: network.private_ip,
             security_groups: network.security_group_ids.clone(),
             task_role: task.task_role_arn.clone(),
+            aws_port,
             credentials: Mutex::new(Vec::new()),
             refresh_gate: Semaphore::new(1),
             credential_path: format!("/v2/credentials/{}", Uuid::new_v4()),
@@ -248,12 +251,11 @@ impl PreparedGuest {
             logs,
             tls,
             endpoint,
-            aws_port,
         })
     }
 
     pub fn ports(&self) -> Vec<u16> {
-        let mut ports = vec![self.aws_port];
+        let mut ports = vec![self.state.aws_port];
         if self.state.task_role.is_some() {
             ports.push(CREDENTIALS_PORT);
         }
@@ -564,7 +566,36 @@ impl GuestState {
         }
     }
 
-    async fn sdk_request(&self, request: Request) -> Response {
+    fn valid_sdk_request_uri(&self, request: &mut Request) -> bool {
+        if request.version() != Version::HTTP_2 {
+            return request.uri().scheme().is_none() && request.uri().authority().is_none();
+        }
+        let Some(ConnectInfo(GuestConnection(connection))) =
+            request.extensions().get::<ConnectInfo<GuestConnection>>()
+        else {
+            return false;
+        };
+        let Some(authority) = request.uri().authority() else {
+            return false;
+        };
+        let expected_host = connection.server_name.as_deref().unwrap_or("127.0.0.1");
+        let port = if authority.as_str() == authority.host() {
+            Some(443)
+        } else {
+            authority.port_u16()
+        };
+        // Bind the request authority to the task's listener and the selected TLS identity.
+        // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
+        connection.secure_transport
+            && request.uri().scheme_str() == Some("https")
+            && !authority.as_str().contains('@')
+            && authority.host().eq_ignore_ascii_case(expected_host)
+            && port == Some(self.aws_port)
+            && normalize_http2_authority(request).is_ok()
+    }
+
+    async fn sdk_request(&self, mut request: Request) -> Response {
+        let valid_uri = self.valid_sdk_request_uri(&mut request);
         let (parts, body) = request.into_parts();
         let protocol = AwsProtocol::RestJson;
         let error = |code: &str, message: &str, status: u16, protocol| {
@@ -572,8 +603,7 @@ impl GuestState {
                 .render(protocol)
                 .into_response()
         };
-        if parts.uri.scheme().is_some()
-            || parts.uri.authority().is_some()
+        if !valid_uri
             || parts
                 .headers
                 .keys()
@@ -661,7 +691,11 @@ impl GuestState {
             || (service.as_str() == "ssm"
                 && !matches!(
                     input.x_amz_target,
-                    Some("AmazonSSM.GetParameter" | "AmazonSSM.GetParameters")
+                    Some(
+                        "AmazonSSM.GetParameter"
+                            | "AmazonSSM.GetParameters"
+                            | "AmazonSSM.PutParameter"
+                    )
                 ))
         {
             return error(
@@ -1153,6 +1187,7 @@ mod tests {
             private_ip: "10.0.0.10".parse().unwrap(),
             security_groups: vec!["sg-task".into()],
             task_role: Some("arn:aws:iam::000000000000:role/task".into()),
+            aws_port: AWS_GATEWAY_PORT,
             credentials: Mutex::new(Vec::new()),
             refresh_gate: Semaphore::new(1),
             credential_path: "/v2/credentials/task".into(),
@@ -1222,7 +1257,6 @@ mod tests {
                     .unwrap(),
             ),
             endpoint: format!("https://aws.localhost:{AWS_GATEWAY_PORT}"),
-            aws_port: AWS_GATEWAY_PORT,
         };
         let mut env = HashMap::from([
             ("AWS_ACCESS_KEY_ID".into(), "admin".into()),
@@ -1278,6 +1312,79 @@ mod tests {
             String::from_utf8_lossy(&to_bytes(response.into_body(), 4096).await.unwrap())
                 .contains("VpcEndpointUnavailableException")
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires curl with HTTP/2 support"]
+    async fn sdk_gateway_accepts_native_http2_tls_request_metadata() {
+        use std::process::Stdio;
+
+        let (_registry, mut state, _issuer) = state();
+        let tls = Arc::new(
+            GuestCallbackTls::for_hostname("aws.localhost".into())
+                .await
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        Arc::get_mut(&mut state).unwrap().aws_port = port;
+        let listener = LimitedListener::new(
+            DomainListener::new(listener, Some(tls.clone())).with_plain_http(false),
+            8,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let router = Router::new().fallback(any(move |request: Request| {
+            let state = state.clone();
+            async move { state.sdk_request(request).await }
+        }));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<GuestConnection>(),
+            )
+            .await
+            .unwrap();
+        });
+        let result = async {
+            let mut curl = tokio::process::Command::new("curl")
+                .args([
+                    "--disable",
+                    "--silent",
+                    "--show-error",
+                    "--http2",
+                    "--max-time",
+                    "2",
+                    "--noproxy",
+                    "*",
+                    "--cacert",
+                    "/dev/stdin",
+                    "--resolve",
+                    &format!("aws.localhost:{port}:127.0.0.1"),
+                    "--write-out",
+                    "\n%{http_version} %{http_code}",
+                    &format!("https://aws.localhost:{port}/"),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut stdin = curl
+                .stdin
+                .take()
+                .ok_or_else(|| std::io::Error::other("curl certificate input is unavailable"))?;
+            stdin.write_all(tls.ca_pem().as_bytes()).await?;
+            drop(stdin);
+            curl.wait_with_output().await
+        }
+        .await;
+        server.abort();
+        let _ = server.await;
+        let output = result.unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let response = String::from_utf8(output.stdout).unwrap();
+        assert!(response.ends_with("\n2 403"), "{response}");
+        assert!(response.contains("Task SigV4 credentials are required"));
     }
 
     #[tokio::test]
@@ -1518,7 +1625,10 @@ mod tests {
             )
             .unwrap();
         let mut headers = http::HeaderMap::new();
-        headers.insert("host", http::HeaderValue::from_static("127.0.0.1:18082"));
+        headers.insert(
+            "host",
+            http::HeaderValue::from_static("aws.localhost:18082"),
+        );
         headers.insert(
             "content-type",
             http::HeaderValue::from_static(if service != "dynamodb" {
@@ -2059,6 +2169,28 @@ mod tests {
             Some("AmazonSSM.PutParameter"),
         )
         .await;
+        // https://docs.aws.amazon.com/service-authorization/latest/reference/list_ssm.html
+        let put = |uri: &str, value: &str| {
+            let body = serde_json::json!({
+                "Name": "/guest/audited",
+                "Value": value,
+                "Type": "String",
+                "Overwrite": true
+            })
+            .to_string();
+            let mut request = signed_request(&credentials, "AmazonSSM.PutParameter", &body);
+            *request.version_mut() = Version::HTTP_2;
+            *request.uri_mut() = uri.parse().unwrap();
+            request.headers_mut().remove(http::header::HOST);
+            request
+        };
+        let endpoint = "https://aws.localhost:18082/";
+        let denied = prepared.state.sdk_request(put(endpoint, "forbidden")).await;
+        assert!(denied.status().is_client_error());
+        assert!(
+            String::from_utf8_lossy(&to_bytes(denied.into_body(), 4096).await.unwrap())
+                .contains("AccessDeniedException")
+        );
         let policy=serde_json::json!({"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":["dynamodb:*","ssm:*"],"Resource":"*"}}).to_string();
         let policy = locallycloud_iam_sts::query::QueryRequest::parse(
             format!(
@@ -2074,11 +2206,39 @@ mod tests {
             &policy,
         )
         .unwrap();
+        for uri in [
+            "https://other.aws.localhost:18082/",
+            "https://aws.localhost:18083/",
+            "http://aws.localhost:18082/",
+        ] {
+            let denied = prepared.state.sdk_request(put(uri, "forbidden")).await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert!(
+                String::from_utf8_lossy(&to_bytes(denied.into_body(), 4096).await.unwrap())
+                    .contains("Invalid guest request metadata")
+            );
+        }
+        let mut conflicted_host = put(endpoint, "forbidden");
+        conflicted_host.headers_mut().insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("other.aws.localhost:18082"),
+        );
+        let denied = prepared.state.sdk_request(conflicted_host).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(
+            String::from_utf8_lossy(&to_bytes(denied.into_body(), 4096).await.unwrap())
+                .contains("Invalid guest request metadata")
+        );
+
+        let wrote = prepared.state.sdk_request(put(endpoint, "updated")).await;
+        assert_eq!(wrote.status(), StatusCode::OK);
+        let wrote: serde_json::Value =
+            serde_json::from_slice(&to_bytes(wrote.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            wrote["Version"], 2,
+            "denied writes do not create new versions"
+        );
         for (target, body) in [
-            (
-                "AmazonSSM.PutParameter",
-                r#"{"Name":"/guest/audited","Value":"forbidden","Type":"String","Overwrite":true}"#,
-            ),
             ("AmazonSSM.DeleteParameter", r#"{"Name":"/guest/audited"}"#),
             ("AmazonSSM.DescribeParameters", "{}"),
             ("AmazonSSM.GetParametersByPath", r#"{"Path":"/guest"}"#),
@@ -2124,7 +2284,7 @@ mod tests {
             let body =
                 String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec())
                     .unwrap();
-            assert!(body.contains("unchanged"));
+            assert!(body.contains("updated"));
             assert!(!body.contains("forbidden"));
         }
     }

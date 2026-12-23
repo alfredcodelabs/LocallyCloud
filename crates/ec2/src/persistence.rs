@@ -135,6 +135,7 @@ impl Persistence {
         let mut statement=connection.prepare("SELECT account,region,kind,id,version,CASE WHEN length(payload)<=?1 THEN payload ELSE NULL END FROM ec2_records")?;
         let mut rows = statement.query([i64::try_from(MAX_RECORD + 64)?])?;
         let mut state = handler.scopes.lock().map_err(|_| invalid())?;
+        let mut migrated_groups = Vec::new();
         while let Some(row) = rows.next()? {
             let account: String = row.get(0)?;
             let region: String = row.get(1)?;
@@ -148,7 +149,7 @@ impl Persistence {
             let clear = self
                 .cipher
                 .open(&["ec2", &account, &region, &kind, &id], &payload)?;
-            let scope = state.entry((account.clone(), region)).or_default();
+            let scope = state.entry((account.clone(), region.clone())).or_default();
             macro_rules! restore {
                 ($ty:ty,$field:ident) => {{
                     let value: $ty = serde_json::from_slice(&clear)?;
@@ -181,6 +182,7 @@ impl Persistence {
                     if group.id != id {
                         return Err(invalid());
                     }
+                    let mut migrated = false;
                     // Version 1 enforced this permission implicitly. Version 2 persists it,
                     // including its absence after a successful revocation.
                     if version == 1
@@ -191,6 +193,17 @@ impl Persistence {
                         })
                     {
                         group.ingress.extend(default_ingress(&id));
+                        migrated = true;
+                    }
+                    for rule in group.ingress.iter_mut().chain(&mut group.egress) {
+                        if rule.id.is_empty() {
+                            rule.id = resource_id("sgr");
+                            migrated = true;
+                        }
+                    }
+                    if migrated {
+                        let change = Change::put("sg", &id, &group).map_err(|_| invalid())?;
+                        migrated_groups.push(((account, region), vec![change]));
                     }
                     scope.security_groups.insert(id, group);
                 }
@@ -448,6 +461,7 @@ impl Persistence {
             migrated
                 .iter()
                 .chain(&retired_tokens)
+                .chain(&migrated_groups)
                 .map(|(key, changes)| (key, changes.as_slice())),
         )?;
         *handler.resource_index.lock().map_err(|_| invalid())? = index;

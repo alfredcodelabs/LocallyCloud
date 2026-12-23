@@ -23,7 +23,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 mod origin_access_control;
+mod tags;
 use origin_access_control::OriginAccessControl;
+use tags::Tags;
 
 const API: &str = "/2020-05-31";
 const NS: &str = "http://cloudfront.amazonaws.com/doc/2020-05-31/";
@@ -165,6 +167,7 @@ struct Distribution {
     cache_generation: u64,
     updated_at: String,
     config: Config,
+    tags: Tags,
     cache: HashMap<String, Cached>,
     cache_bytes: usize,
     invalidations: Vec<Invalidation>,
@@ -222,6 +225,9 @@ impl CloudFrontHandler {
         if let Some(response) = self.origin_access_control(request, path) {
             return response;
         }
+        if path == format!("{API}/tagging") && request.method == Method::GET {
+            return self.list_tags(request);
+        }
         if path == format!("{API}/distribution") {
             return match request.method {
                 Method::POST => self.create(request),
@@ -262,6 +268,21 @@ impl CloudFrontHandler {
         action: &str,
         resource: String,
     ) -> bool {
+        self.authorize_control_plane_with_context(
+            request,
+            action,
+            resource,
+            verified_request_context(request),
+        )
+    }
+
+    fn authorize_control_plane_with_context(
+        &self,
+        request: &ServiceRequest,
+        action: &str,
+        resource: String,
+        context: BTreeMap<String, Vec<String>>,
+    ) -> bool {
         let Some(registry) = self.registry.upgrade() else {
             return false;
         };
@@ -287,18 +308,54 @@ impl CloudFrontHandler {
                 source_service: "cloudfront".into(),
                 action: action.into(),
                 resource,
-                context: verified_request_context(request),
+                context,
             })
             .is_ok()
     }
 
     fn create(&self, request: &ServiceRequest) -> Response {
-        if !self.authorize_control_plane(request, "cloudfront:CreateDistribution", "*".into()) {
-            return error("AccessDenied", 403);
-        }
-        let config = match parse_config(&request.body) {
-            Ok(config) => config,
-            Err(code) => return error(code, 400),
+        let id = format!(
+            "E{}",
+            Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase()
+        );
+        let (config, tags) = match request.uri.query() {
+            Some("WithTags" | "WithTags=") => {
+                let (config, tags) = match tags::parse_distribution(&request.body) {
+                    Ok(parsed) => parsed,
+                    Err(code) => return error(code, 400),
+                };
+                let mut context = verified_request_context(request);
+                tags::insert_context(&mut context, "aws:requesttag", &tags);
+                context.insert("aws:tagkeys".into(), tags.keys().cloned().collect());
+                if !self.authorize_control_plane_with_context(
+                    request,
+                    "cloudfront:CreateDistribution",
+                    "*".into(),
+                    context.clone(),
+                ) || !self.authorize_control_plane_with_context(
+                    request,
+                    "cloudfront:TagResource",
+                    distribution_arn(&request.account_id, &id),
+                    context,
+                ) {
+                    return error("AccessDenied", 403);
+                }
+                (config, tags)
+            }
+            None => {
+                if !self.authorize_control_plane(
+                    request,
+                    "cloudfront:CreateDistribution",
+                    "*".into(),
+                ) {
+                    return error("AccessDenied", 403);
+                }
+                match parse_config(&request.body) {
+                    Ok(config) => (config, Tags::new()),
+                    Err(code) => return error(code, 400),
+                }
+            }
+            Some(_) => return error("InvalidArgument", 400),
         };
         let mut state = match self.state.lock() {
             Ok(state) => state,
@@ -316,10 +373,6 @@ impl CloudFrontHandler {
         if state.distributions.len() >= 1000 {
             return error("TooManyDistributions", 400);
         }
-        let id = format!(
-            "E{}",
-            Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase()
-        );
         let distribution = Distribution {
             id: id.clone(),
             account: request.account_id.clone(),
@@ -327,6 +380,7 @@ impl CloudFrontHandler {
             cache_generation: 0,
             updated_at: timestamp(),
             config,
+            tags,
             cache: HashMap::new(),
             cache_bytes: 0,
             invalidations: Vec::new(),
@@ -1019,6 +1073,20 @@ struct Node {
     children: Vec<Node>,
 }
 impl Node {
+    fn write_xml(&self, xml: &mut String, root: bool) {
+        use std::fmt::Write;
+        let _ = write!(xml, "<{}", self.name);
+        if root {
+            let _ = write!(xml, " xmlns=\"{NS}\"");
+        }
+        xml.push('>');
+        xml.push_str(&escape(&self.text));
+        for child in &self.children {
+            child.write_xml(xml, false);
+        }
+        let _ = write!(xml, "</{}>", self.name);
+    }
+
     fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|n| n.name == name)
     }
@@ -1140,18 +1208,53 @@ fn empty_collection(node: Option<&Node>) -> Result<(), &'static str> {
     Ok(())
 }
 fn only_children(node: &Node, names: &[&str]) -> Result<(), &'static str> {
-    if node
-        .children
-        .iter()
-        .any(|child| !names.contains(&child.name.as_str()))
-    {
-        Err("InvalidArgument")
-    } else {
-        Ok(())
+    let mut seen = std::collections::BTreeSet::new();
+    if node.children.iter().any(|child| {
+        let name = child.name.as_str();
+        !names.contains(&name) || !seen.insert(name)
+    }) {
+        return Err("InvalidArgument");
     }
+    Ok(())
 }
 fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
     let root = parse_xml(body)?;
+    parse_distribution_config(root)
+}
+
+fn optional_default(node: &Node, name: &str, default: &str) -> Result<(), &'static str> {
+    if node
+        .child(name)
+        .is_some_and(|child| child.text != default || !child.children.is_empty())
+    {
+        return Err("InvalidArgument");
+    }
+    Ok(())
+}
+
+fn validate_get_head_methods(node: &Node, fields: &[&str]) -> Result<(), &'static str> {
+    only_children(node, fields)?;
+    let items = node.child("Items").ok_or("InvalidArgument")?;
+    if items
+        .children
+        .iter()
+        .any(|child| child.name != "Method" || !child.children.is_empty())
+    {
+        return Err("InvalidArgument");
+    }
+    let mut methods = items
+        .children
+        .iter()
+        .map(|n| n.text.as_str())
+        .collect::<Vec<_>>();
+    methods.sort_unstable();
+    if node.quantity()? != 2 || methods != ["GET", "HEAD"] {
+        return Err("InvalidArgument");
+    }
+    Ok(())
+}
+
+fn parse_distribution_config(mut root: Node) -> Result<Config, &'static str> {
     if root.name != "DistributionConfig" {
         return Err("InvalidArgument");
     }
@@ -1167,8 +1270,29 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
             "Enabled",
             "ViewerCertificate",
             "CustomErrorResponses",
+            "CacheBehaviors",
+            "ContinuousDeploymentPolicyId",
+            "HttpVersion",
+            "IsIPV6Enabled",
+            "Logging",
+            "OriginGroups",
+            "PriceClass",
+            "Restrictions",
+            "Staging",
+            "WebACLId",
         ],
     )?;
+    if root.child("OriginGroups").is_none() {
+        root.children.push(Node {
+            name: "OriginGroups".into(),
+            children: vec![Node {
+                name: "Quantity".into(),
+                text: "0".into(),
+                ..Node::default()
+            }],
+            ..Node::default()
+        });
+    }
     let caller_reference = root.value("CallerReference")?;
     if caller_reference.is_empty() || caller_reference.len() > 128 {
         return Err("InvalidArgument");
@@ -1184,33 +1308,59 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
     empty_collection(root.child("Aliases"))?;
     empty_collection(root.child("CacheBehaviors"))?;
     let custom_errors = parse_custom_errors(root.child("CustomErrorResponses"))?;
-    if root.child("WebACLId").is_some_and(|n| !n.text.is_empty()) {
-        return Err("InvalidArgument");
+    empty_collection(root.child("OriginGroups"))?;
+    for (name, default) in [
+        ("WebACLId", ""),
+        ("ContinuousDeploymentPolicyId", ""),
+        ("HttpVersion", "http2"),
+        ("IsIPV6Enabled", "false"),
+        ("PriceClass", "PriceClass_All"),
+        ("Staging", "false"),
+    ] {
+        optional_default(&root, name, default)?;
     }
-    if root.child("OriginGroups").is_some() || root.child("ContinuousDeploymentPolicyId").is_some()
-    {
-        return Err("InvalidArgument");
-    }
-    if let Some(cert) = root.child("ViewerCertificate") {
-        if cert.value("CloudFrontDefaultCertificate")? != "true"
-            || cert
-                .children
-                .iter()
-                .any(|c| c.name != "CloudFrontDefaultCertificate")
-        {
+    if let Some(logging) = root.child("Logging") {
+        only_children(logging, &["Enabled", "IncludeCookies", "Bucket", "Prefix"])?;
+        if logging.value("Enabled")? != "false" {
             return Err("InvalidArgument");
         }
+        optional_default(logging, "IncludeCookies", "false")?;
+        optional_default(logging, "Bucket", "")?;
+        optional_default(logging, "Prefix", "")?;
+    }
+    if let Some(restrictions) = root.child("Restrictions") {
+        only_children(restrictions, &["GeoRestriction"])?;
+        let geo = restrictions
+            .child("GeoRestriction")
+            .ok_or("InvalidArgument")?;
+        only_children(geo, &["RestrictionType", "Quantity", "Items"])?;
+        if geo.value("RestrictionType")? != "none" {
+            return Err("InvalidArgument");
+        }
+        empty_collection(Some(geo))?;
+    }
+    if let Some(cert) = root.child("ViewerCertificate") {
+        only_children(
+            cert,
+            &["CloudFrontDefaultCertificate", "MinimumProtocolVersion"],
+        )?;
+        if cert.value("CloudFrontDefaultCertificate")? != "true" {
+            return Err("InvalidArgument");
+        }
+        optional_default(cert, "MinimumProtocolVersion", "TLSv1")?;
     }
     let origins = root.child("Origins").ok_or("InvalidArgument")?;
+    only_children(origins, &["Quantity", "Items"])?;
     if origins.quantity()? != 1 {
         return Err("InvalidArgument");
     }
     let items = origins.child("Items").ok_or("InvalidArgument")?;
-    let one_origin = items.children("Origin");
-    if one_origin.len() != 1 {
+    let [origin] = items.children.as_slice() else {
+        return Err("InvalidArgument");
+    };
+    if origin.name != "Origin" {
         return Err("InvalidArgument");
     }
-    let origin = one_origin[0];
     only_children(
         origin,
         &[
@@ -1219,8 +1369,14 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
             "S3OriginConfig",
             "OriginPath",
             "OriginAccessControlId",
+            "ConnectionAttempts",
+            "ConnectionTimeout",
+            "CustomHeaders",
         ],
     )?;
+    optional_default(origin, "ConnectionAttempts", "3")?;
+    optional_default(origin, "ConnectionTimeout", "10")?;
+    empty_collection(origin.child("CustomHeaders"))?;
     let origin_id = origin.value("Id")?;
     let origin_host = origin.value("DomainName")?;
     let (bucket, tail) = origin_host.split_once(".s3.").ok_or("InvalidArgument")?;
@@ -1248,7 +1404,6 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
         || origin
             .child("OriginPath")
             .is_some_and(|n| !n.text.is_empty())
-        || origin.child("CustomHeaders").is_some()
     {
         return Err("InvalidArgument");
     }
@@ -1272,13 +1427,43 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
         "https-only" => ViewerProtocol::HttpsOnly,
         _ => return Err("InvalidArgument"),
     };
-    if behavior.child("OriginRequestPolicyId").is_some()
-        || behavior.child("ResponseHeadersPolicyId").is_some()
-    {
-        return Err("InvalidArgument");
+    only_children(
+        behavior,
+        &[
+            "TargetOriginId",
+            "ViewerProtocolPolicy",
+            "OriginRequestPolicyId",
+            "ResponseHeadersPolicyId",
+            "TrustedSigners",
+            "TrustedKeyGroups",
+            "LambdaFunctionAssociations",
+            "FunctionAssociations",
+            "FieldLevelEncryptionId",
+            "AllowedMethods",
+            "ForwardedValues",
+            "DefaultTTL",
+            "MinTTL",
+            "MaxTTL",
+            "CachePolicyId",
+            "Compress",
+            "SmoothStreaming",
+        ],
+    )?;
+    for (name, default) in [
+        ("OriginRequestPolicyId", ""),
+        ("ResponseHeadersPolicyId", ""),
+        ("Compress", "false"),
+        ("SmoothStreaming", "false"),
+    ] {
+        optional_default(behavior, name, default)?;
     }
-    empty_collection(behavior.child("TrustedSigners"))?;
-    empty_collection(behavior.child("TrustedKeyGroups"))?;
+    for collection in ["TrustedSigners", "TrustedKeyGroups"] {
+        let node = behavior.child(collection);
+        if let Some(node) = node {
+            optional_default(node, "Enabled", "false")?;
+        }
+        empty_collection(node)?;
+    }
     empty_collection(behavior.child("LambdaFunctionAssociations"))?;
     empty_collection(behavior.child("FunctionAssociations"))?;
     if behavior
@@ -1288,18 +1473,16 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
         return Err("InvalidArgument");
     }
     if let Some(methods) = behavior.child("AllowedMethods") {
-        let items = methods.child("Items").ok_or("InvalidArgument")?;
-        let values: Vec<&str> = items
-            .children("Method")
-            .iter()
-            .map(|n| n.text.as_str())
-            .collect();
-        if methods.quantity()? != 2 || values != ["GET", "HEAD"] {
-            return Err("InvalidArgument");
+        validate_get_head_methods(methods, &["Quantity", "Items", "CachedMethods"])?;
+        if let Some(cached) = methods.child("CachedMethods") {
+            validate_get_head_methods(cached, &["Quantity", "Items"])?;
         }
     }
     if let Some(forwarded) = behavior.child("ForwardedValues") {
-        only_children(forwarded, &["QueryString", "Cookies", "Headers"])?;
+        only_children(
+            forwarded,
+            &["QueryString", "Cookies", "Headers", "QueryStringCacheKeys"],
+        )?;
         if forwarded.value("QueryString")? != "false" {
             return Err("InvalidArgument");
         }
@@ -1312,18 +1495,26 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
             return Err("InvalidArgument");
         }
         empty_collection(forwarded.child("Headers"))?;
+        empty_collection(forwarded.child("QueryStringCacheKeys"))?;
     }
+    optional_default(behavior, "MinTTL", "0")?;
     let legacy_ttl = behavior
         .child("DefaultTTL")
         .map(|n| n.text.parse::<u64>().map_err(|_| "InvalidArgument"))
         .transpose()?
         .unwrap_or(MAX_CACHE_TTL_SECONDS)
         .min(MAX_CACHE_TTL_SECONDS);
+    let max_ttl = behavior
+        .child("MaxTTL")
+        .map(|n| n.text.parse::<u64>().map_err(|_| "InvalidArgument"))
+        .transpose()?
+        .unwrap_or(MAX_CACHE_TTL_SECONDS);
     let cache_policy = match behavior
         .child("CachePolicyId")
         .map(|policy| policy.text.as_str())
+        .filter(|policy| !policy.is_empty())
     {
-        None => CachePolicy::Legacy(Duration::from_secs(legacy_ttl)),
+        None => CachePolicy::Legacy(Duration::from_secs(legacy_ttl.min(max_ttl))),
         Some(_)
             if behavior.child("ForwardedValues").is_some()
                 || ["DefaultTTL", "MinTTL", "MaxTTL"]
@@ -1336,13 +1527,6 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
         Some(CACHING_UNCOMPRESSED_ID) => CachePolicy::Uncompressed,
         Some(_) => return Err("InvalidArgument"),
     };
-    if !matches!(cache_policy, CachePolicy::Legacy(_))
-        && behavior
-            .child("Compress")
-            .is_some_and(|node| node.text != "false")
-    {
-        return Err("InvalidArgument");
-    }
     let default_root_object = root
         .child("DefaultRootObject")
         .map(|n| n.text.clone())
@@ -1353,9 +1537,8 @@ fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
     {
         return Err("InvalidArgument");
     }
-    let raw = std::str::from_utf8(body).map_err(|_| "InvalidArgument")?;
-    let start = raw.find("<DistributionConfig").ok_or("InvalidArgument")?;
-    let xml = raw[start..].trim().to_owned();
+    let mut xml = String::new();
+    root.write_xml(&mut xml, true);
     Ok(Config {
         xml,
         caller_reference: caller_reference.to_owned(),
@@ -1750,6 +1933,7 @@ mod tests {
                     cache_policy: CachePolicy::Disabled,
                     custom_errors: Arc::new(BTreeMap::new()),
                 },
+                tags: Tags::new(),
                 cache: HashMap::new(),
                 cache_bytes: 0,
                 invalidations: Vec::new(),

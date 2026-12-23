@@ -25,6 +25,9 @@ use crate::TARGET_PREFIX;
 
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const MAX_BODY: usize = 1024 * 1024;
+const MAX_CREATE_SERVICE_TOKEN_BYTES: usize = 36;
+const DEFAULT_MINIMUM_HEALTHY_PERCENT: u32 = 100;
+const DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT: u32 = 200;
 #[path = "authorization.rs"]
 mod authorization;
 #[path = "container_instances.rs"]
@@ -343,10 +346,18 @@ struct ServiceRecord {
     capacity_provider_strategy: Vec<CapacityProviderStrategyItem>,
     #[serde(default)]
     deployment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    create_token: Option<ServiceCreateToken>,
     #[serde(skip)]
     deployment_ready: bool,
     #[serde(skip)]
     last_error: Option<String>,
+}
+
+#[derive(Clone, Deserialize, serde::Serialize)]
+struct ServiceCreateToken {
+    value: String,
+    parameters: Value,
 }
 
 type ReconcilerSlot = Mutex<Option<tokio::task::JoinHandle<()>>>;
@@ -1754,6 +1765,7 @@ impl EcsHandler {
         request: Option<&ServiceRequest>,
     ) -> Result<Value, EcsError> {
         valid_name(&input.service_name)?;
+        input.validate_provider_options()?;
         if matches!(
             input.scheduling_strategy,
             Some(ServiceSchedulingStrategy::Daemon)
@@ -1927,6 +1939,39 @@ impl EcsHandler {
                 "Only one target group is supported".into(),
             ));
         }
+        let create_token = input.client_token.map(|value| ServiceCreateToken {
+            value,
+            parameters: json!({
+                "serviceName": input.service_name,
+                "taskDefinition": pinned_definition,
+                "launchType": launch_type,
+                "desiredCount": input.desired_count,
+                "networkConfiguration": network,
+                "loadBalancers": load_balancers,
+                "healthCheckGracePeriodSeconds": health_grace_seconds,
+                "capacityProviderStrategy": strategy,
+            }),
+        });
+        if let Some(token) = &create_token {
+            let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+            let matching = state
+                .services
+                .iter()
+                .filter(|((owner, name, _), _)| owner == scope && name == &cluster)
+                .find_map(|(_, service)| {
+                    let previous = service.create_token.as_ref()?;
+                    (previous.value == token.value).then_some((service, previous))
+                });
+            if let Some((service, previous)) = matching {
+                if previous.parameters != token.parameters || service.status != "ACTIVE" {
+                    return Err(EcsError::InvalidParameter(
+                        "ClientToken was already used for a different request or inactive service"
+                            .into(),
+                    ));
+                }
+                return Ok(json!({"service": service_value(&state, scope, service)}));
+            }
+        }
         for lb in &load_balancers {
             if lb.container_name != container_name
                 || u64::from(lb.container_port) != container_port
@@ -2019,6 +2064,7 @@ impl EcsHandler {
             capacity_provider_strategy: strategy,
             deployment_id: (launch_type == ServiceLaunchType::Ec2)
                 .then(|| format!("ecs-svc/{}", Uuid::new_v4())),
+            create_token,
             deployment_ready: false,
             last_error: None,
         };
@@ -2131,7 +2177,15 @@ impl EcsHandler {
             {
                 let state = self.state.lock().map_err(|_| EcsError::Internal)?;
                 if let Some(service) = state.services.get(&key) {
-                    services.push(service_value(&state, scope, service));
+                    let mut value = service_value(&state, scope, service);
+                    if input
+                        .include
+                        .iter()
+                        .any(|item| matches!(item, ServiceInclude::Tags))
+                    {
+                        value["tags"] = json!([]);
+                    }
+                    services.push(value);
                 }
             } else {
                 failures.push(json!({"arn":id,"reason":"MISSING"}));
@@ -3252,11 +3306,17 @@ fn service_value(state: &State, scope: &Scope, service: &ServiceRecord) -> Value
         "serviceName":service.name,"clusterArn":scope.cluster_arn(&service.cluster),"status":service.status,
         "desiredCount":service.desired,"runningCount":service.tasks.len(),"pendingCount":0,
         "taskDefinition":service.definition,"launchType":service.launch_type.as_str(),
-        "loadBalancers":service.load_balancers,"healthCheckGracePeriodSeconds":service.health_grace_seconds,"deployments":[],"events":service.last_error.as_ref().map(|message| vec![json!({"id":"locallycloud-reconcile","message":message})]).unwrap_or_default(),"enableExecuteCommand":false});
+        "loadBalancers":service.load_balancers,"healthCheckGracePeriodSeconds":service.health_grace_seconds,
+        "networkConfiguration": service.network, "schedulingStrategy": "REPLICA",
+        "deploymentController": {"type": "ECS"},
+        "deploymentConfiguration": {
+            "minimumHealthyPercent": DEFAULT_MINIMUM_HEALTHY_PERCENT,
+            "maximumPercent": DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT
+        },
+        "enableECSManagedTags": false, "propagateTags": "NONE", "deployments":[],"events":service.last_error.as_ref().map(|message| vec![json!({"id":"locallycloud-reconcile","message":message})]).unwrap_or_default(),"enableExecuteCommand":false});
     match service.launch_type {
         ServiceLaunchType::Fargate => value["platformVersion"] = json!("1.4.0"),
         ServiceLaunchType::Ec2 => {
-            value["schedulingStrategy"] = json!("REPLICA");
             value["runningCount"] = json!(service
                 .tasks
                 .iter()
@@ -3633,6 +3693,18 @@ enum ServiceSchedulingStrategy {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateService {
+    client_token: Option<String>,
+    deployment_configuration: Option<ServiceDeploymentConfiguration>,
+    deployment_controller: Option<ServiceDeploymentController>,
+    propagate_tags: Option<ServicePropagateTags>,
+    #[serde(rename = "enableECSManagedTags", default)]
+    enable_ecs_managed_tags: bool,
+    #[serde(default)]
+    enable_execute_command: bool,
+    #[serde(default)]
+    tags: Vec<Value>,
+    #[serde(default)]
+    vpc_lattice_configurations: Vec<Value>,
     cluster: Option<String>,
     service_name: String,
     task_definition: String,
@@ -3644,6 +3716,98 @@ struct CreateService {
     load_balancers: Option<Vec<LoadBalancer>>,
     health_check_grace_period_seconds: Option<u32>,
 }
+impl CreateService {
+    fn validate_provider_options(&self) -> Result<(), EcsError> {
+        if self.client_token.as_deref().is_some_and(|token| {
+            token.is_empty()
+                || token.len() > MAX_CREATE_SERVICE_TOKEN_BYTES
+                || !token.bytes().all(|byte| byte.is_ascii_graphic())
+        }) {
+            return Err(EcsError::InvalidParameter(format!(
+                "clientToken must be 1..={MAX_CREATE_SERVICE_TOKEN_BYTES} printable ASCII characters without spaces"
+            )));
+        }
+        for (enabled, option) in [
+            (self.enable_ecs_managed_tags, "enableECSManagedTags"),
+            (self.enable_execute_command, "enableExecuteCommand"),
+            (
+                self.propagate_tags
+                    .as_ref()
+                    .is_some_and(|value| value != &ServicePropagateTags::None),
+                "propagateTags",
+            ),
+            (!self.tags.is_empty(), "tags"),
+            (
+                !self.vpc_lattice_configurations.is_empty(),
+                "vpcLatticeConfigurations",
+            ),
+            (
+                self.deployment_controller
+                    .as_ref()
+                    .is_some_and(|controller| {
+                        controller.kind != ServiceDeploymentControllerKind::Ecs
+                    }),
+                "deploymentController",
+            ),
+            (
+                self.deployment_configuration
+                    .as_ref()
+                    .is_some_and(|deployment| !deployment.is_default()),
+                "non-default deploymentConfiguration",
+            ),
+        ] {
+            if enabled {
+                return Err(EcsError::UnsupportedMember(option));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ServiceDeploymentConfiguration {
+    minimum_healthy_percent: Option<u32>,
+    maximum_percent: Option<u32>,
+    strategy: Option<String>,
+}
+
+impl ServiceDeploymentConfiguration {
+    fn is_default(&self) -> bool {
+        self.minimum_healthy_percent
+            .unwrap_or(DEFAULT_MINIMUM_HEALTHY_PERCENT)
+            == DEFAULT_MINIMUM_HEALTHY_PERCENT
+            && self
+                .maximum_percent
+                .unwrap_or(DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT)
+                == DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT
+            && matches!(self.strategy.as_deref(), None | Some("ROLLING"))
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ServicePropagateTags {
+    None,
+    Service,
+    TaskDefinition,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceDeploymentController {
+    #[serde(rename = "type")]
+    kind: ServiceDeploymentControllerKind,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ServiceDeploymentControllerKind {
+    Ecs,
+    CodeDeploy,
+    External,
+}
+
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LoadBalancer {
@@ -3656,6 +3820,13 @@ struct LoadBalancer {
 struct DescribeServices {
     cluster: Option<String>,
     services: Vec<String>,
+    #[serde(default)]
+    include: Vec<ServiceInclude>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum ServiceInclude {
+    Tags,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

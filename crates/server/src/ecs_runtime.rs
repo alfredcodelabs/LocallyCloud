@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 
 use flate2::read::GzDecoder;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use crate::ec2_runtime::{Ec2HostLifetime, Ec2OciRuntime, Ec2TaskBoot};
 use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
 use locallycloud_compute::oci_image::{LayerCompression, UnpackError, UnpackLimits, Unpacker};
-use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
+use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState, TaskUser};
 use locallycloud_compute::youki::{IsolatedGuestSetup, TaskRootFilesystem, YoukiRuntime};
 use locallycloud_core::integration::ecs::Ec2TaskPlacement;
 use locallycloud_core::registry::ServiceRegistry;
@@ -750,9 +751,9 @@ impl EcsOciRuntime {
             }
         };
         let spec = TaskSpec {
-            working_dir: None,
+            working_dir: image.working_dir,
             mounts: Vec::new(),
-            user: None,
+            user: image.user,
             name: task_id.clone(),
             image: root.display().to_string(),
             command,
@@ -1011,6 +1012,8 @@ struct ImageDefaults {
     entry_point: Vec<String>,
     command: Vec<String>,
     env: HashMap<String, String>,
+    user: Option<TaskUser>,
+    working_dir: Option<String>,
 }
 
 impl ImageDefaults {
@@ -1031,6 +1034,114 @@ impl ImageDefaults {
     }
 }
 
+const MAX_IMAGE_IDENTITY_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_IMAGE_IDENTITY_BYTES: usize = 256;
+const MAX_IMAGE_WORK_DIR_BYTES: usize = libc::PATH_MAX as usize - 1;
+
+fn image_identity_file(root: &Path, file: &str) -> Result<String, String> {
+    let etc = root.join("etc");
+    let read = || -> std::io::Result<String> {
+        if !fs::symlink_metadata(&etc)?.is_dir() {
+            return Err(std::io::Error::other("expected image etc directory"));
+        }
+        let path = etc.join(file);
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(std::io::Error::other("expected regular identity file"));
+        }
+        let mut contents = String::new();
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?
+            .take(MAX_IMAGE_IDENTITY_FILE_BYTES + 1)
+            .read_to_string(&mut contents)?;
+        if contents.len() as u64 > MAX_IMAGE_IDENTITY_FILE_BYTES {
+            return Err(std::io::Error::other("identity file is too large"));
+        }
+        Ok(contents)
+    };
+    match read() {
+        Ok(contents) => Ok(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(_) => Err(format!("Cannot read OCI image /etc/{file}")),
+    }
+}
+
+// Match the OCI runtime's Linux user and group range.
+fn guest_id(value: &str) -> Result<Option<u32>, String> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(None);
+    }
+    value
+        .parse::<i32>()
+        .ok()
+        .and_then(|id| u32::try_from(id).ok())
+        .map(Some)
+        .ok_or_else(|| "Invalid OCI image numeric user or group".into())
+}
+
+fn image_user(root: &Path, identity: &str) -> Result<Option<TaskUser>, String> {
+    if matches!(identity, "" | "0" | "root" | "0:0" | "root:root") {
+        return Ok(None);
+    }
+    let (user, group) = identity
+        .split_once(':')
+        .map_or((identity, None), |(user, group)| (user, Some(group)));
+    if [Some(user), group]
+        .into_iter()
+        .flatten()
+        .any(|part| part.is_empty() || part.contains(':') || part.chars().any(char::is_control))
+    {
+        return Err("Invalid OCI image User".into());
+    }
+    let numeric_uid = guest_id(user)?;
+    let explicit_gid = group.map(guest_id).transpose()?.flatten();
+    let (uid, primary_gid) = match (numeric_uid, group) {
+        (Some(uid), Some(_)) => (uid, 0),
+        (numeric_uid, _) => {
+            let passwd = image_identity_file(root, "passwd")?;
+            let mut found = None;
+            for line in passwd.lines() {
+                let mut fields = line.split(':');
+                let (Some(name), Some(uid), Some(gid)) =
+                    (fields.next(), fields.nth(1), fields.next())
+                else {
+                    continue;
+                };
+                let (Ok(Some(uid)), Ok(Some(gid))) = (guest_id(uid), guest_id(gid)) else {
+                    continue;
+                };
+                if numeric_uid.map_or(name == user, |requested| requested == uid) {
+                    found = Some((uid, gid));
+                    break;
+                }
+            }
+            found
+                .or(numeric_uid.map(|uid| (uid, 0)))
+                .ok_or_else(|| "OCI image User was not found in /etc/passwd".to_owned())?
+        }
+    };
+    let gid = match (explicit_gid, group) {
+        (Some(gid), _) => gid,
+        (None, Some(group)) => image_identity_file(root, "group")?
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split(':');
+                if fields.next()? != group {
+                    return None;
+                }
+                guest_id(fields.nth(1)?).ok().flatten()
+            })
+            .ok_or_else(|| "OCI image group was not found in /etc/group".to_owned())?,
+        (None, None) => primary_gid,
+    };
+    match (uid, gid) {
+        (0, 0) => Ok(None),
+        (0, _) => Err("OCI image root User with a non-root group is unsupported".into()),
+        _ => Ok(Some(TaskUser { uid, gid })),
+    }
+}
+
 fn materialize(
     root: &Path,
     config: &[u8],
@@ -1046,21 +1157,24 @@ fn materialize(
         return Err("OCI image must be Linux and match the host architecture".into());
     }
     let config = image.get("config").ok_or("OCI image config is missing")?;
-    if config
-        .get("User")
-        .is_some_and(|user| !matches!(user.as_str(), Some("" | "0" | "root" | "0:0" | "root:root")))
-    {
-        return Err(
-            "OCI image User is unsupported; only guest root mapped to the host user is admitted"
-                .into(),
-        );
-    }
-    if config
-        .get("WorkingDir")
-        .is_some_and(|directory| !matches!(directory.as_str(), Some("" | "/")))
-    {
-        return Err("OCI image WorkingDir is unsupported; use absolute application paths".into());
-    }
+    let identity = match config.get("User") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(user)) if user.len() <= MAX_IMAGE_IDENTITY_BYTES => user,
+        Some(_) => return Err("Invalid OCI image User".into()),
+    };
+    let working_dir = match config.get("WorkingDir") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(directory)) if directory.is_empty() => None,
+        Some(Value::String(directory))
+            if directory.starts_with('/')
+                && !directory.contains('\0')
+                && directory.len() <= MAX_IMAGE_WORK_DIR_BYTES
+                && !directory.split('/').any(|component| component == "..") =>
+        {
+            Some(directory.clone())
+        }
+        Some(_) => return Err("Invalid OCI image WorkingDir".into()),
+    };
     let arguments = |key: &str| -> Result<Vec<String>, String> {
         match config.get(key) {
             None | Some(Value::Null) => Ok(Vec::new()),
@@ -1130,6 +1244,8 @@ fn materialize(
         entry_point,
         command,
         env,
+        user: image_user(root, identity)?,
+        working_dir,
     })
 }
 
@@ -1148,6 +1264,8 @@ mod cleanup_tests {
             entry_point: vec!["/busybox".into()],
             command: vec!["echo".into(), "default".into()],
             env: HashMap::new(),
+            user: None,
+            working_dir: None,
         };
         let entry_point = ["/other".into()];
         let command = ["sh".into(), "-c".into(), "exit 0".into()];
@@ -1206,7 +1324,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn unsupported_image_platform_user_and_workdir_fail_before_extraction() {
+    fn invalid_image_platform_user_and_workdir_fail_before_extraction() {
         let root = std::env::temp_dir().join(format!("ecs-image-{}", uuid::Uuid::new_v4()));
         let architecture = match std::env::consts::ARCH {
             "aarch64" => "arm64",
@@ -1217,21 +1335,89 @@ mod cleanup_tests {
         });
         let layers: Vec<(Vec<u8>, bool)> = Vec::new();
         for (field, value, message) in [
-            ("architecture", "foreign", "architecture"),
-            ("User", "10001", "User"),
-            ("WorkingDir", "/app", "WorkingDir"),
+            ("architecture", serde_json::json!("foreign"), "architecture"),
+            ("User", serde_json::json!(10001), "User"),
+            ("WorkingDir", serde_json::json!("relative"), "WorkingDir"),
+            ("WorkingDir", serde_json::json!("/../app"), "WorkingDir"),
         ] {
             let mut image = original.clone();
             if field == "architecture" {
-                image[field] = serde_json::json!(value);
+                image[field] = value;
             } else {
-                image["config"][field] = serde_json::json!(value);
+                image["config"][field] = value;
             }
             let error =
                 materialize(&root, &serde_json::to_vec(&image).unwrap(), &layers).unwrap_err();
             assert!(error.contains(message), "{error}");
             assert!(!root.exists());
         }
+    }
+
+    #[test]
+    fn materialized_image_preserves_numeric_user_and_working_directory() {
+        let root = std::env::temp_dir().join(format!("ecs-image-{}", uuid::Uuid::new_v4()));
+        let architecture = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            _ => "amd64",
+        };
+        let config = serde_json::json!({
+            "architecture": architecture,
+            "os": "linux",
+            "config": {"User": "10001:10002", "WorkingDir": "/app"}
+        });
+        let layers: [(Vec<u8>, bool); 0] = [];
+        let result = materialize(&root, &serde_json::to_vec(&config).unwrap(), &layers);
+        fs::remove_dir_all(root).unwrap();
+        let image = result.unwrap();
+        assert_eq!(
+            image.user,
+            Some(TaskUser {
+                uid: 10001,
+                gid: 10002
+            })
+        );
+        assert_eq!(image.working_dir.as_deref(), Some("/app"));
+    }
+
+    #[test]
+    fn image_user_resolves_only_regular_guest_identity_files() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("ecs-image-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("etc")).unwrap();
+        let passwd = root.join("etc/passwd");
+        fs::write(&passwd, "service:x:10001:10002::/:/bin/sh\n").unwrap();
+        fs::write(root.join("etc/group"), "shared:x:10003:\n").unwrap();
+        let named = image_user(&root, "service:shared");
+        let primary = image_user(&root, "10001");
+        let unknown_numeric = image_user(&root, "10004");
+        let invalid_numeric = image_user(&root, "4294967295");
+        let invalid_root_group = image_user(&root, "0:10002");
+        fs::remove_file(&passwd).unwrap();
+        symlink("/etc/passwd", passwd).unwrap();
+        let symlinked_identity = image_user(&root, "service");
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            named.unwrap(),
+            Some(TaskUser {
+                uid: 10001,
+                gid: 10003
+            })
+        );
+        assert_eq!(
+            primary.unwrap(),
+            Some(TaskUser {
+                uid: 10001,
+                gid: 10002
+            })
+        );
+        assert_eq!(
+            unknown_numeric.unwrap(),
+            Some(TaskUser { uid: 10004, gid: 0 })
+        );
+        assert!(invalid_numeric.is_err());
+        assert!(invalid_root_group.is_err());
+        assert!(symlinked_identity.is_err());
     }
     #[tokio::test]
     async fn cancelled_materialization_waits_for_worker_and_failed_cleanup_remains_retryable() {

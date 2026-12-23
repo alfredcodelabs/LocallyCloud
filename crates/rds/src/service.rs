@@ -30,6 +30,8 @@ use oci::{Command as DatabaseCommand, Engine as OciEngine, Runtime as DatabaseRu
 const XMLNS: &str = "http://rds.amazonaws.com/doc/2014-10-31/";
 const DEFAULT_POSTGRES_CLASS: &str = "db.t3.micro";
 const GRAVITON_POSTGRES_CLASS: &str = "db.t4g.micro";
+const INTERNAL_POSTGRES_ROLE: &str = "__locallycloud_admin";
+const RDS_SUPERUSER_ROLE: &str = "rds_superuser";
 type Key = (String, String, String);
 
 struct PasswordFile(PathBuf);
@@ -47,6 +49,8 @@ struct Instance {
     account: String,
     region: String,
     username: String,
+    #[serde(default)]
+    separate_admin: bool,
     db_name: String,
     class: String,
     storage: u32,
@@ -67,6 +71,16 @@ struct Instance {
     auto_minor_version_upgrade: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     master_user_secret: Option<ManagedPassword>,
+}
+
+impl Instance {
+    fn admin_username(&self) -> &str {
+        if self.separate_admin {
+            INTERNAL_POSTGRES_ROLE
+        } else {
+            &self.username
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1106,6 +1120,7 @@ impl RdsHandler {
             account: req.account_id.clone(),
             region: req.region.clone(),
             username: cluster.username.clone(),
+            separate_admin: false,
             db_name: cluster.db_name.clone(),
             class: class.to_owned(),
             storage: 20,
@@ -1225,6 +1240,9 @@ impl RdsHandler {
         }
         let username = input.required("MasterUsername")?;
         validate_user(username)?;
+        if username.eq_ignore_ascii_case(RDS_SUPERUSER_ROLE) {
+            return Err(Error::invalid("MasterUsername is reserved"));
+        }
         let password = self.master_password_input(input)?;
         let managed = matches!(password, MasterPasswordInput::Managed(_));
         if self.managed_secrets.is_some() {
@@ -1350,6 +1368,7 @@ impl RdsHandler {
             account: req.account_id.clone(),
             region: req.region.clone(),
             username: username.to_owned(),
+            separate_admin: true,
             db_name: db_name.to_owned(),
             class: class.to_owned(),
             storage,
@@ -2649,7 +2668,7 @@ async fn backup_snapshot(
         "-p",
         &source.port.to_string(),
         "-U",
-        &source.username,
+        source.admin_username(),
         "-D",
         &temporary.to_string_lossy(),
         "-X",
@@ -2790,19 +2809,15 @@ async fn reopen_cluster_writer(
     probe(runtime, directory, instance).await
 }
 
-async fn provision(
+async fn init_legacy_postgres(
     runtime: &DatabaseRuntime,
     directory: &Path,
     instance: &Instance,
     password: &str,
 ) -> Result<(), String> {
-    tokio::fs::create_dir_all(directory)
-        .await
-        .map_err(|error| error.to_string())?;
     let data = directory.join("data");
-    let socket_dir = prepare_socket_dir(instance).await?;
     let pwfile = directory.join("password");
-    let password_file_guard = PasswordFile(pwfile.clone());
+    let _password_file_guard = PasswordFile(pwfile.clone());
     use tokio::io::AsyncWriteExt;
     let mut secret_file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -2816,7 +2831,7 @@ async fn provision(
         .await
         .map_err(|error| error.to_string())?;
     drop(secret_file);
-    let result = command(
+    command(
         runtime,
         "initdb",
         &[
@@ -2830,15 +2845,116 @@ async fn provision(
             &pwfile.to_string_lossy(),
         ],
     )
+    .await
+    .map(|_| ())
+}
+
+async fn init_postgres_admin(
+    runtime: &DatabaseRuntime,
+    instance: &Instance,
+    data: &Path,
+) -> Result<(), String> {
+    let admin = instance.admin_username();
+    command(
+        runtime,
+        "initdb",
+        &[
+            "-D",
+            &data.to_string_lossy(),
+            "-U",
+            admin,
+            "--auth-host=reject",
+            "--auth-local=trust",
+        ],
+    )
+    .await?;
+    // Socket directories are 0700 and are never routed through the TCP endpoint.
+    let hba = format!(
+        "local all {admin} trust\nlocal replication {admin} trust\n\
+         host all {admin} 127.0.0.1/32 reject\nhost all all 127.0.0.1/32 scram-sha-256\n"
+    );
+    tokio::fs::write(data.join("pg_hba.conf"), hba)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn create_master_role(
+    runtime: &DatabaseRuntime,
+    instance: &Instance,
+    password: &str,
+) -> Result<(), String> {
+    let settings = runtime.timeouts();
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host_path(socket_dir(instance))
+        .port(instance.port)
+        .user(instance.admin_username())
+        .dbname("postgres")
+        .connect_timeout(settings.connect_timeout());
+    let (mut client, connection) = tokio::time::timeout(
+        settings.connect_timeout(),
+        config.connect(tokio_postgres::NoTls),
+    )
+    .await
+    .map_err(|_| "PostgreSQL master setup connection timed out")?
+    .map_err(|_| "PostgreSQL master setup connection failed")?;
+    let connection = tokio::spawn(connection);
+    let result = tokio::time::timeout(settings.command_timeout(), async {
+        let transaction = client.transaction().await?;
+        transaction
+            .query_one(
+                "SELECT set_config('locallycloud.master_user', $1, true), \
+                        set_config('locallycloud.master_password', $2, true)",
+                &[&instance.username, &password],
+            )
+            .await?;
+        transaction
+            .batch_execute(&format!(
+                "CREATE ROLE {RDS_SUPERUSER_ROLE} NOLOGIN; \
+                 GRANT pg_monitor, pg_signal_backend TO {RDS_SUPERUSER_ROLE}; \
+                 DO $setup$ DECLARE master text := current_setting('locallycloud.master_user'); \
+                 BEGIN \
+                   EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER CREATEDB CREATEROLE NOREPLICATION PASSWORD %L', \
+                                  master, current_setting('locallycloud.master_password')); \
+                   EXECUTE format('GRANT {RDS_SUPERUSER_ROLE} TO %I WITH ADMIN OPTION', master); \
+                   EXECUTE format('ALTER DATABASE postgres OWNER TO %I', master); \
+                 END; $setup$;"
+            ))
+            .await?;
+        transaction.commit().await
+    })
     .await;
-    drop(password_file_guard);
-    result?;
+    drop(client);
+    connection.abort();
+    let _ = connection.await;
+    result
+        .map_err(|_| "PostgreSQL master setup timed out".to_owned())?
+        .map_err(|_| "PostgreSQL master setup failed".to_owned())
+}
+
+async fn provision(
+    runtime: &DatabaseRuntime,
+    directory: &Path,
+    instance: &Instance,
+    password: &str,
+) -> Result<(), String> {
+    tokio::fs::create_dir_all(directory)
+        .await
+        .map_err(|error| error.to_string())?;
+    let data = directory.join("data");
+    let socket_dir = prepare_socket_dir(instance).await?;
+    if instance.separate_admin {
+        init_postgres_admin(runtime, instance, &data).await?;
+    } else {
+        init_legacy_postgres(runtime, directory, instance, password).await?;
+    }
     let config = data.join("postgresql.conf");
     let socket_path = socket_dir.to_string_lossy().replace('\'', "''");
     let settings = format!(
         "\nlisten_addresses = '127.0.0.1'\nport = {}\nunix_socket_directories = '{}'\n",
         instance.port, socket_path
     );
+    use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::OpenOptions::new()
         .append(true)
         .open(config)
@@ -2847,7 +2963,25 @@ async fn provision(
     file.write_all(settings.as_bytes())
         .await
         .map_err(|error| error.to_string())?;
-    start_and_probe(runtime, directory, instance, Some(password)).await?;
+    start_and_probe(
+        runtime,
+        directory,
+        instance,
+        (!instance.separate_admin).then_some(password),
+    )
+    .await?;
+    if instance.separate_admin {
+        create_master_role(runtime, instance, password).await?;
+        sql_command(
+            runtime,
+            instance,
+            "postgres",
+            Some(password),
+            "SELECT 1",
+            directory,
+        )
+        .await?;
+    }
     if instance.db_name != "postgres" {
         let sql = format!(
             "CREATE DATABASE \"{}\"",
@@ -2890,7 +3024,7 @@ async fn provision_replica(
         "-p",
         &source.port.to_string(),
         "-U",
-        &instance.username,
+        source.admin_username(),
         "-D",
         &data.to_string_lossy(),
         "-X",
@@ -2942,7 +3076,7 @@ async fn sql_query(
         "-p",
         &instance.port.to_string(),
         "-U",
-        &instance.username,
+        instance.admin_username(),
         "-d",
         "postgres",
         "-c",
@@ -3098,7 +3232,11 @@ async fn sql_command(
         "-p",
         &port,
         "-U",
-        &instance.username,
+        if password.is_some() {
+            &instance.username
+        } else {
+            instance.admin_username()
+        },
         "-d",
         db,
         "-c",
@@ -3212,7 +3350,7 @@ async fn server_version(
             "-p",
             &instance.port.to_string(),
             "-U",
-            &instance.username,
+            instance.admin_username(),
             "-d",
             "postgres",
             "-c",
@@ -3869,6 +4007,7 @@ mod process_status_tests {
             account: "000000000000".into(),
             region: "us-east-1".into(),
             username: "app".into(),
+            separate_admin: false,
             db_name: "app".into(),
             class: "db.t3.micro".into(),
             storage: 20,
@@ -3992,6 +4131,7 @@ mod ownership_tests {
                 account: "000000000000".into(),
                 region: "us-east-1".into(),
                 username: "app".into(),
+                separate_admin: false,
                 db_name: "app".into(),
                 class: "db.t3.micro".into(),
                 storage: 20,
@@ -4291,6 +4431,7 @@ mod replica_tests {
             account_id: "000000000000".to_owned(),
             request_id: "test".to_owned(),
         };
+        let password = "local'pass\\word";
         handler
             .create(
                 &req,
@@ -4300,7 +4441,7 @@ mod replica_tests {
                     ("EngineVersion", &host_runtime.version),
                     ("DBInstanceClass", "db.t4g.micro"),
                     ("MasterUsername", "localuser"),
-                    ("MasterUserPassword", "localpassword"),
+                    ("MasterUserPassword", password),
                 ]),
             )
             .await
@@ -4312,12 +4453,26 @@ mod replica_tests {
             &runtime,
             &source,
             "postgres",
-            None,
-            "CREATE TABLE replica_probe (value integer); INSERT INTO replica_probe VALUES (42)",
+            Some(password),
+            "DO $$ BEGIN IF (SELECT rolsuper OR rolreplication FROM pg_roles WHERE rolname = current_user) \
+             OR NOT pg_has_role(current_user, 'rds_superuser', 'USAGE') THEN \
+             RAISE EXCEPTION 'unexpected master privileges'; END IF; END; $$; \
+             CREATE TABLE replica_probe (value integer); INSERT INTO replica_probe VALUES (42)",
             &source_dir,
         )
         .await
         .unwrap();
+        let mut internal_connection = tokio_postgres::Config::new();
+        internal_connection
+            .host("127.0.0.1")
+            .port(source.port)
+            .user(source.admin_username())
+            .dbname("postgres")
+            .connect_timeout(Duration::from_secs(2));
+        assert!(internal_connection
+            .connect(tokio_postgres::NoTls)
+            .await
+            .is_err());
 
         handler
             .create_replica(
@@ -4438,6 +4593,7 @@ mod vpc_tests {
             account: "000000000000".to_owned(),
             region: "us-east-1".to_owned(),
             username: "orders".to_owned(),
+            separate_admin: false,
             db_name: "orders".to_owned(),
             class: "db.t3.micro".to_owned(),
             storage: 20,
@@ -4600,6 +4756,7 @@ mod inventory_tests {
                 account: request.account_id.clone(),
                 region: request.region.clone(),
                 username: "app".into(),
+                separate_admin: false,
                 db_name: "app".into(),
                 class: "db.t3.medium".into(),
                 storage: 20,
@@ -4704,6 +4861,7 @@ mod instance_configuration_tests {
             account: "000000000000".into(),
             region: "us-east-1".into(),
             username: "app".into(),
+            separate_admin: false,
             db_name: "app".into(),
             class: "db.t3.micro".into(),
             storage: 20,

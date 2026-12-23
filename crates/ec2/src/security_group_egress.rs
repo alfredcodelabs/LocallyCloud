@@ -1,7 +1,11 @@
 use super::*;
+use std::collections::BTreeSet;
+
+const RULE_ID: &str = "SecurityGroupRuleId";
 
 pub(super) fn default_ingress(group_id: &str) -> Vec<IngressRule> {
     vec![IngressRule {
+        id: resource_id("sgr"),
         peer_owner: None,
         protocol: "-1".into(),
         description: None,
@@ -13,6 +17,7 @@ pub(super) fn default_ingress(group_id: &str) -> Vec<IngressRule> {
 
 pub(super) fn default_egress() -> Vec<IngressRule> {
     vec![IngressRule {
+        id: resource_id("sgr"),
         peer_owner: None,
         protocol: "-1".into(),
         description: None,
@@ -92,6 +97,14 @@ impl Ec2Handler {
     ) -> Result<String, Ec2Error> {
         input.dry_run()?;
         let id = input.required("GroupId")?;
+        if !authorize
+            && input
+                .fields
+                .keys()
+                .any(|key| key.starts_with("SecurityGroupRuleId."))
+        {
+            return self.revoke_security_rules_by_id(key, input, id, egress);
+        }
         let permissions = input.ingress_rules()?;
         let mut state = self.scopes.lock().unwrap();
         let scope = state.get_mut(&key).ok_or_else(|| {
@@ -156,16 +169,8 @@ impl Ec2Handler {
                             "Too many security group rules",
                         ));
                     }
-                    let peer_xml = match &rule.peer {
-                        RulePeer::Cidr(cidr) => format!("<cidrIpv4>{cidr}</cidrIpv4>"),
-                        RulePeer::Group(peer_id) => format!("<referencedGroupInfo><groupId>{}</groupId><userId>{}</userId></referencedGroupInfo>", escape(peer_id), escape(rule.peer_owner.as_deref().unwrap_or(&group.owner))),
-                    };
-                    let description_xml = rule
-                        .description
-                        .as_ref()
-                        .map(|value| format!("<description>{}</description>", escape(value)))
-                        .unwrap_or_default();
-                    items.push_str(&format!("<item><groupId>{}</groupId><securityGroupRuleId>{}</securityGroupRuleId><isEgress>{egress}</isEgress><ipProtocol>{}</ipProtocol>{}{peer_xml}{description_xml}</item>", escape(id), resource_id("sgr"), escape(&rule.protocol), ports_xml(rule.from_port,rule.to_port)));
+                    rule.id = resource_id("sgr");
+                    items.push_str(&rule_item(&group.id, &group.owner, &rule, egress));
                     rules.push(rule);
                 }
             }
@@ -180,6 +185,168 @@ impl Ec2Handler {
             Ok("<return>true</return>".into())
         }
     }
+
+    fn revoke_security_rules_by_id(
+        &self,
+        key: (String, String),
+        input: &Input,
+        group_id: &str,
+        egress: bool,
+    ) -> Result<String, Ec2Error> {
+        input.validate_describe(&[RULE_ID], &[], &["GroupId"])?;
+        let ids = rule_ids(input)?;
+        let mut state = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let scope = state.get_mut(&key).ok_or_else(group_not_found)?;
+        let mut group = scope
+            .security_groups
+            .get(group_id)
+            .cloned()
+            .ok_or_else(group_not_found)?;
+        let rules = if egress {
+            &mut group.egress
+        } else {
+            &mut group.ingress
+        };
+        let mut items = String::new();
+        for id in ids {
+            let position = rules
+                .iter()
+                .position(|rule| rule.id == id)
+                .ok_or_else(|| rule_not_found(&id))?;
+            let rule = rules.remove(position);
+            items.push_str(&rule_item(group_id, &group.owner, &rule, egress));
+        }
+        self.persist(&key, &[Change::put("sg", group_id, &group)?])?;
+        scope.security_groups.insert(group_id.into(), group);
+        Ok(format!("<return>true</return><revokedSecurityGroupRuleSet>{items}</revokedSecurityGroupRuleSet>"))
+    }
+
+    pub(super) fn describe_security_group_rules(
+        &self,
+        req: &ServiceRequest,
+        input: &Input,
+    ) -> Result<String, Ec2Error> {
+        input.validate_describe(
+            &[RULE_ID],
+            &["group-id", "security-group-rule-id"],
+            &["MaxResults", "NextToken"],
+        )?;
+        let ids = rule_ids(input)?;
+        let page = QueryPage::parse(
+            req,
+            input,
+            !ids.is_empty(),
+            QueryPageResource::SecurityGroupRules,
+        )?;
+        let filters = input.filters()?;
+        let scopes = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let groups = scopes
+            .get(&(req.account_id.clone(), req.region.clone()))
+            .into_iter()
+            .flat_map(|scope| scope.security_groups.values());
+        let mut matched = BTreeMap::new();
+        let mut existing = BTreeSet::new();
+        for group in groups {
+            for (egress, rule) in group
+                .ingress
+                .iter()
+                .map(|rule| (false, rule))
+                .chain(group.egress.iter().map(|rule| (true, rule)))
+            {
+                if !ids.is_empty() {
+                    if !ids.contains(&rule.id) {
+                        continue;
+                    }
+                    existing.insert(rule.id.as_str());
+                }
+                if page.after.is_some_and(|after| rule.id.as_str() <= after)
+                    || !filters.iter().all(|(name, values)| {
+                        let actual = if name == "group-id" {
+                            &group.id
+                        } else {
+                            &rule.id
+                        };
+                        values
+                            .iter()
+                            .any(|value| images::filter_matches(value, actual))
+                    })
+                {
+                    continue;
+                }
+                matched.insert(rule.id.as_str(), (group, rule, egress));
+            }
+        }
+        if let Some(id) = ids.iter().find(|id| !existing.contains(id.as_str())) {
+            return Err(rule_not_found(id));
+        }
+        let has_more = matched.len() > page.limit;
+        let mut items = String::new();
+        let mut last_id = None;
+        for (id, (group, rule, egress)) in matched.into_iter().take(page.limit) {
+            items.push_str(&rule_item(&group.id, &group.owner, rule, egress));
+            last_id = Some(id);
+        }
+        let next = last_id
+            .filter(|_| has_more)
+            .map(|id| format!("<nextToken>{}{id}</nextToken>", escape(&page.prefix)))
+            .unwrap_or_default();
+        Ok(format!(
+            "<securityGroupRuleSet>{items}</securityGroupRuleSet>{next}"
+        ))
+    }
+}
+
+fn group_not_found() -> Ec2Error {
+    Ec2Error::new("InvalidGroup.NotFound", "The security group does not exist")
+}
+
+fn rule_not_found(id: &str) -> Ec2Error {
+    Ec2Error::new(
+        "InvalidSecurityGroupRuleId.NotFound",
+        format!("The security group rule '{id}' does not exist"),
+    )
+}
+
+fn rule_ids(input: &Input) -> Result<BTreeSet<String>, Ec2Error> {
+    let ids = input.indexed(RULE_ID)?;
+    if let Some(id) = ids.iter().find(|id| {
+        id.strip_prefix("sgr-").is_none_or(|suffix| {
+            suffix.len() != 17 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    }) {
+        return Err(Ec2Error::new(
+            "InvalidSecurityGroupRuleId.Malformed",
+            format!("Invalid security group rule ID: {id}"),
+        ));
+    }
+    Ok(ids.into_iter().collect())
+}
+
+fn rule_item(group: &str, owner: &str, rule: &IngressRule, egress: bool) -> String {
+    let peer = match &rule.peer {
+        RulePeer::Cidr(cidr) => format!("<cidrIpv4>{cidr}</cidrIpv4>"),
+        RulePeer::Group(id) => format!(
+            "<referencedGroupInfo><groupId>{}</groupId><userId>{}</userId></referencedGroupInfo>",
+            escape(id),
+            escape(rule.peer_owner.as_deref().unwrap_or(owner)),
+        ),
+    };
+    let description = rule
+        .description
+        .as_ref()
+        .map(|value| format!("<description>{}</description>", escape(value)))
+        .unwrap_or_default();
+    format!(
+        "<item><groupId>{}</groupId><groupOwnerId>{}</groupOwnerId><securityGroupRuleId>{}</securityGroupRuleId><isEgress>{egress}</isEgress><ipProtocol>{}</ipProtocol>{}{peer}{description}</item>",
+        escape(group), escape(owner), escape(&rule.id), escape(&rule.protocol),
+        ports_xml(rule.from_port, rule.to_port),
+    )
 }
 
 pub(super) fn permission_xml(rule: &IngressRule, owner: &str) -> String {

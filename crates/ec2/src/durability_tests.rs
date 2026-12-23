@@ -66,6 +66,76 @@ async fn base(handler: &Ec2Handler) -> (String, Vec<String>, Vec<String>) {
 }
 
 #[tokio::test]
+async fn security_group_rule_id_survives_restart_and_reports_absence_after_revoke() {
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let (_, _, groups) = base(&handler).await;
+    let group = &groups[0];
+    let rule = id(
+        &ok(
+            &handler,
+            &format!("Action=AuthorizeSecurityGroupIngress&GroupId={group}&IpProtocol=tcp&FromPort=80&ToPort=80&CidrIp=10.80.0.0%2F16"),
+        )
+        .await,
+        "securityGroupRuleId",
+    );
+    let key = ("111".into(), "us-east-1".into());
+    let mut legacy_group = handler.scopes.lock().unwrap()[&key].security_groups[group].clone();
+    let previous_id = std::mem::take(&mut legacy_group.egress[0].id);
+    handler
+        .persist(&key, &[Change::put("sg", group, &legacy_group).unwrap()])
+        .unwrap();
+    drop(handler);
+    let handler = db.handler(7).unwrap();
+    let describe = format!("Action=DescribeSecurityGroupRules&SecurityGroupRuleId.1={rule}");
+    let xml = ok(&handler, &describe).await;
+    assert_eq!(id(&xml, "securityGroupRuleId"), rule);
+    assert_eq!(id(&xml, "groupId"), *group);
+    assert!(xml.contains("<isEgress>false</isEgress>"));
+    let (status, xml) = call(&handler, "222", "us-east-1", &describe).await;
+    assert_eq!(status, 400);
+    assert!(xml.contains("<Code>InvalidSecurityGroupRuleId.NotFound</Code>"));
+
+    let revoke =
+        format!("Action=RevokeSecurityGroupIngress&GroupId={group}&SecurityGroupRuleId.1={rule}");
+    let (status, _) = call(
+        &handler,
+        "111",
+        "us-east-1",
+        &format!("{revoke}&SecurityGroupRuleId.2=sgr-00000000000000000"),
+    )
+    .await;
+    assert_eq!(status, 400);
+    ok(&handler, &describe).await;
+    assert_eq!(
+        id(&ok(&handler, &revoke).await, "securityGroupRuleId"),
+        rule
+    );
+    drop(handler);
+    let handler = db.handler(7).unwrap();
+    let (status, xml) = call(&handler, "111", "us-east-1", &describe).await;
+    assert_eq!(status, 400);
+    assert!(xml.contains("<Code>InvalidSecurityGroupRuleId.NotFound</Code>"));
+    let group_rules = format!(
+        "Action=DescribeSecurityGroupRules&Filter.1.Name=group-id&Filter.1.Value.1={group}"
+    );
+    let migrated = id(&ok(&handler, &group_rules).await, "securityGroupRuleId");
+    assert!(ec2_id_suffix(&migrated, "sgr-").is_some());
+    assert_ne!(migrated, previous_id);
+    drop(handler);
+    let handler = db.handler(7).unwrap();
+    assert_eq!(
+        id(&ok(&handler, &group_rules).await, "securityGroupRuleId"),
+        migrated
+    );
+    ok(
+        &handler,
+        &format!("Action=DeleteSecurityGroup&GroupId={group}"),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn topology_restores_with_scoped_rules_routes_tokens_and_fresh_leases() {
     let db = TestDb::new();
     let handler = db.handler(7).unwrap();

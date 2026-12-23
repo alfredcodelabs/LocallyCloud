@@ -325,6 +325,7 @@ mod tests {
                 .unwrap()
                 .ingress
                 .push(IngressRule {
+                    id: resource_id("sgr"),
                     peer_owner: None,
                     protocol: "tcp".into(),
                     from_port: Some(5432),
@@ -366,6 +367,7 @@ mod tests {
                 .unwrap()
                 .egress
                 .push(IngressRule {
+                    id: resource_id("sgr"),
                     peer_owner: None,
                     protocol: "tcp".into(),
                     from_port: Some(5432),
