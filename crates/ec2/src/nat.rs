@@ -229,7 +229,7 @@ impl Ec2Handler {
         let id = input.required("InternetGatewayId")?;
         let vpc_id = input.required("VpcId")?;
         let mut states = self.scopes.lock().unwrap();
-        let scope = states.get_mut(&key).ok_or_else(|| {
+        let scope = states.get(&key).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidInternetGatewayID.NotFound",
                 format!("The internet gateway ID '{id}' does not exist"),
@@ -258,9 +258,18 @@ impl Ec2Handler {
                 "A regional NAT gateway depends on the internet gateway",
             ));
         }
+        if scope.network_interfaces.values().any(|eni| {
+            eni.vpc_id == vpc_id && elastic_ips::interface_address(&states, &key.1, eni).is_some()
+        }) {
+            return Err(Ec2Error::new(
+                "DependencyViolation",
+                "The VPC has an associated Elastic IP address",
+            ));
+        }
         let mut gateway = gateway.clone();
         gateway.vpc_id = None;
         self.persist(&key, &[Change::put("igw", id, &gateway)?])?;
+        let scope = states.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
         scope.internet_gateways.insert(id.into(), gateway);
         Ok("<return>true</return>".into())
     }
@@ -329,6 +338,7 @@ impl Ec2Handler {
             allocation_id: id.clone(),
             public_ip: ip,
             nat_gateway_id: None,
+            association: None,
         };
         self.persist(
             &key,
@@ -342,28 +352,6 @@ impl Ec2Handler {
         Ok(format!(
             "<allocationId>{id}</allocationId><publicIp>{ip}</publicIp><domain>vpc</domain>"
         ))
-    }
-
-    pub(super) fn describe_addresses(
-        &self,
-        key: (String, String),
-        input: &Input,
-    ) -> Result<String, Ec2Error> {
-        input.allow_describe("AllocationId", &["allocation-id", "public-ip", "domain"])?;
-        let ids = input.indexed("AllocationId")?;
-        let filters = input.filters()?;
-        let states = self.scopes.lock().unwrap();
-        let scope = states.get(&key);
-        for id in &ids {
-            if !scope.is_some_and(|s| s.elastic_ips.contains_key(id)) {
-                return Err(Ec2Error::new(
-                    "InvalidAllocationID.NotFound",
-                    format!("The allocation ID '{id}' does not exist"),
-                ));
-            }
-        }
-        let body = scope.into_iter().flat_map(|s| s.elastic_ips.values()).filter(|eip| (ids.is_empty() || ids.contains(&eip.allocation_id)) && filters.iter().all(|(name, vals)| match name.as_str() { "allocation-id" => vals.contains(&eip.allocation_id), "public-ip" => vals.contains(&eip.public_ip.to_string()), "domain" => vals.iter().any(|v| v == "vpc"), _ => false })).map(|eip| format!("<item><allocationId>{}</allocationId><publicIp>{}</publicIp><domain>vpc</domain></item>", escape(&eip.allocation_id), eip.public_ip)).collect::<String>();
-        Ok(format!("<addressesSet>{body}</addressesSet>"))
     }
 
     pub(super) fn describe_addresses_attribute(
@@ -486,10 +474,10 @@ impl Ec2Handler {
                 format!("The allocation ID '{id}' does not exist"),
             )
         })?;
-        if eip.nat_gateway_id.is_some() {
+        if eip.nat_gateway_id.is_some() || eip.association.is_some() {
             return Err(Ec2Error::new(
                 "InvalidIPAddress.InUse",
-                "The address is associated with a NAT gateway",
+                "Disassociate the address before releasing it",
             ));
         }
         self.persist(
@@ -614,7 +602,7 @@ impl Ec2Handler {
                     format!("The allocation ID '{allocation_id}' does not exist"),
                 )
             })?;
-            if eip.nat_gateway_id.is_some() {
+            if eip.nat_gateway_id.is_some() || eip.association.is_some() {
                 return Err(Ec2Error::new(
                     "Resource.AlreadyAssociated",
                     "The Elastic IP is already associated",
@@ -1099,6 +1087,7 @@ mod tests {
             "eipalloc-1".into(),
             ElasticIp {
                 allocation_id: "eipalloc-1".into(),
+                association: None,
                 public_ip: "198.51.100.1".parse().unwrap(),
                 nat_gateway_id: Some("nat-1".into()),
             },

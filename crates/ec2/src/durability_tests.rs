@@ -617,6 +617,181 @@ async fn stopped_fixture(runtime: Arc<dyn InstanceRuntime>) -> (TestDb, Ec2Handl
 }
 
 #[tokio::test]
+async fn elastic_ip_association_survives_restore_and_releases_with_the_interface() {
+    // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AssociateAddress.html
+    let runtime = super::tests::mock_runtime(false).await;
+    let (db, handler, spec) = stopped_fixture(runtime.clone()).await;
+    let allocate = "Action=AllocateAddress&Domain=vpc";
+    let first_address = ok(&handler, allocate).await;
+    let first = id(&first_address, "allocationId");
+    let first_ip = id(&first_address, "publicIp");
+    let second_address = ok(&handler, allocate).await;
+    let second = id(&second_address, "allocationId");
+    let second_ip = id(&second_address, "publicIp");
+    let launch_binding = |allocation: &str| {
+        format!(
+            "Action=AssociateAddress&AllocationId={allocation}&InstanceId={}",
+            spec.instance_id
+        )
+    };
+    let (status, body) = call(&handler, "111", "us-east-1", &launch_binding(&first)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Gateway.NotAttached"));
+    let igw = id(
+        &ok(&handler, "Action=CreateInternetGateway").await,
+        "internetGatewayId",
+    );
+    let _ = ok(
+        &handler,
+        &format!(
+            "Action=AttachInternetGateway&InternetGatewayId={igw}&VpcId={}",
+            spec.vpc_id
+        ),
+    )
+    .await;
+    let first_association = id(
+        &ok(&handler, &launch_binding(&first)).await,
+        "associationId",
+    );
+    assert_eq!(
+        id(
+            &ok(&handler, &launch_binding(&first)).await,
+            "associationId"
+        ),
+        first_association
+    );
+    let nat_request = |allocation: &str| {
+        format!(
+            "Action=CreateNatGateway&SubnetId={}&AllocationId={allocation}",
+            spec.subnet_id
+        )
+    };
+    let (_, body) = call(&handler, "111", "us-east-1", &nat_request(&first)).await;
+    assert!(body.contains("Resource.AlreadyAssociated"), "{body}");
+    let nat_allocation = id(&ok(&handler, allocate).await, "allocationId");
+    let nat = id(
+        &ok(&handler, &nat_request(&nat_allocation)).await,
+        "natGatewayId",
+    );
+    let (_, body) = call(
+        &handler,
+        "111",
+        "us-east-1",
+        &launch_binding(&nat_allocation),
+    )
+    .await;
+    assert!(body.contains("Resource.AlreadyAssociated"), "{body}");
+    let _ = ok(
+        &handler,
+        &format!("Action=DeleteNatGateway&NatGatewayId={nat}"),
+    )
+    .await;
+
+    let describe =
+        |allocation: &str| format!("Action=DescribeAddresses&AllocationId.1={allocation}");
+    db.sql("CREATE TRIGGER deny_eip_replacement BEFORE UPDATE ON ec2_records WHEN NEW.kind='eip' BEGIN SELECT RAISE(FAIL,'test EIP write failure'); END;");
+    assert_eq!(
+        call(&handler, "111", "us-east-1", &launch_binding(&second))
+            .await
+            .0,
+        500
+    );
+    assert!(ok(&handler, &describe(&first))
+        .await
+        .contains(&first_association));
+    assert!(!ok(&handler, &describe(&second))
+        .await
+        .contains("<associationId>"));
+    db.sql("DROP TRIGGER deny_eip_replacement;");
+
+    let spare = id(
+        &ok(
+            &handler,
+            &format!(
+                "Action=CreateNetworkInterface&SubnetId={}&SecurityGroupId.1={}",
+                spec.subnet_id, spec.security_group_ids[0]
+            ),
+        )
+        .await,
+        "networkInterfaceId",
+    );
+    let spare_binding =
+        format!("Action=AssociateAddress&AllocationId={first}&NetworkInterfaceId={spare}");
+    let (status, body) = call(
+        &handler,
+        "111",
+        "us-east-1",
+        &format!("{spare_binding}&AllowReassociation=false"),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Resource.AlreadyAssociated"));
+    let second_association = id(
+        &ok(&handler, &launch_binding(&second)).await,
+        "associationId",
+    );
+    assert!(ok(&handler, &describe(&first)).await.contains(&first_ip));
+    assert!(!ok(&handler, &describe(&first))
+        .await
+        .contains("<associationId>"));
+
+    let third_association = id(&ok(&handler, &spare_binding).await, "associationId");
+    let interface = ok(
+        &handler,
+        &format!("Action=DescribeNetworkInterfaces&NetworkInterfaceId.1={spare}"),
+    )
+    .await;
+    assert_eq!(id(&interface, "associationId"), third_association);
+    let _ = ok(
+        &handler,
+        &format!("Action=DisassociateAddress&AssociationId={third_association}"),
+    )
+    .await;
+    assert!(!ok(&handler, &describe(&first))
+        .await
+        .contains("<associationId>"));
+    let _ = ok(&handler, &spare_binding).await;
+    let _ = ok(
+        &handler,
+        &format!("Action=DeleteNetworkInterface&NetworkInterfaceId={spare}"),
+    )
+    .await;
+    assert!(!ok(&handler, &describe(&first))
+        .await
+        .contains("<associationId>"));
+
+    drop(handler);
+    let mut handler = db.handler(7).unwrap();
+    handler.runtime = Some(runtime);
+    let filtered = ok(&handler, &format!("Action=DescribeAddresses&Filter.1.Name=association-id&Filter.1.Value.1={second_association}")).await;
+    assert_eq!(id(&filtered, "allocationId"), second);
+    assert_eq!(id(&filtered, "instanceId"), spec.instance_id);
+    let list = ok(
+        &handler,
+        &format!("Action=DescribeInstances&InstanceId.1={}", spec.instance_id),
+    )
+    .await;
+    assert_eq!(id(&list, "ipAddress"), second_ip);
+    assert!(list.contains(&format!("<publicIp>{second_ip}</publicIp>")));
+    let _ = ok(
+        &handler,
+        &format!(
+            "Action=TerminateInstances&InstanceId.1={}",
+            spec.instance_id
+        ),
+    )
+    .await;
+    assert!(!ok(&handler, &describe(&second))
+        .await
+        .contains("<associationId>"));
+    let _ = ok(
+        &handler,
+        &format!("Action=ReleaseAddress&AllocationId={second}"),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn instance_source_dest_check_persists_on_the_primary_interface() {
     // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ModifyInstanceAttribute.html
     let (db, handler, spec) = stopped_fixture(super::tests::mock_runtime(false).await).await;

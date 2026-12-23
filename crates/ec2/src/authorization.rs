@@ -162,8 +162,15 @@ impl Ec2Handler {
             }
             _ => None,
         };
-        let scope = match instance_attribute {
-            Some((id, _)) => self
+        let instance_target = match action {
+            "AssociateAddress" => match elastic_ips::target(input)? {
+                elastic_ips::Target::Instance(id) => Some(id),
+                elastic_ips::Target::Interface(_) => None,
+            },
+            _ => instance_attribute.map(|(id, _)| id),
+        };
+        let scope = match instance_target {
+            Some(id) => self
                 .owned_resource_key(
                     &state,
                     &request.account_id,
@@ -266,6 +273,29 @@ impl Ec2Handler {
                 }
                 "AllocateAddress" => {
                     resources.push(arn("elastic-ip", &input.resource_id("eipalloc")))
+                }
+                "AssociateAddress" => {
+                    resources.push(arn("elastic-ip", input.required("AllocationId")?));
+                    let resource = match elastic_ips::target(input)? {
+                        elastic_ips::Target::Instance(id) => arn("instance", id),
+                        elastic_ips::Target::Interface(id) => arn("network-interface", id),
+                    };
+                    resources.push(resource);
+                }
+                "DisassociateAddress" => {
+                    let id = input.required("AssociationId")?;
+                    if let Some((address, association)) = scope
+                        .and_then(|scope| scope.address_with_association(id))
+                        .and_then(|address| {
+                            address
+                                .association
+                                .as_ref()
+                                .map(|association| (address, association))
+                        })
+                    {
+                        resources.push(arn("elastic-ip", &address.allocation_id));
+                        resources.push(arn("network-interface", &association.eni_id));
+                    }
                 }
                 "CreateNatGateway" => {
                     resources.push(arn("natgateway", &input.resource_id("nat")));
@@ -417,6 +447,42 @@ impl Ec2Handler {
                         ("AssociateDhcpOptions", "vpc") => {
                             resource_context.insert("ec2:VpcID".into(), vec![id.into()]);
                             resource_context.insert("ec2:Tenancy".into(), vec!["default".into()]);
+                        }
+                        ("AssociateAddress" | "DisassociateAddress", "elastic-ip") => {
+                            if let Some(address) = state
+                                .get(&(request.account_id.clone(), request.region.clone()))
+                                .and_then(|scope| scope.elastic_ips.get(id))
+                            {
+                                resource_context.insert("ec2:AllocationId".into(), vec![id.into()]);
+                                resource_context.insert("ec2:Domain".into(), vec!["vpc".into()]);
+                                resource_context.insert(
+                                    "ec2:PublicIpAddress".into(),
+                                    vec![address.public_ip.to_string()],
+                                );
+                            }
+                        }
+                        ("AssociateAddress" | "DisassociateAddress", "network-interface") => {
+                            let eni = self
+                                .owned_resource_key(
+                                    &state,
+                                    &request.account_id,
+                                    &request.region,
+                                    ResourceKind::NetworkInterface,
+                                    id,
+                                )
+                                .and_then(|key| state.get(&key)?.network_interfaces.get(id));
+                            if let Some(eni) = eni {
+                                resource_context
+                                    .insert("ec2:NetworkInterfaceID".into(), vec![id.into()]);
+                                resource_context
+                                    .insert("ec2:AvailabilityZone".into(), vec![eni.zone.clone()]);
+                                resource_context
+                                    .insert("ec2:Vpc".into(), vec![arn("vpc", &eni.vpc_id)]);
+                                resource_context.insert(
+                                    "ec2:Subnet".into(),
+                                    vec![arn("subnet", &eni.subnet_id)],
+                                );
+                            }
                         }
                         (_, "instance") => {
                             let profile_arn = if action == "RunInstances" {

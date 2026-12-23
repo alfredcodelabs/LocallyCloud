@@ -19,6 +19,7 @@ const INSTANCE_PLACEMENT_ZONE: &str = "Placement.AvailabilityZone";
 pub const IMAGE_ROOTFS_ENV: &str = "LOCALLYCLOUD_EC2_IMAGE_ROOTFS";
 
 mod dhcp;
+mod elastic_ips;
 mod images;
 mod instance_describe;
 mod instance_user_data;
@@ -335,6 +336,8 @@ struct ElasticIp {
     allocation_id: String,
     public_ip: Ipv4Addr,
     nat_gateway_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    association: Option<elastic_ips::Association>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -1552,7 +1555,9 @@ impl Ec2Handler {
             "DetachInternetGateway" => self.detach_internet_gateway(key, input),
             "DeleteInternetGateway" => self.delete_internet_gateway(key, input),
             "AllocateAddress" => self.allocate_address(key, input),
-            "DescribeAddresses" => self.describe_addresses(key, input),
+            "AssociateAddress" => self.associate_address(req, input),
+            "DisassociateAddress" => self.disassociate_address(key, input),
+            "DescribeAddresses" => self.describe_addresses(req, input),
             "DescribeAddressesAttribute" => self.describe_addresses_attribute(key, input),
             "ReleaseAddress" => self.release_address(key, input),
             "CreateNatGateway" => self.create_nat_gateway(key, input),
@@ -1764,7 +1769,7 @@ impl Ec2Handler {
         }
         let mut state = self.scopes.lock().unwrap();
         let token_key = token.map(|token| (account.to_owned(), token.to_owned()));
-        let scope = state.get_mut(&key).ok_or_else(|| {
+        let scope = state.get(&key).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidSubnetID.NotFound",
                 format!("The subnet ID '{subnet_id}' does not exist"),
@@ -1788,7 +1793,11 @@ impl Ec2Handler {
                 {
                     return Ok(format!(
                         "<networkInterface>{}</networkInterface>",
-                        eni_xml(eni, scope, region)
+                        eni_xml(
+                            eni,
+                            scope,
+                            elastic_ips::interface_address(&state, region, eni)
+                        )
                     ));
                 }
             }
@@ -1901,6 +1910,7 @@ impl Ec2Handler {
             )?);
         }
         self.persist(&key, &changes)?;
+        let scope = state.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
         scope.network_interfaces.insert(id.clone(), eni.clone());
         if let Some(token) = token_key {
             scope.eni_tokens.insert(
@@ -1914,7 +1924,7 @@ impl Ec2Handler {
         }
         Ok(format!(
             "<networkInterface>{}</networkInterface>",
-            eni_xml(&eni, scope, region)
+            eni_xml(&eni, scope, None)
         ))
     }
 
@@ -1976,7 +1986,8 @@ impl Ec2Handler {
                 .into_iter()
                 .flatten(),
         );
-        self.persist(&key, &changes)?;
+        self.persist_interface_removal(&mut state, &key, id, &changes)?;
+        let scope = state.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
         scope.network_interfaces.remove(id);
         scope.eni_tokens.retain(|_, record| record.eni_id != id);
         Ok("<return>true</return>".into())
@@ -2538,7 +2549,7 @@ impl Ec2Handler {
             } else {
                 subnet_key
             };
-            let scope = state.get_mut(&key).ok_or_else(|| {
+            let scope = state.get(&key).ok_or_else(|| {
                 Ec2Error::new(
                     "InvalidSubnetID.NotFound",
                     format!("The subnet ID '{subnet_id}' does not exist"),
@@ -2567,7 +2578,8 @@ impl Ec2Handler {
                                 "ClientToken was already used with a different IAM instance profile binding",
                             ));
                         }
-                        return Ok(PreparedInstance::Replay(format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &instance.spec.instance_id[2..])), escape(&req.account_id), instance_xml(instance, scope))));
+                        let address = elastic_ips::instance_address(&state, &req.region, instance);
+                        return Ok(PreparedInstance::Replay(format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &instance.spec.instance_id[2..])), escape(&req.account_id), instance_xml(instance, scope, address))));
                     }
                 }
             }
@@ -2678,6 +2690,7 @@ impl Ec2Handler {
                 )?);
             }
             self.persist(&key, &changes)?;
+            let scope = state.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
             scope.network_interfaces.insert(eni_id, eni);
             scope.instances.insert(spec.instance_id.clone(), instance);
             if let Some(token) = token {
@@ -2810,7 +2823,7 @@ impl Ec2Handler {
                     instance.state = InstanceState::Running;
                     instance.endpoint = Some(endpoint);
                     let instance = instance.clone();
-                    Some(format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &spec.instance_id[2..])), escape(&req.account_id), instance_xml(&instance, scope)))
+                    Some(format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &spec.instance_id[2..])), escape(&req.account_id), instance_xml(&instance, scope, None)))
                 }
                 _ => None,
             }
@@ -2958,7 +2971,8 @@ impl Ec2Handler {
                     break;
                 }
                 let reservation = id.strip_prefix("i-").unwrap_or(&id);
-                body.push_str(&format!("<item><reservationId>r-{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet></item>", escape(reservation), escape(&req.account_id), instance_xml(instance, scope)));
+                let address = elastic_ips::instance_address(&state, &req.region, instance);
+                body.push_str(&format!("<item><reservationId>r-{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet></item>", escape(reservation), escape(&req.account_id), instance_xml(instance, scope, address)));
                 emitted += 1;
                 last = Some(instance.spec.instance_id.as_str());
             }
@@ -3140,7 +3154,7 @@ impl Ec2Handler {
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut state = handler.scopes.lock().unwrap();
-            if let Some(scope) = state.get_mut(&key) {
+            if let Some(scope) = state.get(&key) {
                 if let Some(instance) = scope.instances.get(&id) {
                     if observed_endpoint.is_some_and(|endpoint| {
                         instance.state != InstanceState::Running
@@ -3151,13 +3165,16 @@ impl Ec2Handler {
                     let mut instance = instance.clone();
                     instance.state = InstanceState::Terminated;
                     instance.endpoint = None;
-                    handler.persist(
+                    handler.persist_interface_removal(
+                        &mut state,
                         &key,
+                        &instance.eni_id,
                         &[
                             Change::put("instance", &id, &instance)?,
                             Change::delete("eni", &instance.eni_id),
                         ],
                     )?;
+                    let scope = state.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
                     scope.revoke_instance_bridges(&id);
                     scope.network_interfaces.remove(&instance.eni_id);
                     scope.instances.insert(id, instance);
@@ -3282,7 +3299,7 @@ fn instance_state_code(state: InstanceState) -> u16 {
         InstanceState::Stopped => 80,
     }
 }
-fn instance_xml(instance: &Instance, scope: &ScopeState) -> String {
+fn instance_xml(instance: &Instance, scope: &ScopeState, address: Option<&ElasticIp>) -> String {
     let spec = &instance.spec;
     let groups = spec
         .security_group_ids
@@ -3313,11 +3330,15 @@ fn instance_xml(instance: &Instance, scope: &ScopeState) -> String {
             eni.source_dest_check
         )
     });
+    let public_ip = address.map_or_else(String::new, |address| {
+        format!("<ipAddress>{}</ipAddress>", address.public_ip)
+    });
+    let association = elastic_ips::association_xml(address, &instance.owner, false);
     let interface = eni.map_or_else(String::new, |eni| {
         format!(
             "<item><networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId>\
                  <vpcId>{}</vpcId><privateIpAddress>{}</privateIpAddress><status>in-use</status>\
-                 {source_dest_check}\
+                 {source_dest_check}{association}\
                  <attachment><deviceIndex>0</deviceIndex><status>attached</status>\
                  <deleteOnTermination>true</deleteOnTermination></attachment></item>",
             escape(&eni.id),
@@ -3326,7 +3347,7 @@ fn instance_xml(instance: &Instance, scope: &ScopeState) -> String {
             eni.private_ip
         )
     });
-    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId>{source_dest_check}<groupSet>{groups}</groupSet>{profile}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
+    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress>{public_ip}<instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId>{source_dest_check}<groupSet>{groups}</groupSet>{profile}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
 }
 
 const MAX_HEALTH_STATUS_LINE_BYTES: u64 = 128;
@@ -3655,6 +3676,8 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "DetachInternetGateway",
         "DeleteInternetGateway",
         "AllocateAddress",
+        "AssociateAddress",
+        "DisassociateAddress",
         "DescribeAddresses",
         "DescribeAddressesAttribute",
         "ReleaseAddress",
@@ -4394,14 +4417,20 @@ impl NetworkInterfaceProjection {
     }
 }
 
-fn eni_xml(eni: &NetworkInterface, scope: &ScopeState, _region: &str) -> String {
-    eni_xml_with_projection(eni, scope, NetworkInterfaceProjection::new(eni, scope))
+fn eni_xml(eni: &NetworkInterface, scope: &ScopeState, address: Option<&ElasticIp>) -> String {
+    eni_xml_with_projection(
+        eni,
+        scope,
+        NetworkInterfaceProjection::new(eni, scope),
+        address,
+    )
 }
 
 fn eni_xml_with_projection(
     eni: &NetworkInterface,
     scope: &ScopeState,
     projection: NetworkInterfaceProjection,
+    address: Option<&ElasticIp>,
 ) -> String {
     let groups = eni
         .group_ids
@@ -4416,7 +4445,8 @@ fn eni_xml_with_projection(
         })
         .collect::<String>();
     let endpoint_owned = projection.endpoint_owned;
-    format!("<networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId><vpcId>{}</vpcId><availabilityZone>{}</availabilityZone><description>{}</description><ownerId>{}</ownerId><requesterManaged>{endpoint_owned}</requesterManaged><interfaceType>{}</interfaceType><status>{}</status><privateIpAddress>{}</privateIpAddress><sourceDestCheck>{}</sourceDestCheck><groupSet>{groups}</groupSet><tagSet/><privateIpAddressesSet><item><privateIpAddress>{}</privateIpAddress><primary>true</primary></item></privateIpAddressesSet><ipv6AddressesSet/>",
+    let association = elastic_ips::association_xml(address, &eni.owner, true);
+    format!("<networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId><vpcId>{}</vpcId><availabilityZone>{}</availabilityZone><description>{}</description><ownerId>{}</ownerId><requesterManaged>{endpoint_owned}</requesterManaged><interfaceType>{}</interfaceType><status>{}</status><privateIpAddress>{}</privateIpAddress><sourceDestCheck>{}</sourceDestCheck>{association}<groupSet>{groups}</groupSet><tagSet/><privateIpAddressesSet><item><privateIpAddress>{}</privateIpAddress><primary>true</primary>{association}</item></privateIpAddressesSet><ipv6AddressesSet/>",
         escape(&eni.id), escape(&eni.subnet_id), escape(&eni.vpc_id), escape(&eni.zone), escape(&eni.description), escape(&eni.owner), projection.interface_type(), projection.status, eni.private_ip, eni.source_dest_check, eni.private_ip)
 }
 

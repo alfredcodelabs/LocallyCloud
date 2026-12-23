@@ -479,6 +479,26 @@ impl Persistence {
         }
         let mut index = ResourceIndex::default();
         index.restore(&state).map_err(|_| invalid())?;
+        let mut seen_interfaces = std::collections::HashSet::new();
+        let mut seen_associations = std::collections::HashSet::new();
+        for ((account, region), scope) in state.iter() {
+            for address in scope.elastic_ips.values() {
+                let Some(association) = &address.association else {
+                    continue;
+                };
+                if address.nat_gateway_id.is_some()
+                    || index.resource_owner(
+                        region,
+                        ResourceKind::NetworkInterface,
+                        &association.eni_id,
+                    ) != Some(account.as_str())
+                    || !seen_interfaces.insert((region, &association.eni_id))
+                    || !seen_associations.insert((region, &association.id))
+                {
+                    return Err(invalid());
+                }
+            }
+        }
         self.save_scoped(
             migrated
                 .iter()

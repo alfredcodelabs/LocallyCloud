@@ -961,7 +961,12 @@ impl Ec2Handler {
         for (eni, scope, projection) in entries.by_ref().take(page.limit) {
             body.push_str(&format!(
                 "<item>{}</item>",
-                eni_xml_with_projection(eni, scope, projection)
+                eni_xml_with_projection(
+                    eni,
+                    scope,
+                    projection,
+                    elastic_ips::interface_address(&state, &req.region, eni)
+                )
             ));
             last = Some(eni.id.as_str());
         }
