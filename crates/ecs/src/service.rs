@@ -51,6 +51,9 @@ use persistence::{PersistError, Persistence};
 #[path = "task_overrides.rs"]
 mod task_overrides;
 use task_overrides::{ContainerOverride, TaskOverrides};
+#[path = "task_secrets.rs"]
+mod task_secrets;
+use task_secrets::{validate_secrets, TaskSecret};
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct Scope {
@@ -1503,6 +1506,19 @@ impl EcsHandler {
         } else {
             None
         };
+        if let Some(secrets) = container.get("secrets") {
+            let secrets: Vec<TaskSecret> =
+                serde_json::from_value(secrets.clone()).map_err(|_| EcsError::Internal)?;
+            task.environment.extend(
+                self.resolve_task_secrets(
+                    &secrets,
+                    scope,
+                    task.execution_role_arn.as_deref(),
+                    &task_id,
+                )
+                .await?,
+            );
+        }
         let mut record = TaskRecord {
             ec2: reservation,
             exit_code: None,
@@ -3349,6 +3365,14 @@ impl EcsHandler {
             }
         }
         for container in &input.container_definitions {
+            if !container.secrets.is_empty() {
+                if input.execution_role_arn.is_none() {
+                    return Err(EcsError::InvalidParameter(
+                        "Container secrets require an execution role".into(),
+                    ));
+                }
+                validate_secrets(&container.secrets, scope)?;
+            }
             if let Some(log) = &container.log_configuration {
                 if input.execution_role_arn.is_none()
                     || log.log_driver != "awslogs"
@@ -3947,6 +3971,8 @@ struct ContainerDefinition {
     readonly_root_filesystem: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     environment: Option<Vec<EnvironmentVariable>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    secrets: Vec<TaskSecret>,
     #[serde(skip_serializing_if = "Option::is_none")]
     port_mappings: Option<Vec<PortMapping>>,
     #[serde(skip_serializing_if = "Option::is_none")]

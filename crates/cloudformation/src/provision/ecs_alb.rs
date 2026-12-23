@@ -139,6 +139,7 @@ pub(crate) fn validate_ecs_alb_property_names(
                     "DockerLabels",
                     "ReadonlyRootFilesystem",
                     "Environment",
+                    "Secrets",
                     "PortMappings",
                     "LogConfiguration",
                     "Cpu",
@@ -152,6 +153,7 @@ pub(crate) fn validate_ecs_alb_property_names(
                 .flatten()
             {
                 list(&container["Environment"], &["Name", "Value"])?;
+                list(&container["Secrets"], &["Name", "ValueFrom"])?;
                 list(
                     &container["PortMappings"],
                     &["ContainerPort", "HostPort", "Protocol"],
@@ -402,6 +404,14 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                     id,
                     environment,
                     &[("Name", "name"), ("Value", "value")],
+                    100,
+                )?;
+            }
+            if let Some(secrets) = original.get("Secrets") {
+                container["secrets"] = array_map(
+                    id,
+                    secrets,
+                    &[("Name", "name"), ("ValueFrom", "valueFrom")],
                     100,
                 )?;
             }
@@ -1575,6 +1585,17 @@ mod tests {
             );
             assert_eq!(body["containerDefinitions"][0]["user"], "postgres");
         }
+    }
+
+    #[test]
+    fn task_definition_translates_secret_references() {
+        let mut props = definition();
+        props["ContainerDefinitions"][0]["Secrets"] = json!([{"Name":"PASSWORD","ValueFrom":"arn:aws:ssm:us-east-1:111111111111:parameter/app/password"}]);
+        let body = ecs_body("Task", DEFINITION, &props).unwrap();
+        assert_eq!(
+            body["containerDefinitions"][0]["secrets"],
+            json!([{"name":"PASSWORD","valueFrom":"arn:aws:ssm:us-east-1:111111111111:parameter/app/password"}])
+        );
     }
 
     #[test]

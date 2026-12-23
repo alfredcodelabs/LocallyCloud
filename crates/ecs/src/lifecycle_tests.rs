@@ -963,6 +963,18 @@ impl locallycloud_core::integration::authorization::AuthorizationEvaluator for R
         }
         Ok(())
     }
+    fn authorize_service_role_trust(
+        &self,
+        request: ServiceRoleAuthorizationRequest,
+    ) -> Result<(), locallycloud_core::integration::authorization::AuthorizationError> {
+        assert_eq!(request.service_principal, "ecs-tasks.amazonaws.com");
+        assert_eq!(request.role_arn, "arn:aws:iam::111111111111:role/execution");
+        assert!(matches!(
+            request.action.as_str(),
+            "secretsmanager:GetSecretValue" | "ssm:GetParameter"
+        ));
+        Ok(())
+    }
     fn authorize_service_role_execution(
         &self,
         request: ServiceRoleAuthorizationRequest,
@@ -1321,6 +1333,125 @@ fn enable_execution(handler: &mut EcsHandler) -> Arc<Runtime> {
         "111111111111.dkr.ecr.us-east-1.amazonaws.com/web:1".into();
     runtime
 }
+#[tokio::test]
+async fn container_secrets_use_the_execution_role_and_stay_out_of_task_readback() {
+    const SECRET_ARN: &str = "arn:aws:secretsmanager:us-east-1:111111111111:secret:db-AaBbCc";
+    const PARAMETER_ARN: &str = "arn:aws:ssm:us-east-1:111111111111:parameter/app/flag";
+    const VALUE: &str = "ecs-synthetic-sensitive-value";
+    #[derive(Default)]
+    struct SecretService(AtomicBool);
+
+    #[async_trait]
+    impl NativeHandler for SecretService {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            assert_eq!(request.account_id, "111111111111");
+            assert_eq!(request.region, "us-east-1");
+            let identity = locallycloud_core::integration::identity::trusted_role(&request);
+            assert!(matches!(
+                identity, Some(CallerIdentity::AssumedRole { role_arn, .. })
+                    if role_arn == "arn:aws:iam::111111111111:role/execution"
+            ));
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let target = request
+                .headers
+                .get("x-amz-target")
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let output = match target {
+                "secretsmanager.GetSecretValue" => {
+                    assert_eq!(
+                        body,
+                        json!({"SecretId":SECRET_ARN, "VersionStage":"AWSPREVIOUS"})
+                    );
+                    json!({"SecretString":json!({"password":VALUE}).to_string()})
+                }
+                "AmazonSSM.GetParameter" => {
+                    assert_eq!(body, json!({"Name":PARAMETER_ARN, "WithDecryption":true}));
+                    if self.0.load(Ordering::SeqCst) {
+                        return Response::builder()
+                            .status(403)
+                            .body(Body::from(VALUE))
+                            .unwrap();
+                    }
+                    json!({"Parameter":{"Value":"enabled"}})
+                }
+                _ => panic!("unexpected secret read"),
+            };
+            Response::new(Body::from(output.to_string()))
+        }
+    }
+
+    let (mut handler, _, queries) = fixture();
+    let runtime = enable_execution(&mut handler);
+    let registry = handler.registry.upgrade().unwrap();
+    InternalDispatcher::ensure_standalone(&registry);
+    registry.register_native_with_authorization_evaluator(
+        ServiceName::new("iam"),
+        ServiceMetadata::new(AwsProtocol::Query, None),
+        queries,
+        Arc::new(RolePolicy::default()),
+    );
+    let secrets = Arc::new(SecretService::default());
+    registry.register_native(
+        ServiceName::new("secretsmanager"),
+        ServiceMetadata::new(AwsProtocol::Json11, Some("secretsmanager")),
+        secrets.clone(),
+    );
+    registry.register_native(
+        ServiceName::new("ssm"),
+        ServiceMetadata::new(AwsProtocol::Json11, Some("AmazonSSM")),
+        secrets.clone(),
+    );
+
+    let definition = json!({
+        "family":"web","requiresCompatibilities":["FARGATE"],"networkMode":"awsvpc","cpu":"256","memory":"512",
+        "taskRoleArn":"arn:aws:iam::111111111111:role/task",
+        "executionRoleArn":"arn:aws:iam::111111111111:role/execution",
+        "containerDefinitions":[{"name":"app","image":"111111111111.dkr.ecr.us-east-1.amazonaws.com/web:1",
+            "secrets":[{"name":"DB_PASSWORD","valueFrom":format!("{SECRET_ARN}:password:AWSPREVIOUS:")},
+                       {"name":"FLAG","valueFrom":PARAMETER_ARN}]}]
+    });
+    let mut foreign = definition.clone();
+    foreign["containerDefinitions"][0]["secrets"][0]["valueFrom"] =
+        SECRET_ARN.replace("111111111111", "222222222222").into();
+    assert!(handler
+        .register_task_definition(serde_json::from_value(foreign).unwrap(), &scope())
+        .is_err());
+
+    let registered = handler
+        .register_task_definition(serde_json::from_value(definition).unwrap(), &scope())
+        .unwrap();
+    assert!(!registered.to_string().contains(VALUE));
+    let request = || {
+        serde_json::from_value(
+            json!({"cluster":"web","taskDefinition":"web","launchType":"FARGATE",
+        "networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}}),
+        )
+        .unwrap()
+    };
+
+    secrets.0.store(true, Ordering::SeqCst);
+    let denied = handler
+        .run_task(request(), &scope(), None)
+        .await
+        .unwrap_err();
+    assert!(!format!("{denied:?}").contains(VALUE));
+    assert!(runtime.launches.lock().unwrap().is_empty());
+    assert!(handler.state.lock().unwrap().tasks.is_empty());
+
+    secrets.0.store(false, Ordering::SeqCst);
+    let launched = handler.run_task(request(), &scope(), None).await.unwrap();
+    assert!(!launched.to_string().contains(VALUE));
+    let launches = runtime.launches.lock().unwrap();
+    assert_eq!(launches[0].environment["DB_PASSWORD"], VALUE);
+    assert_eq!(launches[0].environment["FLAG"], "enabled");
+    assert_eq!(
+        launches[0].task_role_arn.as_deref(),
+        Some("arn:aws:iam::111111111111:role/task")
+    );
+}
+
 #[tokio::test]
 async fn ecr_execution_permissions_are_checked_before_launch_and_revocation_is_effective() {
     let (mut handler, _, query) = fixture();
