@@ -4,7 +4,7 @@ use crate::{
     Result,
 };
 use locallycloud_core::egress::{EgressClient, EgressSettings};
-use locallycloud_core::metering::ALB_HTTP_TRAFFIC;
+use locallycloud_core::metering::{ALB_LCU_USAGE, HOUR_MS};
 use locallycloud_state::resource_lifetimes::ResourceKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +18,10 @@ const STORED_SECRET: &str = "AWSSecretsManager-Secrets";
 const ELB_OFFER: &str = "AWSELB";
 const ALB_HOURS: &str = "LoadBalancerUsage";
 const ALB_LCU: &str = "LCUUsage";
+pub(crate) const LEGACY_ALB_BYTES: &str = "HttpTrafficBytes";
+const ALB_NEW_CONNECTIONS_PER_SECOND: f64 = 25.0;
+const ALB_ACTIVE_CONNECTIONS: f64 = 3_000.0;
+const ALB_RULE_EVALUATIONS_PER_SECOND: f64 = 1_000.0;
 const ALB_BYTES_PER_LCU: f64 = 1_000_000_000.0;
 const VPC_OFFER: &str = "AmazonVPC";
 const PUBLIC_IPV4_HOURS: &str = "PublicIPv4:IdleAddress";
@@ -76,7 +80,7 @@ fn regional_usage(actual: &str, kind: &str, region: &str) -> bool {
 
 fn measured_rate(dimension: &Dimension) -> Option<(&'static str, &'static str)> {
     match (dimension.service.as_str(), dimension.operation.as_str()) {
-        ("elasticloadbalancing", ALB_HTTP_TRAFFIC) => Some((ELB_OFFER, ALB_LCU)),
+        ("elasticloadbalancing", LEGACY_ALB_BYTES) => Some((ELB_OFFER, ALB_LCU)),
         ("events", "PutEvents") => Some(("AWSEvents", "Event-64K-Chunks")),
         ("apigateway" | "execute-api", "InvokeRestApi") => {
             Some(("AmazonApiGateway", "ApiGatewayRequest"))
@@ -311,6 +315,19 @@ impl Catalog {
     }
 
     pub(crate) fn quote(&self, d: &Dimension, u: Usage) -> Option<(f64, u64)> {
+        if d.operation == ALB_LCU_USAGE && d.alb_epoch_hour.is_some() {
+            let seconds = (HOUR_MS / 1000) as f64;
+            let lcus = (u.billable_units as f64 / ALB_BYTES_PER_LCU)
+                .max(u.new_connections as f64 / (ALB_NEW_CONNECTIONS_PER_SECOND * seconds))
+                .max(u.connection_ms as f64 / (ALB_ACTIVE_CONNECTIONS * HOUR_MS as f64))
+                .max(
+                    u.billed_rule_evaluations as f64 / (ALB_RULE_EVALUATIONS_PER_SECOND * seconds),
+                );
+            return Some((
+                self.rate(ELB_OFFER, ALB_LCU)?.usd * lcus,
+                u.measured_requests,
+            ));
+        }
         if let Some((code, kind)) = measured_rate(d) {
             if u.measured_requests == 0 {
                 return None;

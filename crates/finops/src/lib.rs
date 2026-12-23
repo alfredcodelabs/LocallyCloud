@@ -6,7 +6,7 @@ mod wire;
 
 use locallycloud_core::{
     audit::DispatchOutcome,
-    metering::{AlbTraffic, BillableUnits, LambdaUsage, UsageObserver, ALB_HTTP_TRAFFIC},
+    metering::{AlbTraffic, BillableUnits, LambdaUsage, UsageObserver, ALB_LCU_USAGE, HOUR_MS},
     registry::ServiceRegistry,
 };
 use locallycloud_state::{StateCipher, StateDb};
@@ -79,9 +79,10 @@ impl Ledger {
                     Ok(())
                 }
                 Err(error) => {
-                    ledger
-                        .omitted
-                        .fetch_add(batch.values().map(|u| u.requests).sum(), Ordering::Relaxed);
+                    ledger.omitted.fetch_add(
+                        batch.values().map(|u| u.requests.max(1)).sum(),
+                        Ordering::Relaxed,
+                    );
                     Err(error)
                 }
             }
@@ -96,7 +97,9 @@ impl Collector {
             return;
         };
         if pending.len() >= MAX_PENDING && !pending.contains_key(&key) {
-            ledger.omitted.fetch_add(usage.requests, Ordering::Relaxed);
+            ledger
+                .omitted
+                .fetch_add(usage.requests.max(1), Ordering::Relaxed);
             return;
         }
         let schedule = pending.is_empty();
@@ -127,27 +130,37 @@ fn local_source(account: &str, region: &str) -> Option<String> {
 
 impl UsageObserver for Collector {
     fn alb_traffic(&self, traffic: AlbTraffic<'_>) {
-        let limit = i64::MAX as u64;
+        let counters = traffic.counters;
+        let Ok(hour) = i64::try_from(traffic.epoch_hour) else {
+            return;
+        };
+        let Some(seconds) = hour.checked_mul((HOUR_MS / 1000) as i64) else {
+            return;
+        };
+        let Ok(at) = OffsetDateTime::from_unix_timestamp(seconds) else {
+            return;
+        };
         self.push(
             Key {
                 account: traffic.account.into(),
                 region: traffic.region.into(),
-                day: OffsetDateTime::from(traffic.started_at).date(),
+                day: at.date(),
                 dimension: Dimension {
                     service: "elasticloadbalancing".into(),
-                    operation: ALB_HTTP_TRAFFIC.into(),
+                    operation: ALB_LCU_USAGE.into(),
                     resource: Some(traffic.load_balancer_arn.into()),
                     source_arn: None,
+                    alb_epoch_hour: Some(traffic.epoch_hour),
                 },
             },
             Usage {
-                requests: traffic.requests.min(limit),
-                bytes_in: traffic.received_bytes.min(limit),
-                billable_units: traffic
-                    .received_bytes
-                    .saturating_add(traffic.sent_bytes)
-                    .min(limit),
-                measured_requests: traffic.requests.min(limit),
+                requests: counters.requests,
+                bytes_in: counters.received_bytes,
+                billable_units: counters.received_bytes.saturating_add(counters.sent_bytes),
+                measured_requests: counters.requests,
+                new_connections: counters.new_connections,
+                connection_ms: counters.connection_ms,
+                billed_rule_evaluations: counters.billed_rule_evaluations,
                 ..Usage::default()
             },
         );
@@ -170,6 +183,7 @@ impl UsageObserver for Collector {
         let dimension = Dimension {
             service: o.service.clone(),
             source_arn: local_source(&o.account_id, &o.region),
+            alb_epoch_hour: None,
             operation: operation.to_owned(),
             resource: resource
                 .filter(|id| id.len() <= 512 && !id.chars().any(char::is_control))
@@ -194,6 +208,7 @@ impl UsageObserver for Collector {
                 memory_mb_ms: 0,
                 billable_units: billable_units.map_or(0, |units| units.0),
                 measured_requests: u64::from(billable_units.is_some()),
+                ..Usage::default()
             },
         );
     }
@@ -203,6 +218,7 @@ impl UsageObserver for Collector {
             operation: if i.arm { "InvokeArm" } else { "Invoke" }.into(),
             resource: Some(i.function.to_owned()),
             source_arn: local_source(i.account, i.region),
+            alb_epoch_hour: None,
         };
         self.push(
             Key {

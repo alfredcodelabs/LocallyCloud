@@ -1,5 +1,6 @@
 use super::*;
-use locallycloud_core::metering::ALB_HTTP_TRAFFIC;
+use crate::catalog::LEGACY_ALB_BYTES;
+use locallycloud_core::metering::ALB_LCU_USAGE;
 use locallycloud_state::resource_lifetimes::{self, ResourceKind};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -294,11 +295,11 @@ fn build(
         filter.as_ref(),
         resource_lifetimes::now_ms(),
     )?;
-    let mut groups = BTreeMap::<Dimension, Usage>::new();
+    let mut groups = BTreeMap::<Dimension, (Usage, Option<(f64, u64)>)>::new();
     let mut daily = BTreeMap::<Date, f64>::new();
     let mut unassigned = 0;
     for (key, usage) in store.load(account, Some(region), start, end)? {
-        let d = key.dimension;
+        let mut d = key.dimension;
         if let Some(ids) = &filter {
             // One owner per hop. A known caller takes precedence over a shared destination.
             let included = match (&d.source_arn, &d.resource) {
@@ -315,25 +316,33 @@ fn build(
                 continue;
             }
         }
-        if let Some((usd, _)) = catalog.quote(&d, usage) {
+        let quote = catalog.quote(&d, usage);
+        d.alb_epoch_hour = None;
+        let (group_usage, group_quote) = groups.entry(d).or_default();
+        group_usage.add(usage);
+        if let Some((usd, priced)) = quote {
             *daily.entry(key.day).or_default() += usd;
+            let (group_usd, group_priced) = group_quote.get_or_insert((0.0, 0));
+            *group_usd += usd;
+            *group_priced += priced;
         }
-        groups.entry(d).or_default().add(usage);
         if groups.len() > MAX_GROUPS {
             return Err("narrow report period".into());
         }
     }
     let mut rows = Vec::new();
-    let mut total = 0.0;
+    let mut estimate = None;
     let mut priced = 0;
     let mut event_cost = None;
     let mut polls = 0;
     let mut requests = 0;
-    let mut alb_traffic_observed = false;
-    for (dimension, usage) in groups {
-        alb_traffic_observed |=
-            dimension.service == "elasticloadbalancing" && dimension.operation == ALB_HTTP_TRAFFIC;
-        let quote = catalog.quote(&dimension, usage);
+    let mut legacy_alb = false;
+    let mut hourly_alb = false;
+    for (dimension, (usage, quote)) in groups {
+        legacy_alb |=
+            dimension.service == "elasticloadbalancing" && dimension.operation == LEGACY_ALB_BYTES;
+        hourly_alb |=
+            dimension.service == "elasticloadbalancing" && dimension.operation == ALB_LCU_USAGE;
         let usd = quote.map(|(amount, _)| amount);
         requests += usage.requests;
         if dimension.service == "sqs" && dimension.operation == "ReceiveMessage" {
@@ -343,7 +352,7 @@ fn build(
         }
         let priced_requests = quote.map_or(0, |(_, count)| count);
         if let Some((amount, _)) = quote {
-            total += amount;
+            *estimate.get_or_insert(0.0) += amount;
             priced += priced_requests;
         }
         let advice = if usage.requests >= MIN_ERROR_SAMPLE
@@ -380,7 +389,6 @@ fn build(
         && daily
             .get(&current)
             .is_some_and(|v| *v > mean * SPIKE_FACTOR);
-    let estimate = (priced > 0).then_some(total);
     let resource_usd = sum_known(
         resource_costs
             .iter()
@@ -405,7 +413,12 @@ fn build(
         "requests":requests, "pricedRequests":priced, "usd":estimate,
         "resourceCosts":resource_costs, "resourceUsd":resource_usd,
         "resourceMonthlyUsd":resource_monthly_usd, "totalUsd":sum_known([estimate,resource_usd]),
-        "albTrafficCoverage":alb_traffic_observed.then_some("processedBytesOnly"),
+        "albTrafficCoverage":match (legacy_alb, hourly_alb) {
+            (true, false) => Some("processedBytesOnly"),
+            (true, true) => Some("mixed"),
+            (false, true) => Some("hourlyLcu"),
+            (false, false) => None,
+        },
         "catalogId":catalog_id, "unitRates":catalog.scenario_rates(),
         "pollRequests":polls, "eventUsd":event_cost,
         "inventory":filter.as_ref().map(|ids| &ids.counts),

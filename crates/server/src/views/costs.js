@@ -15,6 +15,12 @@ export function measuredRun(before, after) {
       if (usage[key] < 0) return null;
     }
     if (!usage.requests) continue;
+    // Hourly maxima depend on traffic outside the sample within the same hour.
+    if (row.service === "elasticloadbalancing" && row.operation === "LcuUsage") {
+      requests += usage.requests;
+      rows.push({ ...row, usage, usd: null, pricedRequests: 0, advice: null });
+      continue;
+    }
     const valued = row.pricedRequests ?? (row.usd == null ? 0 : row.usage.requests);
     const priorValued = old?.pricedRequests ?? (old?.usd == null ? 0 : old.usage.requests);
     const covered = valued - priorValued;
@@ -523,8 +529,11 @@ export function mount(root, ui) {
     for (const reason of missingResourceCharges) {
       content.push(msg("costResourceGap_" + reason));
     }
-    if (data.albTrafficCoverage === "processedBytesOnly") {
+    if (["processedBytesOnly", "mixed"].includes(data.albTrafficCoverage)) {
       content.push(msg("costAlbProcessedBytesOnly"));
+    }
+    if (run && ["hourlyLcu", "mixed"].includes(data.albTrafficCoverage)) {
+      content.push(msg("costAlbSample"));
     }
     if (name) content.push(msg("costUnassigned", { n: fmtInt(data.unassigned) }));
     if (data.omitted) content.push(msg("costOmitted", { n: fmtInt(data.omitted) }));

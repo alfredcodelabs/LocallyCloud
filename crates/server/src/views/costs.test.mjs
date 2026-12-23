@@ -24,6 +24,19 @@ test("a single reproduction excludes earlier traffic and period advice", () => {
   assert.equal(run.rows[1].usd, null);
 });
 
+test("hourly ALB maxima remain a report cost outside sampled forecasts", () => {
+  const before = snapshot(0);
+  const after = snapshot(0);
+  const alb = { service: "elasticloadbalancing", operation: "LcuUsage", resource: "orders" };
+  before.rows.push({ ...alb, usage: { requests: 20 }, usd: 0.01, pricedRequests: 20 });
+  after.rows.push({ ...alb, usage: { requests: 30 }, usd: 0.03, pricedRequests: 30 });
+  const run = measuredRun(before, after);
+  assert.equal(run.requests, 10);
+  assert.equal(run.pricedRequests, 0);
+  assert.equal(run.rows[0].usd, null);
+  assert.equal(forecast(run.rows, 10, 10000, 30).total, null);
+});
+
 test("idle time generates no requests or estimates", () => {
   const run = measuredRun(snapshot(10), snapshot(10));
   assert.deepEqual(run.rows, []);

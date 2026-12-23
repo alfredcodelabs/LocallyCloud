@@ -4,36 +4,112 @@ const ACCOUNT: &str = "111111111111";
 const REGION: &str = "us-east-1";
 
 #[tokio::test]
-async fn prices_only_alb_client_bytes_for_the_selected_stack() {
+async fn prices_hourly_alb_maxima_after_aggregation_and_preserves_legacy_usage() {
+    use locallycloud_core::metering::AlbCounters;
     let (_tmp, db) = database();
-    let ledger = open(&db);
-    let observer = Collector(ledger.clone());
     let alb = "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/metered/123";
     let other = "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/other/456";
-    for load_balancer_arn in [alb, other] {
+    let day = today() - time::Duration::DAY;
+    let old = open(&db);
+    let mut legacy = key("elasticloadbalancing", catalog::LEGACY_ALB_BYTES, Some(alb));
+    legacy.day = day;
+    old.store
+        .commit(&Batch::from([(
+            legacy,
+            Usage {
+                requests: 1,
+                measured_requests: 1,
+                billable_units: 1_000_000_000,
+                ..Usage::default()
+            },
+        )]))
+        .unwrap();
+    drop(old);
+    db.connection()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE finops_daily DROP COLUMN new_connections;
+         ALTER TABLE finops_daily DROP COLUMN connection_ms;
+         ALTER TABLE finops_daily DROP COLUMN billed_rule_evaluations;",
+        )
+        .unwrap();
+
+    let ledger = open(&db);
+    let observer = Collector(ledger.clone());
+    let first_hour = day.midnight().assume_utc().unix_timestamp() as u64 / 3600;
+    let record = |load_balancer_arn, hour, counters| {
         observer.alb_traffic(AlbTraffic {
             account: ACCOUNT,
             region: REGION,
             load_balancer_arn,
-            started_at: std::time::SystemTime::now(),
-            requests: 4,
-            received_bytes: 400_000_000,
-            sent_bytes: 600_000_000,
+            epoch_hour: first_hour + hour,
+            counters,
         });
-    }
+    };
+    let bytes = AlbCounters {
+        requests: 4,
+        received_bytes: 400_000_000,
+        sent_bytes: 600_000_000,
+        ..AlbCounters::default()
+    };
+    record(alb, 0, bytes);
+    record(other, 0, bytes);
+    record(
+        alb,
+        0,
+        AlbCounters {
+            new_connections: 90_000,
+            ..AlbCounters::default()
+        },
+    );
+    record(
+        alb,
+        1,
+        AlbCounters {
+            new_connections: 180_000,
+            ..AlbCounters::default()
+        },
+    );
+    record(
+        alb,
+        2,
+        AlbCounters {
+            connection_ms: 10_800_000_000,
+            ..AlbCounters::default()
+        },
+    );
+    record(
+        alb,
+        3,
+        AlbCounters {
+            billed_rule_evaluations: 3_600_000,
+            ..AlbCounters::default()
+        },
+    );
+
+    ledger.flush().await.unwrap();
+    let reopened = open(&db);
     let topology = json!({"nodes":[
         {"type":"AWS::ElasticLoadBalancingV2::LoadBalancer", "physicalId":alb}
     ]});
-    let report = ledger
-        .report(ACCOUNT.into(), REGION.into(), 1, Some(topology))
+    let report = reopened
+        .report(ACCOUNT.into(), REGION.into(), 2, Some(topology))
         .await
         .unwrap();
-    assert_eq!(report["albTrafficCoverage"], "processedBytesOnly");
-    assert_eq!(report["eventUsd"], 0.008);
-    assert_eq!(report["requests"], 4);
-    assert_eq!(report["rows"][0]["resource"], alb);
-    assert_eq!(report["rows"][0]["usage"]["bytesIn"], 400_000_000);
-    assert_eq!(report["rows"][0]["usage"]["billableUnits"], 1_000_000_000);
+    assert_eq!(report["albTrafficCoverage"], "mixed");
+    assert_eq!(report["requests"], 5);
+    assert!((report["eventUsd"].as_f64().unwrap() - 0.048).abs() < 1e-12);
+    assert!((report["daily"][0]["usd"].as_f64().unwrap() - 0.048).abs() < 1e-12);
+    let row = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["operation"] == ALB_LCU_USAGE)
+        .unwrap();
+    assert_eq!(row["resource"], alb);
+    assert_eq!(row["usage"]["bytesIn"], 400_000_000);
+    assert_eq!(row["usage"]["billableUnits"], 1_000_000_000);
+    assert!((row["usd"].as_f64().unwrap() - 0.04).abs() < 1e-12);
 }
 
 #[tokio::test]
@@ -154,6 +230,7 @@ fn key(service: &str, operation: &str, resource: Option<&str>) -> Key {
             operation: operation.into(),
             resource: resource.map(str::to_owned),
             source_arn: None,
+            alb_epoch_hour: None,
         },
     }
 }

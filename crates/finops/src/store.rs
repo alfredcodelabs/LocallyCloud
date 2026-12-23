@@ -18,6 +18,8 @@ pub struct Dimension {
     pub resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alb_epoch_hour: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd)]
@@ -37,11 +39,19 @@ pub struct Usage {
     pub memory_mb_ms: u64,
     pub billable_units: u64,
     pub measured_requests: u64,
+    pub new_connections: u64,
+    pub connection_ms: u64,
+    pub billed_rule_evaluations: u64,
 }
 impl Usage {
     pub fn add(&mut self, other: Self) {
         self.requests = self.requests.saturating_add(other.requests);
         self.bytes_in = self.bytes_in.saturating_add(other.bytes_in);
+        self.new_connections = self.new_connections.saturating_add(other.new_connections);
+        self.connection_ms = self.connection_ms.saturating_add(other.connection_ms);
+        self.billed_rule_evaluations = self
+            .billed_rule_evaluations
+            .saturating_add(other.billed_rule_evaluations);
         self.errors = self.errors.saturating_add(other.errors);
         self.memory_mb_ms = self.memory_mb_ms.saturating_add(other.memory_mb_ms);
         self.latency_ms = self.latency_ms.saturating_add(other.latency_ms);
@@ -67,6 +77,7 @@ impl Store {
           day INTEGER NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,
           dimension BLOB NOT NULL,requests INTEGER NOT NULL,bytes INTEGER NOT NULL,errors INTEGER NOT NULL,latency INTEGER NOT NULL,memory INTEGER NOT NULL,
           billable_units INTEGER NOT NULL DEFAULT 0,measured_requests INTEGER NOT NULL DEFAULT 0,
+          new_connections INTEGER NOT NULL DEFAULT 0,connection_ms INTEGER NOT NULL DEFAULT 0,billed_rule_evaluations INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY(day,account,region,id)) WITHOUT ROWID;
           CREATE TABLE IF NOT EXISTS finops_catalog(region TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;")?;
         let has_units: bool = tx.query_row(
@@ -78,6 +89,18 @@ impl Store {
             tx.execute_batch(
                 "ALTER TABLE finops_daily ADD COLUMN billable_units INTEGER NOT NULL DEFAULT 0;
                  ALTER TABLE finops_daily ADD COLUMN measured_requests INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        let has_connections: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('finops_daily') WHERE name='new_connections')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_connections {
+            tx.execute_batch(
+                "ALTER TABLE finops_daily ADD COLUMN new_connections INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE finops_daily ADD COLUMN connection_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE finops_daily ADD COLUMN billed_rule_evaluations INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
         let sample = tx
@@ -130,10 +153,15 @@ impl Store {
         resource_lifetimes::prune(&tx, epoch_ms(earliest.midnight().assume_utc()))?;
         let mut counts = BTreeMap::new();
         let mut omitted = 0;
-        let mut update=tx.prepare("UPDATE finops_daily SET requests=requests+?5,bytes=bytes+?6,errors=errors+?7,latency=latency+?8,memory=memory+?9,billable_units=billable_units+?10,measured_requests=measured_requests+?11
+        let mut update=tx.prepare("UPDATE finops_daily SET requests=requests+?5,bytes=bytes+?6,errors=errors+?7,latency=latency+?8,memory=memory+?9,billable_units=billable_units+?10,measured_requests=measured_requests+?11,
+              new_connections=new_connections+?12,connection_ms=connection_ms+?13,billed_rule_evaluations=billed_rule_evaluations+?14
               WHERE day=?1 AND account=?2 AND region=?3 AND id=?4")?;
-        let mut insert =
-            tx.prepare("INSERT INTO finops_daily VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")?;
+        let mut insert = tx.prepare(
+            "INSERT INTO finops_daily
+             (day,account,region,id,dimension,requests,bytes,errors,latency,memory,
+              billable_units,measured_requests,new_connections,connection_ms,billed_rule_evaluations)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        )?;
         for (key, usage) in batch {
             let day = key.day.to_julian_day();
             let payload = serde_json::to_vec(&key.dimension)?;
@@ -149,7 +177,10 @@ impl Store {
                 i64::try_from(usage.latency_ms)?,
                 i64::try_from(usage.memory_mb_ms)?,
                 i64::try_from(usage.billable_units)?,
-                i64::try_from(usage.measured_requests)?
+                i64::try_from(usage.measured_requests)?,
+                i64::try_from(usage.new_connections)?,
+                i64::try_from(usage.connection_ms)?,
+                i64::try_from(usage.billed_rule_evaluations)?
             ])?;
             if updated > 0 {
                 continue;
@@ -163,7 +194,7 @@ impl Store {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             };
             if *count >= MAX_DAILY_ROWS {
-                omitted += usage.requests;
+                omitted += usage.requests.max(1);
                 continue;
             }
             let sealed = self.cipher.seal(&["finops", &id], &payload)?;
@@ -179,7 +210,10 @@ impl Store {
                 i64::try_from(usage.latency_ms)?,
                 i64::try_from(usage.memory_mb_ms)?,
                 i64::try_from(usage.billable_units)?,
-                i64::try_from(usage.measured_requests)?
+                i64::try_from(usage.measured_requests)?,
+                i64::try_from(usage.new_connections)?,
+                i64::try_from(usage.connection_ms)?,
+                i64::try_from(usage.billed_rule_evaluations)?
             ])?;
             *count += 1;
         }
@@ -197,7 +231,7 @@ impl Store {
     ) -> Result<Batch> {
         let conn = self.connection()?;
         let mut stmt = conn.prepare(
-            "SELECT day,region,id,dimension,requests,bytes,errors,latency,memory,billable_units,measured_requests FROM finops_daily
+            "SELECT day,region,id,dimension,requests,bytes,errors,latency,memory,billable_units,measured_requests,new_connections,connection_ms,billed_rule_evaluations FROM finops_daily
             WHERE account=?1 AND (?2 IS NULL OR region=?2) AND day>=?3 AND day<?4 LIMIT ?5",
         )?;
         let mut rows = stmt.query(params![
@@ -228,6 +262,9 @@ impl Store {
                     memory_mb_ms: u64::try_from(r.get::<_, i64>(8)?)?,
                     billable_units: u64::try_from(r.get::<_, i64>(9)?)?,
                     measured_requests: u64::try_from(r.get::<_, i64>(10)?)?,
+                    new_connections: u64::try_from(r.get::<_, i64>(11)?)?,
+                    connection_ms: u64::try_from(r.get::<_, i64>(12)?)?,
+                    billed_rule_evaluations: u64::try_from(r.get::<_, i64>(13)?)?,
                 },
             );
         }

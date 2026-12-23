@@ -410,6 +410,7 @@ mod tests {
                         operation: "PutObject".into(),
                         resource: Some("test-bucket".into()),
                         source_arn: None,
+                        alb_epoch_hour: None,
                     },
                 },
                 Usage {

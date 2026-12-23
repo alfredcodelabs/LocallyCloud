@@ -49,16 +49,25 @@ pub struct LambdaUsage<'a> {
     pub failed: bool,
 }
 
-pub const ALB_HTTP_TRAFFIC: &str = "HttpTrafficBytes";
+pub const ALB_LCU_USAGE: &str = "LcuUsage";
+pub const HOUR_MS: u64 = 3_600_000;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AlbCounters {
+    pub requests: u64,
+    pub received_bytes: u64,
+    pub sent_bytes: u64,
+    pub new_connections: u64,
+    pub connection_ms: u64,
+    pub billed_rule_evaluations: u64,
+}
 
 pub struct AlbTraffic<'a> {
     pub account: &'a str,
     pub region: &'a str,
     pub load_balancer_arn: &'a str,
-    pub started_at: std::time::SystemTime,
-    pub requests: u64,
-    pub received_bytes: u64,
-    pub sent_bytes: u64,
+    pub epoch_hour: u64,
+    pub counters: AlbCounters,
 }
 
 /// Receives completed workload requests, including internal dispatch. Never block on I/O.

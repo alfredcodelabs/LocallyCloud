@@ -2437,17 +2437,29 @@ impl ListenerContext {
         .then_some(stream)
     }
 
-    async fn connect_request(&self, host: &str, path: &str) -> Option<TcpStream> {
+    async fn connect_request(
+        &self,
+        host: &str,
+        path: &str,
+        traffic: Option<&http_forward::Traffic>,
+    ) -> Option<TcpStream> {
+        let mut evaluated = 0;
         let arn = self
             .rules
             .lock()
             .ok()?
             .values()
-            .find(|rule| rule.matches(host, path))
+            .find(|rule| {
+                evaluated += 1;
+                rule.matches(host, path)
+            })
             .map_or_else(
                 || self.target_group_arn.clone(),
                 |rule| rule.target_group_arn.clone(),
             );
+        if let Some(traffic) = traffic {
+            traffic.count_rules(evaluated);
+        }
         let (id, port) = self
             .groups
             .lock()
@@ -2564,9 +2576,9 @@ async fn run_listener(listener: TcpListener, context: ListenerContext) {
                 let context = context.clone();
                 tasks.spawn(async move {
                     let traffic = context.traffic.clone();
-                    http_forward::serve(client, move |host, path| {
+                    http_forward::serve(client, move |host, path, meter| {
                         let context = context.clone();
-                        async move { context.connect_request(&host, &path).await }
+                        async move { context.connect_request(&host, &path, meter.as_deref()).await }
                     }, traffic).await;
                 });
             }
