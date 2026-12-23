@@ -252,6 +252,80 @@ async fn bridge_service_uses_the_instance_and_allocated_port_until_deregistered(
     );
 }
 
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DeploymentConfiguration.html
+#[tokio::test]
+async fn ec2_bridge_rolling_deployment_reuses_a_fixed_port_without_surge() {
+    let runtime = Arc::new(Runtime::default());
+    let mut handler = EcsHandler::with_runtime(Some(runtime.clone()));
+    handler.container_runtime = Some(runtime);
+    call(
+        &handler,
+        "CreateCluster",
+        json!({"clusterName":"placement"}),
+    )
+    .await;
+    call(
+        &handler,
+        "RegisterContainerInstance",
+        json!({
+            "cluster":"placement","instanceIdentityDocument":"fixture-document",
+            "instanceIdentityDocumentSignature":"fixture-proof"
+        }),
+    )
+    .await;
+    let task_definition = |tag: &str| {
+        json!({
+            "family":"worker","requiresCompatibilities":["EC2"],"networkMode":"bridge",
+            "containerDefinitions":[{"name":"main","image":format!("fixture:{tag}"),
+                "memory":256,"portMappings":[{"containerPort":8080,"hostPort":18080}]}]
+        })
+    };
+    call(&handler, "RegisterTaskDefinition", task_definition("old")).await;
+    call(&handler, "CreateService", json!({
+        "cluster":"placement","serviceName":"worker","launchType":"EC2","taskDefinition":"worker",
+        "desiredCount":1,"deploymentConfiguration":{"minimumHealthyPercent":0,"maximumPercent":100}
+    })).await;
+    let scope = Scope {
+        account: ACCOUNT.into(),
+        region: REGION.into(),
+    };
+    let key = (scope.clone(), "placement".into(), "worker".into());
+    let previous = {
+        let _guard = handler.reconcile_lock.lock().await;
+        handler.reconcile_service(&key).await.unwrap();
+        handler.state.lock().unwrap().services[&key].tasks[0].clone()
+    };
+    let revision = call(&handler, "RegisterTaskDefinition", task_definition("new")).await;
+    let new_definition = &revision["taskDefinition"]["taskDefinitionArn"];
+    let updated = call(
+        &handler,
+        "UpdateService",
+        json!({
+            "cluster":"placement","service":"worker","taskDefinition":new_definition,
+            "deploymentConfiguration":{"minimumHealthyPercent":0,"maximumPercent":100}
+        }),
+    )
+    .await;
+    assert_eq!(
+        updated["service"]["deploymentConfiguration"]["maximumPercent"],
+        100
+    );
+    let _guard = handler.reconcile_lock.lock().await;
+    handler.reconcile_service(&key).await.unwrap();
+    let state = handler.state.lock().unwrap();
+    let service = &state.services[&key];
+    assert_eq!(service.tasks.len(), 1);
+    assert!(service.deployment_ready);
+    let old_task = &state.tasks[&(scope.clone(), previous)];
+    assert_eq!(old_task.status, "STOPPED");
+    let replacement = &state.tasks[&(scope, service.tasks[0].clone())];
+    assert_eq!(replacement.definition, new_definition.as_str().unwrap());
+    assert_eq!(
+        replacement.bridge_binding.as_ref().unwrap().host_port,
+        18080
+    );
+}
+
 async fn call(handler: &EcsHandler, operation: &str, input: Value) -> Value {
     let response = handler
         .handle(tests::request(operation, input, ACCOUNT, REGION))
@@ -428,6 +502,10 @@ async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
 
     let reserved = call(&handler, "RunTask", launch("reserved", "reserved")).await;
     assert_eq!(reserved["failures"][0]["reason"], "RESOURCE:PORTS");
+    assert!(reserved["failures"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("TCP host port 12345"));
     assert!(runtime.tasks.lock().unwrap().is_empty());
 
     let started = call(&handler, "RunTask", launch("static", "first")).await;

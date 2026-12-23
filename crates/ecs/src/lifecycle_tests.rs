@@ -174,6 +174,87 @@ fn input() -> Value {
     json!({"cluster":"web","serviceName":"web","taskDefinition":"web","launchType":"FARGATE","desiredCount":1,"networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}},"loadBalancers":[{"targetGroupArn":"arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/web/1234","containerName":"app","containerPort":8080}]})
 }
 
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_ContainerOverride.html
+#[tokio::test]
+async fn run_task_overrides_reach_runtime_without_changing_the_definition() {
+    let (handler, runtime, _) = fixture();
+    {
+        let mut state = handler.state.lock().unwrap();
+        let container = &mut state.definitions.get_mut(&(scope(), "web".into())).unwrap()[0]
+            ["containerDefinitions"][0];
+        container["command"] = json!(["serve"]);
+        container["environment"] =
+            json!([{"name":"MODE","value":"web"},{"name":"KEEP","value":"yes"}]);
+    }
+    let run = |token: &str| {
+        json!({"cluster":"web","taskDefinition":"web","launchType":"FARGATE",
+        "clientToken":token,"networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}})
+    };
+    let mut job = run("job");
+    job["overrides"] = json!({"containerOverrides":[{"name":"app","command":["migrate"],
+        "environment":[{"name":"MODE","value":"job"},{"name":"ADD","value":"one"}]}]});
+
+    let mut invalid = job.clone();
+    invalid["overrides"]["containerOverrides"][0]["name"] = "unknown".into();
+    assert!(matches!(
+        handler
+            .process_async(&wire_request("RunTask", invalid))
+            .await,
+        Err(EcsError::InvalidParameter(_))
+    ));
+    let mut oversized = job.clone();
+    oversized["overrides"]["containerOverrides"][0]["environment"][0]["value"] =
+        "x".repeat(8192).into();
+    assert!(matches!(
+        handler
+            .process_async(&wire_request("RunTask", oversized))
+            .await,
+        Err(EcsError::InvalidParameter(_))
+    ));
+    assert!(runtime.launches.lock().unwrap().is_empty());
+
+    let started = handler
+        .process_async(&wire_request("RunTask", job.clone()))
+        .await
+        .unwrap();
+    let replay = handler
+        .process_async(&wire_request("RunTask", job.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay["tasks"][0]["taskArn"],
+        started["tasks"][0]["taskArn"]
+    );
+    assert_eq!(replay["tasks"][0]["overrides"], job["overrides"]);
+    let described = handler
+        .process_async(&wire_request(
+            "DescribeTasks",
+            json!({"cluster":"web","tasks":[started["tasks"][0]["taskArn"]]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(described["tasks"][0]["overrides"], job["overrides"]);
+
+    job["overrides"]["containerOverrides"][0]["command"] = json!(["seed"]);
+    assert!(handler
+        .process_async(&wire_request("RunTask", job))
+        .await
+        .is_err());
+    handler
+        .process_async(&wire_request("RunTask", run("web")))
+        .await
+        .unwrap();
+    let launches = runtime.launches.lock().unwrap();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[0].command, Some(vec!["migrate".into()]));
+    assert_eq!(launches[0].environment["MODE"], "job");
+    assert_eq!(launches[0].environment["KEEP"], "yes");
+    assert_eq!(launches[0].environment["ADD"], "one");
+    assert_eq!(launches[1].command, Some(vec!["serve".into()]));
+    assert_eq!(launches[1].environment["MODE"], "web");
+    assert!(!launches[1].environment.contains_key("ADD"));
+}
+
 // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_Container.html
 #[tokio::test]
 async fn fargate_exit_codes_survive_readback_and_stop_without_reaping_twice() {

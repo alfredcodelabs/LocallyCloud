@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use async_trait::async_trait;
@@ -2718,18 +2718,17 @@ impl Ec2Handler {
                 },
             )
             .await;
-        let healthy = if started.is_ok() {
-            probe_instance(runtime.as_ref(), &spec).await
-        } else {
-            false
+        let failure = match started {
+            Err(_) => Some("Instance runtime could not start the EC2 guest"),
+            Ok(()) if !probe_instance(runtime.as_ref(), &spec).await => {
+                Some("EC2 guest did not return a successful HTTP health response")
+            }
+            Ok(()) => None,
         };
-        if !healthy {
+        if let Some(message) = failure {
             self.cleanup_failed_start(&key, &spec.instance_id, runtime.as_ref())
                 .await;
-            return Err(Ec2Error::new(
-                "InternalError",
-                "Instance runtime failed to start a healthy HTTP service",
-            ));
+            return Err(Ec2Error::new("InternalError", message));
         }
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
@@ -3268,6 +3267,22 @@ fn instance_xml(instance: &Instance, scope: &ScopeState) -> String {
     format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress><instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId><groupSet>{groups}</groupSet>{profile}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
 }
 
+const MAX_HEALTH_STATUS_LINE_BYTES: u64 = 128;
+
+fn successful_health_status(line: &[u8]) -> bool {
+    let Some(status_line) = line.strip_suffix(b"\r\n") else {
+        return false;
+    };
+    let mut fields = status_line.splitn(3, |&byte| byte == b' ');
+    if !matches!(fields.next(), Some(b"HTTP/1.0" | b"HTTP/1.1")) {
+        return false;
+    }
+    fields
+        .next()
+        .and_then(|code| axum::http::StatusCode::from_bytes(code).ok())
+        .is_some_and(|code| code.is_success())
+}
+
 async fn probe_instance(runtime: &dyn InstanceRuntime, spec: &InstanceSpec) -> bool {
     for _ in 0..30 {
         if let Ok(Ok(mut stream)) = tokio::time::timeout(
@@ -3281,12 +3296,15 @@ async fn probe_instance(runtime: &dyn InstanceRuntime, spec: &InstanceSpec) -> b
                 .await
                 .is_ok()
             {
-                let mut buf = [0_u8; 128];
-                if let Ok(Ok(n)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), stream.read(&mut buf))
-                        .await
+                let mut line = Vec::new();
+                let mut reader = BufReader::new(stream.take(MAX_HEALTH_STATUS_LINE_BYTES));
+                if let Ok(Ok(_)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    reader.read_until(b'\n', &mut line),
+                )
+                .await
                 {
-                    if n >= 12 && buf.starts_with(b"HTTP/1.1 200") {
+                    if successful_health_status(&line) {
                         return true;
                     }
                 }
@@ -3295,6 +3313,16 @@ async fn probe_instance(runtime: &dyn InstanceRuntime, spec: &InstanceSpec) -> b
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn ec2_health_checks_accept_http1_success_and_reject_partial_status_lines() {
+    assert!(successful_health_status(b"HTTP/1.0 204 No Content\r\n"));
+    assert!(successful_health_status(b"HTTP/1.1 200 OK\r\n"));
+    assert!(!successful_health_status(b"HTTP/1.1 503 Unavailable\r\n"));
+    assert!(!successful_health_status(b"HTTP/1.1 200"));
+    assert!(!successful_health_status(b"HTTP/1.1 2000 Invalid\r\n"));
 }
 
 async fn serve_instance_proxy(

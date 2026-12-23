@@ -84,17 +84,26 @@ enum PlacementFailure {
     Cpu,
     Memory,
     Network,
-    Ports,
+    Ports(Option<u16>),
 }
 
 impl PlacementFailure {
-    fn reason(self) -> &'static str {
+    fn reason(&self) -> &'static str {
         match self {
             Self::Agent => "AGENT",
             Self::Cpu => "RESOURCE:CPU",
             Self::Memory => "RESOURCE:MEMORY",
             Self::Network => "ATTRIBUTE",
-            Self::Ports => "RESOURCE:PORTS",
+            Self::Ports(_) => "RESOURCE:PORTS",
+        }
+    }
+
+    fn detail(&self) -> Option<String> {
+        match self {
+            Self::Ports(Some(port)) => Some(format!(
+                "Unable to reserve TCP host port {port} on the EC2 container instance"
+            )),
+            _ => None,
         }
     }
 }
@@ -176,7 +185,9 @@ impl EcsHandler {
                             target_vpc,
                         )
                         .await)
-                    .then_some(PlacementFailure::Ports),
+                    .then_some(PlacementFailure::Ports(
+                        host_port.filter(|port| *port != DYNAMIC_HOST_PORT),
+                    )),
             };
             let reason = match unavailable {
                 Some(reason) => reason,
@@ -188,9 +199,15 @@ impl EcsHandler {
         }
         let failure = failure.or_else(|| disconnected.map(|arn| (arn, PlacementFailure::Agent)));
         match failure {
-            Some((arn, reason)) => Ok(PlacementOutcome::Failure(
-                json!({"tasks":[], "failures":[{"arn":arn, "reason":reason.reason()}]}),
-            )),
+            Some((arn, reason)) => {
+                let mut failure = json!({"arn":arn, "reason":reason.reason()});
+                if let Some(detail) = reason.detail() {
+                    failure["detail"] = detail.into();
+                }
+                Ok(PlacementOutcome::Failure(
+                    json!({"tasks":[], "failures":[failure]}),
+                ))
+            }
             None => Err(EcsError::Internal),
         }
     }

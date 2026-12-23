@@ -48,6 +48,9 @@ mod persistence;
 #[path = "task_placement_tests.rs"]
 mod task_placement_tests;
 use persistence::{PersistError, Persistence};
+#[path = "task_overrides.rs"]
+mod task_overrides;
+use task_overrides::{ContainerOverride, TaskOverrides};
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct Scope {
@@ -309,6 +312,8 @@ struct TaskRecord {
     cluster: String,
     definition: String,
     container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container_override: Option<ContainerOverride>,
     status: String,
     network: Option<TaskNetworkInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1229,6 +1234,13 @@ impl EcsHandler {
             }
             (definition.clone(), containers[0].clone())
         };
+        let overrides = input
+            .overrides
+            .map(|overrides| {
+                overrides.resolve(container["name"].as_str().ok_or(EcsError::Internal)?)
+            })
+            .transpose()?
+            .flatten();
         let bridge = ec2 && definition["networkMode"] == BRIDGE;
         if ec2 && !bridge && definition["networkMode"] != AWSVPC {
             return Err(EcsError::UnsupportedMember(
@@ -1271,7 +1283,7 @@ impl EcsHandler {
             }
             network
         };
-        let token_fingerprint = format!(
+        let mut token_fingerprint = format!(
             "{}|{}|{}|{}|{:?}{}{}",
             cluster,
             input.task_definition,
@@ -1285,6 +1297,11 @@ impl EcsHandler {
             strategy_fingerprint.as_deref().unwrap_or_default(),
             if bridge { "|bridge" } else { "" },
         );
+        if let Some(overrides) = &overrides {
+            token_fingerprint.push('|');
+            token_fingerprint
+                .push_str(&serde_json::to_string(overrides).map_err(|_| EcsError::Internal)?);
+        }
         let (uses_capacity_provider, replay) = {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
             let cluster_record = active_cluster(&state, scope, &cluster)?;
@@ -1415,6 +1432,9 @@ impl EcsHandler {
                 .transpose()
                 .map_err(|_| EcsError::Internal)?,
         };
+        if let Some(overrides) = &overrides {
+            overrides.apply(&mut task);
+        }
         if (task.task_role_arn.is_some() || task.execution_role_arn.is_some())
             && !runtime.supports_execution_identity()
         {
@@ -1496,6 +1516,7 @@ impl EcsHandler {
                 .as_str()
                 .ok_or(EcsError::Internal)?
                 .to_owned(),
+            container_override: overrides,
             status: "PENDING".into(),
             network: None,
             bridge_binding: None,
@@ -1906,7 +1927,7 @@ impl EcsHandler {
         };
         let rolling_deployment = input
             .deployment_configuration
-            .map(|configuration| configuration.resolve(RollingDeployment::default(), launch_type))
+            .map(|configuration| configuration.resolve(RollingDeployment::default()))
             .transpose()?
             .unwrap_or_default();
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
@@ -2342,8 +2363,7 @@ impl EcsHandler {
             return Err(EcsError::Client("Service is draining".into()));
         }
         if let Some(configuration) = input.deployment_configuration {
-            service.rolling_deployment =
-                configuration.resolve(service.rolling_deployment, service.launch_type)?;
+            service.rolling_deployment = configuration.resolve(service.rolling_deployment)?;
         }
         if let Some(grace) = input.health_check_grace_period_seconds {
             service.health_grace_seconds = health_check_grace(grace)?;
@@ -2868,6 +2888,7 @@ impl EcsHandler {
                         ),
                         count: Some(1),
                         client_token: None,
+                        overrides: None,
                         resolved_definition: None,
                         service_name: Some(service.name.clone()),
                         network_configuration: service
@@ -3545,6 +3566,9 @@ fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
         "launchType":if record.ec2.is_some() {EC2} else {FARGATE},
         "containers":[{"name":record.container,"lastStatus":record.status}],
         "attachments":attachments,"attributes":[]});
+    if let Some(overrides) = &record.container_override {
+        value["overrides"] = json!({"containerOverrides":[overrides]});
+    }
     if let Some(group) = record
         .service_name
         .as_ref()
@@ -3937,7 +3961,7 @@ struct PortMapping {
     #[serde(skip_serializing_if = "Option::is_none")]
     protocol: Option<String>,
 }
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EnvironmentVariable {
     name: String,
@@ -3965,6 +3989,7 @@ struct RunTask {
     count: Option<u32>,
     client_token: Option<String>,
     network_configuration: Option<NetworkConfiguration>,
+    overrides: Option<TaskOverrides>,
     #[serde(skip)]
     resolved_definition: Option<String>,
     #[serde(skip)]
@@ -4083,11 +4108,7 @@ struct ServiceDeploymentConfiguration {
 }
 
 impl ServiceDeploymentConfiguration {
-    fn resolve(
-        self,
-        current: RollingDeployment,
-        launch_type: ServiceLaunchType,
-    ) -> Result<RollingDeployment, EcsError> {
+    fn resolve(self, current: RollingDeployment) -> Result<RollingDeployment, EcsError> {
         if !matches!(self.strategy.as_deref(), None | Some("ROLLING")) {
             return Err(EcsError::UnsupportedMember(
                 "deploymentConfiguration.strategy",
@@ -4106,11 +4127,6 @@ impl ServiceDeploymentConfiguration {
             return Err(EcsError::InvalidParameter(format!(
                 "minimumHealthyPercent must be 0..={DEFAULT_MINIMUM_HEALTHY_PERCENT} and maximumPercent must be {MIN_DEPLOYMENT_MAXIMUM_PERCENT}..={MAX_DEPLOYMENT_PERCENT}"
             )));
-        }
-        if launch_type == ServiceLaunchType::Ec2 && resolved != RollingDeployment::default() {
-            return Err(EcsError::UnsupportedMember(
-                "non-default EC2 deploymentConfiguration",
-            ));
         }
         Ok(resolved)
     }
