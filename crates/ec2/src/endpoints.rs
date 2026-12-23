@@ -30,7 +30,34 @@ pub(super) const RECORD: &str = "endpoint";
 pub(super) const ARN_KIND: &str = "vpc-endpoint";
 pub(super) const ID_PREFIX: &str = "vpce";
 const AVAILABLE_ENDPOINT_STATE: &str = "available";
+const ENDPOINT_HTTPS_PORT: u16 = 443;
 const DEFAULT_ENDPOINT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"*","Resource":"*"}]}"#;
+
+fn sdk_gateway_only(service: &str) -> bool {
+    matches!(service, "ecs" | "ec2")
+}
+
+fn interface_https_reachable(
+    scope: &ScopeState,
+    source: &NetworkInterface,
+    target: &NetworkInterface,
+) -> bool {
+    scope.direct_route(source, target)
+        && scope.groups_allow_tcp(
+            &source.group_ids,
+            target,
+            ENDPOINT_HTTPS_PORT,
+            true,
+            &source.vpc_id,
+        )
+        && scope.groups_allow_tcp(
+            &target.group_ids,
+            source,
+            ENDPOINT_HTTPS_PORT,
+            false,
+            &source.vpc_id,
+        )
+}
 
 fn default_endpoint_policy() -> String {
     DEFAULT_ENDPOINT_POLICY.into()
@@ -171,8 +198,23 @@ pub struct InterfaceEndpointContext {
 }
 
 impl Ec2Handler {
-    fn validated_endpoint_policy(&self, document: Option<&str>) -> Result<String, Ec2Error> {
+    fn validated_endpoint_policy(
+        &self,
+        service: &str,
+        document: Option<&str>,
+    ) -> Result<String, Ec2Error> {
         let policy = endpoint_policy(document)?;
+        if sdk_gateway_only(service) {
+            // The signed SDK gateway authorizes through IAM and does not evaluate endpoint policies.
+            if policy != DEFAULT_ENDPOINT_POLICY {
+                let parsed = serde_json::from_str::<serde_json::Value>(&policy);
+                let default = serde_json::from_str::<serde_json::Value>(DEFAULT_ENDPOINT_POLICY);
+                if !matches!((parsed, default), (Ok(parsed), Ok(default)) if parsed == default) {
+                    return Err(Ec2Error::unsupported("Custom endpoint PolicyDocument"));
+                }
+            }
+            return Ok(default_endpoint_policy());
+        }
         if document.is_some() {
             if let Some(evaluator) = self
                 .registry
@@ -200,7 +242,10 @@ impl Ec2Handler {
         port: u16,
     ) -> Option<InterfaceEndpointContext> {
         let key = (account.to_owned(), region.to_owned());
-        if port != 443 || source.key != key || !Arc::ptr_eq(&source.scopes, &self.scopes) {
+        if port != ENDPOINT_HTTPS_PORT
+            || source.key != key
+            || !Arc::ptr_eq(&source.scopes, &self.scopes)
+        {
             return None;
         }
         let state = self.scopes.lock().ok()?;
@@ -224,22 +269,7 @@ impl Ec2Handler {
                         .then_some((endpoint, eni))
                 })
             })?;
-        if !scope.direct_route(source_eni, target)
-            || !scope.groups_allow_tcp(
-                &source_eni.group_ids,
-                target,
-                port,
-                true,
-                &source_eni.vpc_id,
-            )
-            || !scope.groups_allow_tcp(
-                &target.group_ids,
-                source_eni,
-                port,
-                false,
-                &source_eni.vpc_id,
-            )
-        {
+        if !interface_https_reachable(scope, source_eni, target) {
             return None;
         }
         Some(InterfaceEndpointContext {
@@ -272,8 +302,11 @@ impl Ec2Handler {
             return Vec::new();
         };
         let mut addresses = Vec::new();
+        // ECS and EC2 use the configured SDK gateway rather than a TCP listener on each ENI.
         for endpoint in scope.vpc_endpoints.values().filter(|endpoint| {
-            endpoint.kind == EndpointKind::Interface && endpoint.vpc_id == source.vpc_id
+            endpoint.kind == EndpointKind::Interface
+                && endpoint.vpc_id == source.vpc_id
+                && !sdk_gateway_only(&endpoint.service)
         }) {
             let regional = endpoint_dns_name(endpoint, None);
             let service_host = format!("{}.{}.amazonaws.com", endpoint.service, region);
@@ -325,7 +358,7 @@ impl Ec2Handler {
                 if matches!(
                     service,
                     "ssm" | "secretsmanager" | "logs" | "sts" | "sqs" | "kms" | "execute-api"
-                ) =>
+                ) || sdk_gateway_only(service) =>
             {
                 EndpointKind::Interface
             }
@@ -336,7 +369,8 @@ impl Ec2Handler {
                 ))
             }
         };
-        let policy_document = self.validated_endpoint_policy(input.one("PolicyDocument")?)?;
+        let policy_document =
+            self.validated_endpoint_policy(service, input.one("PolicyDocument")?)?;
         let route_table_ids = input.indexed("RouteTableId")?;
         let subnet_ids = input.indexed("SubnetId")?;
         let mut group_ids = input.indexed("SecurityGroupId")?;
@@ -602,7 +636,8 @@ impl Ec2Handler {
         let final_groups = updated_ids(&endpoint.group_ids, &add_groups, &remove_groups)?;
         let final_routes = updated_ids(&endpoint.route_table_ids, &add_routes, &remove_routes)?;
         if let Some(value) = input.one("PolicyDocument")? {
-            endpoint.policy_document = self.validated_endpoint_policy(Some(value))?;
+            endpoint.policy_document =
+                self.validated_endpoint_policy(&endpoint.service, Some(value))?;
         }
         match input.one("ResetPolicy")? {
             Some("true") if endpoint.kind == EndpointKind::Gateway => {
@@ -1002,6 +1037,68 @@ impl Ec2Handler {
         Ok(response)
     }
 
+    /// Whether a live ECS task ENI can use its signed SDK gateway for discovery.
+    pub fn ecs_discovery_endpoint_access(
+        &self,
+        account: &str,
+        region: &str,
+        eni_id: &str,
+        task_id: &str,
+        service: &str,
+    ) -> bool {
+        if !sdk_gateway_only(service) {
+            return false;
+        }
+        let Ok(state) = self.scopes.lock() else {
+            return false;
+        };
+        let Some(key) = self.owned_resource_key(
+            &state,
+            account,
+            region,
+            ResourceKind::NetworkInterface,
+            eni_id,
+        ) else {
+            return false;
+        };
+        let Some(scope) = state.get(&key) else {
+            return false;
+        };
+        let has_task_lease = scope
+            .task_networks
+            .get(eni_id)
+            .is_some_and(|owner| owner == task_id)
+            || scope
+                .active_bridge(task_id)
+                .is_some_and(|bridge| bridge.eni_id == eni_id);
+        let Some(source) = scope
+            .network_interfaces
+            .get(eni_id)
+            .filter(|_| has_task_lease)
+        else {
+            return false;
+        };
+        scope
+            .vpc_dns
+            .get(&source.vpc_id)
+            .is_some_and(|dns| dns.0 && dns.1)
+            && scope.vpc_endpoints.values().any(|endpoint| {
+                endpoint.service == service
+                    && endpoint.vpc_id == source.vpc_id
+                    && endpoint.kind == EndpointKind::Interface
+                    && endpoint.private_dns
+                    && endpoint.policy_document == DEFAULT_ENDPOINT_POLICY
+                    && endpoint
+                        .network_interface_ids
+                        .iter()
+                        .filter_map(|id| scope.network_interfaces.get(id))
+                        .any(|target| {
+                            target.vpc_id == source.vpc_id
+                                && interface_https_reachable(scope, source, target)
+                        })
+            })
+    }
+
     /// Whether a Lambda in `subnet_id` can reach a regional AWS service through a VPC endpoint.
     /// Interface endpoints additionally require their security group to admit HTTPS from the
     /// Lambda's private IP. Lambda security-group egress must cover HTTPS to the service.
@@ -1014,7 +1111,12 @@ impl Ec2Handler {
         source_group_ids: &[String],
         service: &str,
     ) -> bool {
-        let state = self.scopes.lock().unwrap();
+        if sdk_gateway_only(service) {
+            return false;
+        }
+        let Ok(state) = self.scopes.lock() else {
+            return false;
+        };
         let Some(scope) = state.get(&(account.into(), region.into())) else {
             return false;
         };
@@ -1307,6 +1409,152 @@ impl Ec2Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/vpc-endpoints.html
+    // https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/interface-vpc-endpoints.html
+    #[tokio::test]
+    async fn ecs_and_ec2_sdk_endpoints_require_reachable_eni_and_default_policy() {
+        use crate::tests::{call, id};
+        const ACCOUNT: &str = "111";
+        const REGION: &str = "us-east-1";
+        const TASK: &str = "discovery-task";
+        const DENY_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"*","Resource":"*"}]}"#;
+
+        let handler = Ec2Handler::default();
+        async fn ok(handler: &Ec2Handler, form: &str) -> String {
+            let (status, body) = call(handler, ACCOUNT, REGION, form).await;
+            assert_eq!(status, 200, "{body}");
+            body
+        }
+        let vpc = id(
+            &ok(&handler, "Action=CreateVpc&CidrBlock=10.8.0.0%2F16").await,
+            "vpcId",
+        );
+        let subnet = id(
+            &ok(
+                &handler,
+                &format!("Action=CreateSubnet&VpcId={vpc}&CidrBlock=10.8.1.0%2F24"),
+            )
+            .await,
+            "subnetId",
+        );
+        ok(
+            &handler,
+            &format!("Action=ModifyVpcAttribute&VpcId={vpc}&EnableDnsHostnames.Value=true"),
+        )
+        .await;
+        let group = |name: &str| {
+            format!(
+                "Action=CreateSecurityGroup&VpcId={vpc}&GroupName={name}&GroupDescription={name}"
+            )
+        };
+        let source_group = id(&ok(&handler, &group("task")).await, "groupId");
+        let endpoint_group = id(&ok(&handler, &group("endpoint")).await, "groupId");
+        let lease = handler
+            .reserve_task_network(ACCOUNT, REGION, &subnet, &[source_group], TASK)
+            .unwrap();
+        let permitted = |service| {
+            handler.ecs_discovery_endpoint_access(ACCOUNT, REGION, &lease.eni_id, TASK, service)
+        };
+        let unrelated_eni = id(
+            &ok(
+                &handler,
+                &format!(
+                    "Action=CreateNetworkInterface&SubnetId={subnet}&SecurityGroupId.1={}",
+                    lease.security_group_ids[0]
+                ),
+            )
+            .await,
+            "networkInterfaceId",
+        );
+        let encode_policy = |policy: &str| {
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair("PolicyDocument", policy)
+                .finish()
+        };
+        let denied_policy = encode_policy(DENY_POLICY);
+        let explicit_default = encode_policy(&format!(" {DEFAULT_ENDPOINT_POLICY} "));
+        let mut endpoints = Vec::new();
+        for service in ["ecs", "ec2"] {
+            let create = format!(
+                "Action=CreateVpcEndpoint&VpcId={vpc}&ServiceName=com.amazonaws.{REGION}.{service}&VpcEndpointType=Interface&SubnetId.1={subnet}&SecurityGroupId.1={endpoint_group}&PrivateDnsEnabled=true"
+            );
+            let (status, rejected) = call(
+                &handler,
+                ACCOUNT,
+                REGION,
+                &format!("{create}&{denied_policy}"),
+            )
+            .await;
+            assert_eq!(status, 400, "{rejected}");
+            assert!(
+                rejected.contains("<Code>UnsupportedOperation</Code>"),
+                "{rejected}"
+            );
+            let endpoint = ok(&handler, &format!("{create}&{explicit_default}")).await;
+            let endpoint_id = id(&endpoint, "vpcEndpointId");
+            assert!(endpoint.contains("<networkInterfaceIdSet><item>eni-"));
+            assert!(!permitted(service));
+            let (status, rejected) = call(
+                &handler,
+                ACCOUNT,
+                REGION,
+                &format!("Action=ModifyVpcEndpoint&VpcEndpointId={endpoint_id}&{denied_policy}"),
+            )
+            .await;
+            assert_eq!(status, 400, "{rejected}");
+            assert!(
+                rejected.contains("<Code>UnsupportedOperation</Code>"),
+                "{rejected}"
+            );
+            let regional_name = format!("{service}.{REGION}.amazonaws.com");
+            assert!(handler
+                .private_endpoint_dns_addresses(ACCOUNT, REGION, &lease.eni_id, &regional_name,)
+                .is_empty());
+            endpoints.push((service, endpoint_id));
+        }
+        ok(
+            &handler,
+            &format!("Action=AuthorizeSecurityGroupIngress&GroupId={endpoint_group}&IpProtocol=tcp&FromPort=443&ToPort=443&CidrIp=10.8.0.0%2F16"),
+        )
+        .await;
+        for (service, endpoint_id) in endpoints {
+            assert!(permitted(service));
+            assert!(!handler.ecs_discovery_endpoint_access(
+                ACCOUNT,
+                REGION,
+                &unrelated_eni,
+                TASK,
+                service,
+            ));
+            assert!(!handler.ecs_discovery_endpoint_access(
+                ACCOUNT,
+                REGION,
+                &lease.eni_id,
+                "unrelated-task",
+                service,
+            ));
+            assert!(!handler.vpc_endpoint_access(
+                ACCOUNT,
+                REGION,
+                &subnet,
+                lease.private_ip,
+                &lease.security_group_ids,
+                service,
+            ));
+            // A restored endpoint with an unexpected policy must fail closed.
+            {
+                let mut state = handler.scopes.lock().unwrap();
+                let scope = state.get_mut(&(ACCOUNT.into(), REGION.into())).unwrap();
+                scope
+                    .vpc_endpoints
+                    .get_mut(&endpoint_id)
+                    .unwrap()
+                    .policy_document = DENY_POLICY.into();
+            }
+            assert!(!permitted(service));
+        }
+    }
 
     #[tokio::test]
     async fn interface_endpoints_own_persistent_enis_and_resolve_exact_live_policy() {

@@ -64,6 +64,7 @@ struct GuestState {
     subnet_id: String,
     private_ip: Ipv4Addr,
     security_groups: Vec<String>,
+    discovery_lease: Option<(String, String)>,
     task_role: Option<String>,
     aws_port: u16,
     credentials: Mutex<Vec<CredentialEntry>>,
@@ -157,6 +158,7 @@ impl PreparedGuest {
             subnet_id: network.subnet_id.clone(),
             private_ip: network.private_ip,
             security_groups: network.security_group_ids.clone(),
+            discovery_lease: Some((network.eni_id.clone(), task.task_id.clone())),
             task_role: task.task_role_arn.clone(),
             aws_port,
             credentials: Mutex::new(Vec::new()),
@@ -459,8 +461,39 @@ impl Drop for GuestEndpoints {
     }
 }
 
+fn ecs_discovery_target(target: Option<&str>) -> bool {
+    let operation = target
+        .and_then(|target| target.strip_prefix(locallycloud_ecs::TARGET_PREFIX))
+        .and_then(|suffix| suffix.strip_prefix('.'));
+    matches!(
+        operation,
+        Some(
+            "ListClusters"
+                | "DescribeClusters"
+                | "ListServices"
+                | "DescribeServices"
+                | "ListTasks"
+                | "DescribeTasks"
+                | "DescribeTaskDefinition"
+                | "ListContainerInstances"
+                | "DescribeContainerInstances"
+        )
+    )
+}
+
 impl GuestState {
     fn allows_service(&self, service: &str) -> bool {
+        if matches!(service, "ecs" | "ec2") {
+            return self.discovery_lease.as_ref().is_some_and(|(eni, task)| {
+                self.ec2.ecs_discovery_endpoint_access(
+                    &self.account,
+                    &self.region,
+                    eni,
+                    task,
+                    service,
+                )
+            });
+        }
         self.ec2.vpc_endpoint_access(
             &self.account,
             &self.region,
@@ -687,17 +720,28 @@ impl GuestState {
             .lookup(&decision.service_name)
             .map(|entry| entry.metadata.protocol)
             .unwrap_or(protocol);
-        if decision.service_name.as_str() != service.as_str()
-            || (service.as_str() == "ssm"
-                && !matches!(
-                    input.x_amz_target,
-                    Some(
-                        "AmazonSSM.GetParameter"
-                            | "AmazonSSM.GetParameters"
-                            | "AmazonSSM.PutParameter"
-                    )
-                ))
-        {
+        let discovery_only = matches!(service.as_str(), "ecs" | "ec2");
+        let allowed = match service.as_str() {
+            "ecs" => {
+                parts.method == Method::POST
+                    && parts.uri.path() == "/"
+                    && ecs_discovery_target(input.x_amz_target)
+            }
+            "ec2" => {
+                matches!(parts.method, Method::POST | Method::GET)
+                    && parts.uri.path() == "/"
+                    && input.x_amz_target.is_none()
+                    && locallycloud_ec2::allows_ecs_task_discovery(&parts.uri, &bytes)
+            }
+            "ssm" => matches!(
+                input.x_amz_target,
+                Some(
+                    "AmazonSSM.GetParameter" | "AmazonSSM.GetParameters" | "AmazonSSM.PutParameter"
+                )
+            ),
+            _ => true,
+        };
+        if decision.service_name.as_str() != service.as_str() || !allowed {
             return error(
                 "AccessDeniedException",
                 "Guest operation is outside the audited native IAM contract",
@@ -730,6 +774,14 @@ impl GuestState {
                 protocol,
             );
         };
+        if discovery_only && !evaluator.strict_sigv4_required() {
+            return error(
+                "AccessDeniedException",
+                "ECS and EC2 task discovery requires strict IAM",
+                403,
+                protocol,
+            );
+        }
         let account = self.account.clone();
         let region = self.region.clone();
         let method = parts.method.clone();
@@ -1186,6 +1238,7 @@ mod tests {
             subnet_id: "subnet-test".into(),
             private_ip: "10.0.0.10".parse().unwrap(),
             security_groups: vec!["sg-task".into()],
+            discovery_lease: None,
             task_role: Some("arn:aws:iam::000000000000:role/task".into()),
             aws_port: AWS_GATEWAY_PORT,
             credentials: Mutex::new(Vec::new()),
@@ -1685,6 +1738,59 @@ mod tests {
             })));
         request
     }
+    fn signed_discovery_request(
+        credentials: &ServiceRoleCredentials,
+        service: &str,
+        target: Option<&str>,
+        body: &str,
+    ) -> Request {
+        use locallycloud_core::integration::{authorization::SigningCredentials, sigv4};
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "host",
+            http::HeaderValue::from_static("aws.localhost:18082"),
+        );
+        if let Some(target) = target {
+            headers.insert("x-amz-target", target.parse().unwrap());
+            headers.insert(
+                "content-type",
+                http::HeaderValue::from_static("application/x-amz-json-1.1"),
+            );
+        } else {
+            headers.insert(
+                "content-type",
+                http::HeaderValue::from_static("application/x-www-form-urlencoded"),
+            );
+        }
+        let uri = http::Uri::from_static("/");
+        sigv4::sign(
+            &Method::POST,
+            &uri,
+            &mut headers,
+            body.as_bytes(),
+            "us-east-1",
+            service,
+            &credentials.access_key_id,
+            &SigningCredentials {
+                secret_access_key: credentials.secret_access_key.clone(),
+                session_token: Some(credentials.session_token.clone()),
+            },
+        )
+        .unwrap();
+        let mut request = Request::new(Body::from(body.to_owned()));
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = uri;
+        *request.headers_mut() = headers;
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(GuestConnection(ConnectionInfo {
+                peer: (Ipv4Addr::LOCALHOST, 40000).into(),
+                server_name: Some("aws.localhost".into()),
+                secure_transport: true,
+            })));
+        request
+    }
+
     async fn external(registry: &ServiceRegistry, request: Request) -> Response {
         let (parts, body) = request.into_parts();
         let body = to_bytes(body, MAX_HTTP_BODY).await.unwrap();
@@ -1754,6 +1860,7 @@ mod tests {
         let iam_sessions = Arc::new(locallycloud_iam_sts::sts::SessionStore::new());
         locallycloud_dynamodb::register(&registry);
         locallycloud_ssm::register(&registry);
+        locallycloud_ecs::register(&registry);
         locallycloud_cloudwatch_logs::register(&registry).unwrap();
         let ec2 = locallycloud_ec2::register(&registry);
         registry.set_internal_dispatcher(Arc::new(
@@ -1771,7 +1878,12 @@ mod tests {
         let trust = r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":{"Service":"ecs-tasks.amazonaws.com"},"Action":"sts:AssumeRole"}}"#;
         for role in ["task", "execution", "operator"] {
             let actions: &[&str] = match role {
-                "task" => &["dynamodb:*"],
+                "task" => &[
+                    "dynamodb:*",
+                    "ecs:ListClusters",
+                    "ec2:DescribeInstances",
+                    "ec2:CreateVpc",
+                ],
                 "execution" => &["logs:*"],
                 "operator" => &["ec2:*", "ssm:PutParameter"],
                 _ => unreachable!(),
@@ -1921,6 +2033,76 @@ mod tests {
         );
         let credentials = prepared.state.current_credentials().await.unwrap();
         assert!(credentials.access_key_id.starts_with("ASIA"));
+        let list_clusters = || {
+            signed_discovery_request(
+                &credentials,
+                "ecs",
+                Some(concat!(
+                    "AmazonEC2ContainerServiceV20141113",
+                    ".ListClusters"
+                )),
+                "{}",
+            )
+        };
+        let describe_instances = || {
+            signed_discovery_request(
+                &credentials,
+                "ec2",
+                None,
+                "Action=DescribeInstances&Version=2016-11-15",
+            )
+        };
+        assert_eq!(
+            prepared.state.sdk_request(list_clusters()).await.status(),
+            503
+        );
+        assert_eq!(
+            prepared
+                .state
+                .sdk_request(describe_instances())
+                .await
+                .status(),
+            503
+        );
+        for service in ["ecs", "ec2"] {
+            native(&registry, "ec2", format!(
+                "Action=CreateVpcEndpoint&VpcId={vpc}&ServiceName=com.amazonaws.us-east-1.{service}&VpcEndpointType=Interface&SubnetId.1={subnet}&SecurityGroupId.1={endpoint_group}&PrivateDnsEnabled=true"
+            ), None).await;
+        }
+        assert_eq!(
+            prepared.state.sdk_request(list_clusters()).await.status(),
+            200
+        );
+        assert_eq!(
+            prepared
+                .state
+                .sdk_request(describe_instances())
+                .await
+                .status(),
+            200
+        );
+        let no_role_permission = signed_discovery_request(
+            &credentials,
+            "ec2",
+            None,
+            "Action=DescribeVpcs&Version=2016-11-15",
+        );
+        assert!(prepared
+            .state
+            .sdk_request(no_role_permission)
+            .await
+            .status()
+            .is_client_error());
+        let outside_discovery = signed_discovery_request(
+            &credentials,
+            "ec2",
+            None,
+            "Action=CreateVpc&CidrBlock=10.42.0.0%2F16",
+        );
+        assert_eq!(
+            prepared.state.sdk_request(outside_discovery).await.status(),
+            403
+        );
         let missing = prepared
             .state
             .sdk_request(signed_request(
@@ -2051,6 +2233,18 @@ mod tests {
             "Execution role must not inherit task role DynamoDB permissions"
         );
         native(&registry,"ec2",format!("Action=RevokeSecurityGroupEgress&GroupId={group}&IpPermissions.1.IpProtocol=-1&IpPermissions.1.FromPort=0&IpPermissions.1.ToPort=0&IpPermissions.1.IpRanges.1.CidrIp=0.0.0.0%2F0"),None).await;
+        assert_eq!(
+            prepared.state.sdk_request(list_clusters()).await.status(),
+            503
+        );
+        assert_eq!(
+            prepared
+                .state
+                .sdk_request(describe_instances())
+                .await
+                .status(),
+            503
+        );
         assert_eq!(
             prepared
                 .state

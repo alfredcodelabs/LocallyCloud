@@ -3788,6 +3788,41 @@ impl Ec2Error {
     }
 }
 
+/// The isolated ECS SDK endpoint exposes only the EC2 reads used for discovery.
+pub fn allows_ecs_task_discovery(uri: &axum::http::Uri, body: &[u8]) -> bool {
+    let Ok(input) = Input::parse_query(uri.query(), body) else {
+        return false;
+    };
+    matches!(
+        input.one("Action"),
+        Ok(Some(
+            "DescribeInstances"
+                | "DescribeNetworkInterfaces"
+                | "DescribeSecurityGroups"
+                | "DescribeSubnets"
+                | "DescribeVpcs"
+        ))
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn ecs_task_discovery_reuses_native_query_parsing_without_ambiguous_actions() {
+    let root = "/".parse().unwrap();
+    assert!(allows_ecs_task_discovery(
+        &root,
+        b"Action=DescribeInstances&Version=2016-11-15"
+    ));
+    assert!(!allows_ecs_task_discovery(
+        &root,
+        b"Action=CreateVpc&CidrBlock=10.0.0.0/16"
+    ));
+    let query = "/?Action=DescribeVpcs".parse().unwrap();
+    assert!(allows_ecs_task_discovery(&query, b""));
+    assert!(!allows_ecs_task_discovery(&query, b"Action=CreateVpc"));
+    assert!(!allows_ecs_task_discovery(&query, b"%41ction=DescribeVpcs"));
+}
+
 #[derive(Clone)]
 struct Input {
     planned_ids: BTreeMap<String, String>,
@@ -3803,9 +3838,13 @@ impl Input {
     }
 
     fn parse(req: &ServiceRequest) -> Result<Self, Ec2Error> {
+        Self::parse_query(req.uri.query(), &req.body)
+    }
+
+    fn parse_query(query: Option<&str>, body: &[u8]) -> Result<Self, Ec2Error> {
         let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (name, value) in form_urlencoded::parse(req.uri.query().unwrap_or("").as_bytes())
-            .chain(form_urlencoded::parse(&req.body))
+        for (name, value) in form_urlencoded::parse(query.unwrap_or("").as_bytes())
+            .chain(form_urlencoded::parse(body))
         {
             fields
                 .entry(name.into_owned())
