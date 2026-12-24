@@ -404,6 +404,10 @@ struct ScopeState {
 }
 
 impl ScopeState {
+    fn local_route_cidr(&self, table: &RouteTable) -> Option<Ipv4Net> {
+        self.vpcs.get(&table.vpc_id).map(|vpc| vpc.cidr)
+    }
+
     fn route_table_association(&self, id: &str) -> Option<(&RouteTable, &Option<String>)> {
         self.route_tables
             .values()
@@ -2077,7 +2081,7 @@ impl Ec2Handler {
                 if let Some(table) = scope.route_tables.get(table_id) {
                     return Ok(format!(
                         "<routeTable>{}</routeTable><clientToken>{}</clientToken>",
-                        route_table_xml(table),
+                        route_table_xml(table, scope.local_route_cidr(table)),
                         escape(token)
                     ));
                 }
@@ -2098,7 +2102,7 @@ impl Ec2Handler {
             endpoint_routes: BTreeMap::new(),
             associations: BTreeMap::new(),
         };
-        let xml = route_table_xml(&table);
+        let xml = route_table_xml(&table, Some(vpc.cidr));
         let mut changes = vec![Change::put("route-table", &table.id, &table)?];
         if let Some(token) = token {
             changes.push(Change::put(
@@ -2154,7 +2158,7 @@ impl Ec2Handler {
                         .route_tables
                         .iter()
                         .filter(|(_, table)| network_key.0 == key.0 || vpcs.contains(&table.vpc_id))
-                        .map(|(id, table)| (id.clone(), table)),
+                        .map(|(id, table)| (id.clone(), (table, scope.local_route_cidr(table)))),
                 );
             }
         }
@@ -2174,7 +2178,7 @@ impl Ec2Handler {
         };
         let body = tables
             .into_iter()
-            .filter(|table| {
+            .filter(|(table, _)| {
                 filters.iter().all(|(name, vals)| match name.as_str() {
                     "route-table-id" => vals.contains(&table.id),
                     "vpc-id" => vals.contains(&table.vpc_id),
@@ -2192,12 +2196,18 @@ impl Ec2Handler {
                         .keys()
                         .any(|cidr| vals.contains(&cidr.to_string())),
                     "route.network-interface-id" => table.routes.values().any(|target| matches!(target, RouteTarget::NetworkInterface(id) if vals.contains(id))),
-                    "route.gateway-id" => table.routes.values().any(|target| matches!(target, RouteTarget::InternetGateway(id) if vals.contains(id))),
+                    "route.gateway-id" => table.routes.values().any(|target| match target {
+                        RouteTarget::InternetGateway(id) => vals.contains(id),
+                        RouteTarget::Local => vals.iter().any(|id| id == "local"),
+                        RouteTarget::NetworkInterface(_)
+                        | RouteTarget::NatGateway(_)
+                        | RouteTarget::BlackholeNatGateway(_) => false,
+                    }),
                     "route.nat-gateway-id" => table.routes.values().any(|target| matches!(target, RouteTarget::NatGateway(id) | RouteTarget::BlackholeNatGateway(id) if vals.contains(id))),
                     _ => false,
                 })
             })
-            .map(|table| format!("<item>{}</item>", route_table_xml(table)))
+            .map(|(table, local_cidr)| format!("<item>{}</item>", route_table_xml(table, local_cidr)))
             .collect::<String>();
         Ok(format!("<routeTableSet>{body}</routeTableSet>"))
     }
@@ -2256,6 +2266,7 @@ impl Ec2Handler {
             "NetworkInterfaceId",
             "GatewayId",
             "NatGatewayId",
+            "LocalTarget",
         ])?;
         input.dry_run()?;
         let id = input.required("RouteTableId")?;
@@ -2263,12 +2274,24 @@ impl Ec2Handler {
             input.required("DestinationCidrBlock")?,
             "DestinationCidrBlock",
         )?;
+        let reset_local = match (&write, input.one("LocalTarget")?) {
+            (_, None) | (RouteWrite::Replace, Some("false")) => false,
+            (RouteWrite::Replace, Some("true")) => true,
+            (RouteWrite::Create, Some(_)) => return Err(Ec2Error::unsupported("LocalTarget")),
+            (RouteWrite::Replace, Some(_)) => {
+                return Err(Ec2Error::new(
+                    "InvalidParameterValue",
+                    "LocalTarget must be true or false",
+                ));
+            }
+        };
         let targets = [
             input.one("NetworkInterfaceId")?,
             input.one("GatewayId")?,
             input.one("NatGatewayId")?,
         ];
-        if targets.iter().filter(|target| target.is_some()).count() != 1 {
+        if targets.iter().filter(|target| target.is_some()).count() + usize::from(reset_local) != 1
+        {
             return Err(Ec2Error::new(
                 "InvalidParameterCombination",
                 "Exactly one route target is required",
@@ -2287,7 +2310,16 @@ impl Ec2Handler {
                 format!("The route table ID '{id}' does not exist"),
             )
         })?;
-        let target = if let Some(eni_id) = targets[0] {
+        let is_local = scope.local_route_cidr(table) == Some(destination);
+        let target = if reset_local {
+            if !is_local {
+                return Err(Ec2Error::new(
+                    "InvalidParameterValue",
+                    "LocalTarget can only restore the VPC's local route",
+                ));
+            }
+            RouteTarget::Local
+        } else if let Some(eni_id) = targets[0] {
             let eni = scope.network_interfaces.get(eni_id).ok_or_else(|| {
                 Ec2Error::new(
                     "InvalidNetworkInterfaceID.NotFound",
@@ -2302,6 +2334,12 @@ impl Ec2Handler {
             }
             RouteTarget::NetworkInterface(eni_id.into())
         } else if let Some(gateway_id) = targets[1] {
+            if is_local && matches!(write, RouteWrite::Replace) {
+                return Err(Ec2Error::new(
+                    "InvalidParameterValue",
+                    "An internet gateway cannot be the target of the VPC's local route",
+                ));
+            }
             let gateway = scope.internet_gateways.get(gateway_id).ok_or_else(|| {
                 Ec2Error::new(
                     "InvalidInternetGatewayID.NotFound",
@@ -2340,9 +2378,6 @@ impl Ec2Handler {
                 "InvalidParameterValue",
                 format!("There is no route defined for '{destination}' in the route table. Use CreateRoute instead."),
             )),
-            (RouteWrite::Replace, Some(RouteTarget::Local)) => {
-                return Err(Ec2Error::unsupported("replacing the local route"));
-            }
             (RouteWrite::Create, None) | (RouteWrite::Replace, Some(_)) => {}
         }
         let mut table = table.clone();
@@ -2386,7 +2421,10 @@ impl Ec2Handler {
                     "The route does not exist",
                 ))
             }
-            Some(RouteTarget::Local) => {
+            Some(target)
+                if matches!(target, RouteTarget::Local)
+                    || scope.local_route_cidr(&table) == Some(destination) =>
+            {
                 return Err(Ec2Error::new(
                     "InvalidParameterValue",
                     "The local route cannot be deleted",
@@ -2549,14 +2587,19 @@ fn route_table_association_not_found(id: &str) -> Ec2Error {
     )
 }
 
-fn route_table_xml(table: &RouteTable) -> String {
+fn route_table_xml(table: &RouteTable, local_cidr: Option<Ipv4Net>) -> String {
     let routes = table.routes.iter().map(|(cidr, target)| {
-        let (tag, id, origin, state) = match target {
-            RouteTarget::Local => ("gatewayId", "local", "CreateRouteTable", "active"),
-            RouteTarget::NetworkInterface(id) => ("networkInterfaceId", id.as_str(), "CreateRoute", "active"),
-            RouteTarget::InternetGateway(id) => ("gatewayId", id.as_str(), "CreateRoute", "active"),
-            RouteTarget::NatGateway(id) => ("natGatewayId", id.as_str(), "CreateRoute", "active"),
-            RouteTarget::BlackholeNatGateway(id) => ("natGatewayId", id.as_str(), "CreateRoute", "blackhole"),
+        let (tag, id, state) = match target {
+            RouteTarget::Local => ("gatewayId", "local", "active"),
+            RouteTarget::NetworkInterface(id) => ("networkInterfaceId", id.as_str(), "active"),
+            RouteTarget::InternetGateway(id) => ("gatewayId", id.as_str(), "active"),
+            RouteTarget::NatGateway(id) => ("natGatewayId", id.as_str(), "active"),
+            RouteTarget::BlackholeNatGateway(id) => ("natGatewayId", id.as_str(), "blackhole"),
+        };
+        let origin = if matches!(target, RouteTarget::Local) || Some(*cidr) == local_cidr {
+            "CreateRouteTable"
+        } else {
+            "CreateRoute"
         };
         format!("<item><destinationCidrBlock>{cidr}</destinationCidrBlock><{tag}>{}</{tag}><state>{state}</state><origin>{origin}</origin></item>", escape(id))
     }).collect::<String>();
@@ -6771,7 +6814,7 @@ mod tests {
             &h,
             "111",
             "us-east-1",
-            "Action=CreateVpc&CidrBlock=10.50.0.0%2F16",
+            "Action=CreateVpc&CidrBlock=198.18.0.0%2F16",
         )
         .await;
         let vpc = id(&body, "vpcId");
@@ -6779,7 +6822,7 @@ mod tests {
             &h,
             "111",
             "us-east-1",
-            &format!("Action=CreateSubnet&VpcId={vpc}&CidrBlock=10.50.1.0%2F24"),
+            &format!("Action=CreateSubnet&VpcId={vpc}&CidrBlock=198.18.1.0%2F24"),
         )
         .await;
         let public_subnet = id(&body, "subnetId");
@@ -6787,7 +6830,7 @@ mod tests {
             &h,
             "111",
             "us-east-1",
-            &format!("Action=CreateSubnet&VpcId={vpc}&CidrBlock=10.50.2.0%2F24"),
+            &format!("Action=CreateSubnet&VpcId={vpc}&CidrBlock=198.18.2.0%2F24"),
         )
         .await;
         let private_subnet = id(&body, "subnetId");
@@ -6847,6 +6890,15 @@ mod tests {
         assert!(!h.public_tcp_access("111", "us-east-1", &eni, destination, 443));
         assert_eq!(call(&h, "111", "us-east-1", &format!("Action=CreateRoute&RouteTableId={public_table}&DestinationCidrBlock=0.0.0.0%2F0&GatewayId={igw}")).await.0, 200);
         assert!(h.public_tcp_access("111", "us-east-1", &eni, destination, 443));
+        let local_route =
+            format!("RouteTableId={private_table}&DestinationCidrBlock=198.18.0.0%2F16");
+        let redirect = format!("Action=ReplaceRoute&{local_route}&NatGatewayId={nat}");
+        assert_eq!(call(&h, "111", "us-east-1", &redirect).await.0, 200);
+        let internal_address = "198.18.2.10".parse().unwrap();
+        assert!(!h.public_tcp_access("111", "us-east-1", &eni, internal_address, 443));
+        assert!(h.public_tcp_access("111", "us-east-1", &eni, destination, 443));
+        let restore = format!("Action=ReplaceRoute&{local_route}&LocalTarget=true");
+        assert_eq!(call(&h, "111", "us-east-1", &restore).await.0, 200);
         assert!(!h.public_tcp_access("111", "us-east-1", &eni, "127.0.0.1".parse().unwrap(), 443));
         assert_eq!(
             call(

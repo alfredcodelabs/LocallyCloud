@@ -794,6 +794,13 @@ impl Ec2Handler {
         if subnet.vpc_id != eni.vpc_id {
             return false;
         }
+        if scope
+            .vpcs
+            .get(&eni.vpc_id)
+            .is_some_and(|vpc| vpc.cidr.contains(&destination))
+        {
+            return false;
+        }
         let egress_allowed = eni.group_ids.iter().any(|id| {
             scope.security_groups.get(id).is_some_and(|group| {
                 group.vpc_id == eni.vpc_id

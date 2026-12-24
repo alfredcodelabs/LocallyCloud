@@ -497,6 +497,87 @@ async fn replacing_route_preserves_target_on_failed_commit_and_restores_new_targ
 }
 
 #[tokio::test]
+async fn local_route_target_can_be_replaced_and_restored_without_changing_origin() {
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let (vpc, subnets, _) = base(&handler).await;
+    let table = id(
+        &ok(&handler, &format!("Action=CreateRouteTable&VpcId={vpc}")).await,
+        "routeTableId",
+    );
+    ok(
+        &handler,
+        &format!(
+            "Action=AssociateRouteTable&RouteTableId={table}&SubnetId={}",
+            subnets[0]
+        ),
+    )
+    .await;
+    let xml = ok(
+        &handler,
+        &format!("Action=CreateNetworkInterface&SubnetId={}", subnets[1]),
+    )
+    .await;
+    let target = id(&xml, "networkInterfaceId");
+    let route = format!("RouteTableId={table}&DestinationCidrBlock=10.80.0.0%2F16");
+    let redirect = format!("Action=ReplaceRoute&{route}&NetworkInterfaceId={target}");
+    let restore = format!("Action=ReplaceRoute&{route}&LocalTarget=true");
+    let describe = format!("Action=DescribeRouteTables&RouteTableId.1={table}");
+    assert_eq!(
+        call(
+            &handler,
+            "111",
+            "us-east-1",
+            &format!("{redirect}&LocalTarget=true")
+        )
+        .await
+        .0,
+        400
+    );
+    ok(&handler, &redirect).await;
+    let restored = db.handler(7).unwrap();
+    let xml = ok(&restored, &describe).await;
+    assert!(xml.contains(&format!(
+        "<networkInterfaceId>{target}</networkInterfaceId><state>active</state><origin>CreateRouteTable</origin>"
+    )));
+    let local_filter = format!("{describe}&Filter.1.Name=route.gateway-id&Filter.1.Value.1=local");
+    assert!(ok(&restored, &local_filter)
+        .await
+        .contains("<routeTableSet></routeTableSet>"));
+    assert_eq!(
+        call(
+            &restored,
+            "111",
+            "us-east-1",
+            &format!("Action=DeleteRoute&{route}")
+        )
+        .await
+        .0,
+        400
+    );
+    {
+        let state = restored.scopes.lock().unwrap();
+        let scope = state.get(&("111".into(), "us-east-1".into())).unwrap();
+        let destination = "10.80.2.10".parse().unwrap();
+        assert!(matches!(
+            scope.route_target(&vpc, &subnets[0], destination),
+            Some(RouteTarget::NetworkInterface(id)) if id == &target
+        ));
+        assert!(matches!(
+            scope.route_target(&vpc, &subnets[1], destination),
+            Some(RouteTarget::Local)
+        ));
+    }
+    ok(&restored, &restore).await;
+    let restored = db.handler(7).unwrap();
+    let xml = ok(&restored, &local_filter).await;
+    assert!(xml.contains(
+        "<gatewayId>local</gatewayId><state>active</state><origin>CreateRouteTable</origin>"
+    ));
+    assert!(!xml.contains("<networkInterfaceId>"));
+}
+
+#[tokio::test]
 async fn persistence_failure_keeps_topology_and_multi_entity_operations_unchanged() {
     let db = TestDb::new();
     let handler = db.handler(7).unwrap();
