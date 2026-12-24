@@ -399,6 +399,50 @@ struct ScopeState {
 }
 
 impl ScopeState {
+    fn route_table_for_subnet(&self, vpc_id: &str, subnet_id: &str) -> Option<&RouteTable> {
+        self.route_tables
+            .values()
+            .filter(|table| table.vpc_id == vpc_id)
+            .find(|table| {
+                table
+                    .associations
+                    .values()
+                    .any(|id| id.as_deref() == Some(subnet_id))
+            })
+            .or_else(|| {
+                self.route_tables
+                    .values()
+                    .find(|table| table.vpc_id == vpc_id && table.main)
+            })
+    }
+
+    fn route_target(
+        &self,
+        vpc_id: &str,
+        subnet_id: &str,
+        destination: Ipv4Addr,
+    ) -> Option<&RouteTarget> {
+        self.route_table_for_subnet(vpc_id, subnet_id)?
+            .routes
+            .iter()
+            .filter(|(cidr, _)| cidr.contains(&destination))
+            .max_by_key(|(cidr, _)| cidr.prefix_len())
+            .map(|(_, target)| target)
+    }
+
+    fn direct_route(&self, vpc_id: &str, subnet_id: &str, target: &NetworkInterface) -> bool {
+        match self.route_target(vpc_id, subnet_id, target.private_ip) {
+            Some(RouteTarget::Local) => true,
+            Some(RouteTarget::NetworkInterface(id)) => id == &target.id,
+            Some(
+                RouteTarget::InternetGateway(_)
+                | RouteTarget::NatGateway(_)
+                | RouteTarget::BlackholeNatGateway(_),
+            )
+            | None => false,
+        }
+    }
+
     fn occupied_private_ips<'a>(
         &'a self,
         subnet_id: &'a str,
@@ -674,45 +718,14 @@ impl Ec2Handler {
         else {
             return false;
         };
-        !source_subnet_ids.is_empty()
-            && source_subnet_ids.iter().any(|subnet_id| {
-                let Some(subnet) = scope.subnets.get(subnet_id) else {
-                    return false;
-                };
-                if subnet.vpc_id != target.vpc_id {
-                    return false;
-                }
-                if subnet.cidr.contains(&target_ip) {
-                    return true;
-                }
-                let table = scope
-                    .route_tables
-                    .values()
-                    .find(|table| {
-                        table.vpc_id == subnet.vpc_id
-                            && table
-                                .associations
-                                .values()
-                                .any(|id| id.as_deref() == Some(subnet_id))
-                    })
-                    .or_else(|| {
-                        scope
-                            .route_tables
-                            .values()
-                            .find(|table| table.vpc_id == subnet.vpc_id && table.main)
-                    });
-                let Some(table) = table else {
-                    return false;
-                };
-                table
-                    .routes
-                    .iter()
-                    .filter(|(cidr, _)| cidr.contains(&target_ip))
-                    .max_by_key(|(cidr, _)| cidr.prefix_len())
-                    .is_some_and(|(_, next_hop)| {
-                        matches!(next_hop, RouteTarget::Local) || matches!(next_hop, RouteTarget::NetworkInterface(eni_id) if eni_id == &target.id)
-                    })
-            })
+        source_subnet_ids.iter().any(|subnet_id| {
+            let Some(subnet) = scope.subnets.get(subnet_id) else {
+                return false;
+            };
+            subnet.vpc_id == target.vpc_id
+                && (subnet.cidr.contains(&target_ip)
+                    || scope.direct_route(&subnet.vpc_id, subnet_id, target))
+        })
     }
 
     #[cfg(test)]
@@ -5404,6 +5417,35 @@ mod tests {
             assert_eq!(status, expected, "{body}");
         }
         assert_eq!(access(), Some(endpoint));
+        let can_reach = |source: &[String]| {
+            h.alb_can_reach_target("111", "us-east-1", &vpc, source, target.private_ip)
+        };
+        assert!(can_reach(&subnets[1..]));
+        let (_, body) = call(
+            &h,
+            "111",
+            "us-east-1",
+            &format!("Action=CreateRouteTable&VpcId={vpc}"),
+        )
+        .await;
+        let table = id(&body, "routeTableId");
+        let appliance = &lease.source_networks[1].eni_id;
+        let route = format!(
+            "Action=CreateRoute&RouteTableId={table}&DestinationCidrBlock={}%2F32&NetworkInterfaceId={appliance}",
+            target.private_ip
+        );
+        assert_eq!(call(&h, "111", "us-east-1", &route).await.0, 200);
+        let associate = format!(
+            "Action=AssociateRouteTable&RouteTableId={table}&SubnetId={}",
+            subnets[1]
+        );
+        let (_, body) = call(&h, "111", "us-east-1", &associate).await;
+        let association = id(&body, "associationId");
+        assert!(!can_reach(&subnets[1..]));
+        assert!(can_reach(&subnets[..1]));
+        let disassociate = format!("Action=DisassociateRouteTable&AssociationId={association}");
+        assert_eq!(call(&h, "111", "us-east-1", &disassociate).await.0, 200);
+        assert!(can_reach(&subnets[1..]));
         assert!(h
             .alb_connection_target(
                 "111",

@@ -65,39 +65,6 @@ impl ScopeState {
             })
     }
 
-    pub(super) fn direct_route(
-        &self,
-        source: &NetworkInterface,
-        target: &NetworkInterface,
-    ) -> bool {
-        let table = self
-            .route_tables
-            .values()
-            .find(|table| {
-                table.vpc_id == source.vpc_id
-                    && table
-                        .associations
-                        .values()
-                        .any(|id| id.as_deref() == Some(&source.subnet_id))
-            })
-            .or_else(|| {
-                self.route_tables
-                    .values()
-                    .find(|table| table.vpc_id == source.vpc_id && table.main)
-            });
-        table
-            .and_then(|table| {
-                table
-                    .routes
-                    .iter()
-                    .filter(|(cidr, _)| cidr.contains(&target.private_ip))
-                    .max_by_key(|(cidr, _)| cidr.prefix_len())
-            })
-            .is_some_and(|(_, next_hop)| {
-                matches!(next_hop, RouteTarget::Local) || matches!(next_hop, RouteTarget::NetworkInterface(eni_id) if eni_id == &target.id)
-            })
-    }
-
     fn private_tcp_access(
         &self,
         source_eni_id: &str,
@@ -109,7 +76,7 @@ impl ScopeState {
             .network_interfaces
             .values()
             .find(|eni| eni.vpc_id == source.vpc_id && eni.private_ip == target_ip)?;
-        if !self.direct_route(source, target)
+        if !self.direct_route(&source.vpc_id, &source.subnet_id, target)
             || !self.groups_allow_tcp(&source.group_ids, target, port, true, &source.vpc_id)
             || !self.groups_allow_tcp(&target.group_ids, source, port, false, &target.vpc_id)
         {

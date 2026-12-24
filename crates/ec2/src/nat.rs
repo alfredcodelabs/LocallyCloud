@@ -11,34 +11,6 @@ impl NatGateway {
     }
 }
 
-fn route_table_for_subnet<'a>(scope: &'a ScopeState, subnet: &Subnet) -> Option<&'a RouteTable> {
-    scope
-        .route_tables
-        .values()
-        .find(|table| {
-            table.vpc_id == subnet.vpc_id
-                && table
-                    .associations
-                    .values()
-                    .any(|id| id.as_deref() == Some(&subnet.id))
-        })
-        .or_else(|| {
-            scope
-                .route_tables
-                .values()
-                .find(|table| table.vpc_id == subnet.vpc_id && table.main)
-        })
-}
-
-fn active_route(table: &RouteTable, destination: Ipv4Addr) -> Option<&RouteTarget> {
-    table
-        .routes
-        .iter()
-        .filter(|(cidr, _)| cidr.contains(&destination))
-        .max_by_key(|(cidr, _)| cidr.prefix_len())
-        .map(|(_, target)| target)
-}
-
 fn internet_gateway_xml(gateway: &InternetGateway) -> String {
     let attachment = gateway
         .vpc_id
@@ -837,8 +809,8 @@ impl Ec2Handler {
         if !egress_allowed {
             return false;
         }
-        let Some(RouteTarget::NatGateway(nat_id)) = route_table_for_subnet(scope, subnet)
-            .and_then(|table| active_route(table, destination))
+        let Some(RouteTarget::NatGateway(nat_id)) =
+            scope.route_target(&subnet.vpc_id, &subnet.id, destination)
         else {
             return false;
         };
@@ -866,7 +838,13 @@ impl Ec2Handler {
         }) {
             return false;
         }
-        nat.subnet_id.as_ref().and_then(|id| scope.subnets.get(id)).and_then(|subnet| route_table_for_subnet(scope, subnet)).and_then(|table| active_route(table, destination)).is_some_and(|target| matches!(target, RouteTarget::InternetGateway(id) if igw.is_some_and(|g| g.id == *id)))
+        nat.subnet_id
+            .as_ref()
+            .and_then(|id| scope.subnets.get(id))
+            .and_then(|subnet| scope.route_target(&subnet.vpc_id, &subnet.id, destination))
+            .is_some_and(|target| {
+                matches!(target, RouteTarget::InternetGateway(id) if igw.is_some_and(|gateway| &gateway.id == id))
+            })
     }
 
     pub fn public_nat_route(&self, account: &str, region: &str, eni_id: &str) -> bool {
@@ -884,8 +862,9 @@ impl Ec2Handler {
             return false;
         }
         let default = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("valid default route");
-        let Some(RouteTarget::NatGateway(id)) =
-            route_table_for_subnet(scope, subnet).and_then(|table| table.routes.get(&default))
+        let Some(RouteTarget::NatGateway(id)) = scope
+            .route_table_for_subnet(&subnet.vpc_id, &subnet.id)
+            .and_then(|table| table.routes.get(&default))
         else {
             return false;
         };
@@ -916,7 +895,7 @@ impl Ec2Handler {
         nat.subnet_id
             .as_ref()
             .and_then(|id| scope.subnets.get(id))
-            .and_then(|subnet| route_table_for_subnet(scope, subnet))
+            .and_then(|subnet| scope.route_table_for_subnet(&subnet.vpc_id, &subnet.id))
             .and_then(|table| table.routes.get(&default))
             .is_some_and(
                 |target| matches!(target, RouteTarget::InternetGateway(id) if id == &igw.id),

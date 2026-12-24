@@ -42,7 +42,7 @@ fn interface_https_reachable(
     source: &NetworkInterface,
     target: &NetworkInterface,
 ) -> bool {
-    scope.direct_route(source, target)
+    scope.direct_route(&source.vpc_id, &source.subnet_id, target)
         && scope.groups_allow_tcp(
             &source.group_ids,
             target,
