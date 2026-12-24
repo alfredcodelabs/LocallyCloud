@@ -239,6 +239,9 @@ impl std::fmt::Display for InstanceStartError {
     }
 }
 
+/// Reversible preparation owns any resources until EC2 commits the instance record.
+pub type PreparedMetadataUpdate = Box<dyn FnOnce() + Send>;
+
 #[async_trait]
 pub trait InstanceRuntime: Send + Sync {
     async fn start_instance(
@@ -251,6 +254,13 @@ pub trait InstanceRuntime: Send + Sync {
         instance_id: &str,
         guest_port: u16,
     ) -> Result<TcpStream, String>;
+    async fn prepare_metadata_update(
+        &self,
+        _instance_id: &str,
+        _options: InstanceMetadataOptions,
+    ) -> Result<PreparedMetadataUpdate, InstanceStartError> {
+        Err(InstanceStartError::MetadataUnavailable)
+    }
     async fn stop_instance(&self, instance_id: &str) -> Result<(), String>;
     async fn instance_running(&self, instance_id: &str) -> bool;
 }
@@ -3600,6 +3610,10 @@ impl NativeHandler for Ec2Handler {
         let result = match action {
             "RunInstances" => self.run_instances(&request, &input, profile).await,
             "StartInstances" => self.start_instances(&request, &input).await,
+            "ModifyInstanceMetadataOptions" => {
+                self.modify_instance_metadata_options(&request, &input)
+                    .await
+            }
             "DescribeInstances" => self.describe_instances(&request, &input).await,
             "DescribeInstanceAttribute" => self.describe_instance_attribute(&request, &input),
             "DescribeInstanceTypes" => instance_describe::describe_types(&request, &input),
@@ -3664,6 +3678,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "DescribeInstances",
         "DescribeInstanceAttribute",
         "ModifyInstanceAttribute",
+        "ModifyInstanceMetadataOptions",
         "DescribeInstanceTypes",
         "DescribeTags",
         "DescribeImages",
@@ -3955,6 +3970,7 @@ fn ecs_task_discovery_reuses_native_query_parsing_without_ambiguous_actions() {
 
 #[derive(Clone, Default)]
 struct Input {
+    metadata_update: Option<instance_metadata::MetadataUpdate>,
     metadata_options: InstanceMetadataOptions,
     planned_ids: BTreeMap<String, String>,
     fields: BTreeMap<String, Vec<String>>,
@@ -3991,7 +4007,7 @@ impl Input {
         Ok(Self {
             fields,
             planned_ids: BTreeMap::new(),
-            metadata_options: InstanceMetadataOptions::default(),
+            ..Default::default()
         })
     }
     fn one(&self, name: &str) -> Result<Option<&str>, Ec2Error> {
@@ -6285,6 +6301,7 @@ mod tests {
         pub(super) fail_start: std::sync::atomic::AtomicBool,
         pub(super) starts: std::sync::atomic::AtomicUsize,
         pub(super) started_capacities: Mutex<Vec<InstanceCapacity>>,
+        pub(super) applied_metadata: Arc<Mutex<Option<InstanceMetadataOptions>>>,
         pub(super) profile: Mutex<Option<Ec2InstanceProfile>>,
         pub(super) fail_stop: std::sync::atomic::AtomicBool,
         pub(super) persistence_failure: Mutex<Option<Arc<StateDb>>>,
@@ -6316,6 +6333,14 @@ mod tests {
             TcpStream::connect(self.addr)
                 .await
                 .map_err(|e| e.to_string())
+        }
+        async fn prepare_metadata_update(
+            &self,
+            _: &str,
+            options: InstanceMetadataOptions,
+        ) -> Result<PreparedMetadataUpdate, InstanceStartError> {
+            let observed = self.applied_metadata.clone();
+            Ok(Box::new(move || *observed.lock().unwrap() = Some(options)))
         }
         async fn stop_instance(&self, _: &str) -> Result<(), String> {
             if self.fail_stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6349,6 +6374,7 @@ mod tests {
         Arc::new(MockInstanceRuntime {
             addr,
             profile: Mutex::new(None),
+            applied_metadata: Arc::new(Mutex::new(None)),
             running: std::sync::atomic::AtomicBool::new(false),
             fail_start: std::sync::atomic::AtomicBool::new(fail_start),
             starts: std::sync::atomic::AtomicUsize::new(0),

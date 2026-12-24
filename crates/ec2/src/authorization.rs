@@ -46,6 +46,9 @@ impl Ec2Handler {
             input.metadata_options = InstanceMetadataOptions::parse_launch(input)?;
             input.planned_ids.insert("eni".into(), resource_id("eni"));
         }
+        if action == "ModifyInstanceMetadataOptions" {
+            input.metadata_update = Some(instance_metadata::MetadataUpdate::parse_modify(input)?);
+        }
         let selector = if action == "RunInstances" {
             input.instance_profile_selector()?
         } else {
@@ -164,6 +167,7 @@ impl Ec2Handler {
             _ => None,
         };
         let instance_target = match action {
+            "ModifyInstanceMetadataOptions" => Some(input.required("InstanceId")?),
             "AssociateAddress" => match elastic_ips::target(input)? {
                 elastic_ips::Target::Instance(id) => Some(id),
                 elastic_ips::Target::Interface(_) => None,
@@ -393,6 +397,9 @@ impl Ec2Handler {
                         }
                     }
                 }
+                "ModifyInstanceMetadataOptions" => {
+                    resources.push(arn("instance", input.required("InstanceId")?));
+                }
                 "RunInstances" => {
                     resources.push(arn("instance", &input.resource_id("i")));
                     resources.push(arn("network-interface", &input.resource_id("eni")));
@@ -495,6 +502,20 @@ impl Ec2Handler {
                                     "ec2:MetadataHttpEndpoint".into(),
                                     vec![input.metadata_options.http_endpoint.as_str().into()],
                                 );
+                            }
+                            if let Some(update) = input.metadata_update {
+                                if let Some(tokens) = update.tokens {
+                                    resource_context.insert(
+                                        "ec2:MetadataHttpTokens".into(),
+                                        vec![tokens.as_str().into()],
+                                    );
+                                }
+                                if let Some(endpoint) = update.endpoint {
+                                    resource_context.insert(
+                                        "ec2:MetadataHttpEndpoint".into(),
+                                        vec![endpoint.as_str().into()],
+                                    );
+                                }
                             }
                             let profile_arn = if action == "RunInstances" {
                                 profile.as_ref().map(|profile| &profile.arn)
@@ -1006,6 +1027,28 @@ mod tests {
         assert_eq!(context.role_arn, profile.role_arn);
         assert_eq!(context.service_principal, "ec2.amazonaws.com");
         assert_eq!(*runtime.profile.lock().unwrap(), Some(profile.clone()));
+
+        let metadata = format!(
+            "Action=ModifyInstanceMetadataOptions&InstanceId={instance}&HttpTokens=optional"
+        );
+        assert_eq!(response(&handler, request(&metadata)).await.0, 403);
+        assert!(runtime.applied_metadata.lock().unwrap().is_none());
+        let arn = format!("arn:aws:ec2:us-east-1:111:instance/{instance}");
+        policy
+            .allowed
+            .lock()
+            .unwrap()
+            .push(("ec2:ModifyInstanceMetadataOptions".into(), arn.clone()));
+        assert_eq!(response(&handler, request(&metadata)).await.0, 200);
+        {
+            let calls = policy.calls.lock().unwrap();
+            let modification = calls.last().unwrap();
+            assert_eq!(modification.resource, arn);
+            assert_eq!(modification.context["ec2:MetadataHttpTokens"], ["optional"]);
+            assert!(!modification
+                .context
+                .contains_key("ec2:MetadataHttpEndpoint"));
+        }
         handler.shutdown().await;
 
         let mut restored = database.handler(7).unwrap();

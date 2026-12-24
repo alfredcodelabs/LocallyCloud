@@ -32,7 +32,7 @@ use locallycloud_core::{
 };
 use locallycloud_ec2::{
     InstanceLaunchIdentity, InstanceMetadataOptions, InstanceSpec, MetadataHttpEndpoint,
-    MetadataHttpTokens,
+    MetadataHttpTokens, PreparedMetadataUpdate,
 };
 use sha2::Sha256;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -134,19 +134,52 @@ impl ProfileMetadata {
     }
 }
 
-struct Metadata {
+struct MetadataAccess {
     options: InstanceMetadataOptions,
+    sessions: HashMap<Uuid, Instant>,
+}
+
+impl MetadataAccess {
+    fn new(options: InstanceMetadataOptions) -> Self {
+        Self {
+            options,
+            sessions: HashMap::new(),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.options.http_endpoint == MetadataHttpEndpoint::Enabled
+    }
+
+    fn apply(&mut self, options: InstanceMetadataOptions) {
+        if self.options.http_endpoint != options.http_endpoint {
+            self.sessions.clear();
+        }
+        self.options = options;
+    }
+}
+
+struct Metadata {
+    access: Mutex<MetadataAccess>,
     document: String,
     user_data: Option<Bytes>,
-    sessions: Mutex<HashMap<Uuid, Instant>>,
     profile: Option<Arc<ProfileMetadata>>,
 }
 
+#[derive(Clone, Copy)]
+enum TokenRequirement {
+    Configured,
+    Required,
+}
+
 impl Metadata {
+    fn access(&self) -> std::sync::MutexGuard<'_, MetadataAccess> {
+        self.access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn router(self: Arc<Self>) -> Router {
-        if self.options.http_endpoint == MetadataHttpEndpoint::Disabled {
-            return Router::new();
-        }
         Router::new()
             .route("/latest/api/token", put(issue_token))
             .route(USER_DATA_PATH, get(user_data))
@@ -192,10 +225,11 @@ async fn issue_token(
         .and_then(|header| header.parse::<u64>().ok())
         .filter(|ttl| (1..=MAX_TOKEN_TTL_SECS).contains(ttl))
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let mut sessions = metadata
-        .sessions
-        .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut access = metadata.access();
+    if !access.enabled() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let sessions = &mut access.sessions;
     let now = Instant::now();
     sessions.retain(|_, expires| *expires > now);
     if sessions.len() >= MAX_ACTIVE_SESSIONS {
@@ -208,13 +242,21 @@ async fn issue_token(
 
 fn validate_token(
     metadata: &Metadata,
-    tokens: MetadataHttpTokens,
+    requirement: TokenRequirement,
     version: Version,
     headers: &HeaderMap,
 ) -> Result<(), StatusCode> {
     if !matches!(version, Version::HTTP_10 | Version::HTTP_11) {
         return Err(StatusCode::HTTP_VERSION_NOT_SUPPORTED);
     }
+    let access = metadata.access();
+    if !access.enabled() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let tokens = match requirement {
+        TokenRequirement::Configured => access.options.http_tokens,
+        TokenRequirement::Required => MetadataHttpTokens::Required,
+    };
     let mut supplied_tokens = headers.get_all(TOKEN_HEADER).iter();
     let supplied = match (supplied_tokens.next(), tokens) {
         (None, MetadataHttpTokens::Optional) => return Ok(()),
@@ -222,11 +264,8 @@ fn validate_token(
         _ => return Err(StatusCode::UNAUTHORIZED),
     };
     let token = Uuid::try_parse_ascii(supplied.as_bytes()).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let sessions = metadata
+    if access
         .sessions
-        .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if sessions
         .get(&token)
         .is_none_or(|expires| *expires <= Instant::now())
     {
@@ -240,7 +279,7 @@ async fn document(
     version: Version,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    validate_token(&metadata, metadata.options.http_tokens, version, &headers)?;
+    validate_token(&metadata, TokenRequirement::Configured, version, &headers)?;
     Ok(metadata.document.clone().into_response())
 }
 
@@ -253,20 +292,20 @@ async fn user_data(
     if method != Method::GET {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    validate_token(&metadata, metadata.options.http_tokens, version, &headers)?;
+    validate_token(&metadata, TokenRequirement::Configured, version, &headers)?;
     let data = metadata.user_data.clone().ok_or(StatusCode::NOT_FOUND)?;
     Ok(private_metadata_response(data))
 }
 
 fn profile_from_request<'a>(
     metadata: &'a Metadata,
-    tokens: MetadataHttpTokens,
+    requirement: TokenRequirement,
     version: Version,
     headers: &HeaderMap,
     method: Method,
     uri: &Uri,
 ) -> Result<&'a Arc<ProfileMetadata>, StatusCode> {
-    validate_token(metadata, tokens, version, headers)?;
+    validate_token(metadata, requirement, version, headers)?;
     if method != Method::GET || uri.query().is_some() {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -290,7 +329,7 @@ async fn signature(
 ) -> Result<Response, StatusCode> {
     let profile = profile_from_request(
         &metadata,
-        metadata.options.http_tokens,
+        TokenRequirement::Configured,
         version,
         &headers,
         method,
@@ -315,7 +354,7 @@ async fn registration_endpoint(
 ) -> Result<Response, StatusCode> {
     let profile = profile_from_request(
         &metadata,
-        MetadataHttpTokens::Required,
+        TokenRequirement::Required,
         version,
         &headers,
         method,
@@ -449,7 +488,7 @@ async fn profile_info(
 ) -> Result<Response, StatusCode> {
     let profile = profile_from_request(
         &metadata,
-        metadata.options.http_tokens,
+        TokenRequirement::Configured,
         version,
         &headers,
         method,
@@ -476,7 +515,7 @@ async fn role_name(
 ) -> Result<Response, StatusCode> {
     let profile = profile_from_request(
         &metadata,
-        metadata.options.http_tokens,
+        TokenRequirement::Configured,
         version,
         &headers,
         method,
@@ -496,7 +535,7 @@ async fn role_credentials(
 ) -> Result<Response, StatusCode> {
     let profile = profile_from_request(
         &metadata,
-        metadata.options.http_tokens,
+        TokenRequirement::Configured,
         version,
         &headers,
         method,
@@ -575,8 +614,7 @@ fn role_error(error: AuthorizationError) -> Result<Response, StatusCode> {
 
 pub(super) struct MetadataSetup {
     metadata: Arc<Metadata>,
-    closed: Arc<AtomicBool>,
-    server: Mutex<Option<JoinHandle<()>>>,
+    server: Mutex<Option<MetadataServer>>,
 }
 
 impl MetadataSetup {
@@ -606,32 +644,27 @@ impl MetadataSetup {
             "version": "2017-09-30"
         })
         .to_string();
-        let profile = identity
-            .profile
-            .filter(|_| spec.metadata_options.http_endpoint == MetadataHttpEndpoint::Enabled)
-            .map(|binding| {
-                Arc::new(ProfileMetadata {
-                    binding: binding.clone(),
-                    account: identity.account_id.to_owned(),
-                    region: identity.region.to_owned(),
-                    instance_id: spec.instance_id.clone(),
-                    boot_id: Uuid::new_v4().to_string(),
-                    document_key: Zeroizing::new(*Uuid::new_v4().as_bytes()),
-                    attached_at: pending_time,
-                    registry,
-                    credentials: tokio::sync::Mutex::new(None),
-                    registration_tls,
-                })
-            });
+        let profile = identity.profile.map(|binding| {
+            Arc::new(ProfileMetadata {
+                binding: binding.clone(),
+                account: identity.account_id.to_owned(),
+                region: identity.region.to_owned(),
+                instance_id: spec.instance_id.clone(),
+                boot_id: Uuid::new_v4().to_string(),
+                document_key: Zeroizing::new(*Uuid::new_v4().as_bytes()),
+                attached_at: pending_time,
+                registry,
+                credentials: tokio::sync::Mutex::new(None),
+                registration_tls,
+            })
+        });
         Ok(Self {
             metadata: Arc::new(Metadata {
-                options: spec.metadata_options,
+                access: Mutex::new(MetadataAccess::new(spec.metadata_options)),
                 document,
                 user_data: spec.user_data.clone().map(Bytes::from),
-                sessions: Mutex::new(HashMap::new()),
                 profile,
             }),
-            closed: Arc::new(AtomicBool::new(false)),
             server: Mutex::new(None),
         })
     }
@@ -644,6 +677,9 @@ impl MetadataSetup {
     }
 
     pub(super) fn boot_id(&self, account: &str, region: &str) -> Option<&str> {
+        if !self.metadata.access().enabled() {
+            return None;
+        }
         self.metadata.profile.as_ref().and_then(|profile| {
             (profile.account == account && profile.region == region)
                 .then_some(profile.boot_id.as_str())
@@ -697,68 +733,127 @@ impl MetadataSetup {
     }
 }
 
-#[async_trait::async_trait]
-impl IsolatedGuestSetup for MetadataSetup {
-    async fn prepare(&self, runtime: Arc<YoukiRuntime>, task_id: &str) -> Result<(), RuntimeError> {
-        if self.metadata.options.http_endpoint == MetadataHttpEndpoint::Disabled {
-            return Ok(());
-        }
+struct MetadataListeners {
+    http: tokio::net::TcpListener,
+    registration: Option<tokio::net::TcpListener>,
+}
+
+struct MetadataServer {
+    closed: Arc<AtomicBool>,
+    worker: JoinHandle<()>,
+}
+
+impl MetadataServer {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.worker.abort();
+    }
+}
+
+impl MetadataSetup {
+    fn server(&self) -> std::sync::MutexGuard<'_, Option<MetadataServer>> {
+        self.server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn bind_listeners(
+        &self,
+        runtime: &YoukiRuntime,
+        task_id: &str,
+    ) -> Result<MetadataListeners, RuntimeError> {
         // The compute adapter verifies the owned OCI namespace before binding.
-        let listener = runtime
+        let http = runtime
             .bind_isolated_private_tcp(task_id, METADATA_IP, METADATA_PORT)
             .await?;
-        let router = self.metadata.clone().router();
-        let listener =
-            LimitedListener::new(listener, MAX_METADATA_CONNECTIONS, self.closed.clone());
-        let registration = if let Some((profile, tls)) =
-            self.metadata.profile.as_ref().and_then(|profile| {
-                profile
-                    .registration_tls
-                    .as_ref()
-                    .map(|tls| (profile.clone(), tls.clone()))
-            }) {
-            let listener = runtime
-                .bind_isolated_private_tcp(task_id, METADATA_IP, ECS_REGISTRATION_PORT)
-                .await?;
-            let listener = DomainListener::new(listener, Some(tls)).with_plain_http(false);
-            let listener =
-                LimitedListener::new(listener, MAX_METADATA_CONNECTIONS, self.closed.clone());
-            let router = Router::new()
-                .route("/", post(register_instance))
-                .with_state(profile);
-            Some((listener, router))
+        let registration = if self.metadata.profile.is_some() {
+            Some(
+                runtime
+                    .bind_isolated_private_tcp(task_id, METADATA_IP, ECS_REGISTRATION_PORT)
+                    .await?,
+            )
         } else {
             None
         };
-        let mut server = self
-            .server
-            .lock()
-            .map_err(|_| RuntimeError::ExecutionFailed {
-                reason: "EC2 metadata ownership state is unavailable".into(),
-            })?;
-        *server = Some(tokio::spawn(async move {
-            let metadata = axum::serve(listener, router);
+        Ok(MetadataListeners { http, registration })
+    }
+
+    fn serve(&self, addresses: MetadataListeners) {
+        let closed = Arc::new(AtomicBool::new(false));
+        let http = LimitedListener::new(addresses.http, MAX_METADATA_CONNECTIONS, closed.clone());
+        let metadata = self.metadata.clone().router();
+        let registration = addresses.registration.and_then(|listener| {
+            let profile = self.metadata.profile.as_ref()?;
+            let tls = profile.registration_tls.clone()?;
+            let listener = DomainListener::new(listener, Some(tls)).with_plain_http(false);
+            let listener = LimitedListener::new(listener, MAX_METADATA_CONNECTIONS, closed.clone());
+            let router = Router::new()
+                .route("/", post(register_instance))
+                .with_state(profile.clone());
+            Some((listener, router))
+        });
+        let worker = tokio::spawn(async move {
+            let http = axum::serve(http, metadata);
             if let Some((listener, router)) = registration {
                 let _ = tokio::join!(
-                    metadata,
+                    http,
                     axum::serve(
                         listener,
                         router.into_make_service_with_connect_info::<GuestConnection>()
                     )
                 );
             } else {
-                let _ = metadata.await;
+                let _ = http.await;
             }
-        }));
+        });
+        *self.server() = Some(MetadataServer { closed, worker });
+    }
+
+    pub(super) async fn prepare_update(
+        self: &Arc<Self>,
+        runtime: &YoukiRuntime,
+        task_id: &str,
+        options: InstanceMetadataOptions,
+    ) -> Result<PreparedMetadataUpdate, RuntimeError> {
+        let enabled = options.http_endpoint == MetadataHttpEndpoint::Enabled;
+        let was_enabled = self.metadata.access().enabled();
+        let addresses = if enabled && !was_enabled {
+            let previous = self.server().take();
+            if let Some(previous) = previous {
+                let _ = previous.worker.await;
+            }
+            Some(self.bind_listeners(runtime, task_id).await?)
+        } else {
+            None
+        };
+        let setup = self.clone();
+        Ok(Box::new(move || {
+            setup.metadata.access().apply(options);
+            if let Some(addresses) = addresses {
+                setup.serve(addresses);
+            } else if !enabled {
+                if let Some(server) = setup.server().as_ref() {
+                    server.close();
+                }
+            }
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl IsolatedGuestSetup for MetadataSetup {
+    async fn prepare(&self, runtime: Arc<YoukiRuntime>, task_id: &str) -> Result<(), RuntimeError> {
+        if self.metadata.access().enabled() {
+            self.serve(self.bind_listeners(&runtime, task_id).await?);
+        }
         Ok(())
     }
 }
 
 impl Drop for MetadataSetup {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
-        if let Ok(Some(server)) = self.server.get_mut() {
-            server.abort();
+        if let Some(server) = self.server().as_ref() {
+            server.close();
         }
     }
 }
@@ -810,10 +905,9 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let metadata = Arc::new(Metadata {
-            options,
+            access: Mutex::new(MetadataAccess::new(options)),
             document: r#"{"accountId":"111122223333","region":"us-east-1"}"#.into(),
             user_data,
-            sessions: Mutex::new(HashMap::new()),
             profile,
         });
         let router = metadata.clone().router();
@@ -856,9 +950,8 @@ mod tests {
             .await
             .starts_with("HTTP/1.1 401"));
         metadata
+            .access()
             .sessions
-            .lock()
-            .unwrap()
             .insert(Uuid::parse_str(token).unwrap(), Instant::now());
         assert!(request(first, Method::GET, document_path, &auth)
             .await
@@ -919,6 +1012,46 @@ mod tests {
             worker.abort();
             let _ = worker.await;
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_access_changes_revoke_disabled_sessions_on_the_existing_router() {
+        let data = Bytes::from_static(b"local-user-data");
+        let optional = InstanceMetadataOptions {
+            http_tokens: MetadataHttpTokens::Optional,
+            ..Default::default()
+        };
+        let (addr, metadata, worker) = isolated_server(None, Some(data), optional).await;
+        let ttl = "X-aws-ec2-metadata-token-ttl-seconds: 60\r\n";
+        let issued = request(addr, Method::PUT, "/latest/api/token", ttl).await;
+        let token = issued.split_once("\r\n\r\n").unwrap().1;
+        let auth = format!("X-aws-ec2-metadata-token: {token}\r\n");
+        metadata.access().apply(InstanceMetadataOptions::default());
+        assert!(request(addr, Method::GET, USER_DATA_PATH, "")
+            .await
+            .starts_with("HTTP/1.1 401"));
+        assert!(request(addr, Method::GET, USER_DATA_PATH, &auth)
+            .await
+            .starts_with("HTTP/1.1 200"));
+        metadata.access().apply(InstanceMetadataOptions {
+            http_endpoint: MetadataHttpEndpoint::Disabled,
+            ..Default::default()
+        });
+        assert!(request(addr, Method::GET, USER_DATA_PATH, &auth)
+            .await
+            .starts_with("HTTP/1.1 404"));
+        assert!(request(addr, Method::PUT, "/latest/api/token", ttl)
+            .await
+            .starts_with("HTTP/1.1 404"));
+        metadata.access().apply(optional);
+        assert!(request(addr, Method::GET, USER_DATA_PATH, &auth)
+            .await
+            .starts_with("HTTP/1.1 401"));
+        assert!(request(addr, Method::GET, USER_DATA_PATH, "")
+            .await
+            .starts_with("HTTP/1.1 200"));
+        worker.abort();
+        let _ = worker.await;
     }
 
     #[tokio::test]

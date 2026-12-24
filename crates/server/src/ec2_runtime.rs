@@ -17,8 +17,9 @@ use locallycloud_core::integration::ecs::{
 };
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{
-    Architecture, InstanceCapacity, InstanceLaunchIdentity, InstanceRuntime, InstanceSpec,
-    InstanceStartError, MetadataHttpEndpoint, IMAGE_ROOTFS_ENV, LOCAL_IMAGE_HTTP,
+    Architecture, InstanceCapacity, InstanceLaunchIdentity, InstanceMetadataOptions,
+    InstanceRuntime, InstanceSpec, InstanceStartError, PreparedMetadataUpdate, IMAGE_ROOTFS_ENV,
+    LOCAL_IMAGE_HTTP,
 };
 use tokio::net::TcpStream;
 
@@ -292,9 +293,7 @@ impl InstanceRuntime for Ec2OciRuntime {
             vcpu_count: capacity.vcpus,
         };
         let zone = identity.availability_zone.to_owned();
-        let tls = if identity.profile.is_some()
-            && spec.metadata_options.http_endpoint == MetadataHttpEndpoint::Enabled
-        {
+        let tls = if identity.profile.is_some() {
             Some(
                 MetadataSetup::registration_tls()
                     .await
@@ -373,6 +372,24 @@ impl InstanceRuntime for Ec2OciRuntime {
             )
             .await
             .map_err(|error| error.to_string())
+    }
+
+    async fn prepare_metadata_update(
+        &self,
+        instance_id: &str,
+        options: InstanceMetadataOptions,
+    ) -> Result<PreparedMetadataUpdate, InstanceStartError> {
+        let boot = self
+            .boot_for(instance_id)
+            .ok_or(InstanceStartError::MetadataUnavailable)?;
+        if !self.current_boot_is_running(instance_id, &boot).await {
+            return Err(InstanceStartError::MetadataUnavailable);
+        }
+        let runtime = self.runtime()?;
+        boot.metadata
+            .prepare_update(&runtime, instance_id, options)
+            .await
+            .map_err(|_| InstanceStartError::MetadataUnavailable)
     }
 
     async fn stop_instance(&self, instance_id: &str) -> Result<(), String> {

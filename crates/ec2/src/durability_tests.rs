@@ -707,6 +707,59 @@ fn legacy_instance_records_preserve_the_original_demo_capacity() {
 }
 
 #[tokio::test]
+async fn metadata_updates_commit_before_runtime_activation_and_survive_restore() {
+    let db = TestDb::new();
+    let runtime = super::tests::mock_runtime(false).await;
+    let mut handler = db.handler(7).unwrap();
+    handler.runtime = Some(runtime.clone());
+    let (_, subnet, _) = super::tests::instance_network(&handler).await;
+    let body = ok(&handler, &format!("Action=RunInstances&ImageId={LOCAL_IMAGE_HTTP_ID}&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}")).await;
+    let instance = id(&body, "instanceId");
+    let modify = format!("Action=ModifyInstanceMetadataOptions&InstanceId={instance}");
+    let describe = format!("Action=DescribeInstances&InstanceId.1={instance}");
+    let change = format!("{modify}&HttpTokens=optional&HttpEndpoint=disabled");
+    let (status, _) = call(&handler, "222", "us-east-1", &change).await;
+    assert_eq!(status, 400);
+    let (_, dry) = call(
+        &handler,
+        "111",
+        "us-east-1",
+        &format!("{change}&DryRun=true"),
+    )
+    .await;
+    assert!(dry.contains("DryRunOperation"));
+
+    db.sql("CREATE TRIGGER fail_metadata BEFORE UPDATE ON ec2_records WHEN NEW.kind='instance' BEGIN SELECT RAISE(FAIL,'test metadata write failure'); END;");
+    let (status, _) = call(&handler, "111", "us-east-1", &change).await;
+    assert_eq!(status, 500);
+    assert!(runtime.applied_metadata.lock().unwrap().is_none());
+    assert!(ok(&handler, &describe)
+        .await
+        .contains("<httpEndpoint>enabled</httpEndpoint>"));
+    db.sql("DROP TRIGGER fail_metadata;");
+
+    let response = ok(&handler, &change).await;
+    assert!(response.contains("<instanceMetadataOptions><state>pending</state>"));
+    let expected = InstanceMetadataOptions {
+        http_tokens: MetadataHttpTokens::Optional,
+        http_endpoint: MetadataHttpEndpoint::Disabled,
+    };
+    assert_eq!(*runtime.applied_metadata.lock().unwrap(), Some(expected));
+    assert!(ok(&handler, &describe)
+        .await
+        .contains("<metadataOptions><state>applied</state><httpTokens>optional</httpTokens>"));
+
+    drop(handler);
+    let restored = db.handler(7).unwrap();
+    assert!(ok(&restored, &describe)
+        .await
+        .contains("<httpEndpoint>disabled</httpEndpoint>"));
+    let response = ok(&restored, &format!("{modify}&HttpTokens=required")).await;
+    assert!(response.contains("<httpEndpoint>disabled</httpEndpoint>"));
+    assert!(response.contains("<httpTokens>required</httpTokens>"));
+}
+
+#[tokio::test]
 async fn elastic_ip_association_survives_restore_and_releases_with_the_interface() {
     // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AssociateAddress.html
     let runtime = super::tests::mock_runtime(false).await;

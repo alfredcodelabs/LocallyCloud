@@ -48,42 +48,95 @@ pub struct InstanceMetadataOptions {
     pub http_tokens: MetadataHttpTokens,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct MetadataUpdate {
+    pub(super) endpoint: Option<MetadataHttpEndpoint>,
+    pub(super) tokens: Option<MetadataHttpTokens>,
+}
+
+impl MetadataUpdate {
+    fn parse(input: &Input, endpoint: &str, tokens: &str) -> Result<Self, Ec2Error> {
+        let endpoint = match input.one(endpoint)? {
+            None => None,
+            Some("enabled") => Some(MetadataHttpEndpoint::Enabled),
+            Some(DISABLED) => Some(MetadataHttpEndpoint::Disabled),
+            Some(_) => {
+                return Err(Ec2Error::new(
+                    "InvalidParameterValue",
+                    format!("{endpoint} must be enabled or disabled"),
+                ))
+            }
+        };
+        let tokens = match input.one(tokens)? {
+            None => None,
+            Some("required") => Some(MetadataHttpTokens::Required),
+            Some("optional") => Some(MetadataHttpTokens::Optional),
+            Some(_) => {
+                return Err(Ec2Error::new(
+                    "InvalidParameterValue",
+                    format!("{tokens} must be required or optional"),
+                ))
+            }
+        };
+        Ok(Self { endpoint, tokens })
+    }
+
+    pub(super) fn parse_modify(input: &Input) -> Result<Self, Ec2Error> {
+        input.allow(&[
+            "Action",
+            "Version",
+            "DryRun",
+            "InstanceId",
+            "HttpEndpoint",
+            "HttpTokens",
+            "HttpPutResponseHopLimit",
+            "HttpProtocolIpv6",
+            "InstanceMetadataTags",
+        ])?;
+        let update = Self::parse(input, "HttpEndpoint", "HttpTokens")?;
+        let limits = [
+            "HttpPutResponseHopLimit",
+            "HttpProtocolIpv6",
+            "InstanceMetadataTags",
+        ];
+        validate_fixed_options(input, limits)?;
+        Ok(update)
+    }
+
+    fn apply(self, existing: InstanceMetadataOptions) -> InstanceMetadataOptions {
+        InstanceMetadataOptions {
+            http_endpoint: self.endpoint.unwrap_or(existing.http_endpoint),
+            http_tokens: self.tokens.unwrap_or(existing.http_tokens),
+        }
+    }
+}
+
+fn validate_fixed_options(input: &Input, names: [&str; 3]) -> Result<(), Ec2Error> {
+    for (name, supported) in names.into_iter().zip([HOP_LIMIT, DISABLED, DISABLED]) {
+        if let Some(value) = input.one(name)? {
+            if value != supported {
+                return Err(Ec2Error::unsupported(name));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl InstanceMetadataOptions {
     // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_InstanceMetadataOptionsRequest.html
     pub(super) fn parse_launch(input: &mut Input) -> Result<Self, Ec2Error> {
-        let http_endpoint = match input.one(HTTP_ENDPOINT)? {
-            None | Some("enabled") => MetadataHttpEndpoint::Enabled,
-            Some(DISABLED) => MetadataHttpEndpoint::Disabled,
-            Some(_) => {
-                return Err(Ec2Error::new(
-                    "InvalidParameterValue",
-                    format!("{HTTP_ENDPOINT} must be enabled or disabled"),
-                ))
-            }
-        };
-        let http_tokens = match input.one(HTTP_TOKENS)? {
-            None | Some("required") => MetadataHttpTokens::Required,
-            Some("optional") => MetadataHttpTokens::Optional,
-            Some(_) => {
-                return Err(Ec2Error::new(
-                    "InvalidParameterValue",
-                    format!("{HTTP_TOKENS} must be required or optional"),
-                ))
-            }
-        };
-        for (key, default) in [
-            ("MetadataOptions.HttpPutResponseHopLimit", HOP_LIMIT),
-            ("MetadataOptions.HttpProtocolIpv6", DISABLED),
-            ("MetadataOptions.InstanceMetadataTags", DISABLED),
-        ] {
-            if let Some(value) = input.one(key)? {
-                if value != default {
-                    return Err(Ec2Error::unsupported(key));
-                }
-                input.fields.remove(key);
-            }
+        let options =
+            MetadataUpdate::parse(input, HTTP_ENDPOINT, HTTP_TOKENS)?.apply(Self::default());
+        let limits = [
+            "MetadataOptions.HttpPutResponseHopLimit",
+            "MetadataOptions.HttpProtocolIpv6",
+            "MetadataOptions.InstanceMetadataTags",
+        ];
+        validate_fixed_options(input, limits)?;
+        for key in limits {
+            input.fields.remove(key);
         }
-        // Explicit defaults have the same fingerprint as older requests that omitted them.
+        // Explicit defaults retain the original launch fingerprint.
         for (key, default) in [
             (HTTP_ENDPOINT, MetadataHttpEndpoint::default().as_str()),
             (HTTP_TOKENS, MetadataHttpTokens::default().as_str()),
@@ -92,14 +145,133 @@ impl InstanceMetadataOptions {
                 input.fields.remove(key);
             }
         }
-        Ok(Self {
-            http_endpoint,
-            http_tokens,
-        })
+        Ok(options)
+    }
+
+    fn xml_members(self, state: &str) -> String {
+        format!("<state>{state}</state><httpTokens>{}</httpTokens><httpPutResponseHopLimit>{HOP_LIMIT}</httpPutResponseHopLimit><httpEndpoint>{}</httpEndpoint><httpProtocolIpv6>{DISABLED}</httpProtocolIpv6><instanceMetadataTags>{DISABLED}</instanceMetadataTags>", self.http_tokens.as_str(), self.http_endpoint.as_str())
     }
 
     pub(super) fn xml(self) -> String {
-        format!("<metadataOptions><state>applied</state><httpTokens>{}</httpTokens><httpPutResponseHopLimit>{HOP_LIMIT}</httpPutResponseHopLimit><httpEndpoint>{}</httpEndpoint><httpProtocolIpv6>{DISABLED}</httpProtocolIpv6><instanceMetadataTags>{DISABLED}</instanceMetadataTags></metadataOptions>", self.http_tokens.as_str(), self.http_endpoint.as_str())
+        format!(
+            "<metadataOptions>{}</metadataOptions>",
+            self.xml_members("applied")
+        )
+    }
+}
+
+impl super::Ec2Handler {
+    // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ModifyInstanceMetadataOptions.html
+    pub(super) async fn modify_instance_metadata_options(
+        &self,
+        req: &super::ServiceRequest,
+        input: &Input,
+    ) -> Result<String, Ec2Error> {
+        let id = input.required("InstanceId")?.to_owned();
+        let update = input
+            .metadata_update
+            .ok_or_else(Self::sharing_unavailable)?;
+        input.dry_run()?;
+        let handler = self.clone();
+        let account = req.account_id.clone();
+        let region = req.region.clone();
+        tokio::spawn(async move {
+            let _permit = handler
+                .instance_operations
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| Self::sharing_unavailable())?;
+            handler
+                .apply_metadata_options(&account, &region, &id, update)
+                .await
+        })
+        .await
+        .map_err(|_| Self::sharing_unavailable())?
+    }
+
+    async fn apply_metadata_options(
+        &self,
+        account: &str,
+        region: &str,
+        id: &str,
+        update: MetadataUpdate,
+    ) -> Result<String, Ec2Error> {
+        use super::{Change, InstanceState, ResourceKind};
+        let missing = || Ec2Error::new("InvalidInstanceID.NotFound", "The instance does not exist");
+        let (key, state, previous) = {
+            let scopes = self
+                .scopes
+                .lock()
+                .map_err(|_| Self::sharing_unavailable())?;
+            let key = self
+                .owned_resource_key(&scopes, account, region, ResourceKind::Instance, id)
+                .ok_or_else(missing)?;
+            let instance = scopes
+                .get(&key)
+                .and_then(|scope| scope.instances.get(id))
+                .ok_or_else(missing)?;
+            (key, instance.state, instance.spec.metadata_options)
+        };
+        let running = match state {
+            InstanceState::Running => true,
+            InstanceState::Stopped => false,
+            _ => {
+                return Err(Ec2Error::new(
+                    "IncorrectInstanceState",
+                    "The instance must be running or stopped",
+                ))
+            }
+        };
+        let options = update.apply(previous);
+        let result = |id: &str, state: &str| {
+            format!(
+                "<instanceId>{}</instanceId><instanceMetadataOptions>{}</instanceMetadataOptions>",
+                super::escape(id),
+                options.xml_members(state)
+            )
+        };
+        if previous == options {
+            return Ok(result(id, "applied"));
+        }
+        let prepared = if running {
+            let runtime = self
+                .runtime
+                .as_ref()
+                .ok_or_else(Self::sharing_unavailable)?;
+            Some(runtime.prepare_metadata_update(id, options).await?)
+        } else {
+            None
+        };
+        let handler = self.clone();
+        let id = id.to_owned();
+        let body = result(&id, if running { "pending" } else { "applied" });
+        tokio::task::spawn_blocking(move || {
+            let mut scopes = handler
+                .scopes
+                .lock()
+                .map_err(|_| Self::sharing_unavailable())?;
+            let instance = scopes
+                .get_mut(&key)
+                .and_then(|scope| scope.instances.get_mut(&id))
+                .ok_or_else(missing)?;
+            if instance.state != state {
+                return Err(Ec2Error::new(
+                    "IncorrectInstanceState",
+                    "The instance changed state during the metadata update",
+                ));
+            }
+            let mut revised = instance.clone();
+            revised.spec.metadata_options = options;
+            handler.persist(&key, &[Change::put("instance", &id, &revised)?])?;
+            if let Some(activate) = prepared {
+                activate();
+            }
+            *instance = revised;
+            Ok(body)
+        })
+        .await
+        .map_err(|_| Self::sharing_unavailable())?
     }
 }
 
