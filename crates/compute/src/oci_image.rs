@@ -6,7 +6,7 @@
 //! `spawn_blocking`.
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -453,10 +453,34 @@ fn for_each_directory(
     Ok(())
 }
 
-/// Restore write permission on frozen directories, then delete the tree.
+/// Remove a private workload root once its runtime and other writers have stopped.
+/// A missing root is already clean. Guest file modes may require restoring directory access.
+pub fn remove_rootfs(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => remove_tree(path),
+        Err(error) => Err(error),
+    }
+}
+
+/// Restore owner access on directories, then delete the tree.
 fn remove_tree(path: &Path) -> io::Result<()> {
     for_each_directory(path, |directory| {
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+        let directory = CString::new(directory.as_os_str().as_bytes())?;
+        // SAFETY: the pathname is NUL-terminated and lives for the duration of the call.
+        let result = unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                directory.as_ptr(),
+                libc::S_IRWXU,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     })?;
     fs::remove_dir_all(path)
 }

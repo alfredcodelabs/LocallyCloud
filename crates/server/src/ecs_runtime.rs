@@ -12,7 +12,9 @@ use std::time::Duration;
 use crate::ec2_runtime::{Ec2HostLifetime, Ec2OciRuntime, Ec2TaskBoot};
 use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
-use locallycloud_compute::oci_image::{LayerCompression, UnpackError, UnpackLimits, Unpacker};
+use locallycloud_compute::oci_image::{
+    remove_rootfs, LayerCompression, UnpackError, UnpackLimits, Unpacker,
+};
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState, TaskUser};
 use locallycloud_compute::youki::{IsolatedGuestSetup, TaskRootFilesystem, YoukiRuntime};
 use locallycloud_core::integration::ecs::Ec2TaskPlacement;
@@ -288,7 +290,7 @@ async fn cleanup_task(
         .tasks
         .get(task_id)
         .map(|resources| resources.lifecycle.clone());
-    let _lifecycle = match lifecycle {
+    let lifecycle = match lifecycle {
         Some(gate) => Some(gate.lock_owned().await),
         None => None,
     };
@@ -355,11 +357,13 @@ async fn cleanup_task(
             // The proxy retains the network lease until it drops its sockets.
             let _ = proxy.await;
         }
-        match tokio::fs::remove_dir_all(root).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
+        let (_lifecycle, removed) = tokio::task::spawn_blocking(move || {
+            let result = remove_rootfs(&root);
+            (lifecycle, result)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        removed.map_err(|error| error.to_string())?;
         roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1480,6 +1484,45 @@ mod cleanup_tests {
         assert!(invalid_root_group.is_err());
         assert!(symlinked_identity.is_err());
     }
+    #[tokio::test]
+    async fn stopped_task_cleans_restricted_directories_without_following_guest_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base =
+            std::env::temp_dir().join(format!("locallycloud-ecs-mode-{}", uuid::Uuid::new_v4()));
+        let root = base.join("task");
+        let locked = root.join("locked");
+        let outside = base.join("outside");
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(locked.join("file"), b"guest data").unwrap();
+        fs::write(outside.join("keep"), b"host data").unwrap();
+        symlink(&outside, locked.join("link")).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let runtime = Mutex::new(None);
+        let roots = Mutex::new(TaskRoots::default());
+        roots.lock().unwrap().tasks.insert(
+            "stopped".into(),
+            TaskResources::new(root.clone(), Arc::new(tokio::sync::Mutex::new(()))),
+        );
+        let result = cleanup_task(&runtime, &roots, "stopped").await;
+        let removed = !root.exists();
+        let released = roots.lock().unwrap().tasks.is_empty();
+        let outside_mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        let outside_data = fs::read(outside.join("keep")).unwrap();
+        if locked.exists() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(base).unwrap();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(removed && released);
+        assert_eq!(outside_mode, 0o750);
+        assert_eq!(outside_data, b"host data");
+    }
+
     #[tokio::test]
     async fn cancelled_materialization_waits_for_worker_and_failed_cleanup_remains_retryable() {
         let base = std::env::temp_dir().join(format!(
