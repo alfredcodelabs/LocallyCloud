@@ -343,8 +343,8 @@ enum RouteTarget {
     Local,
     NetworkInterface(String),
     InternetGateway(String),
+    #[serde(alias = "BlackholeNatGateway")]
     NatGateway(String),
-    BlackholeNatGateway(String),
 }
 
 enum RouteWrite {
@@ -431,6 +431,24 @@ impl ScopeState {
             })
     }
 
+    fn route_target_available(&self, vpc_id: &str, target: &RouteTarget) -> bool {
+        match target {
+            RouteTarget::Local => true,
+            RouteTarget::NetworkInterface(id) => self
+                .network_interfaces
+                .get(id)
+                .is_some_and(|interface| interface.vpc_id == vpc_id),
+            RouteTarget::InternetGateway(id) => self
+                .internet_gateways
+                .get(id)
+                .is_some_and(|gateway| gateway.vpc_id.as_deref() == Some(vpc_id)),
+            RouteTarget::NatGateway(id) => self
+                .nat_gateways
+                .get(id)
+                .is_some_and(|gateway| gateway.vpc_id == vpc_id),
+        }
+    }
+
     fn route_target(
         &self,
         vpc_id: &str,
@@ -443,18 +461,14 @@ impl ScopeState {
             .filter(|(cidr, _)| cidr.contains(&destination))
             .max_by_key(|(cidr, _)| cidr.prefix_len())
             .map(|(_, target)| target)
+            .filter(|target| self.route_target_available(vpc_id, target))
     }
 
     fn direct_route(&self, vpc_id: &str, subnet_id: &str, target: &NetworkInterface) -> bool {
         match self.route_target(vpc_id, subnet_id, target.private_ip) {
             Some(RouteTarget::Local) => true,
             Some(RouteTarget::NetworkInterface(id)) => id == &target.id,
-            Some(
-                RouteTarget::InternetGateway(_)
-                | RouteTarget::NatGateway(_)
-                | RouteTarget::BlackholeNatGateway(_),
-            )
-            | None => false,
+            Some(RouteTarget::InternetGateway(_) | RouteTarget::NatGateway(_)) | None => false,
         }
     }
 
@@ -2081,7 +2095,7 @@ impl Ec2Handler {
                 if let Some(table) = scope.route_tables.get(table_id) {
                     return Ok(format!(
                         "<routeTable>{}</routeTable><clientToken>{}</clientToken>",
-                        route_table_xml(table, scope.local_route_cidr(table)),
+                        route_table_xml(scope, table),
                         escape(token)
                     ));
                 }
@@ -2102,7 +2116,7 @@ impl Ec2Handler {
             endpoint_routes: BTreeMap::new(),
             associations: BTreeMap::new(),
         };
-        let xml = route_table_xml(&table, Some(vpc.cidr));
+        let xml = route_table_xml(scope, &table);
         let mut changes = vec![Change::put("route-table", &table.id, &table)?];
         if let Some(token) = token {
             changes.push(Change::put(
@@ -2158,7 +2172,7 @@ impl Ec2Handler {
                         .route_tables
                         .iter()
                         .filter(|(_, table)| network_key.0 == key.0 || vpcs.contains(&table.vpc_id))
-                        .map(|(id, table)| (id.clone(), (table, scope.local_route_cidr(table)))),
+                        .map(|(id, table)| (id.clone(), (table, scope))),
                 );
             }
         }
@@ -2200,14 +2214,13 @@ impl Ec2Handler {
                         RouteTarget::InternetGateway(id) => vals.contains(id),
                         RouteTarget::Local => vals.iter().any(|id| id == "local"),
                         RouteTarget::NetworkInterface(_)
-                        | RouteTarget::NatGateway(_)
-                        | RouteTarget::BlackholeNatGateway(_) => false,
+                        | RouteTarget::NatGateway(_) => false,
                     }),
-                    "route.nat-gateway-id" => table.routes.values().any(|target| matches!(target, RouteTarget::NatGateway(id) | RouteTarget::BlackholeNatGateway(id) if vals.contains(id))),
+                    "route.nat-gateway-id" => table.routes.values().any(|target| matches!(target, RouteTarget::NatGateway(id) if vals.contains(id))),
                     _ => false,
                 })
             })
-            .map(|(table, local_cidr)| format!("<item>{}</item>", route_table_xml(table, local_cidr)))
+            .map(|(table, scope)| format!("<item>{}</item>", route_table_xml(scope, table)))
             .collect::<String>();
         Ok(format!("<routeTableSet>{body}</routeTableSet>"))
     }
@@ -2587,14 +2600,19 @@ fn route_table_association_not_found(id: &str) -> Ec2Error {
     )
 }
 
-fn route_table_xml(table: &RouteTable, local_cidr: Option<Ipv4Net>) -> String {
+fn route_table_xml(scope: &ScopeState, table: &RouteTable) -> String {
+    let local_cidr = scope.local_route_cidr(table);
     let routes = table.routes.iter().map(|(cidr, target)| {
-        let (tag, id, state) = match target {
-            RouteTarget::Local => ("gatewayId", "local", "active"),
-            RouteTarget::NetworkInterface(id) => ("networkInterfaceId", id.as_str(), "active"),
-            RouteTarget::InternetGateway(id) => ("gatewayId", id.as_str(), "active"),
-            RouteTarget::NatGateway(id) => ("natGatewayId", id.as_str(), "active"),
-            RouteTarget::BlackholeNatGateway(id) => ("natGatewayId", id.as_str(), "blackhole"),
+        let (tag, id) = match target {
+            RouteTarget::Local => ("gatewayId", "local"),
+            RouteTarget::NetworkInterface(id) => ("networkInterfaceId", id.as_str()),
+            RouteTarget::InternetGateway(id) => ("gatewayId", id.as_str()),
+            RouteTarget::NatGateway(id) => ("natGatewayId", id.as_str()),
+        };
+        let state = if scope.route_target_available(&table.vpc_id, target) {
+            "active"
+        } else {
+            "blackhole"
         };
         let origin = if matches!(target, RouteTarget::Local) || Some(*cidr) == local_cidr {
             "CreateRouteTable"

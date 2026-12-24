@@ -497,6 +497,104 @@ async fn replacing_route_preserves_target_on_failed_commit_and_restores_new_targ
 }
 
 #[tokio::test]
+async fn unavailable_route_target_blocks_fallback_after_task_exit_and_restart() {
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let (vpc, subnets, groups) = base(&handler).await;
+    let table = id(
+        &ok(&handler, &format!("Action=CreateRouteTable&VpcId={vpc}")).await,
+        "routeTableId",
+    );
+    let source = &subnets[0];
+    ok(
+        &handler,
+        &format!("Action=AssociateRouteTable&RouteTableId={table}&SubnetId={source}"),
+    )
+    .await;
+    let lease = handler
+        .reserve_task_network("111", "us-east-1", &subnets[1], &groups, "appliance")
+        .unwrap();
+    let eni = lease.eni_id.clone();
+    let destination = "10.80.2.42".parse().unwrap();
+    let route = format!("RouteTableId={table}&DestinationCidrBlock={destination}%2F32");
+    ok(
+        &handler,
+        &format!("Action=CreateRoute&{route}&NetworkInterfaceId={eni}"),
+    )
+    .await;
+    let describe = format!("Action=DescribeRouteTables&RouteTableId.1={table}");
+    let target = format!("<networkInterfaceId>{eni}</networkInterfaceId>");
+    assert!(ok(&handler, &describe)
+        .await
+        .contains(&format!("{target}<state>active</state>")));
+    let selected = |handler: &Ec2Handler, ip| {
+        handler.scopes.lock().unwrap()[&("111".into(), "us-east-1".into())]
+            .route_target(&vpc, source, ip)
+            .cloned()
+    };
+    assert!(matches!(
+        selected(&handler, destination),
+        Some(RouteTarget::NetworkInterface(id)) if id == eni
+    ));
+    drop(lease);
+    assert!(ok(&handler, &describe)
+        .await
+        .contains(&format!("{target}<state>blackhole</state>")));
+    assert!(selected(&handler, destination).is_none());
+    assert!(matches!(
+        selected(&handler, "10.80.2.43".parse().unwrap()),
+        Some(RouteTarget::Local)
+    ));
+
+    drop(handler);
+    let restored = db.handler(7).unwrap();
+    assert!(ok(&restored, &describe)
+        .await
+        .contains(&format!("{target}<state>blackhole</state>")));
+    assert!(selected(&restored, destination).is_none());
+    ok(&restored, &format!("Action=DeleteRoute&{route}")).await;
+    assert!(matches!(
+        selected(&restored, destination),
+        Some(RouteTarget::Local)
+    ));
+}
+
+#[tokio::test]
+async fn legacy_blackhole_nat_routes_keep_their_target_and_filter_after_restore() {
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let (vpc, _, _) = base(&handler).await;
+    let table = id(
+        &ok(&handler, &format!("Action=CreateRouteTable&VpcId={vpc}")).await,
+        "routeTableId",
+    );
+    let key = ("111".into(), "us-east-1".into());
+    let mut legacy =
+        serde_json::to_value(&handler.scopes.lock().unwrap()[&key].route_tables[&table]).unwrap();
+    let nat = "nat-00000000000000001";
+    legacy["routes"]["0.0.0.0/0"] = serde_json::json!({ "BlackholeNatGateway": nat });
+    handler
+        .persist(
+            &key,
+            &[Change::put("route-table", &table, &legacy).unwrap()],
+        )
+        .unwrap();
+    drop(handler);
+    let restored = db.handler(7).unwrap();
+    let xml = ok(
+        &restored,
+        &format!(
+            "Action=DescribeRouteTables&Filter.1.Name=route.nat-gateway-id&Filter.1.Value.1={nat}"
+        ),
+    )
+    .await;
+    assert_eq!(id(&xml, "routeTableId"), table);
+    assert!(xml.contains(&format!(
+        "<natGatewayId>{nat}</natGatewayId><state>blackhole</state>"
+    )));
+}
+
+#[tokio::test]
 async fn local_route_target_can_be_replaced_and_restored_without_changing_origin() {
     let db = TestDb::new();
     let handler = db.handler(7).unwrap();

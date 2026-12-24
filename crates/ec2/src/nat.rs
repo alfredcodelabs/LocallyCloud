@@ -706,22 +706,6 @@ impl Ec2Handler {
             )
         })?;
         let mut changes = vec![Change::delete("nat", id).billable(gateway.billing_kind())];
-        let mut tables = Vec::new();
-        for table in scope.route_tables.values().filter(|table| {
-            table
-                .routes
-                .values()
-                .any(|target| matches!(target,RouteTarget::NatGateway(route_id) if route_id==id))
-        }) {
-            let mut table = table.clone();
-            for target in table.routes.values_mut() {
-                if matches!(target,RouteTarget::NatGateway(route_id) if route_id==id) {
-                    *target = RouteTarget::BlackholeNatGateway(id.into());
-                }
-            }
-            changes.push(Change::put("route-table", &table.id, &table)?);
-            tables.push(table);
-        }
         changes.extend(
             scope
                 .nat_gateway_tokens
@@ -743,9 +727,6 @@ impl Ec2Handler {
             changes.push(Change::put("eip", &address.allocation_id, address)?);
         }
         self.persist(&key, &changes)?;
-        for table in tables {
-            scope.route_tables.insert(table.id.clone(), table);
-        }
         if let Some(address) = address {
             scope
                 .elastic_ips
