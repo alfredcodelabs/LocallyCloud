@@ -42,6 +42,7 @@ impl Ec2Handler {
             input.planned_ids.insert(kind.into(), resource_id(kind));
         }
         if action == "RunInstances" {
+            input.normalize_instance_network()?;
             input.normalize_instance_defaults()?;
             input.metadata_options = InstanceMetadataOptions::parse_launch(input)?;
             input.planned_ids.insert("eni".into(), resource_id("eni"));

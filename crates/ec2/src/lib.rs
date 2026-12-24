@@ -3771,6 +3771,9 @@ impl NativeHandler for Ec2Handler {
                     .await
             }
             "DescribeInstances" => self.describe_instances(&request, &input).await,
+            "DescribeInstanceCreditSpecifications" => {
+                self.describe_instance_credits(&request, &input)
+            }
             "DescribeInstanceAttribute" => self.describe_instance_attribute(&request, &input),
             "DescribeInstanceTypes" => instance_describe::describe_types(&request, &input),
             "DescribeTags" => self.describe_tags(&request, &input),
@@ -3832,6 +3835,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "RunInstances",
         "StartInstances",
         "DescribeInstances",
+        "DescribeInstanceCreditSpecifications",
         "DescribeInstanceAttribute",
         "ModifyInstanceAttribute",
         "ModifyInstanceMetadataOptions",
@@ -3911,6 +3915,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
 enum QueryPageResource {
     NetworkAcls,
     Instances,
+    InstanceCredits,
     InstanceTypes,
     DhcpOptions,
     NetworkInterfaces,
@@ -3948,6 +3953,12 @@ impl<'a> QueryPage<'a> {
         let (namespace, id_prefix, pagination_conflict, minimum) = match resource {
             QueryPageResource::Instances => (
                 "instances",
+                "i-",
+                "Pagination cannot be combined with instance IDs",
+                Self::MIN_RESULTS,
+            ),
+            QueryPageResource::InstanceCredits => (
+                "instance-credits",
                 "i-",
                 "Pagination cannot be combined with instance IDs",
                 Self::MIN_RESULTS,
@@ -6686,6 +6697,28 @@ mod tests {
         let (status, body) = call(&h, "111", "us-east-1", &empty).await;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("<reservationSet></reservationSet>"));
+
+        let credits = "Action=DescribeInstanceCreditSpecifications&Filter.1.Name=instance-id&Filter.1.Value.1=i-*&MaxResults=5";
+        let (status, first) = call(&h, "111", "us-east-1", credits).await;
+        assert_eq!(status, 200, "{first}");
+        assert_eq!(
+            first.matches("<cpuCredits>unlimited</cpuCredits>").count(),
+            5
+        );
+        let token = id(&first, "nextToken");
+        let (status, last) = call(
+            &h,
+            "111",
+            "us-east-1",
+            &format!("{credits}&NextToken={token}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{last}");
+        assert_eq!(
+            last.matches("<cpuCredits>unlimited</cpuCredits>").count(),
+            2
+        );
+        assert!(!last.contains("<nextToken>"));
     }
 
     #[tokio::test]
@@ -6734,8 +6767,62 @@ mod tests {
         assert_eq!(status, 200, "{body}");
         let instance = id(&body, "instanceId");
         let ip: Ipv4Addr = id(&body, "privateIpAddress").parse().unwrap();
-        assert!(body.contains("<name>running</name>"));
         let zone = id(&body, "availabilityZone");
+        assert!(body.contains("<name>running</name>"));
+        let primary = request
+            .replace("&SubnetId=", "&NetworkInterface.1.SubnetId=")
+            .replace(
+                "&SecurityGroupId.1=",
+                "&NetworkInterface.1.SecurityGroupId.1=",
+            );
+        let primary = format!(
+            "{primary}&NetworkInterface.1.DeviceIndex=0&NetworkInterface.1.AssociatePublicIpAddress=false"
+        );
+        let (status, body) = call(&h, "111", "us-east-1", &primary).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(id(&body, "instanceId"), instance);
+        assert!(!body.contains("<publicIp>"), "{body}");
+        let credits =
+            format!("Action=DescribeInstanceCreditSpecifications&InstanceId.1={instance}");
+        let (status, body) = call(&h, "111", "us-east-1", &credits).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<instanceCreditSpecificationSet>"), "{body}");
+        assert_eq!(id(&body, "cpuCredits"), "unlimited");
+        assert_eq!(id(&body, "instanceId"), instance);
+        let (status, body) = call(&h, "222", "us-east-1", &credits).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("<Code>InvalidInstanceID.NotFound</Code>"),
+            "{body}"
+        );
+        for (bad, code) in [
+            (
+                primary.replace(
+                    "AssociatePublicIpAddress=false",
+                    "AssociatePublicIpAddress=true",
+                ),
+                "UnsupportedOperation",
+            ),
+            (
+                primary.replace(
+                    "AssociatePublicIpAddress=false",
+                    "AssociatePublicIpAddress=no",
+                ),
+                "InvalidParameterValue",
+            ),
+            (
+                format!("{primary}&NetworkInterface.2.DeviceIndex=1"),
+                "UnsupportedOperation",
+            ),
+            (
+                format!("{primary}&SubnetId={subnet}"),
+                "InvalidParameterCombination",
+            ),
+        ] {
+            let (status, body) = call(&h, "111", "us-east-1", &bad).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains(&format!("<Code>{code}</Code>")), "{body}");
+        }
         for placement in [
             &request,
             &format!("{request}&Placement.AvailabilityZone="),

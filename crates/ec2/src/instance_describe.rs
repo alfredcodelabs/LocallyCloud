@@ -112,6 +112,87 @@ pub(super) fn describe_types(request: &ServiceRequest, input: &Input) -> Result<
 }
 
 impl Ec2Handler {
+    pub(super) fn describe_instance_credits(
+        &self,
+        request: &ServiceRequest,
+        input: &Input,
+    ) -> Result<String, Ec2Error> {
+        // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceCreditSpecifications.html
+        const MAX_INSTANCE_IDS: usize = 1_000;
+        input.allow_describe_with_members(
+            "InstanceId",
+            &["instance-id"],
+            &["MaxResults", "NextToken"],
+        )?;
+        let ids = input.indexed("InstanceId")?;
+        if ids.len() > MAX_INSTANCE_IDS {
+            return Err(Ec2Error::new(
+                "InvalidParameterValue",
+                format!("Specify at most {MAX_INSTANCE_IDS} instance IDs"),
+            ));
+        }
+        let filters = input.filters()?;
+        let page = QueryPage::parse(
+            request,
+            input,
+            !ids.is_empty(),
+            QueryPageResource::InstanceCredits,
+        )?;
+        let states = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        let selected = super::shared::selected_locations(
+            self.described_resource_locations(request, &states, ResourceKind::Instance),
+            &ids,
+            "InvalidInstanceID.NotFound",
+        )?;
+        let mut body = String::new();
+        let mut last = None;
+        let mut next = String::new();
+        let mut emitted = 0;
+        for (id, key) in &selected {
+            if page.after.is_some_and(|after| id.as_str() <= after)
+                || !filters
+                    .iter()
+                    .all(|(_, values)| values.iter().any(|value| filter_matches(value, id)))
+            {
+                continue;
+            }
+            let Some(instance) = states.get(key).and_then(|scope| scope.instances.get(id)) else {
+                continue;
+            };
+            let burstable = instance_types::catalog()
+                .get(&instance.spec.instance_type)
+                .is_some_and(|shape| shape.burstable);
+            let credits = match (burstable, ids.is_empty()) {
+                (true, _) => instance_types::UNLIMITED_CPU_CREDITS,
+                (false, false) => "standard",
+                (false, true) => continue,
+            };
+            if emitted == page.limit {
+                if let Some(last) = last {
+                    next = format!(
+                        "<nextToken>{}{}</nextToken>",
+                        escape(&page.prefix),
+                        escape(last)
+                    );
+                }
+                break;
+            }
+            let _ = write!(
+                body,
+                "<item><cpuCredits>{credits}</cpuCredits><instanceId>{}</instanceId></item>",
+                escape(id)
+            );
+            emitted += 1;
+            last = Some(id.as_str());
+        }
+        Ok(format!(
+            "<instanceCreditSpecificationSet>{body}</instanceCreditSpecificationSet>{next}"
+        ))
+    }
+
     pub(super) fn describe_instance_attribute(
         &self,
         request: &ServiceRequest,

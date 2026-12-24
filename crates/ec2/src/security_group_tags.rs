@@ -165,13 +165,78 @@ impl Input {
         )
     }
 
+    pub(super) fn normalize_instance_network(&mut self) -> Result<(), Ec2Error> {
+        // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_InstanceNetworkInterfaceSpecification.html
+        const DEVICE_INDEX: &str = "NetworkInterface.1.DeviceIndex";
+        let mut members = Vec::new();
+        for name in self
+            .fields
+            .keys()
+            .filter(|name| name.starts_with("NetworkInterface."))
+        {
+            let member = name
+                .strip_prefix("NetworkInterface.1.")
+                .ok_or_else(|| Ec2Error::unsupported(name))?;
+            let target = match member {
+                "DeviceIndex" => {
+                    let index = self.required(name)?.parse::<u32>().map_err(|_| {
+                        Ec2Error::new(
+                            "InvalidParameterValue",
+                            format!("{name} must be an integer"),
+                        )
+                    })?;
+                    if index != 0 {
+                        return Err(Ec2Error::unsupported(name));
+                    }
+                    None
+                }
+                "AssociatePublicIpAddress" | "DeleteOnTermination" => {
+                    let enabled = self.required(name)?.parse::<bool>().map_err(|_| {
+                        Ec2Error::new("InvalidParameterValue", format!("{name} must be a boolean"))
+                    })?;
+                    if enabled != (member == "DeleteOnTermination") {
+                        return Err(Ec2Error::unsupported(name));
+                    }
+                    None
+                }
+                "SubnetId" => Some(member.to_owned()),
+                _ if indexed_key(member, "SecurityGroupId").is_some() => Some(member.to_owned()),
+                _ => return Err(Ec2Error::unsupported(name)),
+            };
+            members.push((name.clone(), target));
+        }
+        if members.is_empty() {
+            return Ok(());
+        }
+        self.required(DEVICE_INDEX)?;
+        if self.fields.keys().any(|name| {
+            name == "SubnetId"
+                || indexed_key(name, "SecurityGroupId").is_some()
+                || indexed_key(name, "SecurityGroup").is_some()
+        }) {
+            return Err(Ec2Error::new(
+                "InvalidParameterCombination",
+                "Network interfaces cannot be specified with an instance-level subnet or security groups",
+            ));
+        }
+        for (name, target) in members {
+            if let (Some(target), Some(values)) = (target, self.fields.remove(&name)) {
+                self.fields.insert(target, values);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn normalize_instance_defaults(&mut self) -> Result<(), Ec2Error> {
         // The local OCI instance always uses its assigned CPU quota without a
         // credit balance and has no detailed monitoring. These explicit defaults
         // are equivalent to omission, including for existing idempotency tokens.
         // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html
         const SUPPORTED_DEFAULTS: &[(&str, &str)] = &[
-            ("CreditSpecification.CpuCredits", "unlimited"),
+            (
+                "CreditSpecification.CpuCredits",
+                instance_types::UNLIMITED_CPU_CREDITS,
+            ),
             ("DisableApiStop", "false"),
             ("DisableApiTermination", "false"),
             ("EbsOptimized", "false"),
