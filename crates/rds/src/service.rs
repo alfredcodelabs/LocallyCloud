@@ -4768,10 +4768,8 @@ mod vpc_tests {
 
     #[tokio::test]
     async fn deep_state_path_uses_private_short_socket_and_stable_resource_id() {
-        let root = std::env::temp_dir()
-            .join(format!("lcr-deep-{}", uuid::Uuid::new_v4()))
-            .join("x".repeat(90))
-            .join("y".repeat(90));
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("x".repeat(90)).join("y".repeat(90));
         let handler = RdsHandler::new(root.clone()).unwrap();
         let instance = Instance {
             engine_version: None,

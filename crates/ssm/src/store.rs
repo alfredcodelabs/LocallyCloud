@@ -726,9 +726,8 @@ mod tests {
 
     #[test]
     fn secure_string_ciphertext_survives_restart() {
-        let path = std::env::temp_dir()
-            .join(format!("locallycloud-ssm-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let scope = Scope::new("000000000000", "us-east-1");
         let store = ParameterStore::with_state(state.clone()).unwrap();

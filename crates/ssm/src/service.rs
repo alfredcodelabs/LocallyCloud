@@ -817,9 +817,8 @@ mod persistence_tests {
     #[tokio::test]
     async fn string_list_type_value_and_metadata_survive_restart() {
         let registry = ServiceRegistry::with_known_services();
-        let path = std::env::temp_dir()
-            .join(format!("locallycloud-ssm-list-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let handler = SsmHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
         let response = handler
@@ -856,9 +855,8 @@ mod persistence_tests {
     #[tokio::test]
     async fn parameter_and_tags_survive_restart() {
         let registry = ServiceRegistry::with_known_services();
-        let path = std::env::temp_dir()
-            .join(format!("locallycloud-ssm-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let handler = SsmHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
         let put = handler.handle(request("PutParameter", json!({"Name":"/etl/config","Value":"v1","Type":"String","Tags":[{"Key":"team","Value":"data"}]}))).await;
@@ -886,9 +884,8 @@ mod persistence_tests {
     #[tokio::test]
     async fn sqlite_failure_never_acknowledges_parameter_write() {
         let registry = ServiceRegistry::with_known_services();
-        let path = std::env::temp_dir()
-            .join(format!("locallycloud-ssm-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let handler = SsmHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
         state

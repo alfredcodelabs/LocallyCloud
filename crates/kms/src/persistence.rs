@@ -391,9 +391,8 @@ mod tests {
 
     #[test]
     fn migrates_legacy_aliases_without_losing_rows() {
-        let path = std::env::temp_dir()
-            .join(format!("locallycloud-kms-legacy-{}", Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let db = Arc::new(StateDb::open(path).expect("state"));
         db.connection()
             .expect("db")
@@ -416,9 +415,8 @@ mod tests {
 
     #[test]
     fn encrypted_material_survives_restart_and_rejects_wrong_master() {
-        let path = std::env::temp_dir()
-            .join(format!("locallycloud-kms-{}", Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let db = Arc::new(StateDb::open(path).expect("state"));
         let scope = Scope::new("000000000000", "us-east-1");
         let record = KeyRecord {

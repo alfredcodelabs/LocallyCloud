@@ -11,7 +11,7 @@ struct Fixture {
     handler: CfnHandler,
     registry: Arc<ServiceRegistry>,
     db: StateDb,
-    root: std::path::PathBuf,
+    _root: tempfile::TempDir,
 }
 impl Fixture {
     fn new() -> Self {
@@ -28,11 +28,8 @@ impl Fixture {
             REGION.into(),
             ACCOUNT.into(),
         )));
-        let root = std::env::temp_dir().join(format!(
-            "locallycloud-cfn-contract-tests-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let db = StateDb::open(root.join("state.sqlite3")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let db = StateDb::open(root.path().join("state/state.sqlite3")).unwrap();
         let handler = CfnHandler {
             store: CfnStore::with_cipher(&db, StateCipher::with_key(&[9; 32])).unwrap(),
             ..CfnHandler::new(Arc::downgrade(&registry))
@@ -41,7 +38,7 @@ impl Fixture {
             handler,
             registry,
             db,
-            root,
+            _root: root,
         }
     }
     fn restart(&mut self) {
@@ -148,11 +145,6 @@ impl Fixture {
             .unwrap()
             .to_owned()
     }
-    async fn finish(self) {
-        let root = self.root.clone();
-        drop(self);
-        tokio::fs::remove_dir_all(root).await.unwrap();
-    }
 }
 fn queue(timeout: u32) -> Value {
     serde_json::json!({"Resources":{"Queue":{"Type":"AWS::SQS::Queue","Properties":{"VisibilityTimeout":timeout}},"Other":{"Type":"AWS::SQS::Queue"}}})
@@ -215,7 +207,6 @@ async fn dhcp_replacement_rollback_restores_the_association_on_the_same_vpc() {
     assert_eq!(status, 200);
     assert!(String::from_utf8_lossy(&response)
         .contains(&format!("<dhcpOptionsId>{original}</dhcpOptionsId>")));
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -265,7 +256,6 @@ async fn unsupported_generated_secret_update_preserves_rollback() {
             .as_deref()
             .is_some_and(|reason| reason.contains("changing GenerateSecretString in place"))
     }));
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -330,7 +320,6 @@ async fn protection_and_policy_survive_restart_and_guard_actual_resources() {
     f.restart();
     f.ok("DeleteStack", &[]).await;
     assert_eq!(f.terminal().await.status, StackStatus::DeleteComplete);
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -392,7 +381,6 @@ async fn retention_recovers_failed_delete_without_losing_bucket_objects() {
     assert_eq!(status, 200);
     assert_eq!(bytes, b"preserved"[..]);
     drop(provisioner);
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -466,7 +454,6 @@ async fn parameter_constraints_previous_template_and_resource_lookups_share_the_
         .await
         .0
         .is_client_error());
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -541,7 +528,6 @@ async fn request_receipts_survive_restart_reject_changed_payloads_and_label_even
         events.matches("<ClientRequestToken>").count(),
         updated.events.len()
     );
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -648,7 +634,6 @@ async fn scoped_imports_resolve_native_properties_and_protect_exports_across_res
         f.terminal_named("Producer").await.status,
         StackStatus::DeleteComplete
     );
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -786,7 +771,6 @@ async fn url_documents_are_snapshotted_and_changesets_expose_the_processed_templ
     assert!(!processed.contains("AWS::Serverless::SimpleTable"));
     assert!(original.contains("AWS::Serverless::SimpleTable"));
     drop(provisioner);
-    f.finish().await;
 }
 
 struct ScopedGate {
@@ -874,7 +858,6 @@ async fn controls_require_stack_permission_and_global_reads_cannot_smuggle_stack
                 | "cloudformation:ListImports"
         ))
         .all(|(_, resource)| resource == "*"));
-    f.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -909,7 +892,6 @@ async fn blocked_metadata_commit_does_not_stall_the_async_runtime() {
         .is_success());
     assert!(created.0.is_success(), "{}", created.1);
     assert_eq!(f.terminal().await.status, StackStatus::CreateComplete);
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -935,7 +917,6 @@ async fn aws_template_validation_rejects_empty_resources_and_unknown_intrinsics_
             .list_with_deleted(ACCOUNT, REGION)
             .is_empty());
     }
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -966,7 +947,6 @@ async fn validate_template_sam_reports_the_transform_capability() {
         );
         assert!(summary.contains("<DeclaredTransforms>"), "{summary}");
     }
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -993,7 +973,6 @@ async fn validate_template_counts_unicode_characters_at_the_measured_aws_boundar
             }
         }
     }
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -1046,7 +1025,6 @@ async fn change_set_history_survives_later_updates_and_stale_previews_cannot_run
     let stack = f.terminal().await;
     assert_eq!(stack.status, StackStatus::UpdateComplete);
     assert_eq!(stack.revision, 3);
-    f.finish().await;
 }
 
 fn failing_update(timeout: u32) -> Value {
@@ -1128,7 +1106,6 @@ async fn rollback_stack_restores_a_failed_update_and_removes_a_failed_creation()
         .await
         .unwrap();
     assert_eq!(status, 400, "the created queue must be deleted");
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -1167,7 +1144,6 @@ async fn cancel_update_stack_rolls_back_through_resource_compensation() {
         .iter()
         .any(|event| event.reason.as_deref() == Some("Stack update cancelled")));
     assert_eq!(f.queue_visibility(&url).await, "30");
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -1204,7 +1180,6 @@ async fn resources_to_skip_accepts_only_resources_whose_rollback_failed() {
     assert!(recovered.events.iter().any(|event| {
         event.logical_id == "Queue" && event.reason.as_deref() == Some(rollback::SKIPPED_REASON)
     }));
-    f.finish().await;
 }
 
 async fn kinesis(f: &Fixture, operation: &str, body: Value) -> (u16, Value) {
@@ -1312,7 +1287,6 @@ async fn kinesis_name_change_replaces_the_stream_and_rollback_keeps_its_records(
         .reason
         .as_deref()
         .is_some_and(|reason| reason.contains("resharding"))));
-    f.finish().await;
 }
 
 async fn sqs(f: &Fixture, operation: &str, body: Value) -> (u16, Value) {
@@ -1409,7 +1383,6 @@ async fn create_only_changes_replace_resources_and_rollback_keeps_the_original()
         .as_deref()
         .is_some_and(|reason| reason.contains("custom-named resource requires replacing"))));
     assert_eq!(url(&kept_name), second);
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -1432,7 +1405,6 @@ async fn missing_iam_capability_uses_the_sdk_modeled_error_code_before_effects()
         .store
         .list_with_deleted(ACCOUNT, REGION)
         .is_empty());
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -1449,7 +1421,6 @@ async fn get_template_summary_accepts_bodies_beyond_the_validate_template_limit(
         "Metadata":{"Padding":"x".repeat(documents::SUMMARY_TEMPLATE_BYTES)}});
     let (status, xml) = f.call("GetTemplateSummary", &[body(&oversized)]).await;
     assert!(status.is_client_error(), "{xml}");
-    f.finish().await;
 }
 
 #[tokio::test]
@@ -1478,7 +1449,6 @@ async fn allowed_patterns_apply_to_defaults_and_updates_without_changing_failed_
         after.resources[0].physical_id
     );
     assert_eq!(after.status, StackStatus::CreateComplete);
-    f.finish().await;
 }
 
 #[tokio::test]

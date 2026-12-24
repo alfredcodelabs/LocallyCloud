@@ -34,6 +34,7 @@ time.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 locallycloud-ssm.workspace = true
 locallycloud-dynamodb.workspace = true
 locallycloud-analytics.workspace = true

@@ -608,6 +608,8 @@ pub struct Executor {
             Arc<crate::xray_daemon::TraceRoots>,
         ),
     >,
+    #[cfg(test)]
+    _fixture_root: Option<tempfile::TempDir>,
 }
 
 /// The X-Ray daemon endpoint inside a VPC guest's network namespace: the guest-loopback
@@ -961,6 +963,8 @@ impl Executor {
             init_timeout: INIT_TIMEOUT,
             sampler: crate::trace_header::Sampler::default(),
             xray_daemons: DashMap::new(),
+            #[cfg(test)]
+            _fixture_root: None,
         }
     }
 
@@ -4138,23 +4142,65 @@ mod tests {
         broker: Arc<InvocationBroker>,
         behavior: GuestBehavior,
     ) -> (Executor, Arc<std::sync::atomic::AtomicUsize>) {
-        let base = serve_runtime_api(broker.clone()).await;
-        let tmp = std::env::temp_dir().join(format!("lc-exec-{}", Uuid::new_v4()));
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let exec = Executor::new(
+        let exec = fixture_executor(
             broker,
-            Arc::new(CodeStore::new(tmp.join("code"))),
-            tmp.join("rootfs"),
             Arc::new(InProcessGuest {
                 behavior,
                 starts: starts.clone(),
             }),
+        )
+        .await;
+        (exec, starts)
+    }
+
+    async fn fixture_executor(
+        broker: Arc<InvocationBroker>,
+        runtime: Arc<dyn ComputeRuntime>,
+    ) -> Executor {
+        let base = serve_runtime_api(broker.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut exec = Executor::new(
+            broker,
+            Arc::new(CodeStore::new(root.path().join("code"))),
+            root.path().join("rootfs"),
+            runtime,
             base,
             "http://127.0.0.1:4566",
             "test",
             "test",
         );
-        (exec, starts)
+        exec._fixture_root = Some(root);
+        exec
+    }
+
+    #[tokio::test]
+    async fn executor_fixture_removes_state_when_dropped_or_unwound() {
+        let exec = build_executor(
+            Arc::new(InvocationBroker::new()),
+            GuestBehavior::EchoUppercaseLen,
+        )
+        .await;
+        let root = exec.rootfs_root.parent().unwrap().to_owned();
+        tokio::fs::create_dir_all(&exec.rootfs_root).await.unwrap();
+        tokio::fs::write(exec.rootfs_root.join("fixture"), b"state")
+            .await
+            .unwrap();
+        drop(exec);
+        assert!(!root.exists());
+
+        let exec = build_executor(
+            Arc::new(InvocationBroker::new()),
+            GuestBehavior::EchoUppercaseLen,
+        )
+        .await;
+        let root = exec.rootfs_root.parent().unwrap().to_owned();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _exec = exec;
+            panic!("fixture interrupted");
+        }));
+        assert!(unwind.is_err());
+        assert!(!root.exists());
     }
 
     #[tokio::test]
@@ -4409,8 +4455,8 @@ mod tests {
     #[tokio::test]
     async fn recovery_only_collects_unlocked_prestart_rootfs() {
         let broker = Arc::new(InvocationBroker::new());
-        let (first, _) = build_executor_tracked(broker, GuestBehavior::EchoUppercaseLen).await;
-        let second = Executor::new(
+        let (mut first, _) = build_executor_tracked(broker, GuestBehavior::EchoUppercaseLen).await;
+        let mut second = Executor::new(
             first.broker.clone(),
             first.code_store.clone(),
             first.rootfs_root.clone(),
@@ -4430,6 +4476,7 @@ mod tests {
         first.mark_rootfs_starting("starting").unwrap();
         let unknown = first.rootfs_root.join("unknown");
         std::fs::create_dir_all(&unknown).unwrap();
+        second._fixture_root = first._fixture_root.take();
         drop(first); // Simulates process death: lock descriptors close without teardown.
         second.reserve_rootfs("trigger").unwrap();
         assert!(!second.rootfs_root.join("building").exists());
@@ -4560,13 +4607,13 @@ mod tests {
     #[tokio::test]
     async fn confirmed_orphan_is_reaped_only_after_owner_lock_closes() {
         let broker = Arc::new(InvocationBroker::new());
-        let (first, _) = build_executor_tracked(broker, GuestBehavior::EchoUppercaseLen).await;
+        let (mut first, _) = build_executor_tracked(broker, GuestBehavior::EchoUppercaseLen).await;
         first.reserve_rootfs("orphan").unwrap();
         std::fs::create_dir_all(first.rootfs_root.join("orphan")).unwrap();
         std::fs::write(first.rootfs_root.join("orphan/payload"), b"data").unwrap();
         first.mark_rootfs_starting("orphan").unwrap();
         first.mark_rootfs_running("orphan").unwrap();
-        let second = Executor::new(
+        let mut second = Executor::new(
             first.broker.clone(),
             first.code_store.clone(),
             first.rootfs_root.clone(),
@@ -4578,6 +4625,7 @@ mod tests {
         );
         second.recover_orphaned_guests().await;
         assert!(first.rootfs_root.join("orphan/payload").exists());
+        second._fixture_root = first._fixture_root.take();
         drop(first);
         second.recover_orphaned_guests().await;
         assert!(!second.rootfs_root.join("orphan").exists());
@@ -6354,22 +6402,15 @@ mod tests {
 
     async fn trace_executor(fail: bool) -> (Executor, Arc<Mutex<Vec<String>>>) {
         let broker = Arc::new(InvocationBroker::new());
-        let base = serve_runtime_api(broker.clone()).await;
-        let tmp = std::env::temp_dir().join(format!("lc-exec-{}", Uuid::new_v4()));
         let traces = Arc::new(Mutex::new(Vec::new()));
-        let exec = Executor::new(
+        let exec = fixture_executor(
             broker,
-            Arc::new(CodeStore::new(tmp.join("code"))),
-            tmp.join("rootfs"),
             Arc::new(TraceRecordingGuest {
                 traces: traces.clone(),
                 fail,
             }),
-            base,
-            "http://127.0.0.1:4566",
-            "test",
-            "test",
-        );
+        )
+        .await;
         (exec, traces)
     }
 
@@ -6614,23 +6655,16 @@ mod tests {
             "000000000000".into(),
         )));
         let broker = Arc::new(InvocationBroker::new());
-        let base = serve_runtime_api(broker.clone()).await;
-        let tmp = std::env::temp_dir().join(format!("lc-exec-{}", Uuid::new_v4()));
         let envs = Arc::new(Mutex::new(Vec::new()));
         let traces = Arc::new(Mutex::new(Vec::new()));
-        let exec = Executor::new(
+        let exec = fixture_executor(
             broker,
-            Arc::new(CodeStore::new(tmp.join("code"))),
-            tmp.join("rootfs"),
             Arc::new(XrayGuest {
                 envs: envs.clone(),
                 traces: traces.clone(),
             }),
-            base,
-            "http://127.0.0.1:4566",
-            "test",
-            "test",
         )
+        .await
         .with_service_registry(Arc::downgrade(&registry));
         let (account, region) = ("123456789012", "eu-west-1");
 

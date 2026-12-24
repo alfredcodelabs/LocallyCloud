@@ -1032,10 +1032,9 @@ mod kms_boundary_tests {
     async fn persisted_secret_survives_handler_restart_with_metadata_and_ciphertext() {
         use locallycloud_state::resource_lifetimes::{self, ResourceKind};
         let (_, _, registry) = setup();
-        let path = std::env::temp_dir()
-            .join(format!("locallycloud-sm-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
-        let state = Arc::new(locallycloud_state::StateDb::open(path.clone()).unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
+        let state = Arc::new(locallycloud_state::StateDb::open(path).unwrap());
         let handler =
             SecretsManagerHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
         let created = handler.handle(request("CreateSecret", json!({"Name":"durable","SecretString":"secret-canary","Tags":[{"Key":"team","Value":"data"}]}))).await;
@@ -1101,15 +1100,13 @@ mod kms_boundary_tests {
             1
         );
         drop(restarted);
-        drop(path);
     }
 
     #[tokio::test]
     async fn sqlite_failure_never_acknowledges_secret_write() {
         let (_, _, registry) = setup();
-        let path = std::env::temp_dir()
-            .join(format!("locallycloud-sm-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(locallycloud_state::StateDb::open(path).unwrap());
         let handler =
             SecretsManagerHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
