@@ -442,6 +442,61 @@ async fn replacing_main_route_table_commits_both_tables_or_neither() {
 }
 
 #[tokio::test]
+async fn replacing_route_preserves_target_on_failed_commit_and_restores_new_target() {
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let (vpc, subnets, _) = base(&handler).await;
+    let table = id(
+        &ok(&handler, &format!("Action=CreateRouteTable&VpcId={vpc}")).await,
+        "routeTableId",
+    );
+    let mut interfaces = Vec::new();
+    for subnet in subnets {
+        let xml = ok(
+            &handler,
+            &format!("Action=CreateNetworkInterface&SubnetId={subnet}"),
+        )
+        .await;
+        interfaces.push(id(&xml, "networkInterfaceId"));
+    }
+    let route = format!("RouteTableId={table}&DestinationCidrBlock=192.0.2.0%2F24");
+    let replace = format!(
+        "Action=ReplaceRoute&{route}&NetworkInterfaceId={}",
+        interfaces[1]
+    );
+    let (_, missing) = call(&handler, "111", "us-east-1", &replace).await;
+    assert!(missing.contains("Use CreateRoute instead."));
+    ok(
+        &handler,
+        &format!(
+            "Action=CreateRoute&{route}&NetworkInterfaceId={}",
+            interfaces[0]
+        ),
+    )
+    .await;
+    db.sql("CREATE TRIGGER fail_replace_route BEFORE UPDATE ON ec2_records WHEN NEW.kind='route-table' BEGIN SELECT RAISE(ABORT,'injected replacement failure'); END;");
+    assert_eq!(call(&handler, "111", "us-east-1", &replace).await.0, 500);
+    let describe = format!("Action=DescribeRouteTables&RouteTableId.1={table}");
+    let original_target = format!("<networkInterfaceId>{}</networkInterfaceId>", interfaces[0]);
+    let new_target = format!("<networkInterfaceId>{}</networkInterfaceId>", interfaces[1]);
+    for owner in [&handler, &db.handler(7).unwrap()] {
+        let xml = ok(owner, &describe).await;
+        assert!(xml.contains(&original_target));
+        assert!(!xml.contains(&new_target));
+    }
+    db.sql("DROP TRIGGER fail_replace_route");
+    assert!(ok(&handler, &replace)
+        .await
+        .contains("<return>true</return>"));
+    let restored = db.handler(7).unwrap();
+    let xml = ok(&restored, &describe).await;
+    assert!(!xml.contains(&original_target));
+    assert!(xml.contains(&format!(
+        "{new_target}<state>active</state><origin>CreateRoute</origin>"
+    )));
+}
+
+#[tokio::test]
 async fn persistence_failure_keeps_topology_and_multi_entity_operations_unchanged() {
     let db = TestDb::new();
     let handler = db.handler(7).unwrap();

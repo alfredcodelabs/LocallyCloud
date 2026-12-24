@@ -628,6 +628,15 @@ impl Provisioner {
         logical_id: &str,
         props: &Value,
     ) -> Result<ResolvedResource, CfnError> {
+        self.write_ec2_route("CreateRoute", logical_id, props).await
+    }
+
+    async fn write_ec2_route(
+        &self,
+        operation: &str,
+        logical_id: &str,
+        props: &Value,
+    ) -> Result<ResolvedResource, CfnError> {
         validate_network_properties(logical_id, "AWS::EC2::Route", props)?;
         let fields = [
             "RouteTableId",
@@ -644,7 +653,7 @@ impl Provisioner {
                 .map(|value| (*name, value))
         })
         .collect::<Vec<_>>();
-        self.call_ec2("CreateRoute", &fields, logical_id).await?;
+        self.call_ec2(operation, &fields, logical_id).await?;
         let table = required_property(props, "RouteTableId", logical_id)?;
         let cidr = required_property(props, "DestinationCidrBlock", logical_id)?;
         Ok(ResolvedResource {
@@ -711,19 +720,14 @@ impl Provisioner {
         if previous == props || kind == "AWS::EC2::EIP" || kind == "AWS::EC2::InternetGateway" {
             return Ok(current.clone());
         }
-        // A target change preserves the route's physical identity. Restore it if EC2 rejects the new target.
+        // Replace the target atomically when the route keeps its physical identity.
         if kind == "AWS::EC2::Route"
             && previous.get("RouteTableId") == props.get("RouteTableId")
             && previous.get("DestinationCidrBlock") == props.get("DestinationCidrBlock")
         {
-            self.delete_ec2_route(previous).await?;
-            return match self.ec2_route(logical_id, props).await {
-                Ok(next) => Ok(next),
-                Err(error) => match self.ec2_route(logical_id, previous).await {
-                    Ok(_) => Err(error),
-                    Err(cleanup) => Err(with_cleanup_failure(error, cleanup)),
-                },
-            };
+            return self
+                .write_ec2_route("ReplaceRoute", logical_id, props)
+                .await;
         }
         // The stack reconciler retains the previous physical resource until dependents have
         // switched successfully, and can re-adopt it unchanged during rollback.
@@ -1128,7 +1132,7 @@ mod tests {
             .unwrap();
         let route_props = json!({"RouteTableId":table.ref_value,"DestinationCidrBlock":"0.0.0.0/0","NatGatewayId":nat.ref_value});
         let route = p.ec2_route("Route", &route_props).await.unwrap();
-        // Invalid target replacement restores the live route, rather than silently deleting it.
+        // A rejected replacement leaves the live route intact.
         let mut invalid = route_props.clone();
         invalid["NatGatewayId"] = json!("nat-missing");
         assert!(p
@@ -1151,6 +1155,33 @@ mod tests {
             .await
             .unwrap();
         assert!(xml.contains(&format!("<natGatewayId>{}</natGatewayId>", nat.ref_value)));
+        let gateway_route = json!({
+            "RouteTableId": table.ref_value,
+            "DestinationCidrBlock": "0.0.0.0/0",
+            "GatewayId": gateway.ref_value,
+        });
+        let updated = p
+            .update_ec2_network(
+                "Route",
+                "AWS::EC2::Route",
+                &route,
+                &route_props,
+                &gateway_route,
+                Replacement::Update(ResourcePolicy::Delete),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.ref_value, route.ref_value);
+        let xml = p
+            .call_ec2(
+                "DescribeRouteTables",
+                &[("RouteTableId.1", &table.ref_value)],
+                "Table",
+            )
+            .await
+            .unwrap();
+        assert!(xml.contains(&format!("<gatewayId>{}</gatewayId>", gateway.ref_value)));
+        assert!(!xml.contains("<natGatewayId>"));
         let other = Provisioner::new(
             Arc::downgrade(&registry),
             "us-west-2".into(),
@@ -1161,7 +1192,7 @@ mod tests {
             .await
             .is_err());
         assert!(p.delete_ec2_eip(&eip.ref_value).await.is_err());
-        p.deprovision("AWS::EC2::Route", &route.ref_value, &route_props)
+        p.deprovision("AWS::EC2::Route", &route.ref_value, &gateway_route)
             .await
             .unwrap();
         p.deprovision("AWS::EC2::NatGateway", &nat.ref_value, &nat_props)

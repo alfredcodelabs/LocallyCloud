@@ -347,6 +347,11 @@ enum RouteTarget {
     BlackholeNatGateway(String),
 }
 
+enum RouteWrite {
+    Create,
+    Replace,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct InternetGateway {
     id: String,
@@ -1607,7 +1612,8 @@ impl Ec2Handler {
             "CreateRouteTable" => self.create_route_table(key, &req.account_id, input),
             "DescribeRouteTables" => self.describe_route_tables(key, input),
             "DeleteRouteTable" => self.delete_route_table(key, input),
-            "CreateRoute" => self.create_route(key, input),
+            "CreateRoute" => self.write_route(key, input, RouteWrite::Create),
+            "ReplaceRoute" => self.write_route(key, input, RouteWrite::Replace),
             "DeleteRoute" => self.delete_route(key, input),
             "AssociateRouteTable" => self.associate_route_table(key, input),
             "ReplaceRouteTableAssociation" => self.replace_route_table_association(key, input),
@@ -2235,7 +2241,12 @@ impl Ec2Handler {
         Ok("<return>true</return>".into())
     }
 
-    fn create_route(&self, key: (String, String), input: &Input) -> Result<String, Ec2Error> {
+    fn write_route(
+        &self,
+        key: (String, String),
+        input: &Input,
+        write: RouteWrite,
+    ) -> Result<String, Ec2Error> {
         input.allow(&[
             "Action",
             "Version",
@@ -2320,13 +2331,21 @@ impl Ec2Handler {
             }
             RouteTarget::NatGateway(nat_id.into())
         };
-        let mut table = scope.route_tables.get(id).unwrap().clone();
-        if table.routes.contains_key(&destination) {
-            return Err(Ec2Error::new(
+        match (write, table.routes.get(&destination)) {
+            (RouteWrite::Create, Some(_)) => return Err(Ec2Error::new(
                 "RouteAlreadyExists",
                 "The route already exists",
-            ));
+            )),
+            (RouteWrite::Replace, None) => return Err(Ec2Error::new(
+                "InvalidParameterValue",
+                format!("There is no route defined for '{destination}' in the route table. Use CreateRoute instead."),
+            )),
+            (RouteWrite::Replace, Some(RouteTarget::Local)) => {
+                return Err(Ec2Error::unsupported("replacing the local route"));
+            }
+            (RouteWrite::Create, None) | (RouteWrite::Replace, Some(_)) => {}
         }
+        let mut table = table.clone();
         table.routes.insert(destination, target);
         self.persist(&key, &[Change::put("route-table", id, &table)?])?;
         scope.route_tables.insert(id.into(), table);
@@ -3805,6 +3824,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "DescribeRouteTables",
         "DeleteRouteTable",
         "CreateRoute",
+        "ReplaceRoute",
         "DeleteRoute",
         "AssociateRouteTable",
         "ReplaceRouteTableAssociation",

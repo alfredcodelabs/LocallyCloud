@@ -335,7 +335,11 @@ impl Ec2Handler {
                     "network-interface",
                     input.required("NetworkInterfaceId")?,
                 )),
-                "DeleteRouteTable" | "CreateRoute" | "DeleteRoute" | "AssociateRouteTable" => {
+                "DeleteRouteTable"
+                | "CreateRoute"
+                | "ReplaceRoute"
+                | "DeleteRoute"
+                | "AssociateRouteTable" => {
                     resources.push(arn("route-table", input.required("RouteTableId")?));
                     if action == "AssociateRouteTable" {
                         resources.push(arn("subnet", input.required("SubnetId")?));
@@ -448,7 +452,7 @@ impl Ec2Handler {
                     .and_then(|tail| tail.split_once('/'))
                 {
                     match (action, kind) {
-                        ("ReplaceRouteTableAssociation", "route-table") => {
+                        ("ReplaceRoute" | "ReplaceRouteTableAssociation", "route-table") => {
                             resource_context.insert("ec2:RouteTableID".into(), vec![id.into()]);
                         }
                         ("ReplaceRouteTableAssociation", "subnet") => {
