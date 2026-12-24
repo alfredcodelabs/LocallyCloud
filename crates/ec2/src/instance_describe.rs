@@ -1,36 +1,31 @@
 //! Query operations for native instance capacity and attributes.
 use std::borrow::Cow;
 
-use super::images::{
-    filter_matches, ARCHITECTURE, LOCAL_IMAGE_HTTP_INSTANCE_TYPE, LOCAL_IMAGE_HTTP_MEMORY_MIB,
-    LOCAL_IMAGE_HTTP_VCPUS,
-};
+use std::fmt::Write as _;
+
+use super::images::filter_matches;
+use super::instance_types;
 use super::{
-    escape, Change, Ec2Error, Ec2Handler, Input, InstanceState, ResourceKind, ServiceRequest,
+    escape, Change, Ec2Error, Ec2Handler, Input, InstanceState, QueryPage, QueryPageResource,
+    ResourceKind, ServiceRequest,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 const MAX_INSTANCE_TYPES: usize = 100;
-const MIN_PAGE_SIZE: u16 = 5;
-const MAX_PAGE_SIZE: u16 = 100;
-const BURSTABLE: bool = false;
+const TYPE_FILTERS: &[&str] = &[
+    "instance-type",
+    "memory-info.size-in-mib",
+    "processor-info.supported-architecture",
+    "vcpu-info.default-vcpus",
+    "burstable-performance-supported",
+];
 pub(super) const SOURCE_DEST_CHECK: &str = "sourceDestCheck";
 const SOURCE_DEST_CHECK_VALUE: &str = "SourceDestCheck.Value";
 
-pub(super) fn describe_types(input: &Input) -> Result<String, Ec2Error> {
-    let memory = LOCAL_IMAGE_HTTP_MEMORY_MIB.to_string();
-    let vcpus = LOCAL_IMAGE_HTTP_VCPUS.to_string();
-    let burstable = BURSTABLE.to_string();
-    let fields = [
-        ("instance-type", LOCAL_IMAGE_HTTP_INSTANCE_TYPE),
-        ("memory-info.size-in-mib", &memory),
-        ("processor-info.supported-architecture", ARCHITECTURE),
-        ("vcpu-info.default-vcpus", &vcpus),
-        ("burstable-performance-supported", &burstable),
-    ];
+pub(super) fn describe_types(request: &ServiceRequest, input: &Input) -> Result<String, Ec2Error> {
     input.allow_describe_with_members(
         "InstanceType",
-        &fields.map(|(name, _)| name),
+        TYPE_FILTERS,
         &["IncludeUnsupportedInRegion", "MaxResults", "NextToken"],
     )?;
     if !matches!(
@@ -42,22 +37,6 @@ pub(super) fn describe_types(input: &Input) -> Result<String, Ec2Error> {
             "IncludeUnsupportedInRegion must be true or false",
         ));
     }
-    if input.one("MaxResults")?.is_some_and(|value| {
-        !value
-            .parse::<u16>()
-            .is_ok_and(|value| (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&value))
-    }) {
-        return Err(Ec2Error::new(
-            "InvalidParameterValue",
-            format!("MaxResults must be between {MIN_PAGE_SIZE} and {MAX_PAGE_SIZE}"),
-        ));
-    }
-    if input.one("NextToken")?.is_some() {
-        return Err(Ec2Error::new(
-            "InvalidNextToken",
-            "Invalid pagination token",
-        ));
-    }
     let types = input.indexed("InstanceType")?;
     if types.len() > MAX_INSTANCE_TYPES {
         return Err(Ec2Error::new(
@@ -65,29 +44,71 @@ pub(super) fn describe_types(input: &Input) -> Result<String, Ec2Error> {
             format!("At most {MAX_INSTANCE_TYPES} instance types are supported per request"),
         ));
     }
-    if let Some(unknown) = types
-        .iter()
-        .find(|kind| *kind != LOCAL_IMAGE_HTTP_INSTANCE_TYPE)
-    {
+    let catalog = instance_types::catalog();
+    if let Some(unknown) = types.iter().find(|kind| !catalog.contains_key(*kind)) {
         return Err(Ec2Error::new(
             "InvalidParameterValue",
             format!("The instance type '{unknown}' is unavailable"),
         ));
     }
-    if !input.filters()?.into_iter().all(|(name, values)| {
-        fields.iter().any(|(field, value)| {
-            *field == name && values.iter().any(|pattern| filter_matches(pattern, value))
-        })
-    }) {
+    let page = QueryPage::parse(request, input, false, QueryPageResource::InstanceTypes)?;
+    let filters = input.filters()?;
+    input.dry_run()?;
+
+    let mut body = String::new();
+    let mut emitted = 0;
+    let mut last = None;
+    let mut next = None;
+    for (name, shape) in catalog {
+        if page.after.is_some_and(|after| name.as_str() <= after)
+            || (!types.is_empty() && !types.contains(name))
+        {
+            continue;
+        }
+        let memory = shape.capacity.memory_mib.to_string();
+        let vcpus = shape.capacity.vcpus.to_string();
+        let architecture = shape.capacity.architecture.as_str();
+        let burstable = shape.burstable.to_string();
+        let fields =
+            TYPE_FILTERS
+                .iter()
+                .zip([name.as_str(), &memory, architecture, &vcpus, &burstable]);
+        if !filters.iter().all(|(name, patterns)| {
+            fields.clone().any(|(field, value)| {
+                *field == name
+                    && patterns
+                        .iter()
+                        .any(|pattern| filter_matches(pattern, value))
+            })
+        }) {
+            continue;
+        }
+        if emitted == page.limit {
+            next = last;
+            break;
+        }
+        let _ = write!(
+            body,
+            "<item><instanceType>{}</instanceType><vCpuInfo><defaultVCpus>{vcpus}</defaultVCpus></vCpuInfo>\
+             <memoryInfo><sizeInMiB>{memory}</sizeInMiB></memoryInfo>\
+             <processorInfo><supportedArchitectures><item>{architecture}</item></supportedArchitectures></processorInfo>\
+             <burstablePerformanceSupported>{burstable}</burstablePerformanceSupported></item>",
+            escape(name),
+        );
+        emitted += 1;
+        last = Some(name);
+    }
+    if body.is_empty() {
         return Ok("<instanceTypeSet/>".into());
     }
-    Ok(format!(
-        "<instanceTypeSet><item><instanceType>{LOCAL_IMAGE_HTTP_INSTANCE_TYPE}</instanceType>\
-         <vCpuInfo><defaultVCpus>{vcpus}</defaultVCpus></vCpuInfo>\
-         <memoryInfo><sizeInMiB>{memory}</sizeInMiB></memoryInfo>\
-         <processorInfo><supportedArchitectures><item>{ARCHITECTURE}</item></supportedArchitectures></processorInfo>\
-         <burstablePerformanceSupported>{burstable}</burstablePerformanceSupported></item></instanceTypeSet>"
-    ))
+    let token = next.map_or_else(String::new, |last| {
+        format!(
+            "<nextToken>{}{}</nextToken>",
+            escape(&page.prefix),
+            escape(last)
+        )
+    });
+    Ok(format!("<instanceTypeSet>{body}</instanceTypeSet>{token}"))
 }
 
 impl Ec2Handler {
@@ -269,6 +290,7 @@ fn query_alias<'a>(
 mod tests {
     use super::*;
     use crate::tests::{call, id, instance_network, mock_runtime};
+    use crate::TEST_INSTANCE_TYPE;
 
     const ACCOUNT: &str = "111";
     const REGION: &str = "us-east-1";
@@ -279,16 +301,10 @@ mod tests {
         let request = "Action=DescribeInstanceTypes&InstanceType.1=t3.micro&Filter.1.Name=instance-type&Filter.1.Value.1=t3.*";
         let (status, body) = call(&h, ACCOUNT, REGION, request).await;
         assert_eq!(status, 200, "{body}");
-        assert_eq!(id(&body, "instanceType"), LOCAL_IMAGE_HTTP_INSTANCE_TYPE);
-        assert_eq!(
-            id(&body, "defaultVCpus"),
-            LOCAL_IMAGE_HTTP_VCPUS.to_string()
-        );
-        assert_eq!(
-            id(&body, "sizeInMiB"),
-            LOCAL_IMAGE_HTTP_MEMORY_MIB.to_string()
-        );
-        assert_eq!(id(&body, "burstablePerformanceSupported"), "false");
+        assert_eq!(id(&body, "instanceType"), "t3.micro");
+        assert_eq!(id(&body, "defaultVCpus"), "2");
+        assert_eq!(id(&body, "sizeInMiB"), "1024");
+        assert_eq!(id(&body, "burstablePerformanceSupported"), "true");
         let (status, empty) = call(&h, ACCOUNT, REGION, &request.replace("t3.*", "c7g.*")).await;
         assert_eq!(status, 200);
         assert!(empty.contains("<instanceTypeSet/>"));
@@ -298,10 +314,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn instance_types_page_only_over_matching_records_in_the_request_scope() {
+        let handler = Ec2Handler::default();
+        let request = "Action=DescribeInstanceTypes&MaxResults=5&Filter.1.Name=processor-info.supported-architecture&Filter.1.Value.1=arm64";
+        let (status, first) = call(&handler, ACCOUNT, REGION, request).await;
+        assert_eq!(status, 200, "{first}");
+        assert_eq!(first.matches("<instanceType>t4g.").count(), 5);
+        let next = format!("{request}&NextToken={}", id(&first, "nextToken"));
+        let (status, second) = call(&handler, ACCOUNT, REGION, &next).await;
+        assert_eq!(status, 200, "{second}");
+        assert_eq!(second.matches("<instanceType>t4g.").count(), 2);
+        assert!(!second.contains("<nextToken>"));
+        for name in ["small", "xlarge"] {
+            assert!(!first.contains(&format!("<instanceType>t4g.{name}</instanceType>")));
+            assert!(second.contains(&format!("<instanceType>t4g.{name}</instanceType>")));
+        }
+        let (status, body) = call(&handler, "222", REGION, &next).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("InvalidNextToken"));
+    }
+
+    #[tokio::test]
     async fn describes_owned_instance_defaults_and_the_primary_attachment() {
         let h = Ec2Handler::with_instance_runtime(mock_runtime(false).await);
         let (_, subnet, _) = instance_network(&h).await;
-        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}");
+        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}");
         let (status, body) = call(&h, ACCOUNT, REGION, &launch).await;
         assert_eq!(status, 200, "{body}");
         let instance_id = id(&body, "instanceId");

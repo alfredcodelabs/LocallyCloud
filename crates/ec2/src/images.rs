@@ -1,3 +1,4 @@
+use super::Architecture;
 use super::{ec2_id_suffix, escape, Ec2Error, Ec2Handler, Input, ServiceRequest};
 use axum::http::StatusCode;
 use locallycloud_core::integration::authorization::AuthorizationError;
@@ -6,38 +7,19 @@ use serde::Deserialize;
 pub struct LocalImage {
     pub id: &'static str,
     pub architecture: &'static str,
-    pub instance_type: &'static str,
     pub port: u16,
-    pub vcpus: u32,
-    pub memory_mib: u32,
     pub executable: &'static str,
-}
-
-impl LocalImage {
-    pub fn supports_launch(&self, image_id: &str, instance_type: &str) -> bool {
-        self.id == image_id && self.instance_type == instance_type
-    }
 }
 
 pub const LOCAL_IMAGE_HTTP: LocalImage = LocalImage {
     id: "ami-locallycloud-http",
-    architecture: if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x86_64"
-    },
-    instance_type: "t3.micro",
+    architecture: Architecture::NATIVE.as_str(),
     port: 8080,
-    vcpus: 2,
-    memory_mib: 1024,
     executable: "/bin/httpd",
 };
 
 pub const LOCAL_IMAGE_HTTP_ID: &str = LOCAL_IMAGE_HTTP.id;
-pub const LOCAL_IMAGE_HTTP_INSTANCE_TYPE: &str = LOCAL_IMAGE_HTTP.instance_type;
 pub const LOCAL_IMAGE_HTTP_PORT: u16 = LOCAL_IMAGE_HTTP.port;
-pub const LOCAL_IMAGE_HTTP_VCPUS: u32 = LOCAL_IMAGE_HTTP.vcpus;
-pub const LOCAL_IMAGE_HTTP_MEMORY_MIB: u32 = LOCAL_IMAGE_HTTP.memory_mib;
 pub(super) const ARCHITECTURE: &str = LOCAL_IMAGE_HTTP.architecture;
 const STATE: &str = "available";
 const IMAGE_TYPE: &str = "machine";

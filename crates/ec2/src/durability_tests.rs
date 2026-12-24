@@ -499,7 +499,7 @@ async fn interrupted_instance_restores_stopped_without_runtime_or_endpoint() {
     let mut handler = db.handler(7).unwrap();
     handler.runtime = Some(Arc::new(UnusedRuntime));
     let (_, subnets, groups) = base(&handler).await;
-    let form=format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken=interrupted",subnets[0],groups[1]);
+    let form=format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken=interrupted",subnets[0],groups[1]);
     let request = super::tests::request("111", "us-east-1", &form);
     let input = Input::parse(&request).unwrap();
     let spec = match handler.prepare_instance(&request, &input, None).unwrap() {
@@ -601,7 +601,7 @@ async fn stopped_fixture(runtime: Arc<dyn InstanceRuntime>) -> (TestDb, Ec2Handl
     let mut handler = db.handler(7).unwrap();
     handler.runtime = Some(runtime.clone());
     let (_, subnets, groups) = base(&handler).await;
-    let form=format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}",subnets[0],groups[1]);
+    let form=format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}",subnets[0],groups[1]);
     let request = super::tests::request("111", "us-east-1", &form);
     let spec = match handler
         .prepare_instance(&request, &Input::parse(&request).unwrap(), None)
@@ -614,6 +614,96 @@ async fn stopped_fixture(runtime: Arc<dyn InstanceRuntime>) -> (TestDb, Ec2Handl
     let mut handler = db.handler(7).unwrap();
     handler.runtime = Some(runtime);
     (db, handler, spec)
+}
+
+#[tokio::test]
+async fn instance_capacity_reaches_runtime_after_restore_and_invalid_types_allocate_nothing() {
+    let db = TestDb::new();
+    let runtime = super::tests::mock_runtime(false).await;
+    let mut handler = db.handler(7).unwrap();
+    handler.runtime = Some(runtime.clone());
+    let (_, subnets, _) = base(&handler).await;
+    let launch = |kind| {
+        format!(
+        "Action=RunInstances&ImageId={LOCAL_IMAGE_HTTP_ID}&InstanceType={kind}&MinCount=1&MaxCount=1&SubnetId={}",
+        subnets[0]
+    )
+    };
+    let other_architecture = match Architecture::NATIVE {
+        Architecture::X86_64 => "t4g.small",
+        Architecture::Arm64 => "t3.small",
+    };
+    let query = "Action=DescribeNetworkInterfaces";
+    let before = ok(&handler, query).await;
+    for (kind, code) in [
+        ("t5.micro", "InvalidInstanceType"),
+        (other_architecture, "InvalidParameterValue"),
+    ] {
+        let (status, body) = call(&handler, "111", "us-east-1", &launch(kind)).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains(&format!("<Code>{code}</Code>")), "{body}");
+    }
+    assert!(runtime.started_capacities.lock().unwrap().is_empty());
+    assert_eq!(
+        before.matches("<networkInterfaceId>").count(),
+        ok(&handler, query)
+            .await
+            .matches("<networkInterfaceId>")
+            .count()
+    );
+
+    let small = TEST_INSTANCE_TYPE.replace(".micro", ".small");
+    let mut ids = Vec::new();
+    for kind in [TEST_INSTANCE_TYPE, &small] {
+        let instance = ok(&handler, &launch(kind)).await;
+        ids.push(id(&instance, "instanceId"));
+    }
+    let expected = [1024, 2048].map(|memory_mib| InstanceCapacity {
+        architecture: Architecture::NATIVE,
+        vcpus: 2,
+        memory_mib,
+    });
+    assert_eq!(*runtime.started_capacities.lock().unwrap(), expected);
+
+    drop(handler);
+    let mut restored = db.handler(7).unwrap();
+    restored.runtime = Some(runtime.clone());
+    for id in &ids {
+        ok(
+            &restored,
+            &format!("Action=StartInstances&InstanceId.1={id}"),
+        )
+        .await;
+    }
+    assert_eq!(
+        *runtime.started_capacities.lock().unwrap(),
+        [expected, expected].concat()
+    );
+    for id in ids {
+        ok(
+            &restored,
+            &format!("Action=TerminateInstances&InstanceId.1={id}"),
+        )
+        .await;
+    }
+}
+
+#[test]
+fn legacy_instance_records_preserve_the_original_demo_capacity() {
+    let legacy = serde_json::json!({
+        "instance_id": "i-legacy",
+        "image_id": LOCAL_IMAGE_HTTP_ID,
+        "instance_type": "t3.micro",
+        "vpc_id": "vpc-legacy",
+        "subnet_id": "subnet-legacy",
+        "private_ip": "10.0.0.5",
+        "security_group_ids": [],
+        "guest_port": LOCAL_IMAGE_HTTP_PORT
+    });
+    let spec: InstanceSpec = serde_json::from_value(legacy).unwrap();
+    assert_eq!(spec.capacity.architecture, Architecture::NATIVE);
+    assert_eq!(spec.capacity.vcpus, 2);
+    assert_eq!(spec.capacity.memory_mib, 1024);
 }
 
 #[tokio::test]
@@ -1001,7 +1091,7 @@ async fn cancelled_start_and_run_retain_operation_permit_until_lifecycle_finishe
         let form = if action == "StartInstances" {
             format!("Action=StartInstances&InstanceId.1={}", spec.instance_id)
         } else {
-            format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}",spec.subnet_id,spec.security_group_ids[0])
+            format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}",spec.subnet_id,spec.security_group_ids[0])
         };
         let owner = handler.clone();
         let client = tokio::spawn(async move { call(&owner, "111", "us-east-1", &form).await });
@@ -1094,7 +1184,7 @@ async fn live_fixture(runtime: Arc<dyn InstanceRuntime>) -> (TestDb, Ec2Handler,
     let mut handler = db.handler(7).unwrap();
     handler.runtime = Some(runtime);
     let (_, subnets, groups) = base(&handler).await;
-    let body=ok(&handler,&format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}",subnets[0],groups[1])).await;
+    let body=ok(&handler,&format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}",subnets[0],groups[1])).await;
     let id = id(&body, "instanceId");
     let spec = handler.scopes.lock().unwrap()[&("111".into(), "us-east-1".into())].instances[&id]
         .spec

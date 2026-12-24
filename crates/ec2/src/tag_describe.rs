@@ -214,7 +214,7 @@ mod tests {
     async fn instance_tag_reads_match_terraform_and_hide_foreign_tags() {
         let handler = Ec2Handler::with_instance_runtime(mock_runtime(false).await);
         let (_, subnet, _) = instance_network(&handler).await;
-        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=Name&TagSpecification.1.Tag.1.Value=Web%26API");
+        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=Name&TagSpecification.1.Tag.1.Value=Web%26API");
         let (status, body) = call(&handler, "111", "us-east-1", &launch).await;
         assert_eq!(status, 200, "{body}");
         let instance_id = id(&body, "instanceId");

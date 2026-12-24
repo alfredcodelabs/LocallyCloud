@@ -17,8 +17,8 @@ use locallycloud_core::integration::ecs::{
 };
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{
-    InstanceLaunchIdentity, InstanceRuntime, InstanceSpec, InstanceStartError, IMAGE_ROOTFS_ENV,
-    LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_MEMORY_MIB, LOCAL_IMAGE_HTTP_VCPUS,
+    Architecture, InstanceCapacity, InstanceLaunchIdentity, InstanceRuntime, InstanceSpec,
+    InstanceStartError, IMAGE_ROOTFS_ENV, LOCAL_IMAGE_HTTP,
 };
 use tokio::net::TcpStream;
 
@@ -27,7 +27,6 @@ mod metadata;
 use metadata::MetadataSetup;
 
 const CPU_UNITS_PER_VCPU: u32 = 1024;
-const DEMO_CPU_UNITS: u32 = LOCAL_IMAGE_HTTP_VCPUS * CPU_UNITS_PER_VCPU;
 
 fn configured_path<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -114,6 +113,7 @@ struct InstanceBoot {
     starting: AtomicBool,
     vpc_id: String,
     zone: String,
+    capacity: InstanceCapacity,
     placement: Arc<tokio::sync::Mutex<()>>,
     stopping: tokio::sync::watch::Sender<bool>,
 }
@@ -254,7 +254,8 @@ impl InstanceRuntime for Ec2OciRuntime {
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
     ) -> Result<(), InstanceStartError> {
-        if !LOCAL_IMAGE_HTTP.supports_launch(&spec.image_id, &spec.instance_type)
+        if LOCAL_IMAGE_HTTP.id != spec.image_id
+            || spec.capacity.architecture != Architecture::NATIVE
             || spec.guest_port != LOCAL_IMAGE_HTTP.port
         {
             return Err(InstanceStartError::UnsupportedImage);
@@ -275,6 +276,7 @@ impl InstanceRuntime for Ec2OciRuntime {
             return Err(InstanceStartError::RootfsNotDirectory);
         }
         let runtime = self.runtime()?;
+        let capacity = spec.capacity;
         let task = TaskSpec {
             working_dir: None,
             mounts: Vec::new(),
@@ -286,8 +288,8 @@ impl InstanceRuntime for Ec2OciRuntime {
                 spec.guest_port.to_string(),
             ],
             env: Default::default(),
-            memory_mb: LOCAL_IMAGE_HTTP_MEMORY_MIB,
-            vcpu_count: LOCAL_IMAGE_HTTP_VCPUS,
+            memory_mb: capacity.memory_mib,
+            vcpu_count: capacity.vcpus,
         };
         let zone = identity.availability_zone.to_owned();
         let tls = if identity.profile.is_some() {
@@ -308,6 +310,7 @@ impl InstanceRuntime for Ec2OciRuntime {
             starting: AtomicBool::new(true),
             vpc_id: spec.vpc_id.clone(),
             zone,
+            capacity,
             placement: Arc::new(tokio::sync::Mutex::new(())),
             stopping: tokio::sync::watch::channel(false).0,
         });
@@ -328,7 +331,7 @@ impl InstanceRuntime for Ec2OciRuntime {
                 &task,
                 spec.guest_port,
                 Duration::from_secs(self.config.startup_timeout_secs),
-                DEMO_CPU_UNITS,
+                capacity.vcpus * CPU_UNITS_PER_VCPU,
                 setup,
             )
             .await;
@@ -458,8 +461,8 @@ impl ContainerInstanceRuntime for Ec2OciRuntime {
         Ok(VerifiedContainerInstance {
             instance_id,
             boot_id: boot_id.to_owned(),
-            cpu_units: DEMO_CPU_UNITS,
-            memory_mib: LOCAL_IMAGE_HTTP_MEMORY_MIB,
+            cpu_units: boot.capacity.vcpus * CPU_UNITS_PER_VCPU,
+            memory_mib: boot.capacity.memory_mib,
         })
     }
 
@@ -547,6 +550,11 @@ mod tests {
             instance_id: "i-owned-test".into(),
             image_id: "ami-locallycloud-http".into(),
             instance_type: "t3.micro".into(),
+            capacity: InstanceCapacity {
+                architecture: Architecture::NATIVE,
+                vcpus: 2,
+                memory_mib: 1024,
+            },
             vpc_id: "vpc-owned".into(),
             subnet_id: "subnet-owned".into(),
             private_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),

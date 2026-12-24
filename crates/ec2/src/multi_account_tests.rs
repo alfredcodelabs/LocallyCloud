@@ -331,9 +331,9 @@ async fn all_existing_resource_mutations_reject_foreign_scopes_before_side_effec
     let owned = topology(&handler, OWNER).await;
     let mut mutations = foreign_mutations(&owned);
     mutations.extend(remaining_foreign_mutations(&handler, &owned).await);
-    let instance = id(&ok(&handler, OWNER, &format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken=owner-instance",owned.subnet, owned.group)).await,"instanceId");
+    let instance = id(&ok(&handler, OWNER, &format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken=owner-instance",owned.subnet, owned.group)).await,"instanceId");
     mutations.extend([
-        (format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken=owner-instance", owned.subnet,owned.group), "InvalidSubnetID.NotFound"),
+        (format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken=owner-instance", owned.subnet,owned.group), "InvalidSubnetID.NotFound"),
         (format!("Action=TerminateInstances&InstanceId.1={instance}"), "InvalidInstanceID.NotFound"),
         (format!("Action=StartInstances&InstanceId.1={instance}"), "InvalidInstanceID.NotFound"),
     ]);
@@ -512,7 +512,7 @@ async fn nat_and_all_eni_producers_share_occupied_addresses_without_cross_accoun
                 .parse::<Ipv4Addr>()
                 .unwrap()
         );
-        let instance = ok(&handler, account, &format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}", network.subnet, network.group)).await;
+        let instance = ok(&handler, account, &format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}", network.subnet, network.group)).await;
         let instance_ip: Ipv4Addr = id(&instance, "privateIpAddress").parse().unwrap();
         assert_eq!(
             instance_ip,
@@ -1046,7 +1046,7 @@ async fn shared_tokens_route_across_network_owners_with_regional_and_zonal_scope
         "networkInterfaceId",
     );
     let run_form = |subnet: &str, group: &str| {
-        format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={group}&ClientToken=zonal-cross-owner")
+        format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={group}&ClientToken=zonal-cross-owner")
     };
     let original_run_request = run_form(&a.subnet, &a_group);
     let same_zone_run_request = run_form(&c.subnet, &c_group);
@@ -1103,7 +1103,7 @@ async fn terminated_instance_tokens_restore_after_subnet_deletion_in_every_names
         ("instance-token-v2", "account"),
         ("instance-token-v3", "zonal"),
     ] {
-        let form = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken={raw}", network.subnet, network.group);
+        let form = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}&ClientToken={raw}", network.subnet, network.group);
         let instance = id(&ok(&handler, OWNER, &form).await, "instanceId");
         if kind != "instance-token-v3" {
             let token_key = (OWNER.into(), "us-east-1a".into(), raw.into());

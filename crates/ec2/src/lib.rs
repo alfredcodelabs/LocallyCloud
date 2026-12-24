@@ -18,15 +18,21 @@ const XMLNS: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
 const INSTANCE_PLACEMENT_ZONE: &str = "Placement.AvailabilityZone";
 pub const IMAGE_ROOTFS_ENV: &str = "LOCALLYCLOUD_EC2_IMAGE_ROOTFS";
 
+#[cfg(test)]
+const TEST_INSTANCE_TYPE: &str = if cfg!(target_arch = "aarch64") {
+    "t4g.micro"
+} else {
+    "t3.micro"
+};
+
 mod dhcp;
 mod elastic_ips;
 mod images;
 mod instance_describe;
+mod instance_types;
 mod instance_user_data;
-pub use images::{
-    LocalImage, LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_INSTANCE_TYPE,
-    LOCAL_IMAGE_HTTP_MEMORY_MIB, LOCAL_IMAGE_HTTP_PORT, LOCAL_IMAGE_HTTP_VCPUS,
-};
+pub use images::{LocalImage, LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_PORT};
+pub use instance_types::{Architecture, InstanceCapacity};
 #[cfg(test)]
 mod durability_tests;
 #[cfg(test)]
@@ -169,6 +175,8 @@ pub struct InstanceSpec {
     pub instance_id: String,
     pub image_id: String,
     pub instance_type: String,
+    #[serde(default = "InstanceCapacity::legacy_demo")]
+    pub capacity: InstanceCapacity,
     pub vpc_id: String,
     pub subnet_id: String,
     pub private_ip: Ipv4Addr,
@@ -2469,14 +2477,18 @@ impl Ec2Handler {
         input.dry_run()?;
         let image = input.required("ImageId")?;
         let kind = input.required("InstanceType")?;
-        if !LOCAL_IMAGE_HTTP.supports_launch(image, kind) {
+        if image != LOCAL_IMAGE_HTTP_ID {
             return Err(Ec2Error::new(
                 "UnsupportedOperation",
-                format!(
-                    "Only {LOCAL_IMAGE_HTTP_ID} with {LOCAL_IMAGE_HTTP_INSTANCE_TYPE} is supported"
-                ),
+                format!("Only the {LOCAL_IMAGE_HTTP_ID} image is supported"),
             ));
         }
+        let instance_type = instance_types::catalog().get(kind).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidInstanceType",
+                format!("The instance type '{kind}' is unavailable"),
+            )
+        })?;
         if input.required("MinCount")? != "1" || input.required("MaxCount")? != "1" {
             return Err(Ec2Error::new(
                 "UnsupportedOperation",
@@ -2583,6 +2595,13 @@ impl Ec2Handler {
                     }
                 }
             }
+            if instance_type.capacity.architecture != Architecture::NATIVE {
+                return Err(Ec2Error::new(
+                    "InvalidParameterValue",
+                    format!("The architecture '{}' of the instance type does not match the architecture '{}' of the AMI",
+                        instance_type.capacity.architecture.as_str(), LOCAL_IMAGE_HTTP.architecture),
+                ));
+            }
             if !self.subnet_shared(&key.0, &req.account_id, &req.region, subnet_id) {
                 return Err(Ec2Error::new(
                     "InvalidSubnetID.NotFound",
@@ -2640,6 +2659,7 @@ impl Ec2Handler {
                 instance_id: input.resource_id("i"),
                 image_id: image.into(),
                 instance_type: kind.into(),
+                capacity: instance_type.capacity,
                 vpc_id: subnet.vpc_id.clone(),
                 subnet_id: subnet.id.clone(),
                 private_ip,
@@ -3576,7 +3596,7 @@ impl NativeHandler for Ec2Handler {
             "StartInstances" => self.start_instances(&request, &input).await,
             "DescribeInstances" => self.describe_instances(&request, &input).await,
             "DescribeInstanceAttribute" => self.describe_instance_attribute(&request, &input),
-            "DescribeInstanceTypes" => instance_describe::describe_types(&input),
+            "DescribeInstanceTypes" => instance_describe::describe_types(&request, &input),
             "DescribeTags" => self.describe_tags(&request, &input),
             "DescribeImages" => images::describe(&request, &input),
             "DescribeRegions" => regions::describe(&input),
@@ -3712,6 +3732,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
 enum QueryPageResource {
     NetworkAcls,
     Instances,
+    InstanceTypes,
     DhcpOptions,
     NetworkInterfaces,
     VpcEndpoints,
@@ -3737,6 +3758,14 @@ impl<'a> QueryPage<'a> {
         resource: QueryPageResource,
     ) -> Result<Self, Ec2Error> {
         let clamp_maximum = matches!(resource, QueryPageResource::VpcEndpoints);
+        let instance_types = matches!(resource, QueryPageResource::InstanceTypes);
+        // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceTypes.html
+        const INSTANCE_TYPE_MAX_RESULTS: usize = 100;
+        let maximum = if instance_types {
+            INSTANCE_TYPE_MAX_RESULTS
+        } else {
+            Self::MAX_RESULTS
+        };
         let (namespace, id_prefix, pagination_conflict, minimum) = match resource {
             QueryPageResource::Instances => (
                 "instances",
@@ -3744,6 +3773,7 @@ impl<'a> QueryPage<'a> {
                 "Pagination cannot be combined with instance IDs",
                 Self::MIN_RESULTS,
             ),
+            QueryPageResource::InstanceTypes => ("instance-types", "", "", Self::MIN_RESULTS),
             QueryPageResource::DhcpOptions => (
                 dhcp::RECORD,
                 "dopt-",
@@ -3789,23 +3819,19 @@ impl<'a> QueryPage<'a> {
                 .ok()
                 .map(|size| {
                     if clamp_maximum {
-                        size.min(Self::MAX_RESULTS)
+                        size.min(maximum)
                     } else {
                         size
                     }
                 })
-                .filter(|size| (minimum..=Self::MAX_RESULTS).contains(size))
+                .filter(|size| (minimum..=maximum).contains(size))
                 .ok_or_else(|| {
                     Ec2Error::new(
                         "InvalidParameterValue",
-                        format!(
-                            "MaxResults must be between {} and {}",
-                            minimum,
-                            Self::MAX_RESULTS
-                        ),
+                        format!("MaxResults must be between {minimum} and {maximum}",),
                     )
                 })?,
-            (None, Some(_)) => Self::MAX_RESULTS,
+            (None, Some(_)) => maximum,
             (None, None) => usize::MAX,
         };
         let prefix = format!("{namespace}:{}:{}:", req.account_id, req.region);
@@ -3813,7 +3839,13 @@ impl<'a> QueryPage<'a> {
             .map(|value| {
                 value
                     .strip_prefix(&prefix)
-                    .filter(|id| ec2_id_suffix(id, id_prefix).is_some())
+                    .filter(|id| {
+                        if instance_types {
+                            instance_types::catalog().contains_key(*id)
+                        } else {
+                            ec2_id_suffix(id, id_prefix).is_some()
+                        }
+                    })
                     .ok_or_else(|| Ec2Error::new("InvalidNextToken", "Invalid pagination token"))
             })
             .transpose()?;
@@ -6244,6 +6276,7 @@ mod tests {
         pub(super) running: std::sync::atomic::AtomicBool,
         pub(super) fail_start: std::sync::atomic::AtomicBool,
         pub(super) starts: std::sync::atomic::AtomicUsize,
+        pub(super) started_capacities: Mutex<Vec<InstanceCapacity>>,
         pub(super) profile: Mutex<Option<Ec2InstanceProfile>>,
         pub(super) fail_stop: std::sync::atomic::AtomicBool,
         pub(super) persistence_failure: Mutex<Option<Arc<StateDb>>>,
@@ -6253,11 +6286,12 @@ mod tests {
     impl InstanceRuntime for MockInstanceRuntime {
         async fn start_instance(
             &self,
-            _: &InstanceSpec,
+            spec: &InstanceSpec,
             identity: InstanceLaunchIdentity<'_>,
         ) -> Result<(), InstanceStartError> {
             self.starts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.started_capacities.lock().unwrap().push(spec.capacity);
             *self.profile.lock().unwrap() = identity.profile.cloned();
             if self.fail_start.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(InstanceStartError::RootfsNotConfigured);
@@ -6310,6 +6344,7 @@ mod tests {
             running: std::sync::atomic::AtomicBool::new(false),
             fail_start: std::sync::atomic::AtomicBool::new(fail_start),
             starts: std::sync::atomic::AtomicUsize::new(0),
+            started_capacities: Mutex::new(Vec::new()),
             fail_stop: std::sync::atomic::AtomicBool::new(false),
             persistence_failure: Mutex::new(None),
         })
@@ -6346,7 +6381,7 @@ mod tests {
     async fn describe_instances_paginates_filtered_tags_and_rejects_foreign_cursors() {
         let h = Ec2Handler::with_instance_runtime(mock_runtime(false).await);
         let (_, subnet, _) = instance_network(&h).await;
-        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=Name&TagSpecification.1.Tag.1.Value=");
+        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=Name&TagSpecification.1.Tag.1.Value=");
         let mut expected = Vec::new();
         for name in [
             "match", "match", "match", "other", "match", "match", "match",
@@ -6426,7 +6461,7 @@ mod tests {
         let runtime = mock_runtime(false).await;
         let h = Ec2Handler::with_instance_runtime(runtime);
         let (vpc, subnet, sg) = instance_network(&h).await;
-        let request = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={sg}&ClientToken=once");
+        let request = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={sg}&ClientToken=once");
         let (status, body) = call(&h, "111", "us-east-1", &request).await;
         assert_eq!(status, 200, "{body}");
         let instance = id(&body, "instanceId");
@@ -6498,7 +6533,7 @@ mod tests {
         let runtime = mock_runtime(true).await;
         let h = Ec2Handler::with_instance_runtime(runtime.clone());
         let (_, subnet, _) = instance_network(&h).await;
-        let request = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&ClientToken=failed");
+        let request = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}&ClientToken=failed");
         let (status, error) = call(&h, "111", "us-east-1", &request).await;
         assert_eq!(status, 500);
         assert!(error.contains("<Code>InternalError</Code>"));

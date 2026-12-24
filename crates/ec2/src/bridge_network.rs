@@ -195,7 +195,8 @@ mod tests {
                 spec: InstanceSpec {
                     instance_id: INSTANCE.into(),
                     image_id: "ami-local".into(),
-                    instance_type: "t3.micro".into(),
+                    instance_type: TEST_INSTANCE_TYPE.into(),
+                    capacity: InstanceCapacity::legacy_demo(),
                     vpc_id: VPC.into(),
                     subnet_id: SUBNET.into(),
                     private_ip: HOST_IP,

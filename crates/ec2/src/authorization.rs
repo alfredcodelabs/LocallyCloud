@@ -829,7 +829,7 @@ mod tests {
         let mut handler =
             Ec2Handler::with_instance_runtime(crate::tests::mock_runtime(false).await);
         let (_, subnet, _) = crate::tests::instance_network(&handler).await;
-        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}");
+        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}");
         let (status, body) = crate::tests::call(&handler, "111", "us-east-1", &launch).await;
         assert_eq!(status, 200, "{body}");
         let id = crate::tests::id(&body, "instanceId");
@@ -962,7 +962,7 @@ mod tests {
             role_id: "AROAORIGINAL".into(),
         };
         *policy.profile.lock().unwrap() = Some(profile.clone());
-        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={group}");
+        let launch = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={group}");
         let by_name = format!("{launch}&IamInstanceProfile.Name=web");
         let invalid = format!("{by_name}&IamInstanceProfile.Arn={}", profile.arn);
         assert_eq!(response(&handler, request(&invalid)).await.0, 400);
@@ -1019,7 +1019,7 @@ mod tests {
         let runtime = crate::tests::mock_runtime(false).await;
         let handler = register_with_instance_runtime(&registry, runtime.clone());
         let (vpc, subnet, group) = crate::tests::instance_network(&handler).await;
-        let form=format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType=t3.micro&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={group}");
+        let form=format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}&SecurityGroupId.1={group}");
         let req = crate::tests::request("111", "us-east-1", &form);
         let spec = match handler
             .prepare_instance(&req, &Input::parse(&req).unwrap(), None)

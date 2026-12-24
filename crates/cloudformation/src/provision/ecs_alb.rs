@@ -382,6 +382,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ("DockerLabels", "dockerLabels"),
                 ("ReadonlyRootFilesystem", "readonlyRootFilesystem"),
                 ("Environment", "environment"),
+                ("Secrets", "secrets"),
                 ("PortMappings", "portMappings"),
                 ("LogConfiguration", "logConfiguration"),
                 ("Cpu", "cpu"),
@@ -1541,6 +1542,7 @@ impl Provisioner {
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use locallycloud_ecs::TaskStartError;
     use std::sync::Arc;
     struct Runtime;
     #[async_trait]
@@ -1558,8 +1560,8 @@ mod tests {
         async fn start(
             &self,
             _: &locallycloud_ecs::TaskLaunch,
-        ) -> Result<locallycloud_ecs::TaskNetworkInfo, String> {
-            Err("injected image start failure".into())
+        ) -> Result<locallycloud_ecs::TaskNetworkInfo, TaskStartError> {
+            Err(TaskStartError::ImagePull)
         }
         async fn stop(&self, _: &str) -> Result<(), String> {
             Ok(())
@@ -1900,7 +1902,9 @@ mod tests {
             .update_ecs_alb("Service", SERVICE, &service, &reset, &scaled)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("injected image start failure"));
+        assert!(error
+            .to_string()
+            .contains(&TaskStartError::ImagePull.to_string()));
         let restored = describe().await.unwrap();
         assert_eq!(restored["services"][0]["desiredCount"], 0);
         assert_eq!(

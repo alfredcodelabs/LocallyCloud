@@ -37,7 +37,7 @@ mod tests {
     use super::*;
     use crate::durability_tests::TestDb;
     use crate::tests::{call, id, instance_network, mock_runtime};
-    use crate::{Ec2Handler, LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_INSTANCE_TYPE};
+    use crate::{Ec2Handler, LOCAL_IMAGE_HTTP_ID, TEST_INSTANCE_TYPE};
 
     const ACCOUNT: &str = "111";
     const REGION: &str = "us-east-1";
@@ -49,7 +49,7 @@ mod tests {
     async fn launch_query(handler: &Ec2Handler) -> String {
         let (_, subnet, _) = instance_network(handler).await;
         format!(
-            "Action=RunInstances&ImageId={LOCAL_IMAGE_HTTP_ID}&InstanceType={LOCAL_IMAGE_HTTP_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}"
+            "Action=RunInstances&ImageId={LOCAL_IMAGE_HTTP_ID}&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}"
         )
     }
 

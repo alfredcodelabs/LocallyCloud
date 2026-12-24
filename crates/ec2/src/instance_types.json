@@ -1,0 +1,21 @@
+{
+  "profiles": {
+    "burstable": { "burstable": true },
+    "burstable-x86": { "extends": ["burstable"], "architecture": "x86_64" },
+    "burstable-arm": { "extends": ["burstable"], "architecture": "arm64" },
+    "two-vcpus": { "vcpus": 2 },
+    "nano": { "extends": ["two-vcpus"], "memory_mib": 512 },
+    "micro": { "extends": ["two-vcpus"], "memory_mib": 1024 },
+    "small": { "extends": ["two-vcpus"], "memory_mib": 2048 },
+    "medium": { "extends": ["two-vcpus"], "memory_mib": 4096 },
+    "large": { "extends": ["two-vcpus"], "memory_mib": 8192 },
+    "xlarge": { "vcpus": 4, "memory_mib": 16384 },
+    "2xlarge": { "vcpus": 8, "memory_mib": 32768 }
+  },
+  "variants": [
+    {
+      "families": { "t3": "burstable-x86", "t3a": "burstable-x86", "t4g": "burstable-arm" },
+      "sizes": ["nano", "micro", "small", "medium", "large", "xlarge", "2xlarge"]
+    }
+  ]
+}
