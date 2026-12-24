@@ -413,8 +413,18 @@ async fn initialize_persistent_service_with_diagnostic<T: Send + 'static, E: Sen
     initialize: impl FnOnce() -> Result<T, E> + Send + 'static,
     diagnostic: impl FnOnce(E) -> (&'static str, Option<String>),
 ) -> T {
+    try_initialize_persistent_service(service, initialize, diagnostic)
+        .await
+        .unwrap_or_else(|| std::process::exit(4))
+}
+
+async fn try_initialize_persistent_service<T: Send + 'static, E: Send + 'static>(
+    service: &'static str,
+    initialize: impl FnOnce() -> Result<T, E> + Send + 'static,
+    diagnostic: impl FnOnce(E) -> (&'static str, Option<String>),
+) -> Option<T> {
     let (cause_code, hint) = match tokio::task::spawn_blocking(initialize).await {
-        Ok(Ok(value)) => return value,
+        Ok(Ok(value)) => return Some(value),
         Ok(Err(error)) => diagnostic(error),
         Err(_) => ("initializer_task_failed", None),
     };
@@ -431,7 +441,21 @@ async fn initialize_persistent_service_with_diagnostic<T: Send + 'static, E: Sen
     } else {
         observability::log_service_error(service, Some("startup"), "startup", cause_code, 500);
     }
-    std::process::exit(4);
+    None
+}
+
+async fn initialize_sqs(
+    registry: &ServiceRegistry,
+    initialize: impl FnOnce() -> Result<(), locallycloud_sqs::error::SqsError> + Send + 'static,
+) {
+    if try_initialize_persistent_service("sqs", initialize, |error| {
+        ("state_initialization_failed", Some(error.to_string()))
+    })
+    .await
+    .is_none()
+    {
+        locallycloud_sqs::service::register_unavailable(registry);
+    }
 }
 
 #[tokio::main]
@@ -775,11 +799,11 @@ async fn main() {
         SqsEndpointStrategy::Aws => locallycloud_sqs::QueueUrlStyle::Aws,
     };
     {
-        let registry = registry.clone();
+        let sqs_registry = registry.clone();
         let state = state.clone();
-        initialize_persistent_service("sqs", move || {
+        initialize_sqs(&registry, move || {
             locallycloud_sqs::register_with_state_and_runtime_config(
-                &registry,
+                &sqs_registry,
                 state,
                 queue_urls,
                 startup.sqs.runtime,
@@ -1425,5 +1449,113 @@ async fn main() {
     drop(state_lock);
     if let Ok(peer) = stop_response.await {
         server_control::acknowledge(peer).await;
+    }
+}
+
+#[cfg(test)]
+mod startup_isolation_tests {
+    use super::*;
+    use locallycloud_core::integration::InternalDispatcher;
+    use locallycloud_core::registry::Disposition;
+
+    #[tokio::test]
+    async fn failed_sqs_restore_keeps_other_services_available() {
+        let directory =
+            std::env::temp_dir().join(format!("lc-sqs-startup-{}", uuid::Uuid::new_v4()));
+        let path = directory.join("state.sqlite3");
+        let state = tokio::task::spawn_blocking(move || {
+            let state = Arc::new(locallycloud_state::StateDb::open(path).unwrap());
+            state.connection().unwrap().execute_batch(
+                "CREATE TABLE sqs_queues (arn TEXT PRIMARY KEY, state TEXT NOT NULL);
+                 INSERT INTO sqs_queues VALUES ('arn:aws:sqs:us-east-1:000000000000:orders', 'invalid');",
+            ).unwrap();
+            state
+        })
+        .await
+        .unwrap();
+        let registry = ServiceRegistry::with_known_services();
+        let sqs_registry = registry.clone();
+        let sqs_state = state.clone();
+        initialize_sqs(&registry, move || {
+            locallycloud_sqs::register_with_state(&sqs_registry, sqs_state)
+        })
+        .await;
+        let name = ServiceName::new("sqs");
+        assert_eq!(registry.disposition(&name), Disposition::Unavailable);
+        assert!(registry.native_handler(&name).is_none());
+
+        locallycloud_ssm::register_with_state(&registry, state).unwrap();
+        InternalDispatcher::ensure_standalone(&registry);
+        let dispatcher = registry.internal_dispatcher().unwrap();
+        let method = http::Method::POST;
+        let uri = http::Uri::from_static("/");
+        for (headers, body, mime, error) in [
+            (
+                http::HeaderMap::from_iter([
+                    (
+                        http::HeaderName::from_static("x-amz-target"),
+                        http::HeaderValue::from_static("AmazonSQS.ListQueues"),
+                    ),
+                    (
+                        http::HeaderName::from_static("x-amzn-query-mode"),
+                        http::HeaderValue::from_static("true"),
+                    ),
+                ]),
+                "{}",
+                "application/x-amz-json-1.0",
+                "com.amazonaws.sqs#InternalError",
+            ),
+            (
+                http::HeaderMap::from_iter([(
+                    http::header::AUTHORIZATION,
+                    http::HeaderValue::from_static(
+                        "AWS4-HMAC-SHA256 Credential=test/20261224/us-east-1/sqs/aws4_request",
+                    ),
+                )]),
+                "Action=ListQueues",
+                "application/xml",
+                "<Code>InternalError</Code>",
+            ),
+        ] {
+            let response = dispatcher
+                .dispatch(&method, &uri, &headers, body.into(), "sqs-restore")
+                .await;
+            assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(response.headers()[http::header::CONTENT_TYPE], mime);
+            if headers.contains_key("x-amzn-query-mode") {
+                assert_eq!(
+                    response.headers()["x-amzn-query-error"],
+                    "InternalError;Receiver"
+                );
+            }
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains(error));
+        }
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/x-amz-json-1.1"),
+        );
+        headers.insert(
+            "x-amz-target",
+            http::HeaderValue::from_static("AmazonSSM.DescribeParameters"),
+        );
+        let response = dispatcher
+            .dispatch(&method, &uri, &headers, "{}".into(), "ssm-ok")
+            .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["Parameters"],
+            serde_json::json!([])
+        );
+
+        drop(registry);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 }

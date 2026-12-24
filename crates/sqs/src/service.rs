@@ -767,6 +767,32 @@ pub fn register(registry: &Arc<ServiceRegistry>) {
     );
 }
 
+/// Keep SQS routed locally when its durable store cannot be restored.
+pub fn register_unavailable(registry: &ServiceRegistry) {
+    registry.register_unavailable(
+        ServiceName::new("sqs"),
+        ServiceMetadata::new(AwsProtocol::Json10, Some(TARGET_PREFIX)),
+        Arc::new(UnavailableSqs),
+    );
+}
+
+struct UnavailableSqs;
+
+#[async_trait]
+impl NativeHandler for UnavailableSqs {
+    async fn handle(&self, request: ServiceRequest) -> Response {
+        let protocol = match request
+            .headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(_) => Protocol::Json,
+            None => Protocol::Query,
+        };
+        error_response(SqsError::StorageUnavailable, &request, None, protocol)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

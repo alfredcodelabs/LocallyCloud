@@ -1128,8 +1128,8 @@ impl InternalDispatcher {
                         }
                     }
                 }
-                RouteDisposition::HandledNatively => {
-                    match registry.native_handler(&decision.service_name) {
+                RouteDisposition::HandledNatively | RouteDisposition::Unavailable => {
+                    match registry.local_handler(&decision.service_name) {
                         Some(handler) => {
                             let mut native_headers = headers.clone();
                             native_headers.remove("x-locallycloud-trusted-peer-ip");
@@ -1256,6 +1256,7 @@ impl InternalDispatcher {
                 disposition: match decision.disposition {
                     RouteDisposition::HandledNatively => crate::registry::Disposition::Native,
                     RouteDisposition::ProxiedToLegacy => crate::registry::Disposition::Proxied,
+                    RouteDisposition::Unavailable => crate::registry::Disposition::Unavailable,
                 },
                 started_at,
                 completed_at: SystemTime::now(),
@@ -1442,6 +1443,11 @@ impl InternalDispatcher {
                         .with_request_id(request_id.to_string());
                         render(err.render(protocol))
                     }
+                    RouteDisposition::Unavailable => render(
+                        AwsError::new("ServiceUnavailable", "service is unavailable", 503)
+                            .with_request_id(request_id.to_string())
+                            .render(protocol),
+                    ),
                     RouteDisposition::HandledNatively => {
                         match registry.native_handler(&decision.service_name) {
                             Some(handler) => {

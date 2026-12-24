@@ -18,11 +18,12 @@ pub enum ResolutionSource {
     DashboardSelection,
 }
 
-/// Whether the request is handled in-process or forwarded to the legacy backend.
+/// How the resolved service handles the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteDisposition {
     HandledNatively,
     ProxiedToLegacy,
+    Unavailable,
 }
 
 /// The outcome of routing a single request.
@@ -174,6 +175,7 @@ fn decide(
     let disposition = match registry.disposition(&name) {
         RegDisposition::Native => RouteDisposition::HandledNatively,
         RegDisposition::Proxied => RouteDisposition::ProxiedToLegacy,
+        RegDisposition::Unavailable => RouteDisposition::Unavailable,
     };
     RoutingDecision {
         service_name: name,

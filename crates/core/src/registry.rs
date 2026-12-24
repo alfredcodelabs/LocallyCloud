@@ -1,6 +1,6 @@
 //! Concurrent service registry.
 //!
-//! Maps each canonical AWS service name to its disposition (`Native` / `Proxied`) and the
+//! Maps each canonical AWS service name to its disposition and the
 //! protocol metadata the router and error mapper need. Every known service defaults to
 //! `Proxied`; a service is flipped to `Native` when its handler crate registers, without
 //! changing router resolution logic. See Requirements 7 and 8.
@@ -50,11 +50,12 @@ pub enum AwsProtocol {
     RestJson,
 }
 
-/// Whether a service is handled in-process or forwarded to the legacy backend.
+/// How requests to a service are handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
     Native,
     Proxied,
+    Unavailable,
 }
 
 /// Protocol metadata the router and error mapper rely on.
@@ -81,7 +82,7 @@ impl ServiceMetadata {
 pub struct ServiceEntry {
     pub disposition: Disposition,
     pub metadata: ServiceMetadata,
-    /// Present only for `Native` services registered with a handler.
+    /// Handler for a native service or its local unavailable response.
     pub handler: Option<Arc<dyn NativeHandler>>,
     /// Optional typed capability published atomically with a concrete Monitoring handler.
     metric_sink: Option<Arc<dyn MetricSink>>,
@@ -337,6 +338,22 @@ impl ServiceRegistry {
         self.register_native_entry(name, metadata, handler, NativeCapabilities::default());
     }
 
+    /// Keep a failed service routed locally with its protocol-specific error handler.
+    pub fn register_unavailable(
+        &self,
+        name: ServiceName,
+        metadata: ServiceMetadata,
+        handler: Arc<dyn NativeHandler>,
+    ) {
+        self.register_local_entry(
+            name,
+            metadata,
+            handler,
+            Disposition::Unavailable,
+            NativeCapabilities::default(),
+        );
+    }
+
     /// Register Monitoring and its typed receiver in one observable transition.
     pub fn register_native_with_metric_sink(
         &self,
@@ -439,6 +456,17 @@ impl ServiceRegistry {
         handler: Arc<dyn NativeHandler>,
         capabilities: NativeCapabilities,
     ) {
+        self.register_local_entry(name, metadata, handler, Disposition::Native, capabilities);
+    }
+
+    fn register_local_entry(
+        &self,
+        name: ServiceName,
+        metadata: ServiceMetadata,
+        handler: Arc<dyn NativeHandler>,
+        disposition: Disposition,
+        capabilities: NativeCapabilities,
+    ) {
         let NativeCapabilities {
             metric_sink,
             log_sink,
@@ -456,7 +484,7 @@ impl ServiceRegistry {
         self.services.insert(
             name,
             ServiceEntry {
-                disposition: Disposition::Native,
+                disposition,
                 metadata,
                 handler: Some(handler),
                 metric_sink,
@@ -482,6 +510,12 @@ impl ServiceRegistry {
                 .then(|| entry.handler.clone())
                 .flatten()
         })
+    }
+
+    pub(crate) fn local_handler(&self, name: &ServiceName) -> Option<Arc<dyn NativeHandler>> {
+        self.services
+            .get(name)
+            .and_then(|entry| entry.handler.clone())
     }
 
     /// Resolve the version-compatible metric sink of a concrete native service.
@@ -818,8 +852,7 @@ impl ServiceRegistry {
         self.services.get(name).map(|e| e.clone())
     }
 
-    /// Disposition of a service: `Native` only if registered as such, `Proxied` otherwise
-    /// (including unregistered services).
+    /// Disposition of a service. Unregistered services default to `Proxied`.
     pub fn disposition(&self, name: &ServiceName) -> Disposition {
         self.services
             .get(name)
@@ -902,11 +935,12 @@ impl AwsProtocol {
 }
 
 impl Disposition {
-    /// Stable label for status/UI reporting (`Native` = in-process, `Proxied` = forwarded).
+    /// Stable label for status/UI reporting.
     pub fn as_str(&self) -> &'static str {
         match self {
             Disposition::Native => "Native",
             Disposition::Proxied => "Proxied",
+            Disposition::Unavailable => "Unavailable",
         }
     }
 }
