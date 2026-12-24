@@ -19,6 +19,10 @@ use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::ecr::{
     EcrImage, EcrImageError, EcrImageLayer, EcrImageReference,
 };
+use locallycloud_core::integration::ecs::{
+    execution_layer_compressed, DOCKER_IMAGE_CONFIG, MAX_EXECUTION_BLOB_BYTES,
+    MAX_EXECUTION_LAYERS, MAX_IMAGE_CONFIG_BYTES, OCI_IMAGE_CONFIG,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -30,11 +34,6 @@ const MAX_UPLOADS: usize = 32;
 const STREAM_CHUNKS_IN_FLIGHT: usize = 2;
 pub(super) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub(super) const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
-const OCI_IMAGE_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
-const DOCKER_IMAGE_CONFIG: &str = "application/vnd.docker.container.image.v1+json";
-const MAX_IMAGE_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_EXECUTION_LAYERS: usize = 32;
-const MAX_EXECUTION_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct RepoKey {
@@ -615,12 +614,7 @@ impl RegistryV2Handler {
                 .as_array()?
                 .iter()
                 .map(|layer| {
-                    let compressed = match layer["mediaType"].as_str()? {
-                        "application/vnd.oci.image.layer.v1.tar" => false,
-                        "application/vnd.oci.image.layer.v1.tar+gzip"
-                        | "application/vnd.docker.image.rootfs.diff.tar.gzip" => true,
-                        _ => return None,
-                    };
+                    let compressed = execution_layer_compressed(layer["mediaType"].as_str()?)?;
                     Some((entry(layer)?, compressed))
                 })
                 .collect::<Option<Vec<_>>>()?;

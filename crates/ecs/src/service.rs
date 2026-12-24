@@ -12,8 +12,9 @@ use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
 use locallycloud_core::integration::ecs::{
-    ContainerInstanceRuntime, Ec2TaskPlacement, DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS,
-    DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT, DEFAULT_MINIMUM_HEALTHY_PERCENT,
+    ContainerInstanceRuntime, Ec2TaskPlacement, ImageSource,
+    DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS, DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT,
+    DEFAULT_MINIMUM_HEALTHY_PERCENT,
 };
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 #[cfg(test)]
@@ -259,6 +260,7 @@ pub enum TaskRuntimeStatus {
 pub enum TaskStartError {
     ImagePull,
     ImagePullDenied,
+    PublicImagePullDenied,
     ImageConfiguration,
     MissingCommand,
     InstanceUnavailable,
@@ -274,6 +276,7 @@ impl std::fmt::Display for TaskStartError {
         formatter.write_str(match self {
             Self::ImagePull => "The task image could not be pulled",
             Self::ImagePullDenied => "The execution role does not authorize the task image pull",
+            Self::PublicImagePullDenied => "The public registry denied the anonymous image pull",
             Self::ImageConfiguration => {
                 "The task image could not be unpacked or has an invalid configuration"
             }
@@ -895,29 +898,41 @@ impl EcsHandler {
             return if evaluator
                 .as_ref()
                 .is_some_and(|evaluator| evaluator.strict_sigv4_required())
-            {
+                && !matches!(
+                    ImageSource::parse(image, &scope.account, &scope.region),
+                    Ok(ImageSource::DockerHub { .. })
+                ) {
                 Err(EcsError::AccessDenied)
             } else {
                 Ok(())
             };
         };
+        let image = ImageSource::parse(image, &scope.account, &scope.region)
+            .map_err(|error| EcsError::Client(error.to_string()))?;
         let evaluator = evaluator.ok_or(EcsError::AccessDenied)?;
-        let prefix = format!("{}.dkr.ecr.{}.amazonaws.com/", scope.account, scope.region);
-        let repository = image
-            .strip_prefix(&prefix)
-            .and_then(|path| path.rsplit_once(':'))
-            .filter(|(repository, tag)| {
-                !repository.is_empty()
-                    && !tag.is_empty()
-                    && !repository.contains("..")
-                    && !tag.contains('/')
-            })
-            .map(|(repository, _)| repository)
-            .ok_or_else(|| {
-                EcsError::Client(
-                    "Execution-role image must use this account and region ECR repository".into(),
-                )
-            })?;
+        let role_request = |action: &str, resource: &str| ServiceRoleAuthorizationRequest {
+            execution_region: Some(scope.region.clone()),
+            delegated_caller: None,
+            caller_context: Default::default(),
+            source_arn: None,
+            caller: RequestIdentity {
+                account_id: scope.account.clone(),
+                access_key_id: None,
+                arn: None,
+            },
+            role_arn: role.into(),
+            service_principal: "ecs-tasks.amazonaws.com".into(),
+            action: action.into(),
+            resource: resource.into(),
+        };
+        let repository = match image {
+            ImageSource::LocalEcr { repository, .. } => repository,
+            ImageSource::DockerHub { .. } => {
+                return evaluator
+                    .authorize_service_role_trust(role_request("sts:AssumeRole", role))
+                    .map_err(|_| EcsError::AccessDenied);
+            }
+        };
         let resource = format!(
             "arn:aws:ecr:{}:{}:repository/{repository}",
             scope.region, scope.account
@@ -931,21 +946,7 @@ impl EcsHandler {
                 continue;
             }
             evaluator
-                .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
-                    execution_region: Some(scope.region.clone()),
-                    delegated_caller: None,
-                    caller_context: Default::default(),
-                    source_arn: None,
-                    caller: RequestIdentity {
-                        account_id: scope.account.clone(),
-                        access_key_id: None,
-                        arn: None,
-                    },
-                    role_arn: role.into(),
-                    service_principal: "ecs-tasks.amazonaws.com".into(),
-                    action: action.into(),
-                    resource: resource.into(),
-                })
+                .authorize_service_role_execution(role_request(action, resource))
                 .map_err(|_| EcsError::AccessDenied)?;
         }
         Ok(())

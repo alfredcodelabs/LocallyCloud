@@ -15,6 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+use sha2::{Digest, Sha256};
+
 const WHITEOUT_PREFIX: &str = ".wh.";
 const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
 /// Headers, PAX records and long names read between two entries. Bounds the memory `tar`
@@ -27,6 +29,14 @@ const ROOTFS_PREFIX: &str = "sha256-";
 const STAGING_PREFIX: &str = ".staging-";
 // Do not install set-user-ID or set-group-ID programs from image headers.
 const GUEST_MODE_MASK: u32 = 0o1777;
+
+pub fn linux_oci_architecture() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some("amd64"),
+        "aarch64" => Some("arm64"),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerCompression {
@@ -100,6 +110,10 @@ impl ImageDigest {
 
     fn directory_name(&self) -> String {
         format!("{ROOTFS_PREFIX}{}", self.0)
+    }
+
+    pub fn matches(&self, payload: &[u8]) -> bool {
+        self.0 == format!("{:x}", Sha256::digest(payload))
     }
 }
 

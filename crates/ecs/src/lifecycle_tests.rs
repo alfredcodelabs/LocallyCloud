@@ -971,8 +971,11 @@ impl locallycloud_core::integration::authorization::AuthorizationEvaluator for R
         assert_eq!(request.role_arn, "arn:aws:iam::111111111111:role/execution");
         assert!(matches!(
             request.action.as_str(),
-            "secretsmanager:GetSecretValue" | "ssm:GetParameter"
+            "secretsmanager:GetSecretValue" | "ssm:GetParameter" | "sts:AssumeRole"
         ));
+        if request.action == "sts:AssumeRole" {
+            assert_eq!(request.resource, request.role_arn);
+        }
         Ok(())
     }
     fn authorize_service_role_execution(
@@ -1163,6 +1166,37 @@ async fn roles_and_logs_require_runtime_capabilities_passrole_and_scoped_metadat
         launches[0].log_configuration.as_ref().unwrap().options["awslogs-group"],
         "/ecs/web"
     );
+}
+
+#[test]
+fn public_image_execution_checks_role_trust_without_requesting_ecr_permissions() {
+    let (handler, _, query) = fixture();
+    let policy = Arc::new(RolePolicy::default());
+    policy.deny_image.store(true, Ordering::SeqCst);
+    handler
+        .registry
+        .upgrade()
+        .unwrap()
+        .register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            query,
+            policy,
+        );
+    let scope = scope();
+    let role = Some("arn:aws:iam::111111111111:role/execution");
+    let public = "docker.io/library/alpine:3.22";
+    assert!(handler
+        .authorize_image_execution(&scope, role, public)
+        .is_ok());
+    assert!(handler
+        .authorize_image_execution(&scope, None, public)
+        .is_ok());
+    let local = "111111111111.dkr.ecr.us-east-1.amazonaws.com/web:1";
+    assert!(matches!(
+        handler.authorize_image_execution(&scope, role, local),
+        Err(EcsError::AccessDenied)
+    ));
 }
 
 #[tokio::test]

@@ -13,10 +13,12 @@ use std::time::Duration;
 use crate::ec2_runtime::{Ec2HostLifetime, Ec2OciRuntime, Ec2TaskBoot};
 use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
-use locallycloud_compute::oci_image::{LayerCompression, UnpackError, UnpackLimits, Unpacker};
+use locallycloud_compute::oci_image::{
+    linux_oci_architecture, LayerCompression, UnpackError, UnpackLimits, Unpacker,
+};
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState, TaskUser};
 use locallycloud_compute::youki::{IsolatedGuestSetup, TaskRootFilesystem, YoukiRuntime};
-use locallycloud_core::integration::ecs::Ec2TaskPlacement;
+use locallycloud_core::integration::ecs::{Ec2TaskPlacement, ImageSource};
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::InstanceRuntime;
 use locallycloud_ecs::{
@@ -25,6 +27,8 @@ use locallycloud_ecs::{
 use serde_json::Value;
 
 pub(crate) mod delegated;
+mod registry;
+use registry::{DockerHub, PullError};
 use tokio::io;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -32,6 +36,7 @@ use tokio::task::JoinHandle;
 pub struct EcsOciRuntime {
     registry: Weak<ServiceRegistry>,
     ecr: Arc<locallycloud_ecr::EcrHandler>,
+    docker_hub: DockerHub,
     ec2: Arc<locallycloud_ec2::Ec2Handler>,
     instances: Arc<Ec2OciRuntime>,
     runtime: Arc<Mutex<Option<Arc<YoukiRuntime>>>>,
@@ -385,6 +390,7 @@ impl EcsOciRuntime {
         Self {
             registry,
             ecr,
+            docker_hub: DockerHub::default(),
             ec2,
             instances,
             runtime: Arc::new(Mutex::new(None)),
@@ -465,7 +471,7 @@ impl TaskRuntime for EcsOciRuntime {
             .ok_or("Subnet or security group is unavailable")?;
         // Pull permissions and image bytes are checked together once the execution role
         // is available in start; admission must not decrypt unauthorized image layers.
-        parse_ecr_image(image, account, region)?;
+        ImageSource::parse(image, account, region).map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -475,7 +481,9 @@ impl TaskRuntime for EcsOciRuntime {
         account: &str,
         region: &str,
     ) -> Result<(), String> {
-        parse_ecr_image(image, account, region).map(|_| ())
+        ImageSource::parse(image, account, region)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     async fn start(&self, task: &TaskLaunch) -> Result<TaskNetworkInfo, TaskStartError> {
@@ -579,13 +587,44 @@ impl TaskRuntime for EcsOciRuntime {
 }
 
 impl EcsOciRuntime {
-    async fn start_task(
+    async fn pull_image(
         &self,
         task: &TaskLaunch,
-        mode: TaskNetworkMode<'_>,
-    ) -> Result<StartedTask, TaskStartError> {
-        let (repo, reference) = parse_ecr_image(&task.image, &task.account, &task.region)
-            .map_err(|_| TaskStartError::ImageConfiguration)?;
+    ) -> Result<locallycloud_ecr::ImageBlobs, TaskStartError> {
+        match ImageSource::parse(&task.image, &task.account, &task.region)
+            .map_err(|_| TaskStartError::ImageConfiguration)?
+        {
+            ImageSource::LocalEcr {
+                repository,
+                reference,
+            } => self.pull_local_image(task, repository, reference).await,
+            ImageSource::DockerHub {
+                repository,
+                reference,
+            } => self
+                .docker_hub
+                .pull(&repository, reference)
+                .await
+                .map_err(|error| match error {
+                    PullError::Denied => TaskStartError::PublicImagePullDenied,
+                    PullError::Reference | PullError::Manifest => {
+                        TaskStartError::ImageConfiguration
+                    }
+                    PullError::Unavailable
+                    | PullError::Limit
+                    | PullError::Integrity
+                    | PullError::Redirect
+                    | PullError::Transport(_) => TaskStartError::ImagePull,
+                }),
+        }
+    }
+
+    async fn pull_local_image(
+        &self,
+        task: &TaskLaunch,
+        repo: &str,
+        reference: &str,
+    ) -> Result<locallycloud_ecr::ImageBlobs, TaskStartError> {
         if let Some(role_arn) = &task.execution_role_arn {
             self.ecr
                 .authorize_image_pull(
@@ -610,12 +649,19 @@ impl EcsOciRuntime {
         {
             return Err(TaskStartError::ImagePullDenied);
         }
-        let (config, layers) = self
-            .ecr
+        self.ecr
             .image_blobs_async(&task.account, &task.region, repo, reference)
             .await
             .map_err(|_| TaskStartError::ImagePull)?
-            .ok_or(TaskStartError::ImagePull)?;
+            .ok_or(TaskStartError::ImagePull)
+    }
+
+    async fn start_task(
+        &self,
+        task: &TaskLaunch,
+        mode: TaskNetworkMode<'_>,
+    ) -> Result<StartedTask, TaskStartError> {
+        let (config, layers) = self.pull_image(task).await?;
         let task_id = task.task_id.clone();
         let work = locallycloud_compute::private_dir::work_dir("ecs");
         locallycloud_compute::private_dir::ensure(&work)
@@ -1018,22 +1064,6 @@ async fn serve_task_proxy(listener: TcpListener, context: TaskProxyContext) {
     }
 }
 
-fn parse_ecr_image<'a>(
-    image: &'a str,
-    account: &str,
-    region: &str,
-) -> Result<(&'a str, &'a str), String> {
-    let prefix = format!("{account}.dkr.ecr.{region}.amazonaws.com/");
-    let path = image
-        .strip_prefix(&prefix)
-        .ok_or("Image must be in the task account and region ECR registry")?;
-    let (repo, reference) = path.rsplit_once(':').ok_or("ECR image tag is required")?;
-    if repo.is_empty() || reference.is_empty() || repo.contains("..") || reference.contains('/') {
-        return Err("Invalid ECR image reference".into());
-    }
-    Ok((repo, reference))
-}
-
 fn install_resolver(root: &Path) -> std::io::Result<()> {
     let etc = root.join("etc");
     match fs::symlink_metadata(&etc) {
@@ -1216,11 +1246,7 @@ fn materialize(
     available_mappings: Option<GuestIdMappings>,
 ) -> Result<ImageDefaults, String> {
     let image: Value = serde_json::from_slice(config).map_err(|_| "Invalid OCI image config")?;
-    let architecture = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        _ => return Err("Unsupported host architecture".into()),
-    };
+    let architecture = linux_oci_architecture().ok_or("Unsupported host architecture")?;
     if image["architecture"] != architecture || image["os"] != "linux" {
         return Err("OCI image must be Linux and match the host architecture".into());
     }

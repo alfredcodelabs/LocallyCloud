@@ -10,6 +10,118 @@ pub const DEFAULT_MINIMUM_HEALTHY_PERCENT: u32 = 100;
 pub const DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT: u32 = 200;
 pub const DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS: u32 = 0;
 
+// Admission limits for OCI images loaded for execution, independent of registry storage.
+pub const MAX_IMAGE_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_EXECUTION_LAYERS: usize = 32;
+pub const MAX_EXECUTION_BLOB_BYTES: u64 = 256 * 1024 * 1024;
+
+pub const OCI_IMAGE_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+pub const DOCKER_IMAGE_CONFIG: &str = "application/vnd.docker.container.image.v1+json";
+
+pub fn execution_layer_compressed(media_type: &str) -> Option<bool> {
+    match media_type {
+        "application/vnd.oci.image.layer.v1.tar" => Some(false),
+        "application/vnd.oci.image.layer.v1.tar+gzip"
+        | "application/vnd.docker.image.rootfs.diff.tar.gzip" => Some(true),
+        _ => None,
+    }
+}
+
+pub const DOCKER_HUB_REGISTRY: &str = "registry-1.docker.io";
+const HUB: &str = "docker.io";
+const MAX_REPOSITORY_BYTES: usize = 255;
+const MAX_TAG_BYTES: usize = 128;
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("Unsupported or invalid ECS image reference")]
+pub struct ImageReferenceError;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageSource<'a> {
+    LocalEcr {
+        repository: &'a str,
+        reference: &'a str,
+    },
+    DockerHub {
+        repository: String,
+        reference: &'a str,
+    },
+}
+
+impl<'a> ImageSource<'a> {
+    pub fn parse(image: &'a str, account: &str, region: &str) -> Result<Self, ImageReferenceError> {
+        let local = format!("{account}.dkr.ecr.{region}.amazonaws.com/");
+        if let Some(path) = image.strip_prefix(&local) {
+            let (repository, reference) = split_reference(path)?;
+            return Ok(Self::LocalEcr {
+                repository,
+                reference,
+            });
+        }
+        let path = match image.split_once('/') {
+            Some((HUB | DOCKER_HUB_REGISTRY | "index.docker.io", path)) => path,
+            Some((host, _)) if host == "localhost" || host.contains(['.', ':']) => {
+                return Err(ImageReferenceError)
+            }
+            _ => image,
+        };
+        let (repository, reference) = split_reference(path)?;
+        let repository = if repository.contains('/') {
+            repository.to_owned()
+        } else {
+            format!("library/{repository}")
+        };
+        if repository.len() > MAX_REPOSITORY_BYTES {
+            return Err(ImageReferenceError);
+        }
+        Ok(Self::DockerHub {
+            repository,
+            reference,
+        })
+    }
+}
+
+fn split_reference(image: &str) -> Result<(&str, &str), ImageReferenceError> {
+    let (path, digest) = match image.split_once('@') {
+        Some((path, digest)) => {
+            if !digest.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            }) {
+                return Err(ImageReferenceError);
+            }
+            (path, Some(digest))
+        }
+        None => (image, None),
+    };
+    let (repository, tag) = path.rsplit_once(':').unwrap_or((path, "latest"));
+    if repository.len() > MAX_REPOSITORY_BYTES
+        || !repository.split('/').all(|component| {
+            let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+            component.as_bytes().first().is_some_and(alphanumeric)
+                && component.as_bytes().last().is_some_and(alphanumeric)
+                && !component.contains("..")
+                && component
+                    .as_bytes()
+                    .iter()
+                    .all(|byte| alphanumeric(byte) || matches!(byte, b'.' | b'_' | b'-'))
+        })
+        || tag.len() > MAX_TAG_BYTES
+        || !tag
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(ImageReferenceError);
+    }
+    Ok((repository, digest.unwrap_or(tag)))
+}
+
 pub struct VerifiedContainerInstance {
     pub instance_id: String,
     pub boot_id: String,
