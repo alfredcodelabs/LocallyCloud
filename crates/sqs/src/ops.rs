@@ -1700,18 +1700,17 @@ fn select_messages(
     fifo: bool,
     max: usize,
     visibility: i64,
+    now: Instant,
+    wall_time_ms: impl Fn() -> i64,
 ) -> Vec<Message> {
-    let now = Instant::now();
-    let blocked_groups: Vec<String> = if fifo {
+    let blocked_groups: Option<HashSet<String>> = fifo.then(|| {
         state
             .messages
             .iter()
             .filter(|m| m.is_in_flight(now))
             .filter_map(|m| m.group_id.clone())
             .collect()
-    } else {
-        Vec::new()
-    };
+    });
 
     let mut taken = Vec::with_capacity(max);
     for m in state.messages.iter_mut() {
@@ -1721,17 +1720,15 @@ fn select_messages(
         if !m.is_visible(now) {
             continue;
         }
-        if fifo {
-            if let Some(g) = &m.group_id {
-                if blocked_groups.contains(g) {
-                    continue;
-                }
-            }
+        if blocked_groups
+            .as_ref()
+            .zip(m.group_id.as_ref())
+            .is_some_and(|(groups, group)| groups.contains(group))
+        {
+            continue;
         }
         m.receive_count += 1;
-        if m.first_receive_ms.is_none() {
-            m.first_receive_ms = Some(now_ms());
-        }
+        m.first_receive_ms.get_or_insert_with(&wall_time_ms);
         m.visible_at = now + Duration::from_secs(visibility.max(0) as u64);
         m.receipt_handle = Some(format!("{}:{}", m.id, Uuid::new_v4()));
         taken.push(m.clone());
@@ -1905,7 +1902,8 @@ pub async fn receive_message(ctx: &Ctx<'_>, v: &Value) -> Result<Value, SqsError
             .with_queue_state(&q, move |store, q, state| {
                 expire_messages(store, q, state)?;
                 let visibility = vis_override.unwrap_or_else(|| state.visibility_timeout());
-                let mut selected = select_messages(state, q.fifo, max, visibility);
+                let mut selected =
+                    select_messages(state, q.fifo, max, visibility, Instant::now(), now_ms);
                 if let Some(db) = store.persistence() {
                     let hydrated = selected
                         .iter()
@@ -2935,4 +2933,67 @@ pub async fn cancel_message_move_task(ctx: &Ctx<'_>, v: &Value) -> Result<Value,
         SqsError::InvalidParameterValue("the specified task is no longer running".into())
     })?;
     Ok(json!({ "ApproximateNumberOfMessagesMoved": moved }))
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn fifo_groups_unblock_at_visibility_deadline_and_keep_enqueue_order() {
+        let store = SqsStore::new();
+        let result = store.insert_if_absent(
+            QueueArn::new("us-east-1", "000000000000", "orders.fifo"),
+            true,
+            BTreeMap::from([("ContentBasedDeduplication".into(), "true".into())]),
+            BTreeMap::new(),
+        );
+        let InsertResult::Inserted(queue) = result else {
+            panic!("expected a new queue");
+        };
+        let mut state = queue.state.blocking_lock();
+        for (body, group) in [
+            ("a1", "a"),
+            ("a2", "a"),
+            ("a3", "a"),
+            ("b1", "b"),
+            ("b2", "b"),
+        ] {
+            let input =
+                parse_send_input(&json!({"MessageBody": body, "MessageGroupId": group})).unwrap();
+            enqueue(&queue, None, &mut state, input, None).unwrap();
+        }
+
+        let now = Instant::now();
+        let visibility = 30;
+        let deadline = now + Duration::from_secs(30);
+        let select = |state: &mut QueueState, max, now, timestamp| {
+            select_messages(state, queue.fifo, max, visibility, now, || timestamp)
+                .into_iter()
+                .map(|message| {
+                    (
+                        message.body,
+                        message.receive_count,
+                        message.first_receive_ms,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            select(&mut state, 2, now, 100),
+            [("a1".into(), 1, Some(100)), ("a2".into(), 1, Some(100))]
+        );
+        assert_eq!(
+            select(&mut state, 10, deadline - Duration::from_millis(1), 200),
+            [("b1".into(), 1, Some(200)), ("b2".into(), 1, Some(200))]
+        );
+        assert_eq!(
+            select(&mut state, 10, deadline, 300),
+            [
+                ("a1".into(), 2, Some(100)),
+                ("a2".into(), 2, Some(100)),
+                ("a3".into(), 1, Some(300)),
+            ]
+        );
+    }
 }
