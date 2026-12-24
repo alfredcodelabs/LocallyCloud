@@ -1007,7 +1007,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ddb-cutover-{}", uuid::Uuid::new_v4()));
         let source = root.join("state.db");
         let state = StateDb::open(source.clone()).unwrap();
-        let lock = state.lock_runtime().unwrap();
+        let lock = super::super::lock_source(&source).unwrap();
         let connection = state.connection().unwrap();
         connection.execute_batch("CREATE TABLE locallycloud_service_engines(service TEXT PRIMARY KEY,engine TEXT NOT NULL); INSERT INTO locallycloud_service_engines VALUES('dynamodb','native'); CREATE TABLE native_fixture(payload TEXT); INSERT INTO native_fixture VALUES('native-row-preserved');").unwrap();
         drop(connection);

@@ -8,14 +8,14 @@ use locallycloud_core::{
     config::LocallyCloudConfig,
     registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry},
 };
-use locallycloud_state::StateDb;
+use locallycloud_state::{StateDb, StateLease};
 
 struct Server {
     endpoint: String,
     client: reqwest::Client,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
-    _state_lock: std::fs::File,
+    _state_lock: StateLease,
 }
 
 impl Drop for Server {

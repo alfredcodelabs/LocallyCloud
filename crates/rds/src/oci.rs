@@ -13,6 +13,7 @@ use locallycloud_compute::runtime::{
 };
 use locallycloud_compute::runtime_pack::{read_guest_file, RuntimePack, RuntimePacks};
 use locallycloud_compute::youki::YoukiRuntime;
+use locallycloud_state::StateLease;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -123,7 +124,7 @@ struct Slot {
 pub(super) struct Engine {
     root: PathBuf,
     config: crate::RdsRuntimeConfig,
-    root_lease: Arc<std::fs::File>,
+    root_lease: Arc<StateLease>,
     recovered: tokio::sync::OnceCell<()>,
     packs: Arc<RuntimePacks>,
     runtime: tokio::sync::OnceCell<Arc<YoukiRuntime>>,
@@ -132,7 +133,7 @@ pub(super) struct Engine {
 impl Engine {
     pub fn new(
         root: PathBuf,
-        root_lease: Arc<std::fs::File>,
+        root_lease: Arc<StateLease>,
         directory: PathBuf,
         config: crate::RdsRuntimeConfig,
     ) -> Self {
@@ -1095,7 +1096,7 @@ struct TaskLease {
     path: PathBuf,
     id: String,
     image: Arc<RuntimePack>,
-    root_lease: Arc<std::fs::File>,
+    root_lease: Arc<StateLease>,
     armed: bool,
 }
 impl TaskLease {

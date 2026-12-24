@@ -18,7 +18,7 @@ use locallycloud_compute::{
     runtime_pack::{RuntimePack, RuntimePacks, AMPLIFY_BACKEND_RUNTIME},
     youki::YoukiRuntime,
 };
-use locallycloud_state::{StateCipher, StateDb};
+use locallycloud_state::{StateCipher, StateDb, StateLease};
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs,
@@ -157,7 +157,7 @@ pub struct BackendRuntime {
     packs: Arc<RuntimePacks>,
     work: PathBuf,
     cipher: Arc<StateCipher>,
-    root_lease: OnceCell<File>,
+    root_lease: OnceCell<StateLease>,
     recovered: OnceCell<()>,
     lifecycle: Semaphore,
     admission: Arc<Semaphore>,

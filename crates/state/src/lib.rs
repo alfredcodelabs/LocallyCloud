@@ -5,7 +5,7 @@ pub mod resource_lifetimes;
 pub use cipher::{StateCipher, StateCipherError};
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,6 +38,17 @@ pub enum StateError {
 #[derive(Clone, Debug)]
 pub struct StateDb {
     path: PathBuf,
+}
+
+/// Exclusive ownership of a state file or service directory.
+#[derive(Debug)]
+pub struct StateLease(File);
+
+impl Drop for StateLease {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a descriptor until exec, even with CLOEXEC.
+        let _ = self.0.unlock();
+    }
 }
 
 impl StateDb {
@@ -151,7 +162,7 @@ impl StateDb {
 
     /// Hold this guard for a server or offline migration's lifetime. SQLite locks alone
     /// cannot protect independently cached service snapshots from another process.
-    pub fn lock_runtime(&self) -> Result<std::fs::File, StateError> {
+    pub fn lock_runtime(&self) -> Result<StateLease, StateError> {
         let mut path = self.path.as_os_str().to_owned();
         path.push(".runtime.lock");
         let file = OpenOptions::new()
@@ -167,12 +178,12 @@ impl StateDb {
                 "cannot acquire exclusive state lock; stop the other instance: {error}"
             ))
         })?;
-        Ok(file)
+        Ok(StateLease(file))
     }
 
     /// Keep the lease until every task accessing the service directory has finished.
     /// Locking the directory inode also covers aliases without a removable lockfile.
-    pub fn lock_directory(path: &Path) -> Result<std::fs::File, StateError> {
+    pub fn lock_directory(path: &Path) -> Result<StateLease, StateError> {
         Self::private_dir(path)?;
         let directory = OpenOptions::new()
             .read(true)
@@ -190,7 +201,7 @@ impl StateDb {
                 "cannot acquire exclusive data directory lock; stop the other instance or configure a different data directory: {error}"
             ))
         })?;
-        Ok(directory)
+        Ok(StateLease(directory))
     }
 
     pub fn path(&self) -> &Path {
@@ -246,12 +257,16 @@ mod tests {
                 .as_nanos()
         ));
         let first = StateDb::lock_directory(&root).unwrap();
+        // A duplicated descriptor extends the kernel lock lifetime just like a fork.
+        let inherited = first.0.try_clone().unwrap();
         assert!(StateDb::lock_directory(&root).is_err());
         assert!(StateDb::lock_directory(&root.join(".")).is_err());
         let other = root.join("independent");
         let separate = StateDb::lock_directory(&other).unwrap();
         drop(first);
         let reopened = StateDb::lock_directory(&root).unwrap();
+        drop(inherited);
+        assert!(StateDb::lock_directory(&root).is_err());
         drop(reopened);
         drop(separate);
         fs::remove_dir_all(root).unwrap();
@@ -290,10 +305,14 @@ mod tests {
         ));
         let state = StateDb::open(root.join("state.sqlite3")).unwrap();
         let guard = state.lock_runtime().unwrap();
+        let inherited = guard.0.try_clone().unwrap();
         let other = StateDb::open(state.path().to_owned()).unwrap();
         assert!(other.lock_runtime().is_err());
         drop(guard);
-        drop(other.lock_runtime().unwrap());
+        let reopened = other.lock_runtime().unwrap();
+        drop(inherited);
+        assert!(state.lock_runtime().is_err());
+        drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
 

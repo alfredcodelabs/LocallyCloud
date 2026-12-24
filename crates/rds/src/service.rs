@@ -219,7 +219,7 @@ struct Snapshot {
 
 pub struct RdsHandler {
     root: PathBuf,
-    root_lease: Arc<std::fs::File>,
+    root_lease: Arc<locallycloud_state::StateLease>,
     engine: Arc<OciEngine>,
     #[cfg(test)]
     host_override: Option<PostgresRuntime>,
