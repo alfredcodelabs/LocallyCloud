@@ -1045,7 +1045,7 @@ impl DescriptionPattern {
 }
 
 pub(super) fn selected_locations(
-    mut visible: BTreeMap<String, (String, String)>,
+    visible: BTreeMap<String, (String, String)>,
     ids: &[String],
     error: &'static str,
 ) -> Result<BTreeMap<String, (String, String)>, Ec2Error> {
@@ -1055,9 +1055,9 @@ pub(super) fn selected_locations(
     let mut selected = BTreeMap::new();
     for id in ids {
         let key = visible
-            .remove(id)
+            .get(id)
             .ok_or_else(|| Ec2Error::new(error, format!("The resource '{id}' does not exist")))?;
-        selected.insert(id.clone(), key);
+        selected.insert(id.clone(), key.clone());
     }
     Ok(selected)
 }

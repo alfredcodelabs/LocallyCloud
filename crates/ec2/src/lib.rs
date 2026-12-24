@@ -6616,6 +6616,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn describe_instances_returns_one_result_for_a_repeated_id() {
+        let h = Ec2Handler::with_instance_runtime(mock_runtime(false).await);
+        let (_, subnet, _) = instance_network(&h).await;
+        let (status, body) = call(
+            &h,
+            "111",
+            "us-east-1",
+            &format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let instance = id(&body, "instanceId");
+        let request =
+            format!("Action=DescribeInstances&InstanceId.1={instance}&InstanceId.2={instance}");
+        let (status, body) = call(&h, "111", "us-east-1", &request).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body.matches("<instanceId>").count(), 1);
+        assert_eq!(id(&body, "instanceId"), instance);
+
+        let request = format!("{request}&InstanceId.3=i-00000000000000000");
+        let (status, body) = call(&h, "111", "us-east-1", &request).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("<Code>InvalidInstanceID.NotFound</Code>"),
+            "{body}"
+        );
+        assert!(body.contains("i-00000000000000000"), "{body}");
+    }
+
+    #[tokio::test]
     async fn describe_instances_paginates_filtered_tags_and_rejects_foreign_cursors() {
         let h = Ec2Handler::with_instance_runtime(mock_runtime(false).await);
         let (_, subnet, _) = instance_network(&h).await;
