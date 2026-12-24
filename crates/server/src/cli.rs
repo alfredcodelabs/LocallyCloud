@@ -38,6 +38,10 @@ pub enum Command {
     Serve,
     Stop,
     OciSetupGate(String),
+    EcsRootfs(
+        crate::ecs_runtime::delegated::Operation,
+        Option<std::path::PathBuf>,
+    ),
     MigrateS3Encryption,
     InspectDynamoDbMigration,
     ApplyDynamoDbMigration(MigrationPolicy),
@@ -93,6 +97,16 @@ pub fn parse(arguments: &[String]) -> Result<Command, String> {
                 && locallycloud_compute::youki::is_setup_address(address) =>
         {
             Ok(Command::OciSetupGate(address.clone()))
+        }
+        [flag, operation, rest @ ..] if flag == crate::ecs_runtime::delegated::HELPER => {
+            use crate::ecs_runtime::delegated::Operation;
+            match (Operation::parse(operation), rest) {
+                (Some(Operation::Probe), []) => Ok(Command::EcsRootfs(Operation::Probe, None)),
+                (Some(op @ (Operation::Unpack | Operation::Trust | Operation::Remove)), [root]) => {
+                    Ok(Command::EcsRootfs(op, Some(root.into())))
+                }
+                _ => Err("invalid ECS rootfs worker arguments".into()),
+            }
         }
         [first, ..] => Err(format!("unexpected arguments after {first}")),
     }

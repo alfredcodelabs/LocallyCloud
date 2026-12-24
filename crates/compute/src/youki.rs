@@ -26,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+use crate::guest_ids::GuestIdMappings;
 use crate::runtime::{ComputeRuntime, RuntimeError, TaskHandle, TaskOutput, TaskSpec, TaskState};
 pub use crate::youki_setup::{is_setup_address, run_oci_setup_hook, IsolatedGuestSetup};
 use crate::youki_setup::{NamespaceFiles, NamespaceLease, SetupGate, SETUP_TIMEOUT};
@@ -210,14 +211,14 @@ pub enum TaskRootFilesystem {
 enum BundleMode {
     HostNetwork,
     Isolated,
-    Task(TaskRootFilesystem),
+    Task(TaskRootFilesystem, Option<GuestIdMappings>),
 }
 
 impl BundleMode {
     fn isolated_network(self) -> bool {
         match self {
             Self::HostNetwork => false,
-            Self::Isolated | Self::Task(_) => true,
+            Self::Isolated | Self::Task(..) => true,
         }
     }
 }
@@ -314,7 +315,39 @@ impl YoukiRuntime {
             .map(|a| serde_json::Value::from(a.as_str()))
             .collect();
 
-        if let Some(user) = spec.user {
+        if let BundleMode::Task(_, Some(mappings)) = mode {
+            mappings
+                .validate_for_host()
+                .map_err(|error| exec_failed(error.to_string()))?;
+            if spec.user.is_some() {
+                return Err(exec_failed(
+                    "delegated ECS rootfs requires a root entrypoint",
+                ));
+            }
+            config["process"]["user"] = serde_json::json!({"uid":0,"gid":0});
+            config["linux"]["uidMappings"] = serde_json::json!(mappings.uid);
+            config["linux"]["gidMappings"] = serde_json::json!(mappings.gid);
+            config["process"]["noNewPrivileges"] = serde_json::json!(true);
+            const ENTRYPOINT_CAPABILITIES: [&str; 5] = [
+                "CAP_CHOWN",
+                "CAP_DAC_OVERRIDE",
+                "CAP_FOWNER",
+                "CAP_SETGID",
+                "CAP_SETUID",
+            ];
+            // Keep the runtime defaults and add only the capabilities used to
+            // prepare private files and drop privileges in a root entrypoint.
+            for set in ["bounding", "effective", "permitted", "ambient"] {
+                let capabilities = config["process"]["capabilities"][set]
+                    .as_array_mut()
+                    .ok_or_else(|| exec_failed("OCI spec has no process capabilities"))?;
+                for capability in ENTRYPOINT_CAPABILITIES {
+                    if !capabilities.iter().any(|entry| entry == capability) {
+                        capabilities.push(serde_json::Value::from(capability));
+                    }
+                }
+            }
+        } else if let Some(user) = spec.user {
             if user.uid == 0 || user.uid == u32::MAX || user.gid == u32::MAX {
                 return Err(exec_failed(
                     "guest identity must use a valid non-root UID and a valid GID",
@@ -356,7 +389,7 @@ impl YoukiRuntime {
         config["root"]["path"] = serde_json::Value::from(rootfs.display().to_string());
         config["root"]["readonly"] = serde_json::Value::Bool(!matches!(
             mode,
-            BundleMode::Task(TaskRootFilesystem::Writable)
+            BundleMode::Task(TaskRootFilesystem::Writable, _)
         ));
         if spec.memory_mb == 0 {
             return Err(exec_failed("OCI memory_mb must be positive"));
@@ -372,7 +405,7 @@ impl YoukiRuntime {
         // Lambda rootfses provide a per-environment /tmp. Bind it writable while the
         // rest of the rootfs stays read-only; generic OCI tasks may omit this directory.
         let guest_tmp = rootfs.join("tmp");
-        if !matches!(mode, BundleMode::Task(_))
+        if !matches!(mode, BundleMode::Task(..))
             && tokio::fs::symlink_metadata(&guest_tmp)
                 .await
                 .is_ok_and(|metadata| metadata.is_dir())
@@ -841,11 +874,12 @@ impl YoukiRuntime {
         cpu_units: u32,
         setup: Arc<dyn IsolatedGuestSetup>,
         root_filesystem: TaskRootFilesystem,
+        mappings: Option<GuestIdMappings>,
     ) -> Result<TaskHandle, RuntimeError> {
         self.start_task_with_network_and_cpu(
             task_id,
             spec,
-            BundleMode::Task(root_filesystem),
+            BundleMode::Task(root_filesystem, mappings),
             cpu_units,
             Some(setup),
         )
@@ -1726,8 +1760,16 @@ mod tests {
         link_runtime_fixture(&binary, "oci-spec.sh").await;
         let runtime = YoukiRuntime::new(binary);
         for (mode, readonly, tmp_override) in [
-            (BundleMode::Task(TaskRootFilesystem::Writable), false, false),
-            (BundleMode::Task(TaskRootFilesystem::ReadOnly), true, false),
+            (
+                BundleMode::Task(TaskRootFilesystem::Writable, None),
+                false,
+                false,
+            ),
+            (
+                BundleMode::Task(TaskRootFilesystem::ReadOnly, None),
+                true,
+                false,
+            ),
             (BundleMode::HostNetwork, true, true),
         ] {
             runtime

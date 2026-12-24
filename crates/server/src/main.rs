@@ -498,6 +498,15 @@ async fn main() {
             }
             return;
         }
+        cli::Command::EcsRootfs(operation, ref root) => {
+            if let Err(error) = tokio::task::block_in_place(|| {
+                ecs_runtime::delegated::run(operation, root.as_deref())
+            }) {
+                eprintln!("ECS rootfs worker failed: {error}");
+                std::process::exit(7);
+            }
+            return;
+        }
         cli::Command::FinOps(_)
         | cli::Command::AccountBootstrap
         | cli::Command::Serve

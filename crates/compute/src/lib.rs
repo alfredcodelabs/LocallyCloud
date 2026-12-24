@@ -7,6 +7,7 @@
 //! Each module is currently a skeleton; behavior is filled in by the core
 //! implementation tasks.
 
+pub mod guest_ids;
 mod netns_socket;
 pub mod oci_image;
 mod output;

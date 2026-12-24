@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
 use flate2::read::MultiGzDecoder;
+use locallycloud_compute::guest_ids::GuestIdMappings;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -12,9 +13,7 @@ use std::time::Duration;
 use crate::ec2_runtime::{Ec2HostLifetime, Ec2OciRuntime, Ec2TaskBoot};
 use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
-use locallycloud_compute::oci_image::{
-    remove_rootfs, LayerCompression, UnpackError, UnpackLimits, Unpacker,
-};
+use locallycloud_compute::oci_image::{LayerCompression, UnpackError, UnpackLimits, Unpacker};
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState, TaskUser};
 use locallycloud_compute::youki::{IsolatedGuestSetup, TaskRootFilesystem, YoukiRuntime};
 use locallycloud_core::integration::ecs::Ec2TaskPlacement;
@@ -24,6 +23,8 @@ use locallycloud_ecs::{
     TaskLaunch, TaskNetworkBinding, TaskNetworkInfo, TaskRuntime, TaskRuntimeStatus, TaskStartError,
 };
 use serde_json::Value;
+
+pub(crate) mod delegated;
 use tokio::io;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -37,6 +38,7 @@ pub struct EcsOciRuntime {
     roots: Arc<Mutex<TaskRoots>>,
     endpoint: String,
     guest_tls: tokio::sync::OnceCell<Arc<locallycloud_core::tls::GuestCallbackTls>>,
+    guest_ids: tokio::sync::OnceCell<Option<GuestIdMappings>>,
 }
 
 #[async_trait::async_trait]
@@ -358,7 +360,7 @@ async fn cleanup_task(
             let _ = proxy.await;
         }
         let (_lifecycle, removed) = tokio::task::spawn_blocking(move || {
-            let result = remove_rootfs(&root);
+            let result = delegated::remove(&root);
             (lifecycle, result)
         })
         .await
@@ -392,6 +394,7 @@ impl EcsOciRuntime {
                 crate::ecs_guest::AWS_GATEWAY_PORT
             ),
             guest_tls: tokio::sync::OnceCell::new(),
+            guest_ids: tokio::sync::OnceCell::new(),
         }
     }
     pub fn with_endpoint(mut self, endpoint: String) -> Self {
@@ -539,6 +542,38 @@ impl TaskRuntime for EcsOciRuntime {
         }
     }
     async fn stop_status(&self, task_id: &str) -> Result<Option<i32>, String> {
+        let tracked = self
+            .roots
+            .lock()
+            .map_err(|_| "Task ownership unavailable")?
+            .tasks
+            .contains_key(task_id);
+        if !tracked && uuid::Uuid::parse_str(task_id).is_ok() {
+            let root = locallycloud_compute::private_dir::work_dir("ecs").join(task_id);
+            let recovered_root = root.clone();
+            let delegated =
+                tokio::task::spawn_blocking(move || delegated::has_marker(&recovered_root))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+            if delegated {
+                let stopped = self
+                    .runtime()?
+                    .reconcile_orphaned_task(task_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !stopped {
+                    return Err(
+                        "OCI termination could not be verified; retaining ECS rootfs".into(),
+                    );
+                }
+                tokio::task::spawn_blocking(move || delegated::remove(&root))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                return Ok(None);
+            }
+        }
         cleanup_task(&self.runtime, &self.roots, task_id).await
     }
 }
@@ -608,8 +643,23 @@ impl EcsOciRuntime {
         };
         let root_for_build = root.clone();
         let task_user = task.user.clone();
+        let mappings = *self
+            .guest_ids
+            .get_or_init(|| async {
+                tokio::task::spawn_blocking(delegated::probe)
+                    .await
+                    .ok()
+                    .flatten()
+            })
+            .await;
         let materialized = tokio::task::spawn_blocking(move || {
-            let result = materialize(&root_for_build, &config, &layers, task_user.as_deref());
+            let result = materialize(
+                &root_for_build,
+                &config,
+                &layers,
+                task_user.as_deref(),
+                mappings,
+            );
             (result, start_lock)
         })
         .await;
@@ -730,29 +780,32 @@ impl EcsOciRuntime {
         });
         let root_for_trust = root.clone();
         let ca = tls.ca_pem().to_owned();
-        env = match tokio::task::spawn_blocking(move || {
+        let mappings = image.mappings;
+        let trust_lock = startup.lock.take();
+        let trust = tokio::task::spawn_blocking(move || {
             let configured = ["AWS_CA_BUNDLE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]
                 .iter()
                 .filter_map(|key| env.get(*key).map(String::as_str))
                 .collect::<Vec<_>>();
-            let bundle = locallycloud_compute::runtime_pack::install_guest_ca(
-                &root_for_trust,
-                &configured,
-                &ca,
-            )
-            .map_err(|_| TaskStartError::ImageConfiguration)?;
-            install_resolver(&root_for_trust).map_err(|_| TaskStartError::ImageConfiguration)?;
-            for key in ["AWS_CA_BUNDLE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
-                env.insert(key.into(), bundle.into());
-            }
-            Ok::<_, TaskStartError>(env)
+            let bundle = match mappings {
+                Some(_) => delegated::trust(&root_for_trust, configured, &ca),
+                None => install_trust(&root_for_trust, &configured, &ca).map(str::to_owned),
+            };
+            (env, bundle, trust_lock)
         })
-        .await
-        {
-            Ok(Ok(env)) => env,
-            Ok(Err(error)) => return Err(startup.fail(error).await),
+        .await;
+        let (mut env, bundle, trust_lock) = match trust {
+            Ok(result) => result,
             Err(_) => return Err(startup.fail(TaskStartError::RuntimeStart).await),
         };
+        startup.lock = trust_lock;
+        let bundle = match bundle {
+            Ok(bundle) => bundle,
+            Err(_) => return Err(startup.fail(TaskStartError::ImageConfiguration).await),
+        };
+        for key in ["AWS_CA_BUNDLE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+            env.insert(key.into(), bundle.clone());
+        }
         let spec = TaskSpec {
             working_dir: image.working_dir,
             mounts: Vec::new(),
@@ -800,9 +853,10 @@ impl EcsOciRuntime {
             TaskRootFilesystem::Writable
         };
         let launch = runtime
-            .start_isolated_task(&task_id, &spec, task.cpu, setup, root_filesystem)
+            .start_isolated_task(&task_id, &spec, task.cpu, setup, root_filesystem, mappings)
             .await;
         if let Err(error) = launch {
+            tracing::warn!(%task_id, %error, cause_code = "oci_launch_failed", "ECS task launch failed");
             let reason = match error {
                 RuntimeError::OciRuntimeNotFound { .. } => TaskStartError::RuntimeUnavailable,
                 RuntimeError::ExecutionFailed { .. }
@@ -1009,6 +1063,12 @@ fn install_resolver(root: &Path) -> std::io::Result<()> {
     result
 }
 
+fn install_trust(root: &Path, configured: &[&str], ca: &str) -> std::io::Result<&'static str> {
+    let bundle = locallycloud_compute::runtime_pack::install_guest_ca(root, configured, ca)?;
+    install_resolver(root)?;
+    Ok(bundle)
+}
+
 #[derive(Debug)]
 struct ImageDefaults {
     entry_point: Vec<String>,
@@ -1016,6 +1076,7 @@ struct ImageDefaults {
     env: HashMap<String, String>,
     user: Option<TaskUser>,
     working_dir: Option<String>,
+    mappings: Option<GuestIdMappings>,
 }
 
 impl ImageDefaults {
@@ -1082,7 +1143,7 @@ fn guest_id(value: &str) -> Result<Option<u32>, String> {
 }
 
 fn image_user(root: &Path, identity: &str) -> Result<Option<TaskUser>, String> {
-    if matches!(identity, "" | "0" | "root" | "0:0" | "root:root") {
+    if root_identity(identity) {
         return Ok(None);
     }
     let (user, group) = identity
@@ -1143,11 +1204,16 @@ fn image_user(root: &Path, identity: &str) -> Result<Option<TaskUser>, String> {
     }
 }
 
+fn root_identity(identity: &str) -> bool {
+    matches!(identity, "" | "0" | "root" | "0:0" | "root:root")
+}
+
 fn materialize(
     root: &Path,
     config: &[u8],
     layers: &[(impl AsRef<[u8]>, bool)],
     task_user: Option<&str>,
+    available_mappings: Option<GuestIdMappings>,
 ) -> Result<ImageDefaults, String> {
     let image: Value = serde_json::from_slice(config).map_err(|_| "Invalid OCI image config")?;
     let architecture = match std::env::consts::ARCH {
@@ -1209,6 +1275,23 @@ fn materialize(
     if root.exists() {
         return Err("Task rootfs already exists".into());
     }
+    let mappings = available_mappings.filter(|_| root_identity(identity));
+    if let Some(mappings) = mappings {
+        delegated::unpack(root, mappings, layers).map_err(|error| error.to_string())?;
+    } else {
+        unpack_single_identity(root, layers)?;
+    }
+    Ok(ImageDefaults {
+        entry_point,
+        command,
+        env,
+        user: image_user(root, identity)?,
+        working_dir,
+        mappings,
+    })
+}
+
+fn unpack_single_identity(root: &Path, layers: &[(impl AsRef<[u8]>, bool)]) -> Result<(), String> {
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let mut unpacker = Unpacker::new(
         root,
@@ -1226,13 +1309,7 @@ fn materialize(
             unpack_image_layer(&mut unpacker, layer, &mut remaining)?;
         }
     }
-    Ok(ImageDefaults {
-        entry_point,
-        command,
-        env,
-        user: image_user(root, identity)?,
-        working_dir,
-    })
+    Ok(())
 }
 
 fn unpack_image_layer(
@@ -1321,6 +1398,7 @@ mod cleanup_tests {
             env: HashMap::new(),
             user: None,
             working_dir: None,
+            mappings: None,
         };
         let entry_point = ["/other".into()];
         let command = ["sh".into(), "-c".into(), "exit 0".into()];
@@ -1401,8 +1479,14 @@ mod cleanup_tests {
             } else {
                 image["config"][field] = value;
             }
-            let error = materialize(&root, &serde_json::to_vec(&image).unwrap(), &layers, None)
-                .unwrap_err();
+            let error = materialize(
+                &root,
+                &serde_json::to_vec(&image).unwrap(),
+                &layers,
+                None,
+                None,
+            )
+            .unwrap_err();
             assert!(error.contains(message), "{error}");
             assert!(!root.exists());
         }
@@ -1422,7 +1506,7 @@ mod cleanup_tests {
         });
         let layers: [(Vec<u8>, bool); 0] = [];
         let config = serde_json::to_vec(&config).unwrap();
-        let result = materialize(&root, &config, &layers, None);
+        let result = materialize(&root, &config, &layers, None, None);
         fs::remove_dir_all(&root).unwrap();
         let image = result.unwrap();
         assert_eq!(
@@ -1433,7 +1517,7 @@ mod cleanup_tests {
             })
         );
         assert_eq!(image.working_dir.as_deref(), Some("/app"));
-        let overridden = materialize(&root, &config, &layers, Some("20001:20002"));
+        let overridden = materialize(&root, &config, &layers, Some("20001:20002"), None);
         fs::remove_dir_all(root).unwrap();
         assert_eq!(
             overridden.unwrap().user,

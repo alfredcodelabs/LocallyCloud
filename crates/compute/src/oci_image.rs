@@ -10,7 +10,7 @@ use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{lchown, symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -25,6 +25,8 @@ const METADATA_BYTES_PER_ENTRY: u64 = 2048;
 const TAR_BLOCK: u64 = 512;
 const ROOTFS_PREFIX: &str = "sha256-";
 const STAGING_PREFIX: &str = ".staging-";
+// Do not install set-user-ID or set-group-ID programs from image headers.
+const GUEST_MODE_MASK: u32 = 0o1777;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerCompression {
@@ -107,6 +109,44 @@ pub struct Unpacker {
     limits: UnpackLimits,
     entries: u64,
     unpacked_bytes: u64,
+    ownership: Ownership,
+}
+
+#[derive(Clone, Copy)]
+enum Ownership {
+    Caller,
+    Image,
+}
+
+impl Ownership {
+    fn directory_mode(self) -> u32 {
+        match self {
+            Self::Caller => 0o700,
+            Self::Image => 0o755,
+        }
+    }
+
+    fn apply(self, target: &Path, header: &tar::Header, mode: Option<u32>) -> io::Result<()> {
+        if let Self::Image = self {
+            let image_id = |id: u64| {
+                u32::try_from(id)
+                    .ok()
+                    .filter(|id| *id != u32::MAX)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid OCI owner ID")
+                    })
+            };
+            lchown(
+                target,
+                Some(image_id(header.uid()?)?),
+                Some(image_id(header.gid()?)?),
+            )?;
+            if let Some(mode) = mode {
+                fs::set_permissions(target, fs::Permissions::from_mode(mode & GUEST_MODE_MASK))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Decompressed bytes the layer may still read before the next entry is accounted for.
@@ -175,7 +215,18 @@ impl Unpacker {
             limits,
             entries: 0,
             unpacked_bytes: 0,
+            ownership: Ownership::Caller,
         }
+    }
+
+    /// Preserve guest IDs and permission classes. The caller must be in the workload's
+    /// delegated user namespace, with a private root and exclusive access to it.
+    pub fn new_in_user_namespace(root: &Path, limits: UnpackLimits) -> io::Result<Self> {
+        crate::guest_ids::GuestIdMappings::current()?;
+        Ok(Self {
+            ownership: Ownership::Image,
+            ..Self::new(root, limits)
+        })
     }
 
     pub fn apply_layer(
@@ -256,14 +307,20 @@ impl Unpacker {
             }
             match kind {
                 EntryKind::Ignored => continue,
-                EntryKind::Directory => self.directory(&relative)?,
+                EntryKind::Directory => {
+                    let target = self.directory(&relative)?;
+                    self.ownership
+                        .apply(&target, entry.header(), Some(entry.header().mode()?))?;
+                }
                 EntryKind::File => {
-                    let header = entry.header();
+                    let header = entry.header().clone();
                     let executable = header.mode()? & 0o111 != 0;
                     let modified = SystemTime::UNIX_EPOCH
                         .checked_add(Duration::from_secs(header.mtime()?))
                         .unwrap_or(SystemTime::UNIX_EPOCH);
-                    self.file(&relative, &mut entry, executable, modified)?;
+                    let target = self.file(&relative, &mut entry, executable, modified)?;
+                    self.ownership
+                        .apply(&target, &header, Some(header.mode()?))?;
                 }
                 EntryKind::Symlink => {
                     let link = entry
@@ -271,7 +328,9 @@ impl Unpacker {
                         .filter(|link| !link.is_empty() && !link.contains(&0))
                         .ok_or_else(|| unsafe_path(&relative))?
                         .into_owned();
-                    symlink(OsStr::from_bytes(&link), self.replace(&relative)?)?;
+                    let target = self.replace(&relative)?;
+                    symlink(OsStr::from_bytes(&link), &target)?;
+                    self.ownership.apply(&target, entry.header(), None)?;
                 }
                 EntryKind::HardLink => {
                     let source = entry
@@ -288,18 +347,21 @@ impl Unpacker {
         Ok(())
     }
 
-    fn directory(&self, relative: &Path) -> Result<(), UnpackError> {
+    fn directory(&self, relative: &Path) -> Result<PathBuf, UnpackError> {
         self.prepare_parent(relative)?;
         let target = self.root.join(relative);
         match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.is_dir() => return Ok(()),
+            Ok(metadata) if metadata.is_dir() => return Ok(target),
             Ok(_) => remove_existing(&target)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         fs::create_dir(&target)?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
-        Ok(())
+        fs::set_permissions(
+            &target,
+            fs::Permissions::from_mode(self.ownership.directory_mode()),
+        )?;
+        Ok(target)
     }
 
     fn file(
@@ -308,7 +370,7 @@ impl Unpacker {
         entry: &mut impl Read,
         executable: bool,
         modified: SystemTime,
-    ) -> Result<(), UnpackError> {
+    ) -> Result<PathBuf, UnpackError> {
         let target = self.replace(relative)?;
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -321,7 +383,7 @@ impl Unpacker {
         file.set_modified(modified)?;
         let mode = if executable { 0o700 } else { 0o600 };
         file.set_permissions(fs::Permissions::from_mode(mode))?;
-        Ok(())
+        Ok(target)
     }
 
     fn hard_link(&self, source: &Path, relative: &Path) -> Result<(), UnpackError> {
@@ -363,7 +425,10 @@ impl Unpacker {
                 Ok(_) => return Err(unsafe_path(relative)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir(&current)?;
-                    fs::set_permissions(&current, fs::Permissions::from_mode(0o700))?;
+                    fs::set_permissions(
+                        &current,
+                        fs::Permissions::from_mode(self.ownership.directory_mode()),
+                    )?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -708,6 +773,35 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
+    }
+
+    #[test]
+    fn delegated_metadata_preserves_modes_without_installing_setid_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut unpacker = Unpacker {
+            ownership: Ownership::Image,
+            ..Unpacker::new(root.path(), LIMITS)
+        };
+        // SAFETY: querying the caller IDs has no preconditions. Use those IDs so the
+        // fixture checks the extraction policy without requiring delegated host ranges.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let mut builder = tar::Builder::new(Vec::new());
+        for (kind, name, contents, mode) in [
+            (tar::EntryType::Directory, "tmp", &b""[..], 0o1777),
+            (tar::EntryType::Regular, "tmp/tool", &b"data"[..], 0o4755),
+        ] {
+            let mut header = header(kind, name, "", contents.len() as u64, mode);
+            header.set_uid(u64::from(uid));
+            header.set_gid(u64::from(gid));
+            header.set_cksum();
+            builder.append(&header, contents).unwrap();
+        }
+        let archive = builder.into_inner().unwrap();
+        unpacker
+            .apply_layer(LayerCompression::None, archive.as_slice())
+            .unwrap();
+        assert_eq!(mode(&root.path().join("tmp")), 0o1777);
+        assert_eq!(mode(&root.path().join("tmp/tool")), 0o755);
     }
 
     #[test]
