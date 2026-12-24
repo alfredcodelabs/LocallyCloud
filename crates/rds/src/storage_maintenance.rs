@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,7 +9,106 @@ use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{instance_directory, persist, Instance, Key, RdsHandler};
+use super::{instance_directory, persist, Error, Input, Instance, Key, RdsHandler};
+
+const DEFAULT_BACKUP_RETENTION_DAYS: u8 = 1;
+const MAX_BACKUP_RETENTION_DAYS: u8 = 35;
+const BACKUP_RETENTION: &str = "BackupRetentionPeriod";
+const STORAGE_TYPE: &str = "StorageType";
+const GP3_BASELINE_IOPS: &str = "3000";
+const GP3_BASELINE_THROUGHPUT: &str = "125";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StorageType {
+    Gp2,
+    #[default]
+    Gp3,
+}
+
+impl StorageType {
+    fn xml_value(self) -> &'static str {
+        match self {
+            Self::Gp2 => "gp2",
+            Self::Gp3 => "gp3",
+        }
+    }
+}
+
+// Legacy records reported zero retention. New instances use the Query API default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StorageSettings {
+    storage_type: StorageType,
+    backup_retention_days: u8,
+}
+
+impl StorageSettings {
+    // https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_CreateDBInstance.html
+    pub(super) fn create(input: &Input) -> Result<Self, Error> {
+        let (storage_type, backup_retention) = Self::parse(input, StorageType::default())?;
+        Ok(Self {
+            storage_type: storage_type.unwrap_or_default(),
+            backup_retention_days: backup_retention.unwrap_or(DEFAULT_BACKUP_RETENTION_DAYS),
+        })
+    }
+
+    fn parse(
+        input: &Input,
+        current: StorageType,
+    ) -> Result<(Option<StorageType>, Option<u8>), Error> {
+        let storage_type = match input.get(STORAGE_TYPE) {
+            None => None,
+            Some("gp2") => Some(StorageType::Gp2),
+            Some("gp3") => Some(StorageType::Gp3),
+            Some("io1" | "io2" | "standard") => return Err(Error::unsupported(STORAGE_TYPE)),
+            Some(_) => {
+                return Err(Error::new(
+                    "StorageTypeNotSupported",
+                    "Unsupported DB instance storage type",
+                    400,
+                ))
+            }
+        };
+        let retention = input
+            .get(BACKUP_RETENTION)
+            .map(|value| {
+                value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|days| *days <= MAX_BACKUP_RETENTION_DAYS)
+                    .ok_or_else(|| {
+                        Error::invalid(format!(
+                            "{BACKUP_RETENTION} must be 0..{MAX_BACKUP_RETENTION_DAYS} days"
+                        ))
+                    })
+            })
+            .transpose()?;
+        let effective = storage_type.unwrap_or(current);
+        for (field, baseline) in [
+            ("Iops", GP3_BASELINE_IOPS),
+            ("StorageThroughput", GP3_BASELINE_THROUGHPUT),
+        ] {
+            if let Some(value) = input.get(field) {
+                if effective != StorageType::Gp3 || value != baseline {
+                    return Err(Error::unsupported(field));
+                }
+            }
+        }
+        Ok((storage_type, retention))
+    }
+
+    pub(super) fn write_xml(self, xml: &mut String) {
+        let _ = write!(
+            xml,
+            "<{STORAGE_TYPE}>{}</{STORAGE_TYPE}><{BACKUP_RETENTION}>{}</{BACKUP_RETENTION}>",
+            self.storage_type.xml_value(),
+            self.backup_retention_days
+        );
+        if self.storage_type == StorageType::Gp3 {
+            let _ = write!(xml, "<Iops>{GP3_BASELINE_IOPS}</Iops><StorageThroughput>{GP3_BASELINE_THROUGHPUT}</StorageThroughput>");
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PendingModification {
@@ -16,12 +116,61 @@ pub(super) struct PendingModification {
     pub(super) storage: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage_type: Option<StorageType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_retention_days: Option<u8>,
     pub(super) apply_at: u64,
 }
 
 impl PendingModification {
     pub(super) fn is_empty(&self) -> bool {
-        self.class.is_none() && self.storage.is_none()
+        self.class.is_none()
+            && self.storage.is_none()
+            && self.storage_type.is_none()
+            && self.backup_retention_days.is_none()
+    }
+
+    pub(super) fn field(&self) -> &'static str {
+        if self.storage.is_some() {
+            "AllocatedStorage"
+        } else if self.storage_type.is_some() {
+            STORAGE_TYPE
+        } else if self.backup_retention_days.is_some() {
+            BACKUP_RETENTION
+        } else {
+            "DBInstanceClass"
+        }
+    }
+
+    pub(super) fn update_settings(
+        &mut self,
+        input: &Input,
+        current: StorageSettings,
+    ) -> Result<bool, Error> {
+        let (storage_type, retention) =
+            StorageSettings::parse(input, self.storage_type.unwrap_or(current.storage_type))?;
+        if let Some(storage_type) = storage_type {
+            self.storage_type = (storage_type != current.storage_type).then_some(storage_type);
+        }
+        if let Some(retention) = retention {
+            self.backup_retention_days =
+                (retention != current.backup_retention_days).then_some(retention);
+        }
+        Ok(storage_type.is_some() || retention.is_some())
+    }
+
+    pub(super) fn write_settings_xml(&self, xml: &mut String) {
+        if let Some(storage_type) = self.storage_type {
+            let _ = write!(
+                xml,
+                "<{STORAGE_TYPE}>{}</{STORAGE_TYPE}>",
+                storage_type.xml_value()
+            );
+        }
+        if let Some(retention) = self.backup_retention_days {
+            let _ = write!(xml, "<{BACKUP_RETENTION}>{retention}</{BACKUP_RETENTION}>");
+        }
     }
 
     pub(super) fn apply(self, instance: &mut Instance) {
@@ -30,6 +179,12 @@ impl PendingModification {
         }
         if let Some(class) = self.class {
             instance.class = class;
+        }
+        if let Some(storage_type) = self.storage_type {
+            instance.storage_settings.storage_type = storage_type;
+        }
+        if let Some(retention) = self.backup_retention_days {
+            instance.storage_settings.backup_retention_days = retention;
         }
     }
 }

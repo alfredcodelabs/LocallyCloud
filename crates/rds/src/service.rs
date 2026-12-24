@@ -29,7 +29,9 @@ use oci::{Command as DatabaseCommand, Engine as OciEngine, Runtime as DatabaseRu
 
 #[path = "storage_maintenance.rs"]
 mod storage_maintenance;
-use storage_maintenance::{Maintenance, PendingModification, Window, MINIMUM_WINDOW_MINUTES};
+use storage_maintenance::{
+    Maintenance, PendingModification, StorageSettings, Window, MINIMUM_WINDOW_MINUTES,
+};
 
 const XMLNS: &str = "http://rds.amazonaws.com/doc/2014-10-31/";
 const DEFAULT_POSTGRES_CLASS: &str = "db.t3.micro";
@@ -61,6 +63,8 @@ struct Instance {
     db_name: String,
     class: String,
     storage: u32,
+    #[serde(default)]
+    storage_settings: StorageSettings,
     port: u16,
     status: String,
     error: Option<String>,
@@ -1166,6 +1170,7 @@ impl RdsHandler {
             db_name: cluster.db_name.clone(),
             class: class.to_owned(),
             storage: 20,
+            storage_settings: StorageSettings::default(),
             port,
             status: "creating".to_owned(),
             error: None,
@@ -1273,6 +1278,7 @@ impl RdsHandler {
         if engine != "postgres" {
             return Err(Error::invalid("Only Engine=postgres is supported"));
         }
+        let storage_settings = StorageSettings::create(input)?;
         let preferred_maintenance_window = preferred_maintenance_window(input)?.map(str::to_owned);
         let requested = requested_version(input)?;
         for field in ["KmsKeyId", "DBClusterIdentifier"] {
@@ -1425,6 +1431,7 @@ impl RdsHandler {
             db_name: db_name.to_owned(),
             class: class.to_owned(),
             storage,
+            storage_settings,
             port,
             status: "creating".to_owned(),
             error: None,
@@ -2491,6 +2498,7 @@ impl RdsHandler {
             })
             .transpose()?;
         let mut pending = updated.pending_modification.take().unwrap_or_default();
+        let settings_requested = pending.update_settings(input, original.storage_settings)?;
         if let Some(class) = class {
             pending.class = (class != original.class).then(|| class.to_owned());
         }
@@ -2501,11 +2509,7 @@ impl RdsHandler {
         if apply_immediately {
             pending.apply(&mut updated);
         } else if !pending.is_empty() {
-            let field = if pending.storage.is_some() {
-                "AllocatedStorage"
-            } else {
-                "DBInstanceClass"
-            };
+            let field = pending.field();
             if original.replica_source.is_some() {
                 return Err(Error::unsupported(&format!(
                     "Deferred {field} for read replicas"
@@ -2533,11 +2537,13 @@ impl RdsHandler {
         }
         if updated.class == original.class
             && updated.storage == original.storage
+            && updated.storage_settings == original.storage_settings
             && updated.pending_modification == original.pending_modification
             && updated.auto_minor_version_upgrade == original.auto_minor_version_upgrade
             && updated.preferred_maintenance_window == original.preferred_maintenance_window
         {
-            return if window.is_some()
+            return if settings_requested
+                || window.is_some()
                 || ((class.is_some() || storage.is_some())
                     && updated.pending_modification.is_some())
             {
@@ -3695,6 +3701,9 @@ fn instance_xml(instance: &Instance) -> String {
         .as_ref()
         .map_or(instance.port, |vpc| vpc.client_port);
     let mut xml = format!("<DBInstanceIdentifier>{}</DBInstanceIdentifier><DBInstanceClass>{}</DBInstanceClass><Engine>{}</Engine><DBInstanceStatus>{}</DBInstanceStatus><MasterUsername>{}</MasterUsername><AllocatedStorage>{}</AllocatedStorage><DBName>{}</DBName><Port>{}</Port>", escape(&instance.id), escape(&instance.class), engine, escape(visible_status), escape(&instance.username), instance.storage, escape(&instance.db_name), visible_port);
+    if instance.cluster_id.is_none() {
+        instance.storage_settings.write_xml(&mut xml);
+    }
     if let Some(version) = instance.engine_version {
         xml.push_str(&format!("<EngineVersion>{version}</EngineVersion>"));
     }
@@ -3709,6 +3718,7 @@ fn instance_xml(instance: &Instance) -> String {
                 escape(class)
             ));
         }
+        pending.write_settings_xml(&mut xml);
         xml.push_str("</PendingModifiedValues>");
     }
     if let Some(window) = &instance.preferred_maintenance_window {
@@ -4181,6 +4191,7 @@ mod process_status_tests {
             db_name: "app".into(),
             class: "db.t3.micro".into(),
             storage: 20,
+            storage_settings: StorageSettings::default(),
             port: 12345,
             status: "available".into(),
             error: None,
@@ -4307,6 +4318,7 @@ mod ownership_tests {
                 db_name: "app".into(),
                 class: "db.t3.micro".into(),
                 storage: 20,
+                storage_settings: StorageSettings::default(),
                 port: 12345,
                 status: "available".into(),
                 error: None,
@@ -4771,6 +4783,7 @@ mod vpc_tests {
             db_name: "orders".to_owned(),
             class: "db.t3.micro".to_owned(),
             storage: 20,
+            storage_settings: StorageSettings::default(),
             port: 5432,
             status: "creating".to_owned(),
             error: None,
@@ -4936,6 +4949,7 @@ mod inventory_tests {
                 db_name: "app".into(),
                 class: "db.t3.medium".into(),
                 storage: 20,
+                storage_settings: StorageSettings::default(),
                 port: 12345,
                 status: "available".into(),
                 error: None,
@@ -5043,6 +5057,7 @@ mod instance_configuration_tests {
             db_name: "app".into(),
             class: "db.t3.micro".into(),
             storage: 20,
+            storage_settings: StorageSettings::default(),
             port: 12345,
             status: "available".into(),
             error: None,
@@ -5241,6 +5256,9 @@ mod instance_configuration_tests {
             "<AllocatedStorage>26</AllocatedStorage>{class_pending}</PendingModifiedValues>"
         )));
         assert_eq!(response, modify_response("AllocatedStorage=26").await);
+        let pending_before_failure = handler.instances.lock().await[&key]
+            .pending_modification
+            .clone();
         let before_failed_write = tokio::fs::read(directory.join("meta.json")).await.unwrap();
         let obstruction = directory.join("meta.json.tmp");
         tokio::fs::create_dir(&obstruction).await.unwrap();
@@ -5254,15 +5272,8 @@ mod instance_configuration_tests {
             before_failed_write
         );
         assert_eq!(
-            handler.instances.lock().await[&key]
-                .pending_modification
-                .as_ref()
-                .unwrap(),
-            &PendingModification {
-                storage: Some(26),
-                class: Some("db.t4g.micro".into()),
-                apply_at: deadline.apply_at,
-            }
+            handler.instances.lock().await[&key].pending_modification,
+            pending_before_failure
         );
         tokio::fs::remove_dir(obstruction).await.unwrap();
         let response = modify_response("AllocatedStorage=20").await;
@@ -5394,6 +5405,84 @@ mod instance_configuration_tests {
                 .unwrap();
         assert_eq!(saved.status, "available");
         assert!(!saved.auto_minor_version_upgrade);
+        drop(handler);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_storage_settings_are_validated_and_persisted_across_updates() {
+        let root =
+            std::env::temp_dir().join(format!("rds-storage-settings-{}", uuid::Uuid::new_v4()));
+        let opening = root.clone();
+        let handler = tokio::task::spawn_blocking(move || RdsHandler::new(opening))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut instance = instance();
+        let request = |action: &str, parameters: &str| ServiceRequest {
+            method: axum::http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: Default::default(),
+            body: format!("Action={action}&DBInstanceIdentifier=ledger&{parameters}").into(),
+            account_id: "000000000000".into(),
+            region: "us-east-1".into(),
+            request_id: "storage-settings".into(),
+        };
+        let mut legacy = serde_json::to_value(&instance).unwrap();
+        legacy.as_object_mut().unwrap().remove("storage_settings");
+        let legacy: Instance = serde_json::from_value(legacy).unwrap();
+        assert!(instance_xml(&legacy).contains("<BackupRetentionPeriod>0</BackupRetentionPeriod>"));
+        let defaults = request("CreateDBInstance", "");
+        instance.storage_settings = StorageSettings::create(&Input::parse(&defaults)).unwrap();
+        assert!(instance_xml(&instance).contains(
+            "<StorageType>gp3</StorageType><BackupRetentionPeriod>1</BackupRetentionPeriod>"
+        ));
+        let key = (
+            instance.account.clone(),
+            instance.region.clone(),
+            instance.id.clone(),
+        );
+        let directory = handler.directory(&instance);
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        persist(&directory, &instance).await.unwrap();
+        handler.instances.lock().await.insert(key, instance);
+
+        let invalid = request(
+            "ModifyDBInstance",
+            "ApplyImmediately=true&StorageType=gp2&BackupRetentionPeriod=36",
+        );
+        let before = tokio::fs::read(directory.join("meta.json")).await.unwrap();
+        assert_eq!(handler.handle(invalid).await.status(), 400);
+        assert_eq!(
+            tokio::fs::read(directory.join("meta.json")).await.unwrap(),
+            before
+        );
+        let change = request("ModifyDBInstance", "StorageType=gp2&BackupRetentionPeriod=7&PreferredMaintenanceWindow=sun:00:00-sun:00:30");
+        let response = handler
+            .modify(&change, &Input::parse(&change))
+            .await
+            .unwrap();
+        assert!(response.contains(
+            "<StorageType>gp3</StorageType><BackupRetentionPeriod>1</BackupRetentionPeriod>"
+        ));
+        assert!(response.contains("<PendingModifiedValues><StorageType>gp2</StorageType><BackupRetentionPeriod>7</BackupRetentionPeriod></PendingModifiedValues>"));
+        let apply = request("ModifyDBInstance", "ApplyImmediately=true");
+        let response = handler.modify(&apply, &Input::parse(&apply)).await.unwrap();
+        assert!(!response.contains("PendingModifiedValues"));
+        let read = request("DescribeDBInstances", "");
+        let response = handler.handle(read).await;
+        assert_eq!(response.status(), 200);
+        let xml = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&xml).contains(
+            "<StorageType>gp2</StorageType><BackupRetentionPeriod>7</BackupRetentionPeriod>"
+        ));
+        let restored: Instance =
+            serde_json::from_slice(&tokio::fs::read(directory.join("meta.json")).await.unwrap())
+                .unwrap();
+        assert!(instance_xml(&restored).contains(
+            "<StorageType>gp2</StorageType><BackupRetentionPeriod>7</BackupRetentionPeriod>"
+        ));
+        handler.maintenance.shutdown().await;
         drop(handler);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
