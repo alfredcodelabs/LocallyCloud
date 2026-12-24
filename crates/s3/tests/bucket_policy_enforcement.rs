@@ -182,6 +182,22 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        let fixture = Self::permissive().await;
+        let iam = ServiceName::new("iam");
+        let evaluator = fixture.registry.authorization_evaluator(&iam).unwrap();
+        let handler = fixture.registry.native_handler(&iam).unwrap();
+        fixture
+            .registry
+            .register_native_with_authorization_evaluator(
+                iam,
+                ServiceMetadata::new(AwsProtocol::Query, None),
+                handler,
+                Arc::new(StrictEvaluator(evaluator)),
+            );
+        fixture
+    }
+
+    async fn permissive() -> Self {
         let registry = ServiceRegistry::with_known_services();
         locallycloud_iam_sts::register(&registry);
         let mut keys = BTreeMap::new();
@@ -240,16 +256,6 @@ impl Fixture {
                 200
             );
         }
-        let evaluator = registry
-            .authorization_evaluator(&ServiceName::new("iam"))
-            .unwrap();
-        let handler = registry.native_handler(&ServiceName::new("iam")).unwrap();
-        registry.register_native_with_authorization_evaluator(
-            ServiceName::new("iam"),
-            ServiceMetadata::new(AwsProtocol::Query, None),
-            handler,
-            Arc::new(StrictEvaluator(evaluator)),
-        );
         Self {
             registry,
             s3,
@@ -269,6 +275,126 @@ impl Fixture {
             ))
             .await
     }
+}
+
+// https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html
+#[tokio::test]
+async fn permissive_oac_and_direct_reads_require_current_bucket_permission() {
+    let f = Fixture::permissive().await;
+    let origin = format!("arn:aws:cloudfront::{OTHER}:distribution/EALLOWED");
+    let mut policy = serde_json::json!({"Statement": [{
+        "Effect": "Allow",
+        "Principal": {"Service": "cloudfront.amazonaws.com"},
+        "Action": "s3:GetObject",
+        "Resource": "arn:aws:s3:::policy-source/*",
+        "Condition": {"StringEquals": {"AWS:SourceArn": origin}},
+    }]});
+    let delegated = |source: &str, verified| {
+        let mut req = request(Method::GET, "/policy-source/key", "", OTHER, None);
+        IdentityPropagator::attach(
+            &mut req.headers,
+            &CallerIdentity::ServicePrincipal {
+                service: "cloudfront".into(),
+            },
+        );
+        req.headers.insert(
+            "x-locallycloud-source-arn",
+            HeaderValue::from_str(source).unwrap(),
+        );
+        if verified {
+            req.headers.insert(
+                "x-locallycloud-verified-internal-scope",
+                HeaderValue::from_static("1"),
+            );
+        }
+        req
+    };
+    assert_eq!(
+        f.policy("policy-source", &policy.to_string())
+            .await
+            .status(),
+        204
+    );
+    let allowed = f.s3.handle(delegated(&origin, true)).await;
+    assert_eq!(allowed.status(), 200);
+    assert_eq!(body(allowed).await, "original");
+    for req in [
+        delegated(
+            &format!("arn:aws:cloudfront::{OTHER}:distribution/EOTHER"),
+            true,
+        ),
+        delegated(&origin, false),
+        request(Method::GET, "/policy-source/key", "", OWNER, None),
+        request(Method::HEAD, "/policy-source/key", "", OWNER, None),
+        request(
+            Method::POST,
+            "/policy-source/key?select&select-type=2",
+            "",
+            OWNER,
+            None,
+        ),
+        request(
+            Method::GET,
+            "/policy-source/key?attributes",
+            "",
+            OWNER,
+            None,
+        ),
+    ] {
+        let method = req.method.clone();
+        let uri = req.uri.clone();
+        let response = f.s3.handle(req).await;
+        let status = response.status();
+        assert_eq!(status, 403, "{method} {uri}: {}", body(response).await);
+    }
+    let mut invalid_signature =
+        request(Method::GET, "/policy-source/key", "", OWNER, Some(&f.admin));
+    invalid_signature
+        .headers
+        .remove("x-locallycloud-verified-external-sigv4");
+    assert_eq!(f.s3.handle(invalid_signature).await.status(), 403);
+    let mut copy = request(Method::PUT, "/policy-dest/copied", "", OWNER, None);
+    copy.headers.insert(
+        "x-amz-copy-source",
+        HeaderValue::from_static("/policy-source/key"),
+    );
+    assert_eq!(f.s3.handle(copy).await.status(), 403);
+    let copied = request(Method::GET, "/policy-dest/copied", "", OWNER, None);
+    assert_eq!(f.s3.handle(copied).await.status(), 404);
+
+    let mut deny = policy["Statement"][0].clone();
+    deny["Effect"] = serde_json::json!("Deny");
+    policy["Statement"].as_array_mut().unwrap().push(deny);
+    assert_eq!(
+        f.policy("policy-source", &policy.to_string())
+            .await
+            .status(),
+        204
+    );
+    assert_eq!(f.s3.handle(delegated(&origin, true)).await.status(), 403);
+
+    let block = "<PublicAccessBlockConfiguration><IgnorePublicAcls>true</IgnorePublicAcls></PublicAccessBlockConfiguration>";
+    let block = request(
+        Method::PUT,
+        "/policy-source?publicAccessBlock",
+        block,
+        OWNER,
+        None,
+    );
+    assert_eq!(f.s3.handle(block).await.status(), 200);
+    let revoke = request(
+        Method::DELETE,
+        "/policy-source?policy",
+        "",
+        OWNER,
+        Some(&f.admin),
+    );
+    assert_eq!(f.s3.handle(revoke).await.status(), 204);
+    assert_eq!(f.s3.handle(delegated(&origin, true)).await.status(), 403);
+    let direct = request(Method::GET, "/policy-source/key", "", OWNER, None);
+    assert_eq!(f.s3.handle(direct).await.status(), 403);
+    let unrelated = request(Method::GET, "/policy-dest/key", "", OWNER, None);
+    assert_eq!(f.s3.handle(unrelated).await.status(), 200);
 }
 
 #[tokio::test]

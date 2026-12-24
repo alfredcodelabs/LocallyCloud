@@ -777,9 +777,9 @@ impl CloudFrontHandler {
         };
         headers.insert("host", host_value);
         if private_origin {
-            if !registry
+            if registry
                 .authorization_evaluator(&ServiceName::new("iam"))
-                .is_some_and(|evaluator| evaluator.strict_sigv4_required())
+                .is_none()
                 || registry.native_handler(&ServiceName::new("s3")).is_none()
             {
                 return viewer_error(403);

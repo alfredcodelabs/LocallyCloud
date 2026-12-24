@@ -503,10 +503,6 @@ mod tests {
     }
 
     impl locallycloud_core::integration::authorization::AuthorizationEvaluator for OriginProbe {
-        fn strict_sigv4_required(&self) -> bool {
-            true
-        }
-
         fn authorize(
             &self,
             _request: AuthorizationRequest,
@@ -611,7 +607,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_origin_attests_the_distribution_and_disables_cache() {
+    async fn private_origin_attests_the_distribution_in_permissive_mode_and_disables_cache() {
         use locallycloud_core::integration::InternalDispatcher;
         use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
 

@@ -17,13 +17,17 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::authorization::AuthorizationRequest;
+use locallycloud_core::integration::authorization::{
+    verified_caller, AuthorizationEvaluator, AuthorizationRequest,
+};
 use locallycloud_core::integration::correlation::CorrelationContext;
 use locallycloud_core::integration::delivery::{
     AsyncDeliveryPolicy, CrossServiceCall, DeliveryEngine,
 };
 use locallycloud_core::integration::identity::CallerIdentity;
-use locallycloud_core::integration::{InternalDispatcher, RequestIdentity};
+use locallycloud_core::integration::{
+    extract_x_amz_credential, InternalDispatcher, RequestIdentity,
+};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 use locallycloud_state::StateDb;
 use serde::{Deserialize, Serialize};
@@ -54,6 +58,7 @@ const OBJECT_LOCK_QUERY: &str = "object-lock";
 const GET_BUCKET_OBJECT_LOCK: &str = "s3:GetBucketObjectLockConfiguration";
 const PUT_BUCKET_OBJECT_LOCK: &str = "s3:PutBucketObjectLockConfiguration";
 const PUT_BUCKET_VERSIONING: &str = "s3:PutBucketVersioning";
+const CLOUDFRONT_SERVICE_PRINCIPAL: &str = "cloudfront.amazonaws.com";
 
 #[derive(Clone, Copy)]
 enum BucketRead {
@@ -974,6 +979,66 @@ impl S3Handler {
             .await
     }
 
+    fn attested_internal(req: &ServiceRequest) -> bool {
+        req.headers
+            .get("x-locallycloud-verified-internal-scope")
+            .is_some_and(|value| value == "1")
+    }
+
+    fn cloudfront_origin(req: &ServiceRequest) -> bool {
+        Self::attested_internal(req)
+            && req
+                .headers
+                .get(locallycloud_core::integration::identity::PRINCIPAL_HEADER)
+                .is_some_and(|value| value == CLOUDFRONT_SERVICE_PRINCIPAL)
+    }
+
+    fn authenticate_policy_read(
+        req: &ServiceRequest,
+        evaluator: &dyn AuthorizationEvaluator,
+        mut identity: RequestIdentity,
+    ) -> Result<RequestIdentity, S3Error> {
+        if Self::attested_internal(req) {
+            if identity.access_key_id.is_none() {
+                return Ok(identity);
+            }
+            return verified_caller(evaluator, req)
+                .map(|(identity, _)| identity)
+                .map_err(|_| S3Error::AccessDenied);
+        }
+        let query_credential = req.uri.query().and_then(extract_x_amz_credential);
+        if identity.access_key_id.is_none() {
+            identity.access_key_id = query_credential
+                .as_deref()
+                .and_then(|value| value.split_once('/'))
+                .map(|(key, _)| key.to_owned());
+        }
+        let Some(key) = identity.access_key_id.as_deref() else {
+            if req.headers.contains_key(http::header::AUTHORIZATION) || query_credential.is_some() {
+                return Err(S3Error::AccessDenied);
+            }
+            return Ok(identity);
+        };
+        let account = evaluator
+            .credential_account(key)
+            .map_err(|_| S3Error::AccessDenied)?
+            .ok_or(S3Error::AccessDenied)?;
+        if account != identity.account_id
+            || !evaluator.verify_sigv4(
+                &account,
+                &req.method,
+                &req.uri,
+                &req.headers,
+                &req.body,
+                &req.region,
+                "s3",
+            )
+        {
+            return Err(S3Error::AccessDenied);
+        }
+        Ok(identity)
+    }
+
     async fn authorize_action_with_context(
         &self,
         req: &ServiceRequest,
@@ -989,18 +1054,16 @@ impl S3Handler {
             || evaluator
                 .as_ref()
                 .is_some_and(|evaluator| evaluator.strict_sigv4_required());
-        if !strict {
+        let object_read = matches!(action, "s3:GetObject" | "s3:GetObjectVersion");
+        let cloudfront_origin = Self::cloudfront_origin(req);
+        if !strict && !object_read && !cloudfront_origin {
             return Ok(());
         }
-        let evaluator = evaluator.ok_or(S3Error::AccessDenied)?;
-        let internal = req
-            .headers
-            .get("x-locallycloud-verified-internal-scope")
-            .is_some_and(|value| value == "1");
-        if !Self::strict_external(req) && !internal {
+        let internal = Self::attested_internal(req);
+        if strict && !Self::strict_external(req) && !internal {
             return Err(S3Error::AccessDenied);
         }
-        let identity = RequestIdentity {
+        let mut identity = RequestIdentity {
             account_id: req.account_id.clone(),
             access_key_id: req
                 .headers
@@ -1043,8 +1106,8 @@ impl S3Handler {
             context.insert("s3:versionid".into(), vec![version.into()]);
         }
         let tagging_key = key.filter(|_| tagging_query.is_some());
-        let (owner, policy) = if action == "s3:CreateBucket" {
-            (req.account_id.clone(), None)
+        let (owner, policy, ignore_bucket_acls) = if action == "s3:CreateBucket" {
+            (req.account_id.clone(), None, false)
         } else if let Some(bucket) = bucket {
             if let Some((owner, state)) = self.store.resource_bucket(bucket) {
                 let state = state.read().await;
@@ -1070,13 +1133,35 @@ impl S3Handler {
                         (format!("s3:existingobjecttag/{key}"), vec![value.clone()])
                     }));
                 }
-                (owner, state.policy.clone())
+                let ignore_acls = state
+                    .public_access_block
+                    .as_ref()
+                    .is_some_and(|block| block.ignore_public_acls);
+                (owner, state.policy.clone(), ignore_acls)
             } else {
-                (req.account_id.clone(), None)
+                (req.account_id.clone(), None, false)
             }
         } else {
-            (req.account_id.clone(), None)
+            (req.account_id.clone(), None, false)
         };
+        if !strict {
+            let ignore_public_acls = ignore_bucket_acls
+                || self
+                    .store
+                    .account_public_access_block(&owner)
+                    .is_some_and(|block| block.ignore_public_acls);
+            if !cloudfront_origin && policy.is_none() && !ignore_public_acls {
+                return Ok(());
+            }
+            if delegated.is_none() {
+                identity = Self::authenticate_policy_read(
+                    req,
+                    evaluator.as_deref().ok_or(S3Error::AccessDenied)?,
+                    identity,
+                )?;
+            }
+        }
+        let evaluator = evaluator.ok_or(S3Error::AccessDenied)?;
         // AWS preserves owner-root recovery even when the bucket policy denies it.
         if matches!(
             action,
@@ -1397,6 +1482,22 @@ impl S3Handler {
         }
     }
 
+    async fn authorize_object_read(
+        &self,
+        req: &ServiceRequest,
+        bucket: &str,
+        key: &str,
+        version: Option<&str>,
+    ) -> Result<(), S3Error> {
+        let action = if version.is_some() {
+            "s3:GetObjectVersion"
+        } else {
+            "s3:GetObject"
+        };
+        self.authorize_action(req, action, &format!("arn:aws:s3:::{bucket}/{key}"))
+            .await
+    }
+
     async fn authorize_copy_source(&self, req: &ServiceRequest) -> Result<(), S3Error> {
         let source = req
             .headers
@@ -1404,13 +1505,8 @@ impl S3Handler {
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| S3Error::InvalidArgument("x-amz-copy-source is required".into()))?;
         let (bucket, key, version) = ops::parse_copy_source(source)?;
-        let action = if version.is_some() {
-            "s3:GetObjectVersion"
-        } else {
-            "s3:GetObject"
-        };
         self.check_expected_owner(req, &bucket, "x-amz-source-expected-bucket-owner")?;
-        self.authorize_action(req, action, &format!("arn:aws:s3:::{bucket}/{key}"))
+        self.authorize_object_read(req, &bucket, &key, version.as_deref())
             .await
     }
 
@@ -1434,7 +1530,7 @@ impl S3Handler {
     }
 
     fn storage_account(&self, req: &ServiceRequest, shape: &Shape) -> String {
-        if !self.strict_request(req) {
+        if !Self::cloudfront_origin(req) && !self.strict_request(req) {
             return req.account_id.clone();
         }
         match shape {
@@ -2124,6 +2220,8 @@ impl S3Handler {
             (&Method::POST, Shape::Object(b, k))
                 if q.has("select") && q.get("select-type") == Some("2") =>
             {
+                self.authorize_object_read(req, b, k, q.get("versionId"))
+                    .await?;
                 let object = ops::read_object_body(&ctx, b, k, q.get("versionId")).await?;
                 let body = select::execute(&req.body, &object)?;
                 Ok(Response::builder()
@@ -2223,6 +2321,8 @@ impl S3Handler {
                 ops::get_object_legal_hold(&ctx, b, k, q.get("versionId")).await
             }
             (&Method::GET, Shape::Object(b, k)) if q.has("attributes") => {
+                self.authorize_object_read(req, b, k, q.get("versionId"))
+                    .await?;
                 ops::get_object_attributes(&ctx, b, k, &req.headers, q.get("versionId")).await
             }
             (&Method::GET, Shape::Object(b, k)) if q.get("uploadId").is_some() => {
@@ -2242,22 +2342,12 @@ impl S3Handler {
                 .await
             }
             (&Method::GET, Shape::Object(b, k)) => {
-                let action = if q.get("versionId").is_some() {
-                    "s3:GetObjectVersion"
-                } else {
-                    "s3:GetObject"
-                };
-                self.authorize_action(req, action, &format!("arn:aws:s3:::{b}/{k}"))
+                self.authorize_object_read(req, b, k, q.get("versionId"))
                     .await?;
                 ops::get_object(&ctx, b, k, &req.headers, q.get("versionId")).await
             }
             (&Method::HEAD, Shape::Object(b, k)) => {
-                let action = if q.get("versionId").is_some() {
-                    "s3:GetObjectVersion"
-                } else {
-                    "s3:GetObject"
-                };
-                self.authorize_action(req, action, &format!("arn:aws:s3:::{b}/{k}"))
+                self.authorize_object_read(req, b, k, q.get("versionId"))
                     .await?;
                 ops::head_object(&ctx, b, k, &req.headers, q.get("versionId")).await
             }
