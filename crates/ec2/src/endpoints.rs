@@ -1822,7 +1822,6 @@ mod tests {
         let disabled = call(&handler, &format!("Action=ModifyVpcAttribute&VpcId={vpc}&EnableNetworkAddressUsageMetrics.Value=false")).await;
         assert!(disabled.contains("<return>true</return>"));
         let unsupported = Input {
-            planned_ids: BTreeMap::new(),
             fields: BTreeMap::from([
                 ("VpcId".into(), vec![vpc.into()]),
                 (
@@ -1830,6 +1829,7 @@ mod tests {
                     vec!["true".into()],
                 ),
             ]),
+            ..Default::default()
         };
         assert!(handler
             .modify_vpc_attribute(("111".into(), "us-east-1".into()), &unsupported)
@@ -1871,7 +1871,6 @@ mod tests {
         let replay = call(&handler, &gateway_request).await;
         assert_eq!(id(&replay, "vpcEndpointId"), gateway);
         let mismatch = Input {
-            planned_ids: BTreeMap::new(),
             fields: BTreeMap::from([
                 ("VpcId".into(), vec![vpc.into()]),
                 (
@@ -1881,6 +1880,7 @@ mod tests {
                 ("RouteTableId.1".into(), vec![route.into()]),
                 ("ClientToken".into(), vec!["terraform-test".into()]),
             ]),
+            ..Default::default()
         };
         assert!(handler
             .create_vpc_endpoint(("111".into(), "us-east-1".into()), "us-east-1", &mismatch)
@@ -1898,7 +1898,6 @@ mod tests {
         assert!(!lists.contains("<prefixListId>pl-00000001</prefixListId>"));
         call(&handler, &format!("Action=RevokeSecurityGroupEgress&GroupId={lambda_sg}&IpPermissions.1.IpProtocol=-1&IpPermissions.1.FromPort=0&IpPermissions.1.ToPort=0&IpPermissions.1.IpRanges.1.CidrIp=0.0.0.0%2F0")).await;
         let ipv6 = Input {
-            planned_ids: BTreeMap::new(),
             fields: BTreeMap::from([
                 ("GroupId".into(), vec![lambda_sg.clone()]),
                 ("IpPermissions.1.IpProtocol".into(), vec!["-1".into()]),
@@ -1909,6 +1908,7 @@ mod tests {
                     vec!["::/0".into()],
                 ),
             ]),
+            ..Default::default()
         };
         assert_eq!(
             handler

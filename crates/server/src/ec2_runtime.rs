@@ -18,7 +18,7 @@ use locallycloud_core::integration::ecs::{
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{
     Architecture, InstanceCapacity, InstanceLaunchIdentity, InstanceRuntime, InstanceSpec,
-    InstanceStartError, IMAGE_ROOTFS_ENV, LOCAL_IMAGE_HTTP,
+    InstanceStartError, MetadataHttpEndpoint, IMAGE_ROOTFS_ENV, LOCAL_IMAGE_HTTP,
 };
 use tokio::net::TcpStream;
 
@@ -292,7 +292,9 @@ impl InstanceRuntime for Ec2OciRuntime {
             vcpu_count: capacity.vcpus,
         };
         let zone = identity.availability_zone.to_owned();
-        let tls = if identity.profile.is_some() {
+        let tls = if identity.profile.is_some()
+            && spec.metadata_options.http_endpoint == MetadataHttpEndpoint::Enabled
+        {
             Some(
                 MetadataSetup::registration_tls()
                     .await
@@ -555,6 +557,7 @@ mod tests {
                 vcpus: 2,
                 memory_mib: 1024,
             },
+            metadata_options: Default::default(),
             vpc_id: "vpc-owned".into(),
             subnet_id: "subnet-owned".into(),
             private_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),

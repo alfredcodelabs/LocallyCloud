@@ -197,6 +197,7 @@ mod tests {
                     image_id: "ami-local".into(),
                     instance_type: TEST_INSTANCE_TYPE.into(),
                     capacity: InstanceCapacity::legacy_demo(),
+                    metadata_options: InstanceMetadataOptions::default(),
                     vpc_id: VPC.into(),
                     subnet_id: SUBNET.into(),
                     private_ip: HOST_IP,

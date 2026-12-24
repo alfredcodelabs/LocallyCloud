@@ -29,6 +29,8 @@ mod dhcp;
 mod elastic_ips;
 mod images;
 mod instance_describe;
+mod instance_metadata;
+pub use instance_metadata::{InstanceMetadataOptions, MetadataHttpEndpoint, MetadataHttpTokens};
 mod instance_types;
 mod instance_user_data;
 pub use images::{LocalImage, LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_PORT};
@@ -177,6 +179,8 @@ pub struct InstanceSpec {
     pub instance_type: String,
     #[serde(default = "InstanceCapacity::legacy_demo")]
     pub capacity: InstanceCapacity,
+    #[serde(default)]
+    pub metadata_options: InstanceMetadataOptions,
     pub vpc_id: String,
     pub subnet_id: String,
     pub private_ip: Ipv4Addr,
@@ -2660,6 +2664,7 @@ impl Ec2Handler {
                 image_id: image.into(),
                 instance_type: kind.into(),
                 capacity: instance_type.capacity,
+                metadata_options: input.metadata_options,
                 vpc_id: subnet.vpc_id.clone(),
                 subnet_id: subnet.id.clone(),
                 private_ip,
@@ -3321,6 +3326,7 @@ fn instance_state_code(state: InstanceState) -> u16 {
 }
 fn instance_xml(instance: &Instance, scope: &ScopeState, address: Option<&ElasticIp>) -> String {
     let spec = &instance.spec;
+    let metadata = spec.metadata_options.xml();
     let groups = spec
         .security_group_ids
         .iter()
@@ -3367,7 +3373,7 @@ fn instance_xml(instance: &Instance, scope: &ScopeState, address: Option<&Elasti
             eni.private_ip
         )
     });
-    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress>{public_ip}<instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId>{source_dest_check}<groupSet>{groups}</groupSet>{profile}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
+    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress>{public_ip}<instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId>{source_dest_check}<groupSet>{groups}</groupSet>{profile}{metadata}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
 }
 
 const MAX_HEALTH_STATUS_LINE_BYTES: u64 = 128;
@@ -3947,8 +3953,9 @@ fn ecs_task_discovery_reuses_native_query_parsing_without_ambiguous_actions() {
     assert!(!allows_ecs_task_discovery(&query, b"%41ction=DescribeVpcs"));
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Input {
+    metadata_options: InstanceMetadataOptions,
     planned_ids: BTreeMap<String, String>,
     fields: BTreeMap<String, Vec<String>>,
 }
@@ -3984,6 +3991,7 @@ impl Input {
         Ok(Self {
             fields,
             planned_ids: BTreeMap::new(),
+            metadata_options: InstanceMetadataOptions::default(),
         })
     }
     fn one(&self, name: &str) -> Result<Option<&str>, Ec2Error> {
@@ -4228,7 +4236,7 @@ impl Input {
                     fields.extend(attributes);
                     let permission = Input {
                         fields,
-                        planned_ids: BTreeMap::new(),
+                        ..Default::default()
                     };
                     let owner = permission
                         .one("IpPermissions.1.Groups.1.UserId")?

@@ -43,6 +43,7 @@ impl Ec2Handler {
         }
         if action == "RunInstances" {
             input.normalize_instance_defaults()?;
+            input.metadata_options = InstanceMetadataOptions::parse_launch(input)?;
             input.planned_ids.insert("eni".into(), resource_id("eni"));
         }
         let selector = if action == "RunInstances" {
@@ -485,6 +486,16 @@ impl Ec2Handler {
                             }
                         }
                         (_, "instance") => {
+                            if action == "RunInstances" {
+                                resource_context.insert(
+                                    "ec2:MetadataHttpTokens".into(),
+                                    vec![input.metadata_options.http_tokens.as_str().into()],
+                                );
+                                resource_context.insert(
+                                    "ec2:MetadataHttpEndpoint".into(),
+                                    vec![input.metadata_options.http_endpoint.as_str().into()],
+                                );
+                            }
                             let profile_arn = if action == "RunInstances" {
                                 profile.as_ref().map(|profile| &profile.arn)
                             } else {
@@ -980,6 +991,13 @@ mod tests {
         let (status, body) = response(&handler, request(&by_arn)).await;
         assert_eq!(status, 200, "{body}");
         let instance = crate::tests::id(&body, "instanceId");
+        {
+            let calls = policy.calls.lock().unwrap();
+            let arn = format!("arn:aws:ec2:us-east-1:111:instance/{instance}");
+            let launch = calls.iter().find(|call| call.resource == arn).unwrap();
+            assert_eq!(launch.context["ec2:MetadataHttpTokens"], ["required"]);
+            assert_eq!(launch.context["ec2:MetadataHttpEndpoint"], ["enabled"]);
+        }
         let context = policy.assignments.lock().unwrap().last().cloned().unwrap();
         assert_eq!(
             context.source_arn,
