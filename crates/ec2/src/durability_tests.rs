@@ -380,6 +380,68 @@ async fn topology_restores_with_scoped_rules_routes_tokens_and_fresh_leases() {
 }
 
 #[tokio::test]
+async fn replacing_main_route_table_commits_both_tables_or_neither() {
+    let db = TestDb::new();
+    let handler = db.handler(7).unwrap();
+    let (vpc, subnets, _) = base(&handler).await;
+    let describe = "Action=DescribeRouteTables";
+    let before = ok(&handler, describe).await;
+    let original = id(&before, "routeTableId");
+    let association = id(&before, "routeTableAssociationId");
+    let target = id(
+        &ok(&handler, &format!("Action=CreateRouteTable&VpcId={vpc}")).await,
+        "routeTableId",
+    );
+    let replace = format!(
+        "Action=ReplaceRouteTableAssociation&AssociationId={association}&RouteTableId={target}"
+    );
+    let call_replace = async |form: &str| call(&handler, "111", "us-east-1", form).await;
+    let (_, dry_run) = call_replace(&format!("{replace}&DryRun=true")).await;
+    assert!(dry_run.contains("DryRunOperation"));
+    db.sql(&format!(
+        "CREATE TRIGGER fail_new_main BEFORE UPDATE ON ec2_records
+         WHEN NEW.kind='route-table' AND NEW.id='{target}'
+         BEGIN SELECT RAISE(ABORT,'injected replacement failure'); END;"
+    ));
+    assert_eq!(call_replace(&replace).await.0, 500);
+    for owner in [&handler, &db.handler(7).unwrap()] {
+        let response = ok(owner, describe).await;
+        let state = owner.scopes.lock().unwrap();
+        let scope = state.get(&("111".into(), "us-east-1".into())).unwrap();
+        for (id, expected) in [(&original, true), (&target, false)] {
+            assert_eq!(scope.route_tables.get(id).unwrap().main, expected);
+        }
+        assert!(response.contains(&association));
+    }
+    db.sql("DROP TRIGGER fail_new_main");
+    let (status, changed) = call_replace(&replace).await;
+    assert_eq!(status, 200, "{changed}");
+    let new_association = id(&changed, "newAssociationId");
+    let (_, replay) = call_replace(&replace).await;
+    assert!(replay.contains("InvalidAssociationID.NotFound"));
+
+    let restored = db.handler(7).unwrap();
+    let state = restored.scopes.lock().unwrap();
+    let scope = state.get(&("111".into(), "us-east-1".into())).unwrap();
+    assert!(!scope.route_tables.get(&original).unwrap().main);
+    assert_eq!(
+        scope
+            .route_table_association(&new_association)
+            .unwrap()
+            .0
+            .id,
+        target
+    );
+    assert!(scope.route_table_association(&association).is_none());
+    for subnet in subnets {
+        assert_eq!(
+            scope.route_table_for_subnet(&vpc, &subnet).unwrap().id,
+            target
+        );
+    }
+}
+
+#[tokio::test]
 async fn persistence_failure_keeps_topology_and_multi_entity_operations_unchanged() {
     let db = TestDb::new();
     let handler = db.handler(7).unwrap();

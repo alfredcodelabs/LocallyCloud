@@ -341,23 +341,22 @@ impl Ec2Handler {
                         resources.push(arn("subnet", input.required("SubnetId")?));
                     }
                 }
-                "DisassociateRouteTable" => {
+                "DisassociateRouteTable" | "ReplaceRouteTableAssociation" => {
                     let association = input.required("AssociationId")?;
-                    let table = scope
-                        .and_then(|scope| {
-                            scope
-                                .route_tables
-                                .values()
-                                .find(|table| table.associations.contains_key(association))
-                        })
-                        .ok_or_else(|| {
-                            Ec2Error::new(
-                                "InvalidAssociationID.NotFound",
-                                "The association does not exist",
-                            )
-                        })?;
+                    let (table, subnet) = scope
+                        .and_then(|scope| scope.route_table_association(association))
+                        .ok_or_else(|| route_table_association_not_found(association))?;
                     vpc = Some(table.vpc_id.clone());
                     resources.push(arn("route-table", &table.id));
+                    if action == "ReplaceRouteTableAssociation" {
+                        let target = input.required("RouteTableId")?;
+                        if target != table.id {
+                            resources.push(arn("route-table", target));
+                        }
+                        if let Some(subnet) = subnet {
+                            resources.push(arn("subnet", subnet));
+                        }
+                    }
                 }
                 "DeleteInternetGateway" | "AttachInternetGateway" | "DetachInternetGateway" => {
                     resources.push(arn(
@@ -449,6 +448,12 @@ impl Ec2Handler {
                     .and_then(|tail| tail.split_once('/'))
                 {
                     match (action, kind) {
+                        ("ReplaceRouteTableAssociation", "route-table") => {
+                            resource_context.insert("ec2:RouteTableID".into(), vec![id.into()]);
+                        }
+                        ("ReplaceRouteTableAssociation", "subnet") => {
+                            resource_context.insert("ec2:SubnetID".into(), vec![id.into()]);
+                        }
                         ("AssociateDhcpOptions" | "DeleteDhcpOptions", dhcp::RECORD) => {
                             resource_context.insert("ec2:DhcpOptionsID".into(), vec![id.into()]);
                         }
@@ -777,6 +782,52 @@ mod tests {
             policy.clone(),
         );
         policy
+    }
+
+    #[tokio::test]
+    async fn replacing_subnet_route_table_requires_authority_for_both_tables_and_subnet() {
+        let registry = Arc::new(ServiceRegistry::new());
+        let handler = register(&registry);
+        let describe = "Action=DescribeRouteTables";
+        let create =
+            async |form: &str| crate::tests::call(&handler, "111", "us-east-1", form).await;
+        let (_, xml) = create("Action=CreateVpc&CidrBlock=10.88.0.0%2F16").await;
+        let vpc = crate::tests::id(&xml, "vpcId");
+        let (_, xml) = create(describe).await;
+        let source = crate::tests::id(&xml, "routeTableId");
+        let (_, xml) = create(&format!("Action=CreateRouteTable&VpcId={vpc}")).await;
+        let target = crate::tests::id(&xml, "routeTableId");
+        let (_, xml) = create(&format!(
+            "Action=CreateSubnet&VpcId={vpc}&CidrBlock=10.88.1.0%2F24"
+        ))
+        .await;
+        let subnet = crate::tests::id(&xml, "subnetId");
+        let (_, xml) = create(&format!(
+            "Action=AssociateRouteTable&RouteTableId={source}&SubnetId={subnet}"
+        ))
+        .await;
+        let association = crate::tests::id(&xml, "associationId");
+        let replace = format!(
+            "Action=ReplaceRouteTableAssociation&AssociationId={association}&RouteTableId={target}"
+        );
+        let policy = policy(&registry, handler.clone());
+        let action = "ec2:ReplaceRouteTableAssociation";
+        for resource in [
+            format!("route-table/{source}"),
+            format!("route-table/{target}"),
+            format!("subnet/{subnet}"),
+        ] {
+            let (status, body) = response(&handler, request(&replace)).await;
+            assert_eq!(status, 403, "{body}");
+            assert!(body.contains("UnauthorizedOperation"));
+            policy.allowed.lock().unwrap().push((
+                action.into(),
+                format!("arn:aws:ec2:us-east-1:111:{resource}"),
+            ));
+        }
+        let (status, body) = response(&handler, request(&replace)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<newAssociationId>"));
     }
 
     #[tokio::test]

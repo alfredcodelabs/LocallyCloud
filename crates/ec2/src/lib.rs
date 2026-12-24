@@ -399,6 +399,12 @@ struct ScopeState {
 }
 
 impl ScopeState {
+    fn route_table_association(&self, id: &str) -> Option<(&RouteTable, &Option<String>)> {
+        self.route_tables
+            .values()
+            .find_map(|table| table.associations.get(id).map(|subnet| (table, subnet)))
+    }
+
     fn route_table_for_subnet(&self, vpc_id: &str, subnet_id: &str) -> Option<&RouteTable> {
         self.route_tables
             .values()
@@ -1604,6 +1610,7 @@ impl Ec2Handler {
             "CreateRoute" => self.create_route(key, input),
             "DeleteRoute" => self.delete_route(key, input),
             "AssociateRouteTable" => self.associate_route_table(key, input),
+            "ReplaceRouteTableAssociation" => self.replace_route_table_association(key, input),
             "DisassociateRouteTable" => self.disassociate_route_table(key, input),
             "CreateVpcEndpoint" => self.create_vpc_endpoint(key, &req.region, input),
             "DescribeVpcEndpoints" => self.describe_vpc_endpoints(key, req, input),
@@ -2428,6 +2435,65 @@ impl Ec2Handler {
         Ok(format!("<associationId>{association_id}</associationId><associationState><state>associated</state></associationState>"))
     }
 
+    fn replace_route_table_association(
+        &self,
+        key: (String, String),
+        input: &Input,
+    ) -> Result<String, Ec2Error> {
+        input.allow(&[
+            "Action",
+            "Version",
+            "DryRun",
+            "AssociationId",
+            "RouteTableId",
+        ])?;
+        input.dry_run()?;
+        let association_id = input.required("AssociationId")?;
+        let table_id = input.required("RouteTableId")?;
+        let mut state = self.scopes.lock().unwrap();
+        let scope = state
+            .get_mut(&key)
+            .ok_or_else(|| route_table_association_not_found(association_id))?;
+        let (previous, subnet) = scope
+            .route_table_association(association_id)
+            .ok_or_else(|| route_table_association_not_found(association_id))?;
+        let target = scope.route_tables.get(table_id).ok_or_else(|| {
+            Ec2Error::new(
+                "InvalidRouteTableID.NotFound",
+                format!("The route table ID '{table_id}' does not exist"),
+            )
+        })?;
+        if previous.vpc_id != target.vpc_id {
+            return Err(Ec2Error::new(
+                "InvalidParameterValue",
+                "The association and replacement route table must be in the same VPC",
+            ));
+        }
+
+        let association = resource_id("rtbassoc");
+        let mut target = target.clone();
+        let mut previous = (previous.id != target.id).then(|| previous.clone());
+        let displaced = previous.as_mut().unwrap_or(&mut target);
+        displaced.associations.remove(association_id);
+        if subnet.is_none() {
+            displaced.main = false;
+            target.main = true;
+        }
+        target
+            .associations
+            .insert(association.clone(), subnet.clone());
+        let changes = previous
+            .iter()
+            .chain(std::iter::once(&target))
+            .map(|table| Change::put("route-table", &table.id, table))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.persist(&key, &changes)?;
+        for table in previous.into_iter().chain(std::iter::once(target)) {
+            scope.route_tables.insert(table.id.clone(), table);
+        }
+        Ok(format!("<newAssociationId>{association}</newAssociationId><associationState><state>associated</state></associationState>"))
+    }
+
     fn disassociate_route_table(
         &self,
         key: (String, String),
@@ -2437,23 +2503,13 @@ impl Ec2Handler {
         input.dry_run()?;
         let id = input.required("AssociationId")?;
         let mut state = self.scopes.lock().unwrap();
-        let scope = state.get_mut(&key).ok_or_else(|| {
-            Ec2Error::new(
-                "InvalidAssociationID.NotFound",
-                format!("The association ID '{id}' does not exist"),
-            )
-        })?;
-        let table = scope
-            .route_tables
-            .values()
-            .find(|table| table.associations.contains_key(id))
-            .ok_or_else(|| {
-                Ec2Error::new(
-                    "InvalidAssociationID.NotFound",
-                    format!("The association ID '{id}' does not exist"),
-                )
-            })?;
-        if table.associations.get(id) == Some(&None) {
+        let scope = state
+            .get_mut(&key)
+            .ok_or_else(|| route_table_association_not_found(id))?;
+        let (table, subnet) = scope
+            .route_table_association(id)
+            .ok_or_else(|| route_table_association_not_found(id))?;
+        if subnet.is_none() {
             return Err(Ec2Error::new(
                 "InvalidParameterValue",
                 "The main route table association cannot be disassociated",
@@ -2465,6 +2521,13 @@ impl Ec2Handler {
         scope.route_tables.insert(table.id.clone(), table);
         Ok("<return>true</return>".into())
     }
+}
+
+fn route_table_association_not_found(id: &str) -> Ec2Error {
+    Ec2Error::new(
+        "InvalidAssociationID.NotFound",
+        format!("The association ID '{id}' does not exist"),
+    )
 }
 
 fn route_table_xml(table: &RouteTable) -> String {
@@ -3744,6 +3807,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "CreateRoute",
         "DeleteRoute",
         "AssociateRouteTable",
+        "ReplaceRouteTableAssociation",
         "DisassociateRouteTable",
         "CreateVpcEndpoint",
         "DescribeVpcEndpoints",
@@ -5443,7 +5507,24 @@ mod tests {
         let association = id(&body, "associationId");
         assert!(!can_reach(&subnets[1..]));
         assert!(can_reach(&subnets[..1]));
-        let disassociate = format!("Action=DisassociateRouteTable&AssociationId={association}");
+        let (_, body) = call(
+            &h,
+            "111",
+            "us-east-1",
+            &format!("Action=CreateRouteTable&VpcId={vpc}"),
+        )
+        .await;
+        let replacement = id(&body, "routeTableId");
+        let replace = format!(
+            "Action=ReplaceRouteTableAssociation&AssociationId={association}&RouteTableId={replacement}"
+        );
+        let (status, body) = call(&h, "111", "us-east-1", &replace).await;
+        assert_eq!(status, 200, "{body}");
+        let new_association = id(&body, "newAssociationId");
+        assert_ne!(new_association, association);
+        assert!(can_reach(&subnets[1..]));
+        assert!(can_reach(&subnets[..1]));
+        let disassociate = format!("Action=DisassociateRouteTable&AssociationId={new_association}");
         assert_eq!(call(&h, "111", "us-east-1", &disassociate).await.0, 200);
         assert!(can_reach(&subnets[1..]));
         assert!(h
