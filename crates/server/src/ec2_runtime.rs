@@ -327,7 +327,7 @@ impl InstanceRuntime for Ec2OciRuntime {
             entry.insert(boot.clone());
         }
         let result = runtime
-            .start_isolated_service_with_setup(
+            .start_shared_rootfs_service(
                 &spec.instance_id,
                 &task,
                 spec.guest_port,

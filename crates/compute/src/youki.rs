@@ -13,7 +13,7 @@
 //! [`YoukiRuntime::discover`] on `PATH`); nothing is installed eagerly.
 
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -30,6 +30,9 @@ use crate::guest_ids::GuestIdMappings;
 use crate::runtime::{ComputeRuntime, RuntimeError, TaskHandle, TaskOutput, TaskSpec, TaskState};
 pub use crate::youki_setup::{is_setup_address, run_oci_setup_hook, IsolatedGuestSetup};
 use crate::youki_setup::{NamespaceFiles, NamespaceLease, SetupGate, SETUP_TIMEOUT};
+
+const GUEST_TMP_PATH: &str = "/tmp";
+const SHARED_ROOTFS_TMP_MODE: u32 = 0o1777;
 
 struct TaskRecord {
     state: TaskState,
@@ -211,6 +214,7 @@ pub enum TaskRootFilesystem {
 enum BundleMode {
     HostNetwork,
     Isolated,
+    SharedRootfsService,
     Task(TaskRootFilesystem, Option<GuestIdMappings>),
 }
 
@@ -218,7 +222,7 @@ impl BundleMode {
     fn isolated_network(self) -> bool {
         match self {
             Self::HostNetwork => false,
-            Self::Isolated | Self::Task(..) => true,
+            Self::Isolated | Self::SharedRootfsService | Self::Task(..) => true,
         }
     }
 }
@@ -402,19 +406,36 @@ impl YoukiRuntime {
         // OCI swap counts RAM+swap; equal values disable host swap for the guest.
         config["linux"]["resources"]["memory"]["swap"] = serde_json::json!(memory_bytes);
 
-        // Lambda rootfses provide a per-environment /tmp. Bind it writable while the
-        // rest of the rootfs stays read-only; generic OCI tasks may omit this directory.
-        let guest_tmp = rootfs.join("tmp");
-        if !matches!(mode, BundleMode::Task(..))
-            && tokio::fs::symlink_metadata(&guest_tmp)
+        let writable_tmp = match mode {
+            BundleMode::SharedRootfsService => {
+                let tmp = bundle.join("tmp");
+                tokio::fs::create_dir(&tmp)
+                    .await
+                    .map_err(|error| exec_failed(format!("creating isolated /tmp: {error}")))?;
+                tokio::fs::set_permissions(
+                    &tmp,
+                    std::fs::Permissions::from_mode(SHARED_ROOTFS_TMP_MODE),
+                )
                 .await
-                .is_ok_and(|metadata| metadata.is_dir())
-        {
+                .map_err(|error| exec_failed(format!("setting isolated /tmp mode: {error}")))?;
+                Some(tmp)
+            }
+            BundleMode::HostNetwork | BundleMode::Isolated => {
+                let tmp = rootfs.join("tmp");
+                tokio::fs::symlink_metadata(&tmp)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_dir())
+                    .then_some(tmp)
+            }
+            BundleMode::Task(..) => None,
+        };
+        if let Some(guest_tmp) = writable_tmp {
             let mounts = config["mounts"]
                 .as_array_mut()
                 .ok_or_else(|| exec_failed("OCI spec has no mounts array"))?;
+            mounts.retain(|mount| mount["destination"] != GUEST_TMP_PATH);
             mounts.push(serde_json::json!({
-                "destination": "/tmp",
+                "destination": GUEST_TMP_PATH,
                 "type": "bind",
                 "source": guest_tmp.display().to_string(),
                 "options": ["rbind", "rw", "nosuid", "nodev"]
@@ -842,8 +863,8 @@ impl YoukiRuntime {
         .map_err(IsolatedServiceStartError::into_runtime_error)
     }
 
-    /// Install owned guest endpoints before the image entrypoint is allowed to execute.
-    pub async fn start_isolated_service_with_setup(
+    /// Start a service from a shared rootfs with private scratch space and guest endpoints.
+    pub async fn start_shared_rootfs_service(
         &self,
         task_id: &str,
         spec: &TaskSpec,
@@ -915,8 +936,13 @@ impl YoukiRuntime {
                 "guest TCP port must be nonzero",
             )));
         }
+        let mode = if setup.is_some() {
+            BundleMode::SharedRootfsService
+        } else {
+            BundleMode::Isolated
+        };
         let handle = self
-            .start_task_with_network_and_cpu(task_id, spec, BundleMode::Isolated, cpu_units, setup)
+            .start_task_with_network_and_cpu(task_id, spec, mode, cpu_units, setup)
             .await
             .map_err(IsolatedServiceStartError::Launch)?;
         self.wait_for_readiness(handle, guest_port, readiness_timeout)
@@ -1789,6 +1815,58 @@ mod tests {
             );
         }
         tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn services_sharing_a_rootfs_use_separate_writable_tmp_mounts() {
+        let directory = tempfile::tempdir().unwrap();
+        let rootfs = directory.path().join("rootfs");
+        tokio::fs::create_dir_all(rootfs.join("tmp")).await.unwrap();
+        tokio::fs::write(rootfs.join("tmp/image-file"), b"image")
+            .await
+            .unwrap();
+        let binary = directory.path().join("runtime");
+        link_runtime_fixture(&binary, "oci-spec.sh").await;
+        let runtime = YoukiRuntime::new(binary);
+
+        for name in ["first", "second"] {
+            let bundle = directory.path().join(name);
+            tokio::fs::create_dir(&bundle).await.unwrap();
+            runtime
+                .write_bundle_config(
+                    &bundle,
+                    &spec(),
+                    &rootfs,
+                    BundleMode::SharedRootfsService,
+                    1024,
+                    None,
+                )
+                .await
+                .unwrap();
+            let config: serde_json::Value =
+                serde_json::from_slice(&tokio::fs::read(bundle.join("config.json")).await.unwrap())
+                    .unwrap();
+            assert_eq!(config["root"]["readonly"], true);
+            let mounts = config["mounts"].as_array().unwrap();
+            let mut tmp_mounts = mounts.iter().filter(|mount| mount["destination"] == "/tmp");
+            let tmp = tmp_mounts.next().unwrap();
+            assert!(tmp_mounts.next().is_none());
+            let source = Path::new(tmp["source"].as_str().unwrap());
+            assert_eq!(source, bundle.join("tmp"));
+            assert_eq!(
+                tmp["options"],
+                serde_json::json!(["rbind", "rw", "nosuid", "nodev"])
+            );
+            assert!(!source.join("marker").exists());
+            tokio::fs::write(source.join("marker"), name).await.unwrap();
+        }
+        assert_eq!(
+            tokio::fs::read(rootfs.join("tmp/image-file"))
+                .await
+                .unwrap(),
+            b"image"
+        );
+        assert!(!rootfs.join("tmp/marker").exists());
     }
 
     #[tokio::test]
