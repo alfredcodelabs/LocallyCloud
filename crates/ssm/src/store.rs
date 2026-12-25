@@ -614,9 +614,8 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_wait_does_not_block_reads_of_committed_parameters() {
-        let path = std::env::temp_dir()
-            .join(format!("ssm-read-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let store = Arc::new(ParameterStore::with_state(state.clone()).unwrap());
         let scope = Scope::new("000000000000", "us-east-1");
@@ -671,9 +670,8 @@ mod tests {
 
     #[test]
     fn writes_touch_one_entity_and_failed_commits_do_not_publish() {
-        let path = std::env::temp_dir()
-            .join(format!("ssm-delta-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let store = ParameterStore::with_state(state.clone()).unwrap();
         let scope = Scope::new("000000000000", "us-east-1");

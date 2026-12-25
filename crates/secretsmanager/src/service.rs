@@ -881,9 +881,8 @@ mod kms_boundary_tests {
     #[tokio::test]
     async fn sqlite_wait_does_not_block_reads_of_committed_secret_metadata() {
         let (_, _, registry) = setup();
-        let path = std::env::temp_dir()
-            .join(format!("sm-read-{}", Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let handler =
             SecretsManagerHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
@@ -945,9 +944,8 @@ mod kms_boundary_tests {
     #[tokio::test]
     async fn secret_delta_preserves_other_rows_concurrent_tags_and_failed_commit() {
         let (_, _, registry) = setup();
-        let path = std::env::temp_dir()
-            .join(format!("sm-delta-{}", Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let handler =
             SecretsManagerHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();

@@ -14,7 +14,7 @@ fn clock_service(db: Arc<StateDb>, clock: Arc<AtomicU64>) -> KmsService {
 }
 #[test]
 fn automatic_rotation_retains_old_ciphertext_and_schedule_across_restart() {
-    let db = crate::test_db();
+    let (_directory, db) = crate::test_db();
     let clock = Arc::new(AtomicU64::new(1_700_000_000));
     let service = clock_service(db.clone(), clock.clone());
     let created = call(
@@ -127,7 +127,7 @@ fn automatic_rotation_retains_old_ciphertext_and_schedule_across_restart() {
 }
 #[test]
 fn on_demand_quota_disable_lifecycle_and_failed_commit_are_atomic() {
-    let db = crate::test_db();
+    let (_directory, db) = crate::test_db();
     let clock = Arc::new(AtomicU64::new(1_700_000_000));
     let service = clock_service(db.clone(), clock.clone());
     let created = call(&service, "CreateKey", json!({})).unwrap();
@@ -217,7 +217,7 @@ fn on_demand_quota_disable_lifecycle_and_failed_commit_are_atomic() {
 
 #[test]
 fn legacy_customer_and_managed_records_restore_with_real_rotation_defaults() {
-    let db = crate::test_db();
+    let (_directory, db) = crate::test_db();
     let clock = Arc::new(AtomicU64::new(1_700_000_000));
     let service = clock_service(db.clone(), clock.clone());
     let created = call(&service, "CreateKey", json!({})).unwrap();
@@ -307,7 +307,8 @@ fn legacy_customer_and_managed_records_restore_with_real_rotation_defaults() {
 #[test]
 fn synchronous_validation_leaves_due_rotation_to_crypto_for_customer_and_managed_keys() {
     let clock = Arc::new(AtomicU64::new(1_700_000_000));
-    let service = clock_service(crate::test_db(), clock.clone());
+    let (_directory, db) = crate::test_db();
+    let service = clock_service(db, clock.clone());
     let created = call(&service, "CreateKey", json!({})).unwrap();
     let customer = created["KeyMetadata"]["KeyId"].as_str().unwrap().to_owned();
     call(

@@ -23,8 +23,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(mode: EnforcementMode) -> Self {
-        Self::with_db(mode, test_db())
+    fn with_temporary_db(mode: EnforcementMode) -> (tempfile::TempDir, Self) {
+        let (directory, db) = test_db();
+        (directory, Self::with_db(mode, db))
     }
 
     fn with_db(mode: EnforcementMode, db: Arc<StateDb>) -> Self {
@@ -138,7 +139,7 @@ fn key_policy(principal: &str, actions: Value) -> Value {
 #[tokio::test]
 async fn local_sqs_data_keys_keep_default_delegation_after_saving_key_policy() {
     const LIMIT: Duration = Duration::from_secs(3);
-    let db = test_db();
+    let (_directory, db) = test_db();
     let mut fixture = Fixture::with_db(EnforcementMode::Permissive, db.clone());
     let (status, created) = fixture.call("unregistered", "CreateKey", json!({})).await;
     assert_eq!(status, 200, "{created}");
@@ -268,7 +269,7 @@ async fn local_sqs_data_keys_keep_default_delegation_after_saving_key_policy() {
 
 #[tokio::test]
 async fn decrypt_grant_is_bound_to_context_and_immutable_principal() {
-    let fixture = Fixture::new(EnforcementMode::Strict);
+    let (_directory, fixture) = Fixture::with_temporary_db(EnforcementMode::Strict);
     let (status, created) = fixture.call(ACCESS_KEY, "CreateKey", json!({})).await;
     assert_eq!(status, 200, "{created}");
     let key = &created["KeyMetadata"]["Arn"];
@@ -364,7 +365,7 @@ async fn decrypt_grant_is_bound_to_context_and_immutable_principal() {
 #[tokio::test]
 async fn account_policy_delegates_key_administration_to_the_actual_iam_caller() {
     for mode in [EnforcementMode::Strict, EnforcementMode::Permissive] {
-        let fixture = Fixture::new(mode);
+        let (_directory, fixture) = Fixture::with_temporary_db(mode);
         let policy = key_policy(&format!("arn:aws:iam::{ACCOUNT}:root"), json!("kms:*"));
         let (status, created) = fixture
             .call(
@@ -386,7 +387,7 @@ async fn account_policy_delegates_key_administration_to_the_actual_iam_caller() 
 
 #[tokio::test]
 async fn unknown_permissive_caller_acts_as_account_root_like_sts() {
-    let fixture = Fixture::new(EnforcementMode::Permissive);
+    let (_directory, fixture) = Fixture::with_temporary_db(EnforcementMode::Permissive);
     let policy = key_policy(&format!("arn:aws:iam::{ACCOUNT}:root"), json!("kms:*"));
     let (status, created) = fixture
         .call(
@@ -442,7 +443,7 @@ async fn unknown_permissive_caller_acts_as_account_root_like_sts() {
 
 #[tokio::test]
 async fn caller_only_policy_is_valid_and_a_future_lockout_requires_explicit_bypass() {
-    let fixture = Fixture::new(EnforcementMode::Strict);
+    let (_directory, fixture) = Fixture::with_temporary_db(EnforcementMode::Strict);
     let principal = format!("arn:aws:iam::{ACCOUNT}:user/{USER}");
     let original = key_policy(&principal, json!("kms:*"));
     let (status, created) = fixture
@@ -500,7 +501,7 @@ async fn caller_only_policy_is_valid_and_a_future_lockout_requires_explicit_bypa
 
 #[tokio::test]
 async fn malformed_safety_flag_is_rejected_without_creating_a_key() {
-    let fixture = Fixture::new(EnforcementMode::Strict);
+    let (_directory, fixture) = Fixture::with_temporary_db(EnforcementMode::Strict);
     let policy = key_policy(&format!("arn:aws:iam::{ACCOUNT}:root"), json!("kms:*"));
     let before = fixture.call(ACCESS_KEY, "ListKeys", json!({})).await;
     for flag in [json!("true"), json!(0), json!({"enabled":true})] {
@@ -522,7 +523,7 @@ async fn malformed_safety_flag_is_rejected_without_creating_a_key() {
 
 #[tokio::test]
 async fn explicit_key_policy_gates_every_public_key_operation_despite_iam_allow() {
-    let fixture = Fixture::new(EnforcementMode::Strict);
+    let (_directory, fixture) = Fixture::with_temporary_db(EnforcementMode::Strict);
     let own = key_policy(
         &format!("arn:aws:iam::{ACCOUNT}:user/{USER}"),
         json!("kms:*"),
@@ -572,7 +573,7 @@ async fn explicit_key_policy_gates_every_public_key_operation_despite_iam_allow(
 
 #[tokio::test]
 async fn direct_key_grant_supports_crypto_without_identity_allow_and_preserves_iam_deny() {
-    let fixture = Fixture::new(EnforcementMode::Strict);
+    let (_directory, fixture) = Fixture::with_temporary_db(EnforcementMode::Strict);
     let own = key_policy(
         &format!("arn:aws:iam::{ACCOUNT}:user/{USER}"),
         json!("kms:*"),
@@ -639,7 +640,7 @@ async fn direct_key_grant_supports_crypto_without_identity_allow_and_preserves_i
 
 #[tokio::test]
 async fn key_policy_encryption_context_and_action_patterns_apply_to_public_crypto() {
-    let fixture = Fixture::new(EnforcementMode::Strict);
+    let (_directory, fixture) = Fixture::with_temporary_db(EnforcementMode::Strict);
     let principal = format!("arn:aws:iam::{ACCOUNT}:user/{USER}");
     let policy = json!({"Statement":[
         {"Effect":"Allow","Principal":{"AWS":principal},"Action":"kms:PutKeyPolicy","Resource":"*"},
@@ -701,7 +702,7 @@ async fn key_policy_encryption_context_and_action_patterns_apply_to_public_crypt
 async fn direct_role_key_grants_respect_implicit_session_and_boundary_limits() {
     use locallycloud_iam_sts::model::{urlencode_doc, IamPolicy, IamRole, PolicyVersion};
     use locallycloud_iam_sts::query::QueryRequest;
-    let fixture = Fixture::new(EnforcementMode::Strict);
+    let (_directory, fixture) = Fixture::with_temporary_db(EnforcementMode::Strict);
     let role = format!("arn:aws:iam::{ACCOUNT}:role/key-user");
     fixture.store.create_role(ACCOUNT, IamRole {
         role_name: "key-user".into(), role_id: "AROAKEYUSER".into(), arn: role.clone(), path: "/".into(),
@@ -823,7 +824,7 @@ async fn direct_role_key_grants_respect_implicit_session_and_boundary_limits() {
 
 #[tokio::test]
 async fn alias_retarget_cannot_switch_the_authorized_crypto_key_or_old_alias_target() {
-    let fixture = Fixture::new(EnforcementMode::Strict);
+    let (_directory, fixture) = Fixture::with_temporary_db(EnforcementMode::Strict);
     let principal = format!("arn:aws:iam::{ACCOUNT}:user/{USER}");
     let original = key_policy(&principal, json!("kms:*"));
     let (_, first) = fixture

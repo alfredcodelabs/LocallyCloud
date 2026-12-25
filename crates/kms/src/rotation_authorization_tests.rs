@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 #[tokio::test]
 async fn rotation_period_conditions_use_requested_and_default_period_with_native_iam() {
     let account = "000000000000";
+    let (_directory, db) = test_db();
     let registry = ServiceRegistry::with_known_services();
     let store = Arc::new(IamStore::new());
     store.create_user(
@@ -49,7 +50,7 @@ async fn rotation_period_conditions_use_requested_and_default_period_with_native
         "us-east-1".into(),
         account.into(),
     )));
-    let handler = test_handler(&registry, test_db());
+    let handler = test_handler(&registry, db);
     let created = handler
         .service
         .dispatch(

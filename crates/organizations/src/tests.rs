@@ -1123,10 +1123,8 @@ async fn governance_boundaries_and_pagination_do_not_mutate_on_rejection() {
 
 #[tokio::test]
 async fn governance_sql_failure_preserves_committed_parent_and_restrictive_policy_across_restart() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-state")
-        .join(format!("organizations-governance-{}", uuid::Uuid::new_v4()))
-        .join("state.sqlite3");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state/state.sqlite3");
     let (db, store) = tokio::task::spawn_blocking(move || {
         let db = Arc::new(locallycloud_state::StateDb::open(path).unwrap());
         let store = store::Store::with_persistence(
@@ -1244,10 +1242,9 @@ async fn governance_sql_failure_preserves_committed_parent_and_restrictive_polic
 
 #[test]
 fn legacy_hierarchy_defaults_restore_and_cyclic_state_is_rejected() {
-    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-state")
-        .join(format!("organizations-legacy-{}", uuid::Uuid::new_v4()));
-    let db = Arc::new(locallycloud_state::StateDb::open(directory.join("state.sqlite3")).unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state/state.sqlite3");
+    let db = Arc::new(locallycloud_state::StateDb::open(path).unwrap());
     let cipher = || locallycloud_state::StateCipher::with_key(&[0x63; 32]);
     drop(store::Store::with_persistence(Some(db.clone()), cipher()).unwrap());
     let org = "o-legacy123456";

@@ -740,7 +740,7 @@ fn test_handler(registry: &Arc<ServiceRegistry>, db: Arc<StateDb>) -> Arc<KmsHan
 }
 
 #[cfg(test)]
-fn test_db() -> Arc<StateDb> {
+fn test_db() -> (tempfile::TempDir, Arc<StateDb>) {
     static MASTER: std::sync::Once = std::sync::Once::new();
     MASTER.call_once(|| {
         std::env::set_var(
@@ -748,11 +748,10 @@ fn test_db() -> Arc<StateDb> {
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         )
     });
-    let path = std::env::temp_dir()
-        .join("locallycloud-kms-tests")
-        .join(uuid::Uuid::new_v4().to_string())
-        .join("state.sqlite3");
-    Arc::new(StateDb::open(path).expect("temporary KMS state"))
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state/state.sqlite3");
+    let database = Arc::new(StateDb::open(path).expect("temporary KMS state"));
+    (directory, database)
 }
 
 #[cfg(test)]
@@ -804,6 +803,7 @@ mod tests {
     async fn administrative_operations_honor_key_policy_and_identity_denial() {
         use locallycloud_core::integration::InternalDispatcher;
         use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
+        let (_directory, db) = test_db();
         let registry = ServiceRegistry::with_known_services();
         let admin = Arc::new(AdminPolicy {
             denied: std::sync::atomic::AtomicBool::new(false),
@@ -827,7 +827,7 @@ mod tests {
             "us-east-1".into(),
             "000000000000".into(),
         )));
-        let handler = test_handler(&registry, test_db());
+        let handler = test_handler(&registry, db);
         let create = handler
             .service
             .dispatch(
@@ -990,8 +990,9 @@ mod tests {
         use locallycloud_core::integration::kms::{
             KmsAuthorizeCachedKeyRequest, KmsCallContext, KmsDataKeyAction, SensitiveBytes,
         };
+        let (_directory, db) = test_db();
         let registry = ServiceRegistry::with_known_services();
-        let handler = test_handler(&registry, test_db());
+        let handler = test_handler(&registry, db);
         let account = "000000000000";
         let region = "us-east-1";
         let created = handler
@@ -1103,8 +1104,9 @@ mod tests {
 
     #[test]
     fn register_publishes_current_kms_internal_api() {
+        let (_directory, db) = test_db();
         let registry = Arc::new(ServiceRegistry::new());
-        register_with_state(&registry, test_db()).unwrap();
+        register_with_state(&registry, db).unwrap();
 
         let api = registry
             .kms_api(&ServiceName::new("kms"))

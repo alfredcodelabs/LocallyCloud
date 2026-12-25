@@ -329,9 +329,8 @@ mod delta_tests {
 
     #[tokio::test]
     async fn cancelled_request_keeps_commit_serialized_until_sqlite_finishes() {
-        let path = std::env::temp_dir()
-            .join(format!("sns-cancel-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let store = Arc::new(SnsStore::with_state(state.clone()).unwrap());
         let arn = TopicArn::new("us-east-1", "000000000000", "edited");
@@ -377,9 +376,8 @@ mod delta_tests {
 
     #[tokio::test]
     async fn metadata_writes_only_dirty_topics_and_retries_failed_commits() {
-        let path = std::env::temp_dir()
-            .join(format!("sns-delta-{}", uuid::Uuid::new_v4()))
-            .join("state.sqlite3");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
         let state = Arc::new(StateDb::open(path).unwrap());
         let store = Arc::new(SnsStore::with_state(state.clone()).unwrap());
         let edited = TopicArn::new("us-east-1", "000000000000", "edited");

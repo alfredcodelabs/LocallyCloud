@@ -1,13 +1,15 @@
 use super::*;
 use locallycloud_core::integration::kms::{KmsServiceKey, KmsValidateKeyRequest};
 
-fn test_service() -> KmsService {
-    KmsService::new(crate::test_db()).expect("KMS service")
+fn test_service() -> (tempfile::TempDir, KmsService) {
+    let (directory, db) = crate::test_db();
+    let service = KmsService::new(db).expect("KMS service");
+    (directory, service)
 }
 
 #[test]
 fn tags_persist_paginate_and_mutate_atomically_with_lifecycle_and_scope_checks() {
-    let db = crate::test_db();
+    let (_directory, db) = crate::test_db();
     let service = KmsService::new(db.clone()).unwrap();
     let created = call_ok(
         &service,
@@ -112,7 +114,7 @@ fn tags_persist_paginate_and_mutate_atomically_with_lifecycle_and_scope_checks()
 
 #[test]
 fn tag_quota_failure_preserves_existing_tags() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     let tags: Vec<_> = (0..50)
         .map(|i| json!({"TagKey":format!("key-{i}"),"TagValue":"original"}))
         .collect();
@@ -195,7 +197,7 @@ fn internal_call(account: &str, region: &str) -> KmsCallContext {
 
 #[test]
 fn explicit_service_policy_gates_internal_data_keys_and_decrypt() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     let (key_id, _) = create_key(&service, ACCOUNT, REGION);
     let policy = json!({
             "Statement": [
@@ -240,7 +242,7 @@ fn explicit_service_policy_gates_internal_data_keys_and_decrypt() {
 
 #[test]
 fn alias_crud_retarget_list_and_scope_are_stable() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     let (first_id, _) = create_key(&service, ACCOUNT, REGION);
     let (second_id, second_arn) = create_key(&service, ACCOUNT, REGION);
 
@@ -359,7 +361,7 @@ fn alias_crud_retarget_list_and_scope_are_stable() {
 
 #[test]
 fn aliases_work_for_crypto_deletion_and_internal_validation() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     let (key_id, key_arn) = create_key(&service, ACCOUNT, REGION);
     call_ok(
         &service,
@@ -420,7 +422,7 @@ fn aliases_work_for_crypto_deletion_and_internal_validation() {
 
 #[test]
 fn aliases_require_existing_enabled_customer_managed_targets() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     assert!(matches!(
         call(
             &service,
@@ -507,7 +509,7 @@ fn aliases_require_existing_enabled_customer_managed_targets() {
 
 #[test]
 fn keys_aliases_defaults_and_policy_survive_restart() {
-    let db = crate::test_db();
+    let (_directory, db) = crate::test_db();
     let service = KmsService::new(db.clone()).expect("first start");
     let (key_id, _) = create_key(&service, ACCOUNT, REGION);
     let policy = call_ok(&service, "GetKeyPolicy", json!({"KeyId":key_id}))["Policy"]
@@ -545,7 +547,7 @@ fn keys_aliases_defaults_and_policy_survive_restart() {
 
 #[test]
 fn rotation_status_is_disabled_for_new_keys_and_scoped() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     let (key_id, _) = create_key(&service, ACCOUNT, REGION);
     assert_eq!(
         call_ok(&service, "GetKeyRotationStatus", json!({ "KeyId": key_id })),
@@ -565,7 +567,7 @@ fn rotation_status_is_disabled_for_new_keys_and_scoped() {
 
 #[test]
 fn s3_default_and_customer_keys_enforce_context_and_revocation() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     let object = "arn:aws:s3:::orders/Invoice.pdf".to_string();
     let context = BTreeMap::from([("aws:s3:arn".into(), object.clone())]);
     let user = format!("arn:aws:iam::{ACCOUNT}:user/alice");
@@ -750,7 +752,7 @@ fn s3_default_and_customer_keys_enforce_context_and_revocation() {
 
 #[test]
 fn customer_key_disable_survives_reopen_and_blocks_crypto_until_enabled() {
-    let db = crate::test_db();
+    let (_directory, db) = crate::test_db();
     let service = KmsService::new(db.clone()).unwrap();
     let (key, arn) = create_key(&service, ACCOUNT, REGION);
     let ciphertext = call_ok(
@@ -867,7 +869,7 @@ fn customer_key_disable_survives_reopen_and_blocks_crypto_until_enabled() {
 
 #[test]
 fn resource_alias_metadata_tracks_scope_reassignment_and_deletion() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     let one = call_ok(&service, "CreateKey", json!({}))["KeyMetadata"]["Arn"]
         .as_str()
         .unwrap()
@@ -921,7 +923,7 @@ fn resource_alias_metadata_tracks_scope_reassignment_and_deletion() {
 
 #[test]
 fn every_internal_encrypt_caller_requires_customer_key_policy_permission() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     let (key, _) = create_key(&service, ACCOUNT, REGION);
     let policy = json!({"Statement":{"Effect":"Allow","Principal":{"AWS":format!("arn:aws:iam::{ACCOUNT}:user/owner")},"Action":"kms:*","Resource":"*"}}).to_string();
     call_ok(
@@ -959,7 +961,7 @@ fn every_internal_encrypt_caller_requires_customer_key_policy_permission() {
 
 #[test]
 fn cross_account_customer_keys_require_both_grants_and_managed_keys_stay_private() {
-    let service = test_service();
+    let (_directory, service) = test_service();
     let owner = ACCOUNT;
     let caller = "111111111111";
     let role = format!("arn:aws:iam::{caller}:role/Product");

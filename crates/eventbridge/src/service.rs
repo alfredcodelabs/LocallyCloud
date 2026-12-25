@@ -762,19 +762,25 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn disconnected_control_plane_requests_remain_durable() {
-        use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn disconnected_control_plane_requests_remain_durable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/eventbridge.sqlite3");
+        // The runtime must finish its SQLite work before the directory is removed.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(check_disconnected_control_plane_durability(path));
+        drop(runtime);
+        directory.close().unwrap();
+    }
 
-        let (_directory, path, store) = tokio::task::spawn_blocking(|| {
-            let directory = tempfile::Builder::new()
-                .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir()
-                .unwrap();
-            let path = directory.path().join("eventbridge.sqlite3");
-            let db = Arc::new(StateDb::open(path.clone()).unwrap());
-            let store = Arc::new(EbStore::with_state(db).unwrap());
-            (directory, path, store)
+    async fn check_disconnected_control_plane_durability(path: std::path::PathBuf) {
+        let initial_path = path.clone();
+        let store = tokio::task::spawn_blocking(move || {
+            let db = Arc::new(StateDb::open(initial_path).unwrap());
+            Arc::new(EbStore::with_state(db).unwrap())
         })
         .await
         .unwrap();

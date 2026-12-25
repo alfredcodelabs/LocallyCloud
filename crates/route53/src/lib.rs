@@ -1709,15 +1709,9 @@ mod tests {
 
     #[test]
     fn health_metadata_restores_counters_and_never_publishes_failed_writes() {
-        let root = std::env::temp_dir()
-            .join(format!("lc-route53-health-{}", std::process::id()))
-            .join(
-                time::OffsetDateTime::now_utc()
-                    .unix_timestamp_nanos()
-                    .to_string(),
-            );
-        let database =
-            Arc::new(locallycloud_state::StateDb::open(root.join("state.sqlite3")).unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
+        let database = Arc::new(locallycloud_state::StateDb::open(path).unwrap());
         let registry = Arc::new(ServiceRegistry::new());
         let service = register_with_state(&registry, database.clone()).unwrap();
         service.set_routing_control_resolver(Arc::new(|_| Some(true)));
@@ -1779,12 +1773,6 @@ mod tests {
             first, last,
             "deleting all health checks must not reset the durable ID counter"
         );
-        drop(again);
-        drop(restored);
-        drop(service);
-        drop(registry);
-        drop(database);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
