@@ -254,21 +254,27 @@ fn to_array(items: Vec<String>) -> Value {
 
 /// Render the JSON response `value` as the Query `<{op}Response>` XML envelope.
 pub fn to_query_xml(op: &str, value: &Value, request_id: &str) -> String {
-    let inner = result_inner(op, value);
-    let result = if inner.is_empty() {
-        String::new()
-    } else {
-        format!("<{op}Result>{inner}</{op}Result>")
-    };
+    let result = result_inner(op, value)
+        .map(|inner| format!("<{op}Result>{inner}</{op}Result>"))
+        .unwrap_or_default();
     format!(
         "<{op}Response xmlns=\"{XMLNS}\">{result}<ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></{op}Response>",
         xml_escape(request_id),
     )
 }
 
-/// Build the inner XML of the `<{op}Result>` element from the JSON response body.
-fn result_inner(op: &str, v: &Value) -> String {
-    match op {
+/// Build the inner XML when the Query model declares an output shape.
+fn result_inner(op: &str, v: &Value) -> Option<String> {
+    Some(match op {
+        "AddPermission"
+        | "ChangeMessageVisibility"
+        | "DeleteMessage"
+        | "DeleteQueue"
+        | "PurgeQueue"
+        | "RemovePermission"
+        | "SetQueueAttributes"
+        | "TagQueue"
+        | "UntagQueue" => return None,
         "ListQueues" => format!(
             "{}{}",
             repeated_el(v.get("QueueUrls"), "QueueUrl"),
@@ -292,10 +298,9 @@ fn result_inner(op: &str, v: &Value) -> String {
         "DeleteMessageBatch" => batch_xml(v, "DeleteMessageBatchResultEntry"),
         "ChangeMessageVisibilityBatch" => batch_xml(v, "ChangeMessageVisibilityBatchResultEntry"),
         "ListMessageMoveTasks" => move_tasks_xml(v.get("Results")),
-        // Scalar-only results: CreateQueue, GetQueueUrl, SendMessage, StartMessageMoveTask,
-        // CancelMessageMoveTask, and the empty `{}` results.
+        // The other successful operations return scalar fields.
         _ => scalar_fields_xml(v),
-    }
+    })
 }
 
 /// Emit each scalar field of an object as `<Key>value</Key>` (skipping non-scalars).

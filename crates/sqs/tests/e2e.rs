@@ -147,6 +147,54 @@ async fn query_full_lifecycle() {
 }
 
 #[tokio::test]
+async fn query_empty_results_keep_the_model_wrapper() {
+    let h = SqsHandler::new();
+    let (status, list) = query_call(&h, "Action=ListQueues&Version=2012-11-05").await;
+    assert_eq!(status, 200);
+    // Query resultWrapper comes from the SQS service model in botocore 1.31.70:
+    // https://github.com/boto/botocore/blob/1.31.70/botocore/data/sqs/2012-11-05/service-2.json
+    assert!(
+        list.contains("<ListQueuesResult></ListQueuesResult>"),
+        "{list}"
+    );
+
+    let (status, _) = query_call(&h, "Action=CreateQueue&QueueName=empty&Version=2012-11-05").await;
+    assert_eq!(status, 200);
+    let url = "https://sqs.us-east-1.amazonaws.com/000000000000/empty";
+    for op in [
+        "ReceiveMessage",
+        "ListQueueTags",
+        "ListDeadLetterSourceQueues",
+    ] {
+        let (status, xml) = query_call(
+            &h,
+            &format!("Action={op}&QueueUrl={url}&Version=2012-11-05"),
+        )
+        .await;
+        assert_eq!(status, 200, "{xml}");
+        assert!(xml.contains(&format!("<{op}Result></{op}Result>")), "{xml}");
+    }
+    let (status, xml) = query_call(
+        &h,
+        "Action=ListMessageMoveTasks&SourceArn=arn:aws:sqs:us-east-1:000000000000:empty&Version=2012-11-05",
+    )
+    .await;
+    assert_eq!(status, 200, "{xml}");
+    assert!(
+        xml.contains("<ListMessageMoveTasksResult></ListMessageMoveTasksResult>"),
+        "{xml}"
+    );
+
+    let (status, xml) = query_call(
+        &h,
+        &format!("Action=DeleteQueue&QueueUrl={url}&Version=2012-11-05"),
+    )
+    .await;
+    assert_eq!(status, 200, "{xml}");
+    assert!(!xml.contains("DeleteQueueResult"), "{xml}");
+}
+
+#[tokio::test]
 async fn query_message_attributes_round_trip() {
     let h = SqsHandler::new();
     query_call(&h, "Action=CreateQueue&QueueName=qattr").await;
