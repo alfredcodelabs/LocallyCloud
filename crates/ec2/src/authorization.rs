@@ -386,19 +386,9 @@ impl Ec2Handler {
                         resources.push(arn(endpoints::ARN_KIND, &id));
                     }
                 }
-                "TerminateInstances" | "StartInstances" => {
+                "TerminateInstances" | "StartInstances" | "StopInstances" => {
                     for id in input.indexed("InstanceId")? {
                         resources.push(arn("instance", &id));
-                        if action == "StartInstances" {
-                            if let Some(instance) = scope.and_then(|scope| scope.instances.get(&id))
-                            {
-                                vpc = Some(instance.spec.vpc_id.clone());
-                                context.insert(
-                                    "ec2:Subnet".into(),
-                                    vec![arn("subnet", &instance.spec.subnet_id)],
-                                );
-                            }
-                        }
                     }
                 }
                 "ModifyInstanceMetadataOptions" => {
@@ -447,11 +437,23 @@ impl Ec2Handler {
             .into_iter()
             .map(|resource| {
                 let mut resource_context = context.clone();
-                if let Some((kind, id)) = resource
+                let resource_id = resource
                     .rsplit(':')
                     .next()
-                    .and_then(|tail| tail.split_once('/'))
-                {
+                    .and_then(|tail| tail.split_once('/'));
+                let scope = match (action, resource_id) {
+                    ("StartInstances" | "StopInstances", Some(("instance", id))) => self
+                        .owned_resource_key(
+                            &state,
+                            &request.account_id,
+                            &request.region,
+                            ResourceKind::Instance,
+                            id,
+                        )
+                        .and_then(|key| state.get(&key)),
+                    _ => scope,
+                };
+                if let Some((kind, id)) = resource_id {
                     match (action, kind) {
                         ("ReplaceRoute" | "ReplaceRouteTableAssociation", "route-table") => {
                             resource_context.insert("ec2:RouteTableID".into(), vec![id.into()]);
@@ -503,6 +505,19 @@ impl Ec2Handler {
                             }
                         }
                         (_, "instance") => {
+                            if matches!(action, "StartInstances" | "StopInstances") {
+                                let instance = scope.and_then(|scope| scope.instances.get(id));
+                                if let Some(instance) = instance {
+                                    resource_context.insert(
+                                        "ec2:Vpc".into(),
+                                        vec![arn("vpc", &instance.spec.vpc_id)],
+                                    );
+                                    resource_context.insert(
+                                        "ec2:Subnet".into(),
+                                        vec![arn("subnet", &instance.spec.subnet_id)],
+                                    );
+                                }
+                            }
                             if action == "RunInstances" {
                                 resource_context.insert(
                                     "ec2:MetadataHttpTokens".into(),
@@ -544,38 +559,34 @@ impl Ec2Handler {
                         _ => {}
                     }
                 }
-                let resource_tags = resource
-                    .rsplit(':')
-                    .next()
-                    .and_then(|tail| tail.split_once('/'))
-                    .and_then(|(kind, id)| {
-                        let scope = scope?;
-                        match kind {
-                            dhcp::RECORD => scope.dhcp_options.get(id).map(|set| &set.tags),
-                            endpoints::ARN_KIND => scope.vpc_endpoints.get(id).map(|ep| &ep.tags),
-                            "vpc" => scope
-                                .vpcs
-                                .get(id)
-                                .filter(|value| value.owner == request.account_id)
-                                .map(|value| &value.tags),
-                            "subnet" => scope
-                                .subnets
-                                .get(id)
-                                .filter(|value| value.owner == request.account_id)
-                                .map(|value| &value.tags),
-                            "security-group" => scope
-                                .security_groups
-                                .get(id)
-                                .filter(|value| value.owner == request.account_id)
-                                .map(|value| &value.tags),
-                            "instance" => scope
-                                .instances
-                                .get(id)
-                                .filter(|value| value.owner == request.account_id)
-                                .map(|value| &value.tags),
-                            _ => None,
-                        }
-                    });
+                let resource_tags = resource_id.and_then(|(kind, id)| {
+                    let scope = scope?;
+                    match kind {
+                        dhcp::RECORD => scope.dhcp_options.get(id).map(|set| &set.tags),
+                        endpoints::ARN_KIND => scope.vpc_endpoints.get(id).map(|ep| &ep.tags),
+                        "vpc" => scope
+                            .vpcs
+                            .get(id)
+                            .filter(|value| value.owner == request.account_id)
+                            .map(|value| &value.tags),
+                        "subnet" => scope
+                            .subnets
+                            .get(id)
+                            .filter(|value| value.owner == request.account_id)
+                            .map(|value| &value.tags),
+                        "security-group" => scope
+                            .security_groups
+                            .get(id)
+                            .filter(|value| value.owner == request.account_id)
+                            .map(|value| &value.tags),
+                        "instance" => scope
+                            .instances
+                            .get(id)
+                            .filter(|value| value.owner == request.account_id)
+                            .map(|value| &value.tags),
+                        _ => None,
+                    }
+                });
                 for (key, value) in resource_tags.into_iter().flatten() {
                     resource_context.insert(format!("aws:ResourceTag/{key}"), vec![value.clone()]);
                     resource_context.insert(format!("ec2:ResourceTag/{key}"), vec![value.clone()]);
@@ -1172,6 +1183,16 @@ mod tests {
             call.context["ec2:Vpc"],
             vec![format!("arn:aws:ec2:us-east-1:111:vpc/{vpc}")]
         );
+        let stop = format!("Action=StopInstances&InstanceId.1={}", spec.instance_id);
+        assert_eq!(response(&handler, request(&stop)).await.0, 403);
+        assert!(runtime.has_running_instances());
+        policy
+            .allowed
+            .lock()
+            .unwrap()
+            .push(("ec2:StopInstances".into(), resource.clone()));
+        assert_eq!(response(&handler, request(&stop)).await.0, 200);
+        assert!(!runtime.has_running_instances());
         policy
             .allowed
             .lock()

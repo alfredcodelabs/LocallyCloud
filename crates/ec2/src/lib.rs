@@ -58,11 +58,11 @@ mod tag_describe;
 use security_group_tags::tags_xml;
 mod endpoints;
 pub mod guest_dns;
+mod instance_control;
 mod nat;
 pub mod private_api;
 mod private_tcp;
 mod regions;
-mod start_instances;
 pub use private_tcp::{PrivateConnectionTarget, PrivateTargetOwner};
 mod security_group_egress;
 pub use endpoints::InterfaceEndpointContext;
@@ -284,6 +284,7 @@ enum InstanceState {
     ShuttingDown,
     Terminated,
     Stopped,
+    Stopping,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -3479,6 +3480,7 @@ fn instance_state(state: InstanceState) -> &'static str {
         InstanceState::ShuttingDown => "shutting-down",
         InstanceState::Terminated => "terminated",
         InstanceState::Stopped => "stopped",
+        InstanceState::Stopping => "stopping",
     }
 }
 fn instance_state_code(state: InstanceState) -> u16 {
@@ -3488,6 +3490,7 @@ fn instance_state_code(state: InstanceState) -> u16 {
         InstanceState::ShuttingDown => 32,
         InstanceState::Terminated => 48,
         InstanceState::Stopped => 80,
+        InstanceState::Stopping => 64,
     }
 }
 fn instance_xml(instance: &Instance, scope: &ScopeState, address: Option<&ElasticIp>) -> String {
@@ -3765,7 +3768,14 @@ impl NativeHandler for Ec2Handler {
         }
         let result = match action {
             "RunInstances" => self.run_instances(&request, &input, profile).await,
-            "StartInstances" => self.start_instances(&request, &input).await,
+            "StartInstances" => {
+                self.control_instances(&request, &input, instance_control::InstanceControl::Start)
+                    .await
+            }
+            "StopInstances" => {
+                self.control_instances(&request, &input, instance_control::InstanceControl::Stop)
+                    .await
+            }
             "ModifyInstanceMetadataOptions" => {
                 self.modify_instance_metadata_options(&request, &input)
                     .await
@@ -3834,6 +3844,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
     metadata.known_actions = [
         "RunInstances",
         "StartInstances",
+        "StopInstances",
         "DescribeInstances",
         "DescribeInstanceCreditSpecifications",
         "DescribeInstanceAttribute",
@@ -6512,7 +6523,7 @@ mod tests {
     }
     pub(super) struct MockInstanceRuntime {
         addr: SocketAddr,
-        pub(super) running: std::sync::atomic::AtomicBool,
+        running: Mutex<std::collections::HashSet<String>>,
         pub(super) fail_start: std::sync::atomic::AtomicBool,
         pub(super) starts: std::sync::atomic::AtomicUsize,
         pub(super) started_capacities: Mutex<Vec<InstanceCapacity>>,
@@ -6520,6 +6531,12 @@ mod tests {
         pub(super) profile: Mutex<Option<Ec2InstanceProfile>>,
         pub(super) fail_stop: std::sync::atomic::AtomicBool,
         pub(super) persistence_failure: Mutex<Option<Arc<StateDb>>>,
+    }
+
+    impl MockInstanceRuntime {
+        pub(super) fn has_running_instances(&self) -> bool {
+            !self.running.lock().unwrap().is_empty()
+        }
     }
 
     #[async_trait]
@@ -6541,7 +6558,9 @@ mod tests {
                 tokio::task::spawn_blocking(move || database.connection().unwrap().execute_batch("CREATE TRIGGER reject_instance_commit BEFORE UPDATE ON ec2_records WHEN NEW.kind='instance' BEGIN SELECT RAISE(FAIL,'test instance commit failure'); END;").unwrap()).await.unwrap();
             }
             self.running
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+                .lock()
+                .unwrap()
+                .insert(spec.instance_id.clone());
             Ok(())
         }
         async fn connect_instance(&self, _: &str, _: u16) -> Result<TcpStream, String> {
@@ -6557,16 +6576,15 @@ mod tests {
             let observed = self.applied_metadata.clone();
             Ok(Box::new(move || *observed.lock().unwrap() = Some(options)))
         }
-        async fn stop_instance(&self, _: &str) -> Result<(), String> {
+        async fn stop_instance(&self, id: &str) -> Result<(), String> {
             if self.fail_stop.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("test stop failure".into());
             }
-            self.running
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.running.lock().unwrap().remove(id);
             Ok(())
         }
-        async fn instance_running(&self, _: &str) -> bool {
-            self.running.load(std::sync::atomic::Ordering::SeqCst)
+        async fn instance_running(&self, id: &str) -> bool {
+            self.running.lock().unwrap().contains(id)
         }
     }
 
@@ -6590,7 +6608,7 @@ mod tests {
             addr,
             profile: Mutex::new(None),
             applied_metadata: Arc::new(Mutex::new(None)),
-            running: std::sync::atomic::AtomicBool::new(false),
+            running: Mutex::default(),
             fail_start: std::sync::atomic::AtomicBool::new(fail_start),
             starts: std::sync::atomic::AtomicUsize::new(0),
             started_capacities: Mutex::new(Vec::new()),

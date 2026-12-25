@@ -377,7 +377,7 @@ async fn all_existing_resource_mutations_reject_foreign_scopes_before_side_effec
         runtime.starts.load(std::sync::atomic::Ordering::SeqCst),
         initial_starts
     );
-    assert!(runtime.running.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(runtime.has_running_instances());
     assert!(ok(
         &handler,
         OWNER,

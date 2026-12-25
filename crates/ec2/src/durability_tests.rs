@@ -1340,6 +1340,97 @@ async fn start_instances_restores_same_identity_network_and_is_idempotent_and_sc
 }
 
 #[tokio::test]
+async fn instance_control_validates_batches_and_preserves_network_across_stop_and_restart() {
+    use std::sync::atomic::Ordering;
+    let runtime = super::tests::mock_runtime(false).await;
+    let (db, mut handler, first) = stopped_fixture(runtime.clone()).await;
+    let second = id(
+        &ok(
+            &handler,
+            &format!("Action=RunInstances&ImageId={LOCAL_IMAGE_HTTP_ID}&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}", first.subnet_id),
+        )
+        .await,
+        "instanceId",
+    );
+    let first = first.instance_id;
+    let ids = format!("InstanceId.1={first}&InstanceId.2={second}");
+    let start = format!("Action=StartInstances&{ids}");
+    let stop = format!("Action=StopInstances&{ids}");
+    let key = ("111".into(), "us-east-1".into());
+    let eni = handler.scopes.lock().unwrap()[&key].instances[&second]
+        .eni_id
+        .clone();
+
+    let (status, error) = call(
+        &handler,
+        "111",
+        "us-east-1",
+        &format!("{start}&InstanceId.3=i-missing"),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(error.contains("InvalidInstanceID.NotFound"));
+    assert_eq!(runtime.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ok(&handler, &start).await.matches("<instanceId>").count(),
+        2
+    );
+
+    for (suffix, code) in [
+        ("&InstanceId.3=i-missing", "InvalidInstanceID.NotFound"),
+        ("&Hibernate=true", "UnsupportedOperation"),
+        ("&DryRun=true", "DryRunOperation"),
+    ] {
+        let (_, error) = call(&handler, "111", "us-east-1", &format!("{stop}{suffix}")).await;
+        assert!(error.contains(code), "{error}");
+        assert!(runtime.has_running_instances());
+    }
+    runtime.fail_stop.store(true, Ordering::SeqCst);
+    assert_eq!(call(&handler, "111", "us-east-1", &stop).await.0, 500);
+    {
+        let states = handler.scopes.lock().unwrap();
+        let instances = &states[&key].instances;
+        assert!(instances[&first].state == InstanceState::Stopping);
+        assert!(instances[&first].endpoint.is_none());
+        assert!(instances[&second].state == InstanceState::Running);
+    }
+    runtime.fail_stop.store(false, Ordering::SeqCst);
+    let body = ok(&handler, &format!("{stop}&InstanceId.3={first}")).await;
+    assert_eq!(
+        body.matches("<currentState><code>80</code><name>stopped")
+            .count(),
+        2
+    );
+    assert_eq!(
+        ok(&handler, &stop)
+            .await
+            .matches("<previousState><code>80</code><name>stopped")
+            .count(),
+        2
+    );
+
+    handler = db.handler(7).unwrap();
+    {
+        let states = handler.scopes.lock().unwrap();
+        let scope = &states[&key];
+        assert!(scope.instances[&first].state == InstanceState::Stopped);
+        assert!(scope.instances[&second].state == InstanceState::Stopped);
+        assert_eq!(scope.instances[&second].eni_id, eni);
+        assert!(scope.network_interfaces.contains_key(&eni));
+    }
+    handler.runtime = Some(runtime.clone());
+    assert_eq!(
+        ok(&handler, &start)
+            .await
+            .matches("<currentState><code>16</code><name>running")
+            .count(),
+        2
+    );
+    assert_eq!(runtime.starts.load(Ordering::SeqCst), 4);
+    ok(&handler, &format!("Action=TerminateInstances&{ids}")).await;
+}
+
+#[tokio::test]
 async fn start_failures_retain_stopped_configuration_without_endpoint_and_allow_retry() {
     use std::sync::atomic::Ordering;
     let runtime = super::tests::mock_runtime(true).await;
@@ -1371,7 +1462,7 @@ async fn start_failures_retain_stopped_configuration_without_endpoint_and_allow_
     db.sql("DROP TRIGGER deny_start_intent;");
     *runtime.persistence_failure.lock().unwrap() = Some(db.database.clone());
     assert_eq!(call(&handler, "111", "us-east-1", &request).await.0, 500);
-    assert!(!runtime.running.load(Ordering::SeqCst));
+    assert!(!runtime.has_running_instances());
     {
         let states = handler.scopes.lock().unwrap();
         let current = &states[&("111".into(), "us-east-1".into())].instances[&spec.instance_id];
@@ -1483,16 +1574,13 @@ async fn cancelled_start_and_run_retain_operation_permit_until_lifecycle_finishe
 }
 
 #[tokio::test]
-async fn start_rejects_missing_multiple_and_nonstartable_states_without_side_effects() {
+async fn start_rejects_missing_index_gaps_and_nonstartable_states_without_side_effects() {
     let runtime = super::tests::mock_runtime(false).await;
     let (_db, handler, spec) = stopped_fixture(runtime.clone()).await;
     for (form, code) in [
         ("Action=StartInstances".to_owned(), "MissingParameter"),
         (
-            format!(
-                "Action=StartInstances&InstanceId.1={}&InstanceId.2={}",
-                spec.instance_id, spec.instance_id
-            ),
+            format!("Action=StartInstances&InstanceId.2={}", spec.instance_id),
             "InvalidParameterValue",
         ),
     ] {
@@ -1547,7 +1635,7 @@ async fn genuine_shutdown_restores_stopped_configuration_then_start_creates_fres
     let runtime = super::tests::mock_runtime(false).await;
     let (db, handler, spec) = live_fixture(runtime.clone()).await;
     handler.shutdown().await;
-    assert!(!runtime.running.load(Ordering::SeqCst));
+    assert!(!runtime.has_running_instances());
     {
         let states = handler.scopes.lock().unwrap();
         let scope = &states[&("111".into(), "us-east-1".into())];
@@ -1583,7 +1671,7 @@ async fn genuine_shutdown_restores_stopped_configuration_then_start_creates_fres
         &format!("Action=StartInstances&InstanceId.1={}", spec.instance_id),
     )
     .await;
-    assert!(fresh.running.load(Ordering::SeqCst));
+    assert!(fresh.has_running_instances());
     assert_eq!(fresh.starts.load(Ordering::SeqCst), 1);
     let after = ok(
         &restored,
@@ -1620,7 +1708,7 @@ async fn shutdown_failures_keep_ownership_without_endpoint_and_never_revive_term
         assert!(instance.endpoint.is_none());
         assert!(scope.network_interfaces.contains_key(&instance.eni_id));
     }
-    assert!(runtime.running.load(Ordering::SeqCst));
+    assert!(runtime.has_running_instances());
     assert!(handler
         .resolve_target(
             "111",
@@ -1633,7 +1721,7 @@ async fn shutdown_failures_keep_ownership_without_endpoint_and_never_revive_term
     runtime.fail_stop.store(false, Ordering::SeqCst);
     db.sql("CREATE TRIGGER deny_shutdown BEFORE UPDATE ON ec2_records WHEN NEW.kind='instance' BEGIN SELECT RAISE(FAIL,'test shutdown failure'); END;");
     handler.shutdown().await;
-    assert!(!runtime.running.load(Ordering::SeqCst));
+    assert!(!runtime.has_running_instances());
     assert!(
         handler.scopes.lock().unwrap()[&("111".into(), "us-east-1".into())].instances
             [&spec.instance_id]
