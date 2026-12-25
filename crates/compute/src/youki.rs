@@ -33,6 +33,7 @@ use crate::youki_setup::{NamespaceFiles, NamespaceLease, SetupGate, SETUP_TIMEOU
 
 const GUEST_TMP_PATH: &str = "/tmp";
 const SHARED_ROOTFS_TMP_MODE: u32 = 0o1777;
+const MAX_RECOVERY_INVENTORY_BYTES: usize = 1024 * 1024;
 
 struct TaskRecord {
     state: TaskState,
@@ -203,6 +204,13 @@ pub struct YoukiRuntime {
     setup_namespaces: Arc<DashMap<String, Arc<NamespaceFiles>>>,
 }
 
+/// Runtime inventory shared by one recovery pass.
+#[derive(Clone, Default)]
+pub struct RecoveryInventory {
+    ids: Option<Arc<std::collections::HashSet<String>>>,
+    attempted: bool,
+}
+
 /// Root access for a workload whose image layers were unpacked into its own directory.
 #[derive(Clone, Copy)]
 pub enum TaskRootFilesystem {
@@ -252,6 +260,179 @@ impl YoukiRuntime {
     pub fn with_bundle_root(mut self, directory: PathBuf) -> Self {
         self.bundle_root = directory;
         self
+    }
+
+    fn ensure_shared_service_root(root: &Path) -> std::io::Result<()> {
+        let owner = root
+            .parent()
+            .ok_or_else(|| std::io::Error::other("EC2 bundle owner directory is missing"))?;
+        crate::private_dir::ensure(owner)?;
+        crate::private_dir::ensure(root)
+    }
+
+    fn shared_service_bundle(&self, task_id: &str) -> PathBuf {
+        self.bundle_root
+            .join(format!("locallycloud-{task_id}-service"))
+    }
+
+    /// Recover a service whose bundle belongs to this state store.
+    pub async fn recover_shared_service(
+        &self,
+        task_id: &str,
+        inventory: &mut RecoveryInventory,
+    ) -> Result<(), RuntimeError> {
+        if task_id.is_empty()
+            || !task_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(exec_failed("invalid recovery task ID"));
+        }
+        let bundle = self.shared_service_bundle(task_id);
+        let work_root = self.bundle_root.clone();
+        let owned =
+            tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&work_root) {
+                Ok(_) => Self::ensure_shared_service_root(&work_root).map(|()| true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            })
+            .await
+            .map_err(|error| exec_failed(error.to_string()))?
+            .map_err(|error| exec_failed(error.to_string()))?;
+        if owned {
+            // SAFETY: geteuid has no arguments or memory preconditions.
+            let uid = unsafe { libc::geteuid() };
+            match tokio::fs::symlink_metadata(&bundle).await {
+                Ok(metadata) if metadata.is_dir() && metadata.uid() == uid => {}
+                Ok(_) => return Err(exec_failed("OCI recovery bundle is not an owned directory")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(exec_failed(error.to_string())),
+            }
+        }
+        if !self
+            .reconcile_task(task_id, Some(&bundle), Some(inventory))
+            .await?
+        {
+            return Err(exec_failed("OCI service termination could not be verified"));
+        }
+        if owned {
+            match tokio::fs::remove_dir_all(&bundle).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(exec_failed(format!("removing OCI bundle: {error}"))),
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_task(
+        &self,
+        task_id: &str,
+        expected_bundle: Option<&Path>,
+        inventory: Option<&mut RecoveryInventory>,
+    ) -> Result<bool, RuntimeError> {
+        self.ensure_runtime_available()?;
+        let state = self.oci_command(&["state", task_id]).await?;
+        if !state.status.success() {
+            // `run` can remove its state after the owning server dies. Preserve
+            // the rootfs on any error other than an explicit missing container.
+            let stderr = String::from_utf8_lossy(&state.stderr);
+            if !oci_state_missing(&stderr, task_id) {
+                return Ok(false);
+            }
+            // A successful runtime inventory must also omit this exact ID.
+            return self.inventory_omits(task_id, inventory).await;
+        }
+        let value: serde_json::Value = serde_json::from_slice(&state.stdout)
+            .map_err(|e| exec_failed(format!("parsing OCI state: {e}")))?;
+        if value.get("id").and_then(|id| id.as_str()) != Some(task_id) {
+            return Err(exec_failed("OCI state ID differs from rootfs owner"));
+        }
+        let bundle = value
+            .get("bundle")
+            .and_then(|bundle| bundle.as_str())
+            .map(Path::new)
+            .ok_or_else(|| exec_failed("OCI state has no bundle path"))?;
+        let expected_prefix = format!("locallycloud-{task_id}-");
+        if bundle.parent() != Some(self.bundle_root.as_path())
+            || expected_bundle.is_some_and(|expected| expected != bundle)
+            || !bundle
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&expected_prefix))
+        {
+            return Err(exec_failed("OCI state bundle is not owned by LocallyCloud"));
+        }
+        match value.get("status").and_then(|status| status.as_str()) {
+            Some("running" | "created" | "creating") => {
+                let killed = self
+                    .oci_command(&["kill", "--all", task_id, "KILL"])
+                    .await?;
+                if !killed.status.success() {
+                    return Err(exec_failed(format!(
+                        "stopping orphaned OCI guest: {}",
+                        String::from_utf8_lossy(&killed.stderr).trim()
+                    )));
+                }
+            }
+            Some("stopped") => {}
+            _ => return Ok(false),
+        }
+        let deleted = self.oci_command(&["delete", "--force", task_id]).await?;
+        if !deleted.status.success() {
+            // `crun run` may remove its own state between observation and deletion.
+            // Confirm both exact state absence and inventory absence before accepting it.
+            let state = self.oci_command(&["state", task_id]).await?;
+            let missing = String::from_utf8_lossy(&state.stderr);
+            if !state.status.success()
+                && oci_state_missing(&missing, task_id)
+                && self.inventory_omits(task_id, inventory).await?
+            {
+                return Ok(true);
+            }
+            return Err(exec_failed(format!(
+                "deleting orphaned OCI guest: {}",
+                String::from_utf8_lossy(&deleted.stderr).trim()
+            )));
+        }
+        Ok(true)
+    }
+
+    async fn inventory_omits(
+        &self,
+        task_id: &str,
+        mut inventory: Option<&mut RecoveryInventory>,
+    ) -> Result<bool, RuntimeError> {
+        if let Some(ids) = inventory
+            .as_ref()
+            .and_then(|inventory| inventory.ids.as_ref())
+        {
+            return Ok(!ids.contains(task_id));
+        }
+        if inventory
+            .as_ref()
+            .is_some_and(|inventory| inventory.attempted)
+        {
+            return Ok(false);
+        }
+        let listed = self.oci_command(&["list", "--quiet"]).await?;
+        if let Some(inventory) = inventory.as_mut() {
+            inventory.attempted = true;
+            if listed.stdout.len() > MAX_RECOVERY_INVENTORY_BYTES {
+                return Err(exec_failed("OCI recovery inventory exceeds the size limit"));
+            }
+        }
+        if !listed.status.success() {
+            return Ok(false);
+        }
+        let ids = String::from_utf8_lossy(&listed.stdout);
+        let absent = !ids.lines().any(|id| id.trim() == task_id);
+        if let Some(inventory) = inventory {
+            inventory.ids = Some(Arc::new(
+                ids.lines().map(|id| id.trim().to_owned()).collect(),
+            ));
+        }
+        Ok(absent)
     }
 
     async fn oci_command(&self, args: &[&str]) -> Result<std::process::Output, RuntimeError> {
@@ -613,18 +794,27 @@ impl YoukiRuntime {
         if !rootfs.is_dir() {
             return Err(exec_failed(format!("rootfs not found: {}", spec.image)));
         }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let bundle = self
-            .bundle_root
-            .join(format!("locallycloud-{task_id}-{nanos}"));
+        let bundle = match mode {
+            BundleMode::SharedRootfsService => self.shared_service_bundle(task_id),
+            BundleMode::HostNetwork | BundleMode::Isolated | BundleMode::Task(..) => {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                self.bundle_root
+                    .join(format!("locallycloud-{task_id}-{nanos}"))
+            }
+        };
         let bundle_root = self.bundle_root.clone();
-        tokio::task::spawn_blocking(move || crate::private_dir::ensure(&bundle_root))
-            .await
-            .map_err(|error| exec_failed(format!("checking bundle directory: {error}")))?
-            .map_err(|error| exec_failed(format!("checking bundle directory: {error}")))?;
+        tokio::task::spawn_blocking(move || match mode {
+            BundleMode::SharedRootfsService => Self::ensure_shared_service_root(&bundle_root),
+            BundleMode::HostNetwork | BundleMode::Isolated | BundleMode::Task(..) => {
+                crate::private_dir::ensure(&bundle_root)
+            }
+        })
+        .await
+        .map_err(|error| exec_failed(format!("checking bundle directory: {error}")))?
+        .map_err(|error| exec_failed(format!("checking bundle directory: {error}")))?;
         let setup_gate = if setup.is_some() {
             Some(SetupGate::new().await?)
         } else {
@@ -1458,79 +1648,7 @@ impl ComputeRuntime for YoukiRuntime {
     }
 
     async fn reconcile_orphaned_task(&self, task_id: &str) -> Result<bool, RuntimeError> {
-        self.ensure_runtime_available()?;
-        let state = self.oci_command(&["state", task_id]).await?;
-        if !state.status.success() {
-            // `run` can remove its state after the owning server dies. Preserve
-            // the rootfs on any error other than an explicit missing container.
-            let stderr = String::from_utf8_lossy(&state.stderr);
-            if !oci_state_missing(&stderr, task_id) {
-                return Ok(false);
-            }
-            // A successful runtime inventory must also omit this exact ID.
-            let listed = self.oci_command(&["list", "--quiet"]).await?;
-            if !listed.status.success() {
-                return Ok(false);
-            }
-            let inventory = String::from_utf8_lossy(&listed.stdout);
-            return Ok(!inventory.lines().any(|id| id.trim() == task_id));
-        }
-        let value: serde_json::Value = serde_json::from_slice(&state.stdout)
-            .map_err(|e| exec_failed(format!("parsing OCI state: {e}")))?;
-        if value.get("id").and_then(|id| id.as_str()) != Some(task_id) {
-            return Err(exec_failed("OCI state ID differs from rootfs owner"));
-        }
-        let bundle = value
-            .get("bundle")
-            .and_then(|bundle| bundle.as_str())
-            .map(Path::new)
-            .ok_or_else(|| exec_failed("OCI state has no bundle path"))?;
-        let expected_prefix = format!("locallycloud-{task_id}-");
-        if !bundle.starts_with(&self.bundle_root)
-            || !bundle
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&expected_prefix))
-        {
-            return Err(exec_failed("OCI state bundle is not owned by LocallyCloud"));
-        }
-        match value.get("status").and_then(|status| status.as_str()) {
-            Some("running" | "created" | "creating") => {
-                let killed = self
-                    .oci_command(&["kill", "--all", task_id, "KILL"])
-                    .await?;
-                if !killed.status.success() {
-                    return Err(exec_failed(format!(
-                        "stopping orphaned OCI guest: {}",
-                        String::from_utf8_lossy(&killed.stderr).trim()
-                    )));
-                }
-            }
-            Some("stopped") => {}
-            _ => return Ok(false),
-        }
-        let deleted = self.oci_command(&["delete", "--force", task_id]).await?;
-        if !deleted.status.success() {
-            // `crun run` may remove its own state between observation and deletion.
-            // Confirm both exact state absence and inventory absence before accepting it.
-            let state = self.oci_command(&["state", task_id]).await?;
-            let missing = String::from_utf8_lossy(&state.stderr);
-            if !state.status.success() && oci_state_missing(&missing, task_id) {
-                let listed = self.oci_command(&["list", "--quiet"]).await?;
-                if listed.status.success()
-                    && !String::from_utf8_lossy(&listed.stdout)
-                        .lines()
-                        .any(|id| id.trim() == task_id)
-                {
-                    return Ok(true);
-                }
-            }
-            return Err(exec_failed(format!(
-                "deleting orphaned OCI guest: {}",
-                String::from_utf8_lossy(&deleted.stderr).trim()
-            )));
-        }
-        Ok(true)
+        self.reconcile_task(task_id, None, None).await
     }
 
     async fn task_state(&self, task_id: &str) -> Result<TaskState, RuntimeError> {
@@ -2080,6 +2198,46 @@ mod tests {
         ] {
             assert!(!cpu_limit_matches(value, 25_000), "{value}");
         }
+    }
+
+    #[tokio::test]
+    async fn shared_service_recovery_removes_only_the_exact_bundle_of_this_state() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("runtime");
+        link_runtime_fixture(&binary, "oci-state.sh").await;
+        tokio::fs::write(binary.with_extension("mode"), "delete")
+            .await
+            .unwrap();
+        tokio::fs::write(binary.with_extension("list-exit"), "0")
+            .await
+            .unwrap();
+        let runtime = YoukiRuntime::new(&binary).with_bundle_root(root.path().join("oci/state"));
+        YoukiRuntime::ensure_shared_service_root(&runtime.bundle_root).unwrap();
+        let owned = runtime.shared_service_bundle("i-test");
+        let other = root.path().join("locallycloud-i-test-service");
+        tokio::fs::create_dir(&owned).await.unwrap();
+        tokio::fs::create_dir(&other).await.unwrap();
+        let mut inventory = RecoveryInventory::default();
+        for bundle in [&other, &owned] {
+            let state = serde_json::json!({"id":"i-test", "bundle":bundle, "status":"stopped"});
+            tokio::fs::write(binary.with_extension("state"), state.to_string())
+                .await
+                .unwrap();
+            let result = runtime
+                .recover_shared_service("i-test", &mut inventory)
+                .await;
+            assert_eq!(result.is_ok(), bundle == &owned, "{result:?}");
+            assert!(other.is_dir());
+            assert_eq!(owned.exists(), bundle == &other);
+            assert_eq!(binary.with_extension("deleted").exists(), bundle == &owned);
+        }
+        tokio::fs::write(binary.with_extension("list-exit"), "1")
+            .await
+            .unwrap();
+        runtime
+            .recover_shared_service("i-test", &mut inventory)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -928,9 +928,21 @@ async fn main() {
             std::process::exit(4);
         }
     };
+    let ec2_state_path = match tokio::fs::canonicalize(state.path()).await {
+        Ok(path) => Some(path),
+        Err(_) => {
+            tracing::warn!(
+                service = "ec2",
+                cause_code = "runtime_owner_path_unavailable",
+                "EC2 guest runtime state ownership could not be resolved"
+            );
+            None
+        }
+    };
     let ec2_runtime = Arc::new(ec2_runtime::Ec2OciRuntime::new(
         startup.ec2,
         Arc::downgrade(&registry),
+        ec2_state_path.as_deref(),
     ));
     let ec2 = match locallycloud_ec2::register_with_state_and_instance_runtime(
         &registry,
@@ -946,6 +958,7 @@ async fn main() {
         }
     };
     ec2_runtime.attach_topology(&ec2);
+    let ec2_recovery = ec2.start_orphan_recovery();
     {
         let registry = registry.clone();
         let state = state.clone();
@@ -1431,6 +1444,15 @@ async fn main() {
     ecs_runtime.shutdown().await;
     amplify_ssr.shutdown().await;
     amplify_backend.shutdown().await;
+    if let Some(recovery) = ec2_recovery {
+        if recovery.await.is_err() {
+            tracing::warn!(
+                service = "ec2",
+                cause_code = "orphan_recovery_worker_failed",
+                "EC2 guest recovery worker did not finish"
+            );
+        }
+    }
     ec2.shutdown().await;
     if let Some(handler) = lambda_handler {
         handler.shutdown().await;

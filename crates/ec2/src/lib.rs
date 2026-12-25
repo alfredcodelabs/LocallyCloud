@@ -59,6 +59,8 @@ use security_group_tags::tags_xml;
 mod endpoints;
 pub mod guest_dns;
 mod instance_control;
+mod instance_recovery;
+use instance_recovery::InstanceRecovery;
 mod nat;
 pub mod private_api;
 mod private_tcp;
@@ -244,6 +246,16 @@ pub type PreparedMetadataUpdate = Box<dyn FnOnce() + Send>;
 
 #[async_trait]
 pub trait InstanceRuntime: Send + Sync {
+    fn supports_orphan_recovery(&self) -> bool {
+        false
+    }
+
+    async fn recover_instance(&self, _instance_id: &str) -> Result<(), String> {
+        Err("EC2 runtime recovery is unavailable".into())
+    }
+
+    fn finish_orphan_recovery(&self) {}
+
     async fn start_instance(
         &self,
         spec: &InstanceSpec,
@@ -686,6 +698,7 @@ pub struct Ec2Handler {
     persistence: Option<Arc<Persistence>>,
     registry: Option<Weak<ServiceRegistry>>,
     instance_operations: Arc<tokio::sync::Semaphore>,
+    recovery: Arc<InstanceRecovery>,
 }
 impl Default for Ec2Handler {
     fn default() -> Self {
@@ -697,6 +710,7 @@ impl Default for Ec2Handler {
             registry: None,
             // This is the instance lifecycle exclusion gate, including shutdown.
             instance_operations: Arc::new(tokio::sync::Semaphore::new(1)),
+            recovery: Arc::default(),
         }
     }
 }
@@ -3226,6 +3240,7 @@ impl Ec2Handler {
                     .and_then(|scope| scope.instances.get(id))
                     .cloned()
                     .ok_or_else(Self::sharing_unavailable)?;
+                handler.recovery.require_complete(id)?;
                 previous.push((key.clone(), instance.state));
                 if instance.state != InstanceState::Terminated {
                     instance.state = InstanceState::ShuttingDown;
@@ -3433,7 +3448,15 @@ impl Ec2Handler {
                     scope
                         .instances
                         .values()
-                        .filter(|instance| instance.state != InstanceState::Terminated)
+                        .filter(|instance| {
+                            !matches!(
+                                instance.state,
+                                InstanceState::Terminated | InstanceState::Stopped
+                            ) && self
+                                .recovery
+                                .require_complete(&instance.spec.instance_id)
+                                .is_ok()
+                        })
                         .map(move |instance| (key.clone(), instance.spec.instance_id.clone()))
                 })
                 .collect::<Vec<_>>()
@@ -3630,11 +3653,36 @@ async fn serve_instance_proxy(
             break;
         }
         if !runtime.instance_running(&spec.instance_id).await {
-            if handler
-                .mark_terminated(&key, &spec.instance_id, Some(proxy_endpoint))
-                .await
-                .is_err()
-            {
+            let Ok(_permit) = handler.instance_operations.acquire().await else {
+                break;
+            };
+            let still_owned = scopes.lock().is_ok_and(|state| {
+                state
+                    .get(&key)
+                    .and_then(|scope| scope.instances.get(&spec.instance_id))
+                    .is_some_and(|instance| {
+                        instance.state == InstanceState::Running
+                            && instance.endpoint == Some(proxy_endpoint)
+                    })
+            });
+            if !still_owned {
+                break;
+            }
+            let result = if runtime.stop_instance(&spec.instance_id).await.is_ok() {
+                handler
+                    .mark_terminated(&key, &spec.instance_id, Some(proxy_endpoint))
+                    .await
+            } else {
+                tracing::warn!(
+                    service = "ec2",
+                    cause_code = "exited_guest_cleanup_pending",
+                    "EC2 exited guest cleanup remains pending"
+                );
+                handler
+                    .record_shutdown_state(&key, &spec.instance_id, InstanceState::Stopping)
+                    .await
+            };
+            if result.is_err() {
                 tracing::warn!(
                     service = "ec2",
                     cause_code = "exited_state_persistence_pending",

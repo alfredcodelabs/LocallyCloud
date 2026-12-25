@@ -13,12 +13,20 @@ impl TestDb {
         Self { root, database }
     }
     pub(super) fn handler(&self, key: u8) -> Result<Ec2Handler, Ec2StateError> {
+        self.handler_with_runtime(key, None)
+    }
+    fn handler_with_runtime(
+        &self,
+        key: u8,
+        runtime: Option<Arc<dyn InstanceRuntime>>,
+    ) -> Result<Ec2Handler, Ec2StateError> {
         let persistence = Arc::new(Persistence::new(
             self.database.clone(),
             StateCipher::with_key(&[key; 32]),
         )?);
         let handler = Ec2Handler {
             persistence: Some(persistence.clone()),
+            runtime,
             ..Ec2Handler::default()
         };
         persistence.restore(&handler)?;
@@ -1627,6 +1635,94 @@ async fn live_fixture(runtime: Arc<dyn InstanceRuntime>) -> (TestDb, Ec2Handler,
         .spec
         .clone();
     (db, handler, spec)
+}
+
+struct RecoveringRuntime {
+    guest: Arc<super::tests::MockInstanceRuntime>,
+    attempts: std::sync::atomic::AtomicUsize,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl InstanceRuntime for RecoveringRuntime {
+    fn supports_orphan_recovery(&self) -> bool {
+        true
+    }
+
+    async fn recover_instance(&self, id: &str) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        if self.fail.load(Ordering::Relaxed) {
+            return Err("injected runtime failure".into());
+        }
+        self.guest.stop_instance(id).await
+    }
+
+    async fn start_instance(
+        &self,
+        spec: &InstanceSpec,
+        identity: InstanceLaunchIdentity<'_>,
+    ) -> Result<(), InstanceStartError> {
+        self.guest.start_instance(spec, identity).await
+    }
+
+    async fn connect_instance(&self, id: &str, port: u16) -> Result<TcpStream, String> {
+        self.guest.connect_instance(id, port).await
+    }
+
+    async fn stop_instance(&self, id: &str) -> Result<(), String> {
+        self.guest.stop_instance(id).await
+    }
+
+    async fn instance_running(&self, id: &str) -> bool {
+        self.guest.instance_running(id).await
+    }
+}
+
+#[tokio::test]
+async fn orphan_recovery_is_scoped_retryable_and_empty_after_a_clean_restart() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let runtime = Arc::new(RecoveringRuntime {
+        guest: super::tests::mock_runtime(false).await,
+        attempts: AtomicUsize::new(0),
+        fail: AtomicBool::new(true),
+    });
+    let (db, prior, spec) = live_fixture(runtime.clone()).await;
+    drop(prior);
+    let restore = || Arc::new(db.handler_with_runtime(7, Some(runtime.clone())).unwrap());
+    let first = restore();
+    let id = spec.instance_id;
+    let describe = format!("Action=DescribeInstances&InstanceId.1={id}");
+    let start = format!("Action=StartInstances&InstanceId.1={id}");
+    let stop = format!("Action=StopInstances&InstanceId.1={id}");
+    assert!(ok(&first, &describe)
+        .await
+        .contains("<name>stopping</name>"));
+    first.start_orphan_recovery().unwrap().await.unwrap();
+    assert!(runtime.instance_running(&id).await);
+    assert_eq!(call(&first, "111", "us-east-1", &start).await.0, 400);
+    assert_eq!(call(&first, "222", "us-east-1", &stop).await.0, 400);
+    ok(&first, "Action=DescribeVpcs").await;
+
+    let second = restore();
+    assert!(ok(&second, &describe)
+        .await
+        .contains("<name>stopping</name>"));
+    runtime.fail.store(false, Ordering::Relaxed);
+    second.start_orphan_recovery().unwrap().await.unwrap();
+    assert!(ok(&second, &describe)
+        .await
+        .contains("<name>stopped</name>"));
+    assert!(!runtime.instance_running(&id).await);
+    let clean = restore();
+    assert!(clean.start_orphan_recovery().is_none());
+    assert_eq!(runtime.attempts.load(Ordering::Relaxed), 2);
+    ok(&clean, &start).await;
+    ok(
+        &clean,
+        &format!("Action=TerminateInstances&InstanceId.1={id}"),
+    )
+    .await;
 }
 
 #[tokio::test]

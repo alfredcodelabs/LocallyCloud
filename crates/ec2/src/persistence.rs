@@ -157,6 +157,11 @@ impl Persistence {
         let mut rows = statement.query([i64::try_from(MAX_RECORD + 64)?])?;
         let mut state = handler.scopes.lock().map_err(|_| invalid())?;
         let mut migrated_groups = Vec::new();
+        let recover_orphans = handler
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.supports_orphan_recovery());
+        let mut pending_recovery = BTreeMap::new();
         while let Some(row) = rows.next()? {
             let account: String = row.get(0)?;
             let region: String = row.get(1)?;
@@ -302,9 +307,21 @@ impl Persistence {
                     if value.spec.instance_id != id {
                         return Err(invalid());
                     }
-                    if value.state != InstanceState::Terminated {
-                        value.state = InstanceState::Stopped;
-                    }
+                    value.state = match value.state {
+                        InstanceState::Terminated | InstanceState::Stopped => value.state,
+                        InstanceState::Pending
+                        | InstanceState::Running
+                        | InstanceState::ShuttingDown
+                        | InstanceState::Stopping => {
+                            if recover_orphans {
+                                pending_recovery
+                                    .insert(id.clone(), (account.clone(), region.clone()));
+                                InstanceState::Stopping
+                            } else {
+                                InstanceState::Stopped
+                            }
+                        }
+                    };
                     value.endpoint = None;
                     scope.instances.insert(id, value);
                 }
@@ -520,6 +537,7 @@ impl Persistence {
         }
         transaction.commit()?;
         *handler.resource_index.lock().map_err(|_| invalid())? = index;
+        *handler.recovery.pending.lock().map_err(|_| invalid())? = pending_recovery;
         Ok(())
     }
 }

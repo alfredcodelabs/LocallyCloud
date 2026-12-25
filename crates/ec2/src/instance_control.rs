@@ -104,6 +104,7 @@ impl Ec2Handler {
                         .ok_or_else(missing_instance)?;
                     let scope = states.get(&key).ok_or_else(missing_instance)?;
                     let instance = scope.instances.get(id).ok_or_else(missing_instance)?;
+                    self.recovery.require_complete(id)?;
                     let transition = match (action, instance.state) {
                         (InstanceControl::Start, InstanceState::Running)
                         | (InstanceControl::Stop, InstanceState::Stopped) => Transition::Keep,
@@ -216,7 +217,7 @@ impl Ec2Handler {
         })
     }
 
-    async fn commit_control_state(
+    pub(super) async fn commit_control_state(
         &self,
         key: &(String, String),
         id: &str,

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
-use locallycloud_compute::youki::{IsolatedServiceStartError, YoukiRuntime};
+use locallycloud_compute::youki::{IsolatedServiceStartError, RecoveryInventory, YoukiRuntime};
 use locallycloud_core::handler::ServiceRequest;
 use locallycloud_core::integration::ecs::{
     ContainerInstanceRuntime, ContainerInstanceVerificationError, Ec2TaskPlacement,
@@ -107,6 +107,8 @@ pub struct Ec2OciRuntime {
     topology: OnceLock<Weak<locallycloud_ec2::Ec2Handler>>,
     registry: Weak<ServiceRegistry>,
     config: Ec2RuntimeConfig,
+    bundle_root: Option<PathBuf>,
+    recovery_inventory: Mutex<RecoveryInventory>,
 }
 
 struct InstanceBoot {
@@ -154,10 +156,20 @@ impl Ec2TaskBoot {
 }
 
 impl Ec2OciRuntime {
-    pub fn new(config: Ec2RuntimeConfig, registry: Weak<ServiceRegistry>) -> Self {
+    pub fn new(
+        config: Ec2RuntimeConfig,
+        registry: Weak<ServiceRegistry>,
+        state_path: Option<&Path>,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let bundle_root = state_path.map(|path| {
+            let identity = Sha256::digest(path.as_os_str().as_encoded_bytes());
+            locallycloud_compute::private_dir::work_dir("ec2-oci").join(format!("{identity:x}"))
+        });
         Self {
             config,
             registry,
+            bundle_root,
             ..Self::default()
         }
     }
@@ -167,8 +179,14 @@ impl Ec2OciRuntime {
             .lock()
             .map_err(|_| InstanceStartError::RuntimeUnavailable)?;
         if runtime.is_none() {
+            let bundle_root = self
+                .bundle_root
+                .as_ref()
+                .ok_or(InstanceStartError::RuntimeUnavailable)?;
             *runtime = Some(Arc::new(
-                YoukiRuntime::discover().ok_or(InstanceStartError::RuntimeUnavailable)?,
+                YoukiRuntime::discover()
+                    .ok_or(InstanceStartError::RuntimeUnavailable)?
+                    .with_bundle_root(bundle_root.clone()),
             ));
         }
         Ok(runtime.as_ref().expect("runtime initialized").clone())
@@ -250,6 +268,34 @@ impl Ec2OciRuntime {
 
 #[async_trait::async_trait]
 impl InstanceRuntime for Ec2OciRuntime {
+    fn supports_orphan_recovery(&self) -> bool {
+        true
+    }
+
+    async fn recover_instance(&self, instance_id: &str) -> Result<(), String> {
+        let mut inventory = self
+            .recovery_inventory
+            .lock()
+            .map_err(|_| "EC2 recovery inventory unavailable")?
+            .clone();
+        let result = self
+            .runtime()
+            .map_err(|error| error.to_string())?
+            .recover_shared_service(instance_id, &mut inventory)
+            .await;
+        *self
+            .recovery_inventory
+            .lock()
+            .map_err(|_| "EC2 recovery inventory unavailable")? = inventory;
+        result.map_err(|error| error.to_string())
+    }
+
+    fn finish_orphan_recovery(&self) {
+        if let Ok(mut inventory) = self.recovery_inventory.lock() {
+            *inventory = RecoveryInventory::default();
+        }
+    }
+
     async fn start_instance(
         &self,
         spec: &InstanceSpec,
@@ -588,7 +634,7 @@ mod tests {
             availability_zone: "us-east-1a",
             profile: None,
         };
-        let runtime = Ec2OciRuntime::new(Ec2RuntimeConfig::default(), Weak::new());
+        let runtime = Ec2OciRuntime::new(Ec2RuntimeConfig::default(), Weak::new(), None);
         let error = runtime.start_instance(&spec, identity()).await.unwrap_err();
         assert_eq!(error, InstanceStartError::RootfsNotConfigured);
         let config = Ec2RuntimeConfig {
@@ -599,7 +645,7 @@ mod tests {
             ),
             ..Default::default()
         };
-        let error = Ec2OciRuntime::new(config, Weak::new())
+        let error = Ec2OciRuntime::new(config, Weak::new(), None)
             .start_instance(&spec, identity())
             .await
             .unwrap_err();
