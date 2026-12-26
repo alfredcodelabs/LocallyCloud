@@ -103,17 +103,17 @@ impl Query {
 fn parse_form(body: &[u8]) -> BTreeMap<String, String> {
     let text = String::from_utf8_lossy(body);
     let mut map = BTreeMap::new();
-    for pair in text.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (form_decode(k), form_decode(v)),
-            None => (form_decode(pair), String::new()),
-        };
-        map.insert(k, v);
+    for (key, value) in form_pairs(&text) {
+        map.insert(key, value);
     }
     map
+}
+
+pub(super) fn form_pairs(text: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    text.split('&').filter(|pair| !pair.is_empty()).map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (form_decode(key), form_decode(value))
+    })
 }
 
 fn form_decode(s: &str) -> String {

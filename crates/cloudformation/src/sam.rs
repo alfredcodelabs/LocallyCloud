@@ -3,6 +3,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::error::CfnError;
+use crate::proto::form_pairs;
 
 pub(crate) const TRANSFORM_NAME: &str = "AWS::Serverless-2016-10-31";
 
@@ -176,11 +177,20 @@ fn code_uri(value: &Value) -> Result<Value, CfnError> {
         let rest = uri
             .strip_prefix("s3://")
             .ok_or_else(|| unsupported("Function CodeUri must be an S3 URL after packaging"))?;
-        let (bucket, key) = rest
+        let location = rest.split_once('#').map_or(rest, |(location, _)| location);
+        let (path, query) = location.split_once('?').unwrap_or((location, ""));
+        let (bucket, key) = path
             .split_once('/')
+            .map(|(bucket, key)| (bucket, key.trim_start_matches('/')))
             .filter(|(bucket, key)| !bucket.is_empty() && !key.is_empty())
             .ok_or_else(|| unsupported("Function CodeUri needs an S3 bucket and key"))?;
-        return Ok(json!({"S3Bucket": bucket, "S3Key": key}));
+        let mut code = json!({"S3Bucket": bucket, "S3Key": key});
+        let mut versions =
+            form_pairs(query).filter(|(key, value)| key == "versionId" && !value.is_empty());
+        if let (Some((_, version)), None) = (versions.next(), versions.next()) {
+            code["S3ObjectVersion"] = Value::String(version);
+        }
+        return Ok(code);
     }
     let props = object(value, "Function CodeUri")?;
     only_keys(props, &["Bucket", "Key", "Version"], "CodeUri")?;
@@ -853,6 +863,36 @@ mod tests {
             transform(&mut raw).unwrap();
             assert_eq!(raw["Resources"]["Worker"]["Properties"]["Code"], expected);
         }
+    }
+
+    #[test]
+    fn function_code_uri_separates_an_unambiguous_version_from_the_s3_key() {
+        // https://github.com/aws/serverless-application-model/blob/develop/samtranslator/model/s3_utils/uri_parser.py
+        for (suffix, version) in [
+            (
+                "?region=us-east-1&%76ersionId=v%2B%2F%3D#label",
+                Some("v+/="),
+            ),
+            ("?versionId=&versionId=v1", Some("v1")),
+            ("?versionId=v1&versionId=v2", None),
+            ("?versionId=", None),
+            ("#label?versionId=unrelated", None),
+            ("", None),
+        ] {
+            let uri = format!("s3://artifacts//release/worker.zip{suffix}");
+            let mut object_uri = json!({"Bucket":"artifacts","Key":"release/worker.zip"});
+            if let Some(version) = version {
+                object_uri["Version"] = json!(version);
+            }
+            let mut raw = template(json!({}), json!({"CodeUri":uri}));
+            transform(&mut raw).unwrap();
+            assert_eq!(
+                raw["Resources"]["Worker"]["Properties"]["Code"],
+                code_uri(&object_uri).unwrap(),
+                "{suffix}"
+            );
+        }
+        assert!(code_uri(&json!("s3://artifacts/?versionId=v1")).is_err());
     }
 
     #[test]
