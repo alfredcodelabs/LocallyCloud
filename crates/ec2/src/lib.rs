@@ -206,9 +206,9 @@ pub struct InstanceLaunchIdentity<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstanceStartError {
     UnsupportedImage,
-    RootfsNotConfigured,
     RootfsUnavailable,
     RootfsNotDirectory,
+    BuiltinRootfsUnavailable,
     RuntimeUnavailable,
     MetadataUnavailable,
     BootAlreadyActive,
@@ -221,14 +221,11 @@ impl std::fmt::Display for InstanceStartError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::UnsupportedImage => "The EC2 runtime does not support this image configuration",
-            Self::RootfsNotConfigured => {
-                return write!(
-                    formatter,
-                    "Configure ec2.image_rootfs or {IMAGE_ROOTFS_ENV} to run EC2 instances"
-                )
-            }
             Self::RootfsUnavailable => "The configured EC2 image rootfs is unavailable",
             Self::RootfsNotDirectory => "The configured EC2 image rootfs must be a directory",
+            Self::BuiltinRootfsUnavailable => {
+                "LocallyCloud could not prepare the built-in EC2 image in its cache directory"
+            }
             Self::RuntimeUnavailable => "The EC2 guest requires an available crun or youki runtime",
             Self::MetadataUnavailable => "The EC2 guest metadata service could not be prepared",
             Self::BootAlreadyActive => "The EC2 instance already has an active boot",
@@ -6601,7 +6598,7 @@ mod tests {
             self.started_capacities.lock().unwrap().push(spec.capacity);
             *self.profile.lock().unwrap() = identity.profile.cloned();
             if self.fail_start.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(InstanceStartError::RootfsNotConfigured);
+                return Err(InstanceStartError::BuiltinRootfsUnavailable);
             }
             let database = self.persistence_failure.lock().unwrap().clone();
             if let Some(database) = database {
@@ -6960,7 +6957,7 @@ mod tests {
         let (status, error) = call(&h, "111", "us-east-1", &request).await;
         assert_eq!(status, 500);
         assert!(error.contains("<Code>InternalError</Code>"));
-        assert!(error.contains("Configure ec2.image_rootfs or LOCALLYCLOUD_EC2_IMAGE_ROOTFS"));
+        assert!(error.contains("LocallyCloud could not prepare the built-in EC2 image"));
         let (_, body) = call(&h, "111", "us-east-1", "Action=DescribeNetworkInterfaces").await;
         assert!(body.contains("<networkInterfaceSet></networkInterfaceSet>"));
 

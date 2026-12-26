@@ -1447,7 +1447,7 @@ async fn start_failures_retain_stopped_configuration_without_endpoint_and_allow_
     let (status, error) = call(&handler, "111", "us-east-1", &request).await;
     assert_eq!(status, 500);
     assert!(error.contains("<Code>InternalError</Code>"));
-    assert!(error.contains("Configure ec2.image_rootfs or LOCALLYCLOUD_EC2_IMAGE_ROOTFS"));
+    assert!(error.contains("LocallyCloud could not prepare the built-in EC2 image"));
     assert!(ok(
         &handler,
         &format!("Action=DescribeInstances&InstanceId.1={}", spec.instance_id)

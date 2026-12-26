@@ -27,6 +27,9 @@ use tokio::net::TcpStream;
 mod metadata;
 use metadata::MetadataSetup;
 
+#[path = "ec2_image.rs"]
+mod image;
+
 const CPU_UNITS_PER_VCPU: u32 = 1024;
 
 fn configured_path<'de, D: Deserializer<'de>>(
@@ -107,6 +110,7 @@ pub struct Ec2OciRuntime {
     topology: OnceLock<Weak<locallycloud_ec2::Ec2Handler>>,
     registry: Weak<ServiceRegistry>,
     config: Ec2RuntimeConfig,
+    image_cache: PathBuf,
     bundle_root: Option<PathBuf>,
     recovery_inventory: Mutex<RecoveryInventory>,
 }
@@ -170,9 +174,40 @@ impl Ec2OciRuntime {
             config,
             registry,
             bundle_root,
+            image_cache: locallycloud_compute::private_dir::work_dir("ec2-images"),
             ..Self::default()
         }
     }
+
+    async fn rootfs(&self) -> Result<PathBuf, InstanceStartError> {
+        let Some(configured) = &self.config.image_rootfs else {
+            let cache = self.image_cache.clone();
+            return tokio::task::spawn_blocking(move || image::materialize(&cache))
+                .await
+                .map_err(|_| InstanceStartError::BuiltinRootfsUnavailable)?
+                .map_err(|error| {
+                    tracing::warn!(
+                        service = "ec2",
+                        cause_code = "builtin_rootfs_unavailable",
+                        error_kind = ?error.kind(),
+                        "could not prepare the built-in EC2 image"
+                    );
+                    InstanceStartError::BuiltinRootfsUnavailable
+                });
+        };
+        let rootfs = tokio::fs::canonicalize(configured)
+            .await
+            .map_err(|_| InstanceStartError::RootfsUnavailable)?;
+        if !tokio::fs::metadata(&rootfs)
+            .await
+            .map_err(|_| InstanceStartError::RootfsUnavailable)?
+            .is_dir()
+        {
+            return Err(InstanceStartError::RootfsNotDirectory);
+        }
+        Ok(rootfs)
+    }
+
     fn runtime(&self) -> Result<Arc<YoukiRuntime>, InstanceStartError> {
         let mut runtime = self
             .runtime
@@ -307,21 +342,7 @@ impl InstanceRuntime for Ec2OciRuntime {
         {
             return Err(InstanceStartError::UnsupportedImage);
         }
-        let configured = self
-            .config
-            .image_rootfs
-            .as_ref()
-            .ok_or(InstanceStartError::RootfsNotConfigured)?;
-        let rootfs = tokio::fs::canonicalize(configured)
-            .await
-            .map_err(|_| InstanceStartError::RootfsUnavailable)?;
-        if !tokio::fs::metadata(&rootfs)
-            .await
-            .map_err(|_| InstanceStartError::RootfsUnavailable)?
-            .is_dir()
-        {
-            return Err(InstanceStartError::RootfsNotDirectory);
-        }
+        let rootfs = self.rootfs().await?;
         let runtime = self.runtime()?;
         let capacity = spec.capacity;
         let task = TaskSpec {
@@ -610,33 +631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn absent_or_missing_rootfs_fails_only_when_an_instance_is_started() {
-        let spec = InstanceSpec {
-            instance_id: "i-owned-test".into(),
-            image_id: "ami-locallycloud-http".into(),
-            instance_type: "t3.micro".into(),
-            capacity: InstanceCapacity {
-                architecture: Architecture::NATIVE,
-                vcpus: 2,
-                memory_mib: 1024,
-            },
-            metadata_options: Default::default(),
-            vpc_id: "vpc-owned".into(),
-            subnet_id: "subnet-owned".into(),
-            private_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
-            security_group_ids: Vec::new(),
-            guest_port: 8080,
-            user_data: None,
-        };
-        let identity = || InstanceLaunchIdentity {
-            account_id: "111122223333",
-            region: "us-east-1",
-            availability_zone: "us-east-1a",
-            profile: None,
-        };
-        let runtime = Ec2OciRuntime::new(Ec2RuntimeConfig::default(), Weak::new(), None);
-        let error = runtime.start_instance(&spec, identity()).await.unwrap_err();
-        assert_eq!(error, InstanceStartError::RootfsNotConfigured);
+    async fn missing_explicit_rootfs_does_not_fall_back() {
         let config = Ec2RuntimeConfig {
             image_rootfs: Some(
                 std::env::temp_dir()
@@ -646,7 +641,7 @@ mod tests {
             ..Default::default()
         };
         let error = Ec2OciRuntime::new(config, Weak::new(), None)
-            .start_instance(&spec, identity())
+            .rootfs()
             .await
             .unwrap_err();
         assert_eq!(error, InstanceStartError::RootfsUnavailable);
