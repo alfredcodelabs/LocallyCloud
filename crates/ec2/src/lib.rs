@@ -33,7 +33,10 @@ mod instance_metadata;
 pub use instance_metadata::{InstanceMetadataOptions, MetadataHttpEndpoint, MetadataHttpTokens};
 mod instance_types;
 mod instance_user_data;
-pub use images::{LocalImage, LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_PORT};
+pub use images::{
+    local_image, public_image_parameter, LocalImage, LocalImageKind, LOCAL_IMAGE_HTTP,
+    LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_PORT,
+};
 pub use instance_types::{Architecture, InstanceCapacity};
 pub use instance_user_data::ecs_cluster_from_user_data;
 #[cfg(test)]
@@ -2666,12 +2669,12 @@ impl Ec2Handler {
         input.dry_run()?;
         let image = input.required("ImageId")?;
         let kind = input.required("InstanceType")?;
-        if image != LOCAL_IMAGE_HTTP_ID {
-            return Err(Ec2Error::new(
+        let image = local_image(image).ok_or_else(|| {
+            Ec2Error::new(
                 "UnsupportedOperation",
-                format!("Only the {LOCAL_IMAGE_HTTP_ID} image is supported"),
-            ));
-        }
+                format!("AMI '{image}' is not available locally"),
+            )
+        })?;
         let instance_type = instance_types::catalog().get(kind).ok_or_else(|| {
             Ec2Error::new(
                 "InvalidInstanceType",
@@ -2784,11 +2787,11 @@ impl Ec2Handler {
                     }
                 }
             }
-            if instance_type.capacity.architecture != Architecture::NATIVE {
+            if instance_type.capacity.architecture != image.architecture {
                 return Err(Ec2Error::new(
                     "InvalidParameterValue",
                     format!("The architecture '{}' of the instance type does not match the architecture '{}' of the AMI",
-                        instance_type.capacity.architecture.as_str(), LOCAL_IMAGE_HTTP.architecture),
+                        instance_type.capacity.architecture.as_str(), image.architecture.as_str()),
                 ));
             }
             if !self.subnet_shared(&key.0, &req.account_id, &req.region, subnet_id) {
@@ -2846,7 +2849,7 @@ impl Ec2Handler {
                     })?;
             let spec = InstanceSpec {
                 instance_id: input.resource_id("i"),
-                image_id: image.into(),
+                image_id: image.id.into(),
                 instance_type: kind.into(),
                 capacity: instance_type.capacity,
                 metadata_options: input.metadata_options,
@@ -2854,7 +2857,7 @@ impl Ec2Handler {
                 subnet_id: subnet.id.clone(),
                 private_ip,
                 security_group_ids: ids.clone(),
-                guest_port: LOCAL_IMAGE_HTTP_PORT,
+                guest_port: image.port,
                 user_data,
             };
             let eni = NetworkInterface {
@@ -3983,6 +3986,7 @@ enum QueryPageResource {
     Instances,
     InstanceCredits,
     InstanceTypes,
+    Images,
     DhcpOptions,
     NetworkInterfaces,
     VpcEndpoints,
@@ -4030,6 +4034,7 @@ impl<'a> QueryPage<'a> {
                 Self::MIN_RESULTS,
             ),
             QueryPageResource::InstanceTypes => ("instance-types", "", "", Self::MIN_RESULTS),
+            QueryPageResource::Images => ("images", "", "", 1),
             QueryPageResource::DhcpOptions => (
                 dhcp::RECORD,
                 "dopt-",
@@ -4095,12 +4100,12 @@ impl<'a> QueryPage<'a> {
             .map(|value| {
                 value
                     .strip_prefix(&prefix)
-                    .filter(|id| {
-                        if instance_types {
+                    .filter(|id| match resource {
+                        QueryPageResource::InstanceTypes => {
                             instance_types::catalog().contains_key(*id)
-                        } else {
-                            ec2_id_suffix(id, id_prefix).is_some()
                         }
+                        QueryPageResource::Images => local_image(id).is_some(),
+                        _ => ec2_id_suffix(id, id_prefix).is_some(),
                     })
                     .ok_or_else(|| Ec2Error::new("InvalidNextToken", "Invalid pagination token"))
             })

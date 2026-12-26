@@ -1055,9 +1055,12 @@ async fn main() {
         })
         .await;
     }
-    if let Err(error) =
-        locallycloud_ssm::register_with_state_and_config(&registry, state.clone(), startup.ssm)
-    {
+    if let Err(error) = locallycloud_ssm::register_with_public_parameters(
+        &registry,
+        state.clone(),
+        startup.ssm,
+        locallycloud_ec2::public_image_parameter,
+    ) {
         tracing::error!(%error, "failed to register SSM");
         std::process::exit(4);
     }

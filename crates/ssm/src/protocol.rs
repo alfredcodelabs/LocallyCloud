@@ -189,7 +189,10 @@ pub(crate) struct ParameterOutput {
     pub(crate) parameter_type: &'static str,
     pub(crate) value: String,
     pub(crate) version: u64,
-    pub(crate) last_modified_date: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_modified_date: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) selector: Option<String>,
     #[serde(rename = "ARN")]
     pub(crate) arn: String,
     pub(crate) data_type: &'static str,

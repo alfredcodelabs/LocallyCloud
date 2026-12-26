@@ -77,6 +77,7 @@ fn request_tag_context(tags: Option<&BTreeMap<String, String>>) -> BTreeMap<Stri
 
 pub(crate) struct SsmHandler {
     config: crate::SsmConfig,
+    public_parameter: fn(&str) -> Option<&'static str>,
     registry: Weak<ServiceRegistry>,
     store: Arc<ParameterStore>,
     persistence_failed: AtomicBool,
@@ -87,6 +88,7 @@ impl SsmHandler {
     pub(crate) fn new(registry: Weak<ServiceRegistry>) -> Self {
         Self {
             config: crate::SsmConfig::default(),
+            public_parameter: |_| None,
             registry,
             persistence_failed: AtomicBool::new(false),
             store: Arc::new(ParameterStore::new()),
@@ -100,6 +102,7 @@ impl SsmHandler {
     ) -> Result<Self, SsmError> {
         Ok(Self {
             config: crate::SsmConfig::default(),
+            public_parameter: |_| None,
             registry,
             persistence_failed: AtomicBool::new(false),
             store: Arc::new(ParameterStore::with_state(state)?),
@@ -184,6 +187,14 @@ impl SsmHandler {
                 self.list_tags(decode(&request.body)?, &scope, request)
             }
         }
+    }
+
+    pub(crate) fn with_public_parameters(
+        mut self,
+        public_parameter: fn(&str) -> Option<&'static str>,
+    ) -> Self {
+        self.public_parameter = public_parameter;
+        self
     }
 
     async fn put_parameter(
@@ -351,7 +362,35 @@ impl SsmHandler {
                 )
                 .await;
         }
-        let (owner, name, selector) = batch::query_name(&request.name, scope)?;
+        let (owner, name, selector) = batch::query_name_with_public(&request.name, scope)?;
+        if owner.account_id.is_empty() {
+            const VERSION: u64 = 1;
+            let arn = owner.parameter_arn(&name);
+            self.authorize(service_request, action, &arn)?;
+            let value = (self.public_parameter)(&name).ok_or(SsmError::ParameterNotFound)?;
+            if let Some(selector) = selector.as_deref() {
+                let version = selector
+                    .strip_prefix(':')
+                    .ok_or(SsmError::Validation)?
+                    .parse::<u64>()
+                    .map_err(|_| SsmError::ParameterNotFound)?;
+                if version != VERSION {
+                    return Err(SsmError::ParameterVersionNotFound);
+                }
+            }
+            return serialize(GetParameterResponse {
+                parameter: ParameterOutput {
+                    arn,
+                    name,
+                    parameter_type: "String",
+                    value: value.into(),
+                    version: VERSION,
+                    last_modified_date: None,
+                    data_type: "text",
+                    selector,
+                },
+            });
+        }
         let parameter = match self.store.get(&owner, &name).or_else(|error| {
             if request.name.trim().starts_with("arn:") {
                 self.store.get(&owner, name.trim_start_matches('/'))
@@ -391,21 +430,18 @@ impl SsmHandler {
                 service_request,
             )
             .await?;
-        let mut output = serialize(GetParameterResponse {
+        serialize(GetParameterResponse {
             parameter: ParameterOutput {
                 arn: owner.parameter_arn(&parameter.name),
                 name: parameter.name,
                 parameter_type,
                 value,
                 version: parameter.version,
-                last_modified_date: parameter.last_modified_date,
+                last_modified_date: Some(parameter.last_modified_date),
                 data_type: "text",
+                selector,
             },
-        })?;
-        if let Some(selector) = selector {
-            output["Parameter"]["Selector"] = selector.into();
-        }
-        Ok(output)
+        })
     }
 
     async fn delete_parameter(
@@ -570,10 +606,13 @@ impl SsmHandler {
         context.extend(
             locallycloud_core::integration::request_context::verified_request_context(request),
         );
-        context.insert(
-            "aws:resourceaccount".into(),
-            vec![request.account_id.clone()],
-        );
+        // Public SSM parameters have accountless ARNs.
+        if resource.split(':').nth(4) != Some("") {
+            context.insert(
+                "aws:resourceaccount".into(),
+                vec![request.account_id.clone()],
+            );
+        }
         evaluator
             .authorize_explained(AuthorizationRequest {
                 request_identity,
@@ -654,6 +693,14 @@ fn now_epoch() -> Result<f64, SsmError> {
 }
 
 fn validate_name(name: &str) -> Result<(), SsmError> {
+    let first = validate_parameter_path(name)?.to_ascii_lowercase();
+    if first.starts_with("aws") || first.starts_with("ssm") {
+        return Err(SsmError::Validation);
+    }
+    Ok(())
+}
+
+fn validate_parameter_path(name: &str) -> Result<&str, SsmError> {
     if name.is_empty()
         || name.len() > 1011
         || name.trim() != name
@@ -673,11 +720,7 @@ fn validate_name(name: &str) -> Result<(), SsmError> {
     if segments.is_empty() || segments.len() > 15 {
         return Err(SsmError::Validation);
     }
-    let first = segments[0].to_ascii_lowercase();
-    if first.starts_with("aws") || first.starts_with("ssm") {
-        return Err(SsmError::Validation);
-    }
-    Ok(())
+    Ok(segments[0])
 }
 
 fn validate_resource(resource_type: &str, resource_id: &str) -> Result<(), SsmError> {

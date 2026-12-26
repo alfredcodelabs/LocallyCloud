@@ -112,19 +112,41 @@ pub(super) fn validate_query_name(name: &str) -> Result<(), SsmError> {
     }
     Ok(())
 }
-// The current store retains its current version only. Unknown versions/labels remain missing.
+#[derive(Clone, Copy)]
+enum QueryNamespace {
+    Account,
+    AccountOrPublic,
+}
 pub(super) fn query_name(
     name: &str,
     scope: &Scope,
 ) -> Result<(Scope, String, Option<String>), SsmError> {
+    parse_query_name(name, scope, QueryNamespace::Account)
+}
+
+pub(super) fn query_name_with_public(
+    name: &str,
+    scope: &Scope,
+) -> Result<(Scope, String, Option<String>), SsmError> {
+    parse_query_name(name, scope, QueryNamespace::AccountOrPublic)
+}
+
+fn parse_query_name(
+    name: &str,
+    scope: &Scope,
+    namespace: QueryNamespace,
+) -> Result<(Scope, String, Option<String>), SsmError> {
+    const PUBLIC_PREFIX: &str = "/aws/service/";
+    let allow_public = matches!(namespace, QueryNamespace::AccountOrPublic);
     validate_query_name(name)?;
     let name = name.trim();
-    let (owner, name) = if name.starts_with("arn:") {
+    let name_from_arn = name.starts_with("arn:");
+    let (mut owner, name) = if name_from_arn {
         let arn = locallycloud_core::integration::arn::Arn::parse(name)
             .map_err(|_| SsmError::Validation)?;
         if arn.partition != "aws"
             || arn.service != "ssm"
-            || !arn.has_valid_account()
+            || !(arn.has_valid_account() || allow_public && arn.account_id.is_empty())
             || arn.region != scope.region
         {
             return Err(SsmError::ParameterNotFound);
@@ -142,7 +164,18 @@ pub(super) fn query_name(
         .map_or((name.as_str(), None), |(base, selector)| {
             (base, Some(format!(":{selector}")))
         });
-    validate_name(base)?;
+    let public = allow_public
+        && base.starts_with(PUBLIC_PREFIX)
+        && (owner.account_id.is_empty() || !name_from_arn);
+    if public {
+        validate_parameter_path(base)?;
+        owner.account_id.clear();
+    } else {
+        if owner.account_id.is_empty() {
+            return Err(SsmError::ParameterNotFound);
+        }
+        validate_name(base)?;
+    }
     if selector.as_deref().is_some_and(|s| {
         s.len() <= 1
             || !s[1..]
@@ -157,6 +190,43 @@ pub(super) fn query_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Public parameters omit the account ID in their ARN.
+    // https://docs.aws.amazon.com/systems-manager/latest/userguide/parameter-store-public-parameters-ecs.html
+    #[tokio::test]
+    async fn reads_public_parameter_by_name_and_arn_without_persisting_it() {
+        const NAME: &str = "/aws/service/example/image_id";
+        let handler = SsmHandler::new(Weak::new())
+            .with_public_parameters(|name| (name == NAME).then_some("ami-00000000000000001"));
+        let scope = Scope::new("111111111111", "us-east-1");
+        let arn = Scope::new("", &scope.region).parameter_arn(NAME);
+        let request = ServiceRequest {
+            method: http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: Default::default(),
+            body: Default::default(),
+            region: scope.region.clone(),
+            account_id: scope.account_id.clone(),
+            request_id: "public-parameter".into(),
+        };
+        let output = handler
+            .get_parameters(
+                Request {
+                    names: vec![NAME.into(), format!("{arn}:1"), format!("{NAME}:2")],
+                    with_decryption: Some(false),
+                },
+                &scope,
+                &request,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output["Parameters"][0]["ARN"], arn);
+        assert_eq!(output["Parameters"][0]["Value"], "ami-00000000000000001");
+        assert_eq!(output["Parameters"][1]["Selector"], ":1");
+        assert_eq!(output["InvalidParameters"], json!([format!("{NAME}:2")]));
+        assert!(handler.store.get(&scope, NAME).is_err());
+        assert!(validate_name(NAME).is_err());
+    }
+
     #[tokio::test]
     async fn batch_sorts_selectors_missing_and_isolates_region() {
         let handler = SsmHandler::new(Weak::new());

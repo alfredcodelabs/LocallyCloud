@@ -37,11 +37,22 @@ pub fn register_with_state_and_config(
     state: Arc<locallycloud_state::StateDb>,
     config: SsmConfig,
 ) -> Result<(), String> {
+    register_with_public_parameters(registry, state, config, |_| None)
+}
+
+/// Register a read-only source of public String parameters alongside Parameter Store.
+pub fn register_with_public_parameters(
+    registry: &Arc<ServiceRegistry>,
+    state: Arc<locallycloud_state::StateDb>,
+    config: SsmConfig,
+    public_parameter: fn(&str) -> Option<&'static str>,
+) -> Result<(), String> {
     config.validate()?;
     let handler = Arc::new(
         SsmHandler::with_state(Arc::downgrade(registry), state)
             .map_err(|_| "SSM state initialization failed".to_owned())?
-            .with_config(config),
+            .with_config(config)
+            .with_public_parameters(public_parameter),
     );
     registry.register_native_with_parameter_inventory(
         ServiceName::new("ssm"),

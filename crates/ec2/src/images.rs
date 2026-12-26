@@ -1,26 +1,70 @@
 use super::Architecture;
-use super::{ec2_id_suffix, escape, Ec2Error, Ec2Handler, Input, ServiceRequest};
+use super::{
+    ec2_id_suffix, escape, Ec2Error, Ec2Handler, Input, QueryPage, QueryPageResource,
+    ServiceRequest,
+};
 use axum::http::StatusCode;
 use locallycloud_core::integration::authorization::AuthorizationError;
 use serde::Deserialize;
+use std::fmt::Write;
 
 pub struct LocalImage {
+    pub kind: LocalImageKind,
+    pub name: &'static str,
     pub id: &'static str,
-    pub architecture: &'static str,
+    pub architecture: Architecture,
     pub port: u16,
     pub executable: &'static str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LocalImageKind {
+    Http,
+    Ecs,
+}
+
 pub const LOCAL_IMAGE_HTTP: LocalImage = LocalImage {
+    kind: LocalImageKind::Http,
+    name: "ami-locallycloud-http",
     id: "ami-locallycloud-http",
-    architecture: Architecture::NATIVE.as_str(),
+    architecture: Architecture::NATIVE,
     port: 8080,
     executable: "/bin/httpd",
 };
 
 pub const LOCAL_IMAGE_HTTP_ID: &str = LOCAL_IMAGE_HTTP.id;
 pub const LOCAL_IMAGE_HTTP_PORT: u16 = LOCAL_IMAGE_HTTP.port;
-pub(super) const ARCHITECTURE: &str = LOCAL_IMAGE_HTTP.architecture;
+const ECS_IMAGE: LocalImage = LocalImage {
+    kind: LocalImageKind::Ecs,
+    name: "locallycloud-ecs",
+    id: match Architecture::NATIVE {
+        Architecture::X86_64 => "ami-10ca1ec5000000864",
+        Architecture::Arm64 => "ami-10ca1ec500000a064",
+    },
+    ..LOCAL_IMAGE_HTTP
+};
+
+// Sorted by ID for the EC2 pagination cursor.
+const IMAGES: &[LocalImage] = &[ECS_IMAGE, LOCAL_IMAGE_HTTP];
+
+pub fn local_image(id: &str) -> Option<&'static LocalImage> {
+    IMAGES.iter().find(|image| image.id == id)
+}
+
+/// Maps the AWS AL2023 image-ID parameter to the bundled ECS host for this architecture.
+pub fn public_image_parameter(name: &str) -> Option<&'static str> {
+    // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/retrieve-ecs-optimized_AMI.html
+    let path = match ECS_IMAGE.architecture {
+        Architecture::X86_64 => {
+            "/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id"
+        }
+        Architecture::Arm64 => {
+            "/aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id"
+        }
+    };
+    (name == path).then_some(ECS_IMAGE.id)
+}
+
 const STATE: &str = "available";
 const IMAGE_TYPE: &str = "machine";
 const PUBLIC: &str = "false";
@@ -31,6 +75,15 @@ const SSM_IMAGE_PREFIX: &str = "resolve:ssm:";
 const SSM_REFERENCE_PREFIX: &str = "aws/reference/";
 const MAX_SSM_RESPONSE_BYTES: usize = 64 * 1024;
 // The local OCI image has no virtual block devices or public SSM alias.
+const IMAGE_FILTERS: &[&str] = &[
+    "image-id",
+    "name",
+    "architecture",
+    "state",
+    "image-type",
+    "is-public",
+    "owner-id",
+];
 const ABSENT_IMAGE_FILTERS: &[&str] = &[
     "block-device-mapping.delete-on-termination",
     "block-device-mapping.device-name",
@@ -99,7 +152,7 @@ impl Ec2Handler {
         if parameter.kind != "String" {
             return Err(invalid_ssm_parameter(name));
         }
-        if parameter.value != LOCAL_IMAGE_HTTP.id
+        if local_image(&parameter.value).is_none()
             && ec2_id_suffix(&parameter.value, "ami-").is_none()
         {
             return Err(Ec2Error::new(
@@ -151,19 +204,10 @@ fn ssm_unavailable() -> Ec2Error {
 }
 
 pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String, Ec2Error> {
-    let attrs = [
-        ("image-id", LOCAL_IMAGE_HTTP_ID),
-        ("name", LOCAL_IMAGE_HTTP_ID),
-        ("architecture", ARCHITECTURE),
-        ("state", STATE),
-        ("image-type", IMAGE_TYPE),
-        ("is-public", PUBLIC),
-        ("owner-id", request.account_id.as_str()),
-    ];
-    let filters = attrs
+    let filters = IMAGE_FILTERS
         .iter()
-        .map(|(key, _)| *key)
-        .chain(ABSENT_IMAGE_FILTERS.iter().copied())
+        .chain(ABSENT_IMAGE_FILTERS)
+        .copied()
         .collect::<Vec<_>>();
     input.validate_describe(
         &["ImageId", "Owner"],
@@ -184,23 +228,8 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
             ));
         }
     }
-    if input
-        .one("MaxResults")?
-        .is_some_and(|value| !value.parse::<i32>().is_ok_and(|limit| limit > 0))
-    {
-        return Err(Ec2Error::new(
-            "InvalidParameterValue",
-            "MaxResults must be positive",
-        ));
-    }
-    // The singleton catalog fits on a single page for any valid page size.
-    if input.one("NextToken")?.is_some() {
-        return Err(Ec2Error::new(
-            "InvalidNextToken",
-            "Invalid pagination token",
-        ));
-    }
-
+    let page = QueryPage::parse(request, input, false, QueryPageResource::Images)?;
+    let ids = input.indexed("ImageId")?;
     let owners = input.indexed("Owner")?;
     if owners.iter().any(|owner| {
         !OWNER_ALIASES.contains(&owner.as_str())
@@ -211,11 +240,11 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
             "Invalid image owner",
         ));
     }
-    for id in input.indexed("ImageId")? {
-        if id == LOCAL_IMAGE_HTTP_ID {
+    for id in &ids {
+        if local_image(id).is_some() {
             continue;
         }
-        let code = if ec2_id_suffix(&id, "ami-").is_some() {
+        let code = if ec2_id_suffix(id, "ami-").is_some() {
             "InvalidAMIID.NotFound"
         } else {
             "InvalidAMIID.Malformed"
@@ -227,20 +256,60 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
         || owners
             .iter()
             .any(|owner| owner == "self" || owner == &request.account_id);
-    let filters_match = input.filters()?.into_iter().all(|(name, values)| {
-        attrs.iter().any(|(key, value)| {
-            *key == name && values.iter().any(|pattern| filter_matches(pattern, value))
-        })
-    });
-    if !(owner_matches && filters_match) {
+    if !owner_matches {
         return Ok("<imagesSet/>".into());
     }
-    Ok(format!(
-        "<imagesSet><item><imageId>{LOCAL_IMAGE_HTTP_ID}</imageId><name>{LOCAL_IMAGE_HTTP_ID}</name>\
-         <imageState>{STATE}</imageState><imageOwnerId>{}</imageOwnerId><isPublic>{PUBLIC}</isPublic>\
-         <architecture>{ARCHITECTURE}</architecture><imageType>{IMAGE_TYPE}</imageType></item></imagesSet>",
-        escape(&request.account_id),
-    ))
+    let filters = input.filters()?;
+    let mut items = String::new();
+    let mut next = "";
+    let owner = escape(&request.account_id);
+    let mut matches = IMAGES
+        .iter()
+        .filter(|image| {
+            (ids.is_empty() || ids.iter().any(|id| id == image.id))
+                && page.after.is_none_or(|after| image.id > after)
+                && filters.iter().all(|(name, patterns)| {
+                    IMAGE_FILTERS
+                        .iter()
+                        .zip([
+                            image.id,
+                            image.name,
+                            image.architecture.as_str(),
+                            STATE,
+                            IMAGE_TYPE,
+                            PUBLIC,
+                            request.account_id.as_str(),
+                        ])
+                        .any(|(key, value)| {
+                            *key == name
+                                && patterns
+                                    .iter()
+                                    .any(|pattern| filter_matches(pattern, value))
+                        })
+                })
+        })
+        .peekable();
+    for image in matches.by_ref().take(page.limit) {
+        let _ = write!(
+            items,
+            "<item><imageId>{}</imageId><name>{}</name><imageState>{STATE}</imageState>\
+             <imageOwnerId>{owner}</imageOwnerId><isPublic>{PUBLIC}</isPublic>\
+             <architecture>{}</architecture><imageType>{IMAGE_TYPE}</imageType></item>",
+            image.id,
+            image.name,
+            image.architecture.as_str(),
+        );
+        next = image.id;
+    }
+    if items.is_empty() {
+        return Ok("<imagesSet/>".into());
+    }
+    let token = if matches.peek().is_some() {
+        format!("<nextToken>{}{next}</nextToken>", escape(&page.prefix))
+    } else {
+        String::new()
+    };
+    Ok(format!("<imagesSet>{items}</imagesSet>{token}"))
 }
 
 // EC2 filters support case-sensitive wildcards and escaping.
@@ -284,8 +353,36 @@ mod tests {
     use super::*;
     use crate::{tests::call, Ec2Handler};
 
+    const ARCHITECTURE: &str = Architecture::NATIVE.as_str();
     const ACCOUNT: &str = "111111111111";
     const REGION: &str = "us-east-1";
+
+    #[tokio::test]
+    async fn pages_native_images_and_describes_the_ecs_ami_by_id() {
+        let handler = Ec2Handler::default();
+        let query = "Action=DescribeImages&MaxResults=1";
+        let (status, first) = call(&handler, ACCOUNT, REGION, query).await;
+        assert_eq!(status, 200, "{first}");
+        assert!(first.contains(ECS_IMAGE.id), "{first}");
+        assert!(!first.contains(LOCAL_IMAGE_HTTP_ID), "{first}");
+        let cursor = first
+            .split_once("<nextToken>")
+            .unwrap()
+            .1
+            .split_once("</nextToken>")
+            .unwrap()
+            .0;
+        let query = format!("{query}&NextToken={cursor}");
+        let (status, second) = call(&handler, ACCOUNT, REGION, &query).await;
+        assert_eq!(status, 200, "{second}");
+        assert!(second.contains(LOCAL_IMAGE_HTTP_ID), "{second}");
+        assert!(!second.contains("<nextToken>"), "{second}");
+        let query = format!("Action=DescribeImages&ImageId.1={}", ECS_IMAGE.id);
+        let (status, body) = call(&handler, ACCOUNT, REGION, &query).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(ECS_IMAGE.id), "{body}");
+        assert!(!body.contains(LOCAL_IMAGE_HTTP_ID), "{body}");
+    }
 
     // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html
     #[tokio::test]

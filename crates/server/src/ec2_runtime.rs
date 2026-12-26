@@ -1,4 +1,4 @@
-//! Narrow EC2 adapter for a local OCI HTTP image.
+//! EC2 adapter for bundled HTTP and ECS hosts on rootless OCI.
 
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
@@ -17,9 +17,9 @@ use locallycloud_core::integration::ecs::{
 };
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::{
-    Architecture, InstanceCapacity, InstanceLaunchIdentity, InstanceMetadataOptions,
-    InstanceRuntime, InstanceSpec, InstanceStartError, PreparedMetadataUpdate, IMAGE_ROOTFS_ENV,
-    LOCAL_IMAGE_HTTP,
+    local_image, InstanceCapacity, InstanceLaunchIdentity, InstanceMetadataOptions,
+    InstanceRuntime, InstanceSpec, InstanceStartError, LocalImageKind, PreparedMetadataUpdate,
+    IMAGE_ROOTFS_ENV,
 };
 use tokio::net::TcpStream;
 
@@ -31,6 +31,8 @@ use metadata::{EcsBootstrapError, MetadataSetup};
 mod image;
 
 const CPU_UNITS_PER_VCPU: u32 = 1024;
+const DEFAULT_ECS_CLUSTER: &str = "default";
+
 // Bound retries when EC2 and the ECS cluster are created in parallel.
 const ECS_BOOTSTRAP_RETRY_LIMIT: usize = 30;
 const ECS_BOOTSTRAP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -207,8 +209,15 @@ impl Ec2OciRuntime {
         }
     }
 
-    async fn rootfs(&self) -> Result<PathBuf, InstanceStartError> {
-        let Some(configured) = &self.config.image_rootfs else {
+    fn configured_rootfs(&self, image: LocalImageKind) -> Option<&Path> {
+        match image {
+            LocalImageKind::Http => self.config.image_rootfs.as_deref(),
+            LocalImageKind::Ecs => None,
+        }
+    }
+
+    async fn rootfs(&self, image: LocalImageKind) -> Result<PathBuf, InstanceStartError> {
+        let Some(configured) = self.configured_rootfs(image) else {
             let cache = self.image_cache.clone();
             return tokio::task::spawn_blocking(move || image::materialize(&cache))
                 .await
@@ -364,13 +373,11 @@ impl InstanceRuntime for Ec2OciRuntime {
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
     ) -> Result<(), InstanceStartError> {
-        if LOCAL_IMAGE_HTTP.id != spec.image_id
-            || spec.capacity.architecture != Architecture::NATIVE
-            || spec.guest_port != LOCAL_IMAGE_HTTP.port
-        {
+        let image = local_image(&spec.image_id).ok_or(InstanceStartError::UnsupportedImage)?;
+        if spec.capacity.architecture != image.architecture || spec.guest_port != image.port {
             return Err(InstanceStartError::UnsupportedImage);
         }
-        let rootfs = self.rootfs().await?;
+        let rootfs = self.rootfs(image.kind).await?;
         let runtime = self.runtime()?;
         let capacity = spec.capacity;
         let task = TaskSpec {
@@ -379,10 +386,7 @@ impl InstanceRuntime for Ec2OciRuntime {
             user: None,
             name: spec.instance_id.clone(),
             image: rootfs.display().to_string(),
-            command: vec![
-                LOCAL_IMAGE_HTTP.executable.into(),
-                spec.guest_port.to_string(),
-            ],
+            command: vec![image.executable.into(), spec.guest_port.to_string()],
             env: Default::default(),
             memory_mb: capacity.memory_mib,
             vcpu_count: capacity.vcpus,
@@ -454,14 +458,18 @@ impl InstanceRuntime for Ec2OciRuntime {
     }
 
     async fn instance_started(&self, spec: &InstanceSpec) {
-        if self.config.image_rootfs.is_some() {
+        let Some(image) = local_image(&spec.image_id) else {
+            return;
+        };
+        if self.configured_rootfs(image.kind).is_some() {
             return;
         }
-        let Some(cluster) = spec
-            .user_data
-            .as_deref()
-            .and_then(locallycloud_ec2::ecs_cluster_from_user_data)
-        else {
+        let cluster = match (image.kind, spec.user_data.as_deref()) {
+            (_, Some(data)) => locallycloud_ec2::ecs_cluster_from_user_data(data),
+            (LocalImageKind::Ecs, None) => Some(DEFAULT_ECS_CLUSTER.into()),
+            (LocalImageKind::Http, None) => None,
+        };
+        let Some(cluster) = cluster else {
             return;
         };
         let (Some(boot), Ok(runtime)) = (self.boot_for(&spec.instance_id), self.runtime()) else {
@@ -731,7 +739,7 @@ mod tests {
             ..Default::default()
         };
         let error = Ec2OciRuntime::new(config, Weak::new(), None)
-            .rootfs()
+            .rootfs(LocalImageKind::Http)
             .await
             .unwrap_err();
         assert_eq!(error, InstanceStartError::RootfsUnavailable);
