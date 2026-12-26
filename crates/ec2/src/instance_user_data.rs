@@ -1,6 +1,8 @@
 //! Opaque EC2 launch user data.
 use super::{Ec2Error, Input};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::{de, Deserialize};
+use std::fmt;
 
 pub(super) const PARAMETER: &str = "UserData";
 // https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/user-data.html
@@ -9,6 +11,10 @@ const MAX_ENCODED_BYTES: usize = MAX_RAW_BYTES.div_ceil(3) * 4;
 const ECS_CONFIG_PATH: &str = "/etc/ecs/ecs.config";
 const ECS_CLUSTER_ASSIGNMENT: &str = "ECS_CLUSTER=";
 const MAX_CLUSTER_NAME_BYTES: usize = 255;
+const CLOUD_CONFIG_HEADER: &str = "#cloud-config";
+const CLOUD_CONFIG_PLAINTEXT: &str = "text/plain";
+// Limit expanded write_files entries, including entries expanded from YAML aliases.
+const MAX_CLOUD_CONFIG_WRITES: usize = 128;
 
 pub(super) fn decode(input: &Input) -> Result<Option<Vec<u8>>, Ec2Error> {
     let Some(encoded) = input.one(PARAMETER)?.filter(|value| !value.is_empty()) else {
@@ -37,11 +43,19 @@ pub(super) fn decode(input: &Input) -> Result<Option<Vec<u8>>, Ec2Error> {
 
 /// Read a literal ECS cluster from the supported EC2 bootstrap forms without executing UserData.
 /// https://docs.aws.amazon.com/AmazonECS/latest/developerguide/bootstrap_container_instance.html
-pub fn ecs_cluster_from_user_data(data: &[u8]) -> Option<&str> {
+pub fn ecs_cluster_from_user_data(data: &[u8]) -> Option<String> {
     if data.len() > MAX_RAW_BYTES {
         return None;
     }
-    let mut lines = std::str::from_utf8(data).ok()?.lines();
+    let text = std::str::from_utf8(data).ok()?;
+    match text.lines().next()?.trim_end_matches([' ', '\t']) {
+        CLOUD_CONFIG_HEADER => cluster_from_cloud_config(text),
+        _ => cluster_from_script(text).map(str::to_owned),
+    }
+}
+
+fn cluster_from_script(text: &str) -> Option<&str> {
+    let mut lines = text.lines();
     let mut cluster = None;
     while let Some(line) = lines.next() {
         let line = line.trim_ascii();
@@ -72,6 +86,91 @@ pub fn ecs_cluster_from_user_data(data: &[u8]) -> Option<&str> {
         }
     }
     cluster
+}
+
+#[derive(Deserialize)]
+struct CloudConfig {
+    #[serde(
+        default,
+        rename = "write_files",
+        deserialize_with = "ecs_config_contents"
+    )]
+    ecs_config: String,
+}
+
+#[derive(Deserialize)]
+struct CloudConfigWrite {
+    path: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    append: bool,
+    #[serde(default)]
+    defer: bool,
+    encoding: Option<String>,
+    source: Option<de::IgnoredAny>,
+}
+
+// https://docs.cloud-init.io/en/latest/reference/modules.html#write-files
+fn ecs_config_contents<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    struct WriteFiles;
+
+    impl<'de> de::Visitor<'de> for WriteFiles {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a list of cloud-init file writes")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut sequence: A) -> Result<String, A::Error> {
+            let mut contents = String::new();
+            let mut remaining = MAX_CLOUD_CONFIG_WRITES;
+            while let Some(file) = sequence.next_element::<CloudConfigWrite>()? {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| de::Error::custom("too many cloud-config file writes"))?;
+                if file.path != ECS_CONFIG_PATH {
+                    continue;
+                }
+                if file.defer
+                    || file.source.is_some()
+                    || file
+                        .encoding
+                        .as_deref()
+                        .is_some_and(|encoding| encoding != CLOUD_CONFIG_PLAINTEXT)
+                {
+                    return Err(de::Error::custom(
+                        "ECS configuration requires early plaintext file content",
+                    ));
+                }
+                if !file.append {
+                    contents.clear();
+                }
+                if file.content.len() > MAX_RAW_BYTES - contents.len() {
+                    return Err(de::Error::custom(
+                        "ECS configuration exceeds the UserData size limit",
+                    ));
+                }
+                contents.push_str(&file.content);
+            }
+            Ok(contents)
+        }
+    }
+
+    deserializer.deserialize_seq(WriteFiles)
+}
+
+fn cluster_from_cloud_config(text: &str) -> Option<String> {
+    let config: CloudConfig = serde_yaml_ng::from_str(text).ok()?;
+    let mut cluster = None;
+    for line in config
+        .ecs_config
+        .lines()
+        .filter(|line| line.starts_with(ECS_CLUSTER_ASSIGNMENT))
+    {
+        cluster = Some(cluster_name(line)?);
+    }
+    cluster.map(str::to_owned)
 }
 
 fn quoted_word(word: &str) -> Option<&str> {
@@ -169,10 +268,69 @@ mod tests {
             ),
             ("echo NOT_ECS_CLUSTER=workers >> /etc/ecs/ecs.config", None),
         ] {
-            assert_eq!(ecs_cluster_from_user_data(script.as_bytes()), cluster, "{script}");
+            assert_eq!(ecs_cluster_from_user_data(script.as_bytes()).as_deref(), cluster, "{script}");
         }
         assert_eq!(ecs_cluster_from_user_data(b"\xff"), None);
         assert_eq!(ecs_cluster_from_user_data(&[b'#'; MAX_RAW_BYTES + 1]), None);
+    }
+
+    #[test]
+    fn cloud_config_reads_the_effective_ecs_file() {
+        let config = b"#cloud-config
+packages: [curl]
+runcmd:
+  - [echo, ECS_CLUSTER=unrelated]
+write_files:
+  - path: /etc/other/ecs.config
+    content: ECS_CLUSTER=wrong-path
+  - path: /etc/ecs/ecs.config
+    content: |
+      ECS_CLUSTER=original
+  - path: /etc/ecs/ecs.config
+    encoding: text/plain
+    content: |
+      ECS_CLUSTER=compute-staging
+  - path: /etc/ecs/ecs.config
+    append: true
+    content: |
+      ECS_LOGLEVEL=debug
+";
+        assert_eq!(
+            ecs_cluster_from_user_data(config).as_deref(),
+            Some("compute-staging")
+        );
+
+        let overwritten = [
+            config.as_slice(),
+            b"  - path: /etc/ecs/ecs.config\n    content: ECS_LOGLEVEL=info\n",
+        ]
+        .concat();
+        assert_eq!(ecs_cluster_from_user_data(&overwritten), None);
+
+        let appended = [config.as_slice(), b"  - path: /etc/ecs/ecs.config\n    append: true\n    content: ECS_CLUSTER=compute-canary\n"].concat();
+        assert_eq!(
+            ecs_cluster_from_user_data(&appended).as_deref(),
+            Some("compute-canary")
+        );
+    }
+
+    #[test]
+    fn cloud_config_leaves_unsupported_or_unrelated_writes_opaque() {
+        for doc in [
+            "#cloud-config\nruncmd: ['echo ECS_CLUSTER=unrelated']\n",
+            "#cloud-config\nwrite_files: [{path: /tmp/ecs.config, content: ECS_CLUSTER=unrelated}]\n",
+            "#cloud-config\nwrite_files: [{path: /etc/ecs/ecs.config, content: ECS_CLUSTER=workers, encoding: b64}]\n",
+            "#cloud-config\nwrite_files: [{path: /etc/ecs/ecs.config, content: ECS_CLUSTER=workers, defer: true}]\n",
+            "#cloud-config\nwrite_files: [{path: /etc/ecs/ecs.config, content: ECS_CLUSTER=workers, source: {uri: https://example.test/config}}]\n",
+            "#cloud-config\nwrite_files: [\n",
+            "#cloud-config\nwrite_files: [{path: /etc/ecs/ecs.config, content: ECS_CLUSTER=$CLUSTER}]\n",
+        ] {
+            assert_eq!(ecs_cluster_from_user_data(doc.as_bytes()), None, "{doc}");
+        }
+
+        let mut references = String::from("#cloud-config\nwrite_files:\n  - &write {path: /etc/ecs/ecs.config, content: ECS_CLUSTER=workers}\n");
+        references.push_str(&"  - *write\n".repeat(MAX_CLOUD_CONFIG_WRITES));
+        assert_eq!(ecs_cluster_from_user_data(references.as_bytes()), None);
     }
 
     #[tokio::test]

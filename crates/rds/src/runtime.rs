@@ -227,24 +227,19 @@ fn parse_version(output: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TempDir(PathBuf);
+    struct TempDir(tempfile::TempDir);
     impl TempDir {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let dir = std::env::temp_dir().join(format!(
-                "locallycloud-rds-runtime-{}-{nonce}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(
+                tempfile::Builder::new()
+                    .prefix("locallycloud-rds-runtime-")
+                    .tempdir()
+                    .unwrap(),
+            )
         }
         fn bin(&self, version: &str) -> PathBuf {
-            let dir = self.0.join("bin");
+            let dir = self.0.path().join("bin");
             std::fs::create_dir_all(&dir).unwrap();
             let executable = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/postgres-tool-version.sh");
@@ -256,11 +251,6 @@ mod tests {
                 symlink(&executable, dir.join(tool)).unwrap();
             }
             dir
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -293,7 +283,7 @@ mod tests {
     #[tokio::test]
     async fn distribution_root_prefers_newest_supported_major() {
         let temp = TempDir::new();
-        let root = temp.0.join("postgresql");
+        let root = temp.0.path().join("postgresql");
         for (major, version) in [("15", "15.9"), ("17", "17.6"), ("18", "18.1")] {
             let bin = temp.bin(version);
             std::fs::create_dir_all(root.join(major)).unwrap();
@@ -314,7 +304,7 @@ mod tests {
     async fn missing_runtime_is_typed() {
         let temp = TempDir::new();
         assert!(matches!(
-            resolve(None, None, std::slice::from_ref(&temp.0)).await,
+            resolve(None, None, &[temp.0.path().to_path_buf()]).await,
             Err(RuntimeError::Missing)
         ));
     }

@@ -13,6 +13,7 @@ locallycloud-state.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+serde_yaml_ng.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
 axum.workspace = true

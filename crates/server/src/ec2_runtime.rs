@@ -480,7 +480,8 @@ impl InstanceRuntime for Ec2OciRuntime {
                 .min(ECS_BOOTSTRAP_MAX_ATTEMPT_SECS),
         );
         let Some(Err(error)) =
-            register_ecs_while_running(&boot.metadata, &runtime, cluster, timeout, &lifetime).await
+            register_ecs_while_running(&boot.metadata, &runtime, &cluster, timeout, &lifetime)
+                .await
         else {
             return;
         };
@@ -489,7 +490,6 @@ impl InstanceRuntime for Ec2OciRuntime {
             return;
         }
         let metadata = boot.metadata.clone();
-        let cluster = cluster.to_owned();
         let instance_id = spec.instance_id.clone();
         tokio::spawn(async move {
             let mut last_error = error;
