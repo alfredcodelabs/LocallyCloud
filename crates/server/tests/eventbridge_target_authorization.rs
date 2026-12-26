@@ -326,3 +326,119 @@ async fn event_role_lambda_resource_grant_reaches_real_destination_authorization
             .await;
     }
 }
+
+#[tokio::test]
+async fn pipe_validates_sqs_source_permissions_before_receiving() {
+    // https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-pipes-permissions.html
+    for missing in ["sqs:GetQueueAttributes", "sqs:DeleteMessage"] {
+        let fixture = Fixture::new("sqs").await;
+        let source = format!("arn:aws:sqs:us-east-1:{ACCOUNT}:source");
+        let target = format!("arn:aws:sqs:us-east-1:{ACCOUNT}:target");
+        let set_permission = |missing: Option<&str>| {
+            let actions: Vec<_> = [
+                "sqs:ReceiveMessage",
+                "sqs:GetQueueAttributes",
+                "sqs:DeleteMessage",
+            ]
+            .into_iter()
+            .filter(|action| Some(*action) != missing)
+            .collect();
+            fixture.iam.update_role(ACCOUNT, "event-target", |role| {
+                role.assume_role_policy_document = json!({"Statement":{"Effect":"Allow",
+                    "Principal":{"Service":"pipes.amazonaws.com"},"Action":"sts:AssumeRole"}})
+                .to_string();
+                role.inline_policies.insert(
+                    "scoped".into(),
+                    json!({"Statement":[
+                        {"Effect":"Allow","Action":actions,"Resource":source},
+                        {"Effect":"Allow","Action":"sqs:SendMessage","Resource":target},
+                    ]})
+                    .to_string(),
+                );
+            });
+        };
+        set_permission(Some(missing));
+        let source_queue = fixture
+            .json("sqs", "CreateQueue", json!({"QueueName":"source"}))
+            .await;
+        let target_queue = fixture
+            .json("sqs", "CreateQueue", json!({"QueueName":"target"}))
+            .await;
+        fixture
+            .json(
+                "sqs",
+                "SendMessage",
+                json!({
+                    "QueueUrl":source_queue["QueueUrl"], "MessageBody":r#"{"example":true}"#
+                }),
+            )
+            .await;
+        let path = "/v1/pipes/strict-source";
+        fixture
+            .call(
+                "pipes",
+                Method::POST,
+                path,
+                json!({
+                    "RoleArn":ROLE,"Source":source,"Target":target,"DesiredState":"RUNNING"
+                })
+                .to_string()
+                .into(),
+                None,
+            )
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = fixture
+                    .call("pipes", Method::GET, path, Bytes::new(), None)
+                    .await;
+                let pipe: Value = serde_json::from_slice(&response).unwrap();
+                if let Some(reason) = pipe["StateReason"].as_str() {
+                    assert!(reason.contains(missing), "{reason}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let attributes = fixture.json("sqs","GetQueueAttributes", json!({
+            "QueueUrl":source_queue["QueueUrl"],
+            "AttributeNames":["ApproximateNumberOfMessages","ApproximateNumberOfMessagesNotVisible"]
+        })).await;
+        assert_eq!(
+            attributes["Attributes"],
+            json!({
+                "ApproximateNumberOfMessages":"1","ApproximateNumberOfMessagesNotVisible":"0"
+            })
+        );
+        assert!(fixture.statuses.lock().unwrap().is_empty());
+
+        set_permission(None);
+        let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let received = fixture
+                    .json(
+                        "sqs",
+                        "ReceiveMessage",
+                        json!({
+                            "QueueUrl":target_queue["QueueUrl"]
+                        }),
+                    )
+                    .await;
+                if let Some(message) = received["Messages"]
+                    .as_array()
+                    .and_then(|batch| batch.first())
+                {
+                    return message["Body"].as_str().unwrap().to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let delivered: Value = serde_json::from_str(&delivered).unwrap();
+        assert_eq!(delivered["body"], json!({"example":true}));
+    }
+}

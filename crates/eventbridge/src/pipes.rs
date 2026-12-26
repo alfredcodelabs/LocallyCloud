@@ -30,6 +30,8 @@ pub(crate) const PIPE_LIST_LIMIT: &str = "Limit";
 const MAX_PIPE_LIST_RESULTS: u64 = 100;
 const MAX_SOURCE_ERROR_BYTES: usize = 4096;
 const RECEIVE_MESSAGE: &str = "AmazonSQS.ReceiveMessage";
+// ReceiveMessage itself is authorized by dispatch_json.
+const SQS_SOURCE_PREREQUISITES: [&str; 2] = ["sqs:GetQueueAttributes", "sqs:DeleteMessage"];
 
 pub struct PipesService {
     pub store: Arc<EbStore>,
@@ -904,6 +906,10 @@ async fn poll_sqs_source(
     if PipeSource::of(&pipe.source) != Some(PipeSource::Sqs) {
         return Err(SourceDispatchFailure::InvalidRequest);
     }
+    // Verify the remaining source permissions before changing message visibility.
+    for permission in SQS_SOURCE_PREREQUISITES {
+        authorize_source(registry, pipe, permission, (account, region))?;
+    }
     let name = pipe
         .source
         .rsplit(':')
@@ -1517,7 +1523,7 @@ impl SourceDispatchFailure {
         // https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-pipes-error-troubleshooting.html
         match self {
             Self::AccessDenied | Self::Rejected(http::StatusCode::FORBIDDEN) => {
-                "Pipes does not have required permissions to receive messages from the source queue"
+                "Pipes does not have required permissions to perform Queue operations (sqs:ReceiveMessage, sqs:DeleteMessage and sqs:GetQueueAttributes)"
             }
             Self::KmsAccessDenied => "Pipes could not decrypt messages from the source queue",
             Self::InvalidRequest => "Pipes could not construct a request for the source queue",
@@ -1539,6 +1545,26 @@ impl SourceDispatchFailure {
     }
 }
 
+fn authorize_source(
+    registry: &ServiceRegistry,
+    pipe: &Pipe,
+    permission: &str,
+    scope: (&str, &str),
+) -> Result<(), SourceDispatchFailure> {
+    if !delivery::authorize_role_execution(
+        registry,
+        Some(&pipe.role_arn),
+        "pipes",
+        Some(&pipe.arn),
+        permission,
+        &pipe.source,
+        scope,
+    ) {
+        return Err(SourceDispatchFailure::AccessDenied);
+    }
+    Ok(())
+}
+
 async fn dispatch_json(
     registry: &ServiceRegistry,
     pipe: &Pipe,
@@ -1552,18 +1578,12 @@ async fn dispatch_json(
         .rsplit('.')
         .next()
         .ok_or(SourceDispatchFailure::InvalidRequest)?;
-    let permission = format!("{service}:{action}");
-    if !delivery::authorize_role_execution(
+    authorize_source(
         registry,
-        Some(&pipe.role_arn),
-        "pipes",
-        Some(&pipe.arn),
-        &permission,
-        &pipe.source,
+        pipe,
+        &format!("{service}:{action}"),
         (account, region),
-    ) {
-        return Err(SourceDispatchFailure::AccessDenied);
-    }
+    )?;
     let dispatcher = registry
         .internal_dispatcher()
         .ok_or(SourceDispatchFailure::Unavailable)?;
