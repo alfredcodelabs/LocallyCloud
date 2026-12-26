@@ -588,7 +588,7 @@ impl RdsHandler {
             return runtime::validate(directory, self.runtime_config.tool_check_timeout())
                 .await
                 .map(|runtime| DatabaseRuntime::Host(runtime, self.runtime_config))
-                .map_err(|_| runtime::RuntimeError::Missing.to_string());
+                .map_err(|error| error.host_toolchain_message());
         }
         Ok(DatabaseRuntime::Oci(self.engine.clone()))
     }
@@ -4035,13 +4035,31 @@ mod query_input_tests {
             Default::default(),
         )
         .unwrap();
-        let error = handler
-            .resolve_runtime()
+        let response = handler
+            .handle(ServiceRequest {
+                method: axum::http::Method::POST,
+                uri: "/".parse().unwrap(),
+                headers: Default::default(),
+                body: "Action=CreateDBInstance&DBInstanceIdentifier=ledger&Engine=postgres\
+                       &MasterUsername=app&MasterUserPassword=secret123"
+                    .into(),
+                account_id: "000000000000".into(),
+                region: "us-east-1".into(),
+                request_id: "rds-host-toolchain".into(),
+            })
+            .await;
+        assert_eq!(response.status(), 400);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
             .await
-            .err()
-            .expect("missing injected tools must fail");
-        assert!(error.contains("initdb"), "{error}");
-        assert!(!error.contains(&root.to_string_lossy().to_string()));
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(
+            body.contains("<Code>InvalidParameterCombination</Code>"),
+            "{body}"
+        );
+        assert!(body.contains("missing initdb"), "{body}");
+        assert!(body.contains("LOCALLYCLOUD_PG_BIN_DIR"), "{body}");
+        assert!(!body.contains(root.to_str().unwrap()), "{body}");
         assert!(handler.instances.lock().await.is_empty());
         drop(handler);
         tokio::fs::remove_dir_all(root).await.unwrap();

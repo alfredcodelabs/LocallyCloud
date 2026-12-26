@@ -54,6 +54,27 @@ pub enum RuntimeError {
     },
 }
 
+impl RuntimeError {
+    pub(crate) fn host_toolchain_message(&self) -> String {
+        let detail = match self {
+            Self::Missing => return self.to_string(),
+            Self::Incomplete { tool, .. } => {
+                format!("The configured PostgreSQL toolchain is missing {tool}.")
+            }
+            Self::Execution { tool, .. } => {
+                format!("Could not run {tool} --version for the configured PostgreSQL toolchain.")
+            }
+            Self::Version { tool, .. } => {
+                format!("{tool} must report PostgreSQL {MIN_MAJOR} or later.")
+            }
+            Self::MixedVersion { tool, .. } => {
+                format!("{tool} reports a different PostgreSQL version from the other tools.")
+            }
+        };
+        format!("{detail} Check LOCALLYCLOUD_PG_BIN_DIR or rds.pg_bin_dir and use tools from one PostgreSQL installation.")
+    }
+}
+
 /// Resolve without installing anything. An explicit path is authoritative; PATH
 /// candidates must contain the entire toolchain in one directory. Distribution roots
 /// (`<root>/<major>/bin`) are tried last, newest major version first.
@@ -69,7 +90,7 @@ pub async fn resolve(
 
     if let Some(path) = path {
         for directory in std::env::split_paths(path) {
-            if directory.join("postgres").is_file() {
+            if is_file(&directory.join("postgres")).await {
                 if let Ok(runtime) = validate(&directory, timeout).await {
                     return Ok(runtime);
                 }
@@ -77,7 +98,11 @@ pub async fn resolve(
         }
     }
 
-    for directory in distribution_candidates(distribution_roots) {
+    let roots = distribution_roots.to_vec();
+    let candidates = tokio::task::spawn_blocking(move || distribution_candidates(&roots))
+        .await
+        .map_err(|_| RuntimeError::Missing)?;
+    for directory in candidates {
         if let Ok(runtime) = validate(&directory, timeout).await {
             return Ok(runtime);
         }
@@ -111,14 +136,24 @@ pub async fn resolve_from_env() -> Result<PostgresRuntime, RuntimeError> {
     resolve(explicit.as_deref(), path.as_deref(), &roots).await
 }
 
+async fn is_file(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
 pub(crate) async fn validate(
     directory: &Path,
     timeout: Duration,
 ) -> Result<PostgresRuntime, RuntimeError> {
+    let bin_dir = tokio::fs::canonicalize(directory)
+        .await
+        .unwrap_or_else(|_| directory.to_path_buf());
+    let directory = bin_dir.as_path();
     let mut common_version: Option<String> = None;
     for tool in TOOLS {
         let binary = directory.join(tool);
-        if !binary.is_file() {
+        if !is_file(&binary).await {
             return Err(RuntimeError::Incomplete {
                 directory: directory.to_path_buf(),
                 tool,
@@ -172,9 +207,7 @@ pub(crate) async fn validate(
         }
     }
     Ok(PostgresRuntime {
-        bin_dir: directory
-            .canonicalize()
-            .unwrap_or_else(|_| directory.to_path_buf()),
+        bin_dir,
         version: common_version.expect("five PostgreSQL tools were checked"),
     })
 }
