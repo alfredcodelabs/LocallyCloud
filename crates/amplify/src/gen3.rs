@@ -5,6 +5,7 @@ mod backend_proxy;
 mod backend_runtime;
 mod guest_http;
 mod model;
+mod oci;
 mod release;
 mod storage;
 

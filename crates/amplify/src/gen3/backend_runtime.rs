@@ -153,7 +153,7 @@ impl AsyncWrite for BackendConnection {
 }
 
 pub struct BackendRuntime {
-    oci: Option<YoukiRuntime>,
+    oci: OnceCell<YoukiRuntime>,
     packs: Arc<RuntimePacks>,
     work: PathBuf,
     cipher: Arc<StateCipher>,
@@ -168,7 +168,7 @@ pub struct BackendRuntime {
 impl BackendRuntime {
     pub fn new(packs: Arc<RuntimePacks>, work: PathBuf, cipher: Arc<StateCipher>) -> Self {
         Self {
-            oci: YoukiRuntime::discover(),
+            oci: OnceCell::new(),
             packs,
             work,
             cipher,
@@ -270,7 +270,7 @@ impl BackendRuntime {
             }
             runtime.lock_root().await?;
             if has_directory(&runtime.workload(id)).await? {
-                let oci = runtime.oci.as_ref().ok_or(BackendFailure::Unavailable)?;
+                let oci = runtime.compute().await?;
                 runtime.stop(oci, id).await?;
             }
             runtime.remove_storage(id).await
@@ -284,7 +284,7 @@ impl BackendRuntime {
             return;
         };
         self.lifecycle.close();
-        let Some(oci) = &self.oci else {
+        let Some(oci) = self.oci.get() else {
             return;
         };
         let ids: Vec<_> = match self.live.lock() {
@@ -345,8 +345,14 @@ impl BackendRuntime {
             .map(|_| ())
     }
 
+    async fn compute(&self) -> Result<&YoukiRuntime, BackendFailure> {
+        super::oci::discover(&self.oci, YoukiRuntime::discover)
+            .await
+            .map_err(|_| BackendFailure::Unavailable)
+    }
+
     async fn prepare(&self) -> Result<&YoukiRuntime, BackendFailure> {
-        let oci = self.oci.as_ref().ok_or(BackendFailure::Unavailable)?;
+        let oci = self.compute().await?;
         self.lock_root().await?;
         self.recovered
             .get_or_try_init(|| async { self.recover(oci).await })
@@ -852,5 +858,6 @@ mod tests {
             Err(BackendFailure::Missing)
         ));
         assert!(runtime.load_settings(second).await.is_ok());
+        assert!(runtime.oci.get().is_none());
     }
 }

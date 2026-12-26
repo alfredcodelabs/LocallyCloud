@@ -19,7 +19,7 @@ use tokio::{
 };
 
 use super::{manifest::Compute, mint_token};
-use crate::gen3::guest_http;
+use crate::gen3::{guest_http, oci};
 
 const PACK: &str = "nodejs24.x";
 const NODE: &str = "/var/lang/bin/node";
@@ -38,7 +38,7 @@ const GUEST_USER: TaskUser = TaskUser {
 pub(super) const NOT_CONFIGURED: &str = "Amplify Gen 3 SSR requires a rootless OCI runtime";
 
 pub struct SsrRuntime {
-    oci: Option<YoukiRuntime>,
+    oci: OnceCell<YoukiRuntime>,
     packs: Arc<RuntimePacks>,
     work: PathBuf,
     recovered: OnceCell<()>,
@@ -67,7 +67,7 @@ impl Failure {
 impl SsrRuntime {
     pub fn new(packs: PathBuf, work: PathBuf) -> Self {
         Self {
-            oci: YoukiRuntime::discover(),
+            oci: OnceCell::new(),
             packs: Arc::new(RuntimePacks::new(packs)),
             work,
             recovered: OnceCell::new(),
@@ -132,7 +132,9 @@ impl SsrRuntime {
         compute: Compute,
         use_guest: impl AsyncFnOnce(YoukiRuntime, String) -> T,
     ) -> Result<T, Failure> {
-        let oci = self.oci.as_ref().ok_or(Failure::Unavailable)?;
+        let oci = oci::discover(&self.oci, YoukiRuntime::discover)
+            .await
+            .map_err(|_| Failure::Unavailable)?;
         self.recovered
             .get_or_try_init(|| async { self.recover(oci).await.map_err(|_| Failure::Startup) })
             .await?;
