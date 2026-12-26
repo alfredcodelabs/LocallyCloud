@@ -4,6 +4,7 @@ use super::{
     ServiceRequest,
 };
 use axum::http::StatusCode;
+use locallycloud_core::integration::arn::AWS_ACCOUNT_ID_DIGITS;
 use locallycloud_core::integration::authorization::AuthorizationError;
 use serde::Deserialize;
 use std::fmt::Write;
@@ -232,8 +233,9 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
     let ids = input.indexed("ImageId")?;
     let owners = input.indexed("Owner")?;
     if owners.iter().any(|owner| {
-        !OWNER_ALIASES.contains(&owner.as_str())
-            && !(owner.len() == 12 && owner.bytes().all(|byte| byte.is_ascii_digit()))
+        let account_id =
+            owner.len() == AWS_ACCOUNT_ID_DIGITS && owner.bytes().all(|byte| byte.is_ascii_digit());
+        !(OWNER_ALIASES.contains(&owner.as_str()) || account_id)
     }) {
         return Err(Ec2Error::new(
             "InvalidUserID.Malformed",
