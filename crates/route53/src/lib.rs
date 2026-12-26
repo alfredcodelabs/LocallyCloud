@@ -14,6 +14,7 @@ use axum::body::Body;
 use axum::response::Response;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
+use locallycloud_state::{StateCipher, StateDb};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use time::format_description::well_known::Rfc3339;
@@ -178,14 +179,14 @@ fn parse_xml(bytes: &[u8], root: &str) -> Result<Node, Error> {
     Ok(node)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 struct RecordKey {
     name: String,
     record_type: String,
     identifier: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Record {
     key: RecordKey,
     ttl: u32,
@@ -195,7 +196,7 @@ struct Record {
     alias: Option<AliasTarget>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct AliasTarget {
     dns_name: String,
     hosted_zone_id: String,
@@ -211,7 +212,7 @@ struct HealthCheck {
     tags: BTreeMap<String, String>,
 }
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 struct Zone {
     id: String,
     name: String,
@@ -221,11 +222,15 @@ struct Zone {
     tags: BTreeMap<String, String>,
 }
 
-#[derive(Clone)]
 struct Change {
+    sequence: u64,
     id: String,
     submitted_at: String,
-    status: &'static str,
+}
+
+enum ChangeStatus {
+    Pending,
+    InSync,
 }
 
 #[derive(Default)]
@@ -250,8 +255,8 @@ pub struct Route53Service {
     accounts: Arc<Mutex<BTreeMap<String, Account>>>,
     routing_control: Arc<Mutex<Option<RoutingControlResolver>>>,
     alias_target: Arc<Mutex<Option<AliasTargetResolver>>>,
-    health_gate: Arc<Mutex<()>>,
-    database: Option<Arc<locallycloud_state::StateDb>>,
+    mutation_gate: Arc<Mutex<()>>,
+    persistence: Option<Arc<persistence::Persistence>>,
     registry: Option<Weak<ServiceRegistry>>,
 }
 
@@ -261,8 +266,8 @@ impl Default for Route53Service {
             accounts: Arc::new(Mutex::new(BTreeMap::new())),
             routing_control: Arc::new(Mutex::new(None)),
             alias_target: Arc::new(Mutex::new(None)),
-            health_gate: Arc::new(Mutex::new(())),
-            database: None,
+            mutation_gate: Arc::new(Mutex::new(())),
+            persistence: None,
             registry: None,
         }
     }
@@ -425,7 +430,7 @@ impl Route53Service {
     }
 
     fn create_health_check(&self, account_id: &str, body: &[u8]) -> Result<Output, Error> {
-        let _commit = self.health_gate.lock().map_err(|_| Error::internal())?;
+        let _commit = self.mutation_gate.lock().map_err(|_| Error::internal())?;
         let root = parse_xml(body, "CreateHealthCheckRequest")?;
         root.only(&["CallerReference", "HealthCheckConfig"])?;
         let caller = root.required_value("CallerReference")?;
@@ -490,8 +495,8 @@ impl Route53Service {
         };
         let xml = format!("<HealthCheck>{}</HealthCheck>", health_check_fields(&check));
         drop(accounts);
-        if let Some(database) = &self.database {
-            persistence::create(database, account_id, next, &check)?;
+        if let Some(store) = &self.persistence {
+            persistence::create(&store.database, account_id, next, &check)?;
         }
         let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
         let account = accounts.entry(account_id.to_owned()).or_default();
@@ -585,7 +590,7 @@ impl Route53Service {
     }
 
     fn delete_health_check(&self, account_id: &str, id: &str) -> Result<Output, Error> {
-        let _commit = self.health_gate.lock().map_err(|_| Error::internal())?;
+        let _commit = self.mutation_gate.lock().map_err(|_| Error::internal())?;
         let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
         let account = accounts
             .get_mut(account_id)
@@ -606,8 +611,8 @@ impl Route53Service {
             ));
         }
         drop(accounts);
-        if let Some(database) = &self.database {
-            persistence::delete(database, account_id, id)?;
+        if let Some(store) = &self.persistence {
+            persistence::delete(&store.database, account_id, id)?;
         }
         let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
         accounts
@@ -645,17 +650,22 @@ impl Route53Service {
             }
             comment = config.value("Comment")?.unwrap_or("").to_owned();
         }
-        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
-        let account = accounts.entry(account_id.to_owned()).or_default();
-        if account.caller_refs.contains_key(caller) {
+        let _commit = self.mutation_gate.lock().map_err(|_| Error::internal())?;
+        let accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let account = accounts.get(account_id);
+        if account.is_some_and(|account| account.caller_refs.contains_key(caller)) {
             return Err(Error::new(
                 "HostedZoneAlreadyExists",
                 409,
                 "CallerReference already exists",
             ));
         }
-        account.next_zone += 1;
-        let id = format!("Z{:013X}", account.next_zone);
+        let sequence = account
+            .map_or(0, |account| account.next_zone)
+            .checked_add(1)
+            .ok_or_else(Error::internal)?;
+        let id = format!("Z{sequence:013X}");
+        let change = new_change(account.map_or(0, |account| account.next_change))?;
         let zone = Zone {
             id: id.clone(),
             name: name.clone(),
@@ -664,15 +674,25 @@ impl Route53Service {
             records: default_records(&name),
             tags: BTreeMap::new(),
         };
-        let change = new_change(account);
-        account.caller_refs.insert(caller.to_owned(), id.clone());
-        account.zones.insert(id.clone(), zone.clone());
         let xml = format!(
             "<HostedZone>{}</HostedZone><ChangeInfo>{}</ChangeInfo>{}",
             zone_fields(&zone),
-            change_fields(&change),
+            change_fields(&change.id, &change.submitted_at, ChangeStatus::Pending),
             delegation_set(&zone)
         );
+        drop(accounts);
+        self.persist_zone_change(
+            account_id,
+            sequence,
+            &change,
+            persistence::HostedZoneWrite::Create(&zone),
+        )?;
+        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let account = accounts.entry(account_id.to_owned()).or_default();
+        account.next_zone = sequence;
+        self.publish_zone_change(account, change);
+        account.caller_refs.insert(caller.to_owned(), id.clone());
+        account.zones.insert(id.clone(), zone);
         Ok(Output::new(201, "CreateHostedZoneResponse", xml)
             .header("Location", format!("{ROOT}/hostedzone/{id}")))
     }
@@ -726,8 +746,9 @@ impl Route53Service {
     }
 
     fn delete_zone(&self, account_id: &str, id: &str) -> Result<Output, Error> {
-        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
-        let account = accounts.get_mut(account_id).ok_or_else(Error::no_zone)?;
+        let _commit = self.mutation_gate.lock().map_err(|_| Error::internal())?;
+        let accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let account = accounts.get(account_id).ok_or_else(Error::no_zone)?;
         let id = zone_id(id);
         let zone = account.zones.get(id).ok_or_else(Error::no_zone)?;
         if zone.records.len() > 2 {
@@ -738,18 +759,29 @@ impl Route53Service {
             ));
         }
         let caller = zone.caller_reference.clone();
+        let sequence = account.next_zone;
+        let change = new_change(account.next_change)?;
+        drop(accounts);
+        self.persist_zone_change(
+            account_id,
+            sequence,
+            &change,
+            persistence::HostedZoneWrite::Delete(id),
+        )?;
+        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let account = accounts.get_mut(account_id).ok_or_else(Error::no_zone)?;
         account.zones.remove(id);
         account.caller_refs.remove(&caller);
-        let change = new_change(account);
+        let response = change_fields(&change.id, &change.submitted_at, ChangeStatus::Pending);
+        self.publish_zone_change(account, change);
         Ok(Output::new(
             200,
             "DeleteHostedZoneResponse",
-            format!("<ChangeInfo>{}</ChangeInfo>", change_fields(&change)),
+            format!("<ChangeInfo>{response}</ChangeInfo>"),
         ))
     }
 
     fn change_records(&self, account_id: &str, id: &str, body: &[u8]) -> Result<Output, Error> {
-        let _commit = self.health_gate.lock().map_err(|_| Error::internal())?;
         let root = parse_xml(body, "ChangeResourceRecordSetsRequest")?;
         root.only(&["ChangeBatch"])?;
         let batch = root.required("ChangeBatch")?;
@@ -762,8 +794,9 @@ impl Route53Service {
             return Err(Error::change("Unsupported change element"));
         }
 
-        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
-        let account = accounts.get_mut(account_id).ok_or_else(Error::no_zone)?;
+        let _commit = self.mutation_gate.lock().map_err(|_| Error::internal())?;
+        let accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let account = accounts.get(account_id).ok_or_else(Error::no_zone)?;
         let id = zone_id(id);
         let zone = account.zones.get(id).ok_or_else(Error::no_zone)?;
         let mut candidate = zone.records.clone();
@@ -820,16 +853,32 @@ impl Route53Service {
         }
         validate_cname_conflicts(&candidate, &zone.name)?;
         validate_failover(&candidate, &account.health_checks)?;
+        let sequence = account.next_zone;
+        let change = new_change(account.next_change)?;
+        drop(accounts);
+        self.persist_zone_change(
+            account_id,
+            sequence,
+            &change,
+            persistence::HostedZoneWrite::Records {
+                zone_id: id,
+                seen: &seen,
+                candidate: &candidate,
+            },
+        )?;
+        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let account = accounts.get_mut(account_id).ok_or_else(Error::no_zone)?;
         account
             .zones
             .get_mut(id)
-            .expect("zone held under account lock")
+            .ok_or_else(Error::no_zone)?
             .records = candidate;
-        let change = new_change(account);
+        let response = change_fields(&change.id, &change.submitted_at, ChangeStatus::Pending);
+        self.publish_zone_change(account, change);
         Ok(Output::new(
             200,
             "ChangeResourceRecordSetsResponse",
-            format!("<ChangeInfo>{}</ChangeInfo>", change_fields(&change)),
+            format!("<ChangeInfo>{response}</ChangeInfo>"),
         ))
     }
 
@@ -894,17 +943,46 @@ impl Route53Service {
     }
 
     fn get_change(&self, account_id: &str, id: &str) -> Result<Output, Error> {
-        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
-        let account = accounts.get_mut(account_id).ok_or_else(Error::no_change)?;
         let id = id.strip_prefix("/change/").unwrap_or(id);
-        let change = account.changes.get_mut(id).ok_or_else(Error::no_change)?;
-        // The committed in-memory record view is already the published local DNS evidence.
-        change.status = "INSYNC";
+        let _commit = self.mutation_gate.lock().map_err(|_| Error::internal())?;
+        let submitted_at = if let Some(store) = &self.persistence {
+            persistence::zone_change(store, account_id, id)?
+        } else {
+            let accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+            accounts
+                .get(account_id)
+                .and_then(|account| account.changes.get(id))
+                .map(|change| change.submitted_at.clone())
+        }
+        .ok_or_else(Error::no_change)?;
         Ok(Output::new(
             200,
             "GetChangeResponse",
-            format!("<ChangeInfo>{}</ChangeInfo>", change_fields(change)),
+            format!(
+                "<ChangeInfo>{}</ChangeInfo>",
+                change_fields(id, &submitted_at, ChangeStatus::InSync)
+            ),
         ))
+    }
+
+    fn persist_zone_change(
+        &self,
+        account_id: &str,
+        zone_sequence: u64,
+        change: &Change,
+        write: persistence::HostedZoneWrite<'_>,
+    ) -> Result<(), Error> {
+        if let Some(store) = &self.persistence {
+            persistence::commit_hosted_zone(store, account_id, zone_sequence, change, write)?;
+        }
+        Ok(())
+    }
+
+    fn publish_zone_change(&self, account: &mut Account, change: Change) {
+        account.next_change = change.sequence;
+        if self.persistence.is_none() {
+            account.changes.insert(change.id.clone(), change);
+        }
     }
 }
 
@@ -938,14 +1016,24 @@ pub fn register(registry: &Arc<ServiceRegistry>) -> Arc<Route53Service> {
 
 pub fn register_with_state(
     registry: &Arc<ServiceRegistry>,
-    database: Arc<locallycloud_state::StateDb>,
+    database: Arc<StateDb>,
 ) -> Result<Arc<Route53Service>, String> {
-    let accounts = persistence::restore(&database)?;
+    let cipher = StateCipher::from_env().map_err(|error| error.to_string())?;
+    register_with_cipher(registry, database, cipher)
+}
+
+fn register_with_cipher(
+    registry: &Arc<ServiceRegistry>,
+    database: Arc<StateDb>,
+    cipher: StateCipher,
+) -> Result<Arc<Route53Service>, String> {
+    let store = Arc::new(persistence::Persistence::new(database, cipher));
+    let accounts = persistence::restore(&store)?;
     Ok(register_service(
         registry,
         Route53Service {
             accounts: Arc::new(Mutex::new(accounts)),
-            database: Some(database),
+            persistence: Some(store),
             ..Route53Service::default()
         },
     ))
@@ -980,19 +1068,17 @@ fn zone_id(id: &str) -> &str {
     id.strip_prefix("/hostedzone/").unwrap_or(id)
 }
 
-fn new_change(account: &mut Account) -> Change {
-    account.next_change += 1;
-    let id = format!("C{:013X}", account.next_change);
+fn new_change(previous: u64) -> Result<Change, Error> {
+    let sequence = previous.checked_add(1).ok_or_else(Error::internal)?;
+    let id = format!("C{sequence:013X}");
     let submitted_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
-    let change = Change {
-        id: id.clone(),
+    Ok(Change {
+        sequence,
+        id,
         submitted_at,
-        status: "PENDING",
-    };
-    account.changes.insert(id, change.clone());
-    change
+    })
 }
 
 fn default_records(name: &str) -> BTreeMap<RecordKey, Record> {
@@ -1387,10 +1473,16 @@ fn record_fields(record: &Record) -> String {
         escape(&record.key.name), record.key.record_type, record.ttl)
 }
 
-fn change_fields(change: &Change) -> String {
+fn change_fields(id: &str, submitted_at: &str, status: ChangeStatus) -> String {
+    let status = match status {
+        ChangeStatus::Pending => "PENDING",
+        ChangeStatus::InSync => "INSYNC",
+    };
     format!(
         "<Id>/change/{}</Id><Status>{}</Status><SubmittedAt>{}</SubmittedAt>",
-        change.id, change.status, change.submitted_at
+        escape(id),
+        status,
+        escape(submitted_at)
     )
 }
 
@@ -1522,6 +1614,150 @@ mod tests {
 
     fn create_xml() -> String {
         format!("<CreateHostedZoneRequest xmlns=\"{XMLNS}\"><Name>example.test</Name><CallerReference>ref-one</CallerReference></CreateHostedZoneRequest>")
+    }
+
+    fn register_test_state(
+        registry: &Arc<ServiceRegistry>,
+        database: Arc<StateDb>,
+    ) -> Arc<Route53Service> {
+        register_with_cipher(registry, database, StateCipher::with_key(&[5; 32])).unwrap()
+    }
+
+    // https://docs.aws.amazon.com/Route53/latest/APIReference/API_ChangeResourceRecordSets.html
+    #[tokio::test]
+    async fn hosted_zones_reopen_with_records_tags_and_change_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/state.sqlite3");
+        let open = || {
+            let database = Arc::new(locallycloud_state::StateDb::open(path.clone()).unwrap());
+            let registry = Arc::new(ServiceRegistry::new());
+            let service = register_test_state(&registry, database.clone());
+            (database, registry, service)
+        };
+        let (database, registry, service) = open();
+        let zone = "/2013-04-01/hostedzone/Z0000000000001";
+        let collection = "/2013-04-01/hostedzone";
+        let records = format!("{zone}/rrset/");
+        let tags = "/2013-04-01/tags/hostedzone/Z0000000000001";
+        let change = "/2013-04-01/change/C0000000000002";
+        let record_name = "www.example.test.";
+        let record_value = "192.0.2.20";
+        let wire = |method, path: &str, body: &str| {
+            request(method, path, "123456789012", "eu-west-1", body)
+        };
+        let (status, created) = call(&service, wire(Method::POST, collection, &create_xml())).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert!(created.contains("/hostedzone/Z0000000000001"));
+        let add_record = change_xml(&item("CREATE", record_name, "A", record_value));
+        let (status, changed) = call(&service, wire(Method::POST, &records, &add_record)).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert!(changed.contains("/change/C0000000000002"));
+        let tag = format!("<ChangeTagsForResourceRequest xmlns=\"{XMLNS}\"><AddTags><Tag><Key>test</Key><Value>preserved</Value></Tag></AddTags></ChangeTagsForResourceRequest>");
+        assert_eq!(
+            call(&service, wire(Method::POST, tags, &tag)).await.0,
+            StatusCode::OK
+        );
+        let connection = database.connection().unwrap();
+        let zone_payload: Vec<u8> = connection
+            .query_row(
+                "SELECT payload FROM route53_hosted_zones WHERE id = 'Z0000000000001'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!zone_payload
+            .windows(b"ref-one".len())
+            .any(|bytes| bytes == b"ref-one"));
+        let cipher = StateCipher::with_key(&[5; 32]);
+        assert!(cipher
+            .open(
+                &["route53", "123456789012", "zone", "Z0000000000002"],
+                &zone_payload
+            )
+            .is_err());
+        assert!(register_with_cipher(
+            &Arc::new(ServiceRegistry::new()),
+            database.clone(),
+            StateCipher::with_key(&[6; 32])
+        )
+        .is_err());
+        drop(connection);
+
+        database.connection().unwrap().execute_batch(
+            "CREATE TRIGGER reject_zone_change BEFORE INSERT ON route53_zone_changes BEGIN SELECT RAISE(ABORT,'injected'); END",
+        ).unwrap();
+        let rejected = change_xml(&item("UPSERT", record_name, "A", "192.0.2.99"));
+        assert_eq!(
+            call(&service, wire(Method::POST, &records, &rejected))
+                .await
+                .0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            service.resolve_records("123456789012", record_name, "A"),
+            [record_value]
+        );
+        database
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_zone_change")
+            .unwrap();
+        drop(service);
+        drop(registry);
+        drop(database);
+
+        let (database, registry, restored) = open();
+        let (status, listed) = call(&restored, wire(Method::GET, collection, "")).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert!(listed.contains("<CallerReference>ref-one</CallerReference>"));
+        let (status, listed) = call(&restored, wire(Method::GET, &records, "")).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        for value in [record_value, "<Type>NS</Type>", "<Type>SOA</Type>"] {
+            assert!(listed.contains(value), "{listed}");
+        }
+        assert_eq!(
+            restored.resolve_records("123456789012", record_name, "A"),
+            [record_value]
+        );
+        let (status, tagged) = call(&restored, wire(Method::GET, tags, "")).await;
+        assert_eq!(status, StatusCode::OK, "{tagged}");
+        assert!(tagged.contains("<Value>preserved</Value>"));
+        let (status, changed) = call(&restored, wire(Method::GET, change, "")).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert!(changed.contains("<Status>INSYNC</Status>"));
+        for path in [zone, change] {
+            let foreign = request(Method::GET, path, "222222222222", "eu-west-1", "");
+            assert_eq!(call(&restored, foreign).await.0, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            call(&restored, wire(Method::POST, collection, &create_xml()))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+
+        let remove_record = change_xml(&item("DELETE", record_name, "A", record_value));
+        let (status, changed) = call(&restored, wire(Method::POST, &records, &remove_record)).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert!(changed.contains("/change/C0000000000003"));
+        assert_eq!(
+            call(&restored, wire(Method::DELETE, zone, "")).await.0,
+            StatusCode::OK
+        );
+        drop(restored);
+        drop(registry);
+        drop(database);
+
+        let (_database, _registry, reopened) = open();
+        assert_eq!(
+            call(&reopened, wire(Method::GET, zone, "")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, recreated) =
+            call(&reopened, wire(Method::POST, collection, &create_xml())).await;
+        assert_eq!(status, StatusCode::CREATED, "{recreated}");
+        assert!(recreated.contains("/hostedzone/Z0000000000002"));
+        assert!(recreated.contains("/change/C0000000000005"));
     }
 
     #[tokio::test]
@@ -1713,7 +1949,7 @@ mod tests {
         let path = directory.path().join("state/state.sqlite3");
         let database = Arc::new(locallycloud_state::StateDb::open(path).unwrap());
         let registry = Arc::new(ServiceRegistry::new());
-        let service = register_with_state(&registry, database.clone()).unwrap();
+        let service = register_test_state(&registry, database.clone());
         service.set_routing_control_resolver(Arc::new(|_| Some(true)));
         let body = |caller: &str| {
             format!("<CreateHealthCheckRequest xmlns=\"{XMLNS}\"><CallerReference>{caller}</CallerReference><HealthCheckConfig><Type>RECOVERY_CONTROL</Type><RoutingControlArn>arn:aws:route53-recovery-control::123456789012:controlpanel/p/routingcontrol/c</RoutingControlArn></HealthCheckConfig></CreateHealthCheckRequest>")
@@ -1744,8 +1980,7 @@ mod tests {
         database.connection().unwrap().execute_batch("DROP TRIGGER reject_counter; CREATE TRIGGER reject_health_delete BEFORE DELETE ON route53_health_checks BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
         assert!(service.delete_health_check("123456789012", &first).is_err());
         assert!(service.get_health_check("123456789012", &first).is_ok());
-        let restored =
-            register_with_state(&Arc::new(ServiceRegistry::new()), database.clone()).unwrap();
+        let restored = register_test_state(&Arc::new(ServiceRegistry::new()), database.clone());
         assert!(restored.get_health_check("123456789012", &first).is_ok());
         assert!(restored.get_health_check("000000000000", &first).is_err());
         database
@@ -1756,8 +1991,7 @@ mod tests {
         restored
             .delete_health_check("123456789012", &first)
             .unwrap();
-        let again =
-            register_with_state(&Arc::new(ServiceRegistry::new()), database.clone()).unwrap();
+        let again = register_test_state(&Arc::new(ServiceRegistry::new()), database.clone());
         again.set_routing_control_resolver(Arc::new(|_| Some(true)));
         assert!(again.get_health_check("123456789012", &first).is_err());
         again

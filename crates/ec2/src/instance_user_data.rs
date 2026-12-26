@@ -6,6 +6,9 @@ pub(super) const PARAMETER: &str = "UserData";
 // https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/user-data.html
 const MAX_RAW_BYTES: usize = 16 * 1024;
 const MAX_ENCODED_BYTES: usize = MAX_RAW_BYTES.div_ceil(3) * 4;
+const ECS_CONFIG_PATH: &str = "/etc/ecs/ecs.config";
+const ECS_CLUSTER_ASSIGNMENT: &str = "ECS_CLUSTER=";
+const MAX_CLUSTER_NAME_BYTES: usize = 255;
 
 pub(super) fn decode(input: &Input) -> Result<Option<Vec<u8>>, Ec2Error> {
     let Some(encoded) = input.one(PARAMETER)?.filter(|value| !value.is_empty()) else {
@@ -32,6 +35,82 @@ pub(super) fn decode(input: &Input) -> Result<Option<Vec<u8>>, Ec2Error> {
     Ok(Some(data))
 }
 
+/// Read a literal ECS cluster from the supported EC2 bootstrap forms without executing UserData.
+/// https://docs.aws.amazon.com/AmazonECS/latest/developerguide/bootstrap_container_instance.html
+pub fn ecs_cluster_from_user_data(data: &[u8]) -> Option<&str> {
+    if data.len() > MAX_RAW_BYTES {
+        return None;
+    }
+    let mut lines = std::str::from_utf8(data).ok()?.lines();
+    let mut cluster = None;
+    while let Some(line) = lines.next() {
+        let line = line.trim_ascii();
+        if line.is_empty() || line.starts_with('#') || line == "mkdir -p /etc/ecs" {
+            continue;
+        }
+        let (command, destination) = line.split_once(">>")?;
+        if destination.trim_ascii() != ECS_CONFIG_PATH {
+            return None;
+        }
+        let mut words = command.split_ascii_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some("echo"), Some(assignment), None) => {
+                cluster = Some(cluster_name(quoted_word(assignment).unwrap_or(assignment))?);
+            }
+            (Some("cat"), Some(redirect), None) => {
+                let delimiter = quoted_word(redirect.strip_prefix("<<")?)?;
+                if delimiter.is_empty()
+                    || !delimiter
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    return None;
+                }
+                cluster = cluster_in_heredoc(&mut lines, delimiter)?.or(cluster);
+            }
+            _ => return None,
+        }
+    }
+    cluster
+}
+
+fn quoted_word(word: &str) -> Option<&str> {
+    let quote = word
+        .chars()
+        .next()
+        .filter(|&quote| matches!(quote, '\'' | '"'))?;
+    word.strip_prefix(quote)?.strip_suffix(quote)
+}
+
+fn cluster_in_heredoc<'a>(
+    lines: &mut std::str::Lines<'a>,
+    delimiter: &str,
+) -> Option<Option<&'a str>> {
+    let mut cluster = None;
+    for line in lines {
+        if line == delimiter {
+            return Some(cluster);
+        }
+        if line.starts_with(ECS_CLUSTER_ASSIGNMENT) {
+            cluster = Some(cluster_name(line)?);
+        }
+    }
+    None
+}
+
+fn cluster_name(assignment: &str) -> Option<&str> {
+    let name = assignment.strip_prefix(ECS_CLUSTER_ASSIGNMENT)?;
+    if name.is_empty()
+        || name.len() > MAX_CLUSTER_NAME_BYTES
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +130,91 @@ mod tests {
         format!(
             "Action=RunInstances&ImageId={LOCAL_IMAGE_HTTP_ID}&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}"
         )
+    }
+
+    #[test]
+    fn ecs_bootstrap_reads_only_literal_cluster_assignments_to_the_agent_config() {
+        for (script, cluster) in [
+            (
+                "#!/bin/bash\necho \"ECS_CLUSTER=workers-dev\" >> /etc/ecs/ecs.config\n",
+                Some("workers-dev"),
+            ),
+            (
+                "#!/bin/sh\nmkdir -p /etc/ecs\necho ECS_CLUSTER=workers_2 >>/etc/ecs/ecs.config\n",
+                Some("workers_2"),
+            ),
+            (
+                "cat <<'END' >> /etc/ecs/ecs.config\nECS_LOGLEVEL=debug\nECS_CLUSTER=workers\nEND\n",
+                Some("workers"),
+            ),
+            (
+                "echo 'ECS_CLUSTER=old' >> /etc/ecs/ecs.config\necho ECS_CLUSTER=new >> /etc/ecs/ecs.config",
+                Some("new"),
+            ),
+            ("# echo ECS_CLUSTER=workers >> /etc/ecs/ecs.config", None),
+            ("echo ECS_CLUSTER=workers >> /tmp/ecs.config", None),
+            ("echo ECS_CLUSTER=workers >> /etc/ecs/ecs.config.old", None),
+            ("echo ECS_CLUSTER=$CLUSTER >> /etc/ecs/ecs.config", None),
+            (
+                "if false; then\necho ECS_CLUSTER=workers >> /etc/ecs/ecs.config\nfi\n",
+                None,
+            ),
+            (
+                "cat <<'END' >> /tmp/setup\necho ECS_CLUSTER=workers >> /etc/ecs/ecs.config\nEND",
+                None,
+            ),
+            (
+                "cat <<'END' >> /etc/ecs/ecs.config\nECS_CLUSTER=workers",
+                None,
+            ),
+            ("echo NOT_ECS_CLUSTER=workers >> /etc/ecs/ecs.config", None),
+        ] {
+            assert_eq!(ecs_cluster_from_user_data(script.as_bytes()), cluster, "{script}");
+        }
+        assert_eq!(ecs_cluster_from_user_data(b"\xff"), None);
+        assert_eq!(ecs_cluster_from_user_data(&[b'#'; MAX_RAW_BYTES + 1]), None);
+    }
+
+    #[tokio::test]
+    async fn instance_started_hook_runs_only_on_a_new_running_boot() {
+        use std::sync::atomic::Ordering;
+
+        let db = TestDb::new();
+        let mut handler = db.handler(7).unwrap();
+        let runtime = mock_runtime(false).await;
+        handler.runtime = Some(runtime.clone());
+        let launch = format!("{}&ClientToken=bootstrap", launch_query(&handler).await);
+        let (status, body) = call(&handler, ACCOUNT, REGION, &launch).await;
+        assert_eq!(status, 200, "{body}");
+        let instance = id(&body, "instanceId");
+        assert_eq!(
+            runtime.committed_boots.lock().unwrap().as_slice(),
+            std::slice::from_ref(&instance)
+        );
+
+        assert_eq!(call(&handler, ACCOUNT, REGION, &launch).await.0, 200);
+        assert_eq!(
+            runtime.committed_boots.lock().unwrap().as_slice(),
+            std::slice::from_ref(&instance)
+        );
+
+        let stop = format!("Action=StopInstances&InstanceId.1={instance}");
+        assert_eq!(call(&handler, ACCOUNT, REGION, &stop).await.0, 200);
+        let start = format!("Action=StartInstances&InstanceId.1={instance}");
+        runtime.fail_start.store(true, Ordering::SeqCst);
+        assert_eq!(call(&handler, ACCOUNT, REGION, &start).await.0, 500);
+        assert_eq!(
+            runtime.committed_boots.lock().unwrap().as_slice(),
+            std::slice::from_ref(&instance)
+        );
+
+        runtime.fail_start.store(false, Ordering::SeqCst);
+        let (status, body) = call(&handler, ACCOUNT, REGION, &start).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            *runtime.committed_boots.lock().unwrap(),
+            [instance.clone(), instance]
+        );
     }
 
     #[tokio::test]

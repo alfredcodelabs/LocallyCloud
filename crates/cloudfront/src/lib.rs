@@ -2,7 +2,7 @@
 //! Unsupported configuration is rejected before publishing any distribution.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,15 +16,20 @@ use locallycloud_core::integration::identity::{trusted_role, CallerIdentity, Ide
 use locallycloud_core::integration::request_context::verified_request_context;
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
+use locallycloud_state::{StateCipher, StateDb};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod origin_access_control;
+mod persistence;
 mod tags;
 use origin_access_control::OriginAccessControl;
+pub use persistence::CloudFrontPersistenceError;
+use persistence::Persistence;
 use tags::Tags;
 
 const API: &str = "/2020-05-31";
@@ -36,6 +41,10 @@ const MAX_OBJECT_BYTES: usize = 1024 * 1024;
 const MAX_VIEWER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XML_NODES: usize = 256;
 const MAX_XML_DEPTH: usize = 32;
+// Canonical XML can expand each input byte to an entity, add the namespace,
+// and synthesize the OriginGroups and Quantity elements.
+const MAX_STORED_CONFIG_BYTES: usize = MAX_BODY * "&quot;".len() + NS.len() + 128;
+const MAX_STORED_CONFIG_NODES: usize = MAX_XML_NODES + 2;
 const MAX_CACHE_TTL_SECONDS: u64 = 60;
 const VIEWER_DOMAIN_SUFFIX: &str = ".cloudfront.localhost";
 const DEFAULT_ERROR_CACHE_TTL_SECONDS: u64 = 10;
@@ -173,6 +182,7 @@ struct Distribution {
     invalidations: Vec<Invalidation>,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
 struct Invalidation {
     id: String,
     caller_reference: String,
@@ -195,29 +205,36 @@ struct State {
     origin_access_controls: HashMap<String, BTreeMap<String, OriginAccessControl>>,
 }
 
+#[derive(Clone)]
 pub struct CloudFrontHandler {
     registry: Weak<ServiceRegistry>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    persistence: Option<Arc<Persistence>>,
 }
 
 impl CloudFrontHandler {
     pub fn new(registry: &Arc<ServiceRegistry>) -> Arc<Self> {
         Arc::new(Self {
             registry: Arc::downgrade(registry),
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
+            persistence: None,
         })
     }
 
     async fn process(&self, request: &ServiceRequest) -> Response {
         let path = request.uri.path();
         if path.starts_with(API) {
-            self.control(request).await
+            let handler = self.clone();
+            let request = request.clone();
+            tokio::task::spawn_blocking(move || handler.control(&request))
+                .await
+                .unwrap_or_else(|_| error("InternalError", 500))
         } else {
             self.viewer(request).await
         }
     }
 
-    async fn control(&self, request: &ServiceRequest) -> Response {
+    fn control(&self, request: &ServiceRequest) -> Response {
         if request.body.len() > MAX_BODY {
             return error("InvalidArgument", 400);
         }
@@ -260,6 +277,25 @@ impl CloudFrontHandler {
             }
             _ => error("NoSuchDistribution", 404),
         }
+    }
+
+    fn commit(
+        &self,
+        request: &ServiceRequest,
+        operation: &'static str,
+        write: impl FnOnce(&Persistence) -> Result<(), CloudFrontPersistenceError>,
+    ) -> bool {
+        let Some(persistence) = self.persistence.as_deref() else {
+            return true;
+        };
+        if write(persistence).is_err() {
+            tracing::error!(
+                service = "cloudfront", operation, request_id = %request.request_id,
+                cause_code = "state_write_failed", "CloudFront state write failed"
+            );
+            return false;
+        }
+        true
     }
 
     fn authorize_control_plane(
@@ -357,10 +393,7 @@ impl CloudFrontHandler {
             }
             Some(_) => return error("InvalidArgument", 400),
         };
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => return error("InternalError", 500),
-        };
+        let mut state = self.state.blocking_lock();
         if !state.accepts_origin_access_control(&request.account_id, &config) {
             return error("InvalidOriginAccessControl", 400);
         }
@@ -385,6 +418,16 @@ impl CloudFrontHandler {
             cache_bytes: 0,
             invalidations: Vec::new(),
         };
+        if !self.commit(request, "CreateDistribution", |store| {
+            store.save_distribution(
+                &distribution,
+                &distribution.config,
+                distribution.etag,
+                &distribution.updated_at,
+            )
+        }) {
+            return error("InternalError", 500);
+        }
         let xml = distribution_xml(&distribution);
         let domain = domain(&id);
         state.caller_refs.insert(
@@ -405,10 +448,7 @@ impl CloudFrontHandler {
     }
 
     fn get(&self, request: &ServiceRequest, id: &str, config_only: bool) -> Response {
-        let state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => return error("InternalError", 500),
-        };
+        let state = self.state.blocking_lock();
         let Some(dist) = state
             .distributions
             .get(id)
@@ -425,10 +465,7 @@ impl CloudFrontHandler {
     }
 
     fn list(&self, request: &ServiceRequest) -> Response {
-        let state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => return error("InternalError", 500),
-        };
+        let state = self.state.blocking_lock();
         let list: Vec<&Distribution> = state
             .distributions
             .values()
@@ -461,10 +498,7 @@ impl CloudFrontHandler {
         else {
             return error("PreconditionFailed", 412);
         };
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => return error("InternalError", 500),
-        };
+        let mut state = self.state.blocking_lock();
         if !state.accepts_origin_access_control(&request.account_id, &config) {
             return error("InvalidOriginAccessControl", 400);
         }
@@ -481,9 +515,18 @@ impl CloudFrontHandler {
         if config.caller_reference != dist.config.caller_reference {
             return error("IllegalUpdate", 400);
         }
+        let Some(etag) = dist.etag.checked_add(1) else {
+            return error("InternalError", 500);
+        };
+        let updated_at = timestamp();
+        if !self.commit(request, "UpdateDistribution", |store| {
+            store.save_distribution(dist, &config, etag, &updated_at)
+        }) {
+            return error("InternalError", 500);
+        }
         dist.config = config;
-        dist.etag += 1;
-        dist.updated_at = timestamp();
+        dist.etag = etag;
+        dist.updated_at = updated_at;
         dist.cache_generation += 1;
         dist.cache.clear();
         dist.cache_bytes = 0;
@@ -511,10 +554,7 @@ impl CloudFrontHandler {
         else {
             return error("PreconditionFailed", 412);
         };
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => return error("InternalError", 500),
-        };
+        let mut state = self.state.blocking_lock();
         let Some(dist) = state
             .distributions
             .get(id)
@@ -527,6 +567,11 @@ impl CloudFrontHandler {
         }
         if dist.config.enabled {
             return error("DistributionNotDisabled", 409);
+        }
+        if !self.commit(request, "DeleteDistribution", |store| {
+            store.delete_distribution(&request.account_id, id)
+        }) {
+            return error("InternalError", 500);
         }
         let caller = dist.config.caller_reference.clone();
         state.distributions.remove(id);
@@ -544,10 +589,7 @@ impl CloudFrontHandler {
             Ok(parsed) => parsed,
             Err(code) => return error(code, 400),
         };
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => return error("InternalError", 500),
-        };
+        let mut state = self.state.blocking_lock();
         let Some(dist) = state
             .distributions
             .get_mut(id)
@@ -574,17 +616,6 @@ impl CloudFrontHandler {
                 None,
             );
         }
-        dist.cache_generation += 1;
-        for path in &paths {
-            if path == "/*" {
-                dist.cache.clear();
-                dist.cache_bytes = 0;
-                break;
-            }
-            if let Some(entry) = dist.cache.remove(path) {
-                dist.cache_bytes -= entry.body.len();
-            }
-        }
         let invalidation = Invalidation {
             id: format!(
                 "I{}",
@@ -594,6 +625,22 @@ impl CloudFrontHandler {
             paths,
             created_at: timestamp(),
         };
+        if !self.commit(request, "CreateInvalidation", |store| {
+            store.save_invalidation(&request.account_id, id, &invalidation)
+        }) {
+            return error("InternalError", 500);
+        }
+        dist.cache_generation += 1;
+        for path in &invalidation.paths {
+            if path == "/*" {
+                dist.cache.clear();
+                dist.cache_bytes = 0;
+                break;
+            }
+            if let Some(entry) = dist.cache.remove(path) {
+                dist.cache_bytes -= entry.body.len();
+            }
+        }
         let xml = invalidation_xml(&invalidation);
         let location = format!("{API}/distribution/{id}/invalidation/{}", invalidation.id);
         dist.invalidations.insert(0, invalidation);
@@ -601,10 +648,7 @@ impl CloudFrontHandler {
     }
 
     fn get_invalidation(&self, request: &ServiceRequest, id: &str, inv_id: &str) -> Response {
-        let state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => return error("InternalError", 500),
-        };
+        let state = self.state.blocking_lock();
         let Some(dist) = state
             .distributions
             .get(id)
@@ -634,10 +678,7 @@ impl CloudFrontHandler {
                 }
             }
         }
-        let state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => return error("InternalError", 500),
-        };
+        let state = self.state.blocking_lock();
         let Some(dist) = state
             .distributions
             .get(id)
@@ -706,10 +747,7 @@ impl CloudFrontHandler {
             cache_policy,
             custom_errors,
         ) = {
-            let mut state = match self.state.lock() {
-                Ok(state) => state,
-                Err(_) => return viewer_error(503),
-            };
+            let mut state = self.state.lock().await;
             let Some(dist) = state
                 .distributions
                 .get_mut(id)
@@ -859,34 +897,33 @@ impl CloudFrontHandler {
             && body.len() <= MAX_OBJECT_BYTES
             && origin_headers.get("set-cookie").is_none()
         {
-            if let Ok(mut state) = self.state.lock() {
-                if let Some(dist) = state.distributions.get_mut(id).filter(|d| {
-                    d.etag == revision && d.cache_generation == cache_generation && d.config.enabled
-                }) {
-                    while dist.cache.len() >= MAX_CACHE_ENTRIES
-                        || dist.cache_bytes + body.len() > MAX_CACHE_BYTES
-                    {
-                        let Some(first) = dist.cache.keys().next().cloned() else {
-                            break;
-                        };
-                        if let Some(removed) = dist.cache.remove(&first) {
-                            dist.cache_bytes -= removed.body.len();
-                        }
+            let mut state = self.state.lock().await;
+            if let Some(dist) = state.distributions.get_mut(id).filter(|d| {
+                d.etag == revision && d.cache_generation == cache_generation && d.config.enabled
+            }) {
+                while dist.cache.len() >= MAX_CACHE_ENTRIES
+                    || dist.cache_bytes + body.len() > MAX_CACHE_BYTES
+                {
+                    let Some(first) = dist.cache.keys().next().cloned() else {
+                        break;
+                    };
+                    if let Some(removed) = dist.cache.remove(&first) {
+                        dist.cache_bytes -= removed.body.len();
                     }
-                    if let Some(old) = dist.cache.remove(&key) {
-                        dist.cache_bytes -= old.body.len();
-                    }
-                    dist.cache_bytes += body.len();
-                    dist.cache.insert(
-                        key.clone(),
-                        Cached {
-                            status,
-                            body: body.clone(),
-                            headers: origin_headers.clone(),
-                            expires: Instant::now() + ttl,
-                        },
-                    );
                 }
+                if let Some(old) = dist.cache.remove(&key) {
+                    dist.cache_bytes -= old.body.len();
+                }
+                dist.cache_bytes += body.len();
+                dist.cache.insert(
+                    key.clone(),
+                    Cached {
+                        status,
+                        body: body.clone(),
+                        headers: origin_headers.clone(),
+                        expires: Instant::now() + ttl,
+                    },
+                );
             }
         }
         result
@@ -902,13 +939,9 @@ impl CloudFrontHandler {
 #[async_trait]
 impl NativeHandler for CloudFrontHandler {
     async fn has_global_resources(&self, account: &str) -> Result<bool, &'static str> {
-        Ok(self
-            .state
-            .lock()
-            .map_err(|_| "CloudFront inventory unavailable")?
-            .distributions
-            .values()
-            .any(|d| d.account == account))
+        let state = self.state.lock().await;
+        Ok(state.origin_access_controls.contains_key(account)
+            || state.distributions.values().any(|d| d.account == account))
     }
 
     async fn handle(&self, request: ServiceRequest) -> Response {
@@ -917,7 +950,30 @@ impl NativeHandler for CloudFrontHandler {
 }
 
 pub fn register(registry: &Arc<ServiceRegistry>) -> Arc<CloudFrontHandler> {
-    let handler = CloudFrontHandler::new(registry);
+    register_handler(registry, CloudFrontHandler::new(registry))
+}
+
+pub fn register_with_state(
+    registry: &Arc<ServiceRegistry>,
+    database: Arc<StateDb>,
+    cipher: StateCipher,
+) -> Result<Arc<CloudFrontHandler>, CloudFrontPersistenceError> {
+    let persistence = Persistence::new(database, cipher)?;
+    let state = persistence.restore()?;
+    Ok(register_handler(
+        registry,
+        Arc::new(CloudFrontHandler {
+            registry: Arc::downgrade(registry),
+            state: Arc::new(Mutex::new(state)),
+            persistence: Some(Arc::new(persistence)),
+        }),
+    ))
+}
+
+fn register_handler(
+    registry: &Arc<ServiceRegistry>,
+    handler: Arc<CloudFrontHandler>,
+) -> Arc<CloudFrontHandler> {
     registry.register_native(
         ServiceName::new("cloudfront"),
         ServiceMetadata::new(AwsProtocol::RestXml, None),
@@ -1108,7 +1164,16 @@ fn parse_xml(body: &[u8]) -> Result<Node, &'static str> {
     parse_xml_with_text(body, true)
 }
 fn parse_xml_with_text(body: &[u8], trim_text: bool) -> Result<Node, &'static str> {
-    if body.is_empty() || body.len() > MAX_BODY {
+    parse_xml_document(body, trim_text, MAX_BODY, MAX_XML_NODES)
+}
+
+fn parse_xml_document(
+    body: &[u8],
+    trim_text: bool,
+    max_bytes: usize,
+    max_nodes: usize,
+) -> Result<Node, &'static str> {
+    if body.is_empty() || body.len() > max_bytes {
         return Err("InvalidArgument");
     }
     let mut reader = Reader::from_reader(body);
@@ -1117,12 +1182,15 @@ fn parse_xml_with_text(body: &[u8], trim_text: bool) -> Result<Node, &'static st
     let mut result = None;
     let mut count = 0;
     loop {
-        match reader.read_event().map_err(|_| "InvalidArgument")? {
+        let event = reader.read_event().map_err(|_| "InvalidArgument")?;
+        if matches!(event, Event::Start(_) | Event::Empty(_)) {
+            count += 1;
+            if count > max_nodes || stack.len() >= MAX_XML_DEPTH {
+                return Err("InvalidArgument");
+            }
+        }
+        match event {
             Event::Start(event) => {
-                count += 1;
-                if count > MAX_XML_NODES || stack.len() >= MAX_XML_DEPTH {
-                    return Err("InvalidArgument");
-                }
                 let name = event.local_name().as_ref().to_owned();
                 stack.push(Node {
                     name,
@@ -1130,10 +1198,6 @@ fn parse_xml_with_text(body: &[u8], trim_text: bool) -> Result<Node, &'static st
                 });
             }
             Event::Empty(event) => {
-                count += 1;
-                if count > MAX_XML_NODES {
-                    return Err("InvalidArgument");
-                }
                 let name = event.local_name().as_ref().to_owned();
                 let node = Node {
                     name,
@@ -1219,6 +1283,16 @@ fn only_children(node: &Node, names: &[&str]) -> Result<(), &'static str> {
 }
 fn parse_config(body: &[u8]) -> Result<Config, &'static str> {
     let root = parse_xml(body)?;
+    parse_distribution_config(root)
+}
+
+fn restore_config(body: &[u8]) -> Result<Config, &'static str> {
+    let root = parse_xml_document(
+        body,
+        false,
+        MAX_STORED_CONFIG_BYTES,
+        MAX_STORED_CONFIG_NODES,
+    )?;
     parse_distribution_config(root)
 }
 
@@ -1676,6 +1750,26 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
+    #[test]
+    fn canonical_distribution_round_trips_at_the_xml_depth_limit() {
+        let config = |wrappers, leaf| {
+            let comment = format!(
+                "{}{leaf}{}",
+                "<Node>".repeat(wrappers),
+                "</Node>".repeat(wrappers)
+            );
+            format!("<DistributionConfig><CallerReference>depth</CallerReference><Comment>{comment}</Comment><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>s3</Id><DomainName>bucket.s3.us-east-1.amazonaws.com</DomainName><S3OriginConfig/></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>s3</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy></DefaultCacheBehavior></DistributionConfig>")
+        };
+        // DistributionConfig, Comment and the leaf account for the other three levels.
+        let wrappers = MAX_XML_DEPTH - 3;
+        for leaf in ["<Node/>", "<Node></Node>"] {
+            let accepted = parse_config(config(wrappers, leaf).as_bytes()).unwrap();
+            let restored = restore_config(accepted.xml.as_bytes()).unwrap();
+            assert_eq!(restored.xml, accepted.xml);
+            assert!(parse_config(config(wrappers + 1, leaf).as_bytes()).is_err());
+        }
+    }
+
     struct PausedS3 {
         calls: AtomicUsize,
         entered: Notify,
@@ -1760,19 +1854,20 @@ mod tests {
         assert!(parse_config(compressed.as_bytes()).is_err());
         assert_eq!(
             cloudfront
-                .create(&request(
+                .process(&request(
                     Method::POST,
                     &format!("{API}/distribution"),
                     config,
                     None
                 ))
+                .await
                 .status(),
             201
         );
         let id = cloudfront
             .state
             .lock()
-            .unwrap()
+            .await
             .distributions
             .keys()
             .next()
@@ -1809,13 +1904,13 @@ mod tests {
             to_bytes(page.into_body(), 4096).await.unwrap(),
             "custom page"
         );
-        assert!(cloudfront.state.lock().unwrap().distributions[&id]
+        assert!(cloudfront.state.lock().await.distributions[&id]
             .cache
             .is_empty());
         cloudfront
             .state
             .lock()
-            .unwrap()
+            .await
             .distributions
             .get_mut(&id)
             .unwrap()
@@ -1913,7 +2008,7 @@ mod tests {
         let registry = ServiceRegistry::with_known_services();
         let cloudfront = CloudFrontHandler::new(&registry);
         let id = "EBOUNDARY";
-        cloudfront.state.lock().unwrap().distributions.insert(
+        cloudfront.state.lock().await.distributions.insert(
             id.to_owned(),
             Distribution {
                 id: id.to_owned(),
@@ -1941,46 +2036,42 @@ mod tests {
         );
         for n in 0..1001 {
             let body = format!("<InvalidationBatch><CallerReference>boundary-{n}</CallerReference><Paths><Quantity>1</Quantity><Items><Path>/*</Path></Items></Paths></InvalidationBatch>");
-            let response = cloudfront.invalidate(
-                &request(
+            let response = cloudfront
+                .process(&request(
                     Method::POST,
                     &format!("{API}/distribution/{id}/invalidation"),
                     body,
                     None,
-                ),
-                id,
-            );
+                ))
+                .await;
             assert_eq!(response.status(), 201, "invalidation {n} failed");
         }
-        let list = cloudfront.list_invalidations(
-            &request(
+        let list = cloudfront
+            .process(&request(
                 Method::GET,
                 &format!("{API}/distribution/{id}/invalidation?MaxItems=1001"),
                 Bytes::new(),
                 None,
-            ),
-            id,
-        );
+            ))
+            .await;
         assert_eq!(list.status(), 200);
         let xml = to_bytes(list.into_body(), 1024 * 1024).await.unwrap();
         let xml = std::str::from_utf8(&xml).unwrap();
         assert!(xml.contains("<Quantity>1001</Quantity>"));
-        let first_id = cloudfront.state.lock().unwrap().distributions[id]
+        let first_id = cloudfront.state.lock().await.distributions[id]
             .invalidations
             .last()
             .unwrap()
             .id
             .clone();
-        let first = cloudfront.get_invalidation(
-            &request(
+        let first = cloudfront
+            .process(&request(
                 Method::GET,
                 &format!("{API}/distribution/{id}/invalidation/{first_id}"),
                 Bytes::new(),
                 None,
-            ),
-            id,
-            &first_id,
-        );
+            ))
+            .await;
         assert_eq!(first.status(), 200);
         let first_xml = to_bytes(first.into_body(), 4096).await.unwrap();
         assert!(std::str::from_utf8(&first_xml)
@@ -2014,17 +2105,19 @@ mod tests {
         registry.set_internal_dispatcher(dispatcher);
         let cloudfront = CloudFrontHandler::new(&registry);
         let config = format!("<DistributionConfig xmlns=\"{NS}\"><CallerReference>race</CallerReference><Aliases><Quantity>0</Quantity></Aliases><DefaultRootObject>key</DefaultRootObject><Origins><Quantity>1</Quantity><Items><Origin><Id>s3</Id><DomainName>bucket.s3.us-east-1.amazonaws.com</DomainName><S3OriginConfig><OriginAccessIdentity></OriginAccessIdentity></S3OriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>s3</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy><TrustedSigners><Quantity>0</Quantity></TrustedSigners><ForwardedValues><QueryString>false</QueryString><Cookies><Forward>none</Forward></Cookies></ForwardedValues><DefaultTTL>60</DefaultTTL></DefaultCacheBehavior><Comment></Comment><Enabled>true</Enabled></DistributionConfig>");
-        let created = cloudfront.create(&request(
-            Method::POST,
-            &format!("{API}/distribution"),
-            config,
-            None,
-        ));
+        let created = cloudfront
+            .process(&request(
+                Method::POST,
+                &format!("{API}/distribution"),
+                config,
+                None,
+            ))
+            .await;
         assert_eq!(created.status(), 201);
         let id = cloudfront
             .state
             .lock()
-            .unwrap()
+            .await
             .distributions
             .keys()
             .next()
@@ -2044,15 +2137,14 @@ mod tests {
             .await
             .unwrap();
         let invalidation = format!("<InvalidationBatch xmlns=\"{NS}\"><CallerReference>race-invalidation</CallerReference><Paths><Quantity>1</Quantity><Items><Path>/*</Path></Items></Paths></InvalidationBatch>");
-        let invalidated = cloudfront.invalidate(
-            &request(
+        let invalidated = cloudfront
+            .process(&request(
                 Method::POST,
                 &format!("{API}/distribution/{id}/invalidation"),
                 invalidation,
                 None,
-            ),
-            &id,
-        );
+            ))
+            .await;
         assert_eq!(invalidated.status(), 201);
         s3.release.notify_one();
         let stale = first.await.unwrap();

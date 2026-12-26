@@ -14,12 +14,14 @@ use axum::Router;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hmac::{Hmac, Mac};
 use http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::rt::TokioIo;
 use locallycloud_compute::runtime::RuntimeError;
 use locallycloud_compute::youki::{IsolatedGuestSetup, YoukiRuntime};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::integration::authorization::{
     verified_external_caller, AuthorizationError, AuthorizationEvaluator, Ec2InstanceProfile,
-    ServiceRoleAuthorizationRequest, ServiceRoleCredentials,
+    ServiceRoleAuthorizationRequest, ServiceRoleCredentials, SigningCredentials,
 };
 use locallycloud_core::integration::{ecs::REGISTER_CONTAINER_INSTANCE_TARGET, RequestIdentity};
 use locallycloud_core::registry::{AwsProtocol, ServiceName, ServiceRegistry};
@@ -29,6 +31,7 @@ use locallycloud_core::router::{
 use locallycloud_core::tls::{normalize_http2_authority, DomainListener, GuestCallbackTls};
 use locallycloud_core::{
     handler::ServiceRequest, integration::ecs::ContainerInstanceVerificationError,
+    integration::sigv4,
 };
 use locallycloud_ec2::{
     InstanceLaunchIdentity, InstanceMetadataOptions, InstanceSpec, MetadataHttpEndpoint,
@@ -38,6 +41,10 @@ use sha2::Sha256;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_rustls::rustls::{
+    self,
+    pki_types::{pem::PemObject, CertificateDer, ServerName},
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -48,6 +55,7 @@ const METADATA_PORT: u16 = 80;
 const ECS_REGISTRATION_PORT: u16 = 443;
 const ECS_REGISTRATION_METADATA_PATH: &str = "/latest/locallycloud/ecs/registration";
 const MAX_REGISTRATION_BODY: usize = 256 * 1024;
+const MAX_REGISTRATION_ERROR: usize = 4096;
 const REGISTRATION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const TOKEN_TTL_HEADER: &str = "x-aws-ec2-metadata-token-ttl-seconds";
 const TOKEN_HEADER: &str = "x-aws-ec2-metadata-token";
@@ -60,10 +68,16 @@ const EC2_PRINCIPAL: &str = "ec2.amazonaws.com";
 const DOCUMENT_MAC_BYTES: usize = 32;
 type DocumentMac = Hmac<Sha256>;
 
+#[derive(Clone)]
 struct CachedCredentials {
     credentials: ServiceRoleCredentials,
     issued_at: String,
     expires: OffsetDateTime,
+}
+
+enum ProfileCredentialError {
+    Metadata(StatusCode),
+    Role(AuthorizationError),
 }
 
 struct ProfileMetadata {
@@ -131,6 +145,50 @@ impl ProfileMetadata {
             action: "sts:AssumeRole".into(),
             resource: self.binding.role_arn.clone(),
         })
+    }
+
+    async fn live_credentials(
+        self: &Arc<Self>,
+    ) -> Result<CachedCredentials, ProfileCredentialError> {
+        use ProfileCredentialError::{Metadata, Role};
+        let mut cached = self.credentials.lock().await;
+        let evaluator = self.evaluator().map_err(Metadata)?;
+        self.verify_binding(evaluator.as_ref()).map_err(Metadata)?;
+        self.verify_trust(evaluator.as_ref()).map_err(Role)?;
+        let now = OffsetDateTime::now_utc();
+        if cached
+            .as_ref()
+            .is_none_or(|entry| entry.expires - now <= CREDENTIAL_REFRESH_WINDOW)
+        {
+            let profile = self.clone();
+            let credentials = tokio::task::spawn_blocking(move || {
+                evaluator.issue_ec2_instance_profile_credentials(
+                    &profile.account,
+                    &profile.region,
+                    &profile.instance_id,
+                    &profile.boot_id,
+                    &profile.binding,
+                )
+            })
+            .await
+            .map_err(|_| Metadata(StatusCode::SERVICE_UNAVAILABLE))?
+            .map_err(Role)?;
+            let expires = OffsetDateTime::parse(&credentials.expiration, &Rfc3339)
+                .map_err(|_| Metadata(StatusCode::SERVICE_UNAVAILABLE))?;
+            if expires <= now {
+                return Err(Metadata(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            *cached = Some(CachedCredentials {
+                credentials,
+                issued_at: now
+                    .format(&Rfc3339)
+                    .map_err(|_| Metadata(StatusCode::SERVICE_UNAVAILABLE))?,
+                expires,
+            });
+        }
+        cached
+            .clone()
+            .ok_or(Metadata(StatusCode::SERVICE_UNAVAILABLE))
     }
 }
 
@@ -544,47 +602,11 @@ async fn role_credentials(
     if role != profile.binding.role_name {
         return Err(StatusCode::NOT_FOUND);
     }
-    let mut cached = profile.credentials.lock().await;
-    let evaluator = profile.evaluator()?;
-    profile.verify_binding(evaluator.as_ref())?;
-    if let Err(error) = profile.verify_trust(evaluator.as_ref()) {
-        return role_error(error);
-    }
-    let now = OffsetDateTime::now_utc();
-    if cached
-        .as_ref()
-        .is_none_or(|entry| entry.expires - now <= CREDENTIAL_REFRESH_WINDOW)
-    {
-        let worker_profile = profile.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            evaluator.issue_ec2_instance_profile_credentials(
-                &worker_profile.account,
-                &worker_profile.region,
-                &worker_profile.instance_id,
-                &worker_profile.boot_id,
-                &worker_profile.binding,
-            )
-        })
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let credentials = match result {
-            Ok(credentials) => credentials,
-            Err(error) => return role_error(error),
-        };
-        let expires = OffsetDateTime::parse(&credentials.expiration, &Rfc3339)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if expires <= now {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        *cached = Some(CachedCredentials {
-            credentials,
-            issued_at: now
-                .format(&Rfc3339)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-            expires,
-        });
-    }
-    let entry = cached.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let entry = match profile.live_credentials().await {
+        Ok(entry) => entry,
+        Err(ProfileCredentialError::Metadata(status)) => return Err(status),
+        Err(ProfileCredentialError::Role(error)) => return role_error(error),
+    };
     Ok(private_metadata_response(
         serde_json::json!({
             "Code": "Success",
@@ -615,6 +637,31 @@ fn role_error(error: AuthorizationError) -> Result<Response, StatusCode> {
 pub(super) struct MetadataSetup {
     metadata: Arc<Metadata>,
     server: Mutex<Option<MetadataServer>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum EcsBootstrapError {
+    MetadataUnavailable,
+    AccessDenied,
+    ClusterNotFound,
+    TransportUnavailable,
+    RegistrationRejected,
+}
+
+impl EcsBootstrapError {
+    pub(super) fn retryable(self) -> bool {
+        matches!(self, Self::ClusterNotFound | Self::TransportUnavailable)
+    }
+
+    pub(super) fn cause_code(self) -> &'static str {
+        match self {
+            Self::MetadataUnavailable => "ecs_bootstrap_metadata_unavailable",
+            Self::AccessDenied => "ecs_bootstrap_access_denied",
+            Self::ClusterNotFound => "ecs_bootstrap_cluster_not_found",
+            Self::TransportUnavailable => "ecs_bootstrap_transport_unavailable",
+            Self::RegistrationRejected => "ecs_bootstrap_registration_rejected",
+        }
+    }
 }
 
 impl MetadataSetup {
@@ -674,6 +721,135 @@ impl MetadataSetup {
             .await
             .map(Arc::new)
             .map_err(|_| "EC2 registration TLS is unavailable".to_owned())
+    }
+
+    pub(super) async fn register_ecs_boot(
+        &self,
+        runtime: &YoukiRuntime,
+        cluster: &str,
+        timeout: Duration,
+    ) -> Result<(), EcsBootstrapError> {
+        use EcsBootstrapError::*;
+        if !self.metadata.access().enabled() {
+            return Err(MetadataUnavailable);
+        }
+        let profile = self.metadata.profile.as_ref().ok_or(MetadataUnavailable)?;
+        let identity = profile
+            .registration_tls
+            .as_ref()
+            .ok_or(MetadataUnavailable)?;
+        let document = &self.metadata.document;
+        let signature = STANDARD.encode(profile.document_mac(document).finalize().into_bytes());
+        let payload = serde_json::json!({
+            "cluster": cluster,
+            "instanceIdentityDocument": document,
+            "instanceIdentityDocumentSignature": signature,
+        });
+        let body = Bytes::from(payload.to_string());
+        let uri = Uri::from_static("/");
+        let mut request = http::Request::builder()
+            .method(Method::POST)
+            .uri(uri.clone())
+            .header(header::HOST, METADATA_IP.to_string())
+            .header(header::CONTENT_TYPE, "application/x-amz-json-1.1")
+            .header("x-amz-target", REGISTER_CONTAINER_INSTANCE_TARGET)
+            .body(Full::new(body.clone()))
+            .map_err(|_| RegistrationRejected)?;
+
+        tokio::time::timeout(timeout, async {
+            let credentials = profile
+                .live_credentials()
+                .await
+                .map_err(|error| match error {
+                    ProfileCredentialError::Role(AuthorizationError::Denied)
+                    | ProfileCredentialError::Metadata(StatusCode::NOT_FOUND) => AccessDenied,
+                    ProfileCredentialError::Role(
+                        AuthorizationError::Unavailable | AuthorizationError::Internal,
+                    )
+                    | ProfileCredentialError::Metadata(StatusCode::SERVICE_UNAVAILABLE) => {
+                        TransportUnavailable
+                    }
+                    _ => RegistrationRejected,
+                })?
+                .credentials;
+            sigv4::sign(
+                &Method::POST,
+                &uri,
+                request.headers_mut(),
+                &body,
+                &profile.region,
+                "ecs",
+                &credentials.access_key_id,
+                &SigningCredentials {
+                    secret_access_key: credentials.secret_access_key,
+                    session_token: Some(credentials.session_token),
+                },
+            )
+            .ok_or(RegistrationRejected)?;
+            request
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            let certificate = CertificateDer::from_pem_slice(identity.ca_pem().as_bytes())
+                .map_err(|_| TransportUnavailable)?;
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(certificate).map_err(|_| TransportUnavailable)?;
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| TransportUnavailable)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let socket = runtime
+                .connect_isolated_link_local_tcp(
+                    &profile.instance_id,
+                    METADATA_IP,
+                    ECS_REGISTRATION_PORT,
+                    timeout,
+                )
+                .await
+                .map_err(|_| TransportUnavailable)?;
+            let name = ServerName::IpAddress(std::net::IpAddr::V4(METADATA_IP).into());
+            let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(name, socket)
+                .await
+                .map_err(|_| TransportUnavailable)?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|_| TransportUnavailable)?;
+            let exchange = async move {
+                let response = sender
+                    .send_request(request)
+                    .await
+                    .map_err(|_| TransportUnavailable)?;
+                match response.status() {
+                    status if status.is_success() => Ok(()),
+                    StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => Err(AccessDenied),
+                    status if status.is_server_error() => Err(TransportUnavailable),
+                    _ => {
+                        let body = Limited::new(response.into_body(), MAX_REGISTRATION_ERROR)
+                            .collect()
+                            .await
+                            .map_err(|_| RegistrationRejected)?
+                            .to_bytes();
+                        let error: serde_json::Value =
+                            serde_json::from_slice(&body).map_err(|_| RegistrationRejected)?;
+                        match error["__type"]
+                            .as_str()
+                            .and_then(|code| code.rsplit('#').next())
+                        {
+                            Some("ClusterNotFoundException") => Err(ClusterNotFound),
+                            _ => Err(RegistrationRejected),
+                        }
+                    }
+                }
+            };
+            let (result, _) = tokio::join!(exchange, connection);
+            result
+        })
+        .await
+        .unwrap_or(Err(TransportUnavailable))
     }
 
     pub(super) fn boot_id(&self, account: &str, region: &str) -> Option<&str> {

@@ -1231,9 +1231,35 @@ impl YoukiRuntime {
         guest_port: u16,
         timeout: Duration,
     ) -> Result<tokio::net::TcpStream, RuntimeError> {
+        self.connect_isolated_ipv4(task_id, std::net::Ipv4Addr::LOCALHOST, guest_port, timeout)
+            .await
+    }
+
+    /// Connect to a link-local endpoint inside the owned guest network namespace.
+    pub async fn connect_isolated_link_local_tcp(
+        &self,
+        task_id: &str,
+        address: std::net::Ipv4Addr,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<tokio::net::TcpStream, RuntimeError> {
+        if !address.is_link_local() || port == 0 {
+            return Err(exec_failed("guest link-local TCP endpoint is invalid"));
+        }
+        self.connect_isolated_ipv4(task_id, address, port, timeout)
+            .await
+    }
+
+    async fn connect_isolated_ipv4(
+        &self,
+        task_id: &str,
+        address: std::net::Ipv4Addr,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<tokio::net::TcpStream, RuntimeError> {
         let (user_ns, net_ns) = self.isolated_namespace_files(task_id, false).await?;
         let stream = tokio::task::spawn_blocking(move || {
-            crate::netns_socket::connect(user_ns, net_ns, guest_port, timeout)
+            crate::netns_socket::connect(user_ns, net_ns, address, port, timeout)
         })
         .await
         .map_err(|e| exec_failed(format!("OCI connector worker failed: {e}")))?

@@ -9,11 +9,13 @@ const MAX_LIST_ITEMS: usize = 200;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 256;
 
+#[derive(serde::Deserialize, serde::Serialize)]
 pub(super) struct OriginAccessControl {
     config: AccessConfig,
     etag: String,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
 struct AccessConfig {
     name: String,
     description: String,
@@ -205,21 +207,17 @@ impl CloudFrontHandler {
             Ok(config) => config,
             Err(code) => return error(code, 400),
         };
-        let Ok(mut state) = self.state.lock() else {
-            return error("InternalError", 500);
-        };
-        let controls = state
-            .origin_access_controls
-            .entry(request.account_id.clone())
-            .or_default();
-        if controls
-            .values()
-            .any(|control| control.config.name == config.name)
-        {
-            return error("OriginAccessControlAlreadyExists", 409);
-        }
-        if controls.len() >= ACCOUNT_QUOTA {
-            return error("TooManyOriginAccessControls", 400);
+        let mut state = self.state.blocking_lock();
+        if let Some(controls) = state.origin_access_controls.get(&request.account_id) {
+            if controls
+                .values()
+                .any(|control| control.config.name == config.name)
+            {
+                return error("OriginAccessControlAlreadyExists", 409);
+            }
+            if controls.len() >= ACCOUNT_QUOTA {
+                return error("TooManyOriginAccessControls", 400);
+            }
         }
         let id = format!(
             "E{}",
@@ -229,8 +227,17 @@ impl CloudFrontHandler {
             config,
             etag: Uuid::new_v4().simple().to_string(),
         };
+        if !self.commit(request, "CreateOriginAccessControl", |store| {
+            store.save_origin_access_control(&request.account_id, &id, &control)
+        }) {
+            return error("InternalError", 500);
+        }
         let response = control.response(&id, Some(&format!("{COLLECTION}/{id}")));
-        controls.insert(id, control);
+        state
+            .origin_access_controls
+            .entry(request.account_id.clone())
+            .or_default()
+            .insert(id, control);
         response
     }
 
@@ -240,9 +247,7 @@ impl CloudFrontHandler {
         id: &str,
         config_only: bool,
     ) -> Response {
-        let Ok(state) = self.state.lock() else {
-            return error("InternalError", 500);
-        };
+        let state = self.state.blocking_lock();
         let Some(control) = state
             .origin_access_controls
             .get(&request.account_id)
@@ -265,9 +270,7 @@ impl CloudFrontHandler {
             Ok(config) => config,
             Err(code) => return error(code, 400),
         };
-        let Ok(mut state) = self.state.lock() else {
-            return error("InternalError", 500);
-        };
+        let mut state = self.state.blocking_lock();
         let in_use = state.uses_origin_access_control(&request.account_id, id);
         let Some(controls) = state.origin_access_controls.get_mut(&request.account_id) else {
             return error("NoSuchOriginAccessControl", 404);
@@ -291,6 +294,11 @@ impl CloudFrontHandler {
             config,
             etag: Uuid::new_v4().simple().to_string(),
         };
+        if !self.commit(request, "UpdateOriginAccessControl", |store| {
+            store.save_origin_access_control(&request.account_id, id, &replacement)
+        }) {
+            return error("InternalError", 500);
+        }
         let response = replacement.response(id, None);
         controls.insert(id.to_owned(), replacement);
         response
@@ -300,9 +308,7 @@ impl CloudFrontHandler {
         let Some(etag) = if_match(request) else {
             return error("InvalidIfMatchVersion", 400);
         };
-        let Ok(mut state) = self.state.lock() else {
-            return error("InternalError", 500);
-        };
+        let mut state = self.state.blocking_lock();
         let in_use = state.uses_origin_access_control(&request.account_id, id);
         let Some(controls) = state.origin_access_controls.get_mut(&request.account_id) else {
             return error("NoSuchOriginAccessControl", 404);
@@ -315,6 +321,11 @@ impl CloudFrontHandler {
         }
         if in_use {
             return error("OriginAccessControlInUse", 409);
+        }
+        if !self.commit(request, "DeleteOriginAccessControl", |store| {
+            store.delete_origin_access_control(&request.account_id, id)
+        }) {
+            return error("InternalError", 500);
         }
         controls.remove(id);
         if controls.is_empty() {
@@ -353,9 +364,7 @@ impl CloudFrontHandler {
         }
         let marker = marker.unwrap_or_default();
         let max_items = max_items.unwrap_or(MAX_LIST_ITEMS);
-        let Ok(state) = self.state.lock() else {
-            return error("InternalError", 500);
-        };
+        let state = self.state.blocking_lock();
         let mut controls = state
             .origin_access_controls
             .get(&request.account_id)

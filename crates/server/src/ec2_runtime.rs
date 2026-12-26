@@ -25,12 +25,16 @@ use tokio::net::TcpStream;
 
 #[path = "ec2_metadata.rs"]
 mod metadata;
-use metadata::MetadataSetup;
+use metadata::{EcsBootstrapError, MetadataSetup};
 
 #[path = "ec2_image.rs"]
 mod image;
 
 const CPU_UNITS_PER_VCPU: u32 = 1024;
+// Bound retries when EC2 and the ECS cluster are created in parallel.
+const ECS_BOOTSTRAP_RETRY_LIMIT: usize = 30;
+const ECS_BOOTSTRAP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const ECS_BOOTSTRAP_MAX_ATTEMPT_SECS: u64 = 5;
 
 fn configured_path<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -157,6 +161,30 @@ impl Ec2TaskBoot {
     pub fn watch(self) -> Ec2HostLifetime {
         self.lifetime
     }
+}
+
+async fn register_ecs_while_running(
+    metadata: &MetadataSetup,
+    runtime: &YoukiRuntime,
+    cluster: &str,
+    timeout: Duration,
+    lifetime: &Ec2HostLifetime,
+) -> Option<Result<(), EcsBootstrapError>> {
+    tokio::select! {
+        biased;
+        _ = lifetime.clone().wait_for_end() => None,
+        result = metadata.register_ecs_boot(runtime, cluster, timeout) => Some(result),
+    }
+}
+
+fn log_ecs_bootstrap_failure(instance_id: &str, error: EcsBootstrapError) {
+    tracing::warn!(
+        service = "ec2",
+        operation = "RegisterContainerInstance",
+        cause_code = error.cause_code(),
+        instance_id,
+        "EC2 guest could not register as ECS capacity"
+    );
 }
 
 impl Ec2OciRuntime {
@@ -423,6 +451,68 @@ impl InstanceRuntime for Ec2OciRuntime {
         }
         boot.starting.store(false, Ordering::Release);
         Ok(())
+    }
+
+    async fn instance_started(&self, spec: &InstanceSpec) {
+        if self.config.image_rootfs.is_some() {
+            return;
+        }
+        let Some(cluster) = spec
+            .user_data
+            .as_deref()
+            .and_then(locallycloud_ec2::ecs_cluster_from_user_data)
+        else {
+            return;
+        };
+        let (Some(boot), Ok(runtime)) = (self.boot_for(&spec.instance_id), self.runtime()) else {
+            return;
+        };
+        let Some(completed) = runtime.completion(&spec.instance_id).await else {
+            return;
+        };
+        let lifetime = Ec2HostLifetime {
+            stopping: boot.stopping.subscribe(),
+            completed,
+        };
+        let timeout = Duration::from_secs(
+            self.config
+                .connect_timeout_secs
+                .min(ECS_BOOTSTRAP_MAX_ATTEMPT_SECS),
+        );
+        let Some(Err(error)) =
+            register_ecs_while_running(&boot.metadata, &runtime, cluster, timeout, &lifetime).await
+        else {
+            return;
+        };
+        if !error.retryable() {
+            log_ecs_bootstrap_failure(&spec.instance_id, error);
+            return;
+        }
+        let metadata = boot.metadata.clone();
+        let cluster = cluster.to_owned();
+        let instance_id = spec.instance_id.clone();
+        tokio::spawn(async move {
+            let mut last_error = error;
+            for _ in 1..ECS_BOOTSTRAP_RETRY_LIMIT {
+                tokio::select! {
+                    biased;
+                    _ = lifetime.clone().wait_for_end() => return,
+                    _ = tokio::time::sleep(ECS_BOOTSTRAP_RETRY_INTERVAL) => {}
+                }
+                match register_ecs_while_running(&metadata, &runtime, &cluster, timeout, &lifetime)
+                    .await
+                {
+                    None | Some(Ok(())) => return,
+                    Some(Err(error)) => {
+                        last_error = error;
+                        if !error.retryable() {
+                            break;
+                        }
+                    }
+                }
+            }
+            log_ecs_bootstrap_failure(&instance_id, last_error);
+        });
     }
 
     async fn connect_instance(

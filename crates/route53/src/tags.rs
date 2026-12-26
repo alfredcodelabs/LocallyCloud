@@ -100,13 +100,8 @@ impl Route53Service {
             return Err(Error::invalid("A tag key cannot be both added and removed"));
         }
 
-        let _health_gate = match resource {
-            TaggedResource::Zone => None,
-            TaggedResource::HealthCheck => {
-                Some(self.health_gate.lock().map_err(|_| Error::internal())?)
-            }
-        };
-        let mut accounts = self.accounts.lock().map_err(|_| Error::internal())?;
+        let _commit = self.mutation_gate.lock().map_err(|_| Error::internal())?;
+        let accounts = self.accounts.lock().map_err(|_| Error::internal())?;
         let existing = accounts
             .get(account_id)
             .ok_or_else(|| resource.missing())
@@ -120,9 +115,6 @@ impl Route53Service {
             Some((&additions, &removals)),
         )?;
         let mut tags = existing?.clone();
-        let account = accounts
-            .get_mut(account_id)
-            .ok_or_else(|| resource.missing())?;
         tags.retain(|key, _| !removals.contains(key.as_str()));
         tags.extend(additions);
         if tags.len() > MAX_TAGS {
@@ -134,23 +126,36 @@ impl Route53Service {
         }
         match resource {
             TaggedResource::Zone => {
-                account
-                    .zones
-                    .get_mut(id)
+                drop(accounts);
+                if let Some(store) = &self.persistence {
+                    persistence::update_zone_tags(store, account_id, id, &tags)?;
+                }
+                self.accounts
+                    .lock()
+                    .map_err(|_| Error::internal())?
+                    .get_mut(account_id)
+                    .and_then(|account| account.zones.get_mut(id))
                     .ok_or_else(|| resource.missing())?
                     .tags = tags;
             }
             TaggedResource::HealthCheck => {
-                let check = account
-                    .health_checks
-                    .get_mut(id)
+                let mut updated = accounts
+                    .get(account_id)
+                    .and_then(|account| account.health_checks.get(id))
+                    .cloned()
                     .ok_or_else(|| resource.missing())?;
-                let mut updated = check.clone();
+                drop(accounts);
                 updated.tags = tags;
-                if let Some(database) = &self.database {
-                    persistence::update(database, account_id, &updated)?;
+                if let Some(store) = &self.persistence {
+                    persistence::update(&store.database, account_id, &updated)?;
                 }
-                *check = updated;
+                *self
+                    .accounts
+                    .lock()
+                    .map_err(|_| Error::internal())?
+                    .get_mut(account_id)
+                    .and_then(|account| account.health_checks.get_mut(id))
+                    .ok_or_else(|| resource.missing())? = updated;
             }
         }
         Ok(Output::new(

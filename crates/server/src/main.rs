@@ -1176,23 +1176,27 @@ async fn main() {
     }
     let route53_registry = registry.clone();
     let route53_state = state.clone();
-    let route53 = initialize_persistent_service("route53", move || {
-        locallycloud_route53::register_with_state(&route53_registry, route53_state)
-    })
+    let route53 = try_initialize_persistent_service(
+        "route53",
+        move || locallycloud_route53::register_with_state(&route53_registry, route53_state),
+        |_| ("state_initialization_failed", None),
+    )
     .await;
-    route53.set_routing_control_resolver(Arc::new(move |arn| arc.is_on(arn)));
     let alias_gateway = gateway_waf.clone();
     let alias_address = if config.listen_addr.ip().is_unspecified() {
         std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
     } else {
         config.listen_addr.ip()
     };
-    route53.set_alias_target_resolver(Arc::new(move |account, target, zone| {
-        alias_gateway
-            .regional_alias_registered(account, target, zone)
-            .then(|| vec![alias_address])
-    }));
-    let dns = if let Some(bind) = startup.route53.dns_bind {
+    if let Some(route53) = &route53 {
+        route53.set_routing_control_resolver(Arc::new(move |arn| arc.is_on(arn)));
+        route53.set_alias_target_resolver(Arc::new(move |account, target, zone| {
+            alias_gateway
+                .regional_alias_registered(account, target, zone)
+                .then(|| vec![alias_address])
+        }));
+    }
+    let dns = if let (Some(bind), Some(route53)) = (startup.route53.dns_bind, route53) {
         match locallycloud_route53::DnsServer::start(
             route53,
             config.account_id.clone(),
@@ -1221,7 +1225,19 @@ async fn main() {
         .await
     };
     gateway_waf.set_cognito_jwks(cognito);
-    locallycloud_cloudfront::register(&registry);
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        let _ = try_initialize_persistent_service(
+            "cloudfront",
+            move || {
+                let cipher = locallycloud_state::StateCipher::from_env()?;
+                locallycloud_cloudfront::register_with_state(&registry, state, cipher)
+            },
+            |_| ("state_initialization_failed", None),
+        )
+        .await;
+    }
     let amplify_port = if config.tls.is_none() {
         std::num::NonZeroU16::new(config.listen_addr.port())
     } else {

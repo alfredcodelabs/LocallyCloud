@@ -35,6 +35,7 @@ mod instance_types;
 mod instance_user_data;
 pub use images::{LocalImage, LOCAL_IMAGE_HTTP, LOCAL_IMAGE_HTTP_ID, LOCAL_IMAGE_HTTP_PORT};
 pub use instance_types::{Architecture, InstanceCapacity};
+pub use instance_user_data::ecs_cluster_from_user_data;
 #[cfg(test)]
 mod durability_tests;
 #[cfg(test)]
@@ -260,6 +261,10 @@ pub trait InstanceRuntime: Send + Sync {
         spec: &InstanceSpec,
         identity: InstanceLaunchIdentity<'_>,
     ) -> Result<(), InstanceStartError>;
+
+    /// Notify the runtime once EC2 has published a running instance and owns its proxy.
+    async fn instance_started(&self, _spec: &InstanceSpec) {}
+
     async fn connect_instance(
         &self,
         instance_id: &str,
@@ -3042,9 +3047,12 @@ impl Ec2Handler {
             ));
         };
         let handler = self.clone();
+        let proxy_runtime = runtime.clone();
+        let proxy_spec = spec.clone();
         tokio::spawn(async move {
-            serve_instance_proxy(listener, handler, key, spec, runtime).await;
+            serve_instance_proxy(listener, handler, key, proxy_spec, proxy_runtime).await;
         });
+        runtime.instance_started(&spec).await;
         Ok(xml)
     }
 
@@ -6573,6 +6581,7 @@ mod tests {
         running: Mutex<std::collections::HashSet<String>>,
         pub(super) fail_start: std::sync::atomic::AtomicBool,
         pub(super) starts: std::sync::atomic::AtomicUsize,
+        pub(super) committed_boots: Mutex<Vec<String>>,
         pub(super) started_capacities: Mutex<Vec<InstanceCapacity>>,
         pub(super) applied_metadata: Arc<Mutex<Option<InstanceMetadataOptions>>>,
         pub(super) profile: Mutex<Option<Ec2InstanceProfile>>,
@@ -6609,6 +6618,12 @@ mod tests {
                 .unwrap()
                 .insert(spec.instance_id.clone());
             Ok(())
+        }
+        async fn instance_started(&self, spec: &InstanceSpec) {
+            self.committed_boots
+                .lock()
+                .unwrap()
+                .push(spec.instance_id.clone());
         }
         async fn connect_instance(&self, _: &str, _: u16) -> Result<TcpStream, String> {
             TcpStream::connect(self.addr)
@@ -6658,6 +6673,7 @@ mod tests {
             running: Mutex::default(),
             fail_start: std::sync::atomic::AtomicBool::new(fail_start),
             starts: std::sync::atomic::AtomicUsize::new(0),
+            committed_boots: Mutex::new(Vec::new()),
             started_capacities: Mutex::new(Vec::new()),
             fail_stop: std::sync::atomic::AtomicBool::new(false),
             persistence_failure: Mutex::new(None),

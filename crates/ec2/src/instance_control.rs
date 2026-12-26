@@ -309,10 +309,11 @@ impl Ec2Handler {
             let handler = self.clone();
             let proxy_key = key.clone();
             let spec = old.spec.clone();
-            let runtime = runtime.clone();
+            let proxy_runtime = runtime.clone();
             tokio::spawn(async move {
-                serve_instance_proxy(listener, handler, proxy_key, spec, runtime).await;
+                serve_instance_proxy(listener, handler, proxy_key, spec, proxy_runtime).await;
             });
+            runtime.instance_started(&old.spec).await;
             Ok(())
         }
         .await;

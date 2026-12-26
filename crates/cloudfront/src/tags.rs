@@ -109,9 +109,7 @@ impl CloudFrontHandler {
             return error("NoSuchResource", 404);
         };
         let tags = {
-            let Ok(state) = self.state.lock() else {
-                return error("InternalError", 500);
-            };
+            let state = self.state.blocking_lock();
             let Some(distribution) = state
                 .distributions
                 .get(id)

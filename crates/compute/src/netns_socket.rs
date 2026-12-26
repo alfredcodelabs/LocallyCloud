@@ -11,15 +11,17 @@ use std::time::Duration;
 pub(crate) fn connect(
     user_ns: std::fs::File,
     net_ns: std::fs::File,
+    address: Ipv4Addr,
     port: u16,
     timeout: Duration,
 ) -> io::Result<std::net::TcpStream> {
     let mut pair = [-1; 2];
+    // A sequenced-packet peer closes the receive side if the child exits before replying.
     // SAFETY: pair has space for two descriptors and is initialized by socketpair.
     if unsafe {
         libc::socketpair(
             libc::AF_UNIX,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
             0,
             pair.as_mut_ptr(),
         )
@@ -42,6 +44,7 @@ pub(crate) fn connect(
                 child.as_raw_fd(),
                 user_ns.as_raw_fd(),
                 net_ns.as_raw_fd(),
+                address,
                 port,
                 timeout,
             )
@@ -349,6 +352,7 @@ unsafe fn child_main(
     channel: i32,
     user_ns: i32,
     net_ns: i32,
+    address: Ipv4Addr,
     port: u16,
     timeout: Duration,
 ) -> i32 {
@@ -378,7 +382,7 @@ unsafe fn child_main(
         sin_family: libc::AF_INET as u16,
         sin_port: port.to_be(),
         sin_addr: libc::in_addr {
-            s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            s_addr: u32::from_ne_bytes(address.octets()),
         },
         sin_zero: [0; 8],
     };
