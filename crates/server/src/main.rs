@@ -8,6 +8,7 @@ mod cli;
 mod component_catalog;
 mod component_manager;
 mod domain_tls;
+mod duckdb_runtime;
 mod dynamodb_engine;
 mod dynamodb_migration;
 mod dynamodb_replication;
@@ -710,8 +711,8 @@ async fn main() {
         std::time::Duration::from_millis(startup.lambda.state_events_delivery_timeout_ms);
     let state_events_retry_interval =
         std::time::Duration::from_millis(startup.lambda.state_events_retry_interval_ms);
-    let rds_packs = startup.lambda.runtime_packs_dir.clone();
-    let amplify_packs = rds_packs.clone();
+    let runtime_packs = startup.lambda.runtime_packs_dir.clone();
+    let amplify_packs = runtime_packs.clone();
     let lambda_handler = locallycloud_lambda::service::register_with_execution_settings(
         &registry,
         endpoint.guest_endpoint(),
@@ -1093,31 +1094,26 @@ async fn main() {
         })
         .await;
     }
-    let iceberg_query_engine = std::env::var_os("LOCALLYCLOUD_DUCKDB_BIN").map(|executable| {
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let cache = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|path| !path.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| home.join(".cache"))
-            .join("locallycloud/analytics/duckdb");
-        let extensions = std::env::var_os("LOCALLYCLOUD_DUCKDB_EXTENSIONS_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| cache.join("extensions"));
-        let work_dir = std::env::var_os("LOCALLYCLOUD_DUCKDB_WORK_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| cache.join("queries"));
-        Arc::new(locallycloud_analytics::DuckDbEngine::new(
-            executable.into(),
-            extensions,
-            work_dir,
-        ))
-    });
-    if let Err(error) = locallycloud_analytics::register_with_state_and_query_engine(
+    let duckdb = startup.duckdb;
+    let iceberg_query_engine = match duckdb.executable {
+        Some(executable) => locallycloud_analytics::DuckDbSource::Explicit(Arc::new(
+            locallycloud_analytics::DuckDbEngine::new(
+                executable,
+                duckdb.extensions_dir,
+                duckdb.work_dir,
+            ),
+        )),
+        None => {
+            let packs = runtime_packs.clone();
+            locallycloud_analytics::DuckDbSource::managed(duckdb.work_dir, move || {
+                runtime_manager::duckdb_installation(&packs)
+            })
+        }
+    };
+    if let Err(error) = locallycloud_analytics::register_with_state_and_duckdb(
         &registry,
         state.clone(),
-        iceberg_query_engine,
+        Some(iceberg_query_engine),
     )
     .await
     {
@@ -1341,7 +1337,7 @@ async fn main() {
     let rds_config = startup.rds;
     let rds_data_dir = rds_config.data_dir.clone();
     let rds = match tokio::task::spawn_blocking(move || {
-        locallycloud_rds::register(&rds_registry, rds_config, rds_packs, managed_secrets)
+        locallycloud_rds::register(&rds_registry, rds_config, runtime_packs, managed_secrets)
     })
     .await
     {

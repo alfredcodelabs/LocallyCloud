@@ -2743,6 +2743,7 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -2820,6 +2821,7 @@ dependencies = [
  "serde_json",
  "time",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

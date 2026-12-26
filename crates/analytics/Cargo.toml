@@ -24,6 +24,7 @@ parquet = { version = "=59.3.3", default-features = false, features = ["snap", "
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 time.workspace = true
 uuid.workspace = true
 

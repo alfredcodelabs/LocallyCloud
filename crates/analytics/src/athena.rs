@@ -42,8 +42,8 @@ mod unload;
 #[cfg(test)]
 mod unload_tests;
 pub(crate) mod workgroups;
-pub use duckdb::DuckDbEngine;
 use duckdb::IcebergQueryEngine;
+pub use duckdb::{DuckDbEngine, DuckDbInstallation, DuckDbSource};
 use sql::{
     apply_limit, apply_predicates, sum_result, Predicate, Projection, QueryResult, ResultColumn,
     SqlParser,
@@ -208,7 +208,7 @@ impl QueryMutation {
 #[derive(Clone)]
 pub(crate) struct AthenaHandler {
     pub(crate) state: Arc<crate::state::AnalyticsState>,
-    query_engine: Option<Arc<dyn IcebergQueryEngine>>,
+    query_engine: Option<DuckDbSource>,
     registry: Weak<ServiceRegistry>,
     queries: Arc<DashMap<QueryKey, Arc<Mutex<QueryRecord>>>>,
     tokens: Arc<DashMap<TokenKey, TokenEntry>>,
@@ -229,21 +229,21 @@ impl AthenaHandler {
         Self::with_state(
             Arc::new(crate::state::AnalyticsState::new()),
             registry,
-            query_engine,
+            query_engine.map(DuckDbSource::Explicit),
         )
     }
 
     pub(crate) fn with_state(
         state: Arc<crate::state::AnalyticsState>,
         registry: Weak<ServiceRegistry>,
-        query_engine: Option<Arc<DuckDbEngine>>,
+        query_engine: Option<DuckDbSource>,
     ) -> Self {
         Self {
             queries: Arc::clone(&state.query_history.queries),
             tokens: Arc::clone(&state.query_history.tokens),
             lifecycle: Arc::clone(&state.query_history.lifecycle),
             state,
-            query_engine: query_engine.map(|engine| engine as Arc<dyn IcebergQueryEngine>),
+            query_engine,
             registry,
         }
     }
@@ -1552,7 +1552,7 @@ async fn run_query(
     registry: Weak<ServiceRegistry>,
     scope: Scope,
     record: Arc<Mutex<QueryRecord>>,
-    engine: Option<Arc<dyn IcebergQueryEngine>>,
+    engine: Option<DuckDbSource>,
 ) {
     match commit_query_async(
         &record,
@@ -1580,6 +1580,20 @@ async fn run_query(
             query.caller.clone(),
         )
     };
+    let engine = match engine {
+        Some(source) => match source.resolve().await {
+            Ok(engine) => engine,
+            Err(_) => {
+                tracing::warn!(
+                    service = "athena",
+                    cause_code = "invalid_duckdb_pack",
+                    "DuckDB runtime pack unavailable"
+                );
+                None
+            }
+        },
+        None => None,
+    };
     match execute_query(
         &registry,
         &scope,
@@ -1587,7 +1601,9 @@ async fn run_query(
         &record,
         &spec,
         &effective_output_location,
-        engine.as_deref(),
+        engine
+            .as_deref()
+            .map(|engine| engine as &dyn IcebergQueryEngine),
     )
     .await
     {
@@ -1626,7 +1642,7 @@ async fn execute_query(
         {
             let engine = engine.ok_or_else(|| {
                 WorkerFailure::failed(
-                    "Iceberg writes require the DuckDB engine. Configure LOCALLYCLOUD_DUCKDB_BIN",
+                    "Iceberg writes require the DuckDB engine. Run locallycloud runtime install duckdb",
                     0,
                 )
             })?;
@@ -1805,7 +1821,28 @@ async fn read_query(
         ));
     }
     if spec.engine == workgroups::Engine::DuckDB {
-        return match engine { Some(engine) => engine.query_sql(duckdb::QueryAccess { registry, scope, caller, record }, &spec.query_string, spec.context.as_ref().and_then(|context| context.database.as_deref())).await, None => Err(WorkerFailure::failed("DuckDB engine is not configured; install the official DuckDB CLI and extensions and configure LOCALLYCLOUD_DUCKDB_BIN", 0)) };
+        return match engine {
+            Some(engine) => {
+                engine
+                    .query_sql(
+                        duckdb::QueryAccess {
+                            registry,
+                            scope,
+                            caller,
+                            record,
+                        },
+                        &spec.query_string,
+                        spec.context
+                            .as_ref()
+                            .and_then(|context| context.database.as_deref()),
+                    )
+                    .await
+            }
+            None => Err(WorkerFailure::failed(
+                "DuckDB engine is not configured; run locallycloud runtime install duckdb",
+                0,
+            )),
+        };
     }
     if let Ok(Some(result)) = SqlParser::new(&spec.query_string).constant() {
         return Ok((result, 0));
@@ -1819,7 +1856,7 @@ async fn read_query(
                     &spec.query_string,
                     spec.context.as_ref().and_then(|c| c.database.as_deref()),
                 ).await,
-                None => Err(WorkerFailure::failed("The built-in Athena engine could not parse this query. For broader SELECT queries, configure LOCALLYCLOUD_DUCKDB_BIN", 0)),
+                None => Err(WorkerFailure::failed("The built-in Athena engine could not parse this query. For broader SELECT queries, run locallycloud runtime install duckdb", 0)),
             };
         }
     };
@@ -2134,7 +2171,7 @@ async fn iceberg_snapshot_objects(
 const MAX_RESULT_ROWS: usize = 100_000;
 const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 const ICEBERG_DELETE_ENGINE_REQUIRED: &str =
-    "Iceberg delete manifests require DuckDB for row-level merge-on-read; configure LOCALLYCLOUD_DUCKDB_BIN";
+    "Iceberg delete manifests require DuckDB for row-level merge-on-read; run locallycloud runtime install duckdb";
 
 async fn iceberg_rows(
     registry: &Weak<ServiceRegistry>,
@@ -4244,7 +4281,7 @@ mod tests {
         );
         assert!(matches!(
             count_manifest_list(&manifest_fixture(1, 0, 0, 2), 0),
-            Err(WorkerFailure::Failed { reason, .. }) if reason.contains("LOCALLYCLOUD_DUCKDB_BIN")
+            Err(WorkerFailure::Failed { reason, .. }) if reason.contains("locallycloud runtime install duckdb")
         ));
         assert!(matches!(
             count_manifest_list(&manifest_fixture(-1, 0, 0, 0), 0),
@@ -5398,14 +5435,12 @@ mod preview_tests {
         tests::seed_glue_catalog(&registry, &scope).await;
         let _:Value=glue_json_request(&weak,&scope,None,"CreateTable",json!({"CatalogId":scope.account_id(),"DatabaseName":"analytics_db","TableInput":{"Name":"flat_items","StorageDescriptor":{"Columns":[{"Name":"id","Type":"int"},{"Name":"label","Type":"string"}],"Location":"s3://analytics-data/flat-items/","InputFormat":JSON_INPUT_FORMAT,"SerdeInfo":{"SerializationLibrary":JSON_SERDE}}}})).await.unwrap();
         put_object(&weak,&scope,None,"analytics-data","flat-items/data",Bytes::from_static(b"{\"id\":1,\"label\":\"a\"}\n{\"id\":2,\"label\":\"a\"}\n{\"id\":3,\"label\":\"b\"}\n{\"id\":4,\"label\":\"\"}\n{\"id\":5,\"label\":null}\n"),0).await.unwrap();
-        let handler = AthenaHandler::with_query_engine(
-            weak.clone(),
-            Some(Arc::new(DuckDbEngine::new(
-                executable.into(),
-                extensions.into(),
-                work.clone(),
-            ))),
-        );
+        let engine = Arc::new(DuckDbEngine::new(
+            executable.into(),
+            extensions.into(),
+            work.clone(),
+        ));
+        let handler = AthenaHandler::with_query_engine(weak.clone(), Some(engine.clone()));
         let spec=QuerySpec { query_string:"SELECT label, SUM(id) AS total FROM analytics_db.flat_items GROUP BY ALL ORDER BY label".into(), context:None,result_configuration:ResultConfiguration{output_location:String::new()},work_group:Some("preview".into()),engine:workgroups::Engine::DuckDB,selected_engine:"DuckDB".into(),managed_results:true };
         let record = Arc::new(Mutex::new(QueryRecord {
             lazy_result: false,
@@ -5437,7 +5472,7 @@ mod preview_tests {
                 bucket: String::new(),
                 key: String::new(),
             },
-            handler.query_engine.as_deref(),
+            Some(engine.as_ref()),
         )
         .await
         .unwrap();
@@ -5500,13 +5535,7 @@ mod preview_tests {
                 .query(&request.account_id, &request.region, "preview-query")
                 .unwrap(),
         };
-        let (deduplicated, _) = handler
-            .query_engine
-            .as_ref()
-            .unwrap()
-            .query_sql(access, cte, None)
-            .await
-            .unwrap();
+        let (deduplicated, _) = engine.query_sql(access, cte, None).await.unwrap();
         assert_eq!(
             deduplicated.rows,
             vec![
@@ -5533,7 +5562,7 @@ mod preview_tests {
                 bucket: String::new(),
                 key: String::new(),
             },
-            handler.query_engine.as_deref(),
+            Some(engine.as_ref()),
         )
         .await
         .unwrap();
@@ -5564,10 +5593,7 @@ mod preview_tests {
             "InputFormat":flat::PARQUET_INPUT_FORMAT,"SerdeInfo":{"SerializationLibrary":flat::PARQUET_SERDE}}
         }})).await.unwrap();
         record.lock().unwrap().state = QueryState::Running;
-        let (hive, _) = handler
-            .query_engine
-            .as_ref()
-            .unwrap()
+        let (hive, _) = engine
             .query_sql(
                 duckdb::QueryAccess {
                     registry: &weak,
@@ -5581,10 +5607,7 @@ mod preview_tests {
             .await
             .unwrap();
         assert_eq!(hive.rows, deduplicated.rows);
-        let error = handler
-            .query_engine
-            .as_ref()
-            .unwrap()
+        let error = engine
             .query_sql(
                 duckdb::QueryAccess {
                     registry: &weak,

@@ -2,6 +2,8 @@
 use super::*;
 use iceberg::spec::{DataContentType, DataFileFormat, ManifestContentType};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -80,12 +82,74 @@ enum QueryInput<'a> {
     Sql(&'a str, Option<&'a str>, select::Mode<'a>),
 }
 
+/// An immutable installed version and its shared catalog lease.
+pub struct DuckDbInstallation {
+    pub executable: PathBuf,
+    pub extensions: PathBuf,
+    pub lease: File,
+}
+
+type LoadInstallation = dyn Fn() -> io::Result<Option<DuckDbInstallation>> + Send + Sync;
+
+#[derive(Clone)]
+pub enum DuckDbSource {
+    Explicit(Arc<DuckDbEngine>),
+    Managed(ManagedDuckDb),
+}
+
+#[derive(Clone)]
+pub struct ManagedDuckDb {
+    load: Arc<LoadInstallation>,
+    work_dir: PathBuf,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl DuckDbSource {
+    pub fn managed(
+        work_dir: PathBuf,
+        load: impl Fn() -> io::Result<Option<DuckDbInstallation>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Managed(ManagedDuckDb {
+            load: Arc::new(load),
+            work_dir,
+            permits: query_permits(),
+        })
+    }
+
+    pub(super) async fn resolve(self) -> io::Result<Option<Arc<DuckDbEngine>>> {
+        match self {
+            Self::Explicit(engine) => Ok(Some(engine)),
+            Self::Managed(source) => {
+                tokio::task::spawn_blocking(move || {
+                    let installation = (source.load)()?;
+                    Ok(installation.map(|pack| {
+                        Arc::new(DuckDbEngine {
+                            executable: pack.executable,
+                            extensions: pack.extensions,
+                            work_dir: source.work_dir,
+                            permits: source.permits,
+                            _lease: Some(Arc::new(pack.lease)),
+                        })
+                    }))
+                })
+                .await?
+            }
+        }
+    }
+}
+
+fn query_permits() -> Arc<tokio::sync::Semaphore> {
+    const MAX_CONCURRENT_QUERIES: usize = 2;
+    Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_QUERIES))
+}
+
 #[derive(Clone)]
 pub struct DuckDbEngine {
     executable: PathBuf,
     extensions: PathBuf,
     work_dir: PathBuf,
     permits: Arc<tokio::sync::Semaphore>,
+    _lease: Option<Arc<File>>,
 }
 
 impl DuckDbEngine {
@@ -103,7 +167,8 @@ impl DuckDbEngine {
             executable: absolute(executable),
             extensions: absolute(extensions),
             work_dir: absolute(work_dir),
-            permits: Arc::new(tokio::sync::Semaphore::new(2)),
+            permits: query_permits(),
+            _lease: None,
         }
     }
 

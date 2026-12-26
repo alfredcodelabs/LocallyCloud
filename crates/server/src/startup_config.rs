@@ -47,6 +47,7 @@ pub struct StartupConfig {
     pub iam: IamConfig,
     pub iam_credentials: IamCredentials,
     pub lambda: ResolvedLambdaExecutionConfig,
+    pub duckdb: DuckDbConfig,
     pub ec2: Ec2RuntimeConfig,
     pub cloudformation: CloudFormationConfig,
     pub apigateway: ApiGatewayConfig,
@@ -129,10 +130,56 @@ struct StateOverrides {
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct DuckDbOverrides {
+    executable: Option<PathBuf>,
+    extensions_dir: Option<PathBuf>,
+    work_dir: Option<PathBuf>,
+}
+
+pub struct DuckDbConfig {
+    pub executable: Option<PathBuf>,
+    pub extensions_dir: PathBuf,
+    pub work_dir: PathBuf,
+}
+
+impl DuckDbOverrides {
+    fn resolve(self, get: &dyn Fn(&str) -> Option<OsString>) -> Result<DuckDbConfig, StartupError> {
+        let cache = get("XDG_CACHE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(get("HOME").unwrap_or_else(|| ".".into())).join(".cache")
+            })
+            .join("locallycloud/analytics/duckdb");
+        let resolve = |setting: &str, value: Option<PathBuf>| {
+            get(setting)
+                .map(PathBuf::from)
+                .or(value)
+                .map(|path| {
+                    if path.as_os_str().is_empty() {
+                        return Err(invalid(setting));
+                    }
+                    Ok(std::path::absolute(path)?)
+                })
+                .transpose()
+        };
+        Ok(DuckDbConfig {
+            executable: resolve("LOCALLYCLOUD_DUCKDB_BIN", self.executable)?,
+            extensions_dir: resolve("LOCALLYCLOUD_DUCKDB_EXTENSIONS_DIR", self.extensions_dir)?
+                .unwrap_or(std::path::absolute(cache.join("extensions"))?),
+            work_dir: resolve("LOCALLYCLOUD_DUCKDB_WORK_DIR", self.work_dir)?
+                .unwrap_or(std::path::absolute(cache.join("queries"))?),
+        })
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct FileConfig {
     common: CommonOverrides,
     iam: IamConfig,
     lambda: LambdaExecutionConfig,
+    duckdb: DuckDbOverrides,
     ec2: Ec2RuntimeConfig,
     cloudformation: CloudFormationConfig,
     apigateway: ApiGatewayConfig,
@@ -192,17 +239,30 @@ fn configuration_path(
     Ok(Some((base.join("locallycloud/config.json"), false)))
 }
 
+async fn load_document(get: &dyn Fn(&str) -> Option<OsString>) -> Result<FileConfig, StartupError> {
+    match configuration_path(get)? {
+        Some((path, explicit)) => read_file(path, explicit).await,
+        None => Ok(FileConfig::default()),
+    }
+}
+
+pub async fn runtime_packs_dir() -> Result<PathBuf, StartupError> {
+    let get = |name: &str| std::env::var_os(name);
+    let document = load_document(&get).await?;
+    Ok(document
+        .lambda
+        .resolve_with(&get, &std::env::current_dir()?)
+        .map_err(StartupError::Invalid)?
+        .runtime_packs_dir)
+}
+
 impl StartupConfig {
     pub async fn load() -> Result<Self, StartupError> {
         Self::load_with(&|name| std::env::var_os(name)).await
     }
 
     async fn load_with(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, StartupError> {
-        let document = match configuration_path(get)? {
-            Some((path, explicit)) => read_file(path, explicit).await?,
-            None => FileConfig::default(),
-        };
-        Self::resolve(document, get)
+        Self::resolve(load_document(get).await?, get)
     }
 
     fn resolve(
@@ -427,6 +487,7 @@ impl StartupConfig {
             iam,
             iam_credentials,
             lambda,
+            duckdb: document.duckdb.resolve(get)?,
             ec2,
             cloudformation,
             apigateway,

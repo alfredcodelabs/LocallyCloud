@@ -9,6 +9,8 @@ use std::process::Stdio;
 
 use serde_json::{json, Value};
 
+use crate::duckdb_runtime;
+
 const IMPORTER: &str = include_str!("../../../scripts/import-lambda-runtime.py");
 pub const USAGE: &str = "Usage: locallycloud runtime <COMMAND>\n\n\
 Commands:\n\
@@ -22,10 +24,10 @@ Options:\n\
   --json                Print structured output\n\
   --directory PATH      Override LOCALLYCLOUD_RUNTIME_PACKS_DIR\n\
   --arch x86_64|arm64    Override automatic host architecture selection\n\
-  --digest sha256:HEX    Pin install/update to an immutable image digest\n\
+  --digest sha256:HEX    Pin install/update to an immutable runtime digest\n\
   -h, --help            Print this help\n\n\
-Examples: nodejs26.x, nodejs24.x, python3.15, ruby4.0, dotnet10, provided.al2023, postgres16, amplifygen3-backend.\n\
-Preparation requires Python 3. Listing, rollback and removal do not.\n\
+Examples: nodejs26.x, nodejs24.x, python3.15, ruby4.0, dotnet10, provided.al2023, postgres16, amplifygen3-backend, duckdb.\n\
+OCI pack preparation requires Python 3.\n\
 No server, state database or KMS master key is required.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,8 +54,37 @@ pub struct Options {
 #[derive(Clone)]
 struct Runtime {
     name: String,
-    repository: &'static str,
-    reference: String,
+    source: RuntimeSource,
+}
+
+#[derive(Clone)]
+enum RuntimeSource {
+    Oci {
+        repository: &'static str,
+        reference: String,
+    },
+    DuckDb,
+}
+
+impl Runtime {
+    fn reviewed_digest(&self, arch: &str) -> Option<String> {
+        match self.source {
+            RuntimeSource::DuckDb => Some(duckdb_runtime::digest(arch)),
+            RuntimeSource::Oci { .. } => {
+                locallycloud_compute::runtime_pack::reviewed_image_digest(&self.name, arch)
+                    .map(str::to_owned)
+            }
+        }
+    }
+
+    fn validate(&self, path: &Path, arch: &str) -> io::Result<()> {
+        match self.source {
+            RuntimeSource::DuckDb => duckdb_runtime::validate(path, &metadata(path)?),
+            RuntimeSource::Oci { .. } => {
+                locallycloud_compute::runtime_pack::validate(path, &self.name, arch)
+            }
+        }
+    }
 }
 
 fn failure(message: impl Into<String>) -> io::Error {
@@ -61,6 +92,12 @@ fn failure(message: impl Into<String>) -> io::Error {
 }
 
 fn runtime(name: &str) -> Result<Runtime, String> {
+    if name == duckdb_runtime::NAME {
+        return Ok(Runtime {
+            name: name.into(),
+            source: RuntimeSource::DuckDb,
+        });
+    }
     let (repository, reference) = locallycloud_compute::runtime_pack::official_image(name)
         .map_err(|error| error.to_string())?;
     let repository = repository
@@ -69,8 +106,10 @@ fn runtime(name: &str) -> Result<Runtime, String> {
         .ok_or("invalid official repository")?;
     Ok(Runtime {
         name: name.to_owned(),
-        repository,
-        reference,
+        source: RuntimeSource::Oci {
+            repository,
+            reference,
+        },
     })
 }
 
@@ -158,25 +197,12 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-fn directory(options: &Options) -> Result<PathBuf, String> {
-    let configured = options.directory.clone().or_else(|| {
-        std::env::var_os("LOCALLYCLOUD_RUNTIME_PACKS_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
-    let path = configured.unwrap_or_else(|| {
-        std::env::var_os("LOCALLYCLOUD_WORK_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| locallycloud_compute::private_dir::work_dir("lambda"))
-            .join("runtime-packs")
-    });
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .map_err(|e| e.to_string())
+async fn directory(options: &Options) -> Result<PathBuf, String> {
+    match &options.directory {
+        Some(path) => std::path::absolute(path).map_err(|error| error.to_string()),
+        None => crate::startup_config::runtime_packs_dir()
+            .await
+            .map_err(|error| error.to_string()),
     }
 }
 
@@ -292,9 +318,44 @@ fn resolve_version(root: &Path, path: &Path, spec: &Runtime, arch: &str) -> io::
     if resolved.parent() == Some(version_root.as_path())
         && resolved.file_name().and_then(|n| n.to_str()) != Some(digest)
     {
-        return Err(failure("runtime directory does not match its image digest"));
+        return Err(failure(
+            "runtime directory does not match its artifact digest",
+        ));
     }
     Ok(resolved)
+}
+
+pub fn duckdb_installation(
+    root: &Path,
+) -> io::Result<Option<locallycloud_analytics::DuckDbInstallation>> {
+    let arch = architecture().map_err(failure)?;
+    let spec = runtime(duckdb_runtime::NAME).map_err(failure)?;
+    let family = root.join(duckdb_runtime::NAME);
+    let active = family.join(arch);
+    match fs::symlink_metadata(&active) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    validate_location(&family)?;
+    let root_meta = fs::metadata(root)?;
+    if root_meta.uid() != unsafe { libc::geteuid() } || root_meta.mode() & 0o022 != 0 {
+        return Err(failure(
+            "runtime store must be owned by this user and not writable by others",
+        ));
+    }
+    let _catalog = lock(&root.join(".catalog.lock"), libc::LOCK_SH)?;
+    let Some(path) = optional_version(root, &active, &spec, arch)? else {
+        return Ok(None);
+    };
+    validate_location(&path)?;
+    duckdb_runtime::check_files(&path)?;
+    let lease = lock(&path.join(".lease"), libc::LOCK_SH)?;
+    Ok(Some(locallycloud_analytics::DuckDbInstallation {
+        executable: path.join(duckdb_runtime::EXECUTABLE),
+        extensions: path.join(duckdb_runtime::EXTENSIONS),
+        lease,
+    }))
 }
 
 fn confirm_current(root: &Path, spec: &Runtime, arch: &str, digest: &Value) -> io::Result<bool> {
@@ -303,10 +364,10 @@ fn confirm_current(root: &Path, spec: &Runtime, arch: &str, digest: &Value) -> i
     let path = optional_version(root, &active, spec, arch)?.ok_or_else(|| {
         failure("runtime was removed during preparation; update was not activated")
     })?;
-    if metadata(&path)?["source"]["imageDigest"] != *digest {
+    if pack_digest(&metadata(&path)?) != digest {
         return Ok(false);
     }
-    locallycloud_compute::runtime_pack::validate(&path, &spec.name, arch)?;
+    spec.validate(&path, arch)?;
     Ok(true)
 }
 
@@ -349,11 +410,11 @@ fn installed(root: &Path, name: Option<&str>, arch: Option<&str>) -> io::Result<
             }
             let prior = previous(&root, &runtime_name, architecture);
             let previous_digest = match fs::symlink_metadata(&prior) {
-                Ok(_) => Some(metadata(&resolve(&root, &prior)?)?["source"]["imageDigest"].clone()),
+                Ok(_) => Some(pack_digest(&metadata(&resolve(&root, &prior)?)?).clone()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
             };
-            rows.push(json!({"runtime":runtime_name,"architecture":architecture,"digest":current["source"]["imageDigest"],"previousDigest":previous_digest}));
+            rows.push(json!({"runtime":runtime_name,"architecture":architecture,"digest":pack_digest(&current),"previousDigest":previous_digest}));
         }
     }
     rows.sort_by(|a, b| {
@@ -461,13 +522,20 @@ async fn backend(arguments: &[String]) -> Result<Value, String> {
         .map_err(|_| "runtime preparation returned an invalid result".into())
 }
 
-fn image_args(runtime: &Runtime, arch: &str, path: &Path, digest: Option<&str>) -> Vec<String> {
+fn image_args(
+    runtime: &Runtime,
+    repository: &str,
+    reference: &str,
+    arch: &str,
+    path: &Path,
+    digest: Option<&str>,
+) -> Vec<String> {
     vec![
         "inspect".into(),
         "--repository".into(),
-        runtime.repository.into(),
+        repository.into(),
         "--reference".into(),
-        digest.unwrap_or(&runtime.reference).into(),
+        digest.unwrap_or(reference).into(),
         "--runtime".into(),
         runtime.name.clone(),
         "--architecture".into(),
@@ -477,12 +545,19 @@ fn image_args(runtime: &Runtime, arch: &str, path: &Path, digest: Option<&str>) 
     ]
 }
 
+fn pack_digest(manifest: &Value) -> &Value {
+    let source = &manifest["source"];
+    source
+        .get("artifactDigest")
+        .unwrap_or(&source["imageDigest"])
+}
+
 fn version_id(manifest: &Value) -> io::Result<&str> {
-    manifest["source"]["imageDigest"]
+    pack_digest(manifest)
         .as_str()
         .filter(|v| valid_digest(v))
         .and_then(|v| v.strip_prefix("sha256:"))
-        .ok_or_else(|| failure("runtime image digest is invalid"))
+        .ok_or_else(|| failure("runtime artifact digest is invalid"))
 }
 
 fn pointer(target: &Path, active: &Path) -> io::Result<()> {
@@ -753,12 +828,10 @@ fn publish(
     if existing.is_some() && !update {
         let expected = metadata(stage)?;
         if existing.as_ref().is_some_and(|path| {
-            metadata(path).is_ok_and(|actual| {
-                actual["source"]["imageDigest"] == expected["source"]["imageDigest"]
-            })
+            metadata(path).is_ok_and(|actual| pack_digest(&actual) == pack_digest(&expected))
         }) {
             return Ok(
-                json!({"operation":"install","runtime":runtime.name,"architecture":arch,"status":"already-installed","digest":expected["source"]["imageDigest"]}),
+                json!({"operation":"install","runtime":runtime.name,"architecture":arch,"status":"already-installed","digest":pack_digest(&expected)}),
             );
         }
         return Err(failure(
@@ -775,18 +848,18 @@ fn publish(
     private(&versions)?;
     let destination = versions.join(version_id(&manifest)?);
     if existing.as_ref() == Some(&destination) {
-        locallycloud_compute::runtime_pack::validate(&destination, &runtime.name, arch)?;
+        runtime.validate(&destination, arch)?;
         return Ok(
-            json!({"operation":"update","runtime":runtime.name,"architecture":arch,"status":"up-to-date","digest":manifest["source"]["imageDigest"]}),
+            json!({"operation":"update","runtime":runtime.name,"architecture":arch,"status":"up-to-date","digest":pack_digest(&manifest)}),
         );
     }
     if destination.exists() {
-        if metadata(&destination)?["source"]["imageDigest"] != manifest["source"]["imageDigest"] {
+        if pack_digest(&metadata(&destination)?) != pack_digest(&manifest) {
             return Err(failure(
-                "existing runtime version does not match the requested image digest",
+                "existing runtime version does not match the requested artifact digest",
             ));
         }
-        locallycloud_compute::runtime_pack::validate(&destination, &runtime.name, arch)?;
+        runtime.validate(&destination, arch)?;
     } else {
         fs::rename(stage, &destination)?;
     }
@@ -797,7 +870,7 @@ fn publish(
         eprintln!("Runtime activated; unused version cleanup deferred: {error}");
     }
     Ok(
-        json!({"operation":if update{"update"}else{"install"},"runtime":runtime.name,"architecture":arch,"status":if update{"updated"}else{"installed"},"digest":manifest["source"]["imageDigest"]}),
+        json!({"operation":if update{"update"}else{"install"},"runtime":runtime.name,"architecture":arch,"status":if update{"updated"}else{"installed"},"digest":pack_digest(&manifest)}),
     )
 }
 
@@ -808,15 +881,17 @@ async fn install(
     digest: Option<String>,
     update: bool,
 ) -> Result<Value, String> {
-    let reviewed = locallycloud_compute::runtime_pack::reviewed_image_digest(&spec.name, &arch);
-    let digest = if let Some(release) = reviewed {
+    let reviewed = spec.reviewed_digest(&arch);
+    let digest = if let Some(release) = &reviewed {
+        let reviewed_index = match &spec.source {
+            RuntimeSource::Oci { reference, .. } => Some(reference.as_str()),
+            RuntimeSource::DuckDb => None,
+        };
         if digest
             .as_deref()
-            .is_some_and(|digest| digest != spec.reference && digest != release)
+            .is_some_and(|digest| Some(digest) != reviewed_index && digest != release)
         {
-            return Err(
-                "this runtime accepts only its reviewed image index or platform digest".into(),
-            );
+            return Err("this runtime accepts only a reviewed digest".into());
         }
         None
     } else {
@@ -833,7 +908,11 @@ async fn install(
     let existing =
         blocking(move || installed(&inspect_root, Some(&name), Some(&inspect_arch))).await?;
     if let Some(row) = existing.first() {
-        if !update || reviewed.is_some_and(|release| row["digest"] == release) {
+        if !update
+            || reviewed
+                .as_deref()
+                .is_some_and(|release| row["digest"] == release)
+        {
             if digest
                 .as_ref()
                 .is_some_and(|d| row["digest"].as_str() != Some(d))
@@ -881,19 +960,75 @@ async fn install(
     .await?;
     eprintln!("Preparing {} ({arch})…", spec.name);
     let result = async {
-        let info = backend(&image_args(&spec,&arch,&stage,digest.as_deref())).await?;
-        if existing.first().is_some_and(|row| row["digest"]==info["imageDigest"]) {
-            let current_root=root.clone();let current_spec=spec.clone();let current_arch=arch.clone();let expected=info["imageDigest"].clone();
-            if blocking(move||confirm_current(&current_root,&current_spec,&current_arch,&expected)).await? {
-                return Ok(json!({"operation":"update","runtime":spec.name,"architecture":arch,"status":"up-to-date","digest":info["imageDigest"]}));
+        match &spec.source {
+            RuntimeSource::DuckDb => {
+                duckdb_runtime::prepare(&stage, &arch)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            RuntimeSource::Oci {
+                repository,
+                reference,
+            } => {
+                let info = backend(&image_args(
+                    &spec,
+                    repository,
+                    reference,
+                    &arch,
+                    &stage,
+                    digest.as_deref(),
+                ))
+                .await?;
+                let digest = &info["imageDigest"];
+                if existing.first().is_some_and(|row| row["digest"] == *digest) {
+                    let current_root = root.clone();
+                    let current_spec = spec.clone();
+                    let current_arch = arch.clone();
+                    let expected = digest.clone();
+                    if blocking(move || {
+                        confirm_current(&current_root, &current_spec, &current_arch, &expected)
+                    })
+                    .await?
+                    {
+                        return Ok(json!({
+                            "operation": "update",
+                            "runtime": spec.name,
+                            "architecture": arch,
+                            "status": "up-to-date",
+                            "digest": digest,
+                        }));
+                    }
+                }
+                const MAX_OCI_COMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+                const MAX_OCI_EXPANDED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+                const MAX_OCI_ENTRIES: usize = 100_000;
+                backend(&[
+                    "import".into(),
+                    "--runtime".into(),
+                    spec.name.clone(),
+                    "--work".into(),
+                    stage.display().to_string(),
+                    "--blobs".into(),
+                    root.join(".blobs").display().to_string(),
+                    "--max-compressed".into(),
+                    MAX_OCI_COMPRESSED_BYTES.to_string(),
+                    "--max-expanded".into(),
+                    MAX_OCI_EXPANDED_BYTES.to_string(),
+                    "--max-entries".into(),
+                    MAX_OCI_ENTRIES.to_string(),
+                ])
+                .await?;
+                let validate_stage = stage.clone();
+                let validate_spec = spec.clone();
+                let validate_arch = arch.clone();
+                blocking(move || validate_spec.validate(&validate_stage, &validate_arch)).await?;
             }
         }
-        backend(&["import".into(),"--runtime".into(),spec.name.clone(),"--work".into(),stage.display().to_string(),"--blobs".into(),root.join(".blobs").display().to_string(),"--max-compressed".into(),(512u64*1024*1024).to_string(),"--max-expanded".into(),(2u64*1024*1024*1024).to_string(),"--max-entries".into(),"100000".into()]).await?;
-        let validate_stage=stage.clone(); let name=spec.name.clone();let validate_arch=arch.clone();
-        blocking(move || locallycloud_compute::runtime_pack::validate(&validate_stage,&name,&validate_arch)).await?;
-        let publish_root=root.clone();let publish_stage=stage.clone();
-        blocking(move || publish(&publish_root,&spec,&arch,&publish_stage,update)).await
-    }.await;
+        let publish_root = root.clone();
+        let publish_stage = stage.clone();
+        blocking(move || publish(&publish_root, &spec, &arch, &publish_stage, update)).await
+    }
+    .await;
     let cleanup = stage.clone();
     let _ = blocking(move || {
         if cleanup.exists() {
@@ -913,11 +1048,11 @@ fn rollback(root: &Path, spec: &Runtime, arch: &str) -> io::Result<Value> {
     let current = resolve_version(&root, &active, spec, arch)?;
     let old = resolve_version(&root, &prior, spec, arch)
         .map_err(|_| failure("no previous version is available for rollback"))?;
-    locallycloud_compute::runtime_pack::validate(&old, &spec.name, arch)?;
+    spec.validate(&old, arch)?;
     publish_pointers(&root, spec, arch, &old, Some(&current))?;
     let manifest = metadata(&old)?;
     Ok(
-        json!({"operation":"rollback","runtime":spec.name,"architecture":arch,"status":"rolled-back","digest":manifest["source"]["imageDigest"],"previousDigest":metadata(&current)?["source"]["imageDigest"]}),
+        json!({"operation":"rollback","runtime":spec.name,"architecture":arch,"status":"rolled-back","digest":pack_digest(&manifest),"previousDigest":pack_digest(&metadata(&current)?)}),
     )
 }
 
@@ -1032,7 +1167,7 @@ fn remove(root: &Path, spec: &Runtime, arch: &str) -> io::Result<Value> {
         }
         leases.push(
             lock(&path.join(".lease"), libc::LOCK_EX | libc::LOCK_NB).map_err(|_| {
-                failure("runtime is in use; stop its functions or server before removing it")
+                failure("runtime is in use; wait for active work to finish before removing it")
             })?,
         );
     }
@@ -1097,7 +1232,7 @@ pub async fn execute(options: &Options) -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     }
-    let root = directory(options)?;
+    let root = directory(options).await?;
     let check_root = root.clone();
     blocking(move || {
         validate_location(&check_root)?;
@@ -1130,15 +1265,13 @@ pub async fn execute(options: &Options) -> Result<(), String> {
                     let arch = row["architecture"]
                         .as_str()
                         .ok_or("runtime architecture missing")?;
-                    if let Some(release) =
-                        locallycloud_compute::runtime_pack::reviewed_image_digest(name, arch)
-                    {
+                    let lookup_runtime = runtime(name)?;
+                    if let Some(release) = lookup_runtime.reviewed_digest(arch) {
                         row["availableDigest"] = json!(release);
                         row["updateAvailable"] = json!(row["digest"] != release);
                         continue;
                     }
                     let lookup_root = root.clone();
-                    let lookup_runtime = runtime(name)?;
                     let lookup_arch = arch.to_owned();
                     let (resolved, _lease) = blocking(move || {
                         let root = fs::canonicalize(lookup_root)?;
@@ -1237,6 +1370,7 @@ mod tests {
             "dotnet10",
             "dotnet8",
             "provided.al2023",
+            "duckdb",
         ] {
             let options = parse(&["install".into(), name.into(), "--json".into()]).unwrap();
             assert_eq!(options.runtime.as_deref(), Some(name));
@@ -1253,6 +1387,49 @@ mod tests {
         ] {
             assert!(parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
         }
+    }
+
+    #[test]
+    fn duckdb_discovery_tracks_activation_and_holds_a_version_lease() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let spec = runtime(duckdb_runtime::NAME).unwrap();
+        let arch = architecture().unwrap();
+        assert!(duckdb_installation(&fixture.0).unwrap().is_none());
+
+        let stage = fixture.0.join("duckdb-stage");
+        private(&stage.join(duckdb_runtime::EXTENSIONS)).unwrap();
+        let digest = duckdb_runtime::digest(arch);
+        fs::write(
+            stage.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "runtime":spec.name,"architecture":arch,"source":{"artifactDigest":digest},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for name in [
+            "duckdb",
+            "extensions/avro.duckdb_extension",
+            "extensions/iceberg.duckdb_extension",
+        ] {
+            let path = stage.join(name);
+            fs::write(&path, "fixture").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        publish(&fixture.0, &spec, arch, &stage, false).unwrap();
+
+        let pack = duckdb_installation(&fixture.0).unwrap().unwrap();
+        assert!(pack.executable.starts_with(fixture.0.join(".versions")));
+        assert_eq!(pack.executable.parent(), pack.extensions.parent());
+        assert!(remove(&fixture.0, &spec, arch).is_err());
+        drop(pack);
+        assert_eq!(
+            remove(&fixture.0, &spec, arch).unwrap()["status"],
+            "removed"
+        );
+        assert!(duckdb_installation(&fixture.0).unwrap().is_none());
     }
 
     #[test]
