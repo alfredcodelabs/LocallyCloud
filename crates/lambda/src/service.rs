@@ -26,8 +26,9 @@ use tokio::task::JoinHandle;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::correlation::CorrelationContext;
 use locallycloud_core::integration::lambda::{
-    LambdaCallContext, LambdaFunctionError, LambdaInternalApi, LambdaInternalError,
-    LambdaInvokeOutput, LambdaInvokeRequest, SensitivePayload, MAX_TRACE_HEADER_LEN,
+    read_s3_deployment_package, LambdaCallContext, LambdaFunctionError, LambdaInternalApi,
+    LambdaInternalError, LambdaInvokeOutput, LambdaInvokeRequest, SensitivePayload,
+    MAX_TRACE_HEADER_LEN,
 };
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 use locallycloud_ec2::Ec2Handler;
@@ -502,17 +503,14 @@ impl LambdaHandler {
             )
             .await;
         let status = response.status();
-        let body = axum::body::to_bytes(
-            response.into_body(),
-            crate::code_store::MAX_UNZIPPED_SIZE as usize,
-        )
-        .await
-        .map_err(|_| LambdaError::InternalError("could not read S3 object response".into()))?;
         if !status.is_success() {
             return Err(LambdaError::InvalidParameterValue(format!(
                 "could not fetch s3://{bucket}/{key} ({status})"
             )));
         }
+        let body = read_s3_deployment_package(response)
+            .await
+            .map_err(|_| LambdaError::InternalError("could not read S3 object response".into()))?;
         Ok(body.to_vec())
     }
 

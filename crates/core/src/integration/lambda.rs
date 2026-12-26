@@ -1,8 +1,13 @@
 //! Typed, protocol-neutral Lambda invocation for native service integrations.
 
-use std::fmt;
+use std::{error::Error, fmt};
 
 use async_trait::async_trait;
+use axum::body::to_bytes;
+use axum::response::Response;
+use bytes::Bytes;
+use http::header::CONTENT_LENGTH;
+use http_body_util::LengthLimitError;
 
 /// Contract version understood by the registry and internal callers.
 pub const LAMBDA_INTERNAL_API_VERSION: u16 = 1;
@@ -11,6 +16,72 @@ pub const LAMBDA_INTERNAL_API_VERSION: u16 = 1;
 pub const MAX_SYNC_PAYLOAD_BYTES: usize = 6 * 1024 * 1024;
 /// AWS maximum payload of an asynchronous (`Event`) invocation.
 pub const MAX_ASYNC_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+/// LocallyCloud's buffer ceiling for S3-backed Lambda deployment archives.
+pub const MAX_S3_DEPLOYMENT_PACKAGE_BYTES: usize = 250 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DeploymentPackageReadError {
+    #[error("S3 deployment package exceeds the LocallyCloud package download limit of {MAX_S3_DEPLOYMENT_PACKAGE_BYTES} bytes")]
+    TooLarge,
+    #[error("Could not read S3 deployment package")]
+    Read,
+}
+
+/// Buffer a successful S3 response before transferring its archive to Lambda.
+pub async fn read_s3_deployment_package(
+    response: Response,
+) -> Result<Bytes, DeploymentPackageReadError> {
+    read_deployment_package(response, MAX_S3_DEPLOYMENT_PACKAGE_BYTES).await
+}
+
+async fn read_deployment_package(
+    response: Response,
+    limit: usize,
+) -> Result<Bytes, DeploymentPackageReadError> {
+    if response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(DeploymentPackageReadError::TooLarge);
+    }
+    to_bytes(response.into_body(), limit)
+        .await
+        .map_err(|error| match error.source() {
+            Some(source) if source.is::<LengthLimitError>() => DeploymentPackageReadError::TooLarge,
+            _ => DeploymentPackageReadError::Read,
+        })
+}
+
+#[cfg(test)]
+mod deployment_package_tests {
+    use super::*;
+    use axum::body::Body;
+
+    #[tokio::test]
+    async fn actual_body_limit_applies_even_without_an_accurate_content_length() {
+        let payload = Bytes::from_static(b"zip");
+        let limit = payload.len();
+        let exact = Response::new(Body::from(payload.clone()));
+        assert_eq!(
+            read_deployment_package(exact, limit).await.unwrap(),
+            payload
+        );
+
+        for declared_length in [None, Some(limit)] {
+            let mut response = Response::new(Body::from("zip!"));
+            if let Some(length) = declared_length {
+                response.headers_mut().insert(CONTENT_LENGTH, length.into());
+            }
+            assert!(matches!(
+                read_deployment_package(response, limit).await,
+                Err(DeploymentPackageReadError::TooLarge)
+            ));
+        }
+    }
+}
 
 /// Layer archive downloads carry their own short-lived authorization capability.
 /// Keep the anonymous front-door exception narrower than the layer management API.

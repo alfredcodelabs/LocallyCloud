@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use locallycloud_core::handler::ServiceRequest;
 use locallycloud_core::integration::dynamodb::TTL_ATTRIBUTE_NAME_MAX_BYTES;
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
+use locallycloud_core::integration::lambda::read_s3_deployment_package;
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 
 use crate::error::CfnError;
@@ -6353,14 +6354,18 @@ impl Provisioner {
                 path.push_str("?versionId=");
                 path.push_str(&enc(version));
             }
-            let (status, bytes) = self
-                .call("s3", Method::GET, &path, path_host(), Bytes::new())
+            let response = self
+                .call_response("s3", Method::GET, &path, path_host(), Bytes::new())
                 .await?;
-            if !(200..300).contains(&status) {
+            let status = response.status().as_u16();
+            if !response.status().is_success() {
                 return Err(CfnError::ResourceFailed(format!(
                     "fetching Lambda code s3://{bucket}/{key} failed ({status})"
                 )));
             }
+            let bytes = read_s3_deployment_package(response)
+                .await
+                .map_err(|error| CfnError::ResourceFailed(error.to_string()))?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             return Ok(json!({ "ZipFile": b64 }));
         }
@@ -7060,6 +7065,24 @@ impl Provisioner {
         headers: HeaderMap,
         body: Bytes,
     ) -> Result<(u16, Bytes), CfnError> {
+        let response = self
+            .call_response(service, method, path, headers, body)
+            .await?;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .map_err(|_| CfnError::Internal)?;
+        Ok((status, bytes))
+    }
+
+    async fn call_response(
+        &self,
+        service: &str,
+        method: Method,
+        path: &str,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Result<axum::response::Response, CfnError> {
         let registry = self.registry.upgrade().ok_or(CfnError::Internal)?;
         let handler = registry
             .native_handler(&ServiceName::new(service))
@@ -7196,10 +7219,7 @@ impl Provisioner {
             status,
             "CloudFormation native resource call returned"
         );
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .map_err(|_| CfnError::Internal)?;
-        Ok((status, bytes))
+        Ok(response)
     }
 }
 

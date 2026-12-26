@@ -108,6 +108,54 @@ async fn fixture() -> (Arc<ServiceRegistry>, Provisioner, String, Vec<u8>) {
 }
 
 #[tokio::test]
+async fn s3_deployment_package_rejects_oversized_response_before_publishing() {
+    use locallycloud_core::handler::NativeHandler;
+    use locallycloud_core::integration::lambda::MAX_S3_DEPLOYMENT_PACKAGE_BYTES;
+    use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
+
+    struct OversizedArtifact;
+
+    #[async_trait::async_trait]
+    impl NativeHandler for OversizedArtifact {
+        async fn handle(&self, request: ServiceRequest) -> axum::response::Response {
+            assert_eq!(request.method, Method::GET);
+            assert_eq!(request.uri.query(), Some("versionId=original"));
+            http::Response::builder()
+                .header(
+                    http::header::CONTENT_LENGTH,
+                    MAX_S3_DEPLOYMENT_PACKAGE_BYTES + 1,
+                )
+                .body(axum::body::Body::from(archive(b"valid zip")))
+                .unwrap()
+        }
+    }
+
+    let registry = ServiceRegistry::with_known_services();
+    locallycloud_lambda::register(&registry);
+    registry.register_native(
+        ServiceName::new("s3"),
+        ServiceMetadata::new(AwsProtocol::RestXml, None),
+        Arc::new(OversizedArtifact),
+    );
+    let provisioner = Provisioner::new(Arc::downgrade(&registry), REGION.into(), OWNER.into());
+    let props = json!({"LayerName":"shared", "Content":{
+        "S3Bucket":BUCKET, "S3Key":"layers/shared.zip", "S3ObjectVersion":"original"
+    }});
+    assert!(matches!(
+        provisioner.provision("Layer", "stack", LAYER, &props).await,
+        Err(CfnError::ResourceFailed(message)) if message.contains("package download limit")
+    ));
+    let (status, _) = lambda(
+        &registry,
+        Method::GET,
+        &version_path("shared", 1),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
 async fn native_layers_use_versioned_artifacts_and_deferred_replacement() {
     use sha2::{Digest, Sha256};
     let (registry, p, artifact_version, original) = fixture().await;

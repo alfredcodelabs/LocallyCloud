@@ -451,13 +451,11 @@ async fn dry_run_and_revision_preconditions_leave_persisted_function_unchanged()
 #[tokio::test]
 async fn reserved_concurrency_get_function_restart_failure_and_delete() {
     use std::os::unix::fs::PermissionsExt;
-    let root = std::env::current_dir()
-        .unwrap()
-        .join(".kiro/localcloud-tmp")
-        .join(format!("lambda-reservation-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let db = Arc::new(StateDb::open(root.join("state.sqlite3")).unwrap());
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let db = Arc::new(StateDb::open(root.path().join("state.sqlite3")).unwrap());
     let handler = restore_handler(db.clone(), 0x63).unwrap();
     assert_eq!(
         call(
@@ -481,6 +479,7 @@ async fn reserved_concurrency_get_function_restart_failure_and_delete() {
         .0,
         200
     );
+    handler.shutdown().await;
     drop(handler);
     let restored = restore_handler(db.clone(), 0x63).unwrap();
     assert_eq!(
@@ -549,6 +548,7 @@ async fn reserved_concurrency_get_function_restart_failure_and_delete() {
             .get_reserved_concurrency("000000000000", "us-east-1", "reserved"),
         Some(Some(4))
     );
+    compatible.shutdown().await;
     drop((smaller, compatible));
     let (status, body) = call(
         &restored,
@@ -630,6 +630,7 @@ async fn reserved_concurrency_get_function_restart_failure_and_delete() {
         .0,
         204
     );
+    restored.shutdown().await;
     drop(restored);
     let cleared = restore_handler(db.clone(), 0x63).unwrap();
     assert!(call(
@@ -657,6 +658,7 @@ async fn reserved_concurrency_get_function_restart_failure_and_delete() {
         .0,
         204
     );
+    cleared.shutdown().await;
     drop(cleared);
     let deleted = restore_handler(db.clone(), 0x63).unwrap();
     assert_eq!(
@@ -670,9 +672,10 @@ async fn reserved_concurrency_get_function_restart_failure_and_delete() {
         .0,
         404
     );
+    deleted.shutdown().await;
     drop(deleted);
     drop(db);
-    std::fs::remove_dir_all(root).unwrap();
+    root.close().unwrap();
 }
 
 #[tokio::test]
