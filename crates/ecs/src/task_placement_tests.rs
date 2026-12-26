@@ -20,11 +20,15 @@ impl ContainerInstanceRuntime for Runtime {
     async fn verify_registration(
         &self,
         _: &ServiceRequest,
-        _: &str,
+        document: &str,
         _: &str,
     ) -> Result<VerifiedContainerInstance, ContainerInstanceVerificationError> {
         Ok(VerifiedContainerInstance {
-            instance_id: "i-placement".into(),
+            instance_id: match document {
+                "fixture-second" => "i-alternate",
+                _ => "i-placement",
+            }
+            .into(),
             boot_id: "current-boot".into(),
             cpu_units: 1024,
             memory_mib: 768,
@@ -125,6 +129,7 @@ impl TaskRuntime for Runtime {
 struct BridgeTargets {
     calls: Mutex<Vec<String>>,
     refuse_deregistration: std::sync::atomic::AtomicBool,
+    alternate_target_initial: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -149,13 +154,23 @@ impl NativeHandler for BridgeTargets {
                 "<Key>deregistration_delay.timeout_seconds</Key><Value>0</Value>"
             }
             "RegisterTargets" | "DescribeTargetHealth" | "DeregisterTargets" => {
-                assert!(body.contains("Targets.member.1.Id=i-placement"), "{body}");
+                let alternate = body.contains("Targets.member.1.Id=i-alternate");
+                assert!(
+                    alternate || body.contains("Targets.member.1.Id=i-placement"),
+                    "{body}"
+                );
                 assert!(body.contains("Targets.member.1.Port=49152"), "{body}");
                 self.calls.lock().unwrap().push(action.into());
                 if action == "DeregisterTargets"
                     && self.refuse_deregistration.load(Ordering::SeqCst)
                 {
                     return Response::builder().status(503).body(Body::empty()).unwrap();
+                }
+                if action == "DescribeTargetHealth"
+                    && alternate
+                    && self.alternate_target_initial.load(Ordering::SeqCst)
+                {
+                    return Response::new(Body::from("<State>initial</State>"));
                 }
                 "<State>healthy</State>"
             }
@@ -254,6 +269,207 @@ async fn bridge_service_uses_the_instance_and_allocated_port_until_deregistered(
             "DeregisterTargets"
         ]
     );
+}
+
+// https://docs.aws.amazon.com/AmazonECS/latest/developerguide/container-instance-draining.html
+#[tokio::test]
+async fn draining_preserves_standalone_tasks_and_waits_for_healthy_replacements() {
+    use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
+    use locallycloud_core::registry::{ServiceMetadata, ServiceName, ServiceRegistry};
+    use std::sync::atomic::Ordering;
+
+    let registry = ServiceRegistry::with_known_services();
+    let targets = Arc::new(BridgeTargets::default());
+    targets
+        .alternate_target_initial
+        .store(true, Ordering::SeqCst);
+    registry.register_native(
+        ServiceName::new("elasticloadbalancing"),
+        ServiceMetadata::new(AwsProtocol::Query, None),
+        targets.clone(),
+    );
+    let dispatcher = Arc::new(InternalDispatcher::new(
+        registry.clone(),
+        ProxyConfig {
+            backend_url: "http://127.0.0.1:1".into(),
+            upstream_timeout: std::time::Duration::from_secs(1),
+        },
+        LegacyHealth::new(false),
+        REGION.into(),
+        ACCOUNT.into(),
+    ));
+    let runtime = Arc::new(Runtime::default());
+    let mut handler =
+        EcsHandler::with_dispatcher(Some(runtime.clone()), dispatcher, Arc::downgrade(&registry));
+    handler.container_runtime = Some(runtime);
+    call(
+        &handler,
+        "CreateCluster",
+        json!({"clusterName":"placement"}),
+    )
+    .await;
+    let register_host = |document: &str| {
+        json!({
+            "cluster":"placement", "instanceIdentityDocument":document, "instanceIdentityDocumentSignature":"fixture-proof"
+        })
+    };
+    let first = call(
+        &handler,
+        "RegisterContainerInstance",
+        register_host("fixture-document"),
+    )
+    .await;
+    let host = &first["containerInstance"]["containerInstanceArn"];
+    call(
+        &handler,
+        "RegisterTaskDefinition",
+        json!({
+            "family":"bridge-worker", "requiresCompatibilities":["EC2"], "networkMode":"bridge",
+            "containerDefinitions":[{"name":"main", "image":"fixture:latest", "memory":128,
+                "portMappings":[{"containerPort":8080,"hostPort":0}]}]
+        }),
+    )
+    .await;
+    let standalone_request =
+        json!({"cluster":"placement", "taskDefinition":"bridge-worker", "launchType":"EC2"});
+    let standalone = call(&handler, "RunTask", standalone_request.clone()).await;
+    let standalone = standalone["tasks"][0]["taskArn"].as_str().unwrap();
+    call(&handler, "CreateService", json!({
+        "cluster":"placement", "serviceName":"bridge", "launchType":"EC2", "taskDefinition":"bridge-worker",
+        "desiredCount":2, "deploymentConfiguration":{"minimumHealthyPercent":100,"maximumPercent":200},
+        "loadBalancers":[{
+            "targetGroupArn":format!("arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:targetgroup/web/1234"),
+            "containerName":"main", "containerPort":8080
+        }]
+    })).await;
+    let scope = Scope {
+        account: ACCOUNT.into(),
+        region: REGION.into(),
+    };
+    let key = (scope.clone(), "placement".into(), "bridge".into());
+    let previous = {
+        let _guard = handler.reconcile_lock.lock().await;
+        handler.reconcile_service(&key).await.unwrap();
+        handler.state.lock().unwrap().services[&key].tasks.clone()
+    };
+    assert_eq!(previous.len(), 2);
+    {
+        let _guard = handler.reconcile_lock.lock().await;
+        let task_key = (scope.clone(), previous[0].clone());
+        handler
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .status = "STOPPING".into();
+        assert!(!handler
+            .replacements_ready(&scope, &[], &previous, &[])
+            .await
+            .unwrap());
+        assert!(handler
+            .replacements_ready(&scope, &[], &previous, &previous)
+            .await
+            .unwrap());
+        handler
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .status = "RUNNING".into();
+    }
+    let drained = call(
+        &handler,
+        "UpdateContainerInstancesState",
+        json!({
+            "cluster":"placement", "containerInstances":[host], "status":"DRAINING"
+        }),
+    )
+    .await;
+    assert_eq!(drained["containerInstances"][0]["runningTasksCount"], 3);
+    let blocked = handler
+        .handle(tests::request(
+            "RunTask",
+            standalone_request,
+            ACCOUNT,
+            REGION,
+        ))
+        .await;
+    assert_eq!(blocked.status(), 400);
+    let body = axum::body::to_bytes(blocked.into_body(), MAX_BODY)
+        .await
+        .unwrap();
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["__type"], "ClientException");
+    assert_eq!(
+        error["message"],
+        "No Container Instances were found in your cluster."
+    );
+    {
+        let _guard = handler.reconcile_lock.lock().await;
+        assert!(matches!(
+            handler.reconcile_service(&key).await,
+            Err(EcsError::Client(_))
+        ));
+        let state = handler.state.lock().unwrap();
+        for arn in &previous {
+            assert_eq!(state.tasks[&(scope.clone(), arn.clone())].status, "RUNNING");
+        }
+    }
+
+    let second = call(
+        &handler,
+        "RegisterContainerInstance",
+        register_host("fixture-second"),
+    )
+    .await;
+    let alternate = second["containerInstance"]["containerInstanceArn"]
+        .as_str()
+        .unwrap();
+    let _guard = handler.reconcile_lock.lock().await;
+    handler.reconcile_service(&key).await.unwrap();
+    handler.reconcile_service(&key).await.unwrap();
+    {
+        let state = handler.state.lock().unwrap();
+        assert_eq!(state.services[&key].tasks.len(), 4);
+        for arn in &previous {
+            assert_eq!(state.tasks[&(scope.clone(), arn.clone())].status, "RUNNING");
+        }
+    }
+    targets
+        .alternate_target_initial
+        .store(false, Ordering::SeqCst);
+    handler.reconcile_service(&key).await.unwrap();
+    let state = handler.state.lock().unwrap();
+    for arn in previous {
+        let old = &state.tasks[&(scope.clone(), arn)];
+        assert_eq!(old.status, "STOPPED");
+        assert_eq!(
+            old.stopped_reason.as_deref(),
+            Some("Service bridge: container instance is in DRAINING state")
+        );
+    }
+    assert_eq!(
+        state.tasks[&(scope.clone(), standalone.into())].status,
+        "RUNNING"
+    );
+    let active = &state.services[&key].tasks;
+    assert_eq!(active.len(), 2);
+    for arn in active {
+        let replacement = &state.tasks[&(scope.clone(), arn.clone())];
+        assert_eq!(
+            replacement
+                .ec2
+                .as_ref()
+                .unwrap()
+                .placement
+                .container_instance_arn,
+            alternate
+        );
+    }
 }
 
 // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DeploymentConfiguration.html

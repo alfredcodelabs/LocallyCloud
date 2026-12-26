@@ -52,16 +52,22 @@ impl EcsHandler {
             | "DeregisterContainerInstance" => {
                 vec![scope.cluster_arn(&cluster()?)]
             }
-            "DescribeContainerInstances" => {
+            "DescribeContainerInstances" | "UpdateContainerInstancesState" => {
+                let maximum = if operation == "UpdateContainerInstancesState" {
+                    let entries = input["containerInstances"].as_array().ok_or_else(|| {
+                        EcsError::Serialization("Invalid ECS request body".into())
+                    })?;
+                    container_instances::validate_update_batch_size(entries.len())?;
+                    container_instances::MAX_UPDATED_CONTAINER_INSTANCES
+                } else {
+                    container_instances::MAX_CONTAINER_INSTANCES
+                };
                 let cluster = cluster()?;
-                strings(
-                    &input["containerInstances"],
-                    container_instances::MAX_CONTAINER_INSTANCES,
-                )?
-                .into_iter()
-                .filter_map(|identifier| scope.container_instance_id(&cluster, identifier))
-                .map(|id| scope.container_instance_arn(&cluster, id))
-                .collect()
+                strings(&input["containerInstances"], maximum)?
+                    .into_iter()
+                    .filter_map(|identifier| scope.container_instance_id(&cluster, identifier))
+                    .map(|id| scope.container_instance_arn(&cluster, id))
+                    .collect()
             }
             "DescribeClusters" => match input.get("clusters") {
                 Some(values) => strings(values, 100)?
@@ -118,6 +124,7 @@ impl EcsHandler {
                 | "ListTasks"
                 | "ListServices"
                 | "DescribeContainerInstances"
+                | "UpdateContainerInstancesState"
         ) {
             context.insert("ecs:cluster".into(), vec![scope.cluster_arn(&cluster()?)]);
         }

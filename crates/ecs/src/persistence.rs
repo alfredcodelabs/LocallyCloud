@@ -30,6 +30,25 @@ impl Persistence {
         self.save_on(&self.database.connection()?, scope, kind, name, value)
     }
 
+    pub(super) fn save_many(
+        &self,
+        scope: &Scope,
+        kind: &str,
+        values: impl IntoIterator<Item = (String, Value)>,
+    ) -> Result<(), PersistError> {
+        let mut values = values.into_iter().peekable();
+        if values.peek().is_none() {
+            return Ok(());
+        }
+        let mut connection = self.database.connection()?;
+        let transaction = connection.transaction()?;
+        for (name, value) in values {
+            self.save_on(&transaction, scope, kind, &name, &value)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     fn save_on(
         &self,
         connection: &rusqlite::Connection,

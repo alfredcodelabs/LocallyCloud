@@ -132,6 +132,7 @@ impl EcsHandler {
             let state = self.state.lock().map_err(|_| EcsError::Internal)?;
             state
                 .cluster_container_instances(scope, cluster)
+                .filter(|record| record.eligible_for_placement())
                 .map(|record| {
                     let placement = record.placement(scope);
                     let usage =

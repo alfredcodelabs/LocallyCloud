@@ -1,5 +1,5 @@
 use locallycloud_core::integration::authorization::Refusal;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -1178,6 +1178,10 @@ impl EcsHandler {
             }
             "DescribeContainerInstances" => {
                 self.describe_container_instances(decode(&request.body)?, &Scope::new(request))
+                    .await
+            }
+            "UpdateContainerInstancesState" => {
+                self.update_container_instances_state(decode(&request.body)?, &Scope::new(request))
                     .await
             }
             _ => {
@@ -2731,21 +2735,35 @@ impl EcsHandler {
             .ok_or(EcsError::Internal)?;
         let runtime = self.runtime.as_ref().ok_or(EcsError::Internal)?;
         let mut active = service.tasks.clone();
+        let mut draining = BTreeSet::new();
+        let drain_reason = || {
+            format!(
+                "Service {}: container instance is in DRAINING state",
+                service.name
+            )
+        };
         for arn in &service.tasks {
-            let record = self
-                .state
-                .lock()
-                .map_err(|_| EcsError::Internal)?
-                .tasks
-                .get(&(scope.clone(), arn.clone()))
-                .cloned()
-                .ok_or(EcsError::Internal)?;
-            if record.status == "STOPPING" {
+            let (record, on_draining_instance) = {
+                let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+                let record = state
+                    .tasks
+                    .get(&(scope.clone(), arn.clone()))
+                    .ok_or(EcsError::Internal)?;
+                (
+                    record.clone(),
+                    state.task_on_draining_instance(scope, record),
+                )
+            };
+            if on_draining_instance {
+                draining.insert(arn.as_str());
+            }
+            let drain_pending = on_draining_instance && record.status == "PENDING";
+            if record.status == "STOPPING" || drain_pending {
                 self.stop_task(
                     StopTask {
                         cluster: Some(cluster.clone()),
                         task: arn.clone(),
-                        _reason: None,
+                        _reason: drain_pending.then(&drain_reason),
                     },
                     scope,
                 )
@@ -2826,7 +2844,7 @@ impl EcsHandler {
                 }
             }
         }
-        let mut retiring = self.replacement_tasks(scope, &active)?;
+        let mut retiring = self.replacement_tasks(scope, &active, &draining)?;
         while active.len() > service.desired {
             let Some(arn) = retiring.first().or_else(|| active.last()).cloned() else {
                 break;
@@ -2842,8 +2860,8 @@ impl EcsHandler {
             self.stop_task(
                 StopTask {
                     cluster: Some(cluster.clone()),
+                    _reason: draining.contains(arn.as_str()).then(&drain_reason),
                     task: arn.clone(),
-                    _reason: None,
                 },
                 scope,
             )
@@ -2907,8 +2925,8 @@ impl EcsHandler {
                 .stop_task(
                     StopTask {
                         cluster: Some(cluster.clone()),
+                        _reason: draining.contains(arn.as_str()).then(&drain_reason),
                         task: arn.clone(),
-                        _reason: None,
                     },
                     scope,
                 )
@@ -2935,11 +2953,14 @@ impl EcsHandler {
                 }
             }
         }
-        // Keep one extra task during a rolling deployment, so existing targets stay
-        // registered while the new target starts and passes its health checks.
-        let target_count = (service.desired
-            + usize::from(service.desired > 0 && !retiring.is_empty()))
-        .min(maximum_tasks);
+        // A drain can replace every retiring task on a draining host within the deployment limit.
+        // Ordinary deployments continue rolling forward one task at a time.
+        let surge = retiring
+            .iter()
+            .filter(|arn| draining.contains(arn.as_str()))
+            .count()
+            .max(usize::from(!retiring.is_empty()));
+        let target_count = (service.desired + surge).min(maximum_tasks);
         while active.len() < target_count {
             let result = self
                 .run_task(
@@ -3081,15 +3102,21 @@ impl EcsHandler {
         }
         Ok(())
     }
-    fn replacement_tasks(&self, scope: &Scope, active: &[String]) -> Result<Vec<String>, EcsError> {
+    fn replacement_tasks(
+        &self,
+        scope: &Scope,
+        active: &[String],
+        draining: &BTreeSet<&str>,
+    ) -> Result<Vec<String>, EcsError> {
         let state = self.state.lock().map_err(|_| EcsError::Internal)?;
         Ok(active
             .iter()
             .filter(|arn| {
-                state
-                    .tasks
-                    .get(&(scope.clone(), (*arn).clone()))
-                    .is_some_and(|task| task.replacement_pending)
+                draining.contains(arn.as_str())
+                    || state
+                        .tasks
+                        .get(&(scope.clone(), (*arn).clone()))
+                        .is_some_and(|task| task.replacement_pending)
             })
             .cloned()
             .collect())
@@ -3101,22 +3128,21 @@ impl EcsHandler {
         active: &[String],
         retiring: &[String],
     ) -> Result<bool, EcsError> {
-        let replacements: Vec<_> = active
-            .iter()
-            .filter(|arn| !retiring.contains(arn))
-            .collect();
-        if replacements.is_empty() || load_balancers.is_empty() {
-            return Ok(true);
-        }
-        for arn in replacements {
-            let task = self
-                .state
-                .lock()
-                .map_err(|_| EcsError::Internal)?
-                .tasks
-                .get(&(scope.clone(), arn.clone()))
-                .cloned()
-                .ok_or(EcsError::Internal)?;
+        for arn in active.iter().filter(|arn| !retiring.contains(arn)) {
+            let task = {
+                let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+                let task = state
+                    .tasks
+                    .get(&(scope.clone(), arn.clone()))
+                    .ok_or(EcsError::Internal)?;
+                if task.status != "RUNNING" {
+                    return Ok(false);
+                }
+                if load_balancers.is_empty() {
+                    continue;
+                }
+                task.clone()
+            };
             for lb in load_balancers {
                 if self.target_health(scope, lb, &task).await? != TargetHealth::Healthy {
                     return Ok(false);

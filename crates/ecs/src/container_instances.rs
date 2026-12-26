@@ -9,11 +9,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) const ENTITY_KIND: &str = "4container-instance";
 // ListContainerInstances and DescribeContainerInstances AWS request limits.
 pub(super) const MAX_CONTAINER_INSTANCES: usize = 100;
+pub(super) const MAX_UPDATED_CONTAINER_INSTANCES: usize = 10;
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+pub(super) fn validate_update_batch_size(count: usize) -> Result<(), EcsError> {
+    if !(1..=MAX_UPDATED_CONTAINER_INSTANCES).contains(&count) {
+        return Err(EcsError::InvalidParameter(format!(
+            "containerInstances must contain 1 to {MAX_UPDATED_CONTAINER_INSTANCES} entries"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 enum ContainerInstanceStatus {
+    #[default]
     Active,
+    Draining,
     Inactive,
 }
 
@@ -94,6 +106,8 @@ pub(super) struct ContainerInstanceRecord {
     boot_id: String,
     registered_at: u64,
     version: u64,
+    #[serde(default)]
+    status: ContainerInstanceStatus,
     attributes: Vec<Attribute>,
     resources: Vec<Resource>,
     version_info: Option<VersionInfo>,
@@ -145,6 +159,14 @@ pub(super) struct DescribeContainerInstances {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct UpdateContainerInstancesState {
+    cluster: Option<String>,
+    container_instances: Vec<String>,
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct DeregisterContainerInstance {
     cluster: Option<String>,
     container_instance: String,
@@ -181,6 +203,18 @@ pub(super) struct ContainerInstanceUsage {
 }
 
 impl State {
+    pub(super) fn task_on_draining_instance(&self, scope: &Scope, task: &TaskRecord) -> bool {
+        task.ec2.as_ref().is_some_and(|reservation| {
+            scope
+                .container_instance_id(&task.cluster, &reservation.placement.container_instance_arn)
+                .and_then(|id| {
+                    self.container_instances
+                        .get(&(scope.clone(), task.cluster.clone(), id))
+                })
+                .is_some_and(|record| record.status == ContainerInstanceStatus::Draining)
+        })
+    }
+
     pub(super) fn container_instance_usage(
         &self,
         scope: &Scope,
@@ -258,6 +292,7 @@ impl State {
         if name != record.row_name()
             || record.instance_id.is_empty()
             || record.boot_id.is_empty()
+            || record.status == ContainerInstanceStatus::Inactive
             || active_cluster(self, &scope, &record.cluster).is_err()
             || self
                 .container_instance_for_ec2(&scope, &record.instance_id)
@@ -273,6 +308,10 @@ impl State {
 }
 
 impl ContainerInstanceRecord {
+    pub(super) fn eligible_for_placement(&self) -> bool {
+        self.status == ContainerInstanceStatus::Active
+    }
+
     pub(super) fn placement(&self, scope: &Scope) -> Ec2TaskPlacement {
         Ec2TaskPlacement {
             container_instance_arn: scope.container_instance_arn(&self.cluster, self.id),
@@ -524,6 +563,7 @@ impl EcsHandler {
                         .as_secs(),
                 },
                 version: existing.map_or(0, |record| record.version),
+                status: existing.map_or(ContainerInstanceStatus::Active, |record| record.status),
                 cluster: cluster.clone(),
                 instance_id: verified.instance_id,
                 boot_id: verified.boot_id,
@@ -540,8 +580,7 @@ impl EcsHandler {
                 &scope,
                 &scope.container_instance_arn(&cluster, record.id),
             );
-            let response =
-                record.response(&scope, ContainerInstanceStatus::Active, true, false, usage);
+            let response = record.response(&scope, record.status, true, false, usage);
             if changed {
                 state.insert_container_instance(scope, record);
             }
@@ -585,8 +624,19 @@ impl EcsHandler {
         let mut matches = state
             .cluster_container_instances(scope, &cluster)
             .filter(|record| {
-                matches!(input.status, None | Some(ListStatus::Active))
-                    && after.is_none_or(|id| record.id > id)
+                let status_matches = match input.status {
+                    None => record.status != ContainerInstanceStatus::Inactive,
+                    Some(ListStatus::Active) => record.eligible_for_placement(),
+                    Some(ListStatus::Draining) => {
+                        record.status == ContainerInstanceStatus::Draining
+                    }
+                    Some(
+                        ListStatus::Registering
+                        | ListStatus::Deregistering
+                        | ListStatus::RegistrationFailed,
+                    ) => false,
+                };
+                status_matches && after.is_none_or(|id| record.id > id)
             });
         let page: Vec<_> = matches
             .by_ref()
@@ -660,6 +710,93 @@ impl EcsHandler {
             .await
             .map_err(|_| EcsError::Internal)??
         };
+        Ok(self
+            .container_instances_response(scope, records, failures, tags_requested)
+            .await)
+    }
+
+    pub(super) async fn update_container_instances_state(
+        &self,
+        input: UpdateContainerInstancesState,
+        scope: &Scope,
+    ) -> Result<Value, EcsError> {
+        validate_update_batch_size(input.container_instances.len())?;
+        let status = match input.status.as_str() {
+            "ACTIVE" => ContainerInstanceStatus::Active,
+            "DRAINING" => ContainerInstanceStatus::Draining,
+            _ => {
+                return Err(EcsError::InvalidParameter(
+                    "status must be ACTIVE or DRAINING".into(),
+                ));
+            }
+        };
+        let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
+        let guard = self.reconcile_lock.clone().lock_owned().await;
+        let handler = self.fork();
+        let update_scope = scope.clone();
+        let (records, failures) = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let scope = update_scope;
+            let mut state = handler.state.lock().map_err(|_| EcsError::Internal)?;
+            active_cluster(&state, &scope, &cluster)?;
+            let mut records = Vec::new();
+            let mut failures = Vec::new();
+            let mut changes = BTreeMap::new();
+            for identifier in input.container_instances {
+                let Some(record) =
+                    scope
+                        .container_instance_id(&cluster, &identifier)
+                        .and_then(|id| {
+                            state
+                                .container_instances
+                                .get(&(scope.clone(), cluster.clone(), id))
+                        })
+                else {
+                    failures.push(json!({"arn": identifier, "reason": "MISSING"}));
+                    continue;
+                };
+                let mut record = record.clone();
+                if record.status != status {
+                    record.status = status;
+                    record.version = record.version.checked_add(1).ok_or(EcsError::Internal)?;
+                    changes.insert(record.id, record.clone());
+                }
+                let usage = state.container_instance_usage(
+                    &scope,
+                    &scope.container_instance_arn(&cluster, record.id),
+                );
+                records.push((record, usage));
+            }
+            if let Some(store) = &handler.persistence {
+                store
+                    .save_many(
+                        &scope,
+                        ENTITY_KIND,
+                        changes
+                            .values()
+                            .map(|record| (record.row_name(), json!(record))),
+                    )
+                    .map_err(|_| EcsError::Internal)?;
+            }
+            for record in changes.into_values() {
+                state.insert_container_instance(scope.clone(), record);
+            }
+            Ok::<_, EcsError>((records, failures))
+        })
+        .await
+        .map_err(|_| EcsError::Internal)??;
+        Ok(self
+            .container_instances_response(scope, records, failures, false)
+            .await)
+    }
+
+    async fn container_instances_response(
+        &self,
+        scope: &Scope,
+        records: Vec<(ContainerInstanceRecord, ContainerInstanceUsage)>,
+        failures: Vec<Value>,
+        tags_requested: bool,
+    ) -> Value {
         let mut instances = Vec::with_capacity(records.len());
         for (record, usage) in records {
             let connected = match &self.container_runtime {
@@ -675,15 +812,9 @@ impl EcsHandler {
                 }
                 None => false,
             };
-            instances.push(record.response(
-                scope,
-                ContainerInstanceStatus::Active,
-                connected,
-                tags_requested,
-                usage,
-            ));
+            instances.push(record.response(scope, record.status, connected, tags_requested, usage));
         }
-        Ok(json!({"containerInstances": instances, "failures": failures}))
+        json!({"containerInstances": instances, "failures": failures})
     }
 
     pub(super) fn deregister_container_instance(
@@ -911,10 +1042,63 @@ mod tests {
         );
         assert!(second["nextToken"].is_null());
 
+        let mut update = json!({"cluster":"hosts", "containerInstances":[arn, Uuid::nil()], "status":"DRAINING"});
+        let (status, draining) =
+            call(&handler, "UpdateContainerInstancesState", update.clone()).await;
+        assert_eq!(status, 200, "{draining}");
+        assert_eq!(draining["containerInstances"][0]["status"], "DRAINING");
+        assert_eq!(draining["containerInstances"][0]["version"], 2);
+        assert_eq!(draining["failures"][0]["reason"], "MISSING");
+        assert_eq!(
+            call(&handler, "UpdateContainerInstancesState", update.clone()).await,
+            (200, draining)
+        );
+        update["status"] = json!("INACTIVE");
+        assert_eq!(
+            call(&handler, "UpdateContainerInstancesState", update.clone())
+                .await
+                .0,
+            400
+        );
+        update["status"] = json!("ACTIVE");
+
         let mut restored = EcsHandler::new();
         restored.state = Arc::new(Mutex::new(persistence.restore().unwrap()));
         restored.persistence = Some(persistence.clone());
         restored.container_runtime = Some(runtime.clone());
+        assert_eq!(
+            call(
+                &restored,
+                "ListContainerInstances",
+                json!({"cluster":"hosts", "status":"DRAINING"})
+            )
+            .await
+            .1["containerInstanceArns"],
+            json!([arn])
+        );
+        let unfiltered = call(
+            &restored,
+            "ListContainerInstances",
+            json!({"cluster":"hosts"}),
+        )
+        .await
+        .1;
+        assert_eq!(
+            unfiltered["containerInstanceArns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let active = call(
+            &restored,
+            "ListContainerInstances",
+            json!({"cluster":"hosts", "status":"ACTIVE"}),
+        )
+        .await
+        .1;
+        assert_eq!(active["containerInstanceArns"].as_array().unwrap().len(), 1);
+        assert_ne!(active["containerInstanceArns"][0], arn);
         *runtime.boot.lock().unwrap() = Some("boot-b".into());
         let describe = json!({"cluster":"hosts", "containerInstances":[arn.clone()]});
         assert_eq!(
@@ -931,17 +1115,25 @@ mod tests {
         );
         request["instanceIdentityDocumentSignature"] = json!("boot-b");
         request["containerInstanceArn"] = arn.clone();
+        let reregistered = call(&restored, "RegisterContainerInstance", request)
+            .await
+            .1;
         assert_eq!(
-            call(&restored, "RegisterContainerInstance", request)
-                .await
-                .1["containerInstance"]["containerInstanceArn"],
+            reregistered["containerInstance"]["containerInstanceArn"],
             arn
         );
+        assert_eq!(reregistered["containerInstance"]["status"], "DRAINING");
         assert_eq!(
             call(&restored, "DescribeContainerInstances", describe.clone())
                 .await
                 .1["containerInstances"][0]["agentConnected"],
             true
+        );
+        assert_eq!(
+            call(&restored, "UpdateContainerInstancesState", update)
+                .await
+                .1["containerInstances"][0]["status"],
+            "ACTIVE"
         );
         assert_eq!(
             call(

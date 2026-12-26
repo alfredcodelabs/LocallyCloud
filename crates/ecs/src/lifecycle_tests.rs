@@ -1628,6 +1628,69 @@ async fn public_operator_authorization_blocks_control_mutation_and_forged_guest_
 }
 
 #[tokio::test]
+async fn update_container_instances_enforces_the_batch_limit_with_or_without_iam() {
+    use container_instances::MAX_UPDATED_CONTAINER_INSTANCES;
+
+    let (handler, _, query) = fixture();
+    let (authorized_handler, _, _) = fixture();
+    let policy = Arc::new(RolePolicy::default());
+    authorized_handler
+        .registry
+        .upgrade()
+        .unwrap()
+        .register_native_with_authorization_evaluator(
+            ServiceName::new("iam"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            query,
+            policy.clone(),
+        );
+
+    for handler in [&handler, &authorized_handler] {
+        for count in [0, MAX_UPDATED_CONTAINER_INSTANCES + 1] {
+            let response = handler
+                .handle(wire_request(
+                    "UpdateContainerInstancesState",
+                    json!({"cluster":"web", "containerInstances":vec![Uuid::nil(); count], "status":"DRAINING"}),
+                ))
+                .await;
+            assert_eq!(response.status(), 400);
+            let body = axum::body::to_bytes(response.into_body(), MAX_BODY)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["__type"], "InvalidParameterException");
+            assert_eq!(
+                error["message"],
+                format!("containerInstances must contain 1 to {MAX_UPDATED_CONTAINER_INSTANCES} entries")
+            );
+        }
+        let response = handler
+            .handle(wire_request(
+                "UpdateContainerInstancesState",
+                json!({"cluster":"web", "containerInstances":vec![Uuid::nil(); MAX_UPDATED_CONTAINER_INSTANCES], "status":"DRAINING"}),
+            ))
+            .await;
+        assert_eq!(response.status(), 200);
+        let body = axum::body::to_bytes(response.into_body(), MAX_BODY)
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            result["failures"].as_array().unwrap().len(),
+            MAX_UPDATED_CONTAINER_INSTANCES
+        );
+    }
+
+    let calls = policy.operator_calls.lock().unwrap();
+    assert_eq!(calls.len(), MAX_UPDATED_CONTAINER_INSTANCES);
+    assert!(calls.iter().all(|call| {
+        call.action == "ecs:UpdateContainerInstancesState"
+            && call.resource == scope().container_instance_arn("web", Uuid::nil())
+            && call.context["ecs:cluster"] == vec![scope().cluster_arn("web")]
+    }));
+}
+
+#[tokio::test]
 async fn discovers_services_and_tasks_by_cluster_and_exact_family() {
     let (handler, _, _) = fixture();
     let mut request = input();
