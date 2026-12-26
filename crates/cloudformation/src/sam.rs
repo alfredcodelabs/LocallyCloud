@@ -183,14 +183,18 @@ fn code_uri(value: &Value) -> Result<Value, CfnError> {
         return Ok(json!({"S3Bucket": bucket, "S3Key": key}));
     }
     let props = object(value, "Function CodeUri")?;
-    only_keys(props, &["Bucket", "Key"], "CodeUri")?;
+    only_keys(props, &["Bucket", "Key", "Version"], "CodeUri")?;
     let bucket = props
         .get("Bucket")
         .ok_or_else(|| unsupported("CodeUri Bucket is required"))?;
     let key = props
         .get("Key")
         .ok_or_else(|| unsupported("CodeUri Key is required"))?;
-    Ok(json!({"S3Bucket": bucket, "S3Key": key}))
+    let mut code = json!({"S3Bucket": bucket, "S3Key": key});
+    if let Some(version) = props.get("Version") {
+        code["S3ObjectVersion"] = version.clone();
+    }
+    Ok(code)
 }
 
 /// SAM `Tracing` as a `TracingConfig.Mode`; `Disabled` is the same as omitting it.
@@ -829,6 +833,26 @@ mod tests {
         let unchanged = invalid.clone();
         assert!(transform(&mut invalid).is_err());
         assert_eq!(invalid, unchanged);
+    }
+
+    #[test]
+    fn function_code_uri_preserves_optional_s3_version() {
+        // https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-property-function-functioncode.html
+        for version in [
+            None,
+            Some(json!("version-1")),
+            Some(json!({"Ref":"ArtifactVersion"})),
+        ] {
+            let mut uri = json!({"Bucket":"artifacts","Key":"worker.zip"});
+            let mut expected = json!({"S3Bucket":"artifacts","S3Key":"worker.zip"});
+            if let Some(version) = version {
+                uri["Version"] = version.clone();
+                expected["S3ObjectVersion"] = version;
+            }
+            let mut raw = template(json!({}), json!({"CodeUri":uri}));
+            transform(&mut raw).unwrap();
+            assert_eq!(raw["Resources"]["Worker"]["Properties"]["Code"], expected);
+        }
     }
 
     #[test]
