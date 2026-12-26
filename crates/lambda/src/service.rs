@@ -5,6 +5,7 @@ mod durability;
 #[cfg(test)]
 mod event_invoke_tests;
 mod event_sources;
+mod execution;
 pub(crate) mod function_state_events;
 mod layer_download;
 #[cfg(test)]
@@ -34,7 +35,7 @@ use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, Ser
 use locallycloud_ec2::Ec2Handler;
 
 use crate::concurrency::ConcurrencyLimiter;
-const EXECUTION_UNAVAILABLE: &str = "Lambda invocation is disabled: no compute executor is available. Install crun or youki, ensure a rootless systemd user session and a writable Lambda work directory, and check startup diagnostics.";
+const EXECUTION_UNAVAILABLE: &str = "Lambda invocation is disabled: no compute executor is available. Install crun or youki, ensure a rootless systemd user session and a writable Lambda work directory, and check the emulator diagnostics.";
 use crate::control_plane::{
     create_alias, create_function_url_config, create_function_with_image, delete_alias,
     delete_function, delete_function_concurrency, delete_function_event_invoke_config,
@@ -58,6 +59,7 @@ use crate::esm::{
 use crate::executor::{DestinationRouter, Executor};
 use crate::model::{function_arn, resolve_function_name, FunctionStore, LayerStore, VpcConfig};
 use crate::runtime_api::Outcome;
+use execution::{DeferredExecution, Execution};
 use locallycloud_core::config::LambdaConcurrencyConfig;
 
 /// The natively-implemented Lambda service.
@@ -69,8 +71,7 @@ pub struct LambdaHandler {
     /// without creating a registry → handler → registry ownership cycle.
     registry: Weak<ServiceRegistry>,
     ec2: Mutex<Option<Arc<Ec2Handler>>>,
-    /// Present when the data plane is wired; absent handlers reject invoke with 501.
-    executor: Option<Arc<Executor>>,
+    execution: Execution,
     concurrency: Arc<ConcurrencyLimiter>,
     concurrency_config: LambdaConcurrencyConfig,
     sqs_esm_max_pollers: u32,
@@ -135,7 +136,7 @@ impl LambdaHandler {
             esm: Arc::new(EsmStore::new()),
             registry,
             ec2: Mutex::new(None),
-            executor,
+            execution: executor.map_or(Execution::Disabled, Execution::Ready),
             concurrency,
             concurrency_config: config,
             sqs_esm_max_pollers: 10,
@@ -177,6 +178,10 @@ impl LambdaHandler {
             self.persistence.lock().unwrap().clone(),
             self.registry.clone(),
         );
+        if let Execution::Deferred(execution) = &self.execution {
+            let execution = execution.clone();
+            tokio::spawn(async move { execution.resume().await });
+        }
         let controller = self.esm_controller();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -211,9 +216,7 @@ impl LambdaHandler {
 
     /// Inject the EC2 control plane used to validate Lambda VPC selections.
     pub fn attach_ec2(&self, ec2: Arc<Ec2Handler>) {
-        if let Some(executor) = &self.executor {
-            executor.attach_ec2(ec2.clone());
-        }
+        self.execution.attach_ec2(ec2.clone());
         self.store.restore_network_leases(&ec2);
         *self.ec2.lock().unwrap() = Some(ec2);
     }
@@ -222,9 +225,7 @@ impl LambdaHandler {
         &self,
         runtime: Arc<dyn crate::executor::PrivateConnectionRuntime>,
     ) {
-        if let Some(executor) = &self.executor {
-            executor.attach_private_connections(runtime);
-        }
+        self.execution.attach_private_connections(runtime);
     }
 
     fn validate_vpc_config(
@@ -1296,9 +1297,7 @@ impl LambdaHandler {
         for handle in handles {
             let _ = handle.await;
         }
-        if let Some(executor) = &self.executor {
-            executor.shutdown().await;
-        }
+        self.execution.shutdown().await;
     }
 }
 
@@ -1420,13 +1419,10 @@ impl LambdaHandler {
         let segments: Vec<&str> = path.split('/').collect();
         let name_ref = percent_decode_path(segments[2]);
 
-        let executor = match &self.executor {
-            Some(e) => e.clone(),
-            None => {
-                return LambdaError::NotImplemented(EXECUTION_UNAVAILABLE.into())
-                    .into_response(&req.request_id, Some(INVOKE_OPERATION))
-            }
-        };
+        if !self.execution.configured() {
+            return LambdaError::NotImplemented(EXECUTION_UNAVAILABLE.into())
+                .into_response(&req.request_id, Some(INVOKE_OPERATION));
+        }
 
         let owner = match crate::model::invocation_account(&name_ref, &req.region, &req.account_id)
         {
@@ -1486,6 +1482,10 @@ impl LambdaHandler {
                 if let Err(error) = validate_async_payload(&req.body) {
                     return error.into_response(&req.request_id, Some(INVOKE_OPERATION));
                 }
+                let Some(executor) = self.execution.resolve().await.cloned() else {
+                    return LambdaError::NotImplemented(EXECUTION_UNAVAILABLE.into())
+                        .into_response(&req.request_id, Some(INVOKE_OPERATION));
+                };
                 if let Err(error) = executor.validate_async_capacity(account, region, &func) {
                     return error.into_response(&req.request_id, Some(INVOKE_OPERATION));
                 }
@@ -1519,6 +1519,10 @@ impl LambdaHandler {
                     )
                     .into_response(&req.request_id, Some(INVOKE_OPERATION));
                 }
+                let Some(executor) = self.execution.resolve().await.cloned() else {
+                    return LambdaError::NotImplemented(EXECUTION_UNAVAILABLE.into())
+                        .into_response(&req.request_id, Some(INVOKE_OPERATION));
+                };
                 let payload = invoke_payload(&req.body);
                 let trace = req
                     .headers
@@ -1541,9 +1545,10 @@ impl LambdaHandler {
 
     /// Drain the warm pool for a function's `$LATEST` before completing a code/config update.
     async fn invalidate_warm(&self, region: &str, account: &str, name: &str) {
-        if let (Some(exec), Ok(resolved_name)) =
-            (&self.executor, resolve_function_name(name, region))
-        {
+        if let (Some(exec), Ok(resolved_name)) = (
+            self.execution.initialized(),
+            resolve_function_name(name, region),
+        ) {
             let key = format!("{}:$LATEST", function_arn(region, account, &resolved_name));
             exec.invalidate_warm(&key).await;
         }
@@ -1633,7 +1638,9 @@ impl LambdaHandler {
 #[async_trait]
 impl LambdaInternalApi for LambdaHandler {
     fn unavailable_reason(&self) -> Option<&'static str> {
-        self.executor.is_none().then_some(EXECUTION_UNAVAILABLE)
+        self.execution
+            .unavailable()
+            .then_some(EXECUTION_UNAVAILABLE)
     }
 
     async fn invoke(
@@ -1659,10 +1666,9 @@ impl LambdaInternalApi for LambdaHandler {
         {
             return Err(LambdaInternalError::InvalidRequest);
         }
-        let executor = self
-            .executor
-            .clone()
-            .ok_or(LambdaInternalError::Unavailable)?;
+        if !self.execution.configured() {
+            return Err(LambdaInternalError::Unavailable);
+        }
         let name = resolve_function_name(&function_name, &call.region)
             .map_err(map_internal_lambda_error)?;
         let function = self
@@ -1671,6 +1677,11 @@ impl LambdaInternalApi for LambdaHandler {
         if function.state != "Active" {
             return Err(LambdaInternalError::InvalidState);
         }
+        let executor = self
+            .execution
+            .resolve()
+            .await
+            .ok_or(LambdaInternalError::Unavailable)?;
         let executed_version = function.version.clone();
         let result = executor
             .invoke_sync_traced(
@@ -2067,6 +2078,11 @@ pub fn register_with_config(
         None,
         config,
     ));
+    register_handler(registry, &handler);
+    handler
+}
+
+fn register_handler(registry: &Arc<ServiceRegistry>, handler: &Arc<LambdaHandler>) {
     let native_handler: Arc<dyn NativeHandler> = handler.clone();
     let lambda_api: Arc<dyn LambdaInternalApi> = handler.clone();
     registry.register_native_with_lambda_api(
@@ -2075,13 +2091,9 @@ pub fn register_with_config(
         native_handler,
         lambda_api,
     );
-    handler
 }
 
-/// Register Lambda with the data plane wired: spin up the Runtime API server on an ephemeral
-/// loopback port, build the executor over the daemonless OCI runtime (`crun`/`youki`), and
-/// register a handler that can invoke. Falls back to control-plane-only when no OCI runtime is
-/// present. `aws_endpoint_url` is injected into guests for in-Guest SDK calls.
+/// Register Lambda with on-demand execution and a guest SDK endpoint.
 pub async fn register_with_execution(
     registry: &Arc<ServiceRegistry>,
     aws_endpoint_url: &str,
@@ -2139,15 +2151,24 @@ pub async fn register_with_execution_settings(
     settings: crate::config::ResolvedLambdaExecutionConfig,
 ) -> Option<Arc<LambdaHandler>> {
     let download_endpoint = layer_download_registration_endpoint(aws_endpoint_url)?;
-    let handler = register_with_execution_settings_inner(
-        registry,
-        aws_endpoint_url,
-        config,
-        sqs_esm_max_pollers,
-        settings,
-    )
-    .await?;
+    let mut handler = LambdaHandler::with_config_parts(Arc::downgrade(registry), None, config);
+    handler.sqs_esm_max_pollers = sqs_esm_max_pollers.clamp(2, 1000);
+    if settings.validate().is_ok() {
+        handler.execution = Execution::Deferred(Arc::new(DeferredExecution::new(
+            &handler,
+            aws_endpoint_url.to_owned(),
+            settings,
+        )));
+    } else {
+        tracing::error!(
+            service = "lambda",
+            cause_code = "invalid_execution_configuration",
+            "Lambda invocation disabled"
+        );
+    }
     handler.layer_download.set_endpoint(download_endpoint);
+    let handler = Arc::new(handler);
+    register_handler(registry, &handler);
     Some(handler)
 }
 
@@ -2163,135 +2184,6 @@ fn layer_download_registration_endpoint(endpoint: &str) -> Option<String> {
             None
         }
     }
-}
-
-async fn register_with_execution_settings_inner(
-    registry: &Arc<ServiceRegistry>,
-    aws_endpoint_url: &str,
-    config: LambdaConcurrencyConfig,
-    sqs_esm_max_pollers: u32,
-    settings: crate::config::ResolvedLambdaExecutionConfig,
-) -> Option<Arc<LambdaHandler>> {
-    use crate::code_store::CodeStore;
-    use crate::executor::Executor;
-    use crate::runtime_api::InvocationBroker;
-    use crate::runtime_api_server::router;
-    use locallycloud_compute::runtime::ComputeRuntime;
-    use locallycloud_compute::youki::YoukiRuntime;
-
-    if settings.validate().is_err() {
-        tracing::error!(
-            service = "lambda",
-            cause_code = "invalid_execution_configuration",
-            "Lambda invocation disabled"
-        );
-        return Some(register_with_config(registry, config));
-    }
-    let runtime = match YoukiRuntime::discover() {
-        Some(rt) => Arc::new(rt) as Arc<dyn ComputeRuntime>,
-        None => {
-            tracing::warn!(
-                service = "lambda",
-                cause_code = "compute_runtime_unavailable",
-                "no daemonless OCI runtime (crun/youki) found; Lambda invoke disabled"
-            );
-            return Some(register_with_config(registry, config));
-        }
-    };
-
-    let max_warm_total = settings.max_warm_total;
-    let memory_budget = settings.memory_budget_mb;
-    let work = settings.work_dir;
-    let directory = work.clone();
-    if !matches!(
-        tokio::task::spawn_blocking(move || locallycloud_compute::private_dir::ensure(&directory))
-            .await,
-        Ok(Ok(()))
-    ) {
-        tracing::error!(
-            service = "lambda",
-            cause_code = "work_directory_unavailable",
-            "Lambda work directory is unavailable or insecure"
-        );
-        return Some(register_with_config(registry, config));
-    }
-
-    let broker = Arc::new(InvocationBroker::new());
-    broker.require_registered_environments();
-    // Bind the Runtime API server on an ephemeral loopback port; guests reach it via the host
-    // network namespace (see YoukiRuntime egress).
-    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
-        Ok(l) => l,
-        Err(_) => {
-            tracing::error!(
-                service = "lambda",
-                cause_code = "runtime_api_listener_failed",
-                "could not bind the Lambda Runtime API; invoke disabled"
-            );
-            return Some(register_with_config(registry, config));
-        }
-    };
-    let runtime_api_base = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_default();
-    let broker_for_server = broker.clone();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router(broker_for_server)).await;
-    });
-
-    let layers = Arc::new(LayerStore::new());
-    let packs = settings.runtime_packs_dir;
-    let executor = Executor::new(
-        broker,
-        Arc::new(CodeStore::new(work.join("code"))),
-        work.join("rootfs"),
-        runtime,
-        runtime_api_base,
-        aws_endpoint_url,
-        "test",
-        "test",
-    )
-    .with_layer_store(layers)
-    .with_max_warm_total(max_warm_total)
-    .with_warm_pool_limits(settings.max_warm_per_key, settings.warm_idle_timeout_secs)
-    .with_memory_budget(memory_budget)
-    .with_service_registry(Arc::downgrade(registry))
-    .with_destination_router(Arc::new(RegistryDestinationRouter::new(Arc::downgrade(
-        registry,
-    ))))
-    .with_official_runtime_packs(packs);
-    let executor = Arc::new(executor);
-    executor.bind_arc();
-    let reaper = Arc::downgrade(&executor);
-    tokio::spawn(async move {
-        if let Some(executor) = reaper.upgrade() {
-            executor.reap_expired_warm().await;
-        }
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            let Some(executor) = reaper.upgrade() else {
-                break;
-            };
-            executor.reap_expired_warm().await;
-        }
-    });
-    let mut handler =
-        LambdaHandler::with_config_parts(Arc::downgrade(registry), Some(executor.clone()), config);
-    handler.sqs_esm_max_pollers = sqs_esm_max_pollers.clamp(2, 1000);
-    let handler = Arc::new(handler);
-    let native_handler: Arc<dyn NativeHandler> = handler.clone();
-    let lambda_api: Arc<dyn LambdaInternalApi> = handler.clone();
-    registry.register_native_with_lambda_api(
-        ServiceName::new("lambda"),
-        ServiceMetadata::new(AwsProtocol::RestJson, None),
-        native_handler,
-        lambda_api,
-    );
-    tracing::info!("Lambda data plane enabled (Runtime API on loopback, OCI runtime)");
-    Some(handler)
 }
 
 fn unsupported() -> LambdaError {

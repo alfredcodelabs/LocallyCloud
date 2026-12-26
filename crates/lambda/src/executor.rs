@@ -521,6 +521,45 @@ fn owner_marker_path(owner_dir: &Path, env_key: &str) -> PathBuf {
     owner_dir.join(format!("{env_key}.owner"))
 }
 
+fn verify_owner_directory(metadata: &std::fs::Metadata) -> io::Result<()> {
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "owner path must be a private directory of the current user",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn has_pending_recovery(root: &Path) -> io::Result<bool> {
+    let owner = rootfs_owner_dir(root)?;
+    let work = owner
+        .parent()
+        .ok_or_else(|| io::Error::other("missing Lambda work directory"))?;
+    for directory in [work, owner.as_path()] {
+        match tokio::fs::symlink_metadata(directory).await {
+            Ok(metadata) => verify_owner_directory(&metadata)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    let mut entries = tokio::fs::read_dir(owner).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|extension| extension == "owner")
+            && entry.file_type().await?.is_file()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn remove_owned_rootfs(root: &Path, env_key: &str) -> io::Result<()> {
     let path = root.join(env_key);
     match std::fs::symlink_metadata(&path) {
@@ -548,8 +587,8 @@ pub struct Executor {
     layers: Arc<LayerStore>,
     rootfs_root: PathBuf,
     runtime: Arc<dyn ComputeRuntime>,
-    ec2: Mutex<Option<Arc<Ec2Handler>>>,
-    private_connections: Mutex<Option<Arc<dyn PrivateConnectionRuntime>>>,
+    ec2: Arc<Mutex<Option<Arc<Ec2Handler>>>>,
+    private_connections: Arc<Mutex<Option<Arc<dyn PrivateConnectionRuntime>>>>,
     vpc_networks: DashMap<String, Arc<TaskNetworkLease>>,
     vpc_public_egress: DashMap<String, bool>,
     vpc_proxies: DashMap<String, Vec<tokio::task::JoinHandle<()>>>,
@@ -929,8 +968,8 @@ impl Executor {
             layers: Arc::new(LayerStore::new()),
             rootfs_root,
             runtime,
-            ec2: Mutex::new(None),
-            private_connections: Mutex::new(None),
+            ec2: Arc::default(),
+            private_connections: Arc::default(),
             vpc_networks: DashMap::new(),
             vpc_public_egress: DashMap::new(),
             vpc_proxies: DashMap::new(),
@@ -966,6 +1005,16 @@ impl Executor {
             #[cfg(test)]
             _fixture_root: None,
         }
+    }
+
+    pub(crate) fn with_network(
+        mut self,
+        ec2: Arc<Mutex<Option<Arc<Ec2Handler>>>>,
+        private_connections: Arc<Mutex<Option<Arc<dyn PrivateConnectionRuntime>>>>,
+    ) -> Self {
+        self.ec2 = ec2;
+        self.private_connections = private_connections;
+        self
     }
 
     /// Attach the EC2 control plane used for real VPC ENI and endpoint policy.
@@ -1690,16 +1739,7 @@ impl Executor {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
-        let metadata = std::fs::symlink_metadata(&owner_dir)?;
-        if !metadata.is_dir()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "owner path must be a private directory of the current user",
-            ));
-        }
+        verify_owner_directory(&std::fs::symlink_metadata(&owner_dir)?)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -4450,6 +4490,31 @@ mod tests {
         assert!(exec.environment_functions.is_empty());
         assert_eq!(exec.broker.inflight_count(), 0);
         exec.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_requires_a_marker_in_an_owned_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("lambda");
+        locallycloud_compute::private_dir::ensure(&work).unwrap();
+        let root = work.join("rootfs");
+        let owner = rootfs_owner_dir(&root).unwrap();
+        assert!(!has_pending_recovery(&root).await.unwrap());
+
+        let alternate = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(alternate.path(), &owner).unwrap();
+        assert_eq!(
+            has_pending_recovery(&root).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::remove_file(&owner).unwrap();
+
+        locallycloud_compute::private_dir::ensure(&owner).unwrap();
+        std::fs::write(owner.join(".lock"), []).unwrap();
+        assert!(!has_pending_recovery(&root).await.unwrap());
+        std::fs::write(owner_marker_path(&owner, "orphan"), ROOTFS_RUNNING).unwrap();
+        assert!(has_pending_recovery(&root).await.unwrap());
+        assert!(!root.exists());
     }
 
     #[tokio::test]

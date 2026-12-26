@@ -8,7 +8,7 @@
 //! `TooManyRequestsException` (Requirements 30.1–30.7).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::LambdaError;
 use locallycloud_core::config::LambdaConcurrencyConfig;
@@ -28,7 +28,7 @@ pub struct ConcurrencyLimiter {
     region_limit: u32,
     min_unreserved: u32,
     state: Mutex<HashMap<String, State>>,
-    metrics: Option<Arc<crate::metrics::MetricsRecorder>>,
+    metrics: OnceLock<Arc<crate::metrics::MetricsRecorder>>,
 }
 
 impl ConcurrencyLimiter {
@@ -56,8 +56,12 @@ impl ConcurrencyLimiter {
             region_limit,
             min_unreserved,
             state: Mutex::new(HashMap::new()),
-            metrics,
+            metrics: metrics.map(OnceLock::from).unwrap_or_default(),
         })
+    }
+
+    pub(crate) fn attach_metrics(&self, metrics: Arc<crate::metrics::MetricsRecorder>) {
+        let _ = self.metrics.set(metrics);
     }
 
     // Function ARNs include account and region. Bare keys are used only by unit fixtures.
@@ -78,7 +82,7 @@ impl ConcurrencyLimiter {
     }
 
     fn publish(&self, key: &str, state: &State) {
-        let Some(metrics) = &self.metrics else {
+        let Some(metrics) = self.metrics.get() else {
             return;
         };
         let Some((scope, function)) = key.split_once(":function:") else {

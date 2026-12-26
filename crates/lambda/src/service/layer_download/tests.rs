@@ -326,7 +326,7 @@ async fn registration_preserves_custom_origin_on_control_plane_fallback_and_reje
     )
     .await
     .unwrap();
-    assert!(handler.executor.is_none());
+    assert!(!handler.execution.configured());
     publish(&handler, OWNER, b"fallback");
     let mut req = request("/2018-10-31/layers/shared/versions/1");
     req.account_id = OWNER.into();

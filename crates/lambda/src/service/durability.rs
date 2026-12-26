@@ -31,7 +31,7 @@ impl LambdaHandler {
                 None
             };
             let request = req.clone();
-            let executor = self.executor.clone();
+            let execution = self.execution.clone();
             let store = self.store.clone();
             let state_events = self.state_events.clone();
             let registry = self.registry.clone();
@@ -40,8 +40,13 @@ impl LambdaHandler {
             // Keep metadata serialized and start outbox delivery even if the request disconnects.
             return tokio::spawn(async move {
                 let _guard = guard;
-                let response =
-                    Self::delete_function_request(executor, store, &request, &path_name).await?;
+                let response = Self::delete_function_request(
+                    execution.initialized().cloned(),
+                    store,
+                    &request,
+                    &path_name,
+                )
+                .await?;
                 if persistence.is_none() {
                     state_events.enqueue_memory(function_state_events::StateEvent::from_result(
                         &request,
@@ -81,7 +86,7 @@ impl LambdaHandler {
             LambdaHandler::with_config_parts(self.registry.clone(), None, self.concurrency_config);
         // Admission reads the original scope; staged changes become visible only after commit.
         staged.concurrency = self.concurrency.clone();
-        staged.executor = self.executor.clone();
+        staged.execution = self.execution.clone();
         *staged.ec2.lock().unwrap() = self.ec2.lock().unwrap().clone();
         if target.is_function() {
             staged.store = Arc::new(self.store.stage_one(account, region, &name));

@@ -6,6 +6,7 @@ pub(super) struct EsmController {
     store: Arc<FunctionStore>,
     registry: Weak<ServiceRegistry>,
     executor_available: bool,
+    execution: Execution,
     sqs_esm_max_pollers: u32,
     esm_workers: Arc<Mutex<Option<HashMap<String, EsmWorker>>>>,
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -17,7 +18,8 @@ impl LambdaHandler {
             esm: self.esm.clone(),
             store: self.store.clone(),
             registry: self.registry.clone(),
-            executor_available: self.executor.is_some(),
+            executor_available: self.execution.configured(),
+            execution: self.execution.clone(),
             sqs_esm_max_pollers: self.sqs_esm_max_pollers,
             esm_workers: self.esm_workers.clone(),
             gate: self.esm_gate.clone(),
@@ -189,7 +191,7 @@ impl EsmController {
                 .min(self.sqs_esm_max_pollers),
             _ => 1,
         };
-        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
         let Ok(mut slot) = self.esm_workers.lock() else {
             return Ok(());
         };
@@ -208,9 +210,27 @@ impl EsmController {
                     mapping.maximum_concurrency.is_some(),
                 ),
             });
+        let execution = self.execution.clone();
         let worker = tokio::spawn(async move {
             if let Some(previous) = previous {
                 let _ = previous.handle.await;
+            }
+            if matches!(execution, Execution::Deferred(_)) {
+                loop {
+                    // Wait for compute before claiming a source batch or advancing its cursor.
+                    let ready = tokio::select! {
+                        biased;
+                        _ = &mut cancelled => return,
+                        ready = execution.resolve() => ready.is_some(),
+                    };
+                    if ready {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = &mut cancelled => return,
+                        () = tokio::time::sleep(execution::COMPUTE_RETRY_INTERVAL) => {}
+                    }
+                }
             }
             run_workers(worker_count, cancelled, || {
                 let store = store.clone();
