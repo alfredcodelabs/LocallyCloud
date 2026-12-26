@@ -1162,6 +1162,93 @@ async fn parameter_validation_rejects_standard_foreign_mixed_and_history_before_
 }
 
 #[tokio::test]
+async fn shared_parameter_grants_remain_readable_during_durable_revocation() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let wait_limit = Duration::from_secs(3);
+    let path = std::env::temp_dir().join(format!("ram-revocation-{}", uuid::Uuid::new_v4()));
+    let directory = path.clone();
+    let pause = Arc::new(Mutex::new(
+        None::<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    ));
+    let before_commit = pause.clone();
+    let store = tokio::task::spawn_blocking(move || {
+        let state =
+            Arc::new(locallycloud_state::StateDb::open(directory.join("state.sqlite3")).unwrap());
+        let mut store =
+            RamStore::with_cipher(state, locallycloud_state::StateCipher::with_key(&[42; 32]))
+                .unwrap();
+        store.before_share_commit = Some(Box::new(move || {
+            let gate = before_commit.lock().unwrap().take();
+            if let Some((entered, resume)) = gate {
+                let _ = entered.send(());
+                let _ = resume.blocking_recv();
+            }
+        }));
+        store
+    })
+    .await
+    .unwrap();
+    let fixture = Fixture::new(Some(store));
+    fixture.enable().await;
+    install_parameters(&fixture);
+    let created = fixture
+        .call(
+            OWNER,
+            "/createresourceshare",
+            parameter_share_body("revocation"),
+        )
+        .await;
+    assert_eq!(created.0, 200);
+    let share = created.1["resourceShare"]["resourceShareArn"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    *pause.lock().unwrap() = Some((entered_tx, resume_rx));
+    let writer = fixture.handler.clone();
+    let revocation = tokio::spawn(async move {
+        call(
+            &writer,
+            OWNER,
+            "/disassociateresourceshare",
+            json!({"resourceShareArn":share,"resourceArns":[parameter_resource()]}),
+        )
+        .await
+    });
+    tokio::time::timeout(wait_limit, entered_rx)
+        .await
+        .expect("revocation did not reach the SQLite commit")
+        .unwrap();
+    let reader = fixture.handler.clone();
+    let mut reading = tokio::task::spawn_blocking(move || {
+        reader.parameter_grant(&parameter_resource(), OWNER, PARTICIPANT, "incarnation-one")
+    });
+    // Bound the wait on the negative control so the writer always gets released.
+    let read_before_commit = tokio::time::timeout(wait_limit, &mut reading).await;
+    resume_tx.send(()).unwrap();
+    let revoked = revocation.await.unwrap();
+    assert_eq!(revoked.0, 200, "{revoked:?}");
+    let read_after_commit = fixture
+        .handler
+        .parameter_grant(&parameter_resource(), OWNER, PARTICIPANT, "incarnation-one")
+        .unwrap();
+    drop(fixture);
+    if read_before_commit.is_err() {
+        let _ = reading.await;
+    }
+    tokio::fs::remove_dir_all(path).await.unwrap();
+    assert!(read_before_commit
+        .expect("grant lookup waited on SQLite commit")
+        .unwrap()
+        .unwrap()
+        .is_some());
+    assert!(read_after_commit.is_none());
+}
+
+#[tokio::test]
 async fn parameter_generation_and_legacy_subnet_permissions_restore_with_sql_rollback() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test-state")

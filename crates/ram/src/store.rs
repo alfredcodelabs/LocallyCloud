@@ -1,4 +1,5 @@
-//! Incremental encrypted RAM entities. External service lookups happen before this lock.
+//! Incremental encrypted RAM entities. Readers see the last published state
+//! while a writer persists its changes.
 use crate::error::RamError;
 use crate::model::*;
 use locallycloud_state::{StateCipher, StateDb};
@@ -151,16 +152,23 @@ fn remove_index<K: Ord>(
 
 pub(crate) struct RamStore {
     data: Mutex<Data>,
+    // Serialize validation, durable writes, and index publication.
+    mutation: Mutex<()>,
     database: Option<Arc<StateDb>>,
     cipher: StateCipher,
+    #[cfg(test)]
+    pub(crate) before_share_commit: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl RamStore {
     pub(crate) fn new() -> Result<Self, RamError> {
         Ok(Self {
             data: Mutex::new(Data::default()),
+            mutation: Mutex::new(()),
             database: None,
             cipher: StateCipher::ephemeral().map_err(|_| RamError::Internal)?,
+            #[cfg(test)]
+            before_share_commit: None,
         })
     }
     pub(crate) fn with_state(database: Arc<StateDb>) -> Result<Self, RamError> {
@@ -173,8 +181,11 @@ impl RamStore {
     ) -> Result<Self, RamError> {
         let store = Self {
             data: Mutex::new(Data::default()),
+            mutation: Mutex::new(()),
             database: Some(database),
             cipher,
+            #[cfg(test)]
+            before_share_commit: None,
         };
         store.load()?;
         Ok(store)
@@ -243,12 +254,8 @@ impl RamStore {
             .is_some_and(|owner| owner == management))
     }
     pub(crate) fn enable(&self, org: &str, management: &str) -> Result<(), RamError> {
-        let mut data = self.data.lock().map_err(|_| RamError::Internal)?;
-        if data
-            .enabled
-            .get(org)
-            .is_some_and(|owner| owner == management)
-        {
+        let _mutation = self.mutation.lock().map_err(|_| RamError::Internal)?;
+        if self.enabled(org, management)? {
             return Ok(());
         }
         if let Some(db) = &self.database {
@@ -262,7 +269,11 @@ impl RamStore {
                 .map_err(|_| RamError::Internal)?;
             db.connection().map_err(|_|RamError::Internal)?.execute("INSERT INTO ram_entities(account_id,region,kind,id,payload) VALUES(?1,'','organization-sharing',?2,?3) ON CONFLICT(account_id,region,kind,id) DO UPDATE SET payload=excluded.payload",params![management,org,sealed]).map_err(|_|RamError::Internal)?;
         }
-        data.enabled.insert(org.into(), management.into());
+        self.data
+            .lock()
+            .map_err(|_| RamError::Internal)?
+            .enabled
+            .insert(org.into(), management.into());
         Ok(())
     }
     pub(crate) fn share(&self, key: &ShareKey) -> Result<Option<ResourceShare>, RamError> {
@@ -332,15 +343,10 @@ impl RamStore {
         key: &TokenKey,
         fingerprint: &str,
     ) -> Result<Option<Value>, RamError> {
-        let data = self.data.lock().map_err(|_| RamError::Internal)?;
-        self.replay_locked(&data, key, fingerprint)
+        let _mutation = self.mutation.lock().map_err(|_| RamError::Internal)?;
+        self.read_replay(key, fingerprint)
     }
-    fn replay_locked(
-        &self,
-        data: &Data,
-        key: &TokenKey,
-        fingerprint: &str,
-    ) -> Result<Option<Value>, RamError> {
+    fn read_replay(&self, key: &TokenKey, fingerprint: &str) -> Result<Option<Value>, RamError> {
         let record = if let Some(db) = &self.database {
             let id = key.id();
             let encrypted:Option<Vec<u8>>=db.connection().map_err(|_|RamError::Internal)?.query_row("SELECT payload FROM ram_entities WHERE account_id=?1 AND region=?2 AND kind='token' AND id=?3",params![key.account,key.region,id],|row|row.get(0)).optional().map_err(|_|RamError::Internal)?;
@@ -361,7 +367,12 @@ impl RamStore {
                 None => None,
             }
         } else {
-            data.ephemeral_tokens.get(key).cloned()
+            self.data
+                .lock()
+                .map_err(|_| RamError::Internal)?
+                .ephemeral_tokens
+                .get(key)
+                .cloned()
         };
         match record {
             Some(record) if record.fingerprint != fingerprint => Err(RamError::IdempotentMismatch),
@@ -377,24 +388,28 @@ impl RamStore {
         token: Option<(TokenKey, String)>,
         response: Value,
     ) -> Result<Value, RamError> {
-        let mut data = self.data.lock().map_err(|_| RamError::Internal)?;
+        let _mutation = self.mutation.lock().map_err(|_| RamError::Internal)?;
         if let Some((token_key, fingerprint)) = &token {
-            if let Some(result) = self.replay_locked(&data, token_key, fingerprint)? {
+            if let Some(result) = self.read_replay(token_key, fingerprint)? {
                 return Ok(result);
             }
-            if self.database.is_none()
+        }
+        {
+            let data = self.data.lock().map_err(|_| RamError::Internal)?;
+            if token.is_some()
+                && self.database.is_none()
                 && data.ephemeral_tokens.len() >= MAX_EPHEMERAL_IDEMPOTENCY_RECORDS
             {
                 return Err(RamError::Safeguard);
             }
-        }
-        match (data.shares.get(&key), expected_revision) {
-            (None, None) => {}
-            (Some(current), Some(version)) if current.revision == version => {}
-            _ => return Err(RamError::Unavailable),
-        }
-        if let Some(share) = &candidate {
-            data.check_capacity(share)?;
+            match (data.shares.get(&key), expected_revision) {
+                (None, None) => {}
+                (Some(current), Some(version)) if current.revision == version => {}
+                _ => return Err(RamError::Unavailable),
+            }
+            if let Some(share) = &candidate {
+                data.check_capacity(share)?;
+            }
         }
         let encoded = candidate
             .as_ref()
@@ -437,8 +452,13 @@ impl RamStore {
                     .map_err(|_| RamError::Internal)?;
                 transaction.execute("INSERT INTO ram_entities(account_id,region,kind,id,payload) VALUES(?1,?2,'token',?3,?4)",params![key.account,key.region,id,sealed]).map_err(|_|RamError::Internal)?;
             }
+            #[cfg(test)]
+            if let Some(before_commit) = &self.before_share_commit {
+                before_commit();
+            }
             transaction.commit().map_err(|_| RamError::Internal)?;
         }
+        let mut data = self.data.lock().map_err(|_| RamError::Internal)?;
         match candidate {
             Some(share) => data.insert(share),
             None => data.remove(&key),
