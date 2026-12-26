@@ -14,7 +14,7 @@ use locallycloud_core::integration::authorization::ServiceRoleAuthorizationReque
 use locallycloud_core::integration::ecs::{
     ContainerInstanceRuntime, Ec2TaskPlacement, ImageSource,
     DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS, DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT,
-    DEFAULT_MINIMUM_HEALTHY_PERCENT,
+    DEFAULT_MINIMUM_HEALTHY_PERCENT, MAX_EC2_SERVICE_REPLICAS, MAX_LOCAL_FARGATE_SERVICE_REPLICAS,
 };
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 #[cfg(test)]
@@ -115,7 +115,8 @@ const EC2: &str = "EC2";
 const AWSVPC: &str = "awsvpc";
 const BRIDGE: &str = "bridge";
 const DYNAMIC_HOST_PORT: u16 = 0;
-const MAX_SERVICE_REPLICAS: u32 = 2;
+// Bound scheduling and scale-down work for each EC2 service while holding reconcile_lock.
+const EC2_SERVICE_TASK_BATCH_SIZE: usize = 4;
 // Bound retained DescribeServices history independently of the active service quota.
 const MAX_INACTIVE_SERVICES: usize = 64;
 const MAX_RUN_TASK_CLIENT_TOKEN: usize = 64;
@@ -431,6 +432,36 @@ impl ServiceLaunchType {
         match self {
             Self::Fargate => FARGATE,
             Self::Ec2 => EC2,
+        }
+    }
+
+    fn maximum_desired_count(self) -> usize {
+        match self {
+            Self::Ec2 => MAX_EC2_SERVICE_REPLICAS,
+            Self::Fargate => MAX_LOCAL_FARGATE_SERVICE_REPLICAS,
+        }
+    }
+
+    fn validate_desired_count(self, desired: u32) -> Result<usize, EcsError> {
+        let desired = desired as usize;
+        let maximum = self.maximum_desired_count();
+        if desired <= maximum {
+            return Ok(desired);
+        }
+        Err(match self {
+            Self::Ec2 => {
+                EcsError::InvalidParameter(format!("desiredCount must be at most {maximum}"))
+            }
+            Self::Fargate => {
+                EcsError::Client(format!("Only desiredCount 0..{maximum} is supported"))
+            }
+        })
+    }
+
+    fn task_batch_size(self) -> usize {
+        match self {
+            Self::Ec2 => EC2_SERVICE_TASK_BATCH_SIZE,
+            Self::Fargate => usize::MAX,
         }
     }
 }
@@ -1987,15 +2018,11 @@ impl EcsHandler {
         ) {
             return Err(EcsError::UnsupportedMember("DAEMON schedulingStrategy"));
         }
-        if input.desired_count > MAX_SERVICE_REPLICAS {
-            return Err(EcsError::Client(format!(
-                "Only desiredCount 0..{MAX_SERVICE_REPLICAS} is supported"
-            )));
-        }
         let launch_type = match input.launch_type.as_deref() {
             Some(EC2) => ServiceLaunchType::Ec2,
             _ => ServiceLaunchType::Fargate,
         };
+        let desired = launch_type.validate_desired_count(input.desired_count)?;
         let rolling_deployment = input
             .deployment_configuration
             .map(|configuration| configuration.resolve(RollingDeployment::default()))
@@ -2246,7 +2273,7 @@ impl EcsHandler {
             cluster: cluster.clone(),
             name: input.service_name,
             definition: pinned_definition,
-            desired: input.desired_count as usize,
+            desired,
             network,
             bridge_target_vpc,
             tasks: Vec::new(),
@@ -2414,14 +2441,6 @@ impl EcsHandler {
                 "A supported service update is required".into(),
             ));
         }
-        if input
-            .desired_count
-            .is_some_and(|desired| desired > MAX_SERVICE_REPLICAS)
-        {
-            return Err(EcsError::Client(format!(
-                "Only desiredCount 0..{MAX_SERVICE_REPLICAS} is supported"
-            )));
-        }
         let mut service = self
             .state
             .lock()
@@ -2430,6 +2449,10 @@ impl EcsHandler {
             .get(&key)
             .cloned()
             .ok_or_else(|| EcsError::Client("Service was not found".into()))?;
+        let desired = input
+            .desired_count
+            .map(|desired| service.launch_type.validate_desired_count(desired))
+            .transpose()?;
         if service.status != "ACTIVE" {
             return Err(EcsError::Client("Service is draining".into()));
         }
@@ -2505,13 +2528,12 @@ impl EcsHandler {
             service.deployment_ready = false;
             service.last_error = None;
         }
-        if let Some(desired) = input.desired_count {
-            if service.launch_type == ServiceLaunchType::Ec2 && service.desired != desired as usize
-            {
+        if let Some(desired) = desired {
+            if service.launch_type == ServiceLaunchType::Ec2 && service.desired != desired {
                 service.deployment_ready = false;
                 service.last_error = None;
             }
-            service.desired = desired as usize;
+            service.desired = desired;
         }
         self.persist(
             scope,
@@ -2591,7 +2613,11 @@ impl EcsHandler {
             .map_err(|_| EcsError::Internal)?
             .services
             .insert(key.clone(), draining);
-        for arn in &service.tasks {
+        for arn in service
+            .tasks
+            .iter()
+            .take(service.launch_type.task_batch_size())
+        {
             self.stop_task(
                 StopTask {
                     cluster: Some(cluster.clone()),
@@ -2736,6 +2762,9 @@ impl EcsHandler {
         let runtime = self.runtime.as_ref().ok_or(EcsError::Internal)?;
         let mut active = service.tasks.clone();
         let mut draining = BTreeSet::new();
+        let mut waiting_for_stop = BTreeSet::new();
+        let batch_size = service.launch_type.task_batch_size();
+        let mut remaining_stops = batch_size;
         let drain_reason = || {
             format!(
                 "Service {}: container instance is in DRAINING state",
@@ -2759,24 +2788,32 @@ impl EcsHandler {
             }
             let drain_pending = on_draining_instance && record.status == "PENDING";
             if record.status == "STOPPING" || drain_pending {
-                self.stop_task(
-                    StopTask {
-                        cluster: Some(cluster.clone()),
-                        task: arn.clone(),
-                        _reason: drain_pending.then(&drain_reason),
-                    },
-                    scope,
-                )
-                .await?;
-                if self
-                    .state
-                    .lock()
-                    .map_err(|_| EcsError::Internal)?
-                    .tasks
-                    .get(&(scope.clone(), arn.clone()))
-                    .is_some_and(|task| task.status == "STOPPED")
+                if record.ec2.is_some()
+                    && record
+                        .drain_until
+                        .is_some_and(|deadline| deadline > std::time::Instant::now())
                 {
+                    waiting_for_stop.insert(arn.clone());
+                    continue;
+                }
+                if remaining_stops == 0 {
+                    return Ok(());
+                }
+                remaining_stops -= 1;
+                let stopped = self
+                    .stop_task(
+                        StopTask {
+                            cluster: Some(cluster.clone()),
+                            task: arn.clone(),
+                            _reason: drain_pending.then(&drain_reason),
+                        },
+                        scope,
+                    )
+                    .await?;
+                if stopped["task"]["lastStatus"] == "STOPPED" {
                     active.retain(|task| task != arn);
+                } else if record.ec2.is_some() {
+                    waiting_for_stop.insert(arn.clone());
                 }
                 continue;
             }
@@ -2816,37 +2853,50 @@ impl EcsHandler {
                 )
             };
             if !running {
-                self.stop_task(
-                    StopTask {
-                        cluster: Some(cluster.clone()),
-                        task: arn.clone(),
-                        _reason: Some(
-                            if unhealthy {
-                                "Task failed ELB health checks"
-                            } else {
-                                CONTAINER_EXITED_REASON
-                            }
-                            .into(),
-                        ),
-                    },
-                    scope,
-                )
-                .await?;
-                if self
-                    .state
-                    .lock()
-                    .map_err(|_| EcsError::Internal)?
-                    .tasks
-                    .get(&(scope.clone(), arn.clone()))
-                    .is_some_and(|task| task.status == "STOPPED")
-                {
+                if remaining_stops == 0 {
+                    return Ok(());
+                }
+                remaining_stops -= 1;
+                let stopped = self
+                    .stop_task(
+                        StopTask {
+                            cluster: Some(cluster.clone()),
+                            task: arn.clone(),
+                            _reason: Some(
+                                if unhealthy {
+                                    "Task failed ELB health checks"
+                                } else {
+                                    CONTAINER_EXITED_REASON
+                                }
+                                .into(),
+                            ),
+                        },
+                        scope,
+                    )
+                    .await?;
+                if stopped["task"]["lastStatus"] == "STOPPED" {
                     active.retain(|task| task != arn);
+                } else if record.ec2.is_some() {
+                    waiting_for_stop.insert(arn.clone());
                 }
             }
         }
         let mut retiring = self.replacement_tasks(scope, &active, &draining)?;
-        while active.len() > service.desired {
-            let Some(arn) = retiring.first().or_else(|| active.last()).cloned() else {
+        let excess = active
+            .len()
+            .saturating_sub(service.desired + waiting_for_stop.len());
+        for _ in 0..excess.min(remaining_stops) {
+            let next = if retiring.is_empty() {
+                active
+                    .iter()
+                    .rev()
+                    .find(|arn| !waiting_for_stop.contains(arn.as_str()))
+            } else {
+                retiring
+                    .iter()
+                    .find(|arn| !waiting_for_stop.contains(arn.as_str()))
+            };
+            let Some(arn) = next.cloned() else {
                 break;
             };
             if service.desired > 0
@@ -2857,35 +2907,39 @@ impl EcsHandler {
             {
                 return Ok(());
             }
-            self.stop_task(
-                StopTask {
-                    cluster: Some(cluster.clone()),
-                    _reason: draining.contains(arn.as_str()).then(&drain_reason),
-                    task: arn.clone(),
-                },
-                scope,
-            )
-            .await?;
-            if self
-                .state
-                .lock()
-                .map_err(|_| EcsError::Internal)?
-                .tasks
-                .get(&(scope.clone(), arn.clone()))
-                .is_some_and(|task| task.status == "STOPPED")
-            {
+            let stopped = self
+                .stop_task(
+                    StopTask {
+                        cluster: Some(cluster.clone()),
+                        _reason: draining.contains(arn.as_str()).then(&drain_reason),
+                        task: arn.clone(),
+                    },
+                    scope,
+                )
+                .await?;
+            remaining_stops -= 1;
+            if stopped["task"]["lastStatus"] == "STOPPED" {
                 active.retain(|task| task != &arn);
                 retiring.retain(|task| task != &arn);
+            } else if service.launch_type == ServiceLaunchType::Ec2 {
+                waiting_for_stop.insert(arn);
             } else {
                 return Ok(());
             }
         }
+        if active.len() > service.desired {
+            return Ok(());
+        }
         let (minimum_healthy, maximum_tasks) = service.rolling_deployment.bounds(service.desired);
         if let Some(arn) = retiring
-            .first()
+            .iter()
+            .find(|arn| !waiting_for_stop.contains(arn.as_str()))
             .filter(|_| service.desired > 0 && active.len() == maximum_tasks)
             .cloned()
         {
+            if remaining_stops == 0 {
+                return Ok(());
+            }
             if active.len() <= minimum_healthy {
                 self.state
                     .lock()
@@ -2961,7 +3015,8 @@ impl EcsHandler {
             .count()
             .max(usize::from(!retiring.is_empty()));
         let target_count = (service.desired + surge).min(maximum_tasks);
-        while active.len() < target_count {
+        let launches = target_count.saturating_sub(active.len()).min(batch_size);
+        for _ in 0..launches {
             let result = self
                 .run_task(
                     RunTask {

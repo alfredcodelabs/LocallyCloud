@@ -10,6 +10,13 @@ pub const DEFAULT_MINIMUM_HEALTHY_PERCENT: u32 = 100;
 pub const DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT: u32 = 200;
 pub const DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS: u32 = 0;
 
+/// AWS tasks-per-service quota, applied to the desired count for EC2-backed services.
+/// https://docs.aws.amazon.com/general/latest/gr/ecs-service.html
+pub const MAX_EC2_SERVICE_REPLICAS: usize = 5_000;
+
+/// Local safeguard for synchronous service provisioning on Fargate.
+pub const MAX_LOCAL_FARGATE_SERVICE_REPLICAS: usize = 2;
+
 // Admission limits for OCI images loaded for execution, independent of registry storage.
 pub const MAX_IMAGE_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_EXECUTION_LAYERS: usize = 32;

@@ -3,16 +3,19 @@ use super::*;
 use locallycloud_core::integration::ecs::{
     ContainerInstanceVerificationError, VerifiedContainerInstance,
 };
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 const ACCOUNT: &str = "111122223333";
 const REGION: &str = "us-east-1";
 const SUBNET: &str = "subnet-placement";
 const PLACEMENT_VPC: &str = "vpc-placement";
+const FIRST_DYNAMIC_PORT: u16 = 49152;
 
 #[derive(Default)]
 struct Runtime {
     tasks: Mutex<HashMap<String, TaskRuntimeStatus>>,
     bridge_start_error: Mutex<Option<TaskStartError>>,
+    allocated_dynamic_ports: AtomicU16,
 }
 
 #[async_trait]
@@ -23,15 +26,15 @@ impl ContainerInstanceRuntime for Runtime {
         document: &str,
         _: &str,
     ) -> Result<VerifiedContainerInstance, ContainerInstanceVerificationError> {
+        let (instance_id, memory_mib) = match document {
+            "fixture-second" => ("i-alternate", 1280),
+            _ => ("i-placement", 768),
+        };
         Ok(VerifiedContainerInstance {
-            instance_id: match document {
-                "fixture-second" => "i-alternate",
-                _ => "i-placement",
-            }
-            .into(),
+            instance_id: instance_id.into(),
             boot_id: "current-boot".into(),
             cpu_units: 1024,
-            memory_mib: 768,
+            memory_mib,
         })
     }
 
@@ -107,7 +110,11 @@ impl TaskRuntime for Runtime {
             .unwrap()
             .insert(task.task_id.clone(), TaskRuntimeStatus::Running);
         Ok(host_port.map(|port| TaskNetworkBinding {
-            host_port: if port == 0 { 49152 } else { port },
+            host_port: if port == 0 {
+                FIRST_DYNAMIC_PORT + self.allocated_dynamic_ports.fetch_add(1, Ordering::Relaxed)
+            } else {
+                port
+            },
             container_port: task.port,
         }))
     }
@@ -128,6 +135,8 @@ impl TaskRuntime for Runtime {
 #[derive(Default)]
 struct BridgeTargets {
     calls: Mutex<Vec<String>>,
+    deregistered_ports: Mutex<Vec<u16>>,
+    deregistration_delay: AtomicU64,
     refuse_deregistration: std::sync::atomic::AtomicBool,
     alternate_target_initial: std::sync::atomic::AtomicBool,
 }
@@ -151,7 +160,10 @@ impl NativeHandler for BridgeTargets {
                 )));
             }
             "DescribeTargetGroupAttributes" => {
-                "<Key>deregistration_delay.timeout_seconds</Key><Value>0</Value>"
+                return Response::new(Body::from(format!(
+                    "<Key>deregistration_delay.timeout_seconds</Key><Value>{}</Value>",
+                    self.deregistration_delay.load(Ordering::Relaxed)
+                )));
             }
             "RegisterTargets" | "DescribeTargetHealth" | "DeregisterTargets" => {
                 let alternate = body.contains("Targets.member.1.Id=i-alternate");
@@ -159,8 +171,17 @@ impl NativeHandler for BridgeTargets {
                     alternate || body.contains("Targets.member.1.Id=i-placement"),
                     "{body}"
                 );
-                assert!(body.contains("Targets.member.1.Port=49152"), "{body}");
+                let port: u16 = body
+                    .split('&')
+                    .find_map(|field| field.strip_prefix("Targets.member.1.Port="))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(port >= FIRST_DYNAMIC_PORT, "{body}");
                 self.calls.lock().unwrap().push(action.into());
+                if action == "DeregisterTargets" {
+                    self.deregistered_ports.lock().unwrap().push(port);
+                }
                 if action == "DeregisterTargets"
                     && self.refuse_deregistration.load(Ordering::SeqCst)
                 {
@@ -336,7 +357,7 @@ async fn draining_preserves_standalone_tasks_and_waits_for_healthy_replacements(
     let standalone = standalone["tasks"][0]["taskArn"].as_str().unwrap();
     call(&handler, "CreateService", json!({
         "cluster":"placement", "serviceName":"bridge", "launchType":"EC2", "taskDefinition":"bridge-worker",
-        "desiredCount":2, "deploymentConfiguration":{"minimumHealthyPercent":100,"maximumPercent":200},
+        "desiredCount":5, "deploymentConfiguration":{"minimumHealthyPercent":100,"maximumPercent":200},
         "loadBalancers":[{
             "targetGroupArn":format!("arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:targetgroup/web/1234"),
             "containerName":"main", "containerPort":8080
@@ -347,12 +368,26 @@ async fn draining_preserves_standalone_tasks_and_waits_for_healthy_replacements(
         region: REGION.into(),
     };
     let key = (scope.clone(), "placement".into(), "bridge".into());
+    {
+        let _guard = handler.reconcile_lock.lock().await;
+        handler.reconcile_service(&key).await.unwrap();
+        assert_eq!(handler.state.lock().unwrap().services[&key].tasks.len(), 4);
+        handler.reconcile_service(&key).await.unwrap();
+        assert_eq!(handler.state.lock().unwrap().services[&key].tasks.len(), 5);
+    }
+    let scaled = call(
+        &handler,
+        "UpdateService",
+        json!({"cluster":"placement", "service":"bridge", "desiredCount":4}),
+    )
+    .await;
+    assert_eq!(scaled["service"]["desiredCount"], 4);
     let previous = {
         let _guard = handler.reconcile_lock.lock().await;
         handler.reconcile_service(&key).await.unwrap();
         handler.state.lock().unwrap().services[&key].tasks.clone()
     };
-    assert_eq!(previous.len(), 2);
+    assert_eq!(previous.len(), 4);
     {
         let _guard = handler.reconcile_lock.lock().await;
         let task_key = (scope.clone(), previous[0].clone());
@@ -389,7 +424,7 @@ async fn draining_preserves_standalone_tasks_and_waits_for_healthy_replacements(
         }),
     )
     .await;
-    assert_eq!(drained["containerInstances"][0]["runningTasksCount"], 3);
+    assert_eq!(drained["containerInstances"][0]["runningTasksCount"], 5);
     let blocked = handler
         .handle(tests::request(
             "RunTask",
@@ -429,47 +464,108 @@ async fn draining_preserves_standalone_tasks_and_waits_for_healthy_replacements(
     let alternate = second["containerInstance"]["containerInstanceArn"]
         .as_str()
         .unwrap();
-    let _guard = handler.reconcile_lock.lock().await;
-    handler.reconcile_service(&key).await.unwrap();
-    handler.reconcile_service(&key).await.unwrap();
     {
+        let _guard = handler.reconcile_lock.lock().await;
+        handler.reconcile_service(&key).await.unwrap();
+        handler.reconcile_service(&key).await.unwrap();
+        {
+            let state = handler.state.lock().unwrap();
+            assert_eq!(state.services[&key].tasks.len(), 8);
+            for arn in &previous {
+                assert_eq!(state.tasks[&(scope.clone(), arn.clone())].status, "RUNNING");
+            }
+        }
+        targets
+            .alternate_target_initial
+            .store(false, Ordering::SeqCst);
+        handler.reconcile_service(&key).await.unwrap();
         let state = handler.state.lock().unwrap();
-        assert_eq!(state.services[&key].tasks.len(), 4);
-        for arn in &previous {
-            assert_eq!(state.tasks[&(scope.clone(), arn.clone())].status, "RUNNING");
+        for arn in previous {
+            let old = &state.tasks[&(scope.clone(), arn)];
+            assert_eq!(old.status, "STOPPED");
+            assert_eq!(
+                old.stopped_reason.as_deref(),
+                Some("Service bridge: container instance is in DRAINING state")
+            );
+        }
+        assert_eq!(
+            state.tasks[&(scope.clone(), standalone.into())].status,
+            "RUNNING"
+        );
+        let active = &state.services[&key].tasks;
+        assert_eq!(active.len(), 4);
+        let mut ports = BTreeSet::new();
+        for arn in active {
+            let replacement = &state.tasks[&(scope.clone(), arn.clone())];
+            assert!(ports.insert(replacement.bridge_binding.as_ref().unwrap().host_port));
+            assert_eq!(
+                replacement
+                    .ec2
+                    .as_ref()
+                    .unwrap()
+                    .placement
+                    .container_instance_arn,
+                alternate
+            );
         }
     }
-    targets
-        .alternate_target_initial
-        .store(false, Ordering::SeqCst);
-    handler.reconcile_service(&key).await.unwrap();
-    let state = handler.state.lock().unwrap();
-    for arn in previous {
-        let old = &state.tasks[&(scope.clone(), arn)];
-        assert_eq!(old.status, "STOPPED");
-        assert_eq!(
-            old.stopped_reason.as_deref(),
-            Some("Service bridge: container instance is in DRAINING state")
-        );
+
+    call(
+        &handler,
+        "UpdateService",
+        json!({"cluster":"placement", "service":"bridge", "desiredCount":9}),
+    )
+    .await;
+    {
+        let _guard = handler.reconcile_lock.lock().await;
+        handler.reconcile_service(&key).await.unwrap();
+        handler.reconcile_service(&key).await.unwrap();
+        assert_eq!(handler.state.lock().unwrap().services[&key].tasks.len(), 9);
     }
-    assert_eq!(
-        state.tasks[&(scope.clone(), standalone.into())].status,
-        "RUNNING"
-    );
-    let active = &state.services[&key].tasks;
-    assert_eq!(active.len(), 2);
-    for arn in active {
-        let replacement = &state.tasks[&(scope.clone(), arn.clone())];
-        assert_eq!(
-            replacement
-                .ec2
-                .as_ref()
-                .unwrap()
-                .placement
-                .container_instance_arn,
-            alternate
-        );
+    targets.deregistration_delay.store(30, Ordering::Relaxed);
+    targets.deregistered_ports.lock().unwrap().clear();
+    let deleting = call(
+        &handler,
+        "DeleteService",
+        json!({"cluster":"placement", "service":"bridge", "force":true}),
+    )
+    .await;
+    assert_eq!(deleting["service"]["status"], "DRAINING");
+    assert_eq!(targets.deregistered_ports.lock().unwrap().len(), 4);
+    {
+        let _guard = handler.reconcile_lock.lock().await;
+        handler.reconcile_service(&key).await.unwrap();
+        assert_eq!(targets.deregistered_ports.lock().unwrap().len(), 8);
+        handler.reconcile_service(&key).await.unwrap();
+        let deregistered = targets.deregistered_ports.lock().unwrap().clone();
+        assert_eq!(deregistered.len(), 9);
+        assert_eq!(deregistered.iter().collect::<BTreeSet<_>>().len(), 9);
+
+        {
+            let mut state = handler.state.lock().unwrap();
+            for arn in state.services[&key].tasks.clone() {
+                let task = state.tasks.get_mut(&(scope.clone(), arn)).unwrap();
+                assert_eq!(task.status, "STOPPING");
+                task.drain_until = Some(std::time::Instant::now());
+            }
+        }
+        for remaining in [5, 1] {
+            handler.reconcile_service(&key).await.unwrap();
+            assert_eq!(
+                handler.state.lock().unwrap().services[&key].tasks.len(),
+                remaining
+            );
+        }
+        handler.reconcile_service(&key).await.unwrap();
+        assert_eq!(*targets.deregistered_ports.lock().unwrap(), deregistered);
     }
+    let deleted = call(
+        &handler,
+        "DescribeServices",
+        json!({"cluster":"placement","services":["bridge"]}),
+    )
+    .await;
+    assert_eq!(deleted["services"][0]["status"], "INACTIVE");
 }
 
 // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DeploymentConfiguration.html
@@ -843,23 +939,38 @@ async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
         }),
     )
     .await;
-    let created = call(
-        &handler,
-        "CreateService",
-        json!({
-            "cluster": "placement",
-            "serviceName": "replica",
-            "taskDefinition": "service-worker",
-            "launchType": "EC2",
-            "schedulingStrategy": "REPLICA",
-            "desiredCount": 1,
-            "networkConfiguration": {"awsvpcConfiguration": {
-                "subnets": [SUBNET], "securityGroups": ["sg-service"]
-            }}
-        }),
-    )
-    .await;
+    let mut create = json!({
+        "cluster": "placement",
+        "serviceName": "replica",
+        "taskDefinition": "service-worker",
+        "launchType": "EC2",
+        "schedulingStrategy": "REPLICA",
+        "desiredCount": 5_001,
+        "networkConfiguration": {"awsvpcConfiguration": {
+            "subnets": [SUBNET], "securityGroups": ["sg-service"]
+        }}
+    });
+    assert!(matches!(
+        handler
+            .process_async(&tests::request(
+                "CreateService",
+                create.clone(),
+                ACCOUNT,
+                REGION
+            ))
+            .await,
+        Err(EcsError::InvalidParameter(_))
+    ));
+    let mut fargate = create.clone();
+    fargate["launchType"] = json!("FARGATE");
+    fargate["desiredCount"] = json!(3);
+    assert!(
+        matches!(handler.process_async(&tests::request("CreateService", fargate, ACCOUNT, REGION)).await, Err(EcsError::Client(message)) if message == "Only desiredCount 0..2 is supported")
+    );
+    create["desiredCount"] = json!(5_000);
+    let created = call(&handler, "CreateService", create).await;
     assert_eq!(created["service"]["status"], "ACTIVE");
+    assert_eq!(created["service"]["desiredCount"], 5_000);
     assert_eq!(created["service"]["runningCount"], 0);
     assert_eq!(created["service"]["launchType"], "EC2");
     assert!(created["service"]["platformVersion"].is_null());
@@ -881,6 +992,7 @@ async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
         region: REGION.into(),
     };
     let key = (scope, "placement".into(), "replica".into());
+    assert_eq!(restored.state.lock().unwrap().services[&key].desired, 5_000);
     assert!(matches!(
         restored.reconcile_service(&key).await,
         Err(EcsError::Client(_))
@@ -894,6 +1006,26 @@ async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
         ))
         .await;
     assert_eq!(unscaled.status(), 400);
+    let change_desired =
+        |count| json!({"cluster": "placement", "service": "replica", "desiredCount": count});
+    assert!(matches!(
+        restored
+            .process_async(&tests::request(
+                "UpdateService",
+                change_desired(5_001),
+                ACCOUNT,
+                REGION
+            ))
+            .await,
+        Err(EcsError::InvalidParameter(_))
+    ));
+    let resized = call(&restored, "UpdateService", change_desired(1)).await;
+    assert_eq!(resized["service"]["desiredCount"], 1);
+    assert_eq!(resized["service"]["runningCount"], 0);
+    let resized = call(&restored, "UpdateService", change_desired(5_000)).await;
+    assert_eq!(resized["service"]["desiredCount"], 5_000);
+    assert_eq!(resized["service"]["runningCount"], 0);
+    call(&restored, "UpdateService", change_desired(1)).await;
     call(
         &restored,
         "RegisterContainerInstance",

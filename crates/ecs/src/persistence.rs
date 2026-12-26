@@ -160,7 +160,7 @@ impl Persistence {
                         return Err(std::io::Error::other("invalid ECS service status").into());
                     }
                     if name != format!("{}/{}", service.cluster, service.name)
-                        || service.desired > MAX_SERVICE_REPLICAS as usize
+                        || service.desired > service.launch_type.maximum_desired_count()
                         || (service.launch_type == ServiceLaunchType::Ec2
                             && !service.capacity_provider_strategy.is_empty())
                         || !service.tasks.is_empty()

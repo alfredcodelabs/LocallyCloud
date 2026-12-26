@@ -2,7 +2,7 @@
 use super::*;
 use locallycloud_core::integration::ecs::{
     DEFAULT_HEALTH_CHECK_GRACE_PERIOD_SECONDS, DEFAULT_MAXIMUM_DEPLOYMENT_PERCENT,
-    DEFAULT_MINIMUM_HEALTHY_PERCENT,
+    DEFAULT_MINIMUM_HEALTHY_PERCENT, MAX_EC2_SERVICE_REPLICAS, MAX_LOCAL_FARGATE_SERVICE_REPLICAS,
 };
 
 const CLUSTER: &str = "AWS::ECS::Cluster";
@@ -40,12 +40,16 @@ const DEPLOYMENT_CONFIGURATION_FIELDS: &[(&str, &str)] = &[
     ("Strategy", "strategy"),
 ];
 
-/// Local gate for an ECS service to reach its desired running count.
+/// Maximum wait without an improvement in the ECS service running count.
 const SERVICE_STABILIZE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Local ceiling even while an ECS service continues to make progress.
+const SERVICE_STABILIZE_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 /// Deleting a service waits out the longest target deregistration delay (3600 s) plus a margin.
 const SERVICE_CLEANUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3630);
 /// Pause between ECS service status polls.
 const SERVICE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+// ListTasks and DescribeTasks each support up to 100 tasks per call.
+const ECS_TASK_PAGE_SIZE: usize = 100;
 
 pub(crate) fn validate_ecs_alb_property_names(
     id: &str,
@@ -254,6 +258,14 @@ fn array_map(
         .collect::<Result<Vec<_>, _>>()
         .map(Value::Array)
 }
+fn ecs_service_replica_limit(launch_type: &Value) -> usize {
+    if launch_type == EC2 {
+        MAX_EC2_SERVICE_REPLICAS
+    } else {
+        MAX_LOCAL_FARGATE_SERVICE_REPLICAS
+    }
+}
+
 fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
     validate_ecs_alb_property_names(id, kind, props)?;
     let mut body = match kind {
@@ -473,13 +485,6 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 "{id} requires an integer for HealthCheckGracePeriodSeconds"
             )));
         }
-        let desired = match props.get("DesiredCount") {
-            None => 1,
-            Some(value) => value
-                .as_u64()
-                .filter(|count| *count <= 2)
-                .ok_or_else(|| CfnError::Validation(format!("{id} requires desired count 0..2")))?,
-        };
         if props
             .get("LaunchType")
             .is_some_and(|launch| launch != EC2 && launch != FARGATE)
@@ -488,6 +493,16 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 "{id} supports EC2 or FARGATE LaunchType"
             )));
         }
+        let maximum = ecs_service_replica_limit(&props["LaunchType"]);
+        let desired = match props.get("DesiredCount") {
+            None => 1,
+            Some(value) => value
+                .as_u64()
+                .filter(|count| *count <= maximum as u64)
+                .ok_or_else(|| {
+                    CfnError::Validation(format!("{id} requires desired count 0..{maximum}"))
+                })?,
+        };
         if props
             .get("SchedulingStrategy")
             .is_some_and(|strategy| strategy != REPLICA)
@@ -853,18 +868,45 @@ impl Provisioner {
         props: &Value,
         desired: u64,
     ) -> Result<(), CfnError> {
-        let deadline = tokio::time::Instant::now() + SERVICE_STABILIZE_DEADLINE;
+        let start = tokio::time::Instant::now();
+        let hard_deadline = start + SERVICE_STABILIZE_MAX_DURATION;
+        let timeout_error = || {
+            let reason = if tokio::time::Instant::now() >= hard_deadline {
+                format!(
+                    "exceeded the local {}-second stabilization limit",
+                    SERVICE_STABILIZE_MAX_DURATION.as_secs()
+                )
+            } else {
+                format!(
+                    "did not stabilize after {} seconds without progress",
+                    SERVICE_STABILIZE_DEADLINE.as_secs()
+                )
+            };
+            CfnError::ResourceFailed(format!("ECS service {physical} {reason}"))
+        };
+        let mut deadline = start + SERVICE_STABILIZE_DEADLINE;
+        let mut best_distance = u64::MAX;
         loop {
-            let value = self
-                .ecs_call(
+            let value = tokio::time::timeout_at(
+                deadline.min(hard_deadline),
+                self.ecs_call(
                     "DescribeServices",
                     json!({"cluster":props["Cluster"],"services":[physical]}),
                     id,
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| timeout_error())??;
             let service = value["services"]
                 .as_array()
                 .and_then(|values| values.first());
+            if let Some(running) = service.and_then(|service| service["runningCount"].as_u64()) {
+                let distance = running.abs_diff(desired);
+                if distance < best_distance {
+                    best_distance = distance;
+                    deadline = tokio::time::Instant::now() + SERVICE_STABILIZE_DEADLINE;
+                }
+            }
             let mut ready =
                 service.is_some_and(|service| {
                     service["status"] == "ACTIVE"
@@ -883,68 +925,94 @@ impl Provisioner {
                     .as_array()
                     .is_some_and(|groups| !groups.is_empty())
             {
-                let list = self
-                    .ecs_call(
-                        "ListTasks",
-                        json!({"cluster":props["Cluster"],"serviceName":physical}),
-                        id,
-                    )
-                    .await?;
-                let arns = list["taskArns"]
-                    .as_array()
-                    .filter(|values| values.len() == desired as usize);
-                if let Some(arns) = arns {
-                    let tasks = self
-                        .ecs_call(
-                            "DescribeTasks",
-                            json!({"cluster":props["Cluster"],"tasks":arns}),
-                            id,
-                        )
-                        .await?;
-                    let task_values = tasks["tasks"].as_array().ok_or(CfnError::Internal)?;
-                    ready &= task_values.len() == desired as usize;
-                    let bridge =
-                        props["LaunchType"] == EC2 && props.get("NetworkConfiguration").is_none();
-                    for task in task_values {
-                        for group in props["LoadBalancers"].as_array().into_iter().flatten() {
-                            let Some((target, port)) = self
-                                .ecs_health_target(id, props, task, group, bridge)
-                                .await?
-                            else {
-                                ready = false;
-                                continue;
-                            };
-                            let health = self
-                                .elb_call(
-                                    "DescribeTargetHealth",
-                                    &[
-                                        (
-                                            "TargetGroupArn".into(),
-                                            required_property(group, "TargetGroupArn", id)?,
-                                        ),
-                                        ("Targets.member.1.Id".into(), target),
-                                        ("Targets.member.1.Port".into(), port),
-                                    ],
-                                    id,
-                                )
-                                .await?;
-                            ready &= text(&health, "State") == Some("healthy");
-                        }
-                    }
-                } else {
-                    ready = false;
-                }
+                ready = tokio::time::timeout_at(
+                    deadline.min(hard_deadline),
+                    self.ecs_service_targets_healthy(id, physical, props, desired as usize),
+                )
+                .await
+                .map_err(|_| timeout_error())??;
+            }
+            if tokio::time::Instant::now() >= deadline.min(hard_deadline) {
+                return Err(timeout_error());
             }
             if ready {
                 return Ok(());
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(CfnError::ResourceFailed(format!(
-                    "ECS service {physical} did not stabilize within the local {}-second gate",
-                    SERVICE_STABILIZE_DEADLINE.as_secs()
-                )));
-            }
             tokio::time::sleep(SERVICE_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn ecs_service_targets_healthy(
+        &self,
+        id: &str,
+        physical: &str,
+        props: &Value,
+        desired: usize,
+    ) -> Result<bool, CfnError> {
+        let bridge = props["LaunchType"] == EC2 && props.get("NetworkConfiguration").is_none();
+        let mut list_request = json!({
+            "cluster": props["Cluster"], "serviceName": physical, "maxResults": ECS_TASK_PAGE_SIZE
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let list = self.ecs_call("ListTasks", list_request.clone(), id).await?;
+            let arns = list["taskArns"].as_array().ok_or(CfnError::Internal)?;
+            if arns.is_empty()
+                || arns.len() > ECS_TASK_PAGE_SIZE
+                || seen.len() + arns.len() > desired
+            {
+                return Ok(false);
+            }
+            for arn in arns {
+                if !seen.insert(arn.as_str().ok_or(CfnError::Internal)?.to_owned()) {
+                    return Ok(false);
+                }
+            }
+            let tasks = self
+                .ecs_call(
+                    "DescribeTasks",
+                    json!({"cluster":props["Cluster"],"tasks":arns}),
+                    id,
+                )
+                .await?;
+            let task_values = tasks["tasks"].as_array().ok_or(CfnError::Internal)?;
+            if task_values.len() != arns.len() {
+                return Ok(false);
+            }
+            for task in task_values {
+                if task["lastStatus"] != "RUNNING" {
+                    return Ok(false);
+                }
+                for group in props["LoadBalancers"].as_array().into_iter().flatten() {
+                    let Some((target, port)) = self
+                        .ecs_health_target(id, props, task, group, bridge)
+                        .await?
+                    else {
+                        return Ok(false);
+                    };
+                    let health = self
+                        .elb_call(
+                            "DescribeTargetHealth",
+                            &[
+                                (
+                                    "TargetGroupArn".into(),
+                                    required_property(group, "TargetGroupArn", id)?,
+                                ),
+                                ("Targets.member.1.Id".into(), target),
+                                ("Targets.member.1.Port".into(), port),
+                            ],
+                            id,
+                        )
+                        .await?;
+                    if text(&health, "State") != Some("healthy") {
+                        return Ok(false);
+                    }
+                }
+            }
+            let Some(token) = list["nextToken"].as_str() else {
+                return Ok(seen.len() == desired);
+            };
+            list_request["nextToken"] = json!(token);
         }
     }
 
@@ -1301,9 +1369,10 @@ impl Provisioner {
                 "{id} service launch type differs from the template"
             )));
         }
+        let maximum = ecs_service_replica_limit(&props["LaunchType"]);
         let previous_count = service["desiredCount"]
             .as_u64()
-            .filter(|count| *count <= 2)
+            .filter(|count| *count <= maximum as u64)
             .ok_or(CfnError::Internal)?;
         let actual_strategy = service
             .get("capacityProviderStrategy")
@@ -1636,12 +1705,23 @@ mod tests {
 
         let mut props = json!({
             "Cluster": "web", "TaskDefinition": "web:1", "LaunchType": "EC2",
-            "SchedulingStrategy": "REPLICA", "DesiredCount": 0,
+            "SchedulingStrategy": "REPLICA", "DesiredCount": 4,
             "NetworkConfiguration": {"AwsvpcConfiguration": {"Subnets": ["subnet-test"], "SecurityGroups": ["sg-test"]}}
         });
         let body = ecs_body("Service", SERVICE, &props).unwrap();
         assert_eq!(body["launchType"], "EC2");
         assert_eq!(body["schedulingStrategy"], "REPLICA");
+        assert_eq!(body["desiredCount"], 4);
+        let mut scaled = props.clone();
+        scaled["DesiredCount"] = MAX_EC2_SERVICE_REPLICAS.into();
+        assert!(ecs_body("Service", SERVICE, &scaled).is_ok());
+        scaled["DesiredCount"] = (MAX_EC2_SERVICE_REPLICAS + 1).into();
+        assert!(ecs_body("Service", SERVICE, &scaled).is_err());
+        scaled["LaunchType"] = "FARGATE".into();
+        scaled["DesiredCount"] = MAX_LOCAL_FARGATE_SERVICE_REPLICAS.into();
+        assert!(ecs_body("Service", SERVICE, &scaled).is_ok());
+        scaled["DesiredCount"] = (MAX_LOCAL_FARGATE_SERVICE_REPLICAS + 1).into();
+        assert!(ecs_body("Service", SERVICE, &scaled).is_err());
         let mut missing_groups = props.clone();
         missing_groups["NetworkConfiguration"]["AwsvpcConfiguration"]["SecurityGroups"] = json!([]);
         assert!(ecs_body("Service", SERVICE, &missing_groups).is_err());
@@ -1696,13 +1776,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_service_waits_for_instance_target_health() {
+    async fn bridge_service_checks_instance_target_health_across_task_pages() {
         use locallycloud_core::handler::NativeHandler;
         use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Default)]
-        struct HealthProbe(AtomicBool);
+        struct HealthProbe(AtomicUsize);
 
         #[async_trait]
         impl NativeHandler for HealthProbe {
@@ -1714,22 +1794,44 @@ mod tests {
                     assert!(form.contains("Action=DescribeTargetHealth"));
                     assert!(form.contains("Targets.member.1.Id=i-test"));
                     assert!(form.contains("Targets.member.1.Port=32770"));
-                    self.0.store(true, Ordering::Relaxed);
+                    self.0.fetch_add(1, Ordering::Relaxed);
                     return "<State>healthy</State>".into_response();
                 };
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 let (_, operation) = target.to_str().unwrap().split_once('.').unwrap();
                 let payload = match operation {
                     "DescribeServices" => {
-                        json!({"services":[{"status":"ACTIVE","runningCount":1,"pendingCount":0}]})
+                        json!({"services":[{
+                            "status":"ACTIVE","runningCount":ECS_TASK_PAGE_SIZE + 1,"pendingCount":0
+                        }]})
                     }
-                    "ListTasks" => json!({"taskArns":["task-test"]}),
-                    "DescribeTasks" => json!({"tasks":[{
-                        "containerInstanceArn":"container-instance-test",
-                        "containers":[{"name":"web","networkBindings":[{
-                            "containerPort":8080,"hostPort":32770,"protocol":"tcp"
-                        }]}]
-                    }]}),
+                    "ListTasks" => {
+                        assert_eq!(body["maxResults"], ECS_TASK_PAGE_SIZE);
+                        match body["nextToken"].as_str() {
+                            None => json!({
+                                "taskArns":(0..ECS_TASK_PAGE_SIZE)
+                                    .map(|index| format!("task-{index}")).collect::<Vec<_>>(),
+                                "nextToken":"second-page"
+                            }),
+                            Some("second-page") => json!({"taskArns":["task-overflow"]}),
+                            other => panic!("unexpected page token {other:?}"),
+                        }
+                    }
+                    "DescribeTasks" => {
+                        let arns = body["tasks"].as_array().unwrap();
+                        if arns[0] == "task-overflow" {
+                            assert_eq!(arns.len(), 1);
+                        } else {
+                            assert_eq!(arns.len(), ECS_TASK_PAGE_SIZE);
+                        }
+                        json!({"tasks": arns.iter().map(|_| json!({
+                            "lastStatus":"RUNNING",
+                            "containerInstanceArn":"container-instance-test",
+                            "containers":[{"name":"web","networkBindings":[{
+                                "containerPort":8080,"hostPort":32770,"protocol":"tcp"
+                            }]}]
+                        })).collect::<Vec<_>>()})
+                    }
                     "DescribeContainerInstances" => {
                         assert_eq!(body["cluster"], "test");
                         assert_eq!(
@@ -1768,10 +1870,100 @@ mod tests {
             "LoadBalancers":[{"TargetGroupArn":"target-test","ContainerName":"web","ContainerPort":8080}]
         });
         provisioner
-            .wait_ecs_service("Service", "service-test", &props, 1)
+            .wait_ecs_service(
+                "Service",
+                "service-test",
+                &props,
+                (ECS_TASK_PAGE_SIZE + 1) as u64,
+            )
             .await
             .unwrap();
-        assert!(probe.0.load(Ordering::Relaxed));
+        assert_eq!(probe.0.load(Ordering::Relaxed), ECS_TASK_PAGE_SIZE + 1);
+    }
+
+    #[tokio::test]
+    async fn ec2_service_update_rolls_back_to_more_than_two_replicas() {
+        use locallycloud_core::handler::NativeHandler;
+        use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
+        use std::sync::Mutex;
+
+        struct ScalingProbe {
+            updates: Mutex<Vec<u64>>,
+        }
+
+        #[async_trait]
+        impl NativeHandler for ScalingProbe {
+            async fn handle(&self, request: ServiceRequest) -> axum::response::Response {
+                use axum::response::IntoResponse;
+
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let target = request.headers["x-amz-target"].to_str().unwrap();
+                let (_, operation) = target.split_once('.').unwrap();
+                let mut updates = self.updates.lock().unwrap();
+                match operation {
+                    "DescribeServices" => {
+                        let desired = updates.last().copied().unwrap_or(4);
+                        if desired == 0 {
+                            return (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(json!({"message":"injected stabilization failure"})),
+                            )
+                                .into_response();
+                        }
+                        axum::Json(json!({"services":[{
+                            "status":"ACTIVE","launchType":"EC2","desiredCount":desired,
+                            "runningCount":desired,"pendingCount":0
+                        }]}))
+                        .into_response()
+                    }
+                    "UpdateService" => {
+                        updates.push(body["desiredCount"].as_u64().unwrap());
+                        axum::Json(json!({})).into_response()
+                    }
+                    other => panic!("unexpected ECS operation {other}"),
+                }
+            }
+        }
+
+        let registry = ServiceRegistry::with_known_services();
+        let probe = Arc::new(ScalingProbe {
+            updates: Mutex::new(Vec::new()),
+        });
+        registry.register_native(
+            ServiceName::new("ecs"),
+            ServiceMetadata::new(AwsProtocol::Json11, None),
+            probe.clone(),
+        );
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "111111111111".into(),
+        );
+        let current = ResolvedResource {
+            ref_value: "replica".into(),
+            attributes: Default::default(),
+        };
+        let props = json!({
+            "Cluster":"test","LaunchType":"EC2","TaskDefinition":"web:1","DesiredCount":4,
+            "NetworkConfiguration":{"AwsvpcConfiguration":{
+                "Subnets":["subnet-test"],"SecurityGroups":["sg-test"]
+            }}
+        });
+        let mut scaled = props.clone();
+        scaled["DesiredCount"] = 0.into();
+        let error = provisioner
+            .update_ecs_alb("Service", SERVICE, &current, &props, &scaled)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("injected stabilization failure"));
+        assert_eq!(*probe.updates.lock().unwrap(), [0, 4]);
+
+        scaled["DesiredCount"] = 3.into();
+        provisioner
+            .update_ecs_alb("Service", SERVICE, &current, &props, &scaled)
+            .await
+            .unwrap();
+        assert_eq!(*probe.updates.lock().unwrap(), [0, 4, 3]);
     }
 
     #[tokio::test]
