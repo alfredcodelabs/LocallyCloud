@@ -36,6 +36,13 @@ the state lock. Use the same state configuration as the running server.
 Encrypt S3 object bodies stored by an earlier version with the configured
 master key, then exit. Stop the server first. Rerunning resumes the remaining
 buckets.
+.TP
+.B recover\-ec2\-orphan INSTANCE_ID BUNDLE
+Reclaim an EC2 guest left in the shared OCI cache by an earlier version.
+Stop the emulator that launched the guest and use its original state
+configuration and cache environment. Pass the exact absolute timestamped
+bundle path reported by crun or youki after confirming the guest belongs to
+that state. Restart LocallyCloud after recovery.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help

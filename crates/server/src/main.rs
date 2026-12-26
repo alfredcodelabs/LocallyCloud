@@ -512,6 +512,7 @@ async fn main() {
         | cli::Command::Serve
         | cli::Command::Stop
         | cli::Command::MigrateS3Encryption
+        | cli::Command::RecoverEc2Orphan(..)
         | cli::Command::ApplyDynamoDbMigration(_)
         | cli::Command::InspectDynamoDbMigration => {}
     }
@@ -575,6 +576,14 @@ async fn main() {
                 tracing::error!(%error, "DynamoDB inspection failed");
                 std::process::exit(5);
             }
+            return;
+        }
+        cli::Command::RecoverEc2Orphan(id, bundle) => {
+            if let Err(error) = migration::ec2_orphan(&startup.state, id, &bundle).await {
+                eprintln!("locallycloud recover-ec2-orphan: {error}");
+                std::process::exit(5);
+            }
+            println!("Legacy OCI cleanup verified. Start LocallyCloud to restore the instance.");
             return;
         }
         cli::Command::MigrateS3Encryption => {

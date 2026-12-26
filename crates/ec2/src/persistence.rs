@@ -703,6 +703,53 @@ impl Ec2Handler {
     }
 }
 
+/// Verify that the selected state database contains one recoverable local instance.
+/// The offline caller must hold the database's runtime lease.
+pub async fn verify_legacy_recovery_instance(
+    database: Arc<StateDb>,
+    id: String,
+) -> Result<(), Ec2StateError> {
+    tokio::task::spawn_blocking(move || {
+        verify_legacy_instance(&database, &StateCipher::from_env()?, &id)
+    })
+    .await?
+}
+
+pub(super) fn verify_legacy_instance(
+    database: &StateDb,
+    cipher: &StateCipher,
+    id: &str,
+) -> Result<(), Ec2StateError> {
+    if ec2_id_suffix(id, "i-").is_none() {
+        return Err(std::io::Error::other("invalid EC2 instance ID").into());
+    }
+    let connection = database.connection()?;
+    let mut statement = connection.prepare(
+        "SELECT account, region, version, CASE WHEN length(payload)<=?2 THEN payload END
+             FROM ec2_records WHERE kind='instance' AND id=?1 LIMIT 2",
+    )?;
+    let mut rows = statement.query(params![id, i64::try_from(MAX_RECORD + 64)?])?;
+    let Some(row) = rows.next()? else {
+        return Err(std::io::Error::other("instance is missing from the selected state").into());
+    };
+    let account: String = row.get(0)?;
+    let region: String = row.get(1)?;
+    let version: u32 = row.get(2)?;
+    let payload: Vec<u8> = row.get(3)?;
+    if version != 1 || rows.next()?.is_some() {
+        return Err(invalid());
+    }
+    let clear = cipher.open(&["ec2", &account, &region, "instance", id], &payload)?;
+    let instance: Instance = serde_json::from_slice(&clear)?;
+    if instance.spec.instance_id != id
+        || instance.spec.image_id != LOCAL_IMAGE_HTTP_ID
+        || instance.state == InstanceState::Terminated
+    {
+        return Err(std::io::Error::other("instance is ineligible for legacy recovery").into());
+    }
+    Ok(())
+}
+
 pub async fn register_with_state_and_instance_runtime(
     registry: &Arc<ServiceRegistry>,
     database: Arc<StateDb>,

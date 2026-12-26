@@ -13,6 +13,7 @@ Commands:
   down                    Stop the server using the configured state database
   account bootstrap       Provision the configured account credentials offline
   migrate-s3-encryption   Encrypt S3 object bodies stored by an earlier version, then exit
+  recover-ec2-orphan <INSTANCE_ID> <BUNDLE>   Recover a selected legacy EC2 guest offline
   migrate-dynamodb --dry-run  Inspect native DynamoDB migration blockers
   migrate-dynamodb --apply    Verify and migrate supported native DynamoDB state offline
     --normalize-legacy-aes256  Explicitly replace legacy AES256 SSE metadata with the
@@ -43,6 +44,7 @@ pub enum Command {
         Option<std::path::PathBuf>,
     ),
     MigrateS3Encryption,
+    RecoverEc2Orphan(String, std::path::PathBuf),
     InspectDynamoDbMigration,
     ApplyDynamoDbMigration(MigrationPolicy),
     Help,
@@ -53,6 +55,13 @@ pub enum Command {
 
 pub fn parse(arguments: &[String]) -> Result<Command, String> {
     match arguments {
+        [group, rest @ ..] if group == "recover-ec2-orphan" => match rest {
+            [id, bundle] => Ok(Command::RecoverEc2Orphan(id.clone(), bundle.into())),
+            _ => Err(
+                "recover-ec2-orphan requires an instance ID and the exact legacy bundle path"
+                    .into(),
+            ),
+        },
         [group, rest @ ..] if matches!(group.as_str(), "cost" | "pricing") => {
             crate::finops_cli::parse(group, rest).map(Command::FinOps)
         }
@@ -141,6 +150,20 @@ mod tests {
         assert!(parse(&args(&["--port", "4567"])).is_err());
         assert!(parse(&args(&["migrate-s3-encryption", "extra"])).is_err());
     }
+    #[test]
+    fn legacy_ec2_recovery_requires_an_explicit_instance_and_bundle() {
+        let command = "recover-ec2-orphan";
+        let id = "i-12345678901234567";
+        let bundle = "/cache/locallycloud/oci/locallycloud-i-12345678901234567-1234";
+        assert!(parse(&args(&[command])).is_err());
+        assert!(parse(&args(&[command, id])).is_err());
+        assert!(parse(&args(&[command, id, bundle, "extra"])).is_err());
+        assert_eq!(
+            parse(&args(&[command, id, bundle])),
+            Ok(Command::RecoverEc2Orphan(id.into(), bundle.into()))
+        );
+    }
+
     #[test]
     fn dynamodb_migration_requires_explicit_mode() {
         assert_eq!(

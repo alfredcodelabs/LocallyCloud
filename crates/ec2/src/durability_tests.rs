@@ -1680,6 +1680,25 @@ impl InstanceRuntime for RecoveringRuntime {
 }
 
 #[tokio::test]
+async fn legacy_recovery_requires_an_instance_in_the_selected_encrypted_state() {
+    let (db, handler, spec) = live_fixture(super::tests::mock_runtime(false).await).await;
+    let cipher = StateCipher::with_key(&[7; 32]);
+    let wrong_key = StateCipher::with_key(&[8; 32]);
+    let id = &spec.instance_id;
+    assert!(persistence::verify_legacy_instance(&db.database, &cipher, id).is_ok());
+    assert!(persistence::verify_legacy_instance(&db.database, &wrong_key, id).is_err());
+    assert!(
+        persistence::verify_legacy_instance(&db.database, &cipher, "i-00000000000000000").is_err()
+    );
+    ok(
+        &handler,
+        &format!("Action=TerminateInstances&InstanceId.1={id}"),
+    )
+    .await;
+    assert!(persistence::verify_legacy_instance(&db.database, &cipher, id).is_err());
+}
+
+#[tokio::test]
 async fn orphan_recovery_is_scoped_retryable_and_empty_after_a_clean_restart() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let runtime = Arc::new(RecoveringRuntime {

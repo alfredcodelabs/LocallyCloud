@@ -42,7 +42,9 @@ mod multi_account_tests;
 mod persistence;
 mod shared;
 use locallycloud_state::{StateCipher, StateDb};
-pub use persistence::{register_with_state_and_instance_runtime, Ec2StateError};
+pub use persistence::{
+    register_with_state_and_instance_runtime, verify_legacy_recovery_instance, Ec2StateError,
+};
 use persistence::{Change, Persistence};
 use shared::{NetworkAdmission, ResourceIndex, ResourceKind, TokenIdentity, TokenScope};
 mod authorization;

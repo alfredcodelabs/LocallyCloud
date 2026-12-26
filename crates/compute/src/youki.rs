@@ -300,23 +300,73 @@ impl YoukiRuntime {
             .map_err(|error| exec_failed(error.to_string()))?
             .map_err(|error| exec_failed(error.to_string()))?;
         if owned {
-            // SAFETY: geteuid has no arguments or memory preconditions.
-            let uid = unsafe { libc::geteuid() };
-            match tokio::fs::symlink_metadata(&bundle).await {
-                Ok(metadata) if metadata.is_dir() && metadata.uid() == uid => {}
-                Ok(_) => return Err(exec_failed("OCI recovery bundle is not an owned directory")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(exec_failed(error.to_string())),
-            }
+            Self::check_recovery_bundle(&bundle).await?;
         }
+        self.recover_exact_bundle(task_id, &bundle, owned, Some(inventory))
+            .await
+    }
+
+    /// Reclaim an explicitly selected legacy bundle in the runtime's shared cache.
+    /// The caller must verify the instance in its offline state store first.
+    pub async fn recover_legacy_service(
+        &self,
+        task_id: &str,
+        bundle: &Path,
+    ) -> Result<(), RuntimeError> {
+        let prefix = format!("locallycloud-{task_id}-");
+        let name = bundle
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                name.strip_prefix(&prefix).is_some_and(|suffix| {
+                    suffix
+                        .parse::<u128>()
+                        .is_ok_and(|n| n.to_string() == suffix)
+                })
+            })
+            .ok_or_else(|| exec_failed("invalid legacy OCI bundle name"))?;
+        if !self.bundle_root.is_absolute() || bundle.parent() != Some(self.bundle_root.as_path()) {
+            return Err(exec_failed(
+                "select an exact timestamped bundle in the legacy OCI cache",
+            ));
+        }
+        let bundle = self.bundle_root.join(name);
+        let root = self.bundle_root.clone();
+        tokio::task::spawn_blocking(move || crate::private_dir::check(&root))
+            .await
+            .map_err(|error| exec_failed(error.to_string()))?
+            .map_err(|error| exec_failed(error.to_string()))?;
+        Self::check_recovery_bundle(&bundle).await?;
+        self.recover_exact_bundle(task_id, &bundle, true, None)
+            .await
+    }
+
+    async fn check_recovery_bundle(bundle: &Path) -> Result<(), RuntimeError> {
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        let uid = unsafe { libc::geteuid() };
+        match tokio::fs::symlink_metadata(bundle).await {
+            Ok(metadata) if metadata.is_dir() && metadata.uid() == uid => Ok(()),
+            Ok(_) => Err(exec_failed("OCI recovery bundle is not an owned directory")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(exec_failed(error.to_string())),
+        }
+    }
+
+    async fn recover_exact_bundle(
+        &self,
+        task_id: &str,
+        bundle: &Path,
+        owned: bool,
+        inventory: Option<&mut RecoveryInventory>,
+    ) -> Result<(), RuntimeError> {
         if !self
-            .reconcile_task(task_id, Some(&bundle), Some(inventory))
+            .reconcile_task(task_id, Some(bundle), inventory)
             .await?
         {
             return Err(exec_failed("OCI service termination could not be verified"));
         }
         if owned {
-            match tokio::fs::remove_dir_all(&bundle).await {
+            match tokio::fs::remove_dir_all(bundle).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(exec_failed(format!("removing OCI bundle: {error}"))),
@@ -2238,6 +2288,63 @@ mod tests {
             .recover_shared_service("i-test", &mut inventory)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_recovery_preserves_foreign_and_symlink_bundles() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("runtime");
+        link_runtime_fixture(&binary, "oci-state.sh").await;
+        tokio::fs::write(binary.with_extension("mode"), "delete")
+            .await
+            .unwrap();
+        tokio::fs::write(binary.with_extension("list-exit"), "0")
+            .await
+            .unwrap();
+        let legacy = root.path().join("oci");
+        let runtime = YoukiRuntime::new(&binary).with_bundle_root(legacy.clone());
+        crate::private_dir::ensure(&legacy).unwrap();
+        let selected = legacy.join("locallycloud-i-test-123");
+        let foreign = legacy.join("locallycloud-i-test-456");
+        let scoped = legacy.join("locallycloud-i-test-service");
+        for path in [&selected, &foreign, &scoped] {
+            tokio::fs::create_dir(path).await.unwrap();
+        }
+        let link = legacy.join("locallycloud-i-test-789");
+        tokio::fs::symlink(&foreign, &link).await.unwrap();
+        let trailing_separator = link.join("");
+        for (choice, reported) in [
+            (&selected, &foreign),
+            (&scoped, &scoped),
+            (&link, &link),
+            (&trailing_separator, &link),
+        ] {
+            let state = serde_json::json!({"id":"i-test", "bundle":reported, "status":"stopped"});
+            tokio::fs::write(binary.with_extension("state"), state.to_string())
+                .await
+                .unwrap();
+            assert!(runtime
+                .recover_legacy_service("i-test", choice)
+                .await
+                .is_err());
+            assert!(!binary.with_extension("deleted").exists());
+            assert!(choice.is_dir());
+        }
+
+        let state = serde_json::json!({"id":"i-test", "bundle":selected, "status":"stopped"});
+        tokio::fs::write(binary.with_extension("state"), state.to_string())
+            .await
+            .unwrap();
+        runtime
+            .recover_legacy_service("i-test", &selected)
+            .await
+            .unwrap();
+        runtime
+            .recover_legacy_service("i-test", &selected)
+            .await
+            .unwrap();
+        assert!(!selected.exists());
+        assert!(foreign.is_dir() && scoped.is_dir() && link.is_symlink());
     }
 
     #[tokio::test]

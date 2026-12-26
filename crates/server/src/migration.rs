@@ -1,4 +1,5 @@
 //! Explicit offline storage migration using the existing injected service capabilities.
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,6 +8,26 @@ use locallycloud_core::handler::ServiceRequest;
 use locallycloud_core::integration::InternalDispatcher;
 use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
 use locallycloud_core::registry::ServiceRegistry;
+
+pub async fn ec2_orphan(
+    state_config: &crate::startup_config::StateConfig,
+    id: String,
+    bundle: &Path,
+) -> Result<(), locallycloud_ec2::Ec2StateError> {
+    if !tokio::fs::symlink_metadata(&state_config.path)
+        .await?
+        .is_file()
+    {
+        return Err(std::io::Error::other("select an existing LocallyCloud state file").into());
+    }
+    let state = Arc::new(state_config.open().await?);
+    let _lease = state.lock_runtime()?;
+    locallycloud_ec2::verify_legacy_recovery_instance(state, id.clone()).await?;
+    let runtime = locallycloud_compute::youki::YoukiRuntime::discover()
+        .ok_or_else(|| std::io::Error::other("legacy EC2 recovery requires crun or youki"))?;
+    runtime.recover_legacy_service(&id, bundle).await?;
+    Ok(())
+}
 
 pub async fn s3(
     config: &LocallyCloudConfig,
