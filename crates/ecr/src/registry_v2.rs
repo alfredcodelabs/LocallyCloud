@@ -17,12 +17,13 @@ use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::ecr::{
-    EcrImage, EcrImageError, EcrImageLayer, EcrImageReference,
+    EcrImage, EcrImageError, EcrImageLayer, EcrImageReference, ImagePlatform,
 };
 use locallycloud_core::integration::ecs::{
     execution_layer_compressed, DOCKER_IMAGE_CONFIG, MAX_EXECUTION_BLOB_BYTES,
     MAX_EXECUTION_LAYERS, MAX_IMAGE_CONFIG_BYTES, OCI_IMAGE_CONFIG,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -33,7 +34,75 @@ const MAX_UPLOADS: usize = 32;
 /// Streamed blob responses keep at most this many decrypted chunks in flight.
 const STREAM_CHUNKS_IN_FLIGHT: usize = 2;
 pub(super) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-pub(super) const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
+const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
+
+pub(super) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
+const ATTESTATION_KIND: &str = "attestation-manifest";
+const REFERENCE_TYPE_ANNOTATION: &str = "vnd.docker.reference.type";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestMedia {
+    OciImage,
+    DockerImage,
+    OciIndex,
+    DockerList,
+}
+
+impl ManifestMedia {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            OCI_MANIFEST => Some(Self::OciImage),
+            DOCKER_MANIFEST => Some(Self::DockerImage),
+            OCI_INDEX => Some(Self::OciIndex),
+            DOCKER_LIST => Some(Self::DockerList),
+            _ => None,
+        }
+    }
+
+    fn media_type(self) -> &'static str {
+        match self {
+            Self::OciImage => OCI_MANIFEST,
+            Self::DockerImage => DOCKER_MANIFEST,
+            Self::OciIndex => OCI_INDEX,
+            Self::DockerList => DOCKER_LIST,
+        }
+    }
+
+    fn is_index(self) -> bool {
+        matches!(self, Self::OciIndex | Self::DockerList)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexEntry {
+    digest: String,
+    size: u64,
+    media_type: String,
+    platform: Option<ImagePlatform>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
+}
+
+impl IndexEntry {
+    fn is_native_image(&self) -> bool {
+        self.platform
+            .as_ref()
+            .is_some_and(ImagePlatform::is_native_linux)
+            && self
+                .annotations
+                .get(REFERENCE_TYPE_ANNOTATION)
+                .map(String::as_str)
+                != Some(ATTESTATION_KIND)
+    }
+
+    fn matches(&self, manifest: &Manifest) -> bool {
+        !manifest.media.is_index()
+            && self.media_type == manifest.media.media_type()
+            && usize::try_from(self.size).ok() == Some(manifest.body.len())
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct RepoKey {
@@ -112,7 +181,8 @@ struct Repository {
 
 struct Manifest {
     body: Bytes,
-    media_type: &'static str,
+    media: ManifestMedia,
+    children: Vec<IndexEntry>,
     pushed_at: Option<f64>,
     layer_size: u64,
     artifact_media_type: Option<String>,
@@ -121,27 +191,81 @@ struct Manifest {
 impl Manifest {
     fn new(
         body: Bytes,
-        media_type: &'static str,
+        media: ManifestMedia,
         pushed_at: Option<f64>,
         value: &Value,
+        blobs: &BTreeMap<String, Blob>,
     ) -> Option<Self> {
-        let layer_size = value["layers"]
-            .as_array()?
-            .iter()
-            .try_fold(0u64, |size, layer| {
-                size.checked_add(layer["size"].as_u64()?)
-            })?;
+        if value["schemaVersion"].as_u64() != Some(2)
+            || value["mediaType"].as_str() != Some(media.media_type())
+        {
+            return None;
+        }
+        let (children, layer_size) = if media.is_index() {
+            let children: Vec<IndexEntry> =
+                Vec::<IndexEntry>::deserialize(value.get("manifests")?).ok()?;
+            if children.iter().any(|entry| !valid_digest(&entry.digest)) {
+                return None;
+            }
+            (children, 0)
+        } else {
+            if !valid_manifest(value, blobs) {
+                return None;
+            }
+            let size = value["layers"]
+                .as_array()?
+                .iter()
+                .try_fold(0u64, |size, layer| {
+                    size.checked_add(layer["size"].as_u64()?)
+                })?;
+            (Vec::new(), size)
+        };
         let artifact_media_type = value["artifactType"]
             .as_str()
             .or_else(|| value["config"]["mediaType"].as_str())
             .map(str::to_owned);
         Some(Self {
             body,
-            media_type,
+            media,
+            children,
             pushed_at,
             layer_size,
             artifact_media_type,
         })
+    }
+
+    fn children_exist(&self, repo: &Repository) -> bool {
+        self.children.iter().all(|entry| {
+            repo.manifests
+                .get(&entry.digest)
+                .is_some_and(|manifest| entry.matches(manifest))
+        })
+    }
+
+    fn image_size(&self, repo: &Repository) -> u64 {
+        self.children
+            .iter()
+            .filter_map(|entry| repo.manifests.get(&entry.digest))
+            .map(|manifest| manifest.layer_size)
+            .max()
+            .unwrap_or(self.layer_size)
+    }
+}
+
+impl Repository {
+    fn execution_manifest(&self, digest: &str) -> Option<(&str, &Manifest)> {
+        let (stored_digest, manifest) = self.manifests.get_key_value(digest)?;
+        if !manifest.media.is_index() {
+            return Some((stored_digest, manifest));
+        }
+        let entry = manifest
+            .children
+            .iter()
+            .find(|entry| entry.is_native_image())?;
+        let child = self.manifests.get(&entry.digest)?;
+        entry
+            .matches(child)
+            .then_some((entry.digest.as_str(), child))
     }
 }
 
@@ -249,7 +373,6 @@ impl RegistryV2Handler {
         key: &RepoKey,
         digest: String,
         body: Bytes,
-        media: &'static str,
         pushed_at: Option<f64>,
     ) -> Result<(), EcrStateError> {
         let mut repos = self
@@ -260,12 +383,28 @@ impl RegistryV2Handler {
             .get_mut(key)
             .ok_or_else(|| std::io::Error::other("ECR manifest repository missing"))?;
         let value: Value = serde_json::from_slice(&body)?;
-        if !valid_manifest(&value, media, &repo.blobs) {
-            return Err(std::io::Error::other("ECR manifest references invalid blob").into());
-        }
-        let manifest = Manifest::new(body, media, pushed_at, &value)
+        let media = value["mediaType"]
+            .as_str()
+            .and_then(ManifestMedia::parse)
+            .ok_or_else(|| std::io::Error::other("ECR manifest media type is invalid"))?;
+        let manifest = Manifest::new(body, media, pushed_at, &value, &repo.blobs)
             .ok_or_else(|| std::io::Error::other("ECR manifest metadata is invalid"))?;
         repo.manifests.insert(digest, manifest);
+        Ok(())
+    }
+
+    pub(super) fn validate_restored_indexes(&self) -> Result<(), EcrStateError> {
+        let repos = self
+            .repos
+            .lock()
+            .map_err(|_| std::io::Error::other("ECR registry lock unavailable"))?;
+        if repos.values().any(|repo| {
+            repo.manifests
+                .values()
+                .any(|manifest| !manifest.children_exist(repo))
+        }) {
+            return Err(std::io::Error::other("ECR index references invalid manifest").into());
+        }
         Ok(())
     }
 
@@ -457,6 +596,17 @@ impl RegistryV2Handler {
                 || !repo.tags.iter().any(|(tag, target)| {
                     *target == digest && !removed_tags.contains(tag) && !tags.contains(tag)
                 });
+            if remove_manifest
+                && repo.manifests.iter().any(|(index_digest, index)| {
+                    !removed_manifests.contains(index_digest)
+                        && index.children.iter().any(|entry| entry.digest == digest)
+                })
+            {
+                failures.push(json!({"imageId":identifier.value(),
+                    "failureCode":"ImageReferencedByManifestList",
+                    "failureReason":"Image is referenced by a manifest list"}));
+                continue;
+            }
             removed_tags.extend(tags.iter().cloned());
             if remove_manifest {
                 removed_manifests.insert(digest.clone());
@@ -558,7 +708,7 @@ impl RegistryV2Handler {
                 let mut detail = json!({
                     "registryId": key.account, "repositoryName": key.name, "imageDigest": digest,
                     "imageTags": tags.get(digest.as_str()).map_or(&[][..], Vec::as_slice),
-                    "imageSizeInBytes": manifest.layer_size, "imageManifestMediaType": manifest.media_type,
+                    "imageSizeInBytes": manifest.image_size(repo), "imageManifestMediaType": manifest.media.media_type(),
                     "imageStatus": "ACTIVE",
                 });
                 if let Some(pushed_at) = manifest.pushed_at {
@@ -593,7 +743,7 @@ impl RegistryV2Handler {
             } else {
                 repo.tags.get(reference)?
             };
-            let manifest = repo.manifests.get(digest)?;
+            let (_, manifest) = repo.execution_manifest(digest)?;
             let value: Value = serde_json::from_slice(&manifest.body).ok()?;
             if !execution_blob_budget(&value) {
                 return None;
@@ -648,10 +798,13 @@ impl RegistryV2Handler {
                 EcrImageReference::Digest(digest) => Some(digest),
             }
             .ok_or(EcrImageError::ImageNotFound)?;
-            let manifest = repo
+            let original = repo
                 .manifests
                 .get(digest)
                 .ok_or(EcrImageError::ImageNotFound)?;
+            let (digest, manifest) = repo.execution_manifest(digest).ok_or_else(|| {
+                EcrImageError::UnsupportedManifest(original.media.media_type().to_owned())
+            })?;
             let value: Value = serde_json::from_slice(&manifest.body).map_err(|_| corrupt())?;
             let config_type = value["config"]["mediaType"].as_str().unwrap_or_default();
             if !matches!(config_type, OCI_IMAGE_CONFIG | DOCKER_IMAGE_CONFIG) {
@@ -683,7 +836,7 @@ impl RegistryV2Handler {
                     })
                 })
                 .collect::<Result<Vec<_>, EcrImageError>>()?;
-            (digest.clone(), config, layers)
+            (digest.to_owned(), config, layers)
         };
         let (config_digest, config_blob) = config;
         let config = self
@@ -1073,16 +1226,12 @@ impl RegistryV2Handler {
                     .get(http::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
-                let media_type = match media_type {
-                    OCI_MANIFEST => OCI_MANIFEST,
-                    DOCKER_MANIFEST => DOCKER_MANIFEST,
-                    _ => {
-                        return error(
-                            StatusCode::BAD_REQUEST,
-                            "MANIFEST_INVALID",
-                            "Unsupported manifest media type",
-                        )
-                    }
+                let Some(media) = ManifestMedia::parse(media_type) else {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "MANIFEST_INVALID",
+                        "Unsupported manifest media type",
+                    );
                 };
                 let digest = sha256(&request.body);
                 if reference.starts_with("sha256:") && reference != digest {
@@ -1099,13 +1248,25 @@ impl RegistryV2Handler {
                         "Manifest JSON is invalid",
                     );
                 };
-                if !valid_manifest(&manifest, media_type, &repo.blobs) {
+                let pushed_at = repo
+                    .manifests
+                    .get(&digest)
+                    .and_then(|entry| entry.pushed_at)
+                    .unwrap_or_else(crate::now_epoch);
+                let Some(manifest) = Manifest::new(
+                    request.body.clone(),
+                    media,
+                    Some(pushed_at),
+                    &manifest,
+                    &repo.blobs,
+                )
+                .filter(|manifest| manifest.children_exist(repo)) else {
                     return error(
                         StatusCode::BAD_REQUEST,
                         "MANIFEST_BLOB_UNKNOWN",
-                        "Manifest references missing or invalid blobs",
+                        "Manifest references missing or invalid content",
                     );
-                }
+                };
                 if !reference.starts_with("sha256:")
                     && repo.immutable_tags
                     && repo.tags.contains_key(reference)
@@ -1116,20 +1277,6 @@ impl RegistryV2Handler {
                         "Repository tag is immutable",
                     );
                 }
-                let pushed_at = repo
-                    .manifests
-                    .get(&digest)
-                    .and_then(|entry| entry.pushed_at)
-                    .unwrap_or_else(crate::now_epoch);
-                let Some(manifest) =
-                    Manifest::new(request.body.clone(), media_type, Some(pushed_at), &manifest)
-                else {
-                    return error(
-                        StatusCode::BAD_REQUEST,
-                        "MANIFEST_INVALID",
-                        "Manifest metadata is invalid",
-                    );
-                };
                 if let Some(persistence) = &self.persistence {
                     let tag = (!reference.starts_with("sha256:")).then_some(reference);
                     if persistence
@@ -1164,10 +1311,7 @@ impl RegistryV2Handler {
                 } else {
                     repo.tags.get(reference).map(String::as_str).unwrap_or("")
                 };
-                let Some(Manifest {
-                    body, media_type, ..
-                }) = repo.manifests.get(digest)
-                else {
+                let Some(Manifest { body, media, .. }) = repo.manifests.get(digest) else {
                     return error(
                         StatusCode::NOT_FOUND,
                         "MANIFEST_UNKNOWN",
@@ -1187,7 +1331,7 @@ impl RegistryV2Handler {
                 );
                 result.headers_mut().insert(
                     http::header::CONTENT_TYPE,
-                    (*media_type).parse().expect("static media type"),
+                    media.media_type().parse().expect("static media type"),
                 );
                 if request.method == Method::HEAD {
                     result.headers_mut().insert(
@@ -1637,12 +1781,7 @@ fn stream_chunks(first: Bytes, mut reader: Box<BlobReader>) -> Body {
         rest,
     ))
 }
-fn valid_manifest(value: &Value, media_type: &str, blobs: &BTreeMap<String, Blob>) -> bool {
-    if value.get("schemaVersion").and_then(Value::as_u64) != Some(2)
-        || value.get("mediaType").and_then(Value::as_str) != Some(media_type)
-    {
-        return false;
-    }
+fn valid_manifest(value: &Value, blobs: &BTreeMap<String, Blob>) -> bool {
     let Some(config) = value.get("config") else {
         return false;
     };

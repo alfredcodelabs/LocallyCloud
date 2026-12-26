@@ -7,7 +7,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::blob_store::{BlobStore, FileId};
-use crate::registry_v2::{Blob, BlobStorage, RepoKey, DOCKER_MANIFEST, MAX_MANIFEST, OCI_MANIFEST};
+use crate::registry_v2::{Blob, BlobStorage, RepoKey, MAX_MANIFEST};
 use crate::{EcrHandler, Repository};
 
 /// Version 1 blobs were single encrypted rows capped at 64 MiB.
@@ -366,15 +366,9 @@ impl Persistence {
                         if body.len() > MAX_MANIFEST || crate::registry_v2::sha256(&body) != id {
                             return Err(invalid());
                         }
-                        let value: serde_json::Value = serde_json::from_slice(&body)?;
-                        let media = match value["mediaType"].as_str() {
-                            Some(OCI_MANIFEST) => OCI_MANIFEST,
-                            Some(DOCKER_MANIFEST) => DOCKER_MANIFEST,
-                            _ => return Err(invalid()),
-                        };
                         handler
                             .registry_v2
-                            .restore_manifest(&key, id, body, media, pushed_at)?;
+                            .restore_manifest(&key, id, body, pushed_at)?;
                     }
                     "tag" => {
                         let digest = String::from_utf8(clear)?;
@@ -390,6 +384,7 @@ impl Persistence {
                 }
             }
         }
+        handler.registry_v2.validate_restored_indexes()?;
         self.blobs.remove_unreferenced(&referenced)?;
         Ok(())
     }

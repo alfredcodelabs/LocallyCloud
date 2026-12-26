@@ -1,7 +1,7 @@
 use super::*;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use registry_v2::{sha256, OCI_MANIFEST};
+use registry_v2::{sha256, OCI_INDEX, OCI_MANIFEST};
 use serde_json::json;
 
 struct TestDb {
@@ -936,6 +936,129 @@ async fn image_api_resolves_references_and_streams_verified_blobs() {
             .await
             .unwrap_err(),
         EcrImageError::Unavailable
+    );
+}
+
+// https://docs.docker.com/build/metadata/attestations/attestation-storage/
+#[tokio::test]
+async fn oci_index_restores_with_attestation_and_selects_the_native_image() {
+    let db = TestDb::new();
+    let handler = db.handler(31).unwrap();
+    let (status, _) = control(
+        &handler,
+        "CreateRepository",
+        json!({"repositoryName":"team/app"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let auth = token(&handler).await;
+    let config = b"{}";
+    let image_layer = b"native image";
+    let config_digest = blob(&handler, &auth, config).await;
+    let layer_digest = blob(&handler, &auth, image_layer).await;
+    let attestation = b"{}";
+    let attestation_digest = blob(&handler, &auth, attestation).await;
+    let image = manifest(
+        &config_digest,
+        config.len(),
+        &layer_digest,
+        image_layer.len(),
+    );
+    let attest = json!({"schemaVersion":2,"mediaType":OCI_MANIFEST,
+        "config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":config_digest,"size":config.len()},
+        "layers":[{"mediaType":"application/vnd.in-toto+json","digest":attestation_digest,"size":attestation.len()}]}).to_string();
+    let image_digest = sha256(image.as_bytes());
+    let attest_digest = sha256(attest.as_bytes());
+    let architecture = locallycloud_core::integration::ecr::linux_oci_architecture().unwrap();
+    let index = json!({"schemaVersion":2,"mediaType":OCI_INDEX,"manifests":[
+        {"mediaType":OCI_MANIFEST,"digest":attest_digest,"size":attest.len(),
+         "platform":{"os":"unknown","architecture":"unknown"},
+         "annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":image_digest}},
+        {"mediaType":OCI_MANIFEST,"digest":image_digest,"size":image.len(),
+         "platform":{"os":"linux","architecture":architecture}}
+    ]});
+    let path = "/v2/team/app/manifests/latest";
+    let attempted = registry(
+        &handler,
+        &auth,
+        Method::PUT,
+        path,
+        index.to_string().as_bytes(),
+        Some(OCI_INDEX),
+    )
+    .await;
+    assert_eq!(attempted.status(), StatusCode::BAD_REQUEST);
+    for (digest, leaf) in [(&image_digest, &image), (&attest_digest, &attest)] {
+        let response = registry(
+            &handler,
+            &auth,
+            Method::PUT,
+            &format!("/v2/team/app/manifests/{digest}"),
+            leaf.as_bytes(),
+            Some(OCI_MANIFEST),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let mut wrong_size = index.clone();
+    wrong_size["manifests"][1]["size"] = json!(image.len() + 1);
+    let invalid = registry(
+        &handler,
+        &auth,
+        Method::PUT,
+        path,
+        wrong_size.to_string().as_bytes(),
+        Some(OCI_INDEX),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let accepted = registry(
+        &handler,
+        &auth,
+        Method::PUT,
+        path,
+        index.to_string().as_bytes(),
+        Some(OCI_INDEX),
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::CREATED);
+    drop(handler);
+
+    let restored = db.handler(31).unwrap();
+    let auth = token(&restored).await;
+    let response = registry(&restored, &auth, Method::GET, path, b"", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[http::header::CONTENT_TYPE], OCI_INDEX);
+    let raw = axum::body::to_bytes(response.into_body(), registry_v2::MAX_MANIFEST)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), index);
+    let (_, images) = control(
+        &restored,
+        "DescribeImages",
+        json!({"repositoryName":"team/app","imageIds":[{"imageTag":"latest"}]}),
+    )
+    .await;
+    assert_eq!(
+        images["imageDetails"][0]["imageSizeInBytes"],
+        image_layer.len()
+    );
+    assert_eq!(images["imageDetails"][0]["imageDigest"], sha256(&raw));
+    let (runtime_config, layers) = restored
+        .image_blobs("111111111111", "us-east-1", "team/app", "latest")
+        .unwrap();
+    assert_eq!(runtime_config.as_ref(), config);
+    assert_eq!(layers, [(Bytes::from_static(image_layer), false)]);
+    let (_, deletion) = control(
+        &restored,
+        "BatchDeleteImage",
+        json!({"repositoryName":"team/app","imageIds":[{"imageDigest":image_digest}]}),
+    )
+    .await;
+    assert_eq!(
+        deletion["failures"][0]["failureCode"],
+        "ImageReferencedByManifestList"
     );
 }
 

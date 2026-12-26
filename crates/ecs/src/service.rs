@@ -2383,23 +2383,53 @@ impl EcsHandler {
         input: DescribeServices,
         scope: &Scope,
     ) -> Result<Value, EcsError> {
-        let _guard = self.reconcile_lock.lock().await;
         if input.services.len() > 10 {
             return Err(EcsError::Client("Too many services".into()));
         }
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
+        let requested = input
+            .services
+            .into_iter()
+            .map(|id| {
+                let name = service_name(scope, &cluster, &id)?;
+                Ok((id, (scope.clone(), cluster.clone(), name)))
+            })
+            .collect::<Result<Vec<_>, EcsError>>()?;
+        let mut stopped = BTreeSet::new();
+        if let Some(runtime) = &self.runtime {
+            let running = {
+                let state = self.state.lock().map_err(|_| EcsError::Internal)?;
+                requested
+                    .iter()
+                    .filter_map(|(_, key)| state.services.get(key))
+                    .flat_map(|service| &service.tasks)
+                    .filter(|arn| {
+                        state
+                            .tasks
+                            .get(&(scope.clone(), (*arn).clone()))
+                            .is_some_and(|task| task.status == "RUNNING" && !task.runtime_completed)
+                    })
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+            };
+            for arn in running {
+                let (_, id) = arn.rsplit_once('/').ok_or(EcsError::Internal)?;
+                if !runtime.running(id).await {
+                    stopped.insert(arn);
+                }
+            }
+        }
+
         let state = self.state.lock().map_err(|_| EcsError::Internal)?;
         let mut services = Vec::new();
         let mut failures = Vec::new();
-        for id in input.services {
-            let name = service_name(scope, &cluster, &id)?;
-            let key = (scope.clone(), cluster.clone(), name);
+        for (id, key) in requested {
             if let Some(service) = state
                 .services
                 .get(&key)
                 .or_else(|| state.inactive_services.get(&key))
             {
-                let mut value = service_value(&state, scope, service);
+                let mut value = service_value_with_runtime(&state, scope, service, &stopped);
                 if input
                     .include
                     .iter()
@@ -2840,6 +2870,7 @@ impl EcsHandler {
                             .tasks
                             .get_mut(&(scope.clone(), arn.clone()))
                         {
+                            task.runtime_completed = true;
                             task.exit_code = exit_code.or(task.exit_code);
                         }
                         false
@@ -3795,9 +3826,38 @@ fn service_name(scope: &Scope, cluster: &str, id: &str) -> Result<String, EcsErr
     Ok(name.to_owned())
 }
 fn service_value(state: &State, scope: &Scope, service: &ServiceRecord) -> Value {
+    service_value_with_runtime(state, scope, service, &BTreeSet::new())
+}
+
+fn service_value_with_runtime(
+    state: &State,
+    scope: &Scope,
+    service: &ServiceRecord,
+    observed_stopped: &BTreeSet<String>,
+) -> Value {
+    let mut running = 0;
+    let mut pending = 0;
+    let mut deployment_running = 0;
+    let mut deployment_pending = 0;
+    for arn in &service.tasks {
+        let Some(task) = state.tasks.get(&(scope.clone(), arn.clone())) else {
+            continue;
+        };
+        match task.status.as_str() {
+            "RUNNING" if !task.runtime_completed && !observed_stopped.contains(arn) => {
+                running += 1;
+                deployment_running += usize::from(!task.replacement_pending);
+            }
+            "PENDING" => {
+                pending += 1;
+                deployment_pending += usize::from(!task.replacement_pending);
+            }
+            _ => {}
+        }
+    }
     let mut value = json!({"serviceArn":scope.service_arn(&service.cluster, &service.name),
         "serviceName":service.name,"clusterArn":scope.cluster_arn(&service.cluster),"status":service.status,
-        "desiredCount":service.desired,"runningCount":service.tasks.len(),"pendingCount":0,
+        "desiredCount":service.desired,"runningCount":running,"pendingCount":pending,
         "taskDefinition":service.definition,"launchType":service.launch_type.as_str(),
         "loadBalancers":service.load_balancers,"healthCheckGracePeriodSeconds":service.health_grace_seconds,
         "networkConfiguration": service.network, "schedulingStrategy": "REPLICA",
@@ -3809,39 +3869,17 @@ fn service_value(state: &State, scope: &Scope, service: &ServiceRecord) -> Value
             object.remove("networkConfiguration");
         }
     }
-    match service.launch_type {
-        ServiceLaunchType::Fargate => value["platformVersion"] = json!("1.4.0"),
-        ServiceLaunchType::Ec2 => {
-            value["runningCount"] = json!(service
-                .tasks
-                .iter()
-                .filter(|arn| {
-                    state
-                        .tasks
-                        .get(&(scope.clone(), (*arn).clone()))
-                        .is_some_and(|task| task.status == "RUNNING")
-                })
-                .count());
-        }
+    if service.launch_type == ServiceLaunchType::Fargate {
+        value["platformVersion"] = json!("1.4.0");
     }
     if let Some(id) = &service.deployment_id {
-        let running = service
-            .tasks
-            .iter()
-            .filter(|arn| {
-                state
-                    .tasks
-                    .get(&(scope.clone(), (*arn).clone()))
-                    .is_some_and(|task| task.status == "RUNNING" && !task.replacement_pending)
-            })
-            .count();
         let completed = service.deployment_ready
-            && running == service.desired
+            && deployment_running == service.desired
             && (service.launch_type == ServiceLaunchType::Fargate
                 || service.tasks.len() == service.desired);
         value["deployments"] = json!([{
             "id": id, "status": "PRIMARY", "taskDefinition": service.definition,
-            "desiredCount": service.desired, "runningCount": running, "pendingCount": 0,
+            "desiredCount": service.desired, "runningCount": deployment_running, "pendingCount": deployment_pending,
             "rolloutState": if completed { "COMPLETED" } else { "IN_PROGRESS" }
         }]);
     }

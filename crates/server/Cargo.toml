@@ -140,3 +140,6 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs
 cc = "=1.2.65"
 flate2.workspace = true
 tar = { version = "=0.4.46", default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

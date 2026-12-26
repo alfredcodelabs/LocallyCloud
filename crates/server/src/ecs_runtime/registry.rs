@@ -2,8 +2,11 @@
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use locallycloud_compute::oci_image::{linux_oci_architecture, ImageDigest};
+use locallycloud_compute::oci_image::ImageDigest;
 use locallycloud_core::egress::{EgressClient, EgressError, EgressSettings};
+#[cfg(test)]
+use locallycloud_core::integration::ecr::linux_oci_architecture;
+use locallycloud_core::integration::ecr::ImagePlatform;
 use locallycloud_core::integration::ecs::{
     execution_layer_compressed, DOCKER_HUB_REGISTRY, DOCKER_IMAGE_CONFIG, MAX_EXECUTION_BLOB_BYTES,
     MAX_EXECUTION_LAYERS, MAX_IMAGE_CONFIG_BYTES, OCI_IMAGE_CONFIG,
@@ -109,14 +112,13 @@ impl Registry<'_> {
                 schema_version: 2,
                 manifests,
             } => {
-                let arch = linux_oci_architecture().ok_or(PullError::Manifest)?;
                 let platform = manifests
                     .into_iter()
                     .find(|manifest| {
                         manifest
                             .platform
                             .as_ref()
-                            .is_some_and(|p| p.os == "linux" && p.architecture == arch)
+                            .is_some_and(ImagePlatform::is_native_linux)
                     })
                     .ok_or(PullError::Manifest)?;
                 let digest = platform.descriptor.digest()?;
@@ -360,13 +362,7 @@ impl Descriptor {
 struct PlatformManifest {
     #[serde(flatten)]
     descriptor: Descriptor,
-    platform: Option<Platform>,
-}
-
-#[derive(Deserialize)]
-struct Platform {
-    os: String,
-    architecture: String,
+    platform: Option<ImagePlatform>,
 }
 
 fn checked_image(

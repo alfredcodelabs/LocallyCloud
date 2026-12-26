@@ -174,6 +174,39 @@ fn input() -> Value {
     json!({"cluster":"web","serviceName":"web","taskDefinition":"web","launchType":"FARGATE","desiredCount":1,"networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}},"loadBalancers":[{"targetGroupArn":"arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/web/1234","containerName":"app","containerPort":8080}]})
 }
 
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_Service.html
+#[tokio::test]
+async fn describe_service_excludes_a_container_that_exited_before_reconciliation() {
+    let (handler, runtime, _) = fixture();
+    let created = handler
+        .process_async(&wire_request("CreateService", input()))
+        .await
+        .unwrap();
+    assert_eq!(created["service"]["runningCount"], 1);
+    let updated = handler
+        .process_async(&wire_request(
+            "UpdateService",
+            json!({"cluster":"web","service":"web","forceNewDeployment":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated["service"]["deployments"][0]["runningCount"], 1);
+    runtime.live.lock().unwrap().clear();
+
+    let response = handler
+        .process_async(&wire_request(
+            "DescribeServices",
+            json!({"cluster":"web","services":["web"]}),
+        ))
+        .await
+        .unwrap();
+    let service = &response["services"][0];
+    assert_eq!(service["desiredCount"], 1);
+    assert_eq!(service["runningCount"], 0);
+    assert_eq!(service["deployments"][0]["runningCount"], 0);
+    assert_eq!(service["deployments"][0]["rolloutState"], "IN_PROGRESS");
+}
+
 // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_ContainerOverride.html
 #[tokio::test]
 async fn run_task_overrides_reach_runtime_without_changing_the_definition() {

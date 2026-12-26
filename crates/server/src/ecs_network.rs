@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use locallycloud_compute::youki::{original_tcp_destination, YoukiRuntime};
 use locallycloud_ec2::{Ec2Handler, InstanceRuntime, PrivateTargetOwner, TaskNetworkLease};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
@@ -14,7 +15,8 @@ use crate::ecs_runtime::TaskConnector;
 
 const MAX_CONNECTIONS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
+const NON_PRIVATE_CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
+const POLICY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 pub struct NetworkEndpoints {
     workers: Vec<JoinHandle<()>>,
@@ -93,41 +95,61 @@ impl NetworkContext {
         }
     }
 
-    async fn forward(&self, mut guest: TcpStream, address: SocketAddrV4) {
+    async fn forward(&self, guest: TcpStream, address: SocketAddrV4) {
         if !self.source.is_active() {
             return;
         }
         if self.private_api.permits(address) {
-            let _ = timeout(CONNECTION_LIFETIME, self.private_api.serve(guest, address)).await;
+            let _ = timeout(
+                NON_PRIVATE_CONNECTION_LIFETIME,
+                self.private_api.serve(guest, address),
+            )
+            .await;
             return;
         }
         let Some(destination) = self.destination(address) else {
             return;
         };
-        let Ok(Ok(mut backend)) =
-            timeout(CONNECT_TIMEOUT, self.connect(address, &destination)).await
+        let Ok(Ok(backend)) = timeout(CONNECT_TIMEOUT, self.connect(address, &destination)).await
         else {
             return;
         };
         if self.destination(address).as_ref() != Some(&destination) {
             return;
         }
-        let transfer = async {
-            let copy = tokio::io::copy_bidirectional(&mut guest, &mut backend);
-            tokio::pin!(copy);
-            let mut policy_tick = tokio::time::interval(Duration::from_millis(250));
-            loop {
-                tokio::select! {
-                    _ = &mut copy => break,
-                    _ = policy_tick.tick() => {
-                        if self.destination(address).as_ref() != Some(&destination) {
-                            break;
-                        }
+        forward_connected(guest, backend, &destination, || {
+            self.destination(address).as_ref() == Some(&destination)
+        })
+        .await;
+    }
+}
+
+async fn forward_connected(
+    mut guest: impl AsyncRead + AsyncWrite + Unpin,
+    mut backend: impl AsyncRead + AsyncWrite + Unpin,
+    destination: &Destination,
+    permitted: impl Fn() -> bool,
+) {
+    let transfer = async {
+        let copy = tokio::io::copy_bidirectional(&mut guest, &mut backend);
+        tokio::pin!(copy);
+        let mut policy_tick = tokio::time::interval(POLICY_REFRESH_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = &mut copy => break,
+                _ = policy_tick.tick() => {
+                    if !permitted() {
+                        break;
                     }
                 }
             }
-        };
-        let _ = timeout(CONNECTION_LIFETIME, transfer).await;
+        }
+    };
+    match destination {
+        Destination::Private { .. } => transfer.await,
+        Destination::Public(_) => {
+            let _ = timeout(NON_PRIVATE_CONNECTION_LIFETIME, transfer).await;
+        }
     }
 }
 
@@ -216,5 +238,45 @@ async fn serve_tcp(listener: TcpListener, context: Arc<NetworkContext>) {
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_private_connection_survives_and_closes_on_revocation() {
+        let (mut client, guest) = tokio::io::duplex(64);
+        let (backend, mut service) = tokio::io::duplex(64);
+        let permitted = Arc::new(AtomicBool::new(true));
+        let policy = permitted.clone();
+        let relay = tokio::spawn(async move {
+            let destination = Destination::Private {
+                owner: PrivateTargetOwner::HostSocket,
+                endpoint: ([127, 0, 0, 1], 0).into(),
+            };
+            forward_connected(guest, backend, &destination, || {
+                policy.load(Ordering::Relaxed)
+            })
+            .await;
+        });
+        client.write_all(b"first").await.unwrap();
+        let mut first = [0; 5];
+        service.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"first");
+
+        tokio::time::advance(NON_PRIVATE_CONNECTION_LIFETIME * 2).await;
+        service.write_all(b"next").await.unwrap();
+        let mut next = [0; 4];
+        client.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next, b"next");
+
+        permitted.store(false, Ordering::Relaxed);
+        tokio::time::advance(POLICY_REFRESH_INTERVAL).await;
+        relay.await.unwrap();
+        assert_eq!(client.read(&mut next).await.unwrap(), 0);
     }
 }

@@ -30,14 +30,6 @@ const STAGING_PREFIX: &str = ".staging-";
 // Do not install set-user-ID or set-group-ID programs from image headers.
 const GUEST_MODE_MASK: u32 = 0o1777;
 
-pub fn linux_oci_architecture() -> Option<&'static str> {
-    match std::env::consts::ARCH {
-        "x86_64" => Some("amd64"),
-        "aarch64" => Some("arm64"),
-        _ => None,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerCompression {
     None,

@@ -13,11 +13,10 @@ use std::time::Duration;
 use crate::ec2_runtime::{Ec2HostLifetime, Ec2OciRuntime, Ec2TaskBoot};
 use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
-use locallycloud_compute::oci_image::{
-    linux_oci_architecture, LayerCompression, UnpackError, UnpackLimits, Unpacker,
-};
+use locallycloud_compute::oci_image::{LayerCompression, UnpackError, UnpackLimits, Unpacker};
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState, TaskUser};
 use locallycloud_compute::youki::{IsolatedGuestSetup, TaskRootFilesystem, YoukiRuntime};
+use locallycloud_core::integration::ecr::linux_oci_architecture;
 use locallycloud_core::integration::ecs::{Ec2TaskPlacement, ImageSource};
 use locallycloud_core::registry::ServiceRegistry;
 use locallycloud_ec2::InstanceRuntime;
@@ -522,9 +521,6 @@ impl TaskRuntime for EcsOciRuntime {
         self.stop_status(task_id).await.map(|_| ())
     }
     async fn running(&self, task_id: &str) -> bool {
-        matches!(self.status(task_id).await, TaskRuntimeStatus::Running)
-    }
-    async fn status(&self, task_id: &str) -> TaskRuntimeStatus {
         let running = match self.runtime() {
             Ok(runtime) => matches!(runtime.task_state(task_id).await, Ok(TaskState::Running)),
             Err(_) => false,
@@ -541,7 +537,10 @@ impl TaskRuntime for EcsOciRuntime {
                     .map(Ec2HostLifetime::ended)
             })
             .unwrap_or(false);
-        if running && !host_ended {
+        running && !host_ended
+    }
+    async fn status(&self, task_id: &str) -> TaskRuntimeStatus {
+        if self.running(task_id).await {
             return TaskRuntimeStatus::Running;
         }
         match self.stop_status(task_id).await {

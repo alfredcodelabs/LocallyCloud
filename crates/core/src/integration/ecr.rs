@@ -3,10 +3,31 @@ use std::io::Read;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use serde::Deserialize;
 
 use crate::handler::ServiceRequest;
 
 pub const ECR_IMAGE_API_VERSION: u16 = 1;
+
+pub fn linux_oci_architecture() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some("amd64"),
+        "aarch64" => Some("arm64"),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ImagePlatform {
+    os: String,
+    architecture: String,
+}
+
+impl ImagePlatform {
+    pub fn is_native_linux(&self) -> bool {
+        self.os == "linux" && linux_oci_architecture() == Some(self.architecture.as_str())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EcrImageReference {
@@ -42,7 +63,7 @@ pub enum EcrImageError {
     RepositoryNotFound,
     ImageNotFound,
     AccessDenied,
-    /// Manifest lists, image indexes and unknown manifest or config media types.
+    /// The manifest has no runnable native image or uses an unsupported media type.
     UnsupportedManifest(String),
     Unavailable,
 }
