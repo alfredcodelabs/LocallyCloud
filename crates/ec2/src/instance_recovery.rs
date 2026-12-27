@@ -1,6 +1,7 @@
 //! Resume cleanup from the durable lifecycle intent of a previous server.
 use super::*;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
 
@@ -10,7 +11,9 @@ const INSTANCE_RECOVERY_BUDGET: Duration = Duration::from_secs(8);
 #[derive(Default)]
 pub(super) struct InstanceRecovery {
     pub(super) pending: Mutex<BTreeMap<String, (String, String)>>,
+    pub(super) resume: Mutex<BTreeMap<String, (String, String)>>,
     worker: Arc<tokio::sync::Mutex<()>>,
+    stopping: AtomicBool,
 }
 
 impl InstanceRecovery {
@@ -37,9 +40,11 @@ fn pending_error() -> Ec2Error {
 }
 
 impl Ec2Handler {
-    /// Start one bounded pass when SQLite contains unfinished native boots.
+    /// Reconcile previous boots and resume instances that were running.
     pub fn start_orphan_recovery(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
-        if self.recovery.pending.lock().ok()?.is_empty() {
+        if self.recovery.pending.lock().ok()?.is_empty()
+            && self.recovery.resume.lock().ok()?.is_empty()
+        {
             return None;
         }
         let permit = self.recovery.worker.clone().try_lock_owned().ok()?;
@@ -49,7 +54,57 @@ impl Ec2Handler {
             let _permit = permit;
             handler.recover_orphans(runtime.as_ref()).await;
             runtime.finish_orphan_recovery();
+            handler.resume_instances().await;
         }))
+    }
+
+    /// Let the current recovery operation finish without starting more guests.
+    pub fn stop_recovery(&self) {
+        self.recovery.stopping.store(true, Ordering::Release);
+    }
+
+    async fn resume_instances(&self) {
+        let resumes = match self.recovery.resume.lock() {
+            Ok(mut resumes) => std::mem::take(&mut *resumes),
+            Err(_) => return,
+        };
+        for (id, (account, region)) in resumes {
+            let Ok(_permit) = self.instance_operations.clone().acquire_owned().await else {
+                return;
+            };
+            if self.recovery.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            if self.recovery.require_complete(&id).is_err() {
+                continue;
+            }
+            let should_resume = self.scopes.lock().ok().is_some_and(|state| {
+                self.owned_resource_key(&state, &account, &region, ResourceKind::Instance, &id)
+                    .and_then(|key| state.get(&key)?.instances.get(&id))
+                    .is_some_and(|instance| {
+                        instance.state == InstanceState::Stopped && instance.resume_on_restart
+                    })
+            });
+            if should_resume
+                && self
+                    .apply_instance_control(
+                        &account,
+                        &region,
+                        std::slice::from_ref(&id),
+                        super::instance_control::InstanceControl::Start,
+                    )
+                    .await
+                    .is_err()
+            {
+                tracing::warn!(
+                    service = "ec2",
+                    operation = "StartInstances",
+                    cause_code = "instance_resume_failed",
+                    instance_id = id,
+                    "Could not resume the EC2 instance after restart"
+                );
+            }
+        }
     }
 
     async fn recover_orphans(&self, runtime: &dyn InstanceRuntime) {

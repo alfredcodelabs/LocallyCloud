@@ -323,6 +323,8 @@ struct Instance {
     profile: Option<InstanceProfileBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ecs_termination: Option<EcsHostTermination>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resume_on_restart: bool,
     #[serde(skip)]
     endpoint: Option<SocketAddr>,
 }
@@ -2897,6 +2899,7 @@ impl Ec2Handler {
                 tags,
                 profile,
                 ecs_termination: None,
+                resume_on_restart: false,
                 endpoint: None,
             };
             let mut changes = vec![
@@ -3046,26 +3049,31 @@ impl Ec2Handler {
         let endpoint = listener
             .local_addr()
             .expect("bound TCP listener has an address");
-        let xml = {
-            let mut state = self.scopes.lock().unwrap();
-            let scope = state.get_mut(&key).expect("created scope");
-            match scope.instances.get_mut(&spec.instance_id) {
-                Some(instance) if instance.state == InstanceState::Pending => {
-                    instance.state = InstanceState::Running;
-                    instance.endpoint = Some(endpoint);
-                    let instance = instance.clone();
-                    Some(format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &spec.instance_id[2..])), escape(&req.account_id), instance_xml(&instance, scope, None)))
-                }
-                _ => None,
-            }
-        };
-        let Some(xml) = xml else {
+        if let Err(error) = self
+            .commit_control_state(
+                &key,
+                &spec.instance_id,
+                InstanceState::Pending,
+                InstanceState::Running,
+                Some(endpoint),
+            )
+            .await
+        {
             self.cleanup_failed_start(&key, &spec.instance_id, runtime.as_ref())
                 .await;
-            return Err(Ec2Error::new(
-                "InternalError",
-                "Instance was terminated during startup",
-            ));
+            return Err(error);
+        }
+        let xml = {
+            let state = self
+                .scopes
+                .lock()
+                .map_err(|_| Self::sharing_unavailable())?;
+            let scope = state.get(&key).ok_or_else(Self::sharing_unavailable)?;
+            let instance = scope
+                .instances
+                .get(&spec.instance_id)
+                .ok_or_else(Self::sharing_unavailable)?;
+            format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &spec.instance_id[2..])), escape(&req.account_id), instance_xml(instance, scope, None))
         };
         let handler = self.clone();
         let proxy_runtime = runtime.clone();
@@ -3286,6 +3294,7 @@ impl Ec2Handler {
                     }
                     instance.state = InstanceState::ShuttingDown;
                     instance.endpoint = None;
+                    instance.resume_on_restart = false;
                     proposed.entry(key).or_default().push(instance);
                 }
             }
@@ -3432,6 +3441,7 @@ impl Ec2Handler {
                     let mut instance = instance.clone();
                     instance.state = InstanceState::Terminated;
                     instance.endpoint = None;
+                    instance.resume_on_restart = false;
                     if let Some(termination) = &mut instance.ecs_termination {
                         termination.completed_at = Some(std::time::SystemTime::now());
                     }
@@ -3480,6 +3490,9 @@ impl Ec2Handler {
                 return Ok(());
             }
             let mut proposed = instance.clone();
+            if target == InstanceState::ShuttingDown && instance.state == InstanceState::Running {
+                proposed.resume_on_restart = true;
+            }
             proposed.state = target;
             proposed.endpoint = None;
             let persisted = handler.persist(&key, &[Change::put("instance", &id, &proposed)?]);
@@ -3512,6 +3525,7 @@ impl Ec2Handler {
     }
 
     pub async fn shutdown(&self) {
+        self.stop_recovery();
         let Ok(_permit) = self.instance_operations.clone().acquire_owned().await else {
             return;
         };

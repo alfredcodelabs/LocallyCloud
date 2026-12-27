@@ -1710,6 +1710,24 @@ async fn legacy_recovery_requires_an_instance_in_the_selected_encrypted_state() 
 }
 
 #[tokio::test]
+async fn run_instances_rolls_back_when_running_state_cannot_be_saved() {
+    let db = TestDb::new();
+    let mut handler = db.handler(7).unwrap();
+    let runtime = super::tests::mock_runtime(false).await;
+    handler.runtime = Some(runtime.clone());
+    let (_, subnets, groups) = base(&handler).await;
+    *runtime.persistence_failure.lock().unwrap() = Some(db.database.clone());
+    let request = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}&SecurityGroupId.1={}", subnets[0], groups[1]);
+    assert_eq!(call(&handler, "111", "us-east-1", &request).await.0, 500);
+    assert!(!runtime.has_running_instances());
+    let restored = db.handler(7).unwrap();
+    let state = restored.scopes.lock().unwrap();
+    let scope = &state[&("111".into(), "us-east-1".into())];
+    assert!(scope.instances.is_empty());
+    assert!(scope.network_interfaces.is_empty());
+}
+
+#[tokio::test]
 async fn orphan_recovery_is_scoped_retryable_and_empty_after_a_clean_restart() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let runtime = Arc::new(RecoveringRuntime {
@@ -1743,7 +1761,9 @@ async fn orphan_recovery_is_scoped_retryable_and_empty_after_a_clean_restart() {
     second.start_orphan_recovery().unwrap().await.unwrap();
     assert!(ok(&second, &describe)
         .await
-        .contains("<name>stopped</name>"));
+        .contains("<name>running</name>"));
+    assert!(runtime.instance_running(&id).await);
+    ok(&second, &stop).await;
     assert!(!runtime.instance_running(&id).await);
     let clean = restore();
     assert!(clean.start_orphan_recovery().is_none());
@@ -1799,10 +1819,14 @@ async fn connected_host_termination_intent_recovers_after_an_interrupted_stop() 
 }
 
 #[tokio::test]
-async fn genuine_shutdown_restores_stopped_configuration_then_start_creates_fresh_runtime() {
-    use std::sync::atomic::Ordering;
+async fn clean_restart_resumes_the_running_instance_and_respects_explicit_stop() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let runtime = super::tests::mock_runtime(false).await;
     let (db, handler, spec) = live_fixture(runtime.clone()).await;
+    let stopped = ok(&handler, &format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={}", spec.subnet_id)).await;
+    let stopped = id(&stopped, "instanceId");
+    let stop = format!("Action=StopInstances&InstanceId.1={stopped}");
+    ok(&handler, &stop).await;
     handler.shutdown().await;
     assert!(!runtime.has_running_instances());
     {
@@ -1810,6 +1834,8 @@ async fn genuine_shutdown_restores_stopped_configuration_then_start_creates_fres
         let scope = &states[&("111".into(), "us-east-1".into())];
         let instance = &scope.instances[&spec.instance_id];
         assert!(instance.state == InstanceState::Stopped);
+        assert!(instance.resume_on_restart);
+        assert!(!scope.instances[&stopped].resume_on_restart);
         assert!(instance.endpoint.is_none());
         assert_eq!(
             scope.network_interfaces[&instance.eni_id].private_ip,
@@ -1818,8 +1844,13 @@ async fn genuine_shutdown_restores_stopped_configuration_then_start_creates_fres
     }
     drop(handler);
     let fresh = super::tests::mock_runtime(false).await;
-    let mut restored = db.handler(7).unwrap();
-    restored.runtime = Some(fresh.clone());
+    let runtime = Arc::new(RecoveringRuntime {
+        guest: fresh.clone(),
+        attempts: AtomicUsize::new(0),
+        fail: AtomicBool::new(false),
+        ecs_boot: None,
+    });
+    let restored = Arc::new(db.handler_with_runtime(7, Some(runtime)).unwrap());
     let before = ok(
         &restored,
         &format!("Action=DescribeInstances&InstanceId.1={}", spec.instance_id),
@@ -1835,11 +1866,7 @@ async fn genuine_shutdown_restores_stopped_configuration_then_start_creates_fres
             spec.guest_port
         )
         .is_none());
-    ok(
-        &restored,
-        &format!("Action=StartInstances&InstanceId.1={}", spec.instance_id),
-    )
-    .await;
+    restored.start_orphan_recovery().unwrap().await.unwrap();
     assert!(fresh.has_running_instances());
     assert_eq!(fresh.starts.load(Ordering::SeqCst), 1);
     let after = ok(
@@ -1852,6 +1879,13 @@ async fn genuine_shutdown_restores_stopped_configuration_then_start_creates_fres
         spec.private_ip
     )));
     assert!(after.contains("<name>running</name>"));
+    let before = ok(
+        &restored,
+        &format!("Action=DescribeInstances&InstanceId.1={stopped}"),
+    )
+    .await;
+    assert!(before.contains("<name>stopped</name>"));
+    assert!(!fresh.instance_running(&stopped).await);
     ok(
         &restored,
         &format!(
@@ -1860,6 +1894,28 @@ async fn genuine_shutdown_restores_stopped_configuration_then_start_creates_fres
         ),
     )
     .await;
+}
+
+#[tokio::test]
+async fn explicit_stop_cancels_a_failed_automatic_resume() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let (db, handler, spec) = live_fixture(super::tests::mock_runtime(false).await).await;
+    handler.shutdown().await;
+    let failing = Arc::new(RecoveringRuntime {
+        guest: super::tests::mock_runtime(true).await,
+        attempts: AtomicUsize::new(0),
+        fail: AtomicBool::new(false),
+        ecs_boot: None,
+    });
+    let restored = Arc::new(db.handler_with_runtime(7, Some(failing.clone())).unwrap());
+    restored.start_orphan_recovery().unwrap().await.unwrap();
+    let id = &spec.instance_id;
+    assert!(!failing.instance_running(id).await);
+    assert_eq!(failing.guest.starts.load(Ordering::SeqCst), 1);
+    let stop = format!("Action=StopInstances&InstanceId.1={id}");
+    assert!(ok(&restored, &stop).await.contains("<name>stopped</name>"));
+    let next = Arc::new(db.handler_with_runtime(7, Some(failing)).unwrap());
+    assert!(next.start_orphan_recovery().is_none());
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@ pub(super) enum InstanceControl {
 
 enum Transition {
     Keep,
+    CancelResume,
     Start {
         zone: String,
         profile: Option<Ec2InstanceProfile>,
@@ -85,7 +86,7 @@ impl Ec2Handler {
         .map_err(|_| Ec2Error::new("InternalError", "EC2 instance control worker unavailable"))?
     }
 
-    async fn apply_instance_control(
+    pub(super) async fn apply_instance_control(
         &self,
         account: &str,
         region: &str,
@@ -106,6 +107,11 @@ impl Ec2Handler {
                     let instance = scope.instances.get(id).ok_or_else(missing_instance)?;
                     self.recovery.require_complete(id)?;
                     let transition = match (action, instance.state) {
+                        (InstanceControl::Stop, InstanceState::Stopped)
+                            if instance.resume_on_restart =>
+                        {
+                            Transition::CancelResume
+                        }
                         (InstanceControl::Start, InstanceState::Running)
                         | (InstanceControl::Stop, InstanceState::Stopped) => Transition::Keep,
                         (InstanceControl::Start, InstanceState::Stopped) => {
@@ -144,6 +150,17 @@ impl Ec2Handler {
             let previous = target.instance.state;
             let current = match target.transition {
                 Transition::Keep => previous,
+                Transition::CancelResume => {
+                    self.commit_control_state(
+                        &target.key,
+                        id,
+                        InstanceState::Stopped,
+                        InstanceState::Stopped,
+                        None,
+                    )
+                    .await?;
+                    InstanceState::Stopped
+                }
                 Transition::Start { zone, profile } => {
                     self.resume_instance(runtime, target.key, target.instance, zone, profile)
                         .await?;
@@ -249,6 +266,11 @@ impl Ec2Handler {
             instance.endpoint = endpoint;
             if next == InstanceState::Pending {
                 instance.ecs_termination = None;
+            }
+            if matches!(next, InstanceState::Running | InstanceState::Stopping)
+                || (expected == InstanceState::Stopped && next == InstanceState::Stopped)
+            {
+                instance.resume_on_restart = false;
             }
             handler.persist(&key, &[Change::put("instance", &id, &instance)?])?;
             if next == InstanceState::Stopping {

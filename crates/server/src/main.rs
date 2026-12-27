@@ -968,7 +968,6 @@ async fn main() {
         }
     };
     ec2_runtime.attach_topology(&ec2);
-    let ec2_recovery = ec2.start_orphan_recovery();
     {
         let registry = registry.clone();
         let state = state.clone();
@@ -1451,6 +1450,7 @@ async fn main() {
             }
         }
     };
+    let ec2_recovery = ec2.start_orphan_recovery();
     let server_result = server
         .run_on_listener(listener, stop_requested, move || {
             if let Some(engine) = restored_dynamodb {
@@ -1465,9 +1465,7 @@ async fn main() {
             }
         })
         .await;
-    ecs_runtime.shutdown().await;
-    amplify_ssr.shutdown().await;
-    amplify_backend.shutdown().await;
+    ec2.stop_recovery();
     if let Some(recovery) = ec2_recovery {
         if recovery.await.is_err() {
             tracing::warn!(
@@ -1477,6 +1475,9 @@ async fn main() {
             );
         }
     }
+    ecs_runtime.shutdown().await;
+    amplify_ssr.shutdown().await;
+    amplify_backend.shutdown().await;
     ec2.shutdown().await;
     if let Some(handler) = lambda_handler {
         handler.shutdown().await;

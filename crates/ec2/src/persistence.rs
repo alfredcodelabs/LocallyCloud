@@ -162,6 +162,7 @@ impl Persistence {
             .as_ref()
             .is_some_and(|runtime| runtime.supports_orphan_recovery());
         let mut pending_recovery = BTreeMap::new();
+        let mut pending_resumes = BTreeMap::new();
         while let Some(row) = rows.next()? {
             let account: String = row.get(0)?;
             let region: String = row.get(1)?;
@@ -306,6 +307,13 @@ impl Persistence {
                     }
                     if value.spec.instance_id != id {
                         return Err(invalid());
+                    }
+                    if recover_orphans && value.state != InstanceState::Terminated {
+                        value.resume_on_restart |= value.state == InstanceState::Running;
+                        if value.resume_on_restart {
+                            pending_resumes
+                                .insert(id.clone(), (value.owner.clone(), region.clone()));
+                        }
                     }
                     value.state = match value.state {
                         InstanceState::Terminated | InstanceState::Stopped => value.state,
@@ -538,6 +546,7 @@ impl Persistence {
         transaction.commit()?;
         *handler.resource_index.lock().map_err(|_| invalid())? = index;
         *handler.recovery.pending.lock().map_err(|_| invalid())? = pending_recovery;
+        *handler.recovery.resume.lock().map_err(|_| invalid())? = pending_resumes;
         Ok(())
     }
 }

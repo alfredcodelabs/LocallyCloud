@@ -210,6 +210,7 @@ mod tests {
                 tags: BTreeMap::new(),
                 profile: None,
                 ecs_termination: None,
+                resume_on_restart: false,
                 endpoint: None,
             },
         );
