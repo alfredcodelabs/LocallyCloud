@@ -1006,6 +1006,7 @@ struct RolePolicy {
     deny_assignment: AtomicBool,
     deny_image: AtomicBool,
     deny_operator: AtomicBool,
+    deny_parameter_trust: AtomicBool,
     operator_calls: Mutex<Vec<locallycloud_core::integration::authorization::AuthorizationRequest>>,
     assignments: Mutex<Vec<String>>,
 }
@@ -1043,12 +1044,15 @@ impl locallycloud_core::integration::authorization::AuthorizationEvaluator for R
     ) -> Result<(), locallycloud_core::integration::authorization::AuthorizationError> {
         assert_eq!(request.service_principal, "ecs-tasks.amazonaws.com");
         assert_eq!(request.role_arn, "arn:aws:iam::111111111111:role/execution");
-        assert!(matches!(
-            request.action.as_str(),
-            "secretsmanager:GetSecretValue" | "ssm:GetParameter" | "sts:AssumeRole"
-        ));
-        if request.action == "sts:AssumeRole" {
-            assert_eq!(request.resource, request.role_arn);
+        match request.action.as_str() {
+            "sts:AssumeRole" => assert_eq!(request.resource, request.role_arn),
+            "ssm:GetParameters" if self.deny_parameter_trust.load(Ordering::SeqCst) => {
+                return Err(
+                    locallycloud_core::integration::authorization::AuthorizationError::Denied,
+                );
+            }
+            "ssm:GetParameters" | "secretsmanager:GetSecretValue" => {}
+            operation => panic!("unexpected execution role action {operation}"),
         }
         Ok(())
     }
@@ -1446,8 +1450,18 @@ async fn container_secrets_use_the_execution_role_and_stay_out_of_task_readback(
     const SECRET_ARN: &str = "arn:aws:secretsmanager:us-east-1:111111111111:secret:db-AaBbCc";
     const PARAMETER_ARN: &str = "arn:aws:ssm:us-east-1:111111111111:parameter/app/flag";
     const VALUE: &str = "ecs-synthetic-sensitive-value";
+
+    #[derive(Clone, Copy, Default)]
+    enum ParameterRead {
+        TrustDenied,
+        Denied,
+        Missing,
+        #[default]
+        Found,
+    }
+
     #[derive(Default)]
-    struct SecretService(AtomicBool);
+    struct SecretService(Mutex<ParameterRead>);
 
     #[async_trait]
     impl NativeHandler for SecretService {
@@ -1474,15 +1488,29 @@ async fn container_secrets_use_the_execution_role_and_stay_out_of_task_readback(
                     );
                     json!({"SecretString":json!({"password":VALUE}).to_string()})
                 }
-                "AmazonSSM.GetParameter" => {
-                    assert_eq!(body, json!({"Name":PARAMETER_ARN, "WithDecryption":true}));
-                    if self.0.load(Ordering::SeqCst) {
-                        return Response::builder()
-                            .status(403)
-                            .body(Body::from(VALUE))
-                            .unwrap();
+                "AmazonSSM.GetParameters" => {
+                    // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_execution_IAM_role.html#secrets-manager-or-systems-manager-permissions
+                    assert_eq!(
+                        body,
+                        json!({"Names":[PARAMETER_ARN], "WithDecryption":true})
+                    );
+                    match *self.0.lock().unwrap() {
+                        ParameterRead::TrustDenied => {
+                            panic!("SSM was called after execution role trust was denied");
+                        }
+                        ParameterRead::Denied => {
+                            return Response::builder()
+                                .status(403)
+                                .body(Body::from(VALUE))
+                                .unwrap();
+                        }
+                        ParameterRead::Missing => {
+                            json!({"Parameters":[], "InvalidParameters":[PARAMETER_ARN]})
+                        }
+                        ParameterRead::Found => {
+                            json!({"Parameters":[{"Value":"enabled"}], "InvalidParameters":[]})
+                        }
                     }
-                    json!({"Parameter":{"Value":"enabled"}})
                 }
                 _ => panic!("unexpected secret read"),
             };
@@ -1494,11 +1522,12 @@ async fn container_secrets_use_the_execution_role_and_stay_out_of_task_readback(
     let runtime = enable_execution(&mut handler);
     let registry = handler.registry.upgrade().unwrap();
     InternalDispatcher::ensure_standalone(&registry);
+    let policy = Arc::new(RolePolicy::default());
     registry.register_native_with_authorization_evaluator(
         ServiceName::new("iam"),
         ServiceMetadata::new(AwsProtocol::Query, None),
         queries,
-        Arc::new(RolePolicy::default()),
+        policy.clone(),
     );
     let secrets = Arc::new(SecretService::default());
     registry.register_native(
@@ -1539,16 +1568,32 @@ async fn container_secrets_use_the_execution_role_and_stay_out_of_task_readback(
         .unwrap()
     };
 
-    secrets.0.store(true, Ordering::SeqCst);
-    let denied = handler
-        .run_task(request(), &scope(), None)
-        .await
-        .unwrap_err();
-    assert!(!format!("{denied:?}").contains(VALUE));
-    assert!(runtime.launches.lock().unwrap().is_empty());
-    assert!(handler.state.lock().unwrap().tasks.is_empty());
+    for (outcome, expected) in [
+        (ParameterRead::TrustDenied, "Execution role trust denied"),
+        (ParameterRead::Denied, "Access denied"),
+        (ParameterRead::Missing, "Parameter not found"),
+    ] {
+        policy.deny_parameter_trust.store(
+            matches!(outcome, ParameterRead::TrustDenied),
+            Ordering::SeqCst,
+        );
+        *secrets.0.lock().unwrap() = outcome;
+        let error = handler
+            .run_task(request(), &scope(), None)
+            .await
+            .unwrap_err();
+        let EcsError::Client(message) = error else {
+            panic!("unexpected secret error: {error:?}");
+        };
+        assert!(message.contains("ssm:GetParameters"));
+        assert!(message.contains(PARAMETER_ARN));
+        assert!(message.contains(expected));
+        assert!(!message.contains(VALUE));
+        assert!(runtime.launches.lock().unwrap().is_empty());
+        assert!(handler.state.lock().unwrap().tasks.is_empty());
+    }
 
-    secrets.0.store(false, Ordering::SeqCst);
+    *secrets.0.lock().unwrap() = ParameterRead::Found;
     let launched = handler.run_task(request(), &scope(), None).await.unwrap();
     assert!(!launched.to_string().contains(VALUE));
     let launches = runtime.launches.lock().unwrap();

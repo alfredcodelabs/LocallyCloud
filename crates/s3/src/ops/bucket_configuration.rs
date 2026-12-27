@@ -3,6 +3,11 @@
 use super::*;
 use std::collections::BTreeSet;
 
+pub(crate) const ACL_HEADER: &str = "x-amz-acl";
+const GRANT_HEADER_PREFIX: &str = "x-amz-grant-";
+const PRIVATE_ACL: &str = "private";
+pub(crate) const OWNER_FULL_CONTROL_ACL: &str = "bucket-owner-full-control";
+
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Lifecycle,
@@ -358,17 +363,34 @@ pub(crate) async fn validate_acl(
 ) -> Result<(), S3Error> {
     let bucket = bucket(ctx, name).await?;
     if bucket.read().await.ownership_controls.is_some()
-        && (headers
-            .keys()
-            .any(|key| key.as_str().starts_with("x-amz-grant-"))
+        && (has_grant_headers(headers)
             || headers
-                .get("x-amz-acl")
-                .is_some_and(|acl| acl.as_bytes() != b"bucket-owner-full-control"))
+                .get(ACL_HEADER)
+                .is_some_and(|acl| acl != OWNER_FULL_CONTROL_ACL))
     {
         return Err(S3Error::AccessControlListNotSupported);
     }
     Ok(())
 }
+
+pub(crate) fn has_grant_headers(headers: &HeaderMap) -> bool {
+    headers
+        .keys()
+        .any(|name| name.as_str().starts_with(GRANT_HEADER_PREFIX))
+}
+
+pub(crate) fn validate_create_bucket_acl(headers: &HeaderMap) -> Result<(), S3Error> {
+    if has_grant_headers(headers)
+        || headers
+            .get_all(ACL_HEADER)
+            .iter()
+            .any(|acl| acl != PRIVATE_ACL)
+    {
+        return Err(S3Error::InvalidBucketAclWithObjectOwnership);
+    }
+    Ok(())
+}
+
 pub(crate) async fn ownership_enforced(ctx: &Ctx<'_>, name: &str) -> Result<bool, S3Error> {
     let bucket = bucket(ctx, name).await?;
     let enforced = bucket.read().await.ownership_controls.is_some();

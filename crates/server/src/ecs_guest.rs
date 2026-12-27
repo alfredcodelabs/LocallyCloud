@@ -94,7 +94,7 @@ struct RegionalDiscovery {
 }
 
 impl DiscoveryTransport {
-    fn service(&self, destination: SocketAddrV4) -> Option<DiscoveryService> {
+    pub(super) fn service(&self, destination: SocketAddrV4) -> Option<DiscoveryService> {
         self.state.ec2.ecs_discovery_ingress(
             &self.state.account,
             &self.state.region,
@@ -635,6 +635,17 @@ fn ecs_discovery_target(target: Option<&str>) -> bool {
 
 impl GuestState {
     fn allows_service(&self, service: &str) -> bool {
+        let public_bridge = || {
+            self.discovery_lease.as_ref().is_some_and(|(eni, task)| {
+                self.ec2.ecs_bridge_public_service_access(
+                    &self.account,
+                    &self.region,
+                    eni,
+                    task,
+                    service,
+                )
+            })
+        };
         if matches!(service, "ecs" | "ec2") {
             return self.discovery_lease.as_ref().is_some_and(|(eni, task)| {
                 self.ec2.ecs_discovery_endpoint_access(
@@ -644,7 +655,7 @@ impl GuestState {
                     task,
                     service,
                 )
-            });
+            }) || public_bridge();
         }
         self.ec2.vpc_endpoint_access(
             &self.account,
@@ -653,16 +664,7 @@ impl GuestState {
             self.private_ip,
             &self.security_groups,
             service,
-        ) || (matches!(service, "logs" | "ssm")
-            && self.discovery_lease.as_ref().is_some_and(|(eni, task)| {
-                self.ec2.ecs_bridge_public_service_access(
-                    &self.account,
-                    &self.region,
-                    eni,
-                    task,
-                    service,
-                )
-            }))
+        ) || (matches!(service, "logs" | "ssm") && public_bridge())
     }
     async fn current_credentials(&self) -> Result<ServiceRoleCredentials, String> {
         let now = OffsetDateTime::now_utc().unix_timestamp();

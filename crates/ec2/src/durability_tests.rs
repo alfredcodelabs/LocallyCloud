@@ -1025,12 +1025,18 @@ async fn ecs_root_volume_overrides_are_scoped_idempotent_and_survive_restart() {
         }
     };
     let ami = public_image_parameter(parameter).unwrap();
-    let launch = format!("Action=RunInstances&ImageId={ami}&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}&ClientToken=volume-test&BlockDeviceMapping.1.DeviceName=%2Fdev%2Fxvda&BlockDeviceMapping.1.Ebs.VolumeType=gp2");
+    let launch_default = format!("Action=RunInstances&ImageId={ami}&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}");
+    let launch = format!("{launch_default}&ClientToken=volume-test&BlockDeviceMapping.1.DeviceName=%2Fdev%2Fxvda&BlockDeviceMapping.1.Ebs.VolumeType=gp2");
     let before = db.count();
     let invalid = format!("{launch}&BlockDeviceMapping.1.Ebs.VolumeSize=29");
     let (status, body) = call(&handler, "111", "us-east-1", &invalid).await;
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("InvalidParameterValue"), "{body}");
+    let performance_override = format!("{launch_default}&BlockDeviceMapping.1.DeviceName=%2Fdev%2Fxvda&BlockDeviceMapping.1.Ebs.Iops=4500");
+    let (status, body) = call(&handler, "111", "us-east-1", &performance_override).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("UnsupportedOperation"), "{body}");
+    assert!(body.contains("BlockDeviceMapping.1.Ebs.Iops"), "{body}");
     assert_eq!(db.count(), before);
 
     let launch_valid = format!("{launch}&BlockDeviceMapping.1.Ebs.VolumeSize=64");
@@ -1052,6 +1058,7 @@ async fn ecs_root_volume_overrides_are_scoped_idempotent_and_survive_restart() {
     )
     .await;
     assert!(mismatch.contains("IdempotentParameterMismatch"));
+    let default_volume = id(&ok(&handler, &launch_default).await, "volumeId");
     ok(
         &handler,
         &format!("Action=StopInstances&InstanceId.1={instance}"),
@@ -1065,7 +1072,17 @@ async fn ecs_root_volume_overrides_are_scoped_idempotent_and_survive_restart() {
     let actual = ok(&restored, &describe).await;
     assert!(actual.contains("<size>64</size>"));
     assert!(actual.contains("<volumeType>gp2</volumeType>"));
+    assert!(!actual.contains("<iops>"));
+    assert!(!actual.contains("<throughput>"));
     assert!(actual.contains(&format!("<instanceId>{instance}</instanceId>")));
+    let gp3 = ok(
+        &restored,
+        &format!("Action=DescribeVolumes&VolumeId.1={default_volume}"),
+    )
+    .await;
+    assert!(gp3.contains("<volumeType>gp3</volumeType>"), "{gp3}");
+    assert!(gp3.contains("<iops>3000</iops>"), "{gp3}");
+    assert!(gp3.contains("<throughput>125</throughput>"), "{gp3}");
     let (_, foreign) = call(&restored, "222", "us-east-1", &describe).await;
     assert!(foreign.contains("InvalidVolume.NotFound"));
     ok(

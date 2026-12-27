@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use crate::Ec2Handler;
+use crate::{Ec2Handler, TaskNetworkLease};
 
 const MAX_PACKET: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -112,7 +112,7 @@ pub struct VpcDnsScope {
 struct Scope {
     vpc: Option<VpcDnsScope>,
     local_hostname: Option<Arc<str>>,
-    discovery: bool,
+    discovery: Option<Arc<TaskNetworkLease>>,
 }
 impl Scope {
     fn enabled(&self) -> bool {
@@ -139,12 +139,12 @@ impl Scope {
             vec![Ipv4Addr::LOCALHOST]
         } else {
             let scope = self.vpc.as_ref()?;
-            let mut addresses = if self.discovery {
+            let mut addresses = if let Some(source) = &self.discovery {
                 scope.ec2.discovery_endpoint_dns_addresses(
                     &scope.account,
                     &scope.region,
-                    &scope.eni,
                     &question.name,
+                    source,
                 )
             } else {
                 Vec::new()
@@ -292,7 +292,7 @@ pub fn serve(
                 eni,
             }),
             local_hostname: None,
-            discovery: false,
+            discovery: None,
         },
     )
 }
@@ -315,18 +315,19 @@ pub fn serve_local_endpoint(
         Scope {
             vpc,
             local_hostname: Some(hostname.trim_end_matches('.').to_ascii_lowercase().into()),
-            discovery: false,
+            discovery: None,
         },
     )
 }
 
-/// Resolve regional discovery names through Private DNS in an ECS guest.
+/// Resolve regional discovery names using private endpoints or the bridge's public route.
 pub fn serve_ecs_endpoint(
     udp: UdpSocket,
     tcp: TcpListener,
     upstream: Option<SocketAddr>,
     hostname: String,
     vpc: VpcDnsScope,
+    source: Arc<TaskNetworkLease>,
 ) -> [JoinHandle<()>; 2] {
     serve_scoped(
         udp,
@@ -335,7 +336,7 @@ pub fn serve_ecs_endpoint(
         Scope {
             vpc: Some(vpc),
             local_hostname: Some(hostname.trim_end_matches('.').to_ascii_lowercase().into()),
-            discovery: true,
+            discovery: Some(source),
         },
     )
 }
@@ -584,7 +585,7 @@ mod tests {
         let scope = Scope {
             vpc: None,
             local_hostname: None,
-            discovery: false,
+            discovery: None,
         };
         let reply = scope
             .managed_reply(&query("api123.execute-api.localhost", 1))

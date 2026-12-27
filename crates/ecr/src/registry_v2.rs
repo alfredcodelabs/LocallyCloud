@@ -4,7 +4,7 @@
 //! requests here after validating a scoped, unexpired Basic token.
 use crate::blob_store::{BlobReader, BlobStore, Checkpoint, FileId, SealError, Spool, CHUNK};
 use crate::persistence::{EcrStateError, Persistence};
-use crate::ImageId;
+use crate::{ImageId, BATCH_CHECK_LAYER_AVAILABILITY};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -719,6 +719,19 @@ impl RegistryV2Handler {
                 }
                 detail
             })
+            .collect())
+    }
+
+    pub(super) fn layer_sizes(
+        &self,
+        key: &RepoKey,
+        digests: &[&str],
+    ) -> Result<Vec<Option<u64>>, EcrImageError> {
+        let repos = self.repos.lock().map_err(|_| EcrImageError::Unavailable)?;
+        let repo = repos.get(key).ok_or(EcrImageError::RepositoryNotFound)?;
+        Ok(digests
+            .iter()
+            .map(|digest| repo.blobs.get(*digest).map(|blob| blob.size))
             .collect())
     }
 
@@ -1633,7 +1646,7 @@ pub(super) fn authorization(
         (Action::Upload(_), &Method::DELETE) => {
             return Err(RegistryError::UnsupportedCancellation);
         }
-        (Action::Blob(_), &Method::HEAD) => &["BatchCheckLayerAvailability"],
+        (Action::Blob(_), &Method::HEAD) => &[BATCH_CHECK_LAYER_AVAILABILITY],
         (Action::Blob(_), &Method::GET) => &["GetDownloadUrlForLayer"],
         (Action::Manifest(_), &Method::GET | &Method::HEAD) => &["BatchGetImage"],
         (Action::Manifest(_), &Method::PUT) => &["PutImage"],

@@ -11,6 +11,30 @@ const UNEXPLAINED_DENIAL: &str = "Access denied";
 /// ECR reports AccessDeniedException with HTTP 400.
 const ACCESS_DENIED_STATUS: u16 = 400;
 
+enum RegistryDenial {
+    EvaluatorUnavailable,
+    IssuerUnavailable,
+    RepositoryPermission,
+}
+
+impl RegistryDenial {
+    fn log(self, request: &ServiceRequest, operation: &str) -> registry_v2::RegistryError {
+        let cause_code = match self {
+            Self::EvaluatorUnavailable => "registry_evaluator_unavailable",
+            Self::IssuerUnavailable => "registry_token_issuer_unavailable",
+            Self::RepositoryPermission => "registry_repository_permission_denied",
+        };
+        tracing::debug!(
+            service = "ecr",
+            operation,
+            request_id = request.request_id.as_str(),
+            cause_code,
+            "ECR registry authorization denied"
+        );
+        registry_v2::RegistryError::Denied
+    }
+}
+
 /// AWS explains same-account IAM denials; other refusals keep the generic message.
 fn refused(refusal: Refusal) -> AwsError {
     AwsError::new(
@@ -343,6 +367,7 @@ impl EcrHandler {
             "DeleteRepository"
             | "ListImages"
             | "DescribeImages"
+            | BATCH_CHECK_LAYER_AVAILABILITY
             | "BatchDeleteImage"
             | "GetRepositoryPolicy"
             | "SetRepositoryPolicy"
@@ -384,8 +409,10 @@ impl EcrHandler {
         token: &RegistryToken,
         request: &ServiceRequest,
     ) -> Result<(), registry_v2::RegistryError> {
-        let denied_error = || registry_v2::RegistryError::Denied;
-        let evaluator = self.evaluator().map_err(|_| denied_error())?;
+        const AUTHORIZATION_OPERATION: &str = "RegistryAuthorization";
+        let evaluator = self.evaluator().map_err(|_| {
+            RegistryDenial::EvaluatorUnavailable.log(request, AUTHORIZATION_OPERATION)
+        })?;
         let Some(evaluator) = evaluator else {
             return Ok(());
         };
@@ -401,7 +428,7 @@ impl EcrHandler {
                 .flatten()
                 .is_none()
         {
-            return Err(denied_error());
+            return Err(RegistryDenial::IssuerUnavailable.log(request, AUTHORIZATION_OPERATION));
         }
         if let Some(permission) = registry_v2::authorization(request)? {
             for action in permission.actions {
@@ -413,7 +440,7 @@ impl EcrHandler {
                     action,
                     permission.repository,
                 )
-                .map_err(|_| denied_error())?;
+                .map_err(|_| RegistryDenial::RepositoryPermission.log(request, action))?;
             }
         }
         Ok(())

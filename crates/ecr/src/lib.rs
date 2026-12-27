@@ -45,6 +45,9 @@ pub type ImageBlobs = (bytes::Bytes, Vec<(bytes::Bytes, bool)>);
 const TARGET_PREFIX: &str = "AmazonEC2ContainerRegistry_V20150921";
 const DEFAULT_PAGE_SIZE: usize = 100;
 const MAX_BATCH_IMAGE_IDS: usize = 100;
+const BATCH_CHECK_LAYER_AVAILABILITY: &str = "BatchCheckLayerAvailability";
+const MAX_BATCH_LAYER_DIGESTS: usize = 100;
+const MAX_LAYER_DIGEST_LENGTH: usize = 1_000;
 const MAX_RESOURCE_TAGS: usize = 50;
 const MAX_TAG_KEY_CHARS: usize = 128;
 const MAX_TAG_VALUE_CHARS: usize = 256;
@@ -407,6 +410,9 @@ impl EcrHandler {
             "DeleteRepository" => self.delete_repository(body, region, account),
             "ListImages" => self.list_images(body, region, account),
             "DescribeImages" => self.describe_images(body, region, account),
+            BATCH_CHECK_LAYER_AVAILABILITY => {
+                self.batch_check_layer_availability(body, region, account)
+            }
             "ListTagsForResource" | "TagResource" | "UntagResource" => {
                 self.repository_tags(operation, body, region, account)
             }
@@ -834,6 +840,75 @@ impl EcrHandler {
             ));
         }
         Ok(output)
+    }
+
+    fn batch_check_layer_availability(
+        &self,
+        body: &Map<String, Value>,
+        region: &str,
+        account: &str,
+    ) -> Result<Value, AwsError> {
+        reject_unknown_fields(
+            body,
+            &["registryId", "repositoryName", "layerDigests"],
+            BATCH_CHECK_LAYER_AVAILABILITY,
+        )?;
+        validate_registry_id(body, account)?;
+        let name = required_repository_name(body)?;
+        let values = body
+            .get("layerDigests")
+            .and_then(Value::as_array)
+            .filter(|values| (1..=MAX_BATCH_LAYER_DIGESTS).contains(&values.len()))
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "layerDigests must contain between 1 and {MAX_BATCH_LAYER_DIGESTS} items"
+                ))
+            })?;
+        let mut digests = Vec::with_capacity(values.len());
+        let mut failures = Vec::new();
+        for value in values {
+            let digest = value
+                .as_str()
+                .filter(|digest| digest.len() <= MAX_LAYER_DIGEST_LENGTH)
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "layerDigests items must be strings of at most {MAX_LAYER_DIGEST_LENGTH} bytes"
+                    ))
+                })?;
+            if registry_v2::valid_digest(digest) {
+                digests.push(digest);
+            } else {
+                let code = if digest.is_empty() {
+                    "MissingLayerDigest"
+                } else {
+                    "InvalidLayerDigest"
+                };
+                failures.push(json!({"layerDigest":digest,"failureCode":code}));
+            }
+        }
+        let key = registry_v2::RepoKey {
+            account: account.into(),
+            region: region.into(),
+            name: name.into(),
+        };
+        let sizes = self
+            .registry_v2
+            .layer_sizes(&key, &digests)
+            .map_err(|error| match error {
+                EcrImageError::RepositoryNotFound => repository_not_found(name, account),
+                _ => AwsError::new("ServerException", "ECR registry state is unavailable", 500),
+            })?;
+        let layers: Vec<Value> = digests
+            .into_iter()
+            .zip(sizes)
+            .map(|(digest, size)| match size {
+                Some(size) => json!({
+                    "layerDigest":digest,"layerAvailability":"AVAILABLE","layerSize":size
+                }),
+                None => json!({"layerDigest":digest,"layerAvailability":"UNAVAILABLE"}),
+            })
+            .collect();
+        Ok(json!({"layers":layers,"failures":failures}))
     }
 
     fn batch_delete_image(
@@ -2126,6 +2201,70 @@ mod tests {
         assert_eq!(finish.status(), 201);
         digest
     }
+
+    #[tokio::test]
+    async fn batch_layer_availability_reports_committed_blobs_in_repository_scope() {
+        let handler = EcrHandler::new();
+        let account = "000000000000";
+        for repository in ["team/app", "team/other"] {
+            assert_eq!(
+                call(
+                    &handler,
+                    "CreateRepository",
+                    json!({"repositoryName":repository})
+                )
+                .await
+                .0,
+                200
+            );
+        }
+        let content = b"test layer";
+        let digest = push_registry_blob(&handler, account, content).await;
+        let missing = registry_v2::sha256(b"uncommitted layer");
+
+        // The documented Layer shape omits an unknown size and supports typed digest failures.
+        // https://docs.aws.amazon.com/AmazonECR/latest/APIReference/API_BatchCheckLayerAvailability.html
+        let (status, value) = call(
+            &handler,
+            BATCH_CHECK_LAYER_AVAILABILITY,
+            json!({"repositoryName":"team/app", "layerDigests":[digest, missing, "bad", ""]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(
+            value,
+            json!({
+                "layers":[
+                    {"layerDigest":digest,"layerAvailability":"AVAILABLE","layerSize":content.len()},
+                    {"layerDigest":missing,"layerAvailability":"UNAVAILABLE"}
+                ],
+                "failures":[
+                    {"layerDigest":"bad","failureCode":"InvalidLayerDigest"},
+                    {"layerDigest":"","failureCode":"MissingLayerDigest"}
+                ]
+            })
+        );
+
+        let (status, other) = call(
+            &handler,
+            BATCH_CHECK_LAYER_AVAILABILITY,
+            json!({"repositoryName":"team/other","layerDigests":[digest]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{other}");
+        assert_eq!(other["layers"][0]["layerAvailability"], "UNAVAILABLE");
+        assert!(other["layers"][0].get("layerSize").is_none());
+
+        let (status, invalid) = call(
+            &handler,
+            BATCH_CHECK_LAYER_AVAILABILITY,
+            json!({"repositoryName":"team/app","layerDigests":[]}),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_error(&invalid, "InvalidParameterException");
+    }
+
     #[tokio::test]
     async fn control_plane_repository_lifecycle_tracks_private_registry_images() {
         let handler = EcrHandler::new();

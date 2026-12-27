@@ -32,6 +32,11 @@ pub(super) const ARN_KIND: &str = "vpc-endpoint";
 pub(super) const ID_PREFIX: &str = "vpce";
 const AVAILABLE_ENDPOINT_STATE: &str = "available";
 const ENDPOINT_HTTPS_PORT: u16 = 443;
+// RFC 5737 TEST-NET-3. These guest-only destinations never leave the emulator.
+const PUBLIC_DISCOVERY_ADDRESSES: [(DiscoveryService, Ipv4Addr); 2] = [
+    (DiscoveryService::Ecs, Ipv4Addr::new(203, 0, 113, 1)),
+    (DiscoveryService::Ec2, Ipv4Addr::new(203, 0, 113, 2)),
+];
 const DEFAULT_ENDPOINT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"*","Resource":"*"}]}"#;
 
 fn sdk_gateway_only(service: &str) -> bool {
@@ -211,6 +216,12 @@ impl InterfaceEndpointContext {
 }
 
 impl Ec2Handler {
+    pub fn public_discovery_service(ip: Ipv4Addr) -> Option<DiscoveryService> {
+        PUBLIC_DISCOVERY_ADDRESSES
+            .into_iter()
+            .find_map(|(service, address)| (address == ip).then_some(service))
+    }
+
     fn validated_endpoint_policy(
         &self,
         service: &str,
@@ -313,13 +324,30 @@ impl Ec2Handler {
         &self,
         account: &str,
         region: &str,
-        source_eni_id: &str,
         name: &str,
+        source: &TaskNetworkLease,
     ) -> Vec<Ipv4Addr> {
         let Some(service) = DiscoveryService::from_regional_hostname(name, region) else {
             return Vec::new();
         };
-        self.endpoint_dns_addresses(account, region, source_eni_id, name, Some(service))
+        let mut addresses =
+            self.endpoint_dns_addresses(account, region, &source.eni_id, name, Some(service));
+        if addresses.is_empty() {
+            addresses.extend(PUBLIC_DISCOVERY_ADDRESSES.into_iter().filter_map(
+                |(candidate, ip)| {
+                    (candidate == service
+                        && self.ecs_bridge_public_service_access(
+                            account,
+                            region,
+                            &source.eni_id,
+                            &source.task_id,
+                            service.as_str(),
+                        ))
+                    .then_some(ip)
+                },
+            ));
+        }
+        addresses
     }
 
     fn endpoint_dns_addresses(
@@ -1182,10 +1210,19 @@ impl Ec2Handler {
             return false;
         }
         let default = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("valid IPv4 default route");
-        let Some(RouteTarget::InternetGateway(gateway)) = scope
-            .route_table_for_subnet(&eni.vpc_id, &eni.subnet_id)
-            .and_then(|table| table.routes.get(&default))
-        else {
+        let gateway = match DiscoveryService::from_name(service) {
+            Some(service) => PUBLIC_DISCOVERY_ADDRESSES
+                .iter()
+                .find_map(|(candidate, ip)| {
+                    (*candidate == service)
+                        .then(|| scope.route_target(&eni.vpc_id, &eni.subnet_id, *ip))
+                        .flatten()
+                }),
+            None => scope
+                .route_table_for_subnet(&eni.vpc_id, &eni.subnet_id)
+                .and_then(|table| table.routes.get(&default)),
+        };
+        let Some(RouteTarget::InternetGateway(gateway)) = gateway else {
             return false;
         };
         scope
@@ -1206,7 +1243,7 @@ impl Ec2Handler {
             })
     }
 
-    /// Check the exact private-DNS interface reached by a live ECS task connection.
+    /// Resolve an allowed private endpoint or guest-only public discovery destination.
     pub fn ecs_discovery_ingress(
         &self,
         account: &str,
@@ -1214,14 +1251,30 @@ impl Ec2Handler {
         source: &TaskNetworkLease,
         destination: std::net::SocketAddrV4,
     ) -> Option<DiscoveryService> {
-        self.interface_endpoint_access(
+        if let Some(service) = self
+            .interface_endpoint_access(
+                account,
+                region,
+                source,
+                *destination.ip(),
+                destination.port(),
+            )
+            .and_then(|endpoint| endpoint.discovery_service())
+        {
+            return Some(service);
+        }
+        if destination.port() != ENDPOINT_HTTPS_PORT {
+            return None;
+        }
+        let service = Self::public_discovery_service(*destination.ip())?;
+        self.ecs_bridge_public_service_access(
             account,
             region,
-            source,
-            *destination.ip(),
-            destination.port(),
-        )?
-        .discovery_service()
+            &source.eni_id,
+            &source.task_id,
+            service.as_str(),
+        )
+        .then_some(service)
     }
 
     /// Whether a Lambda in `subnet_id` can reach a regional AWS service through a VPC endpoint.
@@ -1637,7 +1690,7 @@ mod tests {
                 .private_endpoint_dns_addresses(ACCOUNT, REGION, &lease.eni_id, &regional_name,)
                 .is_empty());
             let [endpoint_ip]: [Ipv4Addr; 1] = handler
-                .discovery_endpoint_dns_addresses(ACCOUNT, REGION, &lease.eni_id, &regional_name)
+                .discovery_endpoint_dns_addresses(ACCOUNT, REGION, &regional_name, &lease)
                 .try_into()
                 .unwrap();
             let destination = std::net::SocketAddrV4::new(endpoint_ip, ENDPOINT_HTTPS_PORT);

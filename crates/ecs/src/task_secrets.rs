@@ -2,8 +2,11 @@ use super::{
     CallerIdentity, EcsError, EcsHandler, HeaderMap, IdentityPropagator, Method, RequestIdentity,
     Scope, ServiceRoleAuthorizationRequest, MAX_BODY,
 };
-use axum::http::{HeaderValue, Uri};
-use locallycloud_core::{integration::arn::Arn, registry::ServiceName};
+use axum::http::{HeaderValue, StatusCode, Uri};
+use locallycloud_core::{
+    integration::{arn::Arn, authorization::AuthorizationError},
+    registry::ServiceName,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -35,6 +38,29 @@ enum SecretSource {
         name: String,
         arn: String,
     },
+}
+
+enum SecretReadFailure {
+    AccessDenied,
+    RoleTrustDenied,
+    ParameterNotFound,
+    InvalidResponse,
+    ServiceRejected,
+}
+
+impl SecretReadFailure {
+    fn into_ecs_error(self, action: &str, arn: &str) -> EcsError {
+        let cause = match self {
+            Self::AccessDenied => "Access denied",
+            Self::RoleTrustDenied => "Execution role trust denied",
+            Self::ParameterNotFound => "Parameter not found",
+            Self::InvalidResponse => "Invalid secret response",
+            Self::ServiceRejected => "Secret service rejected the request",
+        };
+        EcsError::Client(format!(
+            "Unable to retrieve an ECS container secret with the task execution role: {action} on {arn}. {cause}"
+        ))
+    }
 }
 
 fn invalid_reference() -> EcsError {
@@ -153,23 +179,22 @@ impl SecretSource {
             }
             Self::ParameterStore { name, arn } => (
                 "ssm",
-                "AmazonSSM.GetParameter",
-                "ssm:GetParameter",
+                "AmazonSSM.GetParameters",
+                "ssm:GetParameters",
                 arn,
-                json!({"Name":name, "WithDecryption":true}),
+                json!({"Names":[name], "WithDecryption":true}),
             ),
         }
     }
 
-    fn value(&self, output: &Value) -> Result<String, EcsError> {
+    fn value(&self, output: &Value) -> Result<String, SecretReadFailure> {
+        use SecretReadFailure::{InvalidResponse, ParameterNotFound};
+
         let value = match self {
             Self::SecretsManager { key: Some(key), .. } => {
-                let secret = output["SecretString"]
-                    .as_str()
-                    .ok_or_else(retrieval_failed)?;
-                let document: Value =
-                    serde_json::from_str(secret).map_err(|_| retrieval_failed())?;
-                let selected = document.get(key).ok_or_else(retrieval_failed)?;
+                let secret = output["SecretString"].as_str().ok_or(InvalidResponse)?;
+                let document: Value = serde_json::from_str(secret).map_err(|_| InvalidResponse)?;
+                let selected = document.get(key).ok_or(InvalidResponse)?;
                 match selected.as_str() {
                     Some(value) => value.to_owned(),
                     None => selected.to_string(),
@@ -177,15 +202,31 @@ impl SecretSource {
             }
             Self::SecretsManager { key: None, .. } => output["SecretString"]
                 .as_str()
-                .ok_or_else(retrieval_failed)?
+                .ok_or(InvalidResponse)?
                 .to_owned(),
-            Self::ParameterStore { .. } => output["Parameter"]["Value"]
-                .as_str()
-                .ok_or_else(retrieval_failed)?
-                .to_owned(),
+            Self::ParameterStore { name, .. } => {
+                if output["InvalidParameters"]
+                    .as_array()
+                    .is_some_and(|parameters| {
+                        parameters
+                            .iter()
+                            .any(|parameter| parameter.as_str() == Some(name.as_str()))
+                    })
+                {
+                    return Err(ParameterNotFound);
+                }
+                let parameters = output["Parameters"].as_array().ok_or(InvalidResponse)?;
+                let [parameter] = parameters.as_slice() else {
+                    return Err(InvalidResponse);
+                };
+                parameter["Value"]
+                    .as_str()
+                    .ok_or(InvalidResponse)?
+                    .to_owned()
+            }
         };
         if value.contains('\0') {
-            return Err(retrieval_failed());
+            return Err(InvalidResponse);
         }
         Ok(value)
     }
@@ -243,6 +284,7 @@ impl EcsHandler {
             for secret in secrets {
                 let source = SecretSource::parse(&secret.value_from, scope)?;
                 let (service, target, action, arn, input) = source.request();
+                let failed = |cause: SecretReadFailure| cause.into_ecs_error(action, arn);
                 registry
                     .native_handler(&ServiceName::new(service))
                     .ok_or_else(retrieval_failed)?;
@@ -263,7 +305,12 @@ impl EcsHandler {
                         action: action.into(),
                         resource: arn.into(),
                     })
-                    .map_err(|_| retrieval_failed())?;
+                    .map_err(|error| match error {
+                        AuthorizationError::Denied => failed(SecretReadFailure::RoleTrustDenied),
+                        AuthorizationError::Unavailable
+                        | AuthorizationError::InvalidRequest
+                        | AuthorizationError::Internal => retrieval_failed(),
+                    })?;
                 let mut headers = HeaderMap::new();
                 headers.insert(
                     "content-type",
@@ -282,14 +329,19 @@ impl EcsHandler {
                         &scope.region,
                     )
                     .await;
-                if !response.status().is_success() {
-                    return Err(retrieval_failed());
+                match response.status() {
+                    status if status.is_success() => {}
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                        return Err(failed(SecretReadFailure::AccessDenied));
+                    }
+                    _ => return Err(failed(SecretReadFailure::ServiceRejected)),
                 }
                 let body = axum::body::to_bytes(response.into_body(), MAX_BODY)
                     .await
-                    .map_err(|_| retrieval_failed())?;
-                let output = serde_json::from_slice(&body).map_err(|_| retrieval_failed())?;
-                let value = source.value(&output)?;
+                    .map_err(|_| failed(SecretReadFailure::InvalidResponse))?;
+                let output = serde_json::from_slice(&body)
+                    .map_err(|_| failed(SecretReadFailure::InvalidResponse))?;
+                let value = source.value(&output).map_err(failed)?;
                 size += secret.name.len() + value.len();
                 if size > MAX_BODY {
                     return Err(retrieval_failed());

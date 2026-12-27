@@ -936,17 +936,16 @@ impl S3Handler {
 
     /// Attested service delivery can grant ownership only to the bucket owner.
     fn owner_only_service_delivery(req: &ServiceRequest) -> bool {
+        use ops::bucket_configuration::{self, ACL_HEADER, OWNER_FULL_CONTROL_ACL};
+
         req.headers
             .get("x-locallycloud-verified-internal-scope")
             .is_some_and(|v| v == "1")
             && req
                 .headers
-                .get("x-amz-acl")
-                .is_some_and(|v| v == "bucket-owner-full-control")
-            && !req
-                .headers
-                .keys()
-                .any(|key| key.as_str().starts_with("x-amz-grant-"))
+                .get(ACL_HEADER)
+                .is_some_and(|v| v == OWNER_FULL_CONTROL_ACL)
+            && !bucket_configuration::has_grant_headers(&req.headers)
             && req
                 .headers
                 .get(locallycloud_core::integration::identity::PRINCIPAL_HEADER)
@@ -1392,6 +1391,10 @@ impl S3Handler {
             .is_some_and(|value| value == "1")
     }
 
+    fn bucket_root_request(shape: &Shape, q: &QueryParams) -> bool {
+        matches!(shape, Shape::Bucket(_)) && q.only_keys(&[])
+    }
+
     fn known_strict_operation(req: &ServiceRequest, shape: &Shape, q: &QueryParams) -> bool {
         if matches!(shape, Shape::Bucket(_))
             && [
@@ -1720,23 +1723,25 @@ impl S3Handler {
 
         let shape = self.request_shape(req)?;
         if let Shape::Bucket(bucket) | Shape::Object(bucket, _) = &shape {
+            use ops::bucket_configuration::{self, ACL_HEADER};
+
             self.check_expected_owner(req, bucket, "x-amz-expected-bucket-owner")?;
             if req.method == Method::PUT && q.has("acl") {
-                let state = ops::bucket_configuration::ownership_enforced(&ctx, bucket).await?;
+                let state = bucket_configuration::ownership_enforced(&ctx, bucket).await?;
                 return Err(if state {
                     S3Error::AccessControlListNotSupported
                 } else {
                     S3Error::NotImplemented("ACL updates are not supported".into())
                 });
             }
-            if self.strict_request(req)
-                && req
-                    .headers
-                    .keys()
-                    .any(|name| name == "x-amz-acl" || name.as_str().starts_with("x-amz-grant-"))
+            let creating = req.method == Method::PUT && Self::bucket_root_request(&shape, &q);
+            if !creating
+                && self.strict_request(req)
+                && (req.headers.contains_key(ACL_HEADER)
+                    || bucket_configuration::has_grant_headers(&req.headers))
             {
-                ops::bucket_configuration::validate_acl(&ctx, bucket, &req.headers).await?;
-                if !ops::bucket_configuration::ownership_enforced(&ctx, bucket).await?
+                bucket_configuration::validate_acl(&ctx, bucket, &req.headers).await?;
+                if !bucket_configuration::ownership_enforced(&ctx, bucket).await?
                     && !Self::owner_only_service_delivery(req)
                 {
                     return Err(S3Error::NotImplemented(
@@ -1959,6 +1964,9 @@ impl S3Handler {
                     context.clone(),
                 )
                 .await?;
+                if self.strict_request(req) {
+                    ops::bucket_configuration::validate_create_bucket_acl(&req.headers)?;
+                }
                 if configuration
                     .tags
                     .as_ref()
@@ -2514,9 +2522,8 @@ impl NativeHandler for S3Handler {
         } else {
             None
         };
-        let namespace_change = mutating
-            && (is_s3_control(&request, host)
-                || (matches!(shape, Shape::Bucket(_)) && request.uri.query().is_none()));
+        let namespace_change =
+            mutating && (is_s3_control(&request, host) || Self::bucket_root_request(&shape, &q));
         let _namespace_write = if namespace_change || recovering {
             Some(self.namespace_gate.write().await)
         } else {
@@ -2603,9 +2610,8 @@ impl NativeHandler for S3Handler {
             }
             _ => None,
         };
-        let creating_bucket = request.method == Method::PUT
-            && matches!(shape, Shape::Bucket(_))
-            && request.uri.query().is_none();
+        let creating_bucket =
+            request.method == Method::PUT && Self::bucket_root_request(&shape, &q);
         let redirect = if creating_bucket || crate::mrap::data::alias(host).is_some() {
             None
         } else {
@@ -4658,6 +4664,64 @@ mod tests {
         assert!(requests
             .iter()
             .all(|request| request.resource == "arn:aws:s3:::locked"));
+    }
+
+    // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html
+    #[tokio::test]
+    async fn strict_create_bucket_accepts_only_the_private_canned_acl() {
+        let (handler, _registry, policy) = write_policy_handler();
+        policy.allow.store(true, Ordering::SeqCst);
+        let mut headers = VERIFIED_WRITE_HEADERS.to_vec();
+        headers.push(("x-amz-acl", "private"));
+        let location = "<CreateBucketConfiguration><LocationConstraint>us-west-2</LocationConstraint></CreateBucketConfiguration>";
+        let mut request = req(
+            Method::PUT,
+            "/private-bucket?x-id=CreateBucket",
+            location,
+            &headers,
+        );
+        request.region = "us-west-2".to_owned();
+        let (status, body) = body_string(handler.handle(request).await).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(handler.store.exists("000000000000", "private-bucket"));
+        {
+            let requests = policy.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].action, "s3:CreateBucket");
+            assert_eq!(requests[0].resource, "arn:aws:s3:::private-bucket");
+        }
+
+        for path in ["/private-bucket", "/private-bucket?x-id=CreateBucket"] {
+            let mut request = req(Method::PUT, path, location, &headers);
+            request.region = "us-west-2".to_owned();
+            request
+                .headers
+                .insert("host", HeaderValue::from_static("s3.amazonaws.com"));
+            let (status, body) = body_string(handler.handle(request).await).await;
+            assert_eq!(status, 409, "{body}");
+            assert!(body.contains("<Code>BucketAlreadyOwnedByYou</Code>"));
+        }
+
+        for extra in [
+            [("x-amz-acl", "public-read")].as_slice(),
+            [("x-amz-acl", "private"), ("x-amz-grant-read", "id=someone")].as_slice(),
+        ] {
+            let headers = [VERIFIED_WRITE_HEADERS, extra].concat();
+            let response = handler
+                .handle(req(Method::PUT, "/rejected-bucket", "", &headers))
+                .await;
+            let (status, body) = body_string(response).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("<Code>InvalidBucketAclWithObjectOwnership</Code>"));
+            assert!(!handler.store.exists("000000000000", "rejected-bucket"));
+        }
+
+        policy.allow.store(false, Ordering::SeqCst);
+        let denied = handler
+            .handle(req(Method::PUT, "/denied-bucket", "", &headers))
+            .await;
+        assert_eq!(denied.status(), 403);
+        assert!(!handler.store.exists("000000000000", "denied-bucket"));
     }
 
     #[tokio::test]

@@ -60,6 +60,9 @@ impl NetworkContext {
                 endpoint: target.endpoint,
             });
         }
+        if Ec2Handler::public_discovery_service(*destination.ip()).is_some() {
+            return None;
+        }
         self.ec2
             .public_tcp_access(
                 &self.account,
@@ -101,29 +104,37 @@ impl NetworkContext {
         if !self.source.is_active() {
             return;
         }
-        if let Some(endpoint) = self.ec2.interface_endpoint_access(
+        let endpoint = self.ec2.interface_endpoint_access(
             &self.account,
             &self.region,
             &self.source,
             *address.ip(),
             address.port(),
-        ) {
-            if endpoint.service == "execute-api" {
-                let _ = timeout(
-                    NON_PRIVATE_CONNECTION_LIFETIME,
-                    self.private_api.serve(guest, address),
-                )
-                .await;
-                return;
-            }
-            if let Some(service) = endpoint.discovery_service() {
-                let _ = timeout(
-                    NON_PRIVATE_CONNECTION_LIFETIME,
-                    self.discovery.serve(guest, address, service),
-                )
-                .await;
-                return;
-            }
+        );
+        if endpoint
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.service == "execute-api")
+        {
+            let _ = timeout(
+                NON_PRIVATE_CONNECTION_LIFETIME,
+                self.private_api.serve(guest, address),
+            )
+            .await;
+            return;
+        }
+        let discovery = endpoint
+            .and_then(|endpoint| endpoint.discovery_service())
+            .or_else(|| {
+                Ec2Handler::public_discovery_service(*address.ip())?;
+                self.discovery.service(address)
+            });
+        if let Some(service) = discovery {
+            let _ = timeout(
+                NON_PRIVATE_CONNECTION_LIFETIME,
+                self.discovery.serve(guest, address, service),
+            )
+            .await;
+            return;
         }
         let Some(destination) = self.destination(address) else {
             return;
@@ -209,6 +220,7 @@ impl NetworkEndpoints {
                 region: region.clone(),
                 eni: source.eni_id.clone(),
             },
+            source.clone(),
         )
         .into_iter()
         .collect::<Vec<_>>();

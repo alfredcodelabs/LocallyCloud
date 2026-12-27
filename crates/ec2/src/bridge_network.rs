@@ -238,6 +238,8 @@ mod tests {
 
     #[test]
     fn native_service_egress_requires_a_live_public_bridge_route_and_https_egress() {
+        use locallycloud_core::integration::ecs::DiscoveryService;
+
         let handler = fixture();
         let task = "bridge-with-logs";
         let lease = handler
@@ -245,6 +247,14 @@ mod tests {
             .unwrap();
         let allowed =
             || handler.ecs_bridge_public_service_access(ACCOUNT, REGION, ENI, task, "logs");
+        let discovery_addresses = |service: DiscoveryService| {
+            handler.discovery_endpoint_dns_addresses(
+                ACCOUNT,
+                REGION,
+                &service.regional_hostname(REGION),
+                &lease,
+            )
+        };
         let key = (ACCOUNT.into(), REGION.into());
         let gateway = "igw-bridge";
         {
@@ -297,6 +307,7 @@ mod tests {
             );
         }
         assert!(!allowed(), "routing must also respect the security group");
+        assert!(discovery_addresses(DiscoveryService::Ecs).is_empty());
         handler
             .scopes
             .lock()
@@ -308,6 +319,31 @@ mod tests {
             .unwrap()
             .egress = default_egress();
         assert!(allowed());
+        let mut destinations = Vec::new();
+        for service in [DiscoveryService::Ecs, DiscoveryService::Ec2] {
+            let addresses = discovery_addresses(service);
+            assert_eq!(addresses.len(), 1);
+            let destination = std::net::SocketAddrV4::new(addresses[0], 443);
+            assert_eq!(
+                handler.ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination),
+                Some(service)
+            );
+            destinations.push(destination);
+        }
+        handler
+            .scopes
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .internet_gateways
+            .remove(gateway);
+        for destination in destinations {
+            assert_eq!(
+                handler.ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination),
+                None
+            );
+        }
         drop(lease);
         assert!(!allowed(), "a released task may not reuse the host route");
     }

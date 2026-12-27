@@ -158,7 +158,7 @@ impl Ec2Handler {
             .filter(|(ip, port)| scope.resolve_target(&source.vpc_id, *ip, *port).is_some())
             .collect()
     }
-    /// DNS records for active managed services in the source ENI's VPC.
+    /// DNS records for managed services with a live network lease in the source ENI's VPC.
     pub fn private_tcp_dns(
         &self,
         account: &str,
@@ -188,13 +188,8 @@ impl Ec2Handler {
             .iter()
             .filter_map(|(eni_id, name)| {
                 let eni = scope.network_interfaces.get(eni_id)?;
-                (eni.vpc_id == source.vpc_id
-                    && scope.task_endpoints.iter().any(|((vpc, ip, _), endpoint)| {
-                        vpc == &eni.vpc_id
-                            && *ip == eni.private_ip
-                            && scope.task_networks.get(eni_id) == Some(&endpoint.task_id)
-                    }))
-                .then(|| (name.clone(), eni.private_ip))
+                (eni.vpc_id == source.vpc_id && scope.task_networks.contains_key(eni_id))
+                    .then(|| (name.clone(), eni.private_ip))
             })
             .collect()
     }
@@ -434,7 +429,6 @@ mod tests {
             .unwrap();
         assert!(!target.set_dns_name("bad\nhost"));
         assert!(target.set_dns_name("orders.us-east-1.rds.amazonaws.com"));
-        assert!(target.set_endpoint(5432, "127.0.0.1:15432".parse().unwrap()));
         assert_eq!(
             handler.private_tcp_dns("111", "us-east-1", &source.eni_id),
             vec![(
@@ -442,6 +436,9 @@ mod tests {
                 target.private_ip
             )]
         );
+        assert!(handler
+            .private_connection_target("111", "us-east-1", &source, target.private_ip, 5432)
+            .is_none());
         drop(target);
         assert!(handler
             .private_tcp_dns("111", "us-east-1", &source.eni_id)

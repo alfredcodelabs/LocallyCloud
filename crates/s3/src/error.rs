@@ -77,6 +77,8 @@ pub enum S3Error {
     OwnershipControlsNotFoundError,
     #[error("The bucket does not allow ACLs")]
     AccessControlListNotSupported,
+    #[error("Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting")]
+    InvalidBucketAclWithObjectOwnership,
     #[error("The specified key does not exist.")]
     NoSuchKey,
     #[error("The specified key does not exist.")]
@@ -218,6 +220,7 @@ impl S3Error {
             S3Error::NoSuchWebsiteConfiguration => "NoSuchWebsiteConfiguration",
             S3Error::OwnershipControlsNotFoundError => "OwnershipControlsNotFoundError",
             S3Error::AccessControlListNotSupported => "AccessControlListNotSupported",
+            S3Error::InvalidBucketAclWithObjectOwnership => "InvalidBucketAclWithObjectOwnership",
             S3Error::NoSuchKey | S3Error::NoSuchKeyDeleteMarker => "NoSuchKey",
             S3Error::DeleteMarkerVersion(_) => "MethodNotAllowed",
             S3Error::NoSuchUpload => "NoSuchUpload",
@@ -292,6 +295,7 @@ impl S3Error {
             S3Error::UnsupportedSignature
             | S3Error::InvalidBucketName
             | S3Error::AccessControlListNotSupported
+            | S3Error::InvalidBucketAclWithObjectOwnership
             | S3Error::BadDigest
             | S3Error::InvalidDigest
             | S3Error::EntityTooLarge

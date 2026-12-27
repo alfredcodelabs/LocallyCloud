@@ -19,6 +19,7 @@ pub struct LocalImage {
     pub port: u16,
     pub executable: &'static str,
     root_device: Option<RootDevice>,
+    virtualization_type: Option<&'static str>,
 }
 
 struct RootDevice {
@@ -42,6 +43,7 @@ pub const LOCAL_IMAGE_HTTP: LocalImage = LocalImage {
     port: 8080,
     executable: "/bin/httpd",
     root_device: None,
+    virtualization_type: None,
 };
 
 pub const LOCAL_IMAGE_HTTP_ID: &str = LOCAL_IMAGE_HTTP.id;
@@ -56,6 +58,7 @@ const ECS_IMAGE: LocalImage = LocalImage {
     port: ECS_AGENT_INTROSPECTION_PORT,
     // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-optimized_AMI.html
     // https://github.com/aws/amazon-ecs-ami/blob/main/al2023.pkr.hcl
+    virtualization_type: Some("hvm"),
     root_device: Some(RootDevice {
         name: "/dev/xvda",
         kind: "ebs",
@@ -98,7 +101,6 @@ const INCLUDE_DISABLED: &str = "IncludeDisabled";
 const SSM_IMAGE_PREFIX: &str = "resolve:ssm:";
 const SSM_REFERENCE_PREFIX: &str = "aws/reference/";
 const MAX_SSM_RESPONSE_BYTES: usize = 64 * 1024;
-// The local OCI image has no virtual block devices or public SSM alias.
 const IMAGE_FILTERS: &[&str] = &[
     "image-id",
     "name",
@@ -107,6 +109,7 @@ const IMAGE_FILTERS: &[&str] = &[
     "image-type",
     "is-public",
     "owner-id",
+    "virtualization-type",
     "block-device-mapping.delete-on-termination",
     "block-device-mapping.device-name",
     "block-device-mapping.volume-size",
@@ -136,6 +139,7 @@ impl LocalImage {
             "image-type" => IMAGE_TYPE,
             "is-public" => PUBLIC,
             "owner-id" => owner,
+            "virtualization-type" => self.virtualization_type?,
             "root-device-name" | "block-device-mapping.device-name" => {
                 self.root_device.as_ref()?.name
             }
@@ -362,6 +366,9 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
             image.name,
             image.architecture.as_str(),
         );
+        if let Some(kind) = image.virtualization_type {
+            let _ = write!(items, "<virtualizationType>{kind}</virtualizationType>");
+        }
         if let Some(device) = &image.root_device {
             let _ = write!(
                 items,
@@ -456,12 +463,14 @@ mod tests {
         assert_eq!(status, 200, "{second}");
         assert!(second.contains(LOCAL_IMAGE_HTTP_ID), "{second}");
         assert!(!second.contains("<nextToken>"), "{second}");
+        assert!(!second.contains("<virtualizationType>"), "{second}");
         let query = format!("Action=DescribeImages&ImageId.1={}", ECS_IMAGE.id);
         let (status, body) = call(&handler, ACCOUNT, REGION, &query).await;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(ECS_IMAGE.id), "{body}");
         assert!(!body.contains(LOCAL_IMAGE_HTTP_ID), "{body}");
         for metadata in [
+            "<virtualizationType>hvm</virtualizationType>",
             "<rootDeviceName>/dev/xvda</rootDeviceName>",
             "<rootDeviceType>ebs</rootDeviceType>",
             "<blockDeviceMapping><item><deviceName>/dev/xvda</deviceName>",
@@ -475,6 +484,16 @@ mod tests {
         assert_eq!(status, 200);
         assert!(matches.contains(ECS_IMAGE.id));
         assert!(!matches.contains(LOCAL_IMAGE_HTTP_ID));
+        let (status, hvm) = call(
+            &handler,
+            ACCOUNT,
+            REGION,
+            "Action=DescribeImages&Filter.1.Name=virtualization-type&Filter.1.Value.1=hvm",
+        )
+        .await;
+        assert_eq!(status, 200, "{hvm}");
+        assert!(hvm.contains(ECS_IMAGE.id), "{hvm}");
+        assert!(!hvm.contains(LOCAL_IMAGE_HTTP_ID), "{hvm}");
     }
 
     // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html

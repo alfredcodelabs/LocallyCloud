@@ -17,6 +17,9 @@ const FILTERS: &[&str] = &[
 ];
 const ATTACHED: &str = "attached";
 const IN_USE: &str = "in-use";
+// https://docs.aws.amazon.com/ebs/latest/userguide/general-purpose.html#gp3-performance
+const GP3_BASELINE_IOPS: u32 = 3_000;
+const GP3_BASELINE_THROUGHPUT_MIB_PER_SECOND: u32 = 125;
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct RootVolumeConfig {
@@ -240,13 +243,26 @@ impl Ec2Handler {
         }
         let mut body = String::from("<volumeSet>");
         for (id, (instance, device, config, zone)) in &matches {
-            let _ = write!(body,
+            let _ = write!(
+                body,
                 "<item><volumeId>{id}</volumeId><size>{}</size><availabilityZone>{}</availabilityZone>\
-                 <status>{IN_USE}</status><volumeType>{}</volumeType><encrypted>false</encrypted>\
-                 <attachmentSet><item><volumeId>{id}</volumeId><instanceId>{}</instanceId>\
+                 <status>{IN_USE}</status><volumeType>{}</volumeType><encrypted>false</encrypted>",
+                config.size_gib,
+                escape(zone),
+                config.volume_type.as_str(),
+            );
+            if config.volume_type == VolumeType::Gp3 {
+                let _ = write!(
+                    body,
+                    "<iops>{GP3_BASELINE_IOPS}</iops><throughput>{GP3_BASELINE_THROUGHPUT_MIB_PER_SECOND}</throughput>"
+                );
+            }
+            let _ = write!(
+                body,
+                "<attachmentSet><item><volumeId>{id}</volumeId><instanceId>{}</instanceId>\
                  <device>{device}</device><status>{ATTACHED}</status><deleteOnTermination>true</deleteOnTermination>\
                  </item></attachmentSet></item>",
-                config.size_gib, escape(zone), config.volume_type.as_str(), escape(&instance.spec.instance_id),
+                escape(&instance.spec.instance_id),
             );
         }
         body.push_str("</volumeSet>");
