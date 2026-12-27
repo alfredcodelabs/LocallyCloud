@@ -31,6 +31,7 @@ mod images;
 mod instance_describe;
 mod instance_metadata;
 mod public_ipv4;
+mod root_volume;
 pub use instance_metadata::{InstanceMetadataOptions, MetadataHttpEndpoint, MetadataHttpTokens};
 mod instance_types;
 mod instance_user_data;
@@ -319,6 +320,8 @@ struct Instance {
     owner: String,
     spec: InstanceSpec,
     eni_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_volume: Option<root_volume::RootVolumeConfig>,
     state: InstanceState,
     #[serde(default)]
     tags: BTreeMap<String, String>,
@@ -1676,6 +1679,7 @@ impl Ec2Handler {
             "ReleaseAddress" => self.release_address(key, input),
             "CreateNatGateway" => self.create_nat_gateway(key, input),
             "DescribeNatGateways" => self.describe_nat_gateways(key, input),
+            "DescribeVolumes" => self.describe_root_volumes(req, input),
             "DeleteNatGateway" => self.delete_nat_gateway(key, input),
             "CreateRouteTable" => self.create_route_table(key, &req.account_id, input),
             "DescribeRouteTables" => self.describe_route_tables(key, input),
@@ -2728,6 +2732,7 @@ impl Ec2Handler {
         }
         let user_data = instance_user_data::decode(input)?;
         let mut params = input.eni_idempotency_params();
+        root_volume::fingerprint(input, image, &mut params);
         if user_data.is_none() {
             params.remove(instance_user_data::PARAMETER);
         }
@@ -2915,6 +2920,7 @@ impl Ec2Handler {
                 owner: req.account_id.clone(),
                 spec: spec.clone(),
                 eni_id: eni_id.clone(),
+                root_volume: input.root_volume,
                 state: InstanceState::Pending,
                 tags,
                 profile,
@@ -3637,6 +3643,7 @@ fn instance_state_code(state: InstanceState) -> u16 {
 fn instance_xml(instance: &Instance, scope: &ScopeState, address: Option<&ElasticIp>) -> String {
     let spec = &instance.spec;
     let metadata = spec.metadata_options.xml();
+    let root_volume = root_volume::instance_mapping_xml(instance);
     let groups = spec
         .security_group_ids
         .iter()
@@ -3684,7 +3691,7 @@ fn instance_xml(instance: &Instance, scope: &ScopeState, address: Option<&Elasti
             eni.private_ip
         )
     });
-    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress>{public_ip}<instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId>{source_dest_check}<groupSet>{groups}</groupSet>{profile}{metadata}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
+    format!("<instanceId>{}</instanceId><imageId>{}</imageId><instanceState><code>{}</code><name>{}</name></instanceState><privateDnsName/><privateIpAddress>{}</privateIpAddress>{public_ip}<instanceType>{}</instanceType><placement><availabilityZone>{}</availabilityZone><groupName/><tenancy>default</tenancy></placement><subnetId>{}</subnetId><vpcId>{}</vpcId>{source_dest_check}<groupSet>{groups}</groupSet>{profile}{metadata}{root_volume}<networkInterfaceSet>{interface}</networkInterfaceSet>{}", escape(&spec.instance_id), escape(&spec.image_id), instance_state_code(instance.state), instance_state(instance.state), spec.private_ip, escape(&spec.instance_type), escape(scope.subnets.get(&spec.subnet_id).map(|s| s.zone.as_str()).unwrap_or_default()), escape(&spec.subnet_id), escape(&spec.vpc_id), tags_xml(&instance.tags))
 }
 
 const MAX_HEALTH_STATUS_LINE_BYTES: u64 = 128;
@@ -4020,6 +4027,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "DescribeInstanceTypes",
         "DescribeTags",
         "DescribeImages",
+        "DescribeVolumes",
         "DescribeRegions",
         "TerminateInstances",
         "CreateVpc",
@@ -4096,6 +4104,7 @@ enum QueryPageResource {
     InstanceCredits,
     InstanceTypes,
     Images,
+    RootVolumes,
     DhcpOptions,
     NetworkInterfaces,
     VpcEndpoints,
@@ -4144,6 +4153,12 @@ impl<'a> QueryPage<'a> {
             ),
             QueryPageResource::InstanceTypes => ("instance-types", "", "", Self::MIN_RESULTS),
             QueryPageResource::Images => ("images", "", "", 1),
+            QueryPageResource::RootVolumes => (
+                "volumes",
+                "vol-",
+                "Pagination cannot be combined with volume IDs",
+                Self::MIN_RESULTS,
+            ),
             QueryPageResource::DhcpOptions => (
                 dhcp::RECORD,
                 "dopt-",
@@ -4319,6 +4334,7 @@ fn ecs_task_discovery_reuses_native_query_parsing_without_ambiguous_actions() {
 
 #[derive(Clone, Default)]
 struct Input {
+    root_volume: Option<root_volume::RootVolumeConfig>,
     metadata_update: Option<instance_metadata::MetadataUpdate>,
     metadata_options: InstanceMetadataOptions,
     associate_public_ipv4: Option<bool>,

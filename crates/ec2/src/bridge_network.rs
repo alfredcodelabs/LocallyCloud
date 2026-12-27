@@ -204,6 +204,7 @@ mod tests {
                     user_data: None,
                 },
                 eni_id: ENI.into(),
+                root_volume: None,
                 state: InstanceState::Running,
                 tags: BTreeMap::new(),
                 profile: None,

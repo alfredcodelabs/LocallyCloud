@@ -274,6 +274,7 @@ impl Input {
             instance_profile::PROFILE_NAME,
         ];
         allowed.extend_from_slice(instance_metadata::LAUNCH_FIELDS);
+        allowed.extend_from_slice(root_volume::LAUNCH_FIELDS);
         allowed.extend(self.fields.keys().filter_map(|key| {
             (indexed_key(key, "SecurityGroupId").is_some()
                 || indexed_key(key, "SecurityGroup").is_some())

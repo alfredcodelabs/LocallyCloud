@@ -1,3 +1,4 @@
+use super::root_volume::{RootVolumeConfig, VolumeType};
 use super::Architecture;
 use super::{
     ec2_id_suffix, escape, Ec2Error, Ec2Handler, Input, QueryPage, QueryPageResource,
@@ -23,8 +24,7 @@ pub struct LocalImage {
 struct RootDevice {
     name: &'static str,
     kind: &'static str,
-    volume_type: &'static str,
-    size_gib: u16,
+    volume: RootVolumeConfig,
     delete_on_termination: bool,
 }
 
@@ -59,8 +59,10 @@ const ECS_IMAGE: LocalImage = LocalImage {
     root_device: Some(RootDevice {
         name: "/dev/xvda",
         kind: "ebs",
-        volume_type: "gp3",
-        size_gib: 30,
+        volume: RootVolumeConfig {
+            size_gib: 30,
+            volume_type: VolumeType::Gp3,
+        },
         delete_on_termination: true,
     }),
     ..LOCAL_IMAGE_HTTP
@@ -119,6 +121,12 @@ const ABSENT_IMAGE_FILTERS: &[&str] = &[
 ];
 
 impl LocalImage {
+    pub(super) fn root_volume(&self) -> Option<(&'static str, RootVolumeConfig)> {
+        self.root_device
+            .as_ref()
+            .map(|root| (root.name, root.volume))
+    }
+
     fn filter_value<'a>(&'a self, name: &str, owner: &'a str) -> Option<std::borrow::Cow<'a, str>> {
         let value = match name {
             "image-id" => self.id,
@@ -132,7 +140,9 @@ impl LocalImage {
                 self.root_device.as_ref()?.name
             }
             "root-device-type" => self.root_device.as_ref()?.kind,
-            "block-device-mapping.volume-type" => self.root_device.as_ref()?.volume_type,
+            "block-device-mapping.volume-type" => {
+                self.root_device.as_ref()?.volume.volume_type.as_str()
+            }
             "block-device-mapping.delete-on-termination" => {
                 return Some(
                     self.root_device
@@ -143,7 +153,14 @@ impl LocalImage {
                 );
             }
             "block-device-mapping.volume-size" => {
-                return Some(self.root_device.as_ref()?.size_gib.to_string().into());
+                return Some(
+                    self.root_device
+                        .as_ref()?
+                        .volume
+                        .size_gib
+                        .to_string()
+                        .into(),
+                );
             }
             _ => return None,
         };
@@ -355,8 +372,8 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
                 device.kind,
                 device.name,
                 device.name,
-                device.size_gib,
-                device.volume_type,
+                device.volume.size_gib,
+                device.volume.volume_type.as_str(),
                 device.delete_on_termination,
             );
         }

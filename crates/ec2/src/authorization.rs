@@ -45,6 +45,9 @@ impl Ec2Handler {
             input.normalize_instance_network()?;
             input.normalize_instance_defaults()?;
             input.metadata_options = InstanceMetadataOptions::parse_launch(input)?;
+            if let Some(image) = input.one("ImageId")?.and_then(local_image) {
+                input.root_volume = root_volume::parse_launch(input, image)?;
+            }
             input.planned_ids.insert("eni".into(), resource_id("eni"));
         }
         if action == "ModifyInstanceMetadataOptions" {
@@ -395,7 +398,15 @@ impl Ec2Handler {
                     resources.push(arn("instance", input.required("InstanceId")?));
                 }
                 "RunInstances" => {
-                    resources.push(arn("instance", &input.resource_id("i")));
+                    let instance_id = input.resource_id("i");
+                    resources.push(arn("instance", &instance_id));
+                    if local_image(input.required("ImageId")?)
+                        .is_some_and(|image| image.root_volume().is_some())
+                    {
+                        if let Some(id) = root_volume::volume_id(&instance_id) {
+                            resources.push(arn("volume", &id));
+                        }
+                    }
                     resources.push(arn("network-interface", &input.resource_id("eni")));
                     resources.push(format!(
                         "arn:aws:ec2:{}::image/{}",
@@ -502,6 +513,28 @@ impl Ec2Handler {
                                     "ec2:Subnet".into(),
                                     vec![arn("subnet", &eni.subnet_id)],
                                 );
+                            }
+                        }
+                        ("RunInstances", "volume") => {
+                            if let Some(config) = input.root_volume.or_else(|| {
+                                input
+                                    .one("ImageId")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(local_image)
+                                    .and_then(LocalImage::root_volume)
+                                    .map(|(_, config)| config)
+                            }) {
+                                resource_context.insert(
+                                    "ec2:VolumeSize".into(),
+                                    vec![config.size_gib.to_string()],
+                                );
+                                resource_context.insert(
+                                    "ec2:VolumeType".into(),
+                                    vec![config.volume_type.as_str().into()],
+                                );
+                                resource_context
+                                    .insert("ec2:Encrypted".into(), vec!["false".into()]);
                             }
                         }
                         (_, "instance") => {

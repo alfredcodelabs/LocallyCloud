@@ -1011,6 +1011,73 @@ fn legacy_instance_records_preserve_the_original_demo_capacity() {
 }
 
 #[tokio::test]
+async fn ecs_root_volume_overrides_are_scoped_idempotent_and_survive_restart() {
+    let db = TestDb::new();
+    let mut handler = db.handler(7).unwrap();
+    handler.runtime = Some(super::tests::mock_runtime(false).await);
+    let (_, subnet, _) = super::tests::instance_network(&handler).await;
+    let parameter = match Architecture::NATIVE {
+        Architecture::X86_64 => {
+            "/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id"
+        }
+        Architecture::Arm64 => {
+            "/aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id"
+        }
+    };
+    let ami = public_image_parameter(parameter).unwrap();
+    let launch = format!("Action=RunInstances&ImageId={ami}&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}&ClientToken=volume-test&BlockDeviceMapping.1.DeviceName=%2Fdev%2Fxvda&BlockDeviceMapping.1.Ebs.VolumeType=gp2");
+    let before = db.count();
+    let invalid = format!("{launch}&BlockDeviceMapping.1.Ebs.VolumeSize=29");
+    let (status, body) = call(&handler, "111", "us-east-1", &invalid).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("InvalidParameterValue"), "{body}");
+    assert_eq!(db.count(), before);
+
+    let launch_valid = format!("{launch}&BlockDeviceMapping.1.Ebs.VolumeSize=64");
+    let body = ok(&handler, &launch_valid).await;
+    let instance = id(&body, "instanceId");
+    let volume = id(&body, "volumeId");
+    assert!(body.contains("<rootDeviceName>/dev/xvda</rootDeviceName>"));
+    let replay = ok(
+        &handler,
+        &format!("{launch_valid}&BlockDeviceMapping.1.Ebs.DeleteOnTermination=true"),
+    )
+    .await;
+    assert_eq!(id(&replay, "volumeId"), volume);
+    let (_, mismatch) = call(
+        &handler,
+        "111",
+        "us-east-1",
+        &format!("{launch}&BlockDeviceMapping.1.Ebs.VolumeSize=80"),
+    )
+    .await;
+    assert!(mismatch.contains("IdempotentParameterMismatch"));
+    ok(
+        &handler,
+        &format!("Action=StopInstances&InstanceId.1={instance}"),
+    )
+    .await;
+    drop(handler);
+
+    let mut restored = db.handler(7).unwrap();
+    restored.runtime = Some(super::tests::mock_runtime(false).await);
+    let describe = format!("Action=DescribeVolumes&VolumeId.1={volume}");
+    let actual = ok(&restored, &describe).await;
+    assert!(actual.contains("<size>64</size>"));
+    assert!(actual.contains("<volumeType>gp2</volumeType>"));
+    assert!(actual.contains(&format!("<instanceId>{instance}</instanceId>")));
+    let (_, foreign) = call(&restored, "222", "us-east-1", &describe).await;
+    assert!(foreign.contains("InvalidVolume.NotFound"));
+    ok(
+        &restored,
+        &format!("Action=TerminateInstances&InstanceId.1={instance}"),
+    )
+    .await;
+    let (_, removed) = call(&restored, "111", "us-east-1", &describe).await;
+    assert!(removed.contains("InvalidVolume.NotFound"));
+}
+
+#[tokio::test]
 async fn metadata_updates_commit_before_runtime_activation_and_survive_restore() {
     let db = TestDb::new();
     let runtime = super::tests::mock_runtime(false).await;

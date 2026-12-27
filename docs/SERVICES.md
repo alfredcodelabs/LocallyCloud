@@ -650,6 +650,11 @@ are not implemented. Validate the actual guest traffic required by your applicat
 `MapPublicIpOnLaunch` is persisted subnet configuration. Native EC2 guests use
 private networking.
 
+The ECS-optimized AMI reports `/dev/xvda` and a 30-GiB gp3 root mapping.
+`RunInstances` can override its size and set gp2 or gp3. `DescribeVolumes`
+reports the stored configuration. EC2 guests use OCI root filesystems.
+EBS-backed storage, disk quotas, and performance settings are outside native coverage.
+
 The native EC2 demo image can use an IAM instance profile at launch.
 The guest retrieves temporary role credentials through IMDSv2. Launch a
 new instance to select a different profile or role.
