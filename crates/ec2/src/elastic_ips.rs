@@ -25,6 +25,16 @@ pub(super) enum Target<'a> {
     Interface(&'a str),
 }
 
+enum AutomaticAddressChange {
+    Assign,
+    Release,
+}
+
+struct InterfaceUpdate {
+    scope: (String, String),
+    interface: NetworkInterface,
+}
+
 pub(super) fn target(input: &Input) -> Result<Target<'_>, Ec2Error> {
     match (input.one("InstanceId")?, input.one("NetworkInterfaceId")?) {
         (Some(id), None) if !id.is_empty() => Ok(Target::Instance(id)),
@@ -101,37 +111,84 @@ pub(super) fn instance_address<'a>(
         .address_on_interface(&instance.eni_id)
 }
 
-pub(super) fn association_xml(
-    address: Option<&ElasticIp>,
-    owner: &str,
-    include_ids: bool,
-) -> String {
-    let Some((address, binding)) = address.and_then(|address| {
-        address
-            .association
-            .as_ref()
-            .map(|binding| (address, binding))
-    }) else {
-        return String::new();
-    };
-    let mut xml = format!(
-        "<association><ipOwnerId>{}</ipOwnerId><publicIp>{}</publicIp>",
-        escape(owner),
-        address.public_ip
-    );
-    if include_ids {
-        let _ = write!(
-            xml,
-            "<allocationId>{}</allocationId><associationId>{}</associationId>",
-            escape(&address.allocation_id),
-            escape(&binding.id)
-        );
-    }
-    xml.push_str("</association>");
-    xml
-}
-
 impl Ec2Handler {
+    fn automatic_address_change(
+        &self,
+        states: &HashMap<(String, String), ScopeState>,
+        owner: &(String, String),
+        eni_id: &str,
+        change: AutomaticAddressChange,
+    ) -> Result<Option<InterfaceUpdate>, Ec2Error> {
+        let Some(key) = self.owned_resource_key(
+            states,
+            &owner.0,
+            &owner.1,
+            ResourceKind::NetworkInterface,
+            eni_id,
+        ) else {
+            return Ok(None);
+        };
+        let scope = states.get(&key).ok_or_else(Self::sharing_unavailable)?;
+        let eni = scope
+            .network_interfaces
+            .get(eni_id)
+            .ok_or_else(Self::sharing_unavailable)?;
+        let Some(current) = eni.auto_ipv4 else {
+            return Ok(None);
+        };
+        let next = match change {
+            AutomaticAddressChange::Release => current.release(),
+            AutomaticAddressChange::Assign
+                if scope.instances.values().any(|instance| {
+                    instance.eni_id == eni_id && instance.state == InstanceState::Running
+                }) =>
+            {
+                current.assign(states)?
+            }
+            AutomaticAddressChange::Assign => current,
+        };
+        Ok((next != current).then(|| {
+            let mut interface = eni.clone();
+            interface.auto_ipv4 = Some(next);
+            InterfaceUpdate {
+                scope: key,
+                interface,
+            }
+        }))
+    }
+
+    fn persist_address_bindings(
+        &self,
+        states: &mut HashMap<(String, String), ScopeState>,
+        owner: &(String, String),
+        changes: Vec<Change>,
+        interfaces: impl IntoIterator<Item = InterfaceUpdate>,
+    ) -> Result<(), Ec2Error> {
+        let interfaces: Vec<_> = interfaces.into_iter().collect();
+        let mut scoped = BTreeMap::from([(owner.clone(), changes)]);
+        for update in &interfaces {
+            let eni = &update.interface;
+            scoped
+                .entry(update.scope.clone())
+                .or_default()
+                .push(Change::put("eni", &eni.id, eni)?);
+        }
+        self.persist_scoped(
+            scoped
+                .iter()
+                .map(|(key, changes)| (key, changes.as_slice())),
+        )?;
+        for update in interfaces {
+            let eni = update.interface;
+            states
+                .get_mut(&update.scope)
+                .ok_or_else(Self::sharing_unavailable)?
+                .network_interfaces
+                .insert(eni.id.clone(), eni);
+        }
+        Ok(())
+    }
+
     fn elastic_ip_target<'a>(
         &self,
         states: &'a HashMap<(String, String), ScopeState>,
@@ -278,6 +335,22 @@ impl Ec2Handler {
         }
         input.dry_run()?;
         let association_id = resource_id(ASSOCIATION_ID_PREFIX);
+        let mut interfaces = Vec::new();
+        if let Some(interface) =
+            self.automatic_address_change(&states, &key, &eni.id, AutomaticAddressChange::Release)?
+        {
+            interfaces.push(interface);
+        }
+        if let Some(binding) = &address.association {
+            if let Some(interface) = self.automatic_address_change(
+                &states,
+                &key,
+                &binding.eni_id,
+                AutomaticAddressChange::Assign,
+            )? {
+                interfaces.push(interface);
+            }
+        }
         let mut proposed = address.clone();
         proposed.association = Some(Association {
             id: association_id.clone(),
@@ -288,7 +361,7 @@ impl Ec2Handler {
         if let Some(previous) = &previous {
             changes.push(Change::put("eip", &previous.allocation_id, previous)?);
         }
-        self.persist(&key, &changes)?;
+        self.persist_address_bindings(&mut states, &key, changes, interfaces)?;
         let scope = states.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
         scope.elastic_ips.insert(id.into(), proposed);
         if let Some(previous) = previous {
@@ -316,13 +389,24 @@ impl Ec2Handler {
                 "The address association does not exist",
             )
         };
-        let scope = states.get_mut(&key).ok_or_else(missing)?;
-        let proposed = without_association(scope.address_with_association(id).ok_or_else(missing)?);
+        let scope = states.get(&key).ok_or_else(missing)?;
+        let address = scope.address_with_association(id).ok_or_else(missing)?;
+        let binding = address.association.as_ref().ok_or_else(missing)?;
+        let proposed = without_association(address);
         input.dry_run()?;
-        self.persist(
+        let interface = self.automatic_address_change(
+            &states,
             &key,
-            &[Change::put("eip", &proposed.allocation_id, &proposed)?],
+            &binding.eni_id,
+            AutomaticAddressChange::Assign,
         )?;
+        self.persist_address_bindings(
+            &mut states,
+            &key,
+            vec![Change::put("eip", &proposed.allocation_id, &proposed)?],
+            interface,
+        )?;
+        let scope = states.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
         scope
             .elastic_ips
             .insert(proposed.allocation_id.clone(), proposed);

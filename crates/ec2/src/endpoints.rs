@@ -132,6 +132,7 @@ pub(super) fn endpoint_enis(
             owner: account.into(),
             group_ids: groups.to_vec(),
             source_dest_check: default_source_dest_check(),
+            auto_ipv4: None,
         });
     }
     Ok(enis)

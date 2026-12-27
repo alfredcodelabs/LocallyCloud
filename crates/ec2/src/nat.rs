@@ -1024,6 +1024,7 @@ mod tests {
                 owner: "111".into(),
                 group_ids: Vec::new(),
                 source_dest_check: default_source_dest_check(),
+                auto_ipv4: None,
             },
         );
         for (id, subnet, cidr) in [

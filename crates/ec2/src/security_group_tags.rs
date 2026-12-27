@@ -194,7 +194,9 @@ impl Input {
                     let enabled = self.required(name)?.parse::<bool>().map_err(|_| {
                         Ec2Error::new("InvalidParameterValue", format!("{name} must be a boolean"))
                     })?;
-                    if enabled != (member == "DeleteOnTermination") {
+                    if member == "AssociatePublicIpAddress" {
+                        self.associate_public_ipv4 = Some(enabled);
+                    } else if !enabled {
                         return Err(Ec2Error::unsupported(name));
                     }
                     None

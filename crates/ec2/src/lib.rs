@@ -30,6 +30,7 @@ mod elastic_ips;
 mod images;
 mod instance_describe;
 mod instance_metadata;
+mod public_ipv4;
 pub use instance_metadata::{InstanceMetadataOptions, MetadataHttpEndpoint, MetadataHttpTokens};
 mod instance_types;
 mod instance_user_data;
@@ -164,6 +165,8 @@ struct NetworkInterface {
     group_ids: Vec<String>,
     #[serde(default = "default_source_dest_check")]
     source_dest_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_ipv4: Option<public_ipv4::AutoIpv4>,
 }
 
 const fn default_source_dest_check() -> bool {
@@ -932,6 +935,7 @@ impl Ec2Handler {
                 owner: account.into(),
                 group_ids: group_ids.clone(),
                 source_dest_check: default_source_dest_check(),
+                auto_ipv4: None,
             },
         );
         scope.task_networks.insert(eni_id.clone(), task_id.into());
@@ -1322,6 +1326,7 @@ impl Ec2Handler {
                     owner: account.into(),
                     group_ids: security_group_ids.to_vec(),
                     source_dest_check: default_source_dest_check(),
+                    auto_ipv4: None,
                 },
             );
             scope.task_networks.insert(eni_id.clone(), task_id.clone());
@@ -2005,6 +2010,7 @@ impl Ec2Handler {
             owner: account.into(),
             group_ids,
             source_dest_check: default_source_dest_check(),
+            auto_ipv4: None,
         };
         let mut changes = vec![Change::put("eni", &id, &eni)?];
         if let Some(token) = token_key.as_ref() {
@@ -2780,32 +2786,45 @@ impl Ec2Handler {
                     format!("The subnet ID '{subnet_id}' does not exist"),
                 )
             })?;
-            if let Some(token) = token {
-                if let Some(previous) = scope.instance_tokens.get(&(
-                    req.account_id.clone(),
-                    zone.clone(),
-                    token.to_owned(),
-                )) {
-                    if previous.params != params {
+            let previous = token.and_then(|token| {
+                scope
+                    .instance_tokens
+                    .get(&(req.account_id.clone(), zone.clone(), token.to_owned()))
+            });
+            let associate_public_ipv4 = input.associate_public_ipv4.unwrap_or_else(|| {
+                previous.map_or_else(
+                    || {
+                        scope
+                            .subnets
+                            .get(subnet_id)
+                            .is_some_and(|subnet| subnet.map_public_ip_on_launch)
+                    },
+                    |previous| previous.params.contains_key(public_ipv4::LAUNCH_OVERRIDE),
+                )
+            });
+            if associate_public_ipv4 {
+                params.insert(public_ipv4::LAUNCH_OVERRIDE.into(), true.to_string());
+            }
+            if let Some(previous) = previous {
+                if previous.params != params {
+                    return Err(Ec2Error::new(
+                        "IdempotentParameterMismatch",
+                        "ClientToken was already used with different parameters",
+                    ));
+                }
+                if let Some(instance) = scope
+                    .instances
+                    .get(&previous.instance_id)
+                    .filter(|instance| instance.owner == req.account_id)
+                {
+                    if instance.profile != profile {
                         return Err(Ec2Error::new(
-                            "IdempotentParameterMismatch",
-                            "ClientToken was already used with different parameters",
-                        ));
-                    }
-                    if let Some(instance) = scope
-                        .instances
-                        .get(&previous.instance_id)
-                        .filter(|instance| instance.owner == req.account_id)
-                    {
-                        if instance.profile != profile {
-                            return Err(Ec2Error::new(
                                 "IdempotentParameterMismatch",
                                 "ClientToken was already used with a different IAM instance profile binding",
                             ));
-                        }
-                        let address = elastic_ips::instance_address(&state, &req.region, instance);
-                        return Ok(PreparedInstance::Replay(format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &instance.spec.instance_id[2..])), escape(&req.account_id), instance_xml(instance, scope, address))));
                     }
+                    let address = elastic_ips::instance_address(&state, &req.region, instance);
+                    return Ok(PreparedInstance::Replay(format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &instance.spec.instance_id[2..])), escape(&req.account_id), instance_xml(instance, scope, address))));
                 }
             }
             if instance_type.capacity.architecture != image.architecture {
@@ -2889,6 +2908,7 @@ impl Ec2Handler {
                 owner: req.account_id.clone(),
                 group_ids: ids,
                 source_dest_check: default_source_dest_check(),
+                auto_ipv4: associate_public_ipv4.then_some(public_ipv4::AutoIpv4::Requested),
             };
             let eni_id = eni.id.clone();
             let instance = Instance {
@@ -3073,7 +3093,8 @@ impl Ec2Handler {
                 .instances
                 .get(&spec.instance_id)
                 .ok_or_else(Self::sharing_unavailable)?;
-            format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &spec.instance_id[2..])), escape(&req.account_id), instance_xml(instance, scope, None))
+            let address = elastic_ips::instance_address(&state, &req.region, instance);
+            format!("<reservationId>{}</reservationId><ownerId>{}</ownerId><groupSet/><instancesSet><item>{}</item></instancesSet>", escape(&format!("r-{}", &spec.instance_id[2..])), escape(&req.account_id), instance_xml(instance, scope, address))
         };
         let handler = self.clone();
         let proxy_runtime = runtime.clone();
@@ -3480,7 +3501,7 @@ impl Ec2Handler {
                 .scopes
                 .lock()
                 .map_err(|_| Ec2Error::new("InternalError", "EC2 shutdown state unavailable"))?;
-            let Some(scope) = states.get_mut(&key) else {
+            let Some(scope) = states.get(&key) else {
                 return Ok(());
             };
             let Some(instance) = scope.instances.get(&id) else {
@@ -3495,7 +3516,8 @@ impl Ec2Handler {
             }
             proposed.state = target;
             proposed.endpoint = None;
-            let persisted = handler.persist(&key, &[Change::put("instance", &id, &proposed)?]);
+            let persisted = handler.persist_instance_state(&mut states, &key, &proposed);
+            let scope = states.get_mut(&key).ok_or_else(Self::sharing_unavailable)?;
             if persisted.is_err() {
                 proposed.state = InstanceState::ShuttingDown;
             }
@@ -3644,10 +3666,11 @@ fn instance_xml(instance: &Instance, scope: &ScopeState, address: Option<&Elasti
             eni.source_dest_check
         )
     });
-    let public_ip = address.map_or_else(String::new, |address| {
-        format!("<ipAddress>{}</ipAddress>", address.public_ip)
-    });
-    let association = elastic_ips::association_xml(address, &instance.owner, false);
+    let public_ip = address
+        .map(|address| address.public_ip)
+        .or_else(|| eni?.auto_ipv4?.address())
+        .map_or_else(String::new, |ip| format!("<ipAddress>{ip}</ipAddress>"));
+    let association = public_ipv4::association_xml(address, eni, &instance.owner, false);
     let interface = eni.map_or_else(String::new, |eni| {
         format!(
             "<item><networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId>\
@@ -4298,6 +4321,7 @@ fn ecs_task_discovery_reuses_native_query_parsing_without_ambiguous_actions() {
 struct Input {
     metadata_update: Option<instance_metadata::MetadataUpdate>,
     metadata_options: InstanceMetadataOptions,
+    associate_public_ipv4: Option<bool>,
     planned_ids: BTreeMap<String, String>,
     fields: BTreeMap<String, Vec<String>>,
 }
@@ -4827,7 +4851,7 @@ fn eni_xml_with_projection(
         })
         .collect::<String>();
     let endpoint_owned = projection.endpoint_owned;
-    let association = elastic_ips::association_xml(address, &eni.owner, true);
+    let association = public_ipv4::association_xml(address, Some(eni), &eni.owner, true);
     format!("<networkInterfaceId>{}</networkInterfaceId><subnetId>{}</subnetId><vpcId>{}</vpcId><availabilityZone>{}</availabilityZone><description>{}</description><ownerId>{}</ownerId><requesterManaged>{endpoint_owned}</requesterManaged><interfaceType>{}</interfaceType><status>{}</status><privateIpAddress>{}</privateIpAddress><sourceDestCheck>{}</sourceDestCheck>{association}<groupSet>{groups}</groupSet><tagSet/><privateIpAddressesSet><item><privateIpAddress>{}</privateIpAddress><primary>true</primary>{association}</item></privateIpAddressesSet><ipv6AddressesSet/>",
         escape(&eni.id), escape(&eni.subnet_id), escape(&eni.vpc_id), escape(&eni.zone), escape(&eni.description), escape(&eni.owner), projection.interface_type(), projection.status, eni.private_ip, eni.source_dest_check, eni.private_ip)
 }
@@ -6997,7 +7021,7 @@ mod tests {
                     "AssociatePublicIpAddress=false",
                     "AssociatePublicIpAddress=true",
                 ),
-                "UnsupportedOperation",
+                "IdempotentParameterMismatch",
             ),
             (
                 primary.replace(

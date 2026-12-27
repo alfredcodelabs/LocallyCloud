@@ -226,6 +226,7 @@ mod tests {
                 owner: ACCOUNT.into(),
                 group_ids: vec![GROUP.into()],
                 source_dest_check: default_source_dest_check(),
+                auto_ipv4: None,
             },
         );
         handler

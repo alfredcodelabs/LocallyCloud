@@ -2629,6 +2629,147 @@ async fn subnet_public_ip_setting_survives_restart_and_rejects_failed_writes() {
 }
 
 #[tokio::test]
+async fn automatic_public_ipv4_follows_launch_override_and_instance_lifecycle() {
+    // https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-instance-addressing.html
+    let (db, handler, first) = live_fixture(super::tests::mock_runtime(false).await).await;
+    let subnet = &first.subnet_id;
+    let set_public =
+        format!("Action=ModifySubnetAttribute&SubnetId={subnet}&MapPublicIpOnLaunch.Value=");
+    ok(&handler, &format!("{set_public}true")).await;
+    let run = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1");
+    let launch = format!("{run}&SubnetId={subnet}&ClientToken=auto");
+    let launched = ok(&handler, &launch).await;
+    let instance = id(&launched, "instanceId");
+    let eni = id(&launched, "networkInterfaceId");
+    let public_ip = id(&launched, "ipAddress");
+    assert_eq!(id(&launched, "publicIp"), public_ip);
+    let iface = format!("Action=DescribeNetworkInterfaces&NetworkInterfaceId.1={eni}");
+    let describe = format!("Action=DescribeInstances&InstanceId.1={instance}");
+    assert_eq!(id(&ok(&handler, &iface).await, "publicIp"), public_ip);
+    assert_eq!(id(&ok(&handler, &describe).await, "ipAddress"), public_ip);
+    assert!(!ok(&handler, "Action=DescribeAddresses")
+        .await
+        .contains(&public_ip));
+    let override_run = format!("{run}&NetworkInterface.1.SubnetId={subnet}&NetworkInterface.1.DeviceIndex=0&NetworkInterface.1.AssociatePublicIpAddress=");
+    let opted_out = ok(&handler, &format!("{override_run}false")).await;
+    assert!(!opted_out.contains("<ipAddress>"), "{opted_out}");
+    let (_, mismatch) = call(
+        &handler,
+        "111",
+        "us-east-1",
+        &format!("{override_run}false&ClientToken=auto"),
+    )
+    .await;
+    assert!(
+        mismatch.contains("IdempotentParameterMismatch"),
+        "{mismatch}"
+    );
+    ok(&handler, &format!("{set_public}false")).await;
+    assert_eq!(id(&ok(&handler, &launch).await, "instanceId"), instance);
+    let opted_in = ok(&handler, &format!("{override_run}true")).await;
+    assert_ne!(id(&opted_in, "ipAddress"), public_ip);
+
+    ok(
+        &handler,
+        &format!("Action=StopInstances&InstanceId.1={instance}"),
+    )
+    .await;
+    assert!(!ok(&handler, &iface).await.contains("<publicIp>"));
+    let restored = db.handler(7).unwrap();
+    assert!(!ok(&restored, &describe).await.contains("<ipAddress>"));
+    ok(
+        &handler,
+        &format!("Action=StartInstances&InstanceId.1={instance}"),
+    )
+    .await;
+    let restarted = ok(&handler, &describe).await;
+    assert_eq!(id(&restarted, "networkInterfaceId"), eni);
+    assert_ne!(id(&restarted, "ipAddress"), public_ip);
+    ok(
+        &handler,
+        &format!("Action=TerminateInstances&InstanceId.1={instance}"),
+    )
+    .await;
+    assert!(!ok(&handler, &describe).await.contains("<ipAddress>"));
+    assert_ne!(call(&handler, "111", "us-east-1", &iface).await.0, 200);
+}
+
+#[tokio::test]
+async fn elastic_ip_replacement_and_automatic_ipv4_reassignment_are_atomic() {
+    let (db, handler, first) = live_fixture(super::tests::mock_runtime(false).await).await;
+    let (vpc, subnet) = (first.vpc_id, first.subnet_id);
+    let gateway = id(
+        &ok(&handler, "Action=CreateInternetGateway").await,
+        "internetGatewayId",
+    );
+    ok(
+        &handler,
+        &format!("Action=AttachInternetGateway&InternetGatewayId={gateway}&VpcId={vpc}"),
+    )
+    .await;
+    ok(
+        &handler,
+        &format!("Action=ModifySubnetAttribute&SubnetId={subnet}&MapPublicIpOnLaunch.Value=true"),
+    )
+    .await;
+    let run = format!("Action=RunInstances&ImageId=ami-locallycloud-http&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}");
+    let source = ok(&handler, &run).await;
+    let target = ok(&handler, &run).await;
+    let source_id = id(&source, "instanceId");
+    let target_id = id(&target, "instanceId");
+    let describe_source = format!("Action=DescribeInstances&InstanceId.1={source_id}");
+    let describe_target = format!("Action=DescribeInstances&InstanceId.1={target_id}");
+    let source_ip = id(&source, "ipAddress");
+    let target_ip = id(&target, "ipAddress");
+    let elastic = ok(&handler, "Action=AllocateAddress&Domain=vpc").await;
+    let allocation = id(&elastic, "allocationId");
+    let elastic_ip = id(&elastic, "publicIp");
+    let attach_source =
+        format!("Action=AssociateAddress&InstanceId={source_id}&AllocationId={allocation}");
+    db.sql("CREATE TRIGGER fail_auto_ipv4 BEFORE UPDATE ON ec2_records WHEN NEW.kind='eni' BEGIN SELECT RAISE(ABORT, 'fixture'); END;");
+    assert_eq!(
+        call(&handler, "111", "us-east-1", &attach_source).await.0,
+        500
+    );
+    assert_eq!(
+        id(&ok(&handler, &describe_source).await, "ipAddress"),
+        source_ip
+    );
+    assert!(!ok(&handler, "Action=DescribeAddresses")
+        .await
+        .contains("<associationId>"));
+    db.sql("DROP TRIGGER fail_auto_ipv4;");
+    ok(&handler, &attach_source).await;
+    assert_eq!(
+        id(&ok(&handler, &describe_source).await, "ipAddress"),
+        elastic_ip
+    );
+    let moved = ok(
+        &handler,
+        &format!("Action=AssociateAddress&InstanceId={target_id}&AllocationId={allocation}"),
+    )
+    .await;
+    assert_eq!(
+        id(&ok(&handler, &describe_target).await, "ipAddress"),
+        elastic_ip
+    );
+    assert_ne!(
+        id(&ok(&handler, &describe_source).await, "ipAddress"),
+        source_ip
+    );
+    let binding = id(&moved, "associationId");
+    ok(
+        &handler,
+        &format!("Action=DisassociateAddress&AssociationId={binding}"),
+    )
+    .await;
+    let target_reassigned = id(&ok(&handler, &describe_target).await, "ipAddress");
+    assert_ne!(target_reassigned, elastic_ip);
+    assert_ne!(target_reassigned, target_ip);
+    handler.shutdown().await;
+}
+
+#[tokio::test]
 async fn network_interface_cleanup_filters_page_over_matching_interfaces() {
     // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeNetworkInterfaces.html
     let db = TestDb::new();

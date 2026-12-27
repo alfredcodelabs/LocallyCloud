@@ -234,7 +234,14 @@ impl Persistence {
                     }
                     scope.security_groups.insert(id, group);
                 }
-                "eni" => restore!(NetworkInterface, network_interfaces),
+                "eni" => {
+                    let mut eni: NetworkInterface = serde_json::from_slice(&clear)?;
+                    if eni.id != id {
+                        return Err(invalid());
+                    }
+                    eni.auto_ipv4 = eni.auto_ipv4.map(public_ipv4::AutoIpv4::release);
+                    scope.network_interfaces.insert(id, eni);
+                }
                 "route-table" => restore!(RouteTable, route_tables),
                 "igw" => restore!(InternetGateway, internet_gateways),
                 "eip" => {
@@ -425,6 +432,7 @@ impl Persistence {
                     owner: instance.owner.clone(),
                     group_ids: spec.security_group_ids.clone(),
                     source_dest_check: default_source_dest_check(),
+                    auto_ipv4: None,
                 };
                 if let Some(previous) = scope.network_interfaces.get(&instance.eni_id) {
                     if previous.owner != eni.owner

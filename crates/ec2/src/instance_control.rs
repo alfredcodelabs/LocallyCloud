@@ -250,7 +250,7 @@ impl Ec2Handler {
                 .scopes
                 .lock()
                 .map_err(|_| Self::sharing_unavailable())?;
-            let scope = states.get_mut(&key).ok_or_else(missing_instance)?;
+            let scope = states.get(&key).ok_or_else(missing_instance)?;
             let mut instance = scope
                 .instances
                 .get(&id)
@@ -272,7 +272,8 @@ impl Ec2Handler {
             {
                 instance.resume_on_restart = false;
             }
-            handler.persist(&key, &[Change::put("instance", &id, &instance)?])?;
+            handler.persist_instance_state(&mut states, &key, &instance)?;
+            let scope = states.get_mut(&key).ok_or_else(missing_instance)?;
             if next == InstanceState::Stopping {
                 scope.revoke_instance_bridges(&id);
             }
@@ -286,6 +287,32 @@ impl Ec2Handler {
                 "EC2 instance persistence worker unavailable",
             )
         })?
+    }
+
+    pub(super) fn persist_instance_state(
+        &self,
+        states: &mut HashMap<(String, String), ScopeState>,
+        key: &(String, String),
+        instance: &Instance,
+    ) -> Result<(), Ec2Error> {
+        let eni = public_ipv4::for_instance_state(states, key, instance)?;
+        let mut changes = vec![Change::put(
+            "instance",
+            &instance.spec.instance_id,
+            instance,
+        )?];
+        if let Some(eni) = &eni {
+            changes.push(Change::put("eni", &eni.id, eni)?);
+        }
+        self.persist(key, &changes)?;
+        if let Some(eni) = eni {
+            states
+                .get_mut(key)
+                .ok_or_else(missing_instance)?
+                .network_interfaces
+                .insert(eni.id.clone(), eni);
+        }
+        Ok(())
     }
 
     async fn resume_instance(
