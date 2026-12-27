@@ -4,34 +4,6 @@
 
 ## Getting started
 
-### What can I use LocallyCloud for?
-
-Run [supported AWS workflows](../README.md#available-services) on your workstation
-with the CLI, SDKs or deployment tools you already use.
-
-### Which operating systems are supported?
-
-Linux, including supported WSL 2 distributions. On macOS or Windows without WSL,
-use a Linux VM. See the [platform and architecture matrix](PLATFORMS.md#support-levels).
-
-### Do I need Docker?
-
-No Docker daemon is required to run LocallyCloud. The server runs as a Rust binary. Workflows that execute isolated compute, such as Lambda invocations, require `crun` or `youki`; ordinary service requests do not require that runtime. See [Optional runtime dependencies](SETUP.md#optional-runtime-dependencies).
-
-### Do I need Rust or SQLite when installing a package?
-
-Packages do not need Rust. The `.deb` bundles SQLite; Arch uses the system library.
-See [source-build requirements](SETUP.md#from-source) if you compile it yourself.
-
-### Can an LLM agent use LocallyCloud without administrator privileges?
-
-Yes. Run the emulator as a regular user and use the `locallycloud` AWS profile from the agent's CLI or SDK client. Installing a system package with `apt` or `pacman` requires administrator privileges; [user-only installation](SETUP.md#user-only-installation-without-sudo) puts the executable in your home directory instead. Dependencies and optional host features must already be available or prepared separately.
-
-### How do I uninstall it, and are my resources deleted?
-
-[Remove the program with its installation method](SETUP.md#uninstallation).
-State, master keys and AWS profiles remain until you explicitly remove them.
-
 ### Where is the dashboard?
 
 Open [the dashboard](http://127.0.0.1:4566/_locallycloud/ui) after starting the server.
@@ -60,29 +32,6 @@ Open the API in the dashboard and copy its stage link. See [local API endpoints
 and custom domains](SERVICES.md#api-gateway-endpoints-and-custom-domains) for URL
 formats, HTTPS and DNS setup.
 
-### Do I need to include the endpoint and port in every command?
-
-No. Save the endpoint, region and test credentials in the `locallycloud` AWS
-profile, then use `aws --profile locallycloud <service> <command>`. See
-[profile setup and precedence](SETUP.md#local-aws-profile).
-
-### Can I make LocallyCloud the default for my terminal?
-
-Run `export AWS_PROFILE=locallycloud`. Requests then use the saved endpoint and
-credentials without `--profile`. See [profile setup](SETUP.md#local-aws-profile).
-
-### Do I need real AWS credentials?
-
-The quick start uses local `test` credentials with the default permissive IAM mode. Real AWS credentials are not needed for that setup. Strict IAM testing uses locally configured bootstrap credentials and roles; see [Tool compatibility](SERVICES.md#tool-compatibility).
-
-### Can several accounts use the same emulator?
-
-Yes. Provision distinct local credentials and select them through AWS profiles,
-all pointing to the same endpoint and state database. A new stack does not create
-a new account, and the server's default account does not override verified caller
-credentials. Enable strict IAM to test the supported permissions and SCPs. See
-[multiple accounts](SERVICES.md#multiple-accounts) for setup and sharing limits.
-
 ### Why does a command ignore the profile endpoint?
 
 An explicit endpoint, environment variable or service-specific setting may override
@@ -90,23 +39,6 @@ it. Check [profile precedence](SETUP.md#local-aws-profile). Selecting a profile
 configures the client; it does not start the server or change its listening port.
 
 ## Compatibility and services
-
-### Is LocallyCloud compatible with my AWS SDK or LocalStack setup?
-
-AWS CLI and SDK clients can use the local endpoint for implemented operations.
-See [compatibility scope](SERVICES.md#tool-compatibility) for LocalStack aliases
-and plugin limitations.
-
-### Can I use Terraform, Serverless Framework, or AWS SAM?
-
-Yes, for specific tested workflows. See the [tool compatibility table](SERVICES.md#tool-compatibility)
-for scope and versions; support is not complete for every tool feature.
-
-### Are all AWS operations supported for listed services?
-
-Each service implements a subset. Use the [service catalog](SERVICES.md) and
-`/_locallycloud/status` to check native coverage. Proxied services need the
-configured fallback backend.
 
 ### How do I sign up and sign in Cognito users locally?
 
@@ -120,14 +52,6 @@ The supported sign-up and password flows include the following.
 - `AdminCreateUser` with a temporary password and `MessageAction=SUPPRESS` → `AdminInitiateAuth` with `ADMIN_USER_PASSWORD_AUTH` → `AdminRespondToAuthChallenge` for `NEW_PASSWORD_REQUIRED`. With `InitiateAuth`, answer with `RespondToAuthChallenge`.
 
 Current limitations: `AdminCreateUser` without `MessageAction=SUPPRESS` is rejected, `ListUserPoolClients` requires `--max-results`, SRP authentication is not implemented, and user pools do not survive a restart.
-
-### Can I test multi-region recovery or load?
-
-DynamoDB Global Tables MREC supports eventual replication. EventBridge global
-endpoints select a Region using an ARC-backed Route 53 health check. The [native
-endpoint setup](SERVICES.md#eventbridge-global-endpoints) describes how to switch
-the routing control and test failover. ARC and Region Switch also support manual
-recovery workflows. [Load tests](THROTTLING.md) measure your workstation's behavior.
 
 ## Troubleshooting
 
@@ -149,10 +73,8 @@ Encrypted state requires the same master key used to create it. An environment v
 ### The server runs, but Lambda, ECS, or EC2 execution fails. Why?
 
 Compute dependencies are optional at startup but required when executing code.
-Check the [host requirements](SETUP.md#optional-runtime-dependencies), including
-OCI's systemd user session, D-Bus and cgroup delegation. ECS also needs the listed
-networking tools. Lambda requires its [official runtime pack](LAMBDA.md);
-installing a host interpreter does not replace it.
+Check the runtime, networking and pack requirements for your workload.
+[Optional runtime dependencies](SETUP.md#optional-runtime-dependencies)
 
 ### Why does Lambda report D-Bus errors on Debian?
 
@@ -179,9 +101,8 @@ an empty request body; LocallyCloud does not replace it with `{}`.
 
 ### RDS cannot start a PostgreSQL database. What is missing?
 
-Install its pack with `locallycloud runtime install postgres18` and check the
-[OCI requirements and optional host-toolchain override](SETUP.md#optional-runtime-dependencies).
-RDS Data API uses the same runtime and databases.
+Check that you installed a PostgreSQL runtime pack or configured a host
+toolchain. RDS Data API uses the same runtime. [RDS prerequisites](SETUP.md#optional-runtime-dependencies)
 
 ### Will my resources survive a restart?
 
@@ -190,15 +111,11 @@ emulator before backing up the directory. Include any RDS or ExtendDB data paths
 configured outside it. S3 objects and ECR layers can live beside the database in
 `<state-db>.s3-blobs-v2/` and `<state-db>.ecr-blobs-v1/`.
 
-Check the restart behavior for your workload.
+Interrupted Step Functions executions become `ABORTED`. ECS reconciles services
+after a restart. Standalone tasks require a new run.
 
-- Stack configuration and data for native storage, queues, EventBridge, Lambda,
-  IAM, Logs and the data services persist as described in the [service catalog](SERVICES.md).
-- Interrupted Step Functions executions become `ABORTED`. ECS services reconcile;
-  standalone tasks do not replay. Nonterminated EC2 instances return as stopped
-  and retain their configured primary ENI and private IP.
-- Cognito user pools, Route 53 hosted zones and DNS records, CloudFront, X-Ray,
-  and CloudTrail event history and pending events remain process-local.
+Cognito user pools, X-Ray traces and CloudTrail event history and pending events
+remain process-local.
 
 Back up before upgrading. Storage-format migrations can prevent older binaries
 from reopening updated state. The S3 metadata upgrade is separate from
@@ -225,7 +142,7 @@ Stack-owned log groups follow their `DeletionPolicy`. Independently created
 Lambda log groups and shared runtime caches remain. CloudFormation preserves
 failed cleanup as `DELETE_FAILED` for retry and keeps deleted-stack history.
 
-## Feedback and releases
+## Feedback
 
 ### Where do I report a bug or request an operation?
 
@@ -233,13 +150,3 @@ Open an issue with the LocallyCloud version, OS and architecture, client version
 and a minimal command or template. Include the expected result, what happened and
 relevant error output. Use synthetic data and remove credentials and payloads
 that should stay private.
-
-### Where do packages come from, and how are versions named?
-
-Tagged releases publish packages to [GitHub Releases](https://github.com/alfredcodelabs/LocallyCloud/releases)
-after the build and installation checks pass. Alpha/beta/rc tags are prereleases;
-AUR and APT publication are separate. See [versioning and release checks](../packaging/VERSIONING.md).
-
-### Where can I find the license?
-
-The project's license is [Apache License 2.0](../LICENSE.md).

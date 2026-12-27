@@ -31,11 +31,14 @@ same state directory.
 
 ```sh
 export LOCALLYCLOUD_KMS_MASTER_KEY="$(openssl rand -base64 32)"
-locallycloud
+locallycloud up
 ```
 
-For a source build, run `./target/release/locallycloud`. With the server running,
-open the [dashboard](http://127.0.0.1:4566/_locallycloud/ui). To make AWS CLI v2
+For a source build, run `./target/release/locallycloud up`. Stop with **Ctrl+C**
+or run `locallycloud down` from another terminal with the same state database
+configuration.
+
+Open the [dashboard](http://127.0.0.1:4566/_locallycloud/ui). To make AWS CLI v2
 calls, configure a local test profile in another terminal.
 
 ```sh
@@ -63,9 +66,6 @@ when connecting from an existing project.
 Try S3 → Lambda → SQS, EventBridge → Step Functions → DynamoDB, or Firehose → S3 → Athena.
 Use [strict IAM and separate local accounts](docs/SERVICES.md#multiple-accounts)
 to test permissions and cross-account delivery in supported flows.
-
-LocallyCloud implements subsets of AWS APIs. Check the [service catalog](docs/SERVICES.md)
-for compatibility and validate your application on AWS before deployment.
 
 ## Documentation
 

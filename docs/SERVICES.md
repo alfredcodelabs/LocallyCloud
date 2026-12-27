@@ -91,10 +91,8 @@ alias per account, all using the same endpoint. Each stack manages its own accou
 | Use a shared subnet | A supported RAM subnet association grants discovery and new allocation; resources remain participant-owned. |
 | Shared API Gateway invokes a product/payments Lambda | Target function permits `apigateway.amazonaws.com`, with the shared API's `SourceArn` and `SourceAccount`. |
 
-Use full ARNs for shared keys, secrets and Lambda functions; short names stay in
-the caller's account. Explicit denies override allows. Account-scoped credentials
-select the resource owner independently of `LOCALLYCLOUD_ACCOUNT_ID`.
-See the service boundaries below.
+Use full ARNs for shared keys, secrets and Lambda functions. Short names resolve
+in the caller's account. Explicit denies override allows.
 
 Native DynamoDB multi-account MREC global tables use a local replica in each
 account and Region, with table resource-policy grants for replication. Each member
@@ -246,20 +244,13 @@ policy, following the resource's AWS deletion contract. The policy resource expo
 
 ### Step Functions execution and SDK integrations
 
-`GetExecutionHistory` returns event timestamps in epoch seconds, including
-fractional seconds. When JSONata `$match` finds no match, it yields an empty
-sequence. `$exists` returns `false` and `$count` returns `0` for that result.
-
-`aws-sdk:cloudwatch:putMetricData` and `aws-sdk:cloudwatchlogs:putLogEvents`
-use native Monitoring and Logs with the execution role's permissions. Logs groups
-and streams must already exist. Other actions in these two SDK integrations
-remain unsupported.
+The CloudWatch and CloudWatch Logs SDK integrations are limited to
+`PutMetricData` and `PutLogEvents`. Create the log group and stream before
+executing the workflow.
 
 ### ECR authorization and upload limits
 
-`BatchDeleteImage` removes requested tags or digests and persists the change.
-Deleting the last tag removes the manifest; shared tags and layers remain usable.
-Uploaded blob storage is retained until repository cleanup.
+Uploaded blobs remain until repository cleanup.
 
 ECR registry tokens retain their issuing identity. Registry operations recheck
 repository permissions, identity denies, boundaries and session limits. Repository
@@ -361,12 +352,9 @@ partition retry duration at creation. Partitions that exhaust it use the error p
 Extended S3 accepts a destination KMS key and CloudWatch delivery logging at
 creation. Timestamp expressions in `Prefix` work with or without partitioning.
 
-CloudFormation and `UpdateDestination` support in-place changes to Iceberg
-`BufferingHints` and Extended S3 `Prefix`. Use an explicit, nonempty Extended
-S3 prefix of up to 512 bytes. Other Extended S3 update fields return
-`UnsupportedOperation` in the native API. Updates preserve the stream ARN,
-omitted settings and buffered records. An Extended S3 batch already claimed
-for delivery keeps its original S3 key on retry, including after a restart.
+In-place changes are limited to Iceberg buffering and Extended S3 prefix and
+encryption settings. Use a nonempty Extended S3 prefix of up to 512 bytes.
+Batches already claimed for delivery keep their original S3 key on retry.
 
 ### Firehose Iceberg schemas
 
@@ -628,74 +616,25 @@ upload. Cookie-mode auth and explicit trusted origins are unsupported.
 
 ## Compute and networking limits
 
-RAM subnet sharing uses the VPC owner's topology and a common IP allocation map,
-while security groups, ENIs and instances remain owned by the participant. Native
-organization/account grants support discovery and new allocation. Unsharing blocks
-new allocations; existing dependencies can survive restart and be deleted. Restored
-ALB target registrations resume health checks and still enforce current endpoints
-and network permissions. OU/external subnet sharing, security-group sharing,
-peering and Transit Gateway remain outside this slice. Existing persisted IP
-collisions are not reassigned automatically.
-
-Native IPv4 VPC topology, subnet and security group tags, route tables, NAT gateways
-and endpoint configuration survive restarts. The default security group's self rule
-can be revoked. Security group permission batches are validated before one atomic
-write. Gateway endpoints support S3 and DynamoDB; Interface endpoints support SSM,
-Secrets Manager, Logs, STS, SQS, KMS and execute-api. Interface endpoints have one
-persisted ENI per subnet, with one subnet per Availability Zone. The execute-api
-data plane checks the exact ENI, route and both security groups. Other AWS service
-callbacks retain their existing endpoint access model. NACLs, VPC peering and IPv6
-are not implemented. Validate the actual guest traffic required by your application.
-
-`MapPublicIpOnLaunch` is persisted subnet configuration. Native EC2 guests use
-private networking.
-
-The ECS-optimized AMI reports `/dev/xvda` and a 30-GiB gp3 root mapping.
-`RunInstances` can override its size and set gp2 or gp3. `DescribeVolumes`
-reports the stored configuration. EC2 guests use OCI root filesystems.
-EBS-backed storage, disk quotas, and performance settings are outside native coverage.
-
-The native EC2 demo image can use an IAM instance profile at launch.
-The guest retrieves temporary role credentials through IMDSv2. Launch a
-new instance to select a different profile or role.
-
-ECS runs Fargate tasks with one container, one TCP application port and one private
-IPv4 `awsvpc` subnet. `RunTask` accepts one task per request. Services scale from
-0 to 2 tasks and integrate with an internal HTTP ALB and IP target group.
-Associate `FARGATE` with a cluster to use a capacity provider strategy for tasks
-and services. ECS can switch Fargate service modes. CloudFormation manages
-associations and updates strategies in place.
-
-The EC2 demo image can register with an ECS cluster using its current boot's
-IMDSv2 identity document, local signature and instance-profile credentials.
-Registration survives restarts. ECS reports the agent as disconnected until the
-instance registers again. Deregister the instance before deleting its cluster.
-
-`RunTask` with the `EC2` launch type runs one standalone Linux container on
-registered capacity. Use `awsvpc` with one private subnet and explicit security
-groups in the instance's VPC. The subnet must be in the instance's Availability
-Zone. ECS tracks remaining CPU and memory and reports the container exit code.
-
-Standalone EC2 tasks can use `bridge` with one optional fixed or dynamic
-TCP host port. Use the EC2 instance's private IP and the `hostPort` from
-`networkBindings`. The instance's security groups control access.
-
-ECS replica services on EC2 use `awsvpc` and maintain up to two tasks on
-registered capacity. CloudFormation can deploy and scale them with an internal
-HTTP ALB and IP target group. After a restart, register the new EC2 boot to
-resume placement. EC2 service networking in `bridge`, official ECS agent
-connectivity and Fargate Spot are pending.
-ALB HTTPS listeners and host/path rules are outside native coverage.
+- **VPC.** IPv4 only. Peering, Transit Gateway and security-group sharing are
+  outside native coverage. RAM subnet sharing supports account and organization
+  grants. Participants own their instances, ENIs and security groups.
+- **EC2.** Guests use OCI root filesystems. EBS-backed storage, disk quotas
+  and volume performance settings are outside native coverage.
+- **ECS.** One Linux container and up to one TCP port per task. Services require
+  a port. Fargate services are limited to two replicas. Use IP targets for
+  `awsvpc` and instance targets for EC2 `bridge`. ECS and EC2 discovery through
+  regional hostnames requires reachable interface endpoints with private DNS.
+  The official ECS agent and Fargate Spot are outside native coverage.
+- **ALB.** HTTP listeners, target groups and health checks only.
+- **CloudFront.** Custom cache policies and edge response compression are
+  outside native coverage.
 
 ## Persistence and limits
 
-Keep the state directory and KMS master key across restarts. The [restart reference](FAQ.md#will-my-resources-survive-a-restart)
-lists persisted resources, process-local services and workload recovery behavior.
-EventBridge endpoint routing follows native ARC health controls; other regional
-failover remains manual. Local load results reflect your workstation rather than
-AWS scale, quotas or performance. See [throttling and backpressure](THROTTLING.md)
-for supported simulations and gaps. Use test data; LocallyCloud provides no AWS security,
-availability or durability guarantees.
+See [state and restart behavior](FAQ.md#will-my-resources-survive-a-restart)
+and [local throttling tests](THROTTLING.md). Load results reflect your workstation.
+Use synthetic data for local tests.
 
 ## SES email
 

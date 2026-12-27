@@ -2,12 +2,10 @@
 
 [Quick start](../README.md#quick-start) · [Platforms](PLATFORMS.md) · [Configuration](#configuration)
 
-Install the server, configure your local AWS clients, and add the runtimes your
-workflows use.
-
 ## Installation
 
-System packages use the distribution's package manager. Installing or removing them requires administrator privileges because they place files under `/usr`. **Running LocallyCloud and using its API do not require `sudo`.** Run the emulator as your regular user.
+Install system packages with your package manager. Run LocallyCloud as your
+regular user.
 
 ### From source
 
@@ -75,12 +73,6 @@ If FUSE is unavailable, prefix the command with `APPIMAGE_EXTRACT_AND_RUN=1`.
 State and caches use the same XDG directories as system packages. Compute still
 needs the [optional host tools and runtime packs](#optional-runtime-dependencies).
 
-### Start and stop the server
-
-Run `locallycloud up` in the foreground. Running `locallycloud` without arguments
-also starts the server. Press **Ctrl+C** in that terminal or run `locallycloud down`
-from another terminal with the same state database configuration.
-
 ### User-only installation without sudo
 
 For an LLM agent or a user without administrator access, install the executable under your home directory. From a source checkout with the build dependencies already available:
@@ -117,7 +109,6 @@ The server can start without a compute runtime. Install these dependencies only 
 | Run Amplify Gen 3 SSR or backend environments | The OCI prerequisites and the matching pack for [SSR](SERVICES.md#amplify-gen-3-ssr) or [backend environments](SERVICES.md#gen-3-backend-runtime-pack). |
 | Route Firehose Iceberg records or partition Extended S3 records with `MetadataExtraction` | `jq` at `firehose.metadata_jq_path` (default `/usr/bin/jq`). |
 | Run broader Athena SQL on Glue text or Parquet tables and Iceberg snapshots | [DuckDB CLI and matching official extensions](#duckdb). |
-| Run EC2 instances | The OCI prerequisites above and `LOCALLYCLOUD_EC2_IMAGE_ROOTFS` pointing to the image's root filesystem. |
 | Run RDS PostgreSQL or Aurora PostgreSQL, including RDS Data API access | The OCI prerequisites above and an explicitly installed PostgreSQL pack: `locallycloud runtime install postgres18`. PostgreSQL 16, 17 and 18 are supported; the default is 18. No host PostgreSQL installation is required. |
 | Open the dashboard from the applications menu | `xdg-utils`. Opening the URL directly in a browser does not require it. |
 
@@ -452,7 +443,7 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_RDS_STARTUP_TIMEOUT_SECS` | OCI readiness and promotion wait; 1–3600 seconds | `30` |
 | `LOCALLYCLOUD_RDS_SHUTDOWN_TIMEOUT_SECS` | OCI shutdown deadline; unconfirmed shutdown retains data; 1–3600 seconds | `30` |
 | `LOCALLYCLOUD_RDS_POLL_INTERVAL_MS` | OCI task/readiness polling; 1–10000 ms | `25` |
-| `LOCALLYCLOUD_EC2_IMAGE_ROOTFS` | Root filesystem directory for the `ami-locallycloud-http` image; required to run EC2 instances | None |
+| `LOCALLYCLOUD_EC2_IMAGE_ROOTFS` | Optional root filesystem override for `ami-locallycloud-http` | Built-in image |
 | `LOCALLYCLOUD_DUCKDB_BIN` | DuckDB executable; see [preparation](#duckdb) | Disabled |
 | `LOCALLYCLOUD_DUCKDB_EXTENSIONS_DIR` | Directory directly containing matching `avro.duckdb_extension` and `iceberg.duckdb_extension` files | `${XDG_CACHE_HOME:-$HOME/.cache}/locallycloud/analytics/duckdb/extensions` |
 | `LOCALLYCLOUD_DUCKDB_WORK_DIR` | Private temporary query snapshots and results; use disk-backed storage | `${XDG_CACHE_HOME:-$HOME/.cache}/locallycloud/analytics/duckdb/queries` |
