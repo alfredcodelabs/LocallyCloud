@@ -17,6 +17,15 @@ pub struct LocalImage {
     pub architecture: Architecture,
     pub port: u16,
     pub executable: &'static str,
+    root_device: Option<RootDevice>,
+}
+
+struct RootDevice {
+    name: &'static str,
+    kind: &'static str,
+    volume_type: &'static str,
+    size_gib: u16,
+    delete_on_termination: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,6 +41,7 @@ pub const LOCAL_IMAGE_HTTP: LocalImage = LocalImage {
     architecture: Architecture::NATIVE,
     port: 8080,
     executable: "/bin/httpd",
+    root_device: None,
 };
 
 pub const LOCAL_IMAGE_HTTP_ID: &str = LOCAL_IMAGE_HTTP.id;
@@ -44,6 +54,15 @@ const ECS_IMAGE: LocalImage = LocalImage {
         Architecture::Arm64 => "ami-10ca1ec500000a064",
     },
     port: ECS_AGENT_INTROSPECTION_PORT,
+    // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-optimized_AMI.html
+    // https://github.com/aws/amazon-ecs-ami/blob/main/al2023.pkr.hcl
+    root_device: Some(RootDevice {
+        name: "/dev/xvda",
+        kind: "ebs",
+        volume_type: "gp3",
+        size_gib: 30,
+        delete_on_termination: true,
+    }),
     ..LOCAL_IMAGE_HTTP
 };
 
@@ -86,18 +105,51 @@ const IMAGE_FILTERS: &[&str] = &[
     "image-type",
     "is-public",
     "owner-id",
-];
-const ABSENT_IMAGE_FILTERS: &[&str] = &[
     "block-device-mapping.delete-on-termination",
     "block-device-mapping.device-name",
-    "block-device-mapping.encrypted",
-    "block-device-mapping.snapshot-id",
     "block-device-mapping.volume-size",
     "block-device-mapping.volume-type",
-    "public-ssm-parameter-name",
     "root-device-name",
     "root-device-type",
 ];
+const ABSENT_IMAGE_FILTERS: &[&str] = &[
+    "block-device-mapping.encrypted",
+    "block-device-mapping.snapshot-id",
+    "public-ssm-parameter-name",
+];
+
+impl LocalImage {
+    fn filter_value<'a>(&'a self, name: &str, owner: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+        let value = match name {
+            "image-id" => self.id,
+            "name" => self.name,
+            "architecture" => self.architecture.as_str(),
+            "state" => STATE,
+            "image-type" => IMAGE_TYPE,
+            "is-public" => PUBLIC,
+            "owner-id" => owner,
+            "root-device-name" | "block-device-mapping.device-name" => {
+                self.root_device.as_ref()?.name
+            }
+            "root-device-type" => self.root_device.as_ref()?.kind,
+            "block-device-mapping.volume-type" => self.root_device.as_ref()?.volume_type,
+            "block-device-mapping.delete-on-termination" => {
+                return Some(
+                    self.root_device
+                        .as_ref()?
+                        .delete_on_termination
+                        .to_string()
+                        .into(),
+                );
+            }
+            "block-device-mapping.volume-size" => {
+                return Some(self.root_device.as_ref()?.size_gib.to_string().into());
+            }
+            _ => return None,
+        };
+        Some(value.into())
+    }
+}
 
 impl Ec2Handler {
     pub(super) async fn resolve_instance_image_alias(
@@ -273,22 +325,12 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
             (ids.is_empty() || ids.iter().any(|id| id == image.id))
                 && page.after.is_none_or(|after| image.id > after)
                 && filters.iter().all(|(name, patterns)| {
-                    IMAGE_FILTERS
-                        .iter()
-                        .zip([
-                            image.id,
-                            image.name,
-                            image.architecture.as_str(),
-                            STATE,
-                            IMAGE_TYPE,
-                            PUBLIC,
-                            request.account_id.as_str(),
-                        ])
-                        .any(|(key, value)| {
-                            *key == name
-                                && patterns
-                                    .iter()
-                                    .any(|pattern| filter_matches(pattern, value))
+                    image
+                        .filter_value(name, &request.account_id)
+                        .is_some_and(|value| {
+                            patterns
+                                .iter()
+                                .any(|pattern| filter_matches(pattern, &value))
                         })
                 })
         })
@@ -298,11 +340,27 @@ pub(super) fn describe(request: &ServiceRequest, input: &Input) -> Result<String
             items,
             "<item><imageId>{}</imageId><name>{}</name><imageState>{STATE}</imageState>\
              <imageOwnerId>{owner}</imageOwnerId><isPublic>{PUBLIC}</isPublic>\
-             <architecture>{}</architecture><imageType>{IMAGE_TYPE}</imageType></item>",
+             <architecture>{}</architecture><imageType>{IMAGE_TYPE}</imageType>",
             image.id,
             image.name,
             image.architecture.as_str(),
         );
+        if let Some(device) = &image.root_device {
+            let _ = write!(
+                items,
+                "<rootDeviceType>{}</rootDeviceType><rootDeviceName>{}</rootDeviceName>\
+                 <blockDeviceMapping><item><deviceName>{}</deviceName><ebs>\
+                 <volumeSize>{}</volumeSize><volumeType>{}</volumeType>\
+                 <deleteOnTermination>{}</deleteOnTermination></ebs></item></blockDeviceMapping>",
+                device.kind,
+                device.name,
+                device.name,
+                device.size_gib,
+                device.volume_type,
+                device.delete_on_termination,
+            );
+        }
+        items.push_str("</item>");
         next = image.id;
     }
     if items.is_empty() {
@@ -386,6 +444,20 @@ mod tests {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(ECS_IMAGE.id), "{body}");
         assert!(!body.contains(LOCAL_IMAGE_HTTP_ID), "{body}");
+        for metadata in [
+            "<rootDeviceName>/dev/xvda</rootDeviceName>",
+            "<rootDeviceType>ebs</rootDeviceType>",
+            "<blockDeviceMapping><item><deviceName>/dev/xvda</deviceName>",
+            "<volumeSize>30</volumeSize><volumeType>gp3</volumeType>",
+        ] {
+            assert!(body.contains(metadata), "{body}");
+        }
+        let (status, matches) = call(&handler, ACCOUNT, REGION,
+            "Action=DescribeImages&Filter.1.Name=root-device-type&Filter.1.Value.1=ebs&Filter.2.Name=block-device-mapping.volume-size&Filter.2.Value.1=30",
+        ).await;
+        assert_eq!(status, 200);
+        assert!(matches.contains(ECS_IMAGE.id));
+        assert!(!matches.contains(LOCAL_IMAGE_HTTP_ID));
     }
 
     // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html

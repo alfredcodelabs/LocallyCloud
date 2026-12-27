@@ -235,6 +235,82 @@ mod tests {
         handler
     }
 
+    #[test]
+    fn native_service_egress_requires_a_live_public_bridge_route_and_https_egress() {
+        let handler = fixture();
+        let task = "bridge-with-logs";
+        let lease = handler
+            .reserve_bridge_task_network(ACCOUNT, REGION, INSTANCE, task, None)
+            .unwrap();
+        let allowed =
+            || handler.ecs_bridge_public_service_access(ACCOUNT, REGION, ENI, task, "logs");
+        let key = (ACCOUNT.into(), REGION.into());
+        let gateway = "igw-bridge";
+        {
+            let mut state = handler.scopes.lock().unwrap();
+            let scope = state.get_mut(&key).unwrap();
+            scope.network_interfaces.get_mut(ENI).unwrap().auto_ipv4 = Some(
+                public_ipv4::AutoIpv4::Assigned(Ipv4Addr::new(192, 0, 2, 20)),
+            );
+        }
+        assert!(!allowed(), "a public IPv4 alone does not provide a route");
+        {
+            let mut state = handler.scopes.lock().unwrap();
+            let scope = state.get_mut(&key).unwrap();
+            scope.internet_gateways.insert(
+                gateway.into(),
+                InternetGateway {
+                    id: gateway.into(),
+                    vpc_id: Some(VPC.into()),
+                },
+            );
+            scope.route_tables.insert(
+                "rtb-main".into(),
+                RouteTable {
+                    id: "rtb-main".into(),
+                    vpc_id: VPC.into(),
+                    owner: ACCOUNT.into(),
+                    main: true,
+                    routes: BTreeMap::from([(
+                        "0.0.0.0/0".parse().unwrap(),
+                        RouteTarget::InternetGateway(gateway.into()),
+                    )]),
+                    endpoint_routes: BTreeMap::new(),
+                    associations: BTreeMap::new(),
+                },
+            );
+            scope.security_groups.insert(
+                GROUP.into(),
+                SecurityGroup {
+                    id: GROUP.into(),
+                    vpc_id: VPC.into(),
+                    name: GROUP.into(),
+                    description: String::new(),
+                    owner: ACCOUNT.into(),
+                    is_default: false,
+                    tags: BTreeMap::new(),
+                    ingress: Vec::new(),
+                    egress: Vec::new(),
+                    guard: Arc::new(()),
+                },
+            );
+        }
+        assert!(!allowed(), "routing must also respect the security group");
+        handler
+            .scopes
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .security_groups
+            .get_mut(GROUP)
+            .unwrap()
+            .egress = default_egress();
+        assert!(allowed());
+        drop(lease);
+        assert!(!allowed(), "a released task may not reuse the host route");
+    }
+
     #[tokio::test]
     async fn bridge_embeds_host_identity_and_releases_only_its_reserved_port() {
         use BridgeNetworkError::{InstanceUnavailable, PortUnavailable};

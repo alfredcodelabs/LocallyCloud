@@ -24,6 +24,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+mod cache_policy;
 mod origin_access_control;
 mod persistence;
 mod tags;
@@ -48,8 +49,6 @@ const MAX_STORED_CONFIG_NODES: usize = MAX_XML_NODES + 2;
 const MAX_CACHE_TTL_SECONDS: u64 = 60;
 const VIEWER_DOMAIN_SUFFIX: &str = ".cloudfront.localhost";
 const DEFAULT_ERROR_CACHE_TTL_SECONDS: u64 = 10;
-const CACHING_DISABLED_ID: &str = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad";
-const CACHING_UNCOMPRESSED_ID: &str = "b2884449-e4de-46a7-ac36-70bc7f1ddd6d";
 const VIEWER_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
     "content-encoding",
@@ -68,14 +67,12 @@ enum ViewerProtocol {
 #[derive(Clone, Copy)]
 enum CachePolicy {
     Legacy(Duration),
-    Disabled,
-    Uncompressed,
+    Managed(&'static cache_policy::ManagedCachePolicy),
 }
 
 impl CachePolicy {
     fn success_ttl(self, headers: &HeaderMap) -> Duration {
         match self {
-            Self::Disabled => Duration::ZERO,
             Self::Legacy(ttl) => {
                 if prohibits_caching(headers) {
                     Duration::ZERO
@@ -83,9 +80,11 @@ impl CachePolicy {
                     ttl
                 }
             }
-            Self::Uncompressed => {
-                let seconds = origin_cache_age(headers).unwrap_or(MAX_CACHE_TTL_SECONDS);
-                Duration::from_secs(seconds.clamp(1, MAX_CACHE_TTL_SECONDS))
+            Self::Managed(policy) => {
+                let seconds = origin_cache_age(headers).unwrap_or(policy.default_ttl);
+                Duration::from_secs(
+                    seconds.clamp(policy.min_ttl, policy.max_ttl.min(MAX_CACHE_TTL_SECONDS)),
+                )
             }
         }
     }
@@ -97,9 +96,10 @@ impl CachePolicy {
         custom: Option<&CustomError>,
     ) -> Duration {
         let minimum = match (self, custom) {
-            (Self::Disabled, _) | (Self::Legacy(_), None) => return Duration::ZERO,
+            (Self::Managed(policy), _) if policy.max_ttl == 0 => return Duration::ZERO,
+            (Self::Legacy(_), None) => return Duration::ZERO,
             (_, Some(custom)) => custom.ttl.as_secs(),
-            (Self::Uncompressed, None) => DEFAULT_ERROR_CACHE_TTL_SECONDS,
+            (Self::Managed(_), None) => DEFAULT_ERROR_CACHE_TTL_SECONDS,
         };
         let age = origin_cache_age(headers);
         let cacheable = match status.as_u16() {
@@ -112,9 +112,8 @@ impl CachePolicy {
             return Duration::ZERO;
         }
         let minimum = match self {
-            // An S3 origin under a managed caching policy has a one-second floor.
-            Self::Uncompressed => minimum.max(1),
-            Self::Legacy(_) | Self::Disabled => minimum,
+            Self::Managed(policy) => minimum.max(policy.min_ttl),
+            Self::Legacy(_) => minimum,
         };
         Duration::from_secs(age.unwrap_or(0).max(minimum).min(MAX_CACHE_TTL_SECONDS))
     }
@@ -242,6 +241,9 @@ impl CloudFrontHandler {
         if let Some(response) = self.origin_access_control(request, path) {
             return response;
         }
+        if let Some(response) = self.cache_policy(request, path) {
+            return response;
+        }
         if path == format!("{API}/tagging") && request.method == Method::GET {
             return self.list_tags(request);
         }
@@ -358,7 +360,7 @@ impl CloudFrontHandler {
             Some("WithTags" | "WithTags=") => {
                 let (config, tags) = match tags::parse_distribution(&request.body) {
                     Ok(parsed) => parsed,
-                    Err(code) => return error(code, 400),
+                    Err(code) => return config_error(code),
                 };
                 let mut context = verified_request_context(request);
                 tags::insert_context(&mut context, "aws:requesttag", &tags);
@@ -388,7 +390,7 @@ impl CloudFrontHandler {
                 }
                 match parse_config(&request.body) {
                     Ok(config) => (config, Tags::new()),
-                    Err(code) => return error(code, 400),
+                    Err(code) => return config_error(code),
                 }
             }
             Some(_) => return error("InvalidArgument", 400),
@@ -489,7 +491,7 @@ impl CloudFrontHandler {
         }
         let config = match parse_config(&request.body) {
             Ok(config) => config,
-            Err(code) => return error(code, 400),
+            Err(code) => return config_error(code),
         };
         let Some(match_etag) = request
             .headers
@@ -1044,6 +1046,13 @@ fn xml_response(
         .body(Body::from(xml.to_owned()))
         .expect("valid XML response")
 }
+fn config_error(code: &str) -> Response {
+    match code {
+        cache_policy::NOT_FOUND => error(code, 404),
+        _ => error(code, 400),
+    }
+}
+
 fn error(code: &str, status: u16) -> Response {
     let xml = format!("<ErrorResponse xmlns=\"{NS}\"><Error><Type>Sender</Type><Code>{code}</Code><Message>{code}</Message></Error><RequestId>locallycloud</RequestId></ErrorResponse>");
     xml_response(status, &xml, None, None, None)
@@ -1597,9 +1606,7 @@ fn parse_distribution_config(mut root: Node) -> Result<Config, &'static str> {
         {
             return Err("InvalidArgument")
         }
-        Some(CACHING_DISABLED_ID) => CachePolicy::Disabled,
-        Some(CACHING_UNCOMPRESSED_ID) => CachePolicy::Uncompressed,
-        Some(_) => return Err("InvalidArgument"),
+        Some(id) => CachePolicy::Managed(cache_policy::managed(id).ok_or(cache_policy::NOT_FOUND)?),
     };
     let default_root_object = root
         .child("DefaultRootObject")
@@ -1848,10 +1855,10 @@ mod tests {
             account.into(),
         )));
         let cloudfront = CloudFrontHandler::new(&registry);
-        let config = format!("<DistributionConfig><CallerReference>viewer-policy</CallerReference><Comment/><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>s3</Id><DomainName>bucket.s3.us-east-1.amazonaws.com</DomainName><S3OriginConfig/></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>s3</TargetOriginId><ViewerProtocolPolicy>redirect-to-https</ViewerProtocolPolicy><CachePolicyId>{CACHING_DISABLED_ID}</CachePolicyId></DefaultCacheBehavior><CustomErrorResponses><Quantity>1</Quantity><Items><CustomErrorResponse><ErrorCode>404</ErrorCode><ErrorCachingMinTTL>0</ErrorCachingMinTTL><ResponseCode>200</ResponseCode><ResponsePagePath>/error.html</ResponsePagePath></CustomErrorResponse></Items></CustomErrorResponses></DistributionConfig>");
-        let compressed =
-            config.replace(CACHING_DISABLED_ID, "658327ea-f89d-4fab-a63d-7e88639e58f6");
-        assert!(parse_config(compressed.as_bytes()).is_err());
+        let disabled_id = cache_policy::CACHING_DISABLED_ID;
+        let config = format!("<DistributionConfig><CallerReference>viewer-policy</CallerReference><Comment/><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>s3</Id><DomainName>bucket.s3.us-east-1.amazonaws.com</DomainName><S3OriginConfig/></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>s3</TargetOriginId><ViewerProtocolPolicy>redirect-to-https</ViewerProtocolPolicy><CachePolicyId>{disabled_id}</CachePolicyId></DefaultCacheBehavior><CustomErrorResponses><Quantity>1</Quantity><Items><CustomErrorResponse><ErrorCode>404</ErrorCode><ErrorCachingMinTTL>0</ErrorCachingMinTTL><ResponseCode>200</ResponseCode><ResponsePagePath>/error.html</ResponsePagePath></CustomErrorResponse></Items></CustomErrorResponses></DistributionConfig>");
+        let optimized = config.replace(disabled_id, cache_policy::CACHING_OPTIMIZED_ID);
+        assert!(parse_config(optimized.as_bytes()).is_ok());
         assert_eq!(
             cloudfront
                 .process(&request(
@@ -1928,33 +1935,32 @@ mod tests {
 
     #[test]
     fn managed_uncompressed_ttl_respects_shared_age_and_local_cap() {
+        let policy = CachePolicy::Managed(
+            cache_policy::managed(cache_policy::CACHING_UNCOMPRESSED_ID).unwrap(),
+        );
         let mut headers = HeaderMap::new();
         headers.insert(
             "cache-control",
             HeaderValue::from_static("max-age=50, s-maxage=9"),
         );
-        assert_eq!(
-            CachePolicy::Uncompressed.success_ttl(&headers),
-            Duration::from_secs(9)
-        );
+        assert_eq!(policy.success_ttl(&headers), Duration::from_secs(9));
         headers.insert(
             "cache-control",
             HeaderValue::from_static("private, max-age=0"),
         );
-        assert_eq!(
-            CachePolicy::Uncompressed.success_ttl(&headers),
-            Duration::from_secs(1)
-        );
+        assert_eq!(policy.success_ttl(&headers), Duration::from_secs(1));
         headers.insert("cache-control", HeaderValue::from_static("max-age=600"));
         assert_eq!(
-            CachePolicy::Uncompressed.success_ttl(&headers),
+            policy.success_ttl(&headers),
             Duration::from_secs(MAX_CACHE_TTL_SECONDS)
         );
     }
 
     #[test]
     fn error_ttl_uses_origin_age_only_for_eligible_statuses_and_policies() {
-        let policy = CachePolicy::Uncompressed;
+        let policy = CachePolicy::Managed(
+            cache_policy::managed(cache_policy::CACHING_UNCOMPRESSED_ID).unwrap(),
+        );
         let custom = CustomError {
             page: None,
             ttl: Duration::from_secs(20),
@@ -1986,7 +1992,8 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(
-            CachePolicy::Disabled.error_ttl(not_found, &headers, Some(&custom)),
+            CachePolicy::Managed(cache_policy::managed(cache_policy::CACHING_DISABLED_ID).unwrap())
+                .error_ttl(not_found, &headers, Some(&custom)),
             Duration::ZERO
         );
         assert_eq!(
@@ -2001,6 +2008,54 @@ mod tests {
             policy.error_ttl(not_found, &headers, Some(&custom)),
             Duration::ZERO
         );
+    }
+
+    #[tokio::test]
+    async fn managed_cache_policy_is_readable_and_unknown_ids_use_the_cache_policy_error() {
+        let registry = ServiceRegistry::with_known_services();
+        let cloudfront = CloudFrontHandler::new(&registry);
+        let id = cache_policy::CACHING_OPTIMIZED_ID;
+        let list = cloudfront
+            .process(&request(
+                Method::GET,
+                &format!("{API}/cache-policy?Type=managed"),
+                Bytes::new(),
+                None,
+            ))
+            .await;
+        assert_eq!(list.status(), 200);
+        let list = to_bytes(list.into_body(), MAX_BODY).await.unwrap();
+        let list = std::str::from_utf8(&list).unwrap();
+        assert!(list.contains(&format!("<Id>{id}</Id>")));
+        assert!(list.contains("<Name>Managed-CachingOptimized</Name>"));
+
+        let config = cloudfront
+            .process(&request(
+                Method::GET,
+                &format!("{API}/cache-policy/{id}/config"),
+                Bytes::new(),
+                None,
+            ))
+            .await;
+        assert_eq!(config.status(), 200);
+        let config = to_bytes(config.into_body(), MAX_BODY).await.unwrap();
+        let config = std::str::from_utf8(&config).unwrap();
+        assert!(config.contains("<DefaultTTL>86400</DefaultTTL>"));
+        assert!(config.contains("<EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli>"));
+
+        let missing = cloudfront
+            .process(&request(
+                Method::GET,
+                &format!("{API}/cache-policy/missing"),
+                Bytes::new(),
+                None,
+            ))
+            .await;
+        assert_eq!(missing.status(), 404);
+        let body = to_bytes(missing.into_body(), MAX_BODY).await.unwrap();
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .contains("<Code>NoSuchCachePolicy</Code>"));
     }
 
     #[tokio::test]
@@ -2025,7 +2080,9 @@ mod tests {
                     enabled: true,
                     default_root_object: None,
                     viewer_protocol: ViewerProtocol::AllowAll,
-                    cache_policy: CachePolicy::Disabled,
+                    cache_policy: CachePolicy::Managed(
+                        cache_policy::managed(cache_policy::CACHING_DISABLED_ID).unwrap(),
+                    ),
                     custom_errors: Arc::new(BTreeMap::new()),
                 },
                 tags: Tags::new(),

@@ -267,6 +267,7 @@ pub enum TaskStartError {
     InstanceUnavailable,
     HostPortUnavailable(Option<u16>),
     Network,
+    GuestPreparation(&'static str),
     RuntimeUnavailable,
     RuntimeStart,
     BridgeUnsupported,
@@ -295,6 +296,7 @@ impl std::fmt::Display for TaskStartError {
                 )
             }
             Self::Network => "The task network could not be prepared",
+            Self::GuestPreparation(detail) => detail,
             Self::RuntimeUnavailable => "The required rootless OCI runtime is unavailable",
             Self::RuntimeStart => "The rootless OCI runtime could not start the task",
             Self::BridgeUnsupported => "The task requires bridge networking support",

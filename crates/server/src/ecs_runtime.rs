@@ -795,7 +795,14 @@ impl EcsOciRuntime {
             .await
         {
             Ok(tls) => tls.clone(),
-            Err(_) => return Err(startup.fail(TaskStartError::Network).await),
+            Err(_) => {
+                tracing::warn!(service = "ecs", %task_id, cause_code = "guest_tls_unavailable", "ECS guest preparation failed");
+                return Err(startup
+                    .fail(TaskStartError::GuestPreparation(
+                        "The task SDK TLS listener could not be prepared",
+                    ))
+                    .await);
+            }
         };
         let prepared = match PreparedGuest::prepare_with_endpoint(
             self.registry.clone(),
@@ -808,7 +815,11 @@ impl EcsOciRuntime {
         .await
         {
             Ok(prepared) => prepared,
-            Err(_) => return Err(startup.fail(TaskStartError::Network).await),
+            Err(error) => {
+                let (cause_code, detail) = error.diagnostic();
+                tracing::warn!(service = "ecs", %task_id, cause_code, "ECS guest preparation failed");
+                return Err(startup.fail(TaskStartError::GuestPreparation(detail)).await);
+            }
         };
         prepared.inject_env(&mut env);
         let setup = Arc::new(GuestSetup {

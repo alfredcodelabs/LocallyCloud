@@ -1136,6 +1136,76 @@ impl Ec2Handler {
             })
     }
 
+    /// Permit native regional service calls from a live bridge task via its public host.
+    /// This models the route for the SDK/logs gateway; it does not open a host Internet socket.
+    pub fn ecs_bridge_public_service_access(
+        &self,
+        account: &str,
+        region: &str,
+        eni_id: &str,
+        task_id: &str,
+        service: &str,
+    ) -> bool {
+        let Ok(state) = self.scopes.lock() else {
+            return false;
+        };
+        let Some(scope) = state.get(&(account.into(), region.into())) else {
+            return false;
+        };
+        if !scope
+            .active_bridge(task_id)
+            .is_some_and(|bridge| bridge.eni_id == eni_id)
+        {
+            return false;
+        }
+        let Some(eni) = scope
+            .network_interfaces
+            .get(eni_id)
+            .filter(|eni| eni.owner == account)
+        else {
+            return false;
+        };
+        let has_public_ip = eni
+            .auto_ipv4
+            .and_then(public_ipv4::AutoIpv4::address)
+            .is_some()
+            || scope.elastic_ips.values().any(|eip| {
+                eip.association
+                    .as_ref()
+                    .is_some_and(|binding| binding.eni_id == eni_id)
+            });
+        if !has_public_ip
+            || scope.vpc_endpoints.values().any(|endpoint| {
+                endpoint.vpc_id == eni.vpc_id && endpoint.service == service && endpoint.private_dns
+            })
+        {
+            return false;
+        }
+        let default = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("valid IPv4 default route");
+        let Some(RouteTarget::InternetGateway(gateway)) = scope
+            .route_table_for_subnet(&eni.vpc_id, &eni.subnet_id)
+            .and_then(|table| table.routes.get(&default))
+        else {
+            return false;
+        };
+        scope
+            .internet_gateways
+            .get(gateway)
+            .is_some_and(|gateway| gateway.vpc_id.as_deref() == Some(&eni.vpc_id))
+            && eni.group_ids.iter().any(|id| {
+                scope.security_groups.get(id).is_some_and(|group| {
+                    group.vpc_id == eni.vpc_id
+                        && group.egress.iter().any(|rule| {
+                            matches!(rule.peer, RulePeer::Cidr(cidr) if cidr == default)
+                                && (rule.protocol == "-1"
+                                    || (rule.protocol == "tcp"
+                                        && rule.from_port.is_some_and(|port| port <= 443)
+                                        && rule.to_port.is_some_and(|port| port >= 443)))
+                        })
+                })
+            })
+    }
+
     /// Check the exact private-DNS interface reached by a live ECS task connection.
     pub fn ecs_discovery_ingress(
         &self,

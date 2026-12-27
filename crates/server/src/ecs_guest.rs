@@ -197,6 +197,48 @@ pub struct GuestEndpoints {
     closed: Arc<AtomicBool>,
 }
 
+#[derive(Debug)]
+pub(super) enum GuestPreparationError {
+    Endpoint,
+    PortConflict,
+    Credentials,
+    LogNetwork,
+    LogConfiguration,
+    LogService,
+    LogStream,
+    LogTimeout,
+}
+
+impl GuestPreparationError {
+    pub(super) fn diagnostic(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Endpoint => ("invalid_sdk_endpoint", "The task SDK endpoint is invalid"),
+            Self::PortConflict => (
+                "guest_port_conflict",
+                "Application port conflicts with a reserved task networking port",
+            ),
+            Self::Credentials => (
+                "task_credentials_unavailable",
+                "Task role credentials could not be issued",
+            ),
+            Self::LogNetwork => (
+                "logs_route_unavailable",
+                "Task VPC endpoint or egress for CloudWatch Logs is unavailable",
+            ),
+            Self::LogConfiguration => (
+                "invalid_awslogs_configuration",
+                "The awslogs configuration or execution role is invalid",
+            ),
+            Self::LogService => ("logs_unavailable", "CloudWatch Logs is unavailable"),
+            Self::LogStream => (
+                "log_stream_unavailable",
+                "The execution role could not initialize the CloudWatch Logs stream",
+            ),
+            Self::LogTimeout => ("log_stream_timeout", "CloudWatch Logs setup timed out"),
+        }
+    }
+}
+
 fn task_endpoint_port(endpoint: &str) -> Result<u16, String> {
     let uri: http::Uri = endpoint.parse().map_err(|_| "Invalid task SDK endpoint")?;
     if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
@@ -227,11 +269,11 @@ impl PreparedGuest {
         ec2: Arc<Ec2Handler>,
         task: &TaskLaunch,
         network: &TaskNetworkLease,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, GuestPreparationError> {
         let tls = Arc::new(
             GuestCallbackTls::for_hostname("aws.localhost".into())
                 .await
-                .map_err(|error| error.to_string())?,
+                .map_err(|_| GuestPreparationError::Endpoint)?,
         );
         Self::prepare_with_endpoint(
             registry,
@@ -244,19 +286,20 @@ impl PreparedGuest {
         .await
     }
 
-    pub async fn prepare_with_endpoint(
+    pub(super) async fn prepare_with_endpoint(
         registry: Weak<ServiceRegistry>,
         ec2: Arc<Ec2Handler>,
         task: &TaskLaunch,
         network: &TaskNetworkLease,
         endpoint: String,
         tls: Arc<GuestCallbackTls>,
-    ) -> Result<Self, String> {
-        let aws_port = task_endpoint_port(&endpoint)?;
+    ) -> Result<Self, GuestPreparationError> {
+        let aws_port =
+            task_endpoint_port(&endpoint).map_err(|_| GuestPreparationError::Endpoint)?;
         if [CREDENTIALS_PORT, VPC_EGRESS_PORT].contains(&aws_port)
             || [CREDENTIALS_PORT, aws_port, VPC_EGRESS_PORT].contains(&task.port)
         {
-            return Err("Application port conflicts with a reserved task networking port".into());
+            return Err(GuestPreparationError::PortConflict);
         }
         let state = Arc::new(GuestState {
             registry,
@@ -275,44 +318,45 @@ impl PreparedGuest {
             credential_token: Uuid::new_v4().to_string(),
         });
         if state.task_role.is_some() {
-            state.current_credentials().await?;
+            state
+                .current_credentials()
+                .await
+                .map_err(|_| GuestPreparationError::Credentials)?;
         }
         let logs = match &task.log_configuration {
             Some(configuration) => {
                 if configuration.log_driver != "awslogs" {
-                    return Err("Only awslogs is supported".into());
+                    return Err(GuestPreparationError::LogConfiguration);
                 }
                 if !state.allows_service("logs") {
-                    return Err(
-                        "Task VPC endpoint or egress for CloudWatch Logs is unavailable".into(),
-                    );
+                    return Err(GuestPreparationError::LogNetwork);
                 }
                 let role = task
                     .execution_role_arn
                     .as_ref()
-                    .ok_or("awslogs requires an execution role")?;
+                    .ok_or(GuestPreparationError::LogConfiguration)?;
                 let group = configuration
                     .options
                     .get("awslogs-group")
-                    .ok_or("awslogs-group is required")?;
+                    .ok_or(GuestPreparationError::LogConfiguration)?;
                 let region = configuration
                     .options
                     .get("awslogs-region")
-                    .ok_or("awslogs-region is required")?;
+                    .ok_or(GuestPreparationError::LogConfiguration)?;
                 if region != &task.region {
-                    return Err("Isolated awslogs requires the task region; cross-region egress is unavailable".into());
+                    return Err(GuestPreparationError::LogConfiguration);
                 }
                 let prefix = configuration
                     .options
                     .get("awslogs-stream-prefix")
-                    .ok_or("awslogs-stream-prefix is required")?;
+                    .ok_or(GuestPreparationError::LogConfiguration)?;
                 let registry = state
                     .registry
                     .upgrade()
-                    .ok_or("Service registry is unavailable")?;
+                    .ok_or(GuestPreparationError::LogService)?;
                 let sink = registry
                     .log_sink(&ServiceName::new("logs"))
-                    .ok_or("CloudWatch Logs is unavailable")?;
+                    .ok_or(GuestPreparationError::LogService)?;
                 let scope = LogScope::new(&task.account, region);
                 let context = ProducerContext {
                     source_arn: None,
@@ -341,10 +385,10 @@ impl PreparedGuest {
                         context.clone(),
                     )
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|_| GuestPreparationError::LogStream)
                 })
                 .await
-                .map_err(|_| "CloudWatch Logs setup timed out")??;
+                .map_err(|_| GuestPreparationError::LogTimeout)??;
                 Some(PreparedLogs {
                     sink,
                     scope,
@@ -609,7 +653,16 @@ impl GuestState {
             self.private_ip,
             &self.security_groups,
             service,
-        )
+        ) || (matches!(service, "logs" | "ssm")
+            && self.discovery_lease.as_ref().is_some_and(|(eni, task)| {
+                self.ec2.ecs_bridge_public_service_access(
+                    &self.account,
+                    &self.region,
+                    eni,
+                    task,
+                    service,
+                )
+            }))
     }
     async fn current_credentials(&self) -> Result<ServiceRoleCredentials, String> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
@@ -898,14 +951,7 @@ impl GuestState {
                 protocol,
             );
         };
-        if discovery_only && !evaluator.strict_sigv4_required() {
-            return error(
-                "AccessDeniedException",
-                "ECS and EC2 task discovery requires strict IAM",
-                403,
-                protocol,
-            );
-        }
+        let permissive_discovery = discovery_only && !evaluator.strict_sigv4_required();
         let account = self.account.clone();
         let region = self.region.clone();
         let method = parts.method.clone();
@@ -964,18 +1010,33 @@ impl GuestState {
                 protocol,
             );
         };
-        let dispatched = timeout(
-            Duration::from_secs(15),
-            dispatcher.dispatch_verified_connection(
-                &parts.method,
-                &parts.uri,
-                &parts.headers,
-                bytes,
-                &Uuid::new_v4().to_string(),
-                connection.peer.ip(),
-                connection.secure_transport,
-            ),
-        )
+        let request_id = Uuid::new_v4().to_string();
+        let dispatched = timeout(Duration::from_secs(15), async {
+            if permissive_discovery {
+                return dispatcher
+                    .dispatch_scoped(
+                        &parts.method,
+                        &parts.uri,
+                        &parts.headers,
+                        bytes,
+                        &request_id,
+                        &self.account,
+                        &self.region,
+                    )
+                    .await;
+            }
+            dispatcher
+                .dispatch_verified_connection(
+                    &parts.method,
+                    &parts.uri,
+                    &parts.headers,
+                    bytes,
+                    &request_id,
+                    connection.peer.ip(),
+                    connection.secure_transport,
+                )
+                .await
+        })
         .await;
         let response = match dispatched {
             Ok(response) => response,
@@ -2039,7 +2100,7 @@ mod tests {
         locallycloud_iam_sts::register_with_store_and_mode(
             &registry,
             iam_store.clone(),
-            iam_sessions,
+            iam_sessions.clone(),
             locallycloud_iam_sts::enforcement::EnforcementMode::Strict,
         );
         assert!(registry
@@ -2226,6 +2287,39 @@ mod tests {
         assert_eq!(
             prepared.state.sdk_request(outside_discovery).await.status(),
             403
+        );
+        use locallycloud_iam_sts::enforcement::EnforcementMode;
+        locallycloud_iam_sts::register_with_store_and_mode(
+            &registry,
+            iam_store.clone(),
+            iam_sessions.clone(),
+            EnforcementMode::Permissive,
+        );
+        assert_eq!(
+            prepared.state.sdk_request(list_clusters()).await.status(),
+            200
+        );
+        assert_eq!(
+            prepared
+                .state
+                .sdk_request(describe_instances())
+                .await
+                .status(),
+            200
+        );
+        let mut tampered = list_clusters();
+        *tampered.body_mut() = Body::from(r#"{"maxResults":1}"#);
+        let denied = prepared.state.sdk_request(tampered).await;
+        assert_eq!(denied.status(), 403);
+        assert!(
+            String::from_utf8_lossy(&to_bytes(denied.into_body(), 4096).await.unwrap())
+                .contains("InvalidSignatureException")
+        );
+        locallycloud_iam_sts::register_with_store_and_mode(
+            &registry,
+            iam_store.clone(),
+            iam_sessions,
+            EnforcementMode::Strict,
         );
         let missing = prepared
             .state
