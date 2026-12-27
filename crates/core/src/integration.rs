@@ -24,7 +24,7 @@ use crate::proxy::{forward_to_legacy, LegacyHealth, ProxyConfig, ProxyError};
 use crate::registry::{AwsProtocol, ServiceName, ServiceRegistry};
 use crate::router::{
     cognito_public_region, extract_region_from_credential_scope, resolve_with_endpoint,
-    RouteDisposition, RouteInput,
+    ResolutionSource, RouteDisposition, RouteInput,
 };
 
 /// Standalone registrations have no fallback backend; this address refuses connections.
@@ -1011,8 +1011,14 @@ impl InternalDispatcher {
         let attest_ecr_token = ecr_token_request
             && (strict_sigv4
                 || claims_sigv4_identity(authorization.as_deref(), x_amz_credential.as_deref()));
+        // Native ECR owns authentication on registry routes, including the challenge
+        // before a client sends a token. ECR's AWS API still uses SigV4.
+        let native_registry_request = decision.service_name.as_str() == "ecr"
+            && decision.resolution_source == ResolutionSource::HostPath
+            && decision.disposition == RouteDisposition::HandledNatively;
         let public_request = (private_ingress.is_some()
             || public_invoke
+            || native_registry_request
             || unsigned_public_request(
                 decision.service_name.as_str(),
                 method,
@@ -1672,17 +1678,6 @@ fn unsigned_public_request(
                 .next()
                 .is_some_and(|name| name.ends_with(".cloudfront.localhost"))
         }),
-        "ecr" => {
-            (*method == Method::GET
-                && uri.path() == "/v2/"
-                && headers.get("authorization").is_none())
-                || ((uri.path() == "/v2" || uri.path().starts_with("/v2/"))
-                    && headers.get("authorization").is_some_and(|value| {
-                        value
-                            .to_str()
-                            .is_ok_and(|value| value.starts_with("Basic "))
-                    }))
-        }
         _ => false,
     }
 }

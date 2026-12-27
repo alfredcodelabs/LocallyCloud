@@ -324,6 +324,55 @@ fn token_permission() -> Value {
     json!({"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*"})
 }
 
+#[tokio::test]
+async fn strict_dispatch_returns_registry_challenge_before_credentials() {
+    let fixture = Fixture::new().await;
+    let dispatcher = fixture.registry.internal_dispatcher().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "aws.localhost:4566".parse().unwrap());
+    let blob_path = format!("/v2/{REPOSITORY}/blobs/sha256:{}", "0".repeat(64));
+
+    // https://distribution.github.io/distribution/spec/auth/token/
+    for (method, path) in [
+        (Method::GET, "/v2/"),
+        (Method::HEAD, MANIFEST_PATH),
+        (Method::HEAD, blob_path.as_str()),
+        (Method::POST, "/v2/team/app/blobs/uploads/"),
+    ] {
+        let response = dispatcher
+            .dispatch(
+                &method,
+                &path.parse().unwrap(),
+                &headers,
+                Bytes::new(),
+                "ecr-challenge",
+            )
+            .await;
+        assert_eq!(response.status(), 401, "{method} {path}");
+        assert_eq!(
+            response.headers()["www-authenticate"],
+            "Basic realm=\"ECR\""
+        );
+    }
+
+    headers.insert(
+        "x-amz-target",
+        "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken"
+            .parse()
+            .unwrap(),
+    );
+    let response = dispatcher
+        .dispatch(
+            &Method::POST,
+            &"/".parse().unwrap(),
+            &headers,
+            Bytes::from_static(b"{}"),
+            "ecr-token",
+        )
+        .await;
+    assert_eq!(response.status(), 403);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registry_token_is_not_a_push_or_pull_grant_and_denied_uploads_do_not_mutate() {
     let fixture = Fixture::new().await;
