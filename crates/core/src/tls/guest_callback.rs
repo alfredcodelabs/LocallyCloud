@@ -20,6 +20,7 @@ use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 use zeroize::Zeroizing;
 
 use super::{DomainListener, TlsIdentity, TlsIdentityResolver};
+use crate::integration::ecs::DiscoveryService;
 
 /// The CA is installed only in owned guests. Private keys never leave the host process.
 /// Construct lazily and share across execution environments belonging to one executor.
@@ -28,7 +29,7 @@ pub struct GuestCallbackTls {
     hostname: String,
     identity: TlsIdentity,
     ca: Arc<CaMaterial>,
-    regions: Mutex<BTreeMap<String, Arc<OnceCell<Arc<ExecuteApiTls>>>>>,
+    regions: Mutex<BTreeMap<String, Arc<OnceCell<Arc<RegionalGuestTls>>>>>,
 }
 
 // Local bounded certificate cache, not an AWS region quota. Existing resolvers remain
@@ -40,9 +41,32 @@ struct CaMaterial {
     private_key: Zeroizing<Vec<u8>>,
 }
 
-struct ExecuteApiTls {
+struct RegionalGuestTls {
     region: String,
     identity: TlsIdentity,
+}
+
+struct DiscoveryTls {
+    hostname: String,
+    regional: Arc<RegionalGuestTls>,
+}
+
+#[async_trait::async_trait]
+impl TlsIdentityResolver for DiscoveryTls {
+    async fn resolve(&self, server_name: &str) -> Option<TlsIdentity> {
+        server_name
+            .eq_ignore_ascii_case(&self.hostname)
+            .then(|| self.regional.copy_identity())
+    }
+}
+
+impl RegionalGuestTls {
+    fn copy_identity(&self) -> TlsIdentity {
+        TlsIdentity {
+            certificate_der: self.identity.certificate_der.clone(),
+            private_key_der: self.identity.private_key_der.clone(),
+        }
+    }
 }
 
 fn certificate_error(_: rcgen::Error) -> io::Error {
@@ -83,7 +107,7 @@ fn valid_label(label: &str) -> bool {
 }
 
 #[async_trait::async_trait]
-impl TlsIdentityResolver for ExecuteApiTls {
+impl TlsIdentityResolver for RegionalGuestTls {
     async fn resolve(&self, server_name: &str) -> Option<TlsIdentity> {
         let server_name = server_name.to_ascii_lowercase();
         let ordinary = format!(".execute-api.{}.amazonaws.com", self.region);
@@ -94,10 +118,7 @@ impl TlsIdentityResolver for ExecuteApiTls {
             || server_name
                 .strip_suffix(&endpoint)
                 .is_some_and(|label| label.starts_with("vpce-") && valid_label(label));
-        allowed.then(|| TlsIdentity {
-            certificate_der: self.identity.certificate_der.clone(),
-            private_key_der: self.identity.private_key_der.clone(),
-        })
+        allowed.then(|| self.copy_identity())
     }
 }
 
@@ -175,10 +196,26 @@ impl GuestCallbackTls {
         &self,
         region: &str,
     ) -> io::Result<Arc<dyn TlsIdentityResolver>> {
+        Ok(self.for_region(region).await?)
+    }
+
+    /// Use the guest CA and accept just the standard DNS name of the selected service.
+    pub async fn for_discovery_endpoint(
+        &self,
+        region: &str,
+        service: DiscoveryService,
+    ) -> io::Result<Arc<dyn TlsIdentityResolver>> {
+        Ok(Arc::new(DiscoveryTls {
+            hostname: service.regional_hostname(region),
+            regional: self.for_region(region).await?,
+        }))
+    }
+
+    async fn for_region(&self, region: &str) -> io::Result<Arc<RegionalGuestTls>> {
         if !crate::endpoint::valid_api_region(region) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid execute-api TLS region",
+                "invalid guest endpoint TLS region",
             ));
         }
         let cell = {
@@ -216,10 +253,12 @@ impl GuestCallbackTls {
                             format!("*.execute-api.{region}.amazonaws.com"),
                             format!("*.execute-api.{region}.vpce.amazonaws.com"),
                             format!("*.execute-api.{region}.amazonaws.localhost"),
+                            DiscoveryService::Ecs.regional_hostname(&region),
+                            DiscoveryService::Ec2.regional_hostname(&region),
                         ],
                         &ca,
                     )?;
-                    Ok::<_, io::Error>(Arc::new(ExecuteApiTls { region, identity }))
+                    Ok::<_, io::Error>(Arc::new(RegionalGuestTls { region, identity }))
                 })
                 .await
                 .map_err(|_| io::Error::other("guest TLS region certificate worker failed"))?
@@ -624,6 +663,28 @@ mod execute_api_tests {
         assert!(Arc::ptr_eq(&first, &second.unwrap()));
         assert!(Arc::ptr_eq(&first, &third.unwrap()));
         assert_eq!(tls.regions.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn regional_discovery_tls_resolves_only_the_selected_service_and_region() {
+        let tls = GuestCallbackTls::new().await.unwrap();
+        let resolver = tls
+            .for_discovery_endpoint("us-west-2", DiscoveryService::Ecs)
+            .await
+            .unwrap();
+        assert!(resolver
+            .resolve("ecs.us-west-2.amazonaws.com")
+            .await
+            .is_some());
+        for name in [
+            "ec2.us-west-2.amazonaws.com",
+            "ecs.us-east-1.amazonaws.com",
+            "ecs.us-west-2.amazonaws.com.example.test",
+            "api.execute-api.us-west-2.amazonaws.com",
+        ] {
+            assert!(resolver.resolve(name).await.is_none(), "{name}");
+        }
+        assert!(resolver.resolve_without_sni().await.is_none());
     }
 
     #[tokio::test]

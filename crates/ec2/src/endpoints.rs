@@ -1,4 +1,5 @@
 use super::*;
+use locallycloud_core::integration::ecs::DiscoveryService;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct VpcEndpoint {
@@ -34,7 +35,7 @@ const ENDPOINT_HTTPS_PORT: u16 = 443;
 const DEFAULT_ENDPOINT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"*","Resource":"*"}]}"#;
 
 fn sdk_gateway_only(service: &str) -> bool {
-    matches!(service, "ecs" | "ec2")
+    DiscoveryService::from_name(service).is_some()
 }
 
 fn interface_https_reachable(
@@ -195,8 +196,18 @@ pub struct InterfaceEndpointContext {
     pub source_private_ip: Ipv4Addr,
     pub service: String,
     pub policy_document: String,
+    pub private_dns: bool,
     pub endpoint_account: String,
     pub endpoint_region: String,
+}
+
+impl InterfaceEndpointContext {
+    pub fn discovery_service(&self) -> Option<DiscoveryService> {
+        if !self.private_dns || self.policy_document != DEFAULT_ENDPOINT_POLICY {
+            return None;
+        }
+        DiscoveryService::from_name(&self.service)
+    }
 }
 
 impl Ec2Handler {
@@ -281,6 +292,7 @@ impl Ec2Handler {
             source_private_ip: source_eni.private_ip,
             service: endpoint.service.clone(),
             policy_document: endpoint.policy_document.clone(),
+            private_dns: endpoint.private_dns,
             endpoint_account: account.into(),
             endpoint_region: region.into(),
         })
@@ -294,6 +306,30 @@ impl Ec2Handler {
         source_eni_id: &str,
         name: &str,
     ) -> Vec<Ipv4Addr> {
+        self.endpoint_dns_addresses(account, region, source_eni_id, name, None)
+    }
+
+    pub(super) fn discovery_endpoint_dns_addresses(
+        &self,
+        account: &str,
+        region: &str,
+        source_eni_id: &str,
+        name: &str,
+    ) -> Vec<Ipv4Addr> {
+        let Some(service) = DiscoveryService::from_regional_hostname(name, region) else {
+            return Vec::new();
+        };
+        self.endpoint_dns_addresses(account, region, source_eni_id, name, Some(service))
+    }
+
+    fn endpoint_dns_addresses(
+        &self,
+        account: &str,
+        region: &str,
+        source_eni_id: &str,
+        name: &str,
+        discovery: Option<DiscoveryService>,
+    ) -> Vec<Ipv4Addr> {
         let Ok(state) = self.scopes.lock() else {
             return Vec::new();
         };
@@ -304,11 +340,10 @@ impl Ec2Handler {
             return Vec::new();
         };
         let mut addresses = Vec::new();
-        // ECS and EC2 use the configured SDK gateway rather than a TCP listener on each ENI.
         for endpoint in scope.vpc_endpoints.values().filter(|endpoint| {
             endpoint.kind == EndpointKind::Interface
                 && endpoint.vpc_id == source.vpc_id
-                && !sdk_gateway_only(&endpoint.service)
+                && DiscoveryService::from_name(&endpoint.service) == discovery
         }) {
             let regional = endpoint_dns_name(endpoint, None);
             let service_host = format!("{}.{}.amazonaws.com", endpoint.service, region);
@@ -1101,6 +1136,24 @@ impl Ec2Handler {
             })
     }
 
+    /// Check the exact private-DNS interface reached by a live ECS task connection.
+    pub fn ecs_discovery_ingress(
+        &self,
+        account: &str,
+        region: &str,
+        source: &TaskNetworkLease,
+        destination: std::net::SocketAddrV4,
+    ) -> Option<DiscoveryService> {
+        self.interface_endpoint_access(
+            account,
+            region,
+            source,
+            *destination.ip(),
+            destination.port(),
+        )?
+        .discovery_service()
+    }
+
     /// Whether a Lambda in `subnet_id` can reach a regional AWS service through a VPC endpoint.
     /// Interface endpoints additionally require their security group to admit HTTPS from the
     /// Lambda's private IP. Lambda security-group egress must cover HTTPS to the service.
@@ -1513,15 +1566,27 @@ mod tests {
             assert!(handler
                 .private_endpoint_dns_addresses(ACCOUNT, REGION, &lease.eni_id, &regional_name,)
                 .is_empty());
-            endpoints.push((service, endpoint_id));
+            let [endpoint_ip]: [Ipv4Addr; 1] = handler
+                .discovery_endpoint_dns_addresses(ACCOUNT, REGION, &lease.eni_id, &regional_name)
+                .try_into()
+                .unwrap();
+            let destination = std::net::SocketAddrV4::new(endpoint_ip, ENDPOINT_HTTPS_PORT);
+            assert!(handler
+                .ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination)
+                .is_none());
+            endpoints.push((service, endpoint_id, destination));
         }
         ok(
             &handler,
             &format!("Action=AuthorizeSecurityGroupIngress&GroupId={endpoint_group}&IpProtocol=tcp&FromPort=443&ToPort=443&CidrIp=10.8.0.0%2F16"),
         )
         .await;
-        for (service, endpoint_id) in endpoints {
+        for (service, endpoint_id, destination) in endpoints {
             assert!(permitted(service));
+            assert_eq!(
+                handler.ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination),
+                DiscoveryService::from_name(service)
+            );
             assert!(!handler.ecs_discovery_endpoint_access(
                 ACCOUNT,
                 REGION,
@@ -1555,6 +1620,9 @@ mod tests {
                     .policy_document = DENY_POLICY.into();
             }
             assert!(!permitted(service));
+            assert!(handler
+                .ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination)
+                .is_none());
         }
     }
 

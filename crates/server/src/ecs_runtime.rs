@@ -200,6 +200,16 @@ struct GuestSetup {
 #[async_trait::async_trait]
 impl IsolatedGuestSetup for GuestSetup {
     async fn prepare(&self, runtime: Arc<YoukiRuntime>, task_id: &str) -> Result<(), RuntimeError> {
+        let prepared = self
+            .prepared
+            .lock()
+            .map_err(|_| RuntimeError::ExecutionFailed {
+                reason: "Guest setup unavailable".into(),
+            })?
+            .take()
+            .ok_or_else(|| RuntimeError::ExecutionFailed {
+                reason: "Guest setup already consumed".into(),
+            })?;
         let egress = NetworkEndpoints::start(
             runtime.clone(),
             task_id,
@@ -213,20 +223,13 @@ impl IsolatedGuestSetup for GuestSetup {
                 },
                 self.instances.clone(),
             ),
-            self.private_api.clone(),
+            (
+                self.private_api.clone(),
+                prepared.discovery_transport(self.network.clone()),
+            ),
         )
         .await
         .map_err(|reason| RuntimeError::ExecutionFailed { reason })?;
-        let prepared = self
-            .prepared
-            .lock()
-            .map_err(|_| RuntimeError::ExecutionFailed {
-                reason: "Guest setup unavailable".into(),
-            })?
-            .take()
-            .ok_or_else(|| RuntimeError::ExecutionFailed {
-                reason: "Guest setup already consumed".into(),
-            })?;
         let guest = prepared
             .start(runtime, task_id)
             .await

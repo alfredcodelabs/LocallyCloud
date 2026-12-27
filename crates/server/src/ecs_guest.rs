@@ -1,6 +1,6 @@
 //! Task-owned credential, native SDK and awslogs bridges. No host endpoint is exposed.
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -18,6 +18,7 @@ use locallycloud_compute::youki::{YoukiRuntime, VPC_EGRESS_PORT};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::integration::authorization::ServiceRoleCredentials;
 use locallycloud_core::integration::correlation::CorrelationContext;
+use locallycloud_core::integration::ecs::DiscoveryService;
 use locallycloud_core::integration::identity::CallerIdentity;
 use locallycloud_core::integration::logs::{
     GroupRef, InternalLogSink, LogScope, ProducerContext, ProducerLogEvent, ProducerStreamSpec,
@@ -36,9 +37,7 @@ use locallycloud_ec2::{Ec2Handler, TaskNetworkLease};
 use locallycloud_ecs::TaskLaunch;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpListener;
-#[cfg(test)]
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
@@ -81,6 +80,107 @@ pub struct PreparedGuest {
     endpoint: String,
 }
 
+#[derive(Clone)]
+pub(super) struct DiscoveryTransport {
+    state: Arc<GuestState>,
+    source: Arc<TaskNetworkLease>,
+    tls: Arc<GuestCallbackTls>,
+}
+
+#[derive(Clone, Copy)]
+struct RegionalDiscovery {
+    service: DiscoveryService,
+    port: u16,
+}
+
+impl DiscoveryTransport {
+    fn service(&self, destination: SocketAddrV4) -> Option<DiscoveryService> {
+        self.state.ec2.ecs_discovery_ingress(
+            &self.state.account,
+            &self.state.region,
+            &self.source,
+            destination,
+        )
+    }
+
+    pub(super) async fn serve(
+        &self,
+        stream: TcpStream,
+        destination: SocketAddrV4,
+        service: DiscoveryService,
+    ) -> std::io::Result<()> {
+        if self.service(destination) != Some(service) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let region = &self.state.region;
+        let resolver = self.tls.for_discovery_endpoint(region, service).await?;
+        let hostname: Arc<str> = service.regional_hostname(region).into();
+        let transport = self.clone();
+        let app = Router::new().fallback(any(move |mut request: Request| {
+            let transport = transport.clone();
+            let hostname = hostname.clone();
+            async move {
+                let Some(ConnectInfo(connection)) = request
+                    .extensions()
+                    .get::<ConnectInfo<ConnectionInfo>>()
+                    .cloned()
+                else {
+                    return plain(
+                        StatusCode::FORBIDDEN,
+                        "Task endpoint connection metadata is unavailable",
+                    );
+                };
+                if !regional_authority_matches(&request, &connection, &hostname, destination.port())
+                    || transport.service(destination) != Some(service)
+                {
+                    return plain(
+                        StatusCode::FORBIDDEN,
+                        "Task interface endpoint is unavailable",
+                    );
+                }
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(GuestConnection(connection)));
+                request.extensions_mut().insert(RegionalDiscovery {
+                    service,
+                    port: destination.port(),
+                });
+                transport.state.sdk_request(request).await
+            }
+        }));
+        GuestCallbackTls::serve_connection(stream, app, resolver).await
+    }
+}
+
+fn regional_authority_matches(
+    request: &Request,
+    connection: &ConnectionInfo,
+    hostname: &str,
+    port: u16,
+) -> bool {
+    let mut values = request.headers().get_all(http::header::HOST).iter();
+    let authority = values
+        .next()
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.parse::<http::uri::Authority>().ok());
+    connection.secure_transport
+        && connection
+            .server_name
+            .as_deref()
+            .is_some_and(|sni| sni.eq_ignore_ascii_case(hostname))
+        && values.next().is_none()
+        && authority.is_some_and(|authority| {
+            let actual_port = if authority.as_str() == authority.host() {
+                Some(443)
+            } else {
+                authority.port_u16()
+            };
+            !authority.as_str().contains('@')
+                && authority.host().eq_ignore_ascii_case(hostname)
+                && actual_port == Some(port)
+        })
+}
+
 struct PreparedLogs {
     sink: Arc<dyn InternalLogSink>,
     scope: LogScope,
@@ -112,6 +212,14 @@ fn task_endpoint_port(endpoint: &str) -> Result<u16, String> {
 }
 
 impl PreparedGuest {
+    pub(super) fn discovery_transport(&self, source: Arc<TaskNetworkLease>) -> DiscoveryTransport {
+        DiscoveryTransport {
+            state: self.state.clone(),
+            source,
+            tls: self.tls.clone(),
+        }
+    }
+
     /// Prepare before image execution. Issued task credentials never include execution credentials.
     #[cfg(test)]
     pub async fn prepare(
@@ -612,6 +720,10 @@ impl GuestState {
             return false;
         };
         let expected_host = connection.server_name.as_deref().unwrap_or("127.0.0.1");
+        let expected_port = request
+            .extensions()
+            .get::<RegionalDiscovery>()
+            .map_or(self.aws_port, |endpoint| endpoint.port);
         let port = if authority.as_str() == authority.host() {
             Some(443)
         } else {
@@ -623,7 +735,7 @@ impl GuestState {
             && request.uri().scheme_str() == Some("https")
             && !authority.as_str().contains('@')
             && authority.host().eq_ignore_ascii_case(expected_host)
-            && port == Some(self.aws_port)
+            && port == Some(expected_port)
             && normalize_http2_authority(request).is_ok()
     }
 
@@ -669,6 +781,18 @@ impl GuestState {
                 protocol,
             );
         };
+        if parts
+            .extensions
+            .get::<RegionalDiscovery>()
+            .is_some_and(|endpoint| endpoint.service.as_str() != service.as_str())
+        {
+            return error(
+                "AccessDeniedException",
+                "Task request service does not match the interface endpoint",
+                403,
+                protocol,
+            );
+        }
         if extract_region_from_credential_scope(authorization, None).as_deref()
             != Some(self.region.as_str())
         {
@@ -2483,4 +2607,46 @@ mod tests {
             assert!(!body.contains("forbidden"));
         }
     }
+}
+#[test]
+fn regional_endpoint_authority_requires_the_expected_tls_name_and_port() {
+    let hostname = "ecs.us-west-2.amazonaws.com";
+    let mut connection = ConnectionInfo {
+        peer: "127.0.0.1:1234".parse().unwrap(),
+        server_name: Some(hostname.into()),
+        secure_transport: true,
+    };
+    let request = |host: &str| {
+        Request::builder()
+            .header(http::header::HOST, host)
+            .body(Body::empty())
+            .unwrap()
+    };
+    for host in [hostname, "ecs.us-west-2.amazonaws.com:443"] {
+        assert!(regional_authority_matches(
+            &request(host),
+            &connection,
+            hostname,
+            443
+        ));
+    }
+    for host in [
+        "ecs.us-west-2.amazonaws.com:444",
+        "ecs.us-west-2.amazonaws.com:bad",
+        "ec2.us-west-2.amazonaws.com",
+    ] {
+        assert!(!regional_authority_matches(
+            &request(host),
+            &connection,
+            hostname,
+            443
+        ));
+    }
+    connection.secure_transport = false;
+    assert!(!regional_authority_matches(
+        &request(hostname),
+        &connection,
+        hostname,
+        443
+    ));
 }

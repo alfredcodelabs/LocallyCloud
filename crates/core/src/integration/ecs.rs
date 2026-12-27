@@ -142,6 +142,43 @@ pub enum ContainerInstanceVerificationError {
     Unavailable,
 }
 
+/// Read-only service discovery offered to a task over its interface endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryService {
+    Ecs,
+    Ec2,
+}
+
+impl DiscoveryService {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ecs" => Some(Self::Ecs),
+            "ec2" => Some(Self::Ec2),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ecs => "ecs",
+            Self::Ec2 => "ec2",
+        }
+    }
+
+    pub fn regional_hostname(self, region: &str) -> String {
+        format!("{}.{region}.amazonaws.com", self.as_str())
+    }
+
+    pub fn from_regional_hostname(hostname: &str, region: &str) -> Option<Self> {
+        let (service, actual_region) = hostname.strip_suffix(".amazonaws.com")?.split_once('.')?;
+        if actual_region == region {
+            Self::from_name(service)
+        } else {
+            None
+        }
+    }
+}
+
 /// Container instance identity and EC2 boot selected for a standalone task.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Ec2TaskPlacement {

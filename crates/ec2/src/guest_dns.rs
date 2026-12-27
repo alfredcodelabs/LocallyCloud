@@ -112,6 +112,7 @@ pub struct VpcDnsScope {
 struct Scope {
     vpc: Option<VpcDnsScope>,
     local_hostname: Option<Arc<str>>,
+    discovery: bool,
 }
 impl Scope {
     fn enabled(&self) -> bool {
@@ -138,12 +139,24 @@ impl Scope {
             vec![Ipv4Addr::LOCALHOST]
         } else {
             let scope = self.vpc.as_ref()?;
-            let mut addresses = scope.ec2.private_endpoint_dns_addresses(
-                &scope.account,
-                &scope.region,
-                &scope.eni,
-                &question.name,
-            );
+            let mut addresses = if self.discovery {
+                scope.ec2.discovery_endpoint_dns_addresses(
+                    &scope.account,
+                    &scope.region,
+                    &scope.eni,
+                    &question.name,
+                )
+            } else {
+                Vec::new()
+            };
+            if addresses.is_empty() {
+                addresses = scope.ec2.private_endpoint_dns_addresses(
+                    &scope.account,
+                    &scope.region,
+                    &scope.eni,
+                    &question.name,
+                );
+            }
             if addresses.is_empty() {
                 addresses.extend(
                     scope
@@ -279,6 +292,7 @@ pub fn serve(
                 eni,
             }),
             local_hostname: None,
+            discovery: false,
         },
     )
 }
@@ -301,10 +315,30 @@ pub fn serve_local_endpoint(
         Scope {
             vpc,
             local_hostname: Some(hostname.trim_end_matches('.').to_ascii_lowercase().into()),
+            discovery: false,
         },
     )
 }
 
+/// Resolve regional discovery names through Private DNS in an ECS guest.
+pub fn serve_ecs_endpoint(
+    udp: UdpSocket,
+    tcp: TcpListener,
+    upstream: Option<SocketAddr>,
+    hostname: String,
+    vpc: VpcDnsScope,
+) -> [JoinHandle<()>; 2] {
+    serve_scoped(
+        udp,
+        tcp,
+        upstream,
+        Scope {
+            vpc: Some(vpc),
+            local_hostname: Some(hostname.trim_end_matches('.').to_ascii_lowercase().into()),
+            discovery: true,
+        },
+    )
+}
 fn serve_scoped(
     udp: UdpSocket,
     tcp: TcpListener,
@@ -550,6 +584,7 @@ mod tests {
         let scope = Scope {
             vpc: None,
             local_hostname: None,
+            discovery: false,
         };
         let reply = scope
             .managed_reply(&query("api123.execute-api.localhost", 1))

@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
+use crate::ecs_guest::DiscoveryTransport;
 use crate::ecs_runtime::TaskConnector;
 
 const MAX_CONNECTIONS: usize = 64;
@@ -30,6 +31,7 @@ struct NetworkContext {
     tasks: TaskConnector,
     instances: Arc<dyn InstanceRuntime>,
     private_api: locallycloud_ec2::private_api::PrivateApiTransport,
+    discovery: DiscoveryTransport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,13 +101,29 @@ impl NetworkContext {
         if !self.source.is_active() {
             return;
         }
-        if self.private_api.permits(address) {
-            let _ = timeout(
-                NON_PRIVATE_CONNECTION_LIFETIME,
-                self.private_api.serve(guest, address),
-            )
-            .await;
-            return;
+        if let Some(endpoint) = self.ec2.interface_endpoint_access(
+            &self.account,
+            &self.region,
+            &self.source,
+            *address.ip(),
+            address.port(),
+        ) {
+            if endpoint.service == "execute-api" {
+                let _ = timeout(
+                    NON_PRIVATE_CONNECTION_LIFETIME,
+                    self.private_api.serve(guest, address),
+                )
+                .await;
+                return;
+            }
+            if let Some(service) = endpoint.discovery_service() {
+                let _ = timeout(
+                    NON_PRIVATE_CONNECTION_LIFETIME,
+                    self.discovery.serve(guest, address, service),
+                )
+                .await;
+                return;
+            }
         }
         let Some(destination) = self.destination(address) else {
             return;
@@ -161,7 +179,10 @@ impl NetworkEndpoints {
         source: Arc<TaskNetworkLease>,
         scope: (String, String, String),
         connectors: (TaskConnector, Arc<dyn InstanceRuntime>),
-        private_api: locallycloud_ec2::private_api::PrivateApiTransport,
+        transports: (
+            locallycloud_ec2::private_api::PrivateApiTransport,
+            DiscoveryTransport,
+        ),
     ) -> Result<Self, String> {
         let (tasks, instances) = connectors;
         let upstream = tokio::task::spawn_blocking(locallycloud_ec2::guest_dns::system_resolver)
@@ -177,17 +198,17 @@ impl NetworkEndpoints {
             .await
             .map_err(|error| format!("Task VPC TCP setup failed: {error}"))?;
         let (account, region, hostname) = scope;
-        let mut workers = locallycloud_ec2::guest_dns::serve_local_endpoint(
+        let mut workers = locallycloud_ec2::guest_dns::serve_ecs_endpoint(
             udp,
             tcp,
             Some(upstream),
             hostname,
-            Some(locallycloud_ec2::guest_dns::VpcDnsScope {
+            locallycloud_ec2::guest_dns::VpcDnsScope {
                 ec2: ec2.clone(),
                 account: account.clone(),
                 region: region.clone(),
                 eni: source.eni_id.clone(),
-            }),
+            },
         )
         .into_iter()
         .collect::<Vec<_>>();
@@ -198,7 +219,8 @@ impl NetworkEndpoints {
             source,
             tasks,
             instances,
-            private_api,
+            private_api: transports.0,
+            discovery: transports.1,
         });
         workers.push(tokio::spawn(serve_tcp(listener, context)));
         Ok(Self { workers })
