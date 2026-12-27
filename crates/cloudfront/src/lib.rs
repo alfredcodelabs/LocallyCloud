@@ -1,4 +1,4 @@
-//! Minimal CloudFront distribution control plane and process-local S3 viewer.
+//! CloudFront distribution control plane and native origin delivery.
 //! Unsupported configuration is rejected before publishing any distribution.
 
 use std::collections::{BTreeMap, HashMap};
@@ -10,10 +10,10 @@ use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::response::Response;
 use bytes::Bytes;
-use http::{uri::Authority, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use http::{uri::Authority, HeaderMap, Method, StatusCode, Uri};
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::AuthorizationRequest;
-use locallycloud_core::integration::identity::{trusted_role, CallerIdentity, IdentityPropagator};
+use locallycloud_core::integration::identity::trusted_role;
 use locallycloud_core::integration::request_context::verified_request_context;
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
@@ -26,9 +26,11 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod cache_policy;
+mod origin;
 mod origin_access_control;
 mod persistence;
 mod tags;
+use origin::Origin;
 use origin_access_control::OriginAccessControl;
 pub use persistence::CloudFrontPersistenceError;
 use persistence::Persistence;
@@ -160,8 +162,7 @@ struct CustomError {
 struct Config {
     xml: String,
     caller_reference: String,
-    origin_bucket: String,
-    origin_region: String,
+    origin: Origin,
     origin_access_control_id: Option<String>,
     enabled: bool,
     default_root_object: Option<String>,
@@ -791,10 +792,9 @@ impl CloudFrontHandler {
         let distribution_id = label.to_ascii_uppercase();
         let id = distribution_id.as_str();
         let (
-            bucket,
+            origin,
             key,
             account,
-            region,
             private_origin,
             cached,
             revision,
@@ -818,6 +818,7 @@ impl CloudFrontHandler {
             let path = if request.uri.path() == "/" {
                 match &dist.config.default_root_object {
                     Some(root) => format!("/{root}"),
+                    None if dist.config.origin.default_path_is_available() => "/".to_owned(),
                     None => return viewer_error(404),
                 }
             } else {
@@ -837,10 +838,9 @@ impl CloudFrontHandler {
                 .filter(|entry| !private_origin && entry.expires > Instant::now())
                 .cloned();
             (
-                dist.config.origin_bucket.clone(),
+                dist.config.origin.clone(),
                 path,
                 dist.account.clone(),
-                dist.config.origin_region.clone(),
                 private_origin,
                 cached,
                 dist.etag,
@@ -858,67 +858,41 @@ impl CloudFrontHandler {
         let Some(dispatcher) = registry.internal_dispatcher() else {
             return viewer_error(503);
         };
-        let uri: Uri = match key.parse() {
-            Ok(uri) => uri,
-            Err(_) => return viewer_error(400),
+        let Ok(uri) = key.parse::<Uri>() else {
+            return viewer_error(400);
         };
-        let mut headers = HeaderMap::new();
-        let origin_host = format!("{bucket}.s3.{region}.amazonaws.com");
-        let host_value = match HeaderValue::from_str(&origin_host) {
-            Ok(value) => value,
-            Err(_) => return viewer_error(502),
-        };
-        headers.insert("host", host_value);
-        if private_origin {
-            if registry
-                .authorization_evaluator(&ServiceName::new("iam"))
-                .is_none()
-                || registry.native_handler(&ServiceName::new("s3")).is_none()
-            {
-                return viewer_error(403);
+        let fetch = |uri: Uri| {
+            let origin = &origin;
+            let registry = &registry;
+            let dispatcher = &dispatcher;
+            let account = &account;
+            async move {
+                origin
+                    .fetch(
+                        registry,
+                        dispatcher,
+                        request,
+                        account,
+                        id,
+                        private_origin,
+                        uri,
+                    )
+                    .await
             }
-            IdentityPropagator::attach(
-                &mut headers,
-                &CallerIdentity::ServicePrincipal {
-                    service: "cloudfront".into(),
-                },
-            );
-            let Ok(source_arn) = HeaderValue::from_str(&distribution_arn(&account, id)) else {
-                return viewer_error(502);
-            };
-            let Ok(source_account) = HeaderValue::from_str(&account) else {
-                return viewer_error(502);
-            };
-            headers.insert("x-locallycloud-source-arn", source_arn);
-            headers.insert("x-locallycloud-source-account", source_account);
-        }
-        let mut response = dispatcher
-            .dispatch_scoped(
-                &request.method,
-                &uri,
-                &headers,
-                Bytes::new(),
-                &request.request_id,
-                &account,
-                &region,
-            )
-            .await;
+        };
+        let mut response = match fetch(uri).await {
+            Ok(response) => response,
+            Err(status) => return viewer_error(status),
+        };
         let origin_status = response.status();
         let custom_error = custom_errors.get(&origin_status);
         let error_ttl = cache_policy.error_ttl(origin_status, response.headers(), custom_error);
         let mut custom_page_available = true;
         if let Some((page, viewer_status)) = custom_error.and_then(|error| error.page.as_ref()) {
-            response = dispatcher
-                .dispatch_scoped(
-                    &request.method,
-                    page,
-                    &headers,
-                    Bytes::new(),
-                    &request.request_id,
-                    &account,
-                    &region,
-                )
-                .await;
+            response = match fetch(page.clone()).await {
+                Ok(response) => response,
+                Err(status) => viewer_error(status),
+            };
             custom_page_available = response.status().is_success();
             if custom_page_available {
                 *response.status_mut() = *viewer_status;
@@ -1507,6 +1481,7 @@ fn parse_distribution_config(mut root: Node) -> Result<Config, &'static str> {
             "Id",
             "DomainName",
             "S3OriginConfig",
+            "CustomOriginConfig",
             "OriginPath",
             "OriginAccessControlId",
             "ConnectionAttempts",
@@ -1518,43 +1493,7 @@ fn parse_distribution_config(mut root: Node) -> Result<Config, &'static str> {
     optional_default(origin, "ConnectionTimeout", "10")?;
     empty_collection(origin.child("CustomHeaders"))?;
     let origin_id = origin.value("Id")?;
-    let origin_host = origin.value("DomainName")?;
-    let (bucket, tail) = origin_host.split_once(".s3.").ok_or("InvalidArgument")?;
-    let region = tail
-        .strip_suffix(".amazonaws.com")
-        .ok_or("InvalidArgument")?;
-    if region.is_empty()
-        || region.len() > 32
-        || !region
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err("InvalidArgument");
-    }
-    if bucket.len() < 3
-        || bucket.len() > 63
-        || !bucket
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-    {
-        return Err("InvalidArgument");
-    }
-    if origin.child("S3OriginConfig").is_none()
-        || origin.child("CustomOriginConfig").is_some()
-        || origin
-            .child("OriginPath")
-            .is_some_and(|n| !n.text.is_empty())
-    {
-        return Err("InvalidArgument");
-    }
-    let s3 = origin.child("S3OriginConfig").ok_or("InvalidArgument")?;
-    only_children(s3, &["OriginAccessIdentity"])?;
-    if s3
-        .child("OriginAccessIdentity")
-        .is_some_and(|n| !n.text.is_empty())
-    {
-        return Err("InvalidArgument");
-    }
+    let target = Origin::parse(origin)?;
     let behavior = root
         .child("DefaultCacheBehavior")
         .ok_or("InvalidArgument")?;
@@ -1680,8 +1619,7 @@ fn parse_distribution_config(mut root: Node) -> Result<Config, &'static str> {
     Ok(Config {
         xml,
         caller_reference: caller_reference.to_owned(),
-        origin_bucket: bucket.to_owned(),
-        origin_region: region.to_owned(),
+        origin: target,
         origin_access_control_id: origin
             .child("OriginAccessControlId")
             .map(|n| n.text.clone())
@@ -1809,6 +1747,7 @@ fn parse_invalidation(body: &[u8]) -> Result<(String, Vec<String>), &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::HeaderValue;
     use locallycloud_core::integration::InternalDispatcher;
     use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1890,6 +1829,80 @@ mod tests {
                 _ => viewer_error(404),
             }
         }
+    }
+
+    struct RegionalApiOrigin {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl NativeHandler for RegionalApiOrigin {
+        async fn public_invoke_region(&self, _: &str, _: &str, _: &str) -> Option<String> {
+            Some("us-west-2".into())
+        }
+
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                request.headers["host"],
+                "probe.execute-api.us-west-2.amazonaws.com"
+            );
+            assert_eq!(request.region, "us-west-2");
+            assert!(!request.headers.contains_key("authorization"));
+            assert_eq!(request.uri.path(), "/test/");
+            Response::new(Body::from("origin response"))
+        }
+    }
+
+    #[tokio::test]
+    async fn regional_api_origin_uses_public_invocation_and_caches_get() {
+        let registry = ServiceRegistry::with_known_services();
+        let api = Arc::new(RegionalApiOrigin {
+            calls: AtomicUsize::new(0),
+        });
+        registry.register_native(
+            ServiceName::new("execute-api"),
+            ServiceMetadata::new(AwsProtocol::RestJson, None),
+            api.clone(),
+        );
+        InternalDispatcher::ensure_standalone(&registry);
+        let cloudfront = CloudFrontHandler::new(&registry);
+        // https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_CustomOriginConfig.html
+        let config = r#"<DistributionConfig><CallerReference>api-origin</CallerReference><Comment/><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>api</Id><DomainName>probe.execute-api.us-west-2.amazonaws.com</DomainName><OriginPath>/test</OriginPath><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>https-only</OriginProtocolPolicy><OriginSslProtocols><Quantity>1</Quantity><Items><SslProtocol>TLSv1.2</SslProtocol></Items></OriginSslProtocols></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>api</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy></DefaultCacheBehavior></DistributionConfig>"#;
+        let parsed = parse_config(config.as_bytes()).unwrap();
+        assert!(matches!(
+            restore_config(parsed.xml.as_bytes()).unwrap().origin,
+            Origin::ApiGateway { .. }
+        ));
+        let other_host = config.replace("probe.execute-api.us-west-2.amazonaws.com", "127.0.0.1");
+        assert!(parse_config(other_host.as_bytes()).is_err());
+        let created = cloudfront
+            .process(&request(
+                Method::POST,
+                &format!("{API}/distribution"),
+                config,
+                None,
+            ))
+            .await;
+        assert_eq!(created.status(), 201);
+        let location = created.headers()["location"].to_str().unwrap();
+        let viewer_host = domain(location.rsplit('/').next().unwrap());
+        let mut viewer = request(Method::GET, "/", "", Some(&viewer_host));
+        viewer
+            .headers
+            .insert("authorization", HeaderValue::from_static("Bearer fixture"));
+        for cached in ["Miss from cloudfront", "Hit from cloudfront"] {
+            let served = cloudfront.process(&viewer).await;
+            assert_eq!(served.status(), 200);
+            assert_eq!(served.headers()["x-cache"], cached);
+            assert_eq!(
+                to_bytes(served.into_body(), MAX_BODY).await.unwrap(),
+                "origin response"
+            );
+        }
+        let management = request(Method::GET, "/@connections/id", "", Some(&viewer_host));
+        assert_eq!(cloudfront.process(&management).await.status(), 400);
+        assert_eq!(api.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2201,8 +2214,10 @@ mod tests {
                 config: Config {
                     xml: String::new(),
                     caller_reference: "boundary".to_owned(),
-                    origin_bucket: String::new(),
-                    origin_region: String::new(),
+                    origin: Origin::S3 {
+                        bucket: String::new(),
+                        region: String::new(),
+                    },
                     origin_access_control_id: None,
                     enabled: true,
                     default_root_object: None,
