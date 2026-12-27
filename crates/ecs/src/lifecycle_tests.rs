@@ -857,11 +857,20 @@ async fn service_delete_drains_without_blocking_or_losing_cleanup_ownership() {
         .await
         .unwrap();
     query.drain_seconds.store(1, Ordering::SeqCst);
+    let scaled = handler
+        .process_async(&wire_request(
+            "UpdateService",
+            json!({"cluster":"web","service":"web","desiredCount":0}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(scaled["service"]["desiredCount"], 0);
+    assert_eq!(runtime.live.lock().unwrap().len(), 1);
     let deleted = handler
-        .delete_service(
-            serde_json::from_value(json!({"cluster":"web","service":"web","force":true})).unwrap(),
-            &scope(),
-        )
+        .process_async(&wire_request(
+            "DeleteService",
+            json!({"cluster":"web","service":"web"}),
+        ))
         .await
         .unwrap();
     assert_eq!(deleted["service"]["status"], "DRAINING");
@@ -888,6 +897,38 @@ async fn service_delete_drains_without_blocking_or_losing_cleanup_ownership() {
         .await
         .unwrap();
     assert_eq!(observed["services"][0]["status"], "INACTIVE");
+}
+
+#[tokio::test]
+async fn delete_service_requires_zero_desired_count_even_when_no_tasks_are_running() {
+    let (handler, runtime, _, _directory, _) = persistent_fixture().await;
+    handler
+        .process_async(&wire_request("CreateService", input()))
+        .await
+        .unwrap();
+    let store = handler.persistence.as_ref().unwrap().clone();
+    let restored = tokio::task::spawn_blocking(move || store.restore().unwrap())
+        .await
+        .unwrap();
+    runtime.live.lock().unwrap().clear();
+    *handler.state.lock().unwrap() = restored;
+    assert!(matches!(
+        handler
+            .process_async(&wire_request(
+                "DeleteService",
+                json!({"cluster":"web","service":"web"})
+            ))
+            .await,
+        Err(EcsError::Client(_))
+    ));
+    let deleted = handler
+        .process_async(&wire_request(
+            "DeleteService",
+            json!({"cluster":"web","service":"web","force":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted["service"]["status"], "INACTIVE");
 }
 
 #[tokio::test]

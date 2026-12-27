@@ -2618,10 +2618,7 @@ impl EcsHandler {
                 .cloned()
                 .ok_or_else(|| EcsError::Client("Service was not found".into()))?
         };
-        if !input.force.unwrap_or(false)
-            && (!service.tasks.is_empty()
-                || (service.launch_type == ServiceLaunchType::Ec2 && service.desired != 0))
-        {
+        if !input.force.unwrap_or(false) && service.desired != 0 {
             return Err(EcsError::Client(
                 "Service must be scaled to zero before deletion".into(),
             ));
