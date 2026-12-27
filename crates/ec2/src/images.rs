@@ -6,6 +6,7 @@ use super::{
 use axum::http::StatusCode;
 use locallycloud_core::integration::arn::AWS_ACCOUNT_ID_DIGITS;
 use locallycloud_core::integration::authorization::AuthorizationError;
+use locallycloud_core::integration::ecs::ECS_AGENT_INTROSPECTION_PORT;
 use serde::Deserialize;
 use std::fmt::Write;
 
@@ -42,6 +43,7 @@ const ECS_IMAGE: LocalImage = LocalImage {
         Architecture::X86_64 => "ami-10ca1ec5000000864",
         Architecture::Arm64 => "ami-10ca1ec500000a064",
     },
+    port: ECS_AGENT_INTROSPECTION_PORT,
     ..LOCAL_IMAGE_HTTP
 };
 

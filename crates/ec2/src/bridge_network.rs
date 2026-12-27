@@ -1,10 +1,10 @@
 //! Bridge tasks borrow a live EC2 host's primary network interface.
 use super::*;
+use locallycloud_core::integration::ecs::reserved_host_tcp_ports;
 use std::collections::BTreeSet;
 
-// Linux fallback and default reservations documented by the ECS PortMapping API.
+// Linux fallback documented by the ECS PortMapping API.
 const DYNAMIC_PORTS: std::ops::RangeInclusive<u16> = 49153..=u16::MAX;
-const RESERVED_HOST_PORTS: [u16; 6] = [22, 2375, 2376, 51678, 51679, 51680];
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct BridgeNetwork {
@@ -84,9 +84,7 @@ impl ScopeState {
         let Some(requested) = requested else {
             return Ok(None);
         };
-        let reserved = RESERVED_HOST_PORTS
-            .into_iter()
-            .chain([instance.spec.guest_port])
+        let reserved = reserved_host_tcp_ports(instance.spec.guest_port)
             .chain(self.bridge_networks.values().filter_map(|bridge| {
                 (bridge.eni_id == instance.eni_id)
                     .then_some(bridge.host_port)

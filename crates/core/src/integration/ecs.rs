@@ -129,11 +129,25 @@ fn split_reference(image: &str) -> Result<(&str, &str), ImageReferenceError> {
     Ok((repository, digest.unwrap_or(tag)))
 }
 
+/// The ECS agent's local HTTP introspection port.
+pub const ECS_AGENT_INTROSPECTION_PORT: u16 = 51678;
+
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_PortMapping.html
+const RESERVED_HOST_TCP_PORTS: [u16; 6] =
+    [22, 2375, 2376, ECS_AGENT_INTROSPECTION_PORT, 51679, 51680];
+
+pub fn reserved_host_tcp_ports(boot_listener_port: u16) -> impl Iterator<Item = u16> {
+    RESERVED_HOST_TCP_PORTS.into_iter().chain(
+        (!RESERVED_HOST_TCP_PORTS.contains(&boot_listener_port)).then_some(boot_listener_port),
+    )
+}
+
 pub struct VerifiedContainerInstance {
     pub instance_id: String,
     pub boot_id: String,
     pub cpu_units: u32,
     pub memory_mib: u32,
+    pub boot_listener_port: u16,
 }
 
 pub enum ContainerInstanceVerificationError {

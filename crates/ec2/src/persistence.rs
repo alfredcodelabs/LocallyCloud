@@ -315,6 +315,13 @@ impl Persistence {
                     if value.spec.instance_id != id {
                         return Err(invalid());
                     }
+                    // Older ECS images inherited the standalone HTTP demo's listener.
+                    if let Some(image) = local_image(&value.spec.image_id).filter(|image| {
+                        image.kind == LocalImageKind::Ecs
+                            && value.spec.guest_port == LOCAL_IMAGE_HTTP_PORT
+                    }) {
+                        value.spec.guest_port = image.port;
+                    }
                     if recover_orphans && value.state != InstanceState::Terminated {
                         value.resume_on_restart |= value.state == InstanceState::Running;
                         if value.resume_on_restart {

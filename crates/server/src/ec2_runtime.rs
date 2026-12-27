@@ -127,6 +127,7 @@ struct InstanceBoot {
     vpc_id: String,
     zone: String,
     capacity: InstanceCapacity,
+    boot_listener_port: u16,
     placement: Arc<tokio::sync::Mutex<()>>,
     stopping: tokio::sync::watch::Sender<bool>,
 }
@@ -411,6 +412,7 @@ impl InstanceRuntime for Ec2OciRuntime {
             vpc_id: spec.vpc_id.clone(),
             zone,
             capacity,
+            boot_listener_port: spec.guest_port,
             placement: Arc::new(tokio::sync::Mutex::new(())),
             stopping: tokio::sync::watch::channel(false).0,
         });
@@ -655,6 +657,7 @@ impl ContainerInstanceRuntime for Ec2OciRuntime {
             boot_id: boot_id.to_owned(),
             cpu_units: boot.capacity.vcpus * CPU_UNITS_PER_VCPU,
             memory_mib: boot.capacity.memory_mib,
+            boot_listener_port: boot.boot_listener_port,
         })
     }
 

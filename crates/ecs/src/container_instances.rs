@@ -1,7 +1,7 @@
 //! Container instance inventory bound to a verified native EC2 boot.
 use super::*;
 use locallycloud_core::integration::ecs::{
-    ContainerInstanceVerificationError, VerifiedContainerInstance,
+    reserved_host_tcp_ports, ContainerInstanceVerificationError, VerifiedContainerInstance,
 };
 use serde::Serialize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,6 +98,31 @@ struct Resource {
     double_value: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     long_value: Option<i64>,
+}
+
+impl Resource {
+    fn tcp_ports() -> Self {
+        Self {
+            name: ResourceName::Ports,
+            kind: ResourceType::StringSet,
+            integer_value: None,
+            string_set_value: Some(Vec::new()),
+            double_value: None,
+            long_value: None,
+        }
+    }
+
+    fn add_tcp_ports(&mut self, ports: impl IntoIterator<Item = u16>) {
+        let declared = self.string_set_value.get_or_insert_with(Vec::new);
+        for port in ports {
+            if !declared
+                .iter()
+                .any(|value| value.parse::<u16>() == Ok(port))
+            {
+                declared.push(port.to_string());
+            }
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -397,28 +422,13 @@ impl ContainerInstanceRecord {
             {
                 Some(resource) => resource,
                 None => {
-                    remaining_resources.push(Resource {
-                        name: ResourceName::Ports,
-                        kind: ResourceType::StringSet,
-                        integer_value: None,
-                        string_set_value: None,
-                        double_value: None,
-                        long_value: None,
-                    });
+                    remaining_resources.push(Resource::tcp_ports());
                     remaining_resources
                         .last_mut()
                         .expect("a port resource was added")
                 }
             };
-            let declared = ports.string_set_value.get_or_insert_with(Vec::new);
-            for port in usage.static_tcp_ports {
-                if !declared
-                    .iter()
-                    .any(|value| value.parse::<u16>() == Ok(port))
-                {
-                    declared.push(port.to_string());
-                }
-            }
+            ports.add_tcp_ports(usage.static_tcp_ports);
         }
         let mut instance = json!({
             "containerInstanceArn": scope.container_instance_arn(&self.cluster, self.id),
@@ -485,6 +495,10 @@ fn registered_resources(
             long_value: None,
         });
     }
+    resources
+        .entry(ResourceName::Ports)
+        .or_insert_with(Resource::tcp_ports)
+        .add_tcp_ports(reserved_host_tcp_ports(verified.boot_listener_port));
     Ok(resources.into_values().collect())
 }
 
@@ -945,6 +959,8 @@ mod tests {
                 boot_id: signature.into(),
                 cpu_units: 2048,
                 memory_mib: 1024,
+                boot_listener_port:
+                    locallycloud_core::integration::ecs::ECS_AGENT_INTROSPECTION_PORT,
             })
         }
 

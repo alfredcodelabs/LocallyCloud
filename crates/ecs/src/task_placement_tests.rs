@@ -1,7 +1,7 @@
 //! Verify EC2 task and service placement across capacity and lifecycle changes.
 use super::*;
 use locallycloud_core::integration::ecs::{
-    ContainerInstanceVerificationError, VerifiedContainerInstance,
+    ContainerInstanceVerificationError, VerifiedContainerInstance, ECS_AGENT_INTROSPECTION_PORT,
 };
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
@@ -35,6 +35,7 @@ impl ContainerInstanceRuntime for Runtime {
             boot_id: "current-boot".into(),
             cpu_units: 1024,
             memory_mib,
+            boot_listener_port: ECS_AGENT_INTROSPECTION_PORT,
         })
     }
 
@@ -780,8 +781,17 @@ async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
         }),
     )
     .await;
-    let instance_arn = &registration["containerInstance"]["containerInstanceArn"];
-    for (family, host_port) in [("reserved", 12345), ("static", 18080), ("dynamic", 0)] {
+    let instance = &registration["containerInstance"];
+    let instance_arn = &instance["containerInstanceArn"];
+    let registered = json!(["12345", "22", "2375", "2376", "51678", "51679", "51680"]);
+    let registered_ports = instance["registeredResources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resource| resource["name"] == "PORTS")
+        .unwrap();
+    assert_eq!(registered_ports["stringSetValue"], registered);
+    for (family, host_port) in [("reserved", 12345), ("static", 8080), ("dynamic", 0)] {
         call(
             &handler,
             "RegisterTaskDefinition",
@@ -825,13 +835,13 @@ async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
     assert!(runtime.tasks.lock().unwrap().is_empty());
 
     *runtime.bridge_start_error.lock().unwrap() =
-        Some(TaskStartError::HostPortUnavailable(Some(18080)));
+        Some(TaskStartError::HostPortUnavailable(Some(8080)));
     let failed = call(&handler, "RunTask", launch("static", "raced")).await;
     let task = &failed["failures"][0];
     assert_eq!(task["reason"], "RESOURCE:INIT_ERROR");
     assert_eq!(
         task["detail"],
-        "Unable to reserve TCP host port 18080 on the EC2 container instance"
+        "Unable to reserve TCP host port 8080 on the EC2 container instance"
     );
     let described = call(
         &handler,
@@ -852,7 +862,7 @@ async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
     assert_eq!(task["attachments"], json!([]));
     assert_eq!(
         task["containers"][0]["networkBindings"][0]["hostPort"],
-        18080
+        8080
     );
     assert_eq!(
         task["containers"][0]["networkBindings"][0]["containerPort"],
@@ -881,7 +891,10 @@ async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
         .iter()
         .find(|resource| resource["name"] == "PORTS")
         .unwrap();
-    assert_eq!(ports["stringSetValue"], json!(["12345", "18080"]));
+    assert_eq!(
+        ports["stringSetValue"],
+        json!(["12345", "22", "2375", "2376", "51678", "51679", "51680", "8080"])
+    );
 
     call(
         &handler,
@@ -892,7 +905,7 @@ async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
     let restarted = call(&handler, "RunTask", launch("static", "next")).await;
     assert_eq!(
         restarted["tasks"][0]["containers"][0]["networkBindings"][0]["hostPort"],
-        18080
+        8080
     );
 }
 
