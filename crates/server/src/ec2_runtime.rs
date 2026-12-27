@@ -557,6 +557,14 @@ impl InstanceRuntime for Ec2OciRuntime {
             .map_err(|_| InstanceStartError::MetadataUnavailable)
     }
 
+    async fn connected_ecs_boot(&self, account: &str, region: &str, id: &str) -> Option<String> {
+        let boot = self.boot_for(id)?;
+        let boot_id = boot.metadata.boot_id(account, region)?;
+        self.current_boot_is_running(id, &boot)
+            .await
+            .then(|| boot_id.to_owned())
+    }
+
     async fn stop_instance(&self, instance_id: &str) -> Result<(), String> {
         let current = self.boot_for(instance_id);
         let _placement = match &current {
@@ -662,6 +670,21 @@ impl ContainerInstanceRuntime for Ec2OciRuntime {
         };
         boot.metadata.boot_id(account, region) == Some(boot_id)
             && self.current_boot_is_running(instance_id, &boot).await
+    }
+
+    fn terminated_at(
+        &self,
+        account: &str,
+        region: &str,
+        instance_id: &str,
+        boot_id: &str,
+    ) -> Option<std::time::SystemTime> {
+        self.topology.get()?.upgrade()?.ecs_host_terminated_at(
+            account,
+            region,
+            instance_id,
+            boot_id,
+        )
     }
 
     async fn can_place(

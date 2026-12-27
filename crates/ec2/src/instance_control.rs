@@ -247,6 +247,9 @@ impl Ec2Handler {
             }
             instance.state = next;
             instance.endpoint = endpoint;
+            if next == InstanceState::Pending {
+                instance.ecs_termination = None;
+            }
             handler.persist(&key, &[Change::put("instance", &id, &instance)?])?;
             if next == InstanceState::Stopping {
                 scope.revoke_instance_bridges(&id);

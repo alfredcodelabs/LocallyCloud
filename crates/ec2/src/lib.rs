@@ -282,6 +282,10 @@ pub trait InstanceRuntime: Send + Sync {
     }
     async fn stop_instance(&self, instance_id: &str) -> Result<(), String>;
     async fn instance_running(&self, instance_id: &str) -> bool;
+
+    async fn connected_ecs_boot(&self, _account: &str, _region: &str, _id: &str) -> Option<String> {
+        None
+    }
 }
 
 async fn start_instance_guest(
@@ -317,8 +321,16 @@ struct Instance {
     tags: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<InstanceProfileBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ecs_termination: Option<EcsHostTermination>,
     #[serde(skip)]
     endpoint: Option<SocketAddr>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct EcsHostTermination {
+    boot_id: String,
+    completed_at: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2884,6 +2896,7 @@ impl Ec2Handler {
                 state: InstanceState::Pending,
                 tags,
                 profile,
+                ecs_termination: None,
                 endpoint: None,
             };
             let mut changes = vec![
@@ -3234,6 +3247,12 @@ impl Ec2Handler {
         let account = req.account_id.clone();
         let region = req.region.clone();
         let operation_ids = ids.clone();
+        let mut connected_boots = BTreeMap::new();
+        for id in &ids {
+            if let Some(boot) = runtime.connected_ecs_boot(&account, &region, id).await {
+                connected_boots.insert(id.clone(), boot);
+            }
+        }
         let previous = tokio::task::spawn_blocking(move || {
             let mut state = handler
                 .scopes
@@ -3258,6 +3277,13 @@ impl Ec2Handler {
                 handler.recovery.require_complete(id)?;
                 previous.push((key.clone(), instance.state));
                 if instance.state != InstanceState::Terminated {
+                    if instance.state == InstanceState::Running {
+                        instance.ecs_termination =
+                            connected_boots.get(id).map(|boot| EcsHostTermination {
+                                boot_id: boot.clone(),
+                                completed_at: None,
+                            });
+                    }
                     instance.state = InstanceState::ShuttingDown;
                     instance.endpoint = None;
                     proposed.entry(key).or_default().push(instance);
@@ -3310,6 +3336,23 @@ impl Ec2Handler {
             body.push_str(&format!("<item><instanceId>{}</instanceId><currentState><code>48</code><name>terminated</name></currentState><previousState><code>{}</code><name>{}</name></previousState></item>", escape(id), instance_state_code(old), instance_state(old)));
         }
         Ok(format!("<instancesSet>{body}</instancesSet>"))
+    }
+
+    pub fn ecs_host_terminated_at(
+        &self,
+        account: &str,
+        region: &str,
+        id: &str,
+        boot_id: &str,
+    ) -> Option<std::time::SystemTime> {
+        let state = self.scopes.lock().ok()?;
+        let key = self.owned_resource_key(&state, account, region, ResourceKind::Instance, id)?;
+        let instance = state.get(&key)?.instances.get(id)?;
+        let termination = instance.ecs_termination.as_ref()?;
+        if instance.state != InstanceState::Terminated || termination.boot_id != boot_id {
+            return None;
+        }
+        termination.completed_at
     }
 
     async fn cleanup_failed_start(
@@ -3378,15 +3421,20 @@ impl Ec2Handler {
             let mut state = handler.scopes.lock().unwrap();
             if let Some(scope) = state.get(&key) {
                 if let Some(instance) = scope.instances.get(&id) {
-                    if observed_endpoint.is_some_and(|endpoint| {
-                        instance.state != InstanceState::Running
-                            || instance.endpoint != Some(endpoint)
-                    }) {
+                    if instance.state == InstanceState::Terminated
+                        || observed_endpoint.is_some_and(|endpoint| {
+                            instance.state != InstanceState::Running
+                                || instance.endpoint != Some(endpoint)
+                        })
+                    {
                         return Ok(());
                     }
                     let mut instance = instance.clone();
                     instance.state = InstanceState::Terminated;
                     instance.endpoint = None;
+                    if let Some(termination) = &mut instance.ecs_termination {
+                        termination.completed_at = Some(std::time::SystemTime::now());
+                    }
                     handler.persist_interface_removal(
                         &mut state,
                         &key,
@@ -3448,6 +3496,21 @@ impl Ec2Handler {
         .map_err(|_| Ec2Error::new("InternalError", "EC2 shutdown worker unavailable"))?
     }
 
+    fn has_ecs_termination_intent(
+        &self,
+        key: &(String, String),
+        id: &str,
+    ) -> Result<bool, Ec2Error> {
+        let state = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?;
+        Ok(state
+            .get(key)
+            .and_then(|scope| scope.instances.get(id))
+            .is_some_and(|instance| instance.ecs_termination.is_some()))
+    }
+
     pub async fn shutdown(&self) {
         let Ok(_permit) = self.instance_operations.clone().acquire_owned().await else {
             return;
@@ -3496,11 +3559,15 @@ impl Ec2Handler {
                 );
                 continue;
             }
-            if self
-                .record_shutdown_state(&key, &id, InstanceState::Stopped)
-                .await
-                .is_err()
-            {
+            let result = match self.has_ecs_termination_intent(&key, &id) {
+                Ok(true) => self.mark_terminated(&key, &id, None).await,
+                Ok(false) => {
+                    self.record_shutdown_state(&key, &id, InstanceState::Stopped)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            if result.is_err() {
                 tracing::warn!(
                     service = "ec2",
                     cause_code = "stopped_state_persistence_pending",

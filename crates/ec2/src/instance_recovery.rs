@@ -100,14 +100,18 @@ impl Ec2Handler {
         ) {
             return Err(pending_error());
         }
-        self.commit_control_state(
-            scope,
-            id,
-            InstanceState::Stopping,
-            InstanceState::Stopped,
-            None,
-        )
-        .await?;
+        if self.has_ecs_termination_intent(scope, id)? {
+            self.mark_terminated(scope, id, None).await?;
+        } else {
+            self.commit_control_state(
+                scope,
+                id,
+                InstanceState::Stopping,
+                InstanceState::Stopped,
+                None,
+            )
+            .await?;
+        }
         self.recovery
             .pending
             .lock()

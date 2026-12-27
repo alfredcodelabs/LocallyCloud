@@ -1641,6 +1641,7 @@ struct RecoveringRuntime {
     guest: Arc<super::tests::MockInstanceRuntime>,
     attempts: std::sync::atomic::AtomicUsize,
     fail: std::sync::atomic::AtomicBool,
+    ecs_boot: Option<&'static str>,
 }
 
 #[async_trait]
@@ -1671,11 +1672,21 @@ impl InstanceRuntime for RecoveringRuntime {
     }
 
     async fn stop_instance(&self, id: &str) -> Result<(), String> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("injected runtime failure".into());
+        }
         self.guest.stop_instance(id).await
     }
 
     async fn instance_running(&self, id: &str) -> bool {
         self.guest.instance_running(id).await
+    }
+
+    async fn connected_ecs_boot(&self, account: &str, region: &str, id: &str) -> Option<String> {
+        if account != "111" || region != "us-east-1" || !self.instance_running(id).await {
+            return None;
+        }
+        self.ecs_boot.map(str::to_owned)
     }
 }
 
@@ -1705,6 +1716,7 @@ async fn orphan_recovery_is_scoped_retryable_and_empty_after_a_clean_restart() {
         guest: super::tests::mock_runtime(false).await,
         attempts: AtomicUsize::new(0),
         fail: AtomicBool::new(true),
+        ecs_boot: None,
     });
     let (db, prior, spec) = live_fixture(runtime.clone()).await;
     drop(prior);
@@ -1742,6 +1754,48 @@ async fn orphan_recovery_is_scoped_retryable_and_empty_after_a_clean_restart() {
         &format!("Action=TerminateInstances&InstanceId.1={id}"),
     )
     .await;
+}
+
+#[tokio::test]
+async fn connected_host_termination_intent_recovers_after_an_interrupted_stop() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let runtime = Arc::new(RecoveringRuntime {
+        guest: super::tests::mock_runtime(false).await,
+        attempts: AtomicUsize::new(0),
+        fail: AtomicBool::new(true),
+        ecs_boot: Some("boot-a"),
+    });
+    let (db, prior, spec) = live_fixture(runtime.clone()).await;
+    let id = spec.instance_id;
+    let terminate = format!("Action=TerminateInstances&InstanceId.1={id}");
+    assert_eq!(call(&prior, "111", "us-east-1", &terminate).await.0, 500);
+    assert!(prior
+        .ecs_host_terminated_at("111", "us-east-1", &id, "boot-a")
+        .is_none());
+    drop(prior);
+
+    runtime.fail.store(false, Ordering::Relaxed);
+    let restored = Arc::new(db.handler_with_runtime(7, Some(runtime.clone())).unwrap());
+    restored.start_orphan_recovery().unwrap().await.unwrap();
+    let describe = format!("Action=DescribeInstances&InstanceId.1={id}");
+    assert!(ok(&restored, &describe)
+        .await
+        .contains("<name>terminated</name>"));
+    let completed = restored
+        .ecs_host_terminated_at("111", "us-east-1", &id, "boot-a")
+        .unwrap();
+    assert!(restored
+        .ecs_host_terminated_at("111", "us-east-1", &id, "boot-stale")
+        .is_none());
+    assert!(restored
+        .ecs_host_terminated_at("222", "us-east-1", &id, "boot-a")
+        .is_none());
+    ok(&restored, &terminate).await;
+    let clean = db.handler_with_runtime(7, Some(runtime)).unwrap();
+    assert_eq!(
+        clean.ecs_host_terminated_at("111", "us-east-1", &id, "boot-a"),
+        Some(completed)
+    );
 }
 
 #[tokio::test]

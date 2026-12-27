@@ -3243,10 +3243,10 @@ impl EcsHandler {
         )?;
         let key = (scope.clone(), name.clone());
         if let Some(existing) = state.clusters.get(&key).filter(|record| record.active) {
-            return Ok(json!({"cluster": cluster_value(&state, scope, &name, existing)}));
+            return Ok(json!({"cluster": cluster_value(self, &state, scope, &name, existing)}));
         }
         self.persist_sync(scope, "0cluster", &name, &json!(record))?;
-        let value = cluster_value(&state, scope, &name, &record);
+        let value = cluster_value(self, &state, scope, &name, &record);
         state.clusters.insert(key, record);
         Ok(json!({"cluster": value}))
     }
@@ -3285,7 +3285,7 @@ impl EcsHandler {
             }
         }
         self.persist_sync(scope, "0cluster", &name, &json!(record))?;
-        let value = cluster_value(&state, scope, &name, &record);
+        let value = cluster_value(self, &state, scope, &name, &record);
         state.clusters.insert((scope.clone(), name), record);
         Ok(json!({"cluster": value}))
     }
@@ -3386,7 +3386,7 @@ impl EcsHandler {
         for identifier in requested {
             let name = cluster_name(scope, &identifier)?;
             match state.clusters.get(&(scope.clone(), name.clone())) {
-                Some(record) => clusters.push(cluster_value(&state, scope, &name, record)),
+                Some(record) => clusters.push(cluster_value(self, &state, scope, &name, record)),
                 None => failures.push(json!({"arn": identifier, "reason": "MISSING"})),
             }
         }
@@ -3398,8 +3398,7 @@ impl EcsHandler {
         let mut record = active_cluster(&state, scope, &name)?.clone();
         if state
             .cluster_container_instances(scope, &name)
-            .next()
-            .is_some()
+            .any(|instance| self.container_terminated_at(scope, instance).is_none())
         {
             return Err(EcsError::ClusterContainsContainerInstances);
         }
@@ -3418,8 +3417,24 @@ impl EcsHandler {
             return Err(EcsError::Client("Cluster contains running tasks".into()));
         }
         record.active = false;
-        self.persist_sync(scope, "0cluster", &name, &json!(record))?;
-        let value = cluster_value(&state, scope, &name, &record);
+        let retired = state
+            .cluster_container_instances(scope, &name)
+            .map(|instance| (instance.id, instance.row_name()))
+            .collect::<Vec<_>>();
+        if let Some(store) = &self.persistence {
+            store
+                .save_deleted_cluster(
+                    scope,
+                    &name,
+                    &json!(record),
+                    retired.iter().map(|(_, row)| row.as_str()),
+                )
+                .map_err(|_| EcsError::Internal)?;
+        }
+        for (id, _) in retired {
+            state.remove_container_instance(&(scope.clone(), name.clone(), id));
+        }
+        let value = cluster_value(self, &state, scope, &name, &record);
         state.clusters.insert((scope.clone(), name), record);
         Ok(json!({"cluster": value}))
     }
@@ -3921,7 +3936,13 @@ fn cluster_configuration(
     })
 }
 
-fn cluster_value(state: &State, scope: &Scope, name: &str, record: &ClusterRecord) -> Value {
+fn cluster_value(
+    handler: &EcsHandler,
+    state: &State,
+    scope: &Scope,
+    name: &str,
+    record: &ClusterRecord,
+) -> Value {
     let tasks = || {
         state
             .tasks
@@ -3942,7 +3963,8 @@ fn cluster_value(state: &State, scope: &Scope, name: &str, record: &ClusterRecor
     };
     json!({"clusterArn": scope.cluster_arn(name), "clusterName": name,
         "status": if record.active {"ACTIVE"} else {"INACTIVE"},
-        "registeredContainerInstancesCount": state.cluster_container_instances(scope, name).count(),
+        "registeredContainerInstancesCount": state.cluster_container_instances(scope, name)
+            .filter(|instance| handler.container_terminated_at(scope, instance).is_none()).count(),
         "runningTasksCount": tasks().filter(|(_, task)| task.status == "RUNNING").count(),
         "pendingTasksCount": tasks().filter(|(_, task)| task.status == "PENDING").count(),
         "activeServicesCount": active_services,

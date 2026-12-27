@@ -94,6 +94,31 @@ impl Persistence {
         )?;
         Ok(())
     }
+
+    pub(super) fn save_deleted_cluster<'a>(
+        &self,
+        scope: &Scope,
+        name: &str,
+        value: &Value,
+        retired_instances: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), PersistError> {
+        let mut connection = self.database.connection()?;
+        let transaction = connection.transaction()?;
+        self.save_on(&transaction, scope, "0cluster", name, value)?;
+        for instance in retired_instances {
+            transaction.execute(
+                "DELETE FROM ecs_control WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
+                params![
+                    scope.account,
+                    scope.region,
+                    container_instances::ENTITY_KIND,
+                    instance
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
     pub(super) fn restore(&self) -> Result<State, PersistError> {
         let connection = self.database.connection()?;
         let mut statement = connection.prepare("SELECT account,region,kind,name,version,payload FROM ecs_control ORDER BY kind,length(name),name")?;

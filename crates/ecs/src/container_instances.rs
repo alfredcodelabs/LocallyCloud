@@ -4,12 +4,14 @@ use locallycloud_core::integration::ecs::{
     ContainerInstanceVerificationError, VerifiedContainerInstance,
 };
 use serde::Serialize;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(super) const ENTITY_KIND: &str = "4container-instance";
 // ListContainerInstances and DescribeContainerInstances AWS request limits.
 pub(super) const MAX_CONTAINER_INSTANCES: usize = 100;
 pub(super) const MAX_UPDATED_CONTAINER_INSTANCES: usize = 10;
+// https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-agent-versions.html
+const TERMINATED_INSTANCE_RETENTION: Duration = Duration::from_secs(3600);
 
 pub(super) fn validate_update_batch_size(count: usize) -> Result<(), EcsError> {
     if !(1..=MAX_UPDATED_CONTAINER_INSTANCES).contains(&count) {
@@ -100,7 +102,7 @@ struct Resource {
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct ContainerInstanceRecord {
-    id: Uuid,
+    pub(super) id: Uuid,
     cluster: String,
     instance_id: String,
     boot_id: String,
@@ -283,6 +285,16 @@ impl State {
             .insert((scope, location.0, location.1), record);
     }
 
+    pub(super) fn remove_container_instance(
+        &mut self,
+        key: &(Scope, String, Uuid),
+    ) -> Option<ContainerInstanceRecord> {
+        let record = self.container_instances.remove(key)?;
+        self.container_instances_by_ec2
+            .remove(&(key.0.clone(), record.instance_id.clone()));
+        Some(record)
+    }
+
     pub(super) fn restore_container_instance(
         &mut self,
         scope: Scope,
@@ -352,7 +364,7 @@ impl ContainerInstanceRecord {
         size
     }
 
-    fn row_name(&self) -> String {
+    pub(super) fn row_name(&self) -> String {
         format!("{}/{}", self.cluster, self.id.simple())
     }
 
@@ -477,6 +489,19 @@ fn registered_resources(
 }
 
 impl EcsHandler {
+    pub(super) fn container_terminated_at(
+        &self,
+        scope: &Scope,
+        record: &ContainerInstanceRecord,
+    ) -> Option<SystemTime> {
+        self.container_runtime.as_ref()?.terminated_at(
+            &scope.account,
+            &scope.region,
+            &record.instance_id,
+            &record.boot_id,
+        )
+    }
+
     pub(super) async fn register_container_instance(
         &self,
         mut input: RegisterContainerInstance,
@@ -624,6 +649,9 @@ impl EcsHandler {
         let mut matches = state
             .cluster_container_instances(scope, &cluster)
             .filter(|record| {
+                if self.container_terminated_at(scope, record).is_some() {
+                    return false;
+                }
                 let status_matches = match input.status {
                     None => record.status != ContainerInstanceStatus::Inactive,
                     Some(ListStatus::Active) => record.eligible_for_placement(),
@@ -679,9 +707,10 @@ impl EcsHandler {
         let cluster = cluster_name(scope, input.cluster.as_deref().unwrap_or("default"))?;
         let (records, failures) = {
             let scope = scope.clone();
-            let state = self.state.clone();
+            let handler = self.fork();
+            let now = SystemTime::now();
             tokio::task::spawn_blocking(move || {
-                let state = state.lock().map_err(|_| EcsError::Internal)?;
+                let state = handler.state.lock().map_err(|_| EcsError::Internal)?;
                 active_cluster(&state, &scope, &cluster)?;
                 let mut records = Vec::new();
                 let mut failures = Vec::new();
@@ -694,7 +723,12 @@ impl EcsHandler {
                                     .container_instances
                                     .get(&(scope.clone(), cluster.clone(), id))
                             });
-                    match record {
+                    match record.filter(|record| {
+                        handler
+                            .container_terminated_at(&scope, record)
+                            .and_then(|at| now.duration_since(at).ok())
+                            .is_none_or(|age| age < TERMINATED_INSTANCE_RETENTION)
+                    }) {
                         Some(record) => records.push((
                             record.clone(),
                             state.container_instance_usage(
@@ -743,14 +777,14 @@ impl EcsHandler {
             let mut failures = Vec::new();
             let mut changes = BTreeMap::new();
             for identifier in input.container_instances {
-                let Some(record) =
-                    scope
-                        .container_instance_id(&cluster, &identifier)
-                        .and_then(|id| {
-                            state
-                                .container_instances
-                                .get(&(scope.clone(), cluster.clone(), id))
-                        })
+                let Some(record) = scope
+                    .container_instance_id(&cluster, &identifier)
+                    .and_then(|id| {
+                        state
+                            .container_instances
+                            .get(&(scope.clone(), cluster.clone(), id))
+                    })
+                    .filter(|record| handler.container_terminated_at(&scope, record).is_none())
                 else {
                     failures.push(json!({"arn": identifier, "reason": "MISSING"}));
                     continue;
@@ -799,6 +833,16 @@ impl EcsHandler {
     ) -> Value {
         let mut instances = Vec::with_capacity(records.len());
         for (record, usage) in records {
+            if self.container_terminated_at(scope, &record).is_some() {
+                instances.push(record.response(
+                    scope,
+                    ContainerInstanceStatus::Inactive,
+                    false,
+                    tags_requested,
+                    Default::default(),
+                ));
+                continue;
+            }
             let connected = match &self.container_runtime {
                 Some(runtime) => {
                     runtime
@@ -848,12 +892,8 @@ impl EcsHandler {
                 .map_err(|_| EcsError::Internal)?;
         }
         let mut record = state
-            .container_instances
-            .remove(&key)
+            .remove_container_instance(&key)
             .ok_or(EcsError::Internal)?;
-        state
-            .container_instances_by_ec2
-            .remove(&(scope.clone(), record.instance_id.clone()));
         record.version += 1;
         Ok(
             json!({"containerInstance": record.response(scope, ContainerInstanceStatus::Inactive, false, false, usage)}),
@@ -870,6 +910,7 @@ mod tests {
 
     struct Runtime {
         boot: Mutex<Option<String>>,
+        termination: Mutex<Option<SystemTime>>,
         verified: tokio::sync::Notify,
     }
 
@@ -877,6 +918,7 @@ mod tests {
         fn new(boot: &str) -> Self {
             Self {
                 boot: Mutex::new(Some(boot.into())),
+                termination: Mutex::new(None),
                 verified: tokio::sync::Notify::new(),
             }
         }
@@ -911,6 +953,19 @@ mod tests {
                 && region == REGION
                 && self.boot.lock().unwrap().as_deref() == Some(boot)
         }
+
+        fn terminated_at(
+            &self,
+            account: &str,
+            region: &str,
+            id: &str,
+            boot: &str,
+        ) -> Option<SystemTime> {
+            if (account, region, id, boot) != (ACCOUNT, REGION, "i-terminated", "boot-a") {
+                return None;
+            }
+            *self.termination.lock().unwrap()
+        }
     }
 
     async fn call(handler: &EcsHandler, operation: &str, input: Value) -> (u16, Value) {
@@ -932,6 +987,124 @@ mod tests {
             "instanceIdentityDocument": id,
             "instanceIdentityDocumentSignature": proof,
         })
+    }
+
+    #[tokio::test]
+    async fn terminated_host_no_longer_blocks_cluster_deletion_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let database =
+            Arc::new(locallycloud_state::StateDb::open(dir.path().join("state.sqlite3")).unwrap());
+        let persistence = Arc::new(
+            Persistence::new(
+                database.clone(),
+                locallycloud_state::StateCipher::ephemeral().unwrap(),
+            )
+            .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::new("boot-a"));
+        let mut handler = EcsHandler::new();
+        handler.container_runtime = Some(runtime.clone());
+        handler.persistence = Some(persistence.clone());
+        assert_eq!(
+            call(&handler, "CreateCluster", json!({"clusterName":"hosts"}))
+                .await
+                .0,
+            200
+        );
+        let (_, connected) = call(
+            &handler,
+            "RegisterContainerInstance",
+            registration("hosts", "i-terminated", "boot-a"),
+        )
+        .await;
+        let arn = connected["containerInstance"]["containerInstanceArn"]
+            .as_str()
+            .unwrap();
+        let (_, stopped) = call(
+            &handler,
+            "RegisterContainerInstance",
+            registration("hosts", "i-stopped", "boot-a"),
+        )
+        .await;
+        let stopped_arn = stopped["containerInstance"]["containerInstanceArn"]
+            .as_str()
+            .unwrap();
+
+        *runtime.boot.lock().unwrap() = None;
+        *runtime.termination.lock().unwrap() = Some(SystemTime::now());
+        handler.state = Arc::new(Mutex::new(persistence.restore().unwrap()));
+        let cluster = json!({"cluster":"hosts"});
+        let describe = json!({"cluster":"hosts","containerInstances":[arn, stopped_arn]});
+        let (_, list) = call(&handler, "ListContainerInstances", cluster.clone()).await;
+        assert_eq!(list["containerInstanceArns"], json!([stopped_arn]));
+        let (_, described) = call(&handler, "DescribeContainerInstances", describe.clone()).await;
+        assert_eq!(described["containerInstances"][0]["status"], "INACTIVE");
+        assert_eq!(described["containerInstances"][0]["agentConnected"], false);
+        assert_eq!(described["containerInstances"][1]["status"], "ACTIVE");
+        assert_eq!(described["containerInstances"][1]["agentConnected"], false);
+        let (_, clusters) = call(&handler, "DescribeClusters", json!({"clusters":["hosts"]})).await;
+        assert_eq!(
+            clusters["clusters"][0]["registeredContainerInstancesCount"],
+            1
+        );
+        let (_, rejected) = call(&handler, "DeleteCluster", cluster.clone()).await;
+        assert_eq!(
+            rejected["__type"],
+            "ClusterContainsContainerInstancesException"
+        );
+        assert_eq!(
+            call(
+                &handler,
+                "DeregisterContainerInstance",
+                json!({"cluster":"hosts","containerInstance":stopped_arn})
+            )
+            .await
+            .0,
+            200
+        );
+
+        *runtime.termination.lock().unwrap() =
+            Some(SystemTime::now() - TERMINATED_INSTANCE_RETENTION);
+        let (_, expired) = call(&handler, "DescribeContainerInstances", describe).await;
+        assert_eq!(
+            expired["failures"][0],
+            json!({"arn":arn,"reason":"MISSING"})
+        );
+        database
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_retirement BEFORE DELETE ON ecs_control
+             WHEN OLD.kind = '4container-instance' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            call(&handler, "DeleteCluster", cluster.clone()).await.0,
+            500
+        );
+        let restored = persistence.restore().unwrap();
+        assert_eq!(restored.container_instances.len(), 1);
+        let scope = Scope {
+            account: ACCOUNT.into(),
+            region: REGION.into(),
+        };
+        assert!(active_cluster(&restored, &scope, "hosts").is_ok());
+        database
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_retirement")
+            .unwrap();
+        let (status, deleted) = call(&handler, "DeleteCluster", cluster).await;
+        assert_eq!(status, 200, "{deleted}");
+        assert_eq!(deleted["cluster"]["status"], "INACTIVE");
+        assert_eq!(deleted["cluster"]["registeredContainerInstancesCount"], 0);
+        assert!(persistence
+            .restore()
+            .unwrap()
+            .container_instances
+            .is_empty());
     }
 
     #[tokio::test]

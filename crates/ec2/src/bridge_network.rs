@@ -209,6 +209,7 @@ mod tests {
                 state: InstanceState::Running,
                 tags: BTreeMap::new(),
                 profile: None,
+                ecs_termination: None,
                 endpoint: None,
             },
         );

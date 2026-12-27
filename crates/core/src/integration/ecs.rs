@@ -167,6 +167,17 @@ pub trait ContainerInstanceRuntime: Send + Sync {
         boot_id: &str,
     ) -> bool;
 
+    /// Report a completed termination of this exact connected EC2 boot.
+    fn terminated_at(
+        &self,
+        _account: &str,
+        _region: &str,
+        _instance_id: &str,
+        _boot_id: &str,
+    ) -> Option<std::time::SystemTime> {
+        None
+    }
+
     /// Verify that a task's subnet is compatible with the selected live boot.
     async fn can_place(
         &self,
