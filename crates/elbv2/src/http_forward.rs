@@ -93,14 +93,14 @@ enum ConnectionSide {
     Target,
 }
 
-struct MeteredIo {
-    socket: TcpStream,
+struct MeteredIo<I> {
+    socket: I,
     connection: Option<(Arc<Traffic>, u64)>,
     side: ConnectionSide,
 }
 
-impl MeteredIo {
-    fn new(socket: TcpStream, traffic: Option<Arc<Traffic>>, side: ConnectionSide) -> Self {
+impl<I> MeteredIo<I> {
+    fn new(socket: I, traffic: Option<Arc<Traffic>>, side: ConnectionSide) -> Self {
         let connection = traffic.map(|traffic| {
             let start = traffic.now_ms();
             traffic.count(start, |hour| hour.new_connections += 1);
@@ -129,7 +129,7 @@ impl MeteredIo {
     }
 }
 
-impl Drop for MeteredIo {
+impl<I> Drop for MeteredIo<I> {
     fn drop(&mut self) {
         if let Some((traffic, start)) = &self.connection {
             traffic.count_duration(*start, traffic.now_ms());
@@ -137,7 +137,7 @@ impl Drop for MeteredIo {
     }
 }
 
-impl AsyncRead for MeteredIo {
+impl<I: AsyncRead + Unpin> AsyncRead for MeteredIo<I> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -155,7 +155,7 @@ impl AsyncRead for MeteredIo {
     }
 }
 
-impl AsyncWrite for MeteredIo {
+impl<I: AsyncWrite + Unpin> AsyncWrite for MeteredIo<I> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -189,8 +189,9 @@ impl AsyncWrite for MeteredIo {
     }
 }
 
-pub(super) async fn serve<F, Fut>(client: TcpStream, connect: F, target: Option<Arc<TrafficTarget>>)
+pub(super) async fn serve<I, F, Fut>(client: I, connect: F, target: Option<Arc<TrafficTarget>>)
 where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn(String, String, Option<Arc<Traffic>>) -> Fut + Send + Sync,
     Fut: Future<Output = Option<TcpStream>> + Send,
 {
@@ -237,6 +238,40 @@ where
         }
     })
     .await;
+}
+
+/// Use the listener's ordinary HTTP parser over an in-process connection.
+pub(super) async fn origin_request(
+    listener: &tokio::sync::mpsc::Sender<tokio::io::DuplexStream>,
+    mut request: Request<Body>,
+) -> Option<Response<Body>> {
+    let permit = match listener.try_reserve() {
+        Ok(permit) => permit,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            return Some(empty(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return None,
+    };
+    let (client, ingress) = tokio::io::duplex(MAX_HEAD_BYTES);
+    permit.send(ingress);
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(MAX_HEAD_BYTES)
+        .handshake(TokioIo::new(client))
+        .await
+        .ok()?;
+    let driver = Driver(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    request
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    let response = sender.send_request(request).await.ok()?;
+    Some(response.map(|body| {
+        Body::new(ForwardBody {
+            body: Body::new(Limited::new(body, MAX_BODY_BYTES)),
+            _driver: driver,
+        })
+    }))
 }
 
 async fn forward<F, Fut>(

@@ -1,4 +1,5 @@
 //! Origin selection and request admission for the CloudFront viewer.
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use axum::response::Response;
@@ -11,12 +12,23 @@ use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 
 use super::{only_children, optional_default, Node};
 
-const API_GATEWAY_ORIGIN_TIMEOUT: Duration = Duration::from_secs(30);
+const CUSTOM_ORIGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub(super) enum Origin {
-    S3 { bucket: String, region: String },
-    ApiGateway { host: HeaderValue, prefix: String },
+    S3 {
+        bucket: String,
+        region: String,
+    },
+    ApiGateway {
+        host: HeaderValue,
+        prefix: String,
+    },
+    Alb {
+        address: Ipv4Addr,
+        port: u16,
+        prefix: String,
+    },
 }
 
 impl Origin {
@@ -67,12 +79,9 @@ impl Origin {
                 optional_default(config, "OriginKeepaliveTimeout", "5")?;
                 optional_default(config, "OriginHttpVersion", "http1.1")?;
                 optional_default(config, "IpAddressType", "ipv4")?;
-                if config.value("HTTPPort")? != "80"
-                    || config.value("HTTPSPort")? != "443"
-                    || config.value("OriginProtocolPolicy")? != "https-only"
-                {
-                    return Err("InvalidArgument");
-                }
+                let http_port = parse_port(config.value("HTTPPort")?)?;
+                let https_port = parse_port(config.value("HTTPSPort")?)?;
+                let protocol_policy = config.value("OriginProtocolPolicy")?;
                 if let Some(ssl) = config.child("OriginSslProtocols") {
                     only_children(ssl, &["Quantity", "Items"])?;
                     let items = ssl.child("Items").ok_or("InvalidArgument")?;
@@ -86,6 +95,37 @@ impl Origin {
                         return Err("InvalidArgument");
                     }
                 }
+                if !path.is_empty()
+                    && (!path.starts_with('/')
+                        || path.starts_with("//")
+                        || path.len() > 255
+                        || path.parse::<Uri>().ok().is_none_or(|uri| {
+                            uri.scheme().is_some()
+                                || uri.authority().is_some()
+                                || uri.query().is_some()
+                                || uri.path() != path
+                        }))
+                {
+                    return Err("InvalidArgument");
+                }
+                let prefix = path.trim_end_matches('/').to_owned();
+                if let Ok(address) = host.parse::<Ipv4Addr>() {
+                    if !address.is_loopback() || protocol_policy != "http-only" {
+                        return Err("InvalidArgument");
+                    }
+                    return Ok(Self::Alb {
+                        address,
+                        port: http_port,
+                        prefix,
+                    });
+                }
+                if http_port != 80
+                    || https_port != 443
+                    || protocol_policy != "https-only"
+                    || !permitted_invoke_path(path)
+                {
+                    return Err("InvalidArgument");
+                }
                 let (id, suffix) = host.split_once(".execute-api.").ok_or("InvalidArgument")?;
                 let region = suffix
                     .strip_suffix(".amazonaws.com")
@@ -97,23 +137,9 @@ impl Origin {
                 {
                     return Err("InvalidArgument");
                 }
-                if !path.is_empty()
-                    && (!path.starts_with('/')
-                        || path.starts_with("//")
-                        || path.len() > 255
-                        || path.parse::<Uri>().ok().is_none_or(|uri| {
-                            uri.scheme().is_some()
-                                || uri.authority().is_some()
-                                || uri.query().is_some()
-                                || uri.path() != path
-                        })
-                        || !permitted_invoke_path(path))
-                {
-                    return Err("InvalidArgument");
-                }
                 Ok(Self::ApiGateway {
                     host: HeaderValue::from_str(host).map_err(|_| "InvalidArgument")?,
-                    prefix: path.trim_end_matches('/').into(),
+                    prefix,
                 })
             }
             _ => Err("InvalidArgument"),
@@ -121,8 +147,16 @@ impl Origin {
     }
 
     pub(super) fn default_path_is_available(&self) -> bool {
-        matches!(self, Self::ApiGateway { .. })
+        !matches!(self, Self::S3 { .. })
     }
+}
+
+fn parse_port(value: &str) -> Result<u16, &'static str> {
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port > 0)
+        .ok_or("InvalidArgument")
 }
 
 fn label_byte(byte: u8) -> bool {
@@ -213,7 +247,7 @@ impl Origin {
                 headers.insert("host", host.clone());
                 // The distribution forwards an ordinary public invocation with no caller identity.
                 tokio::time::timeout(
-                    API_GATEWAY_ORIGIN_TIMEOUT,
+                    CUSTOM_ORIGIN_TIMEOUT,
                     dispatcher.dispatch(
                         &viewer.method,
                         &target,
@@ -224,6 +258,28 @@ impl Origin {
                 )
                 .await
                 .map_err(|_| 504)
+            }
+            Self::Alb {
+                address,
+                port,
+                prefix,
+            } => {
+                let alb = registry
+                    .alb_origin_api(&ServiceName::new("elasticloadbalancing"))
+                    .ok_or(502u16)?;
+                let request = http::Request::builder()
+                    .method(viewer.method.clone())
+                    .uri(format!("{prefix}{}", uri.path()))
+                    .header("host", address.to_string())
+                    .body(axum::body::Body::empty())
+                    .map_err(|_| 400u16)?;
+                tokio::time::timeout(
+                    CUSTOM_ORIGIN_TIMEOUT,
+                    alb.request(account, *address, *port, request),
+                )
+                .await
+                .map_err(|_| 504u16)?
+                .ok_or(502)
             }
         }
     }

@@ -7,6 +7,7 @@
 
 use crate::audit::{CompletionObserver, DispatchOutcome};
 use crate::handler::NativeHandler;
+use crate::integration::alb::{AlbOriginApi, ALB_ORIGIN_API_VERSION};
 use crate::integration::authorization::{AuthorizationEvaluator, AUTHORIZATION_EVALUATOR_VERSION};
 use crate::integration::dynamodb::{DynamoDbStreamsApi, DYNAMODB_STREAMS_API_VERSION};
 use crate::integration::ecr::{EcrImageApi, ECR_IMAGE_API_VERSION};
@@ -97,6 +98,7 @@ pub struct ServiceEntry {
     dynamodb_streams_api: Option<Arc<dyn DynamoDbStreamsApi>>,
     s3_delivery_api: Option<Arc<dyn S3DeliveryAuthorizationApi>>,
     ecr_image_api: Option<Arc<dyn EcrImageApi>>,
+    alb_origin_api: Option<Arc<dyn AlbOriginApi>>,
     organizations_api: Option<Arc<dyn OrganizationsApi>>,
     resource_sharing_api: Option<Arc<dyn ResourceSharingApi>>,
     subnet_inventory: Option<Arc<dyn SubnetInventory>>,
@@ -113,6 +115,7 @@ struct NativeCapabilities {
     dynamodb_streams_api: Option<Arc<dyn DynamoDbStreamsApi>>,
     s3_delivery_api: Option<Arc<dyn S3DeliveryAuthorizationApi>>,
     ecr_image_api: Option<Arc<dyn EcrImageApi>>,
+    alb_origin_api: Option<Arc<dyn AlbOriginApi>>,
     organizations_api: Option<Arc<dyn OrganizationsApi>>,
     resource_sharing_api: Option<Arc<dyn ResourceSharingApi>>,
     subnet_inventory: Option<Arc<dyn SubnetInventory>>,
@@ -319,6 +322,7 @@ impl ServiceRegistry {
                 dynamodb_streams_api: None,
                 s3_delivery_api: None,
                 ecr_image_api: None,
+                alb_origin_api: None,
                 organizations_api: None,
                 resource_sharing_api: None,
                 subnet_inventory: None,
@@ -476,6 +480,7 @@ impl ServiceRegistry {
             dynamodb_streams_api,
             s3_delivery_api,
             ecr_image_api,
+            alb_origin_api,
             organizations_api,
             resource_sharing_api,
             subnet_inventory,
@@ -495,6 +500,7 @@ impl ServiceRegistry {
                 dynamodb_streams_api,
                 s3_delivery_api,
                 ecr_image_api,
+                alb_origin_api,
                 organizations_api,
                 resource_sharing_api,
                 subnet_inventory,
@@ -641,6 +647,37 @@ impl ServiceRegistry {
                 .ecr_image_api
                 .as_ref()
                 .filter(|api| api.version() == ECR_IMAGE_API_VERSION)
+                .cloned()
+        })
+    }
+
+    pub fn register_native_with_alb_origin_api(
+        &self,
+        name: ServiceName,
+        metadata: ServiceMetadata,
+        handler: Arc<dyn NativeHandler>,
+        api: Arc<dyn AlbOriginApi>,
+    ) {
+        self.register_native_entry(
+            name,
+            metadata,
+            handler,
+            NativeCapabilities {
+                alb_origin_api: Some(api),
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn alb_origin_api(&self, name: &ServiceName) -> Option<Arc<dyn AlbOriginApi>> {
+        self.services.get(name).and_then(|entry| {
+            if entry.disposition != Disposition::Native || entry.handler.is_none() {
+                return None;
+            }
+            entry
+                .alb_origin_api
+                .as_ref()
+                .filter(|api| api.version() == ALB_ORIGIN_API_VERSION)
                 .cloned()
         })
     }

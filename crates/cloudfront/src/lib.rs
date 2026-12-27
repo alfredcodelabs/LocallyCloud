@@ -1876,6 +1876,14 @@ mod tests {
         ));
         let other_host = config.replace("probe.execute-api.us-west-2.amazonaws.com", "127.0.0.1");
         assert!(parse_config(other_host.as_bytes()).is_err());
+        let alb = other_host
+            .replace("<HTTPPort>80</HTTPPort>", "<HTTPPort>18080</HTTPPort>")
+            .replace("https-only", "http-only");
+        assert!(matches!(
+            parse_config(alb.as_bytes()).unwrap().origin,
+            Origin::Alb { port: 18080, .. }
+        ));
+        assert!(parse_config(alb.replace("127.0.0.1", "192.0.2.1").as_bytes()).is_err());
         let created = cloudfront
             .process(&request(
                 Method::POST,

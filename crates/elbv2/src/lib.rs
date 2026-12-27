@@ -10,13 +10,15 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::response::Response;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+use locallycloud_core::integration::alb::AlbOriginApi;
 use locallycloud_core::integration::authorization::AuthorizationRequest;
 use locallycloud_core::integration::identity::trusted_role;
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, Duration, Instant};
 use uuid::Uuid;
@@ -320,6 +322,7 @@ struct Listener {
     target_group_arn: String,
     port: u16,
     task: JoinHandle<()>,
+    origin_ingress: mpsc::Sender<DuplexStream>,
     rules: Arc<Mutex<rules::Rules>>,
 }
 
@@ -1480,13 +1483,15 @@ impl Elbv2Handler {
             });
             persistence.save(&scope, "alb", &alb.name, &saved)?;
         }
-        let task = tokio::spawn(run_listener(listener, context));
+        let (origin_ingress, requests) = mpsc::channel(MAX_LISTENER_TASKS);
+        let task = tokio::spawn(run_listener(listener, context, requests));
         let listener = Listener {
             arn,
             lb_arn: lb_arn_owned.clone(),
             target_group_arn,
             port,
             task,
+            origin_ingress,
             rules,
         };
         let result = format!("<Listeners>{}</Listeners>", listener.xml());
@@ -2158,6 +2163,40 @@ pub fn register_with_vpc_preflight(
     register_handler(registry, handler)
 }
 
+#[async_trait]
+impl AlbOriginApi for Elbv2Handler {
+    async fn request(
+        &self,
+        account: &str,
+        address: Ipv4Addr,
+        port: u16,
+        request: http::Request<Body>,
+    ) -> Option<Response> {
+        if !matches!(*request.method(), http::Method::GET | http::Method::HEAD) {
+            return None;
+        }
+        let state = self.albs.clone();
+        let account = account.to_owned();
+        let ingress = tokio::task::spawn_blocking(move || {
+            let state = state.lock().ok()?;
+            state
+                .load_balancers
+                .iter()
+                .filter(|((owner, _), _)| owner == &account)
+                .flat_map(|(_, balancers)| balancers.values())
+                .find(|alb| {
+                    alb.scheme == AlbScheme::InternetFacing && alb.endpoint.bind_ip == address
+                })
+                .and_then(|alb| alb.listeners.get(&port))
+                .map(|listener| listener.origin_ingress.clone())
+        })
+        .await
+        .ok()
+        .flatten()?;
+        http_forward::origin_request(&ingress, request).await
+    }
+}
+
 fn register_handler(
     registry: &Arc<ServiceRegistry>,
     handler: Arc<Elbv2Handler>,
@@ -2165,9 +2204,10 @@ fn register_handler(
     let mut wired = (*handler).clone();
     wired.registry = Arc::downgrade(registry);
     let wired = Arc::new(wired);
-    registry.register_native(
+    registry.register_native_with_alb_origin_api(
         ServiceName::new("elasticloadbalancing"),
         ServiceMetadata::new(AwsProtocol::Query, None),
+        wired.clone(),
         wired.clone(),
     );
     wired
@@ -2546,7 +2586,11 @@ impl ListenerContext {
     }
 }
 
-async fn run_listener(listener: TcpListener, context: ListenerContext) {
+async fn run_listener(
+    listener: TcpListener,
+    context: ListenerContext,
+    mut origin_ingress: mpsc::Receiver<DuplexStream>,
+) {
     while !context.ready.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -2564,27 +2608,54 @@ async fn run_listener(listener: TcpListener, context: ListenerContext) {
                 }
             }
             accepted = listener.accept() => {
-                let Ok((mut client, source)) = accepted else { break; };
-                if tasks.len() >= MAX_LISTENER_TASKS {
-                    let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    continue;
-                }
+                let Ok((client, source)) = accepted else { break; };
                 let std::net::IpAddr::V4(source_ip) = source.ip() else { continue; };
-                if !context.network.allows_ingress(&context.account, &context.region, &context.group_ids, source_ip, context.port) {
-                    continue;
-                }
-                let context = context.clone();
-                tasks.spawn(async move {
-                    let traffic = context.traffic.clone();
-                    http_forward::serve(client, move |host, path, meter| {
-                        let context = context.clone();
-                        async move { context.connect_request(&host, &path, meter.as_deref()).await }
-                    }, traffic).await;
-                });
+                admit_connection(client, source_ip, &context, &mut tasks).await;
+            }
+            Some(client) = origin_ingress.recv() => {
+                admit_connection(client, Ipv4Addr::LOCALHOST, &context, &mut tasks).await;
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
+}
+
+async fn admit_connection<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut client: I,
+    source_ip: Ipv4Addr,
+    context: &Arc<ListenerContext>,
+    tasks: &mut JoinSet<()>,
+) {
+    if tasks.len() >= MAX_LISTENER_TASKS {
+        let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return;
+    }
+    if !context.network.allows_ingress(
+        &context.account,
+        &context.region,
+        &context.group_ids,
+        source_ip,
+        context.port,
+    ) {
+        return;
+    }
+    let context = context.clone();
+    tasks.spawn(async move {
+        let traffic = context.traffic.clone();
+        http_forward::serve(
+            client,
+            move |host, path, meter| {
+                let context = context.clone();
+                async move {
+                    context
+                        .connect_request(&host, &path, meter.as_deref())
+                        .await
+                }
+            },
+            traffic,
+        )
+        .await;
+    });
 }
 
 #[cfg(test)]
@@ -3350,7 +3421,7 @@ mod tests {
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend.local_addr().unwrap();
         let backend_task = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (mut stream, _) = backend.accept().await.unwrap();
                 let mut request = [0u8; 512];
                 let n = stream.read(&mut request).await.unwrap();
@@ -3375,7 +3446,7 @@ mod tests {
         let free = std::net::TcpListener::bind("127.1.1.1:0").unwrap();
         let listener_port = free.local_addr().unwrap().port();
         drop(free);
-        let create_lb = "Action=CreateLoadBalancer&Version=2015-12-01&Name=my-alb&Type=application&Scheme=internal&IpAddressType=ipv4&Subnets.member.1=subnet-a&Subnets.member.2=subnet-b&SecurityGroups.member.1=sg-1";
+        let create_lb = "Action=CreateLoadBalancer&Version=2015-12-01&Name=my-alb&Type=application&Scheme=internet-facing&IpAddressType=ipv4&Subnets.member.1=subnet-a&Subnets.member.2=subnet-b&SecurityGroups.member.1=sg-1";
         let (status, lb) = run(&handler, create_lb, "111111111111", "us-east-1").await;
         assert_eq!(status, 200, "{lb}");
         assert!(lb.contains("<DNSName>127.1.1.1</DNSName>"));
@@ -3413,7 +3484,24 @@ mod tests {
             .split("</ListenerArn>")
             .next()
             .unwrap();
-        let socket = SocketAddr::from((Ipv4Addr::new(127, 1, 1, 1), listener_port));
+        let address = Ipv4Addr::new(127, 1, 1, 1);
+        let socket = SocketAddr::from((address, listener_port));
+        let origin_request = || {
+            http::Request::builder()
+                .uri("/")
+                .header("host", address.to_string())
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(handler
+            .request("222222222222", address, listener_port, origin_request())
+            .await
+            .is_none());
+        let origin = handler
+            .request("111111111111", address, listener_port, origin_request())
+            .await
+            .unwrap();
+        assert_eq!(origin.status(), 503);
         let mut client = TcpStream::connect(socket).await.unwrap();
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
@@ -3461,6 +3549,15 @@ mod tests {
             String::from_utf8_lossy(&response)
         );
         assert!(response.ends_with(b"OK"));
+        let origin = handler
+            .request("111111111111", address, listener_port, origin_request())
+            .await
+            .unwrap();
+        assert_eq!(origin.status(), 200);
+        assert_eq!(
+            axum::body::to_bytes(origin.into_body(), 16).await.unwrap(),
+            "OK"
+        );
         let health =
             format!("Action=DescribeTargetHealth&Version=2015-12-01&TargetGroupArn={tg_arn}");
         let (_, described) = run(&handler, &health, "111111111111", "us-east-1").await;
@@ -3482,6 +3579,10 @@ mod tests {
             200
         );
         assert!(TcpStream::connect(socket).await.is_err());
+        assert!(handler
+            .request("111111111111", address, listener_port, origin_request())
+            .await
+            .is_none());
         assert_eq!(
             run(&handler, &delete_tg, "111111111111", "us-east-1")
                 .await
@@ -3732,6 +3833,7 @@ mod tests {
                 port: socket.port(),
                 traffic: None,
             },
+            mpsc::channel(1).1,
         ));
         async fn wait_health(handler: &Elbv2Handler, expected: HealthState) {
             timeout(Duration::from_secs(5), async {
