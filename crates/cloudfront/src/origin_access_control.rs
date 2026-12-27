@@ -1,7 +1,9 @@
 //! CloudFront OriginAccessControl REST/XML control plane.
 
 use super::{error, escape, only_children, parse_xml_with_text, xml_response};
-use super::{CloudFrontHandler, Config, Method, Response, ServiceRequest, State, Uuid, NS};
+use super::{
+    CloudFrontHandler, Config, ListPage, Method, Response, ServiceRequest, State, Uuid, NS,
+};
 
 const COLLECTION: &str = "/2020-05-31/origin-access-control";
 const ACCOUNT_QUOTA: usize = 100;
@@ -335,35 +337,11 @@ impl CloudFrontHandler {
     }
 
     fn list_origin_access_controls(&self, request: &ServiceRequest) -> Response {
-        let mut marker = None;
-        let mut max_items = None;
-        for query in request
-            .uri
-            .query()
-            .unwrap_or_default()
-            .split('&')
-            .filter(|part| !part.is_empty())
-        {
-            match query.split_once('=') {
-                Some(("Marker", value))
-                    if marker.is_none() && value.bytes().all(|b| b.is_ascii_alphanumeric()) =>
-                {
-                    marker = Some(value)
-                }
-                Some(("MaxItems", value)) if max_items.is_none() => {
-                    let Ok(limit) = value.parse::<usize>() else {
-                        return error("InvalidArgument", 400);
-                    };
-                    if limit == 0 {
-                        return error("InvalidArgument", 400);
-                    }
-                    max_items = Some(limit);
-                }
-                _ => return error("InvalidArgument", 400),
-            }
-        }
-        let marker = marker.unwrap_or_default();
-        let max_items = max_items.unwrap_or(MAX_LIST_ITEMS);
+        let Some(ListPage { marker, max_items }) =
+            ListPage::parse(request.uri.query(), MAX_LIST_ITEMS).filter(|page| page.max_items > 0)
+        else {
+            return error("InvalidArgument", 400);
+        };
         let state = self.state.blocking_lock();
         let mut controls = state
             .origin_access_controls
@@ -602,6 +580,7 @@ mod tests {
         let base = format!("{}/distribution", super::super::API);
         for (method, path) in [
             (Method::POST, base.clone()),
+            (Method::GET, base.clone()),
             (Method::PUT, format!("{base}/E123/config")),
             (Method::DELETE, format!("{base}/E123")),
         ] {

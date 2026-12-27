@@ -2,6 +2,7 @@
 //! Unsupported configuration is rejected before publishing any distribution.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,7 @@ const MAX_OBJECT_BYTES: usize = 1024 * 1024;
 const MAX_VIEWER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XML_NODES: usize = 256;
 const MAX_XML_DEPTH: usize = 32;
+const MAX_DISTRIBUTION_PAGE_SIZE: usize = 100;
 // Canonical XML can expand each input byte to an entity, add the namespace,
 // and synthesize the OriginGroups and Quantity elements.
 const MAX_STORED_CONFIG_BYTES: usize = MAX_BODY * "&quot;".len() + NS.len() + 128;
@@ -202,6 +204,39 @@ struct State {
     distributions: BTreeMap<String, Distribution>,
     caller_refs: HashMap<(String, String), String>,
     origin_access_controls: HashMap<String, BTreeMap<String, OriginAccessControl>>,
+}
+
+struct ListPage<'a> {
+    marker: &'a str,
+    max_items: usize,
+}
+
+impl<'a> ListPage<'a> {
+    fn parse(query: Option<&'a str>, default_size: usize) -> Option<Self> {
+        let mut marker = None;
+        let mut max_items = None;
+        for pair in query
+            .unwrap_or_default()
+            .split('&')
+            .filter(|s| !s.is_empty())
+        {
+            match pair.split_once('=')? {
+                ("Marker", value)
+                    if marker.is_none() && value.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+                {
+                    marker = Some(value);
+                }
+                ("MaxItems", value) if max_items.is_none() => {
+                    max_items = Some(value.parse::<usize>().ok()?);
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            marker: marker.unwrap_or_default(),
+            max_items: max_items.unwrap_or(default_size),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -467,17 +502,35 @@ impl CloudFrontHandler {
     }
 
     fn list(&self, request: &ServiceRequest) -> Response {
+        if !self.authorize_control_plane(request, "cloudfront:ListDistributions", "*".into()) {
+            return error("AccessDenied", 403);
+        }
+        let Some(ListPage { marker, max_items }) =
+            ListPage::parse(request.uri.query(), MAX_DISTRIBUTION_PAGE_SIZE)
+        else {
+            return error("InvalidArgument", 400);
+        };
         let state = self.state.blocking_lock();
-        let list: Vec<&Distribution> = state
+        let mut distributions = state
             .distributions
-            .values()
-            .filter(|d| d.account == request.account_id)
+            .range::<str, _>((Excluded(marker), Unbounded))
+            .map(|(_, distribution)| distribution)
+            .filter(|distribution| distribution.account == request.account_id);
+        let page: Vec<_> = distributions
+            .by_ref()
+            .take(max_items.min(MAX_DISTRIBUTION_PAGE_SIZE))
             .collect();
-        let items = list
+        let truncated = distributions.next().is_some();
+        let next_marker = page
+            .last()
+            .filter(|_| truncated)
+            .map(|distribution| format!("<NextMarker>{}</NextMarker>", distribution.id))
+            .unwrap_or_default();
+        let items = page
             .iter()
-            .map(|d| distribution_summary_xml(d))
+            .map(|distribution| distribution_summary_xml(distribution))
             .collect::<String>();
-        let xml = format!("<DistributionList xmlns=\"{NS}\"><Marker></Marker><MaxItems>1000</MaxItems><IsTruncated>false</IsTruncated><Quantity>{}</Quantity><Items>{items}</Items></DistributionList>", list.len());
+        let xml = format!("<DistributionList xmlns=\"{NS}\"><Marker>{marker}</Marker><MaxItems>{max_items}</MaxItems><IsTruncated>{truncated}</IsTruncated><Quantity>{}</Quantity><Items>{items}</Items>{next_marker}</DistributionList>", page.len());
         xml_response(200, &xml, None, None, None)
     }
 
@@ -1054,7 +1107,11 @@ fn config_error(code: &str) -> Response {
 }
 
 fn error(code: &str, status: u16) -> Response {
-    let xml = format!("<ErrorResponse xmlns=\"{NS}\"><Error><Type>Sender</Type><Code>{code}</Code><Message>{code}</Message></Error><RequestId>locallycloud</RequestId></ErrorResponse>");
+    let message = match code {
+        cache_policy::NOT_FOUND => "The cache policy does not exist.",
+        _ => code,
+    };
+    let xml = format!("<ErrorResponse xmlns=\"{NS}\"><Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error><RequestId>locallycloud</RequestId></ErrorResponse>");
     xml_response(status, &xml, None, None, None)
 }
 fn viewer_error(status: u16) -> Response {
@@ -2011,6 +2068,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_distributions_paginates_within_the_request_account() {
+        let registry = ServiceRegistry::with_known_services();
+        let cloudfront = CloudFrontHandler::new(&registry);
+        let path = format!("{API}/distribution");
+        for (reference, account) in [
+            ("first", "000000000000"),
+            ("second", "000000000000"),
+            ("foreign", "111111111111"),
+        ] {
+            let config = format!(
+                "<DistributionConfig><CallerReference>{reference}</CallerReference><Comment/><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>s3</Id><DomainName>bucket.s3.us-east-1.amazonaws.com</DomainName><S3OriginConfig/></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>s3</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy></DefaultCacheBehavior></DistributionConfig>"
+            );
+            let mut create = request(Method::POST, &path, config, None);
+            create.account_id = account.into();
+            assert_eq!(cloudfront.process(&create).await.status(), 201);
+        }
+
+        // https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ListDistributions.html
+        let mut marker = String::new();
+        let mut seen = Vec::new();
+        for truncated in ["true", "false"] {
+            let list = request(
+                Method::GET,
+                &format!("{path}?MaxItems=1&Marker={marker}"),
+                Bytes::new(),
+                None,
+            );
+            let response = cloudfront.process(&list).await;
+            assert_eq!(response.status(), 200);
+            let body = to_bytes(response.into_body(), MAX_BODY).await.unwrap();
+            let page = parse_xml_with_text(&body, false).unwrap();
+            assert_eq!(page.child("Marker").unwrap().text, marker);
+            assert_eq!(page.value("IsTruncated").unwrap(), truncated);
+            assert_eq!(page.quantity().unwrap(), 1);
+            assert_eq!(page.value("MaxItems").unwrap(), "1");
+            let [entry] = page.child("Items").unwrap().children.as_slice() else {
+                panic!("expected one distribution");
+            };
+            assert!(entry.value("ARN").unwrap().contains("::000000000000:"));
+            let id = entry.value("Id").unwrap();
+            if truncated == "true" {
+                assert_eq!(page.value("NextMarker").unwrap(), id);
+                marker = id.to_owned();
+            } else {
+                assert!(page.child("NextMarker").is_none());
+            }
+            seen.push(id.to_owned());
+        }
+        assert!(seen[0] < seen[1]);
+        let zero = request(
+            Method::GET,
+            &format!("{path}?MaxItems=0"),
+            Bytes::new(),
+            None,
+        );
+        let empty = cloudfront.process(&zero).await;
+        assert_eq!(empty.status(), 200);
+        let body = to_bytes(empty.into_body(), MAX_BODY).await.unwrap();
+        let page = parse_xml_with_text(&body, false).unwrap();
+        assert_eq!(page.quantity().unwrap(), 0);
+        assert_eq!(page.value("MaxItems").unwrap(), "0");
+        assert!(page.child("NextMarker").is_none());
+        let invalid = request(Method::GET, &format!("{path}?MaxItems=-1"), "", None);
+        assert_eq!(cloudfront.process(&invalid).await.status(), 400);
+    }
+
+    #[tokio::test]
     async fn managed_cache_policy_is_readable_and_unknown_ids_use_the_cache_policy_error() {
         let registry = ServiceRegistry::with_known_services();
         let cloudfront = CloudFrontHandler::new(&registry);
@@ -2043,19 +2167,22 @@ mod tests {
         assert!(config.contains("<DefaultTTL>86400</DefaultTTL>"));
         assert!(config.contains("<EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli>"));
 
-        let missing = cloudfront
-            .process(&request(
-                Method::GET,
-                &format!("{API}/cache-policy/missing"),
-                Bytes::new(),
-                None,
-            ))
-            .await;
-        assert_eq!(missing.status(), 404);
-        let body = to_bytes(missing.into_body(), MAX_BODY).await.unwrap();
-        assert!(std::str::from_utf8(&body)
-            .unwrap()
-            .contains("<Code>NoSuchCachePolicy</Code>"));
+        // https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_GetCachePolicy.html
+        for suffix in ["", "/config"] {
+            let missing = cloudfront
+                .process(&request(
+                    Method::GET,
+                    &format!("{API}/cache-policy/missing{suffix}"),
+                    Bytes::new(),
+                    None,
+                ))
+                .await;
+            assert_eq!(missing.status(), 404);
+            let body = to_bytes(missing.into_body(), MAX_BODY).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(body.contains("<Code>NoSuchCachePolicy</Code>"));
+            assert!(body.contains("<Message>The cache policy does not exist.</Message>"));
+        }
     }
 
     #[tokio::test]
