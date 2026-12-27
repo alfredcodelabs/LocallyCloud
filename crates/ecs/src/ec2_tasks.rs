@@ -2,8 +2,6 @@
 use super::*;
 use serde::Serialize;
 
-// Local diagnostic history per EC2 replica service, independent of API quotas.
-const MAX_STOPPED_SERVICE_TASKS: usize = 32;
 pub(super) const EC2_TASK_KIND: &str = "5ec2-task";
 // https://repost.aws/knowledge-center/ecs-schedule-issues-tasks-ec2
 const NO_REGISTERED_CAPACITY: &str = "No Container Instances were found in your cluster.";
@@ -291,32 +289,7 @@ impl EcsHandler {
         state
             .tasks
             .insert((scope.clone(), arn.to_owned()), record.clone());
-        if let Some(service) = record
-            .service_name
-            .as_deref()
-            .filter(|_| record.status == "STOPPED")
-        {
-            let mut history = state
-                .tasks
-                .iter()
-                .filter(|((owner, id), task)| {
-                    owner == scope
-                        && id != arn
-                        && task.ec2.is_some()
-                        && task.cluster == record.cluster
-                        && task.status == "STOPPED"
-                        && task.service_name.as_deref() == Some(service)
-                })
-                .map(|(key, task)| (task.started_at, key.clone()))
-                .collect::<Vec<_>>();
-            let excess = history.len().saturating_sub(MAX_STOPPED_SERVICE_TASKS - 1);
-            if excess > 0 {
-                history.sort_unstable();
-                for (_, key) in history.into_iter().take(excess) {
-                    state.tasks.remove(&key);
-                }
-            }
-        }
+        state.prune_stopped_service_tasks(scope, arn, record);
         Ok(())
     }
 

@@ -1518,7 +1518,7 @@ async fn container_secrets_use_the_execution_role_and_stay_out_of_task_readback(
         }
     }
 
-    let (mut handler, _, queries) = fixture();
+    let (mut handler, _, queries, _directory, database) = persistent_fixture().await;
     let runtime = enable_execution(&mut handler);
     let registry = handler.registry.upgrade().unwrap();
     InternalDispatcher::ensure_standalone(&registry);
@@ -1568,30 +1568,105 @@ async fn container_secrets_use_the_execution_role_and_stay_out_of_task_readback(
         .unwrap()
     };
 
-    for (outcome, expected) in [
-        (ParameterRead::TrustDenied, "Execution role trust denied"),
-        (ParameterRead::Denied, "Access denied"),
-        (ParameterRead::Missing, "Parameter not found"),
+    for (outcome, token, expected) in [
+        (
+            ParameterRead::TrustDenied,
+            "trust-denied",
+            "Execution role trust denied",
+        ),
+        (ParameterRead::Denied, "access-denied", "Access denied"),
+        (ParameterRead::Missing, "missing", "Parameter not found"),
     ] {
         policy.deny_parameter_trust.store(
             matches!(outcome, ParameterRead::TrustDenied),
             Ordering::SeqCst,
         );
         *secrets.0.lock().unwrap() = outcome;
-        let error = handler
-            .run_task(request(), &scope(), None)
-            .await
-            .unwrap_err();
-        let EcsError::Client(message) = error else {
-            panic!("unexpected secret error: {error:?}");
+        let with_token = || {
+            let mut input: RunTask = request();
+            input.client_token = Some(token.to_owned());
+            input
         };
+        let response = handler
+            .run_task(with_token(), &scope(), None)
+            .await
+            .unwrap();
+        let failure = &response["failures"][0];
+        assert_eq!(response["tasks"], json!([]));
+        assert_eq!(failure["reason"], "RESOURCE:INIT_ERROR");
+        let message = failure["detail"].as_str().unwrap();
+        // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/stopped-tasks-error-messages-updates.html
+        assert!(message.starts_with("ResourceInitializationError:"));
         assert!(message.contains("ssm:GetParameters"));
         assert!(message.contains(PARAMETER_ARN));
         assert!(message.contains(expected));
         assert!(!message.contains(VALUE));
+        let described = handler
+            .describe_tasks(
+                serde_json::from_value(json!({
+                    "cluster":"web", "tasks":[failure["arn"]],
+                }))
+                .unwrap(),
+                &scope(),
+            )
+            .await
+            .unwrap();
+        let task = &described["tasks"][0];
+        assert_eq!(task["lastStatus"], "STOPPED");
+        assert_eq!(task["stopCode"], "TaskFailedToStart");
+        assert_eq!(task["stoppedReason"], message);
+        let replayed = handler
+            .run_task(with_token(), &scope(), None)
+            .await
+            .unwrap();
+        assert_eq!(&replayed["tasks"][0], task);
         assert!(runtime.launches.lock().unwrap().is_empty());
-        assert!(handler.state.lock().unwrap().tasks.is_empty());
     }
+
+    let restored = Persistence::new(
+        database,
+        locallycloud_state::StateCipher::with_key(&[19; 32]),
+    )
+    .unwrap()
+    .restore()
+    .unwrap();
+    let (_, arn) = &restored.task_tokens[&(scope(), "missing".to_owned())];
+    let snapshot = &restored.tasks[&(scope(), arn.clone())];
+    assert_eq!(snapshot.status, "STOPPED");
+    assert!(matches!(
+        snapshot.stop_code,
+        Some(TaskStopCode::TaskFailedToStart)
+    ));
+    assert!(snapshot
+        .stopped_reason
+        .as_deref()
+        .unwrap()
+        .contains("Parameter not found"));
+
+    for _ in 0..=MAX_STOPPED_SERVICE_TASKS {
+        let mut managed: RunTask = request();
+        managed.service_name = Some("web-service".into());
+        let failure = handler.run_task(managed, &scope(), None).await.unwrap();
+        assert_eq!(failure["tasks"], json!([]));
+        assert_eq!(failure["failures"][0]["reason"], "RESOURCE:INIT_ERROR");
+        assert!(failure["failures"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Parameter not found"));
+        assert!(!failure.to_string().contains(VALUE));
+    }
+    assert_eq!(
+        handler
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .values()
+            .filter(|task| task.service_name.as_deref() == Some("web-service"))
+            .count(),
+        MAX_STOPPED_SERVICE_TASKS
+    );
+    assert!(runtime.launches.lock().unwrap().is_empty());
 
     *secrets.0.lock().unwrap() = ParameterRead::Found;
     let launched = handler.run_task(request(), &scope(), None).await.unwrap();

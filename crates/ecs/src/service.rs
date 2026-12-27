@@ -390,6 +390,41 @@ struct TaskRecord {
     replacement_pending: bool,
 }
 
+// Local diagnostic history per replica service and launch type.
+const MAX_STOPPED_SERVICE_TASKS: usize = 32;
+
+impl State {
+    fn prune_stopped_service_tasks(&mut self, scope: &Scope, arn: &str, record: &TaskRecord) {
+        let Some(service) = record
+            .service_name
+            .as_deref()
+            .filter(|_| record.status == "STOPPED")
+        else {
+            return;
+        };
+        let mut history: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|((owner, id), task)| {
+                owner == scope
+                    && id != arn
+                    && task.ec2.is_some() == record.ec2.is_some()
+                    && task.cluster == record.cluster
+                    && task.status == "STOPPED"
+                    && task.service_name.as_deref() == Some(service)
+            })
+            .map(|(key, task)| (task.started_at, key.clone()))
+            .collect();
+        let excess = history.len().saturating_sub(MAX_STOPPED_SERVICE_TASKS - 1);
+        if excess > 0 {
+            history.sort_unstable();
+            for (_, key) in history.into_iter().take(excess) {
+                self.tasks.remove(&key);
+            }
+        }
+    }
+}
+
 impl TaskRecord {
     fn target_fields(&self, lb: &LoadBalancer) -> Result<[(&'static str, String); 3], EcsError> {
         let (id, port) = match (&self.network, &self.bridge_binding, &self.ec2) {
@@ -1594,19 +1629,30 @@ impl EcsHandler {
         } else {
             None
         };
-        if let Some(secrets) = container.get("secrets") {
+        let initialization_failure = if let Some(secrets) = container.get("secrets") {
             let secrets: Vec<TaskSecret> =
                 serde_json::from_value(secrets.clone()).map_err(|_| EcsError::Internal)?;
-            task.environment.extend(
-                self.resolve_task_secrets(
+            match self
+                .resolve_task_secrets(
                     &secrets,
                     scope,
                     task.execution_role_arn.as_deref(),
                     &task_id,
                 )
-                .await?,
-            );
-        }
+                .await
+            {
+                Ok(environment) => {
+                    task.environment.extend(environment);
+                    None
+                }
+                Err(EcsError::Client(message)) => {
+                    Some(format!("ResourceInitializationError: {message}"))
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let mut record = TaskRecord {
             ec2: reservation,
             exit_code: None,
@@ -1632,14 +1678,21 @@ impl EcsHandler {
             uses_capacity_provider,
             replacement_pending: false,
         };
+        if let Some(reason) = initialization_failure.as_ref() {
+            record.status = "STOPPED".into();
+            record.stop_code = Some(TaskStopCode::TaskFailedToStart);
+            record.stopped_reason = Some(reason.clone());
+        }
         if ec2 {
             self.persist_ec2_task(scope, &arn, &record).await?;
         } else if let Some(token) = input.client_token.as_deref() {
             let mut interrupted = record.clone();
-            interrupted.status = "STOPPED".into();
-            interrupted.stopped_reason = Some(
-                "Task execution was interrupted by emulator restart; outcome is unknown".into(),
-            );
+            if interrupted.status != "STOPPED" {
+                interrupted.status = "STOPPED".into();
+                interrupted.stopped_reason = Some(
+                    "Task execution was interrupted by emulator restart; outcome is unknown".into(),
+                );
+            }
             self.persist(
                 scope,
                 "3token",
@@ -1674,6 +1727,12 @@ impl EcsHandler {
             state
                 .tasks
                 .insert((scope.clone(), arn.clone()), record.clone());
+            if initialization_failure.is_some() {
+                state.prune_stopped_service_tasks(scope, &arn, &record);
+            }
+        }
+        if let Some(reason) = initialization_failure {
+            return Ok(task_initialization_failure(&arn, &reason));
         }
         if let Err(error) =
             self.authorize_image_execution(scope, task.execution_role_arn.as_deref(), &task.image)
@@ -1732,9 +1791,7 @@ impl EcsHandler {
                         .tasks
                         .insert((scope.clone(), arn.clone()), record.clone());
                 }
-                return Ok(
-                    json!({"tasks":[],"failures":[{"arn":arn,"reason":"RESOURCE:INIT_ERROR","detail":reason}]}),
-                );
+                return Ok(task_initialization_failure(&arn, &reason));
             }
         }
         let mut state = self.state.lock().map_err(|_| EcsError::Internal)?;
@@ -3744,6 +3801,10 @@ fn task_definition_value(record: &Value) -> Value {
 fn task_family(definition_arn: &str) -> Option<&str> {
     let (_, definition) = definition_arn.rsplit_once('/')?;
     definition.split_once(':').map(|(family, _)| family)
+}
+
+fn task_initialization_failure(arn: &str, reason: &str) -> Value {
+    json!({"tasks":[],"failures":[{"arn":arn,"reason":"RESOURCE:INIT_ERROR","detail":reason}]})
 }
 
 fn task_value(arn: &str, scope: &Scope, record: &TaskRecord) -> Value {
