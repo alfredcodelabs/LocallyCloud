@@ -15,6 +15,8 @@ struct Queues {
     bad: AtomicUsize,
     late: AtomicUsize,
     fail_bad: AtomicBool,
+    hold_good_response: AtomicBool,
+    good_accepted: tokio::sync::Notify,
     requests: Mutex<Vec<Value>>,
 }
 
@@ -33,6 +35,10 @@ impl NativeHandler for Queues {
         let failed = match name.trim_end_matches(".fifo") {
             "good" => {
                 self.good.fetch_add(1, Ordering::SeqCst);
+                if self.hold_good_response.load(Ordering::SeqCst) {
+                    self.good_accepted.notify_one();
+                    std::future::pending::<()>().await;
+                }
                 false
             }
             "bad" => {
@@ -325,6 +331,56 @@ async fn recipient_and_final_ack_failures_never_repeat_delivery() {
         drop(fixture);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn restart_replays_a_standard_recipient_when_its_ack_was_never_committed() {
+    // Standard delivery allows duplicates: https://docs.aws.amazon.com/sns/latest/dg/welcome-features.html
+    let fixture = fixture(false, &["good"]).await;
+    fixture
+        .queues
+        .hold_good_response
+        .store(true, Ordering::SeqCst);
+    let worker = tokio::spawn(deliver_accepted(
+        fixture.registry.clone(),
+        fixture.http.clone(),
+        fixture.store.clone(),
+        fixture.job.clone(),
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.queues.good_accepted.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.queues.good.load(Ordering::SeqCst), 1);
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+
+    fixture
+        .queues
+        .hold_good_response
+        .store(false, Ordering::SeqCst);
+    let restored = Arc::new(crate::store::SnsStore::with_state(fixture.state.clone()).unwrap());
+    let [job] = restored.pending_jobs().unwrap().try_into().ok().unwrap();
+    assert_eq!(fixture.job.outbox_id, job.outbox_id);
+    assert!(restored
+        .completed_subscriptions(job.outbox_id)
+        .unwrap()
+        .is_empty());
+    deliver_accepted(
+        fixture.registry.clone(),
+        fixture.http.clone(),
+        restored.clone(),
+        job,
+    )
+    .await;
+    assert_eq!(fixture.queues.good.load(Ordering::SeqCst), 2);
+    assert!(restored.pending_jobs().unwrap().is_empty());
+    let root = fixture.root.clone();
+    drop(restored);
+    drop(fixture);
+    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]

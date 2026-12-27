@@ -1451,6 +1451,7 @@ async fn main() {
         }
     };
     let ec2_recovery = ec2.start_orphan_recovery();
+    rds.resume_instances().await;
     let server_result = server
         .run_on_listener(listener, stop_requested, move || {
             if let Some(engine) = restored_dynamodb {

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use tokio::process::Command;
 use tokio::sync::{oneshot, Mutex};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::runtime::{self, PostgresRuntime};
 use crate::version::EngineVersion;
@@ -42,6 +43,19 @@ const MIN_STORAGE_INCREASE_PERCENT: u32 = 10;
 const INTERNAL_POSTGRES_ROLE: &str = "__locallycloud_admin";
 const RDS_SUPERUSER_ROLE: &str = "rds_superuser";
 type Key = (String, String, String);
+const MAX_RESTORING_INSTANCES: usize = 2;
+const RESTARTING: &str = "restarting";
+
+#[derive(Default)]
+enum InstanceRecovery {
+    #[default]
+    Idle,
+    Running {
+        stop: oneshot::Sender<()>,
+        worker: JoinHandle<()>,
+    },
+    Stopped,
+}
 
 struct PasswordFile(PathBuf);
 impl Drop for PasswordFile {
@@ -234,6 +248,7 @@ pub struct RdsHandler {
     managed_secrets: Option<Arc<dyn RdsManagedSecrets>>,
     registry: Weak<ServiceRegistry>,
     jobs: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    instance_recovery: std::sync::Mutex<InstanceRecovery>,
     maintenance: Maintenance,
 }
 
@@ -280,7 +295,7 @@ impl RdsHandler {
                                         } else if instance.status == "available"
                                             || instance.status == "backing-up"
                                         {
-                                            instance.status = "restarting".to_owned();
+                                            instance.status = RESTARTING.to_owned();
                                         } else if instance.status == "creating"
                                             || instance.status == "restoring"
                                             || instance.status == "modifying"
@@ -410,7 +425,7 @@ impl RdsHandler {
                     .join("clusters")
                     .join(&cluster.id);
                 if writer.is_some_and(|writer| {
-                    writer.status == "restarting" || writer.status == "available"
+                    writer.status == RESTARTING || writer.status == "available"
                 }) {
                     let _ = std::fs::remove_file(cluster_dir.join("master-password"));
                 } else if writer.is_none() {
@@ -448,6 +463,7 @@ impl RdsHandler {
             managed_secrets: None,
             registry: Weak::new(),
             jobs: std::sync::Mutex::new(Vec::new()),
+            instance_recovery: Default::default(),
             maintenance: Maintenance::default(),
         })
     }
@@ -464,6 +480,52 @@ impl RdsHandler {
 
     pub async fn recover_runtime(&self) -> Result<(), String> {
         self.engine.ensure_recovered().await
+    }
+
+    /// Schedule persisted running instances after their network leases have been restored.
+    pub async fn resume_instances(self: &Arc<Self>) {
+        let pending: Vec<_> = self
+            .instances
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, instance)| instance.status == RESTARTING)
+            .map(|(key, instance)| (key.clone(), instance.dbi_resource_id.clone()))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let mut recovery = self
+            .instance_recovery
+            .lock()
+            .expect("RDS instance recovery lock");
+        if !matches!(*recovery, InstanceRecovery::Idle) {
+            return;
+        }
+        let (stop, mut stopping) = oneshot::channel();
+        let handler = self.clone();
+        let worker = tokio::spawn(async move {
+            let mut active = JoinSet::new();
+            for (key, incarnation) in pending {
+                if !matches!(
+                    stopping.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ) {
+                    break;
+                }
+                if active.len() == MAX_RESTORING_INSTANCES {
+                    tokio::select! {
+                        biased;
+                        _ = &mut stopping => break,
+                        _ = active.join_next() => {}
+                    }
+                }
+                let handler = handler.clone();
+                active.spawn(async move { handler.restore_instance(&key, &incarnation).await });
+            }
+            while active.join_next().await.is_some() {}
+        });
+        *recovery = InstanceRecovery::Running { stop, worker };
     }
 
     pub async fn recover_managed_passwords(&self) -> Result<(), String> {
@@ -851,7 +913,7 @@ impl RdsHandler {
         let cluster = self.clusters.lock().await.get(&key).cloned()?;
         let writer_id = cluster.writer_id?;
         let writer_key = (account.to_owned(), region.to_owned(), writer_id);
-        let writer = self.refresh_instance(&writer_key, false).await?;
+        let writer = self.instances.lock().await.get(&writer_key).cloned()?;
         let status = writer.status.clone();
         Some(RdsClusterEndpoint {
             socket_dir: socket_dir(&writer),
@@ -1784,29 +1846,82 @@ impl RdsHandler {
         ))
     }
 
-    async fn refresh_instance(&self, key: &Key, probe_available: bool) -> Option<Instance> {
+    async fn restore_instance(&self, key: &Key, incarnation: &str) {
+        let restarting = |instance: &Instance| {
+            instance.status == RESTARTING && instance.dbi_resource_id == incarnation
+        };
+        let Some(mut instance) = self
+            .instances
+            .lock()
+            .await
+            .get(key)
+            .filter(|instance| restarting(instance))
+            .cloned()
+        else {
+            return;
+        };
+        let directory = self.directory(&instance);
+        let runtime = self.resolve_runtime().await;
+        let result = async {
+            let runtime = runtime.as_ref().map_err(Clone::clone)?;
+            start_and_probe(runtime, &directory, &instance, None).await?;
+            inspect_instance(runtime, &directory, &mut instance).await
+        }
+        .await;
+        // A busy instance keeps its incarnation until recovery completes or shutdown drains it.
+        if !self.instances.lock().await.get(key).is_some_and(restarting) {
+            return;
+        }
+        let result = async {
+            result?;
+            instance.status = "available".to_owned();
+            instance.error = None;
+            persist(&directory, &instance).await?;
+            if let Some(vpc) = &instance.vpc {
+                let backend = SocketAddr::from((Ipv4Addr::LOCALHOST, instance.port));
+                let published = self
+                    .network_leases
+                    .lock()
+                    .await
+                    .get(key)
+                    .is_some_and(|lease| lease.set_endpoint(vpc.client_port, backend));
+                if !published {
+                    return Err("Private RDS network interface is unavailable".to_owned());
+                }
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        if let Err(error) = result {
+            if let Ok(runtime) = &runtime {
+                if stop_instance(runtime, &directory).await.is_ok() {
+                    let _ = cleanup_socket_dir(&instance).await;
+                }
+            }
+            self.network_leases.lock().await.remove(key);
+            instance.status = "failed".to_owned();
+            instance.error = Some(error);
+            if persist(&directory, &instance).await.is_err() {
+                instance.error = Some("Unable to persist DB instance recovery status".to_owned());
+            }
+        }
+        // Lifecycle requests reject busy instances, and shutdown drains this worker before cleanup.
+        let mut state = self.instances.lock().await;
+        if let Some(current) = state.get_mut(key).filter(|current| restarting(current)) {
+            *current = instance;
+            self.maintenance.changed.notify_one();
+        }
+    }
+
+    async fn probe_available_instance(&self, key: &Key) -> Option<Instance> {
         let mut state = self.instances.lock().await;
         let instance = state.get_mut(key)?;
-        if instance.status != "restarting" && !(probe_available && instance.status == "available") {
+        if instance.status != "available" {
             return Some(instance.clone());
         }
         let directory = self.directory(instance);
         let result = match self.resolve_runtime().await {
-            Ok(runtime) if instance.status == "restarting" => {
-                start_and_probe(&runtime, &directory, instance, None)
-                    .await
-                    .map(|_| runtime)
-            }
-            Ok(runtime) => Ok(runtime),
-            Err(error) => Err(error.to_string()),
-        };
-        let result = match result {
-            Ok(runtime) => match probe(&runtime, &directory, instance).await {
-                Ok(()) if instance.engine_version.is_none() => server_version(&runtime, instance)
-                    .await
-                    .map(|version| instance.engine_version = Some(version)),
-                other => other,
-            },
+            Ok(runtime) => inspect_instance(&runtime, &directory, instance).await,
             Err(error) => Err(error),
         };
         instance.status = if result.is_ok() {
@@ -1899,7 +2014,10 @@ impl RdsHandler {
                 instance.region.clone(),
                 instance.id.clone(),
             );
-            let instance = self.refresh_instance(&key, true).await.unwrap_or(instance);
+            let instance = self
+                .probe_available_instance(&key)
+                .await
+                .unwrap_or(instance);
             rendered.push_str("<DBInstance>");
             rendered.push_str(&instance_xml(&instance));
             rendered.push_str("</DBInstance>");
@@ -2597,6 +2715,17 @@ impl RdsHandler {
     }
 
     pub async fn shutdown(&self) {
+        let recovery = std::mem::replace(
+            &mut *self
+                .instance_recovery
+                .lock()
+                .expect("RDS instance recovery lock"),
+            InstanceRecovery::Stopped,
+        );
+        if let InstanceRecovery::Running { stop, worker } = recovery {
+            let _ = stop.send(());
+            let _ = worker.await;
+        }
         self.maintenance.shutdown().await;
         let jobs = std::mem::take(&mut *self.jobs.lock().expect("RDS jobs lock"));
         for job in &jobs {
@@ -3290,6 +3419,18 @@ async fn probe(
     .await
 }
 
+async fn inspect_instance(
+    runtime: &DatabaseRuntime,
+    directory: &Path,
+    instance: &mut Instance,
+) -> Result<(), String> {
+    probe(runtime, directory, instance).await?;
+    if instance.engine_version.is_none() {
+        instance.engine_version = Some(server_version(runtime, instance).await?);
+    }
+    Ok(())
+}
+
 async fn postgres_running(runtime: &DatabaseRuntime, directory: &Path) -> Result<bool, String> {
     let data = directory.join("data");
     match tokio::fs::symlink_metadata(&data).await {
@@ -3686,7 +3827,7 @@ fn subnet_group_xml(group: &DbSubnetGroup) -> String {
 }
 
 fn instance_xml(instance: &Instance) -> String {
-    let visible_status = if instance.status == "restarting" {
+    let visible_status = if instance.status == RESTARTING {
         "creating"
     } else {
         &instance.status
@@ -4579,7 +4720,17 @@ mod replica_tests {
         assert!(!tokio::fs::try_exists(socket_dir(&writer)).await.unwrap());
         drop(handler);
 
-        let restored = RdsHandler::with_postgres(root.clone(), host_runtime.clone()).unwrap();
+        let restored =
+            Arc::new(RdsHandler::with_postgres(root.clone(), host_runtime.clone()).unwrap());
+        restored.resume_instances().await;
+        let restored_writer = ready(&restored, "restart-writer").await;
+        let rows = sql_query(
+            &runtime,
+            &restored_writer,
+            "SELECT value FROM restart_probe",
+            &restored.directory(&restored_writer),
+        )
+        .await;
         let endpoint = restored
             .resolve_cluster(
                 &req.account_id,
@@ -4588,24 +4739,6 @@ mod replica_tests {
             )
             .await
             .unwrap();
-        let restored_writer = restored
-            .instances
-            .lock()
-            .await
-            .get(&(
-                req.account_id.clone(),
-                req.region.clone(),
-                "restart-writer".to_owned(),
-            ))
-            .cloned()
-            .unwrap();
-        let rows = sql_query(
-            &runtime,
-            &restored_writer,
-            "SELECT value FROM restart_probe",
-            &restored.directory(&restored_writer),
-        )
-        .await;
         restored.shutdown().await;
         tokio::fs::remove_dir_all(root).await.unwrap();
         assert_eq!(endpoint.status, "available");
@@ -5087,6 +5220,152 @@ mod instance_configuration_tests {
             pending_modification: None,
             master_user_secret: None,
         }
+    }
+
+    #[tokio::test]
+    async fn restored_instances_start_once_and_isolate_a_blocked_start() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rds");
+        let tools = fixture.path().join("bin");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(&tools).unwrap();
+        for (name, script) in [
+            (
+                "pg_ctl",
+                r#"#!/bin/sh
+data=$2
+shift 2
+action=$1
+if [ "$action" = -l ]; then action=$3; fi
+case "$action" in
+  status) [ -f "$data/running" ] && exit 0; exit 3 ;;
+  start)
+    printf 'start\n' >> "$data/starts"
+    case "$data" in
+      */blocked/data)
+        while [ ! -f "$data/release" ]; do sleep 0.02; done
+        exit 1
+        ;;
+    esac
+    touch "$data/running"
+    ;;
+  stop) rm -f -- "$data/running" ;;
+  *) exit 2 ;;
+esac
+"#,
+            ),
+            ("psql", "#!/bin/sh\nexit 0\n"),
+        ] {
+            let tool = tools.join(name);
+            std::fs::write(&tool, script).unwrap();
+            std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut records = Vec::new();
+        for (id, status) in [
+            ("blocked", "available"),
+            ("healthy", "available"),
+            ("stopped", "stopped"),
+        ] {
+            let mut record = instance();
+            record.id = id.into();
+            record.status = status.into();
+            record.engine_version = Some("18.7".parse().unwrap());
+            let key = (
+                record.account.clone(),
+                record.region.clone(),
+                record.id.clone(),
+            );
+            let directory = instance_directory(&root, &record);
+            tokio::fs::create_dir_all(directory.join("data"))
+                .await
+                .unwrap();
+            persist(&directory, &record).await.unwrap();
+            records.push((key, directory, record));
+        }
+        let [(blocked, blocked_dir, blocked_record), (healthy, healthy_dir, healthy_record), (stopped, stopped_dir, _)] =
+            records.as_slice()
+        else {
+            unreachable!()
+        };
+        let handler = Arc::new(
+            RdsHandler::with_postgres(
+                root,
+                PostgresRuntime {
+                    bin_dir: tools,
+                    version: "18.7".into(),
+                },
+            )
+            .unwrap(),
+        );
+        tokio::join!(handler.resume_instances(), handler.resume_instances());
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let blocked_started = tokio::fs::try_exists(blocked_dir.join("data/starts"))
+                    .await
+                    .unwrap();
+                {
+                    let state = handler.instances.lock().await;
+                    assert_ne!(
+                        state[healthy].status, "failed",
+                        "{:?}",
+                        state[healthy].error
+                    );
+                    assert_ne!(
+                        state[blocked].status, "failed",
+                        "{:?}",
+                        state[blocked].error
+                    );
+                    if blocked_started && state[healthy].status == "available" {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("healthy instance must recover while the other start is blocked");
+        assert_eq!(
+            handler
+                .probe_available_instance(blocked)
+                .await
+                .unwrap()
+                .status,
+            RESTARTING
+        );
+        let request = ServiceRequest {
+            method: axum::http::Method::POST,
+            uri: "/".parse().unwrap(),
+            headers: Default::default(),
+            body: "Action=DeleteDBInstance&DBInstanceIdentifier=blocked&SkipFinalSnapshot=true"
+                .into(),
+            account_id: blocked.0.clone(),
+            region: blocked.1.clone(),
+            request_id: "restore-in-flight".into(),
+        };
+        let denied = handler
+            .delete(&request, &Input::parse(&request))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, "InvalidDBInstanceState");
+        tokio::fs::write(blocked_dir.join("data/release"), [])
+            .await
+            .unwrap();
+        handler.shutdown().await;
+        let state = handler.instances.lock().await;
+        assert_eq!(state[blocked].status, "failed");
+        assert_eq!(state[healthy].status, "available");
+        assert_eq!(state[stopped].status, "stopped");
+        assert!(!stopped_dir.join("data/starts").exists());
+        for dir in [blocked_dir, healthy_dir] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join("data/starts")).unwrap(),
+                "start\n"
+            );
+            assert!(!dir.join("data/running").exists());
+        }
+        assert!(!socket_dir(blocked_record).exists());
+        assert!(!socket_dir(healthy_record).exists());
     }
 
     #[test]
