@@ -293,8 +293,8 @@ impl Ec2OciRuntime {
         }
         if let Some(subnet) = subnet {
             let topology = self.topology.get()?.upgrade()?;
-            let subnet = topology.network_selection(account, region, subnet, &[])?;
-            if subnet.vpc_id != boot.vpc_id || subnet.availability_zone != boot.zone {
+            let (vpc, zone, _) = topology.subnet_description(account, region, subnet)?;
+            if vpc != boot.vpc_id || zone != boot.zone {
                 return None;
             }
         }

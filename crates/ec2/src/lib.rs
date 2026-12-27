@@ -424,6 +424,35 @@ struct ScopeState {
 }
 
 impl ScopeState {
+    fn default_security_group(&self, vpc_id: &str) -> Option<&SecurityGroup> {
+        self.security_groups
+            .values()
+            .find(|group| group.vpc_id == vpc_id && group.is_default)
+    }
+
+    fn task_security_groups<'a>(
+        &'a self,
+        account: &str,
+        vpc_id: &str,
+        group_ids: &'a [String],
+    ) -> Option<&'a [String]> {
+        if group_ids.is_empty() {
+            let group = self.default_security_group(vpc_id)?;
+            return (group.owner == account).then_some(std::slice::from_ref(&group.id));
+        }
+        let mut seen = std::collections::HashSet::new();
+        group_ids
+            .iter()
+            .all(|id| {
+                seen.insert(id)
+                    && self
+                        .security_groups
+                        .get(id)
+                        .is_some_and(|group| group.vpc_id == vpc_id && group.owner == account)
+            })
+            .then_some(group_ids)
+    }
+
     fn local_route_cidr(&self, table: &RouteTable) -> Option<Ipv4Net> {
         self.vpcs.get(&table.vpc_id).map(|vpc| vpc.cidr)
     }
@@ -861,29 +890,18 @@ impl Ec2Handler {
         task_id: &str,
         admission: NetworkAdmission,
     ) -> Option<TaskNetworkLease> {
-        if task_id.is_empty() || group_ids.is_empty() {
+        if task_id.is_empty()
+            || (admission == NetworkAdmission::ExistingResource && group_ids.is_empty())
+        {
             return None;
         }
         let mut state = self.scopes.lock().ok()?;
         let key = self.subnet_network_key(&state, account, region, subnet_id, admission)?;
         let scope = state.get_mut(&key)?;
         let subnet = scope.subnets.get(subnet_id)?.clone();
-        if group_ids.iter().any(|id| {
-            scope
-                .security_groups
-                .get(id)
-                .is_none_or(|group| group.vpc_id != subnet.vpc_id || group.owner != account)
-        }) {
-            return None;
-        }
-        if group_ids
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != group_ids.len()
-        {
-            return None;
-        }
+        let group_ids = scope
+            .task_security_groups(account, &subnet.vpc_id, group_ids)?
+            .to_vec();
         let private_ip =
             first_available_private_ip(subnet.cidr, scope.occupied_private_ips(subnet_id))?;
         let mut index = self.resource_index.lock().ok()?;
@@ -898,7 +916,7 @@ impl Ec2Handler {
                 private_ip,
                 description: format!("Primary network interface for managed service {task_id}"),
                 owner: account.into(),
-                group_ids: group_ids.to_vec(),
+                group_ids: group_ids.clone(),
                 source_dest_check: default_source_dest_check(),
             },
         );
@@ -909,7 +927,7 @@ impl Ec2Handler {
             vpc_id: subnet.vpc_id,
             subnet_id: subnet.id,
             private_ip,
-            security_group_ids: group_ids.to_vec(),
+            security_group_ids: group_ids,
             task_id: task_id.into(),
             bridge: None,
             key,
@@ -968,13 +986,11 @@ impl Ec2Handler {
             .lock()
             .ok()?
             .get(&(account.to_owned(), region.to_owned()))?
-            .security_groups
-            .values()
-            .find(|group| group.vpc_id == vpc_id && group.is_default)
+            .default_security_group(vpc_id)
             .map(|group| group.id.clone())
     }
 
-    /// Snapshot of a scoped subnet and security-group selection for future runtimes.
+    /// Snapshot of a scoped subnet and security groups for a new task.
     /// Consumers that need stable ownership across operations must retain a VPC lease too.
     pub fn network_selection(
         &self,
@@ -993,14 +1009,7 @@ impl Ec2Handler {
         )?;
         let scope = state.get(&key)?;
         let subnet = scope.subnets.get(subnet_id)?;
-        if !group_ids.iter().all(|id| {
-            scope
-                .security_groups
-                .get(id)
-                .is_some_and(|group| group.vpc_id == subnet.vpc_id && group.owner == account)
-        }) {
-            return None;
-        }
+        let group_ids = scope.task_security_groups(account, &subnet.vpc_id, group_ids)?;
         Some(NetworkSelection {
             network_owner_account_id: key.0,
             vpc_id: subnet.vpc_id.clone(),
@@ -1904,9 +1913,7 @@ impl Ec2Handler {
         })?;
         let group_ids = if group_ids.is_empty() {
             vec![scope
-                .security_groups
-                .values()
-                .find(|g| g.vpc_id == subnet.vpc_id && g.is_default)
+                .default_security_group(&subnet.vpc_id)
                 .ok_or_else(|| {
                     Ec2Error::new("InvalidGroup.NotFound", "Default security group is missing")
                 })?
@@ -2808,9 +2815,7 @@ impl Ec2Handler {
             })?;
             let ids = if group_ids.is_empty() {
                 vec![scope
-                    .security_groups
-                    .values()
-                    .find(|g| g.vpc_id == subnet.vpc_id && g.is_default)
+                    .default_security_group(&subnet.vpc_id)
                     .ok_or_else(|| {
                         Ec2Error::new("InvalidGroup.NotFound", "Default security group is missing")
                     })?
@@ -5505,6 +5510,30 @@ mod tests {
         )
         .await;
         let subnet = id(&sub_body, "subnetId");
+        // ECS AwsVpcConfiguration defaults to the security group of the selected VPC.
+        let selection = h
+            .network_selection("111", "us-east-1", &subnet, &[])
+            .unwrap();
+        assert_eq!(selection.security_group_ids, vec![default_group.clone()]);
+        let task = h
+            .reserve_task_network("111", "us-east-1", &subnet, &[], "ecs-task")
+            .unwrap();
+        assert_eq!(task.security_group_ids, vec![default_group.clone()]);
+        let (status, body) = call(
+            &h,
+            "111",
+            "us-east-1",
+            &format!(
+                "Action=DescribeNetworkInterfaces&NetworkInterfaceId.1={}",
+                task.eni_id
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(id(&body, "groupId"), default_group);
+        assert!(h
+            .network_selection("111", "us-east-1", &subnet, &["sg-unknown".into()])
+            .is_none());
         let (status, eni_body) = call(
             &h,
             "111",

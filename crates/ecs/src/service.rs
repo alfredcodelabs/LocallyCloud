@@ -2135,9 +2135,8 @@ impl EcsHandler {
                     .assign_public_ip
                     .as_deref()
                     .is_some_and(|value| value != "DISABLED")
-                    || config.security_groups.as_ref().is_none_or(|groups| {
-                        groups.is_empty()
-                            || groups.len() > MAX_AWSVPC_SECURITY_GROUPS
+                    || config.security_groups.as_ref().is_some_and(|groups| {
+                        groups.len() > MAX_AWSVPC_SECURITY_GROUPS
                             || groups
                                 .iter()
                                 .collect::<std::collections::BTreeSet<_>>()
@@ -2146,7 +2145,7 @@ impl EcsHandler {
                     })
             }) {
                 return Err(EcsError::InvalidParameter(
-                    "EC2 services require a private subnet and explicit security groups".into(),
+                    "EC2 services require a private subnet and valid security groups".into(),
                 ));
             }
         }

@@ -544,15 +544,16 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 )));
             }
             if props["LaunchType"] == EC2
-                && awsvpc["securityGroups"].as_array().is_none_or(|groups| {
-                    groups.is_empty()
-                        || groups
+                && awsvpc.get("securityGroups").is_some_and(|groups| {
+                    groups.as_array().is_none_or(|groups| {
+                        groups
                             .iter()
                             .any(|group| group.as_str().is_none_or(str::is_empty))
+                    })
                 })
             {
                 return Err(CfnError::Validation(format!(
-                    "{id} requires explicit security groups for EC2"
+                    "{id} requires valid SecurityGroups"
                 )));
             }
             body["networkConfiguration"] = json!({"awsvpcConfiguration":awsvpc});
@@ -1722,9 +1723,22 @@ mod tests {
         assert!(ecs_body("Service", SERVICE, &scaled).is_ok());
         scaled["DesiredCount"] = (MAX_LOCAL_FARGATE_SERVICE_REPLICAS + 1).into();
         assert!(ecs_body("Service", SERVICE, &scaled).is_err());
-        let mut missing_groups = props.clone();
-        missing_groups["NetworkConfiguration"]["AwsvpcConfiguration"]["SecurityGroups"] = json!([]);
-        assert!(ecs_body("Service", SERVICE, &missing_groups).is_err());
+        let mut default_groups = props.clone();
+        let awsvpc = &mut default_groups["NetworkConfiguration"]["AwsvpcConfiguration"];
+        awsvpc["SecurityGroups"] = json!([]);
+        let body = ecs_body("Service", SERVICE, &default_groups).unwrap();
+        assert_eq!(
+            body["networkConfiguration"]["awsvpcConfiguration"]["securityGroups"],
+            json!([])
+        );
+        default_groups["NetworkConfiguration"]["AwsvpcConfiguration"]
+            .as_object_mut()
+            .unwrap()
+            .remove("SecurityGroups");
+        let body = ecs_body("Service", SERVICE, &default_groups).unwrap();
+        assert!(body["networkConfiguration"]["awsvpcConfiguration"]
+            .get("securityGroups")
+            .is_none());
         let mut bridge_service = props.clone();
         bridge_service
             .as_object_mut()

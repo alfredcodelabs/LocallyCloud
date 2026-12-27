@@ -808,6 +808,12 @@ async fn shared_revocation_keeps_existing_consumers_and_restart_routes() {
     let task = handler
         .reserve_task_network(PARTICIPANT, REGION, &network.subnet, &groups, "before")
         .unwrap();
+    assert!(handler
+        .network_selection(PARTICIPANT, REGION, &network.subnet, &[])
+        .is_none());
+    assert!(handler
+        .reserve_task_network(PARTICIPANT, REGION, &network.subnet, &[], "missing-group")
+        .is_none());
     let lambda = handler
         .network_selection_lease(PARTICIPANT, REGION, &subnets, &groups)
         .unwrap();
