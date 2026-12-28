@@ -1,7 +1,7 @@
 //! Per-user shutdown channel, scoped to the canonical state database path.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::time::Duration;
@@ -52,9 +52,9 @@ pub(crate) async fn wait_for_stop(listener: UnixListener) -> io::Result<UnixStre
     }
 }
 
-pub(crate) async fn acknowledge(mut peer: UnixStream) {
-    // The server has already stopped, even if the CLI disconnected while waiting.
-    let _ = peer.write_u8(STOP_COMPLETE).await;
+pub(crate) fn acknowledge(mut peer: std::os::unix::net::UnixStream) -> io::Result<()> {
+    // The control socket has sent no data yet, so the one-byte reply fits in its buffer.
+    peer.write_all(&[STOP_COMPLETE])
 }
 
 /// Return false when the selected instance is already stopped.
@@ -113,7 +113,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!caller.is_finished());
-        acknowledge(peer).await;
+        acknowledge(peer.into_std().unwrap()).unwrap();
         assert!(caller.await.unwrap().unwrap());
         assert!(!stop(&state).await.unwrap());
         tokio::fs::remove_dir_all(root).await.unwrap();

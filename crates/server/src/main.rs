@@ -481,8 +481,7 @@ async fn initialize_sqs(
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let command = match cli::parse(&arguments) {
         Ok(command) => command,
@@ -491,21 +490,7 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    match command {
-        cli::Command::Component(ref options) => {
-            if let Err(error) = component_manager::execute(options).await {
-                eprintln!("locallycloud component: {error}");
-                std::process::exit(1);
-            }
-            return;
-        }
-        cli::Command::Runtime(ref options) => {
-            if let Err(error) = runtime_manager::execute(options).await {
-                eprintln!("locallycloud runtime: {error}");
-                std::process::exit(1);
-            }
-            return;
-        }
+    let command = match command {
         cli::Command::Help => {
             println!("{}", cli::USAGE);
             return;
@@ -514,26 +499,91 @@ async fn main() {
             println!("locallycloud {}", env!("CARGO_PKG_VERSION"));
             return;
         }
-        cli::Command::OciSetupGate(ref address) => {
-            if let Err(error) = locallycloud_compute::youki::run_oci_setup_hook(address).await {
-                eprintln!("OCI guest setup failed: {error}");
-                std::process::exit(6);
-            }
-            return;
-        }
-        cli::Command::EcsRootfs(operation, ref root) => {
-            if let Err(error) = tokio::task::block_in_place(|| {
-                ecs_runtime::delegated::run(operation, root.as_deref())
-            }) {
+        cli::Command::EcsRootfs(operation, root) => {
+            if let Err(error) = ecs_runtime::delegated::run(operation, root.as_deref()) {
                 eprintln!("ECS rootfs worker failed: {error}");
                 std::process::exit(7);
             }
             return;
         }
+        command => command,
+    };
+    let mut builder = if matches!(command, cli::Command::Stop | cli::Command::OciSetupGate(_)) {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let runtime = match builder.enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("locallycloud: cannot start async runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    let shutdown = runtime.block_on(run(command));
+    drop(runtime);
+    if let Some(Shutdown { lease, peer }) = shutdown {
+        drop(lease);
+        if let Some(peer) = peer {
+            if let Err(error) = server_control::acknowledge(peer) {
+                tracing::debug!(cause_code = "shutdown_ack_failed", %error, "Shutdown confirmation could not reach the CLI");
+            }
+        }
+    }
+}
+
+struct Shutdown {
+    lease: locallycloud_state::StateLease,
+    peer: Option<std::os::unix::net::UnixStream>,
+}
+
+async fn run(command: cli::Command) -> Option<Shutdown> {
+    match command {
+        cli::Command::Stop => {
+            let state = match startup_config::StateConfig::load().await {
+                Ok(state) => state,
+                Err(error) => {
+                    eprintln!("locallycloud down: {error}");
+                    std::process::exit(2);
+                }
+            };
+            match server_control::stop(&state.path).await {
+                Ok(true) => println!("LocallyCloud stopped."),
+                Ok(false) => {
+                    println!("No running LocallyCloud instance found for this state database.")
+                }
+                Err(error) => {
+                    eprintln!("locallycloud down: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return None;
+        }
+        cli::Command::Component(ref options) => {
+            if let Err(error) = component_manager::execute(options).await {
+                eprintln!("locallycloud component: {error}");
+                std::process::exit(1);
+            }
+            return None;
+        }
+        cli::Command::Runtime(ref options) => {
+            if let Err(error) = runtime_manager::execute(options).await {
+                eprintln!("locallycloud runtime: {error}");
+                std::process::exit(1);
+            }
+            return None;
+        }
+        cli::Command::OciSetupGate(ref address) => {
+            if let Err(error) = locallycloud_compute::youki::run_oci_setup_hook(address).await {
+                eprintln!("OCI guest setup failed: {error}");
+                std::process::exit(6);
+            }
+            return None;
+        }
+        cli::Command::Help | cli::Command::Version | cli::Command::EcsRootfs(..) => return None,
         cli::Command::FinOps(_)
         | cli::Command::AccountBootstrap
         | cli::Command::Serve
-        | cli::Command::Stop
         | cli::Command::MigrateS3Encryption
         | cli::Command::RecoverEc2Orphan(..)
         | cli::Command::ApplyDynamoDbMigration(_)
@@ -560,46 +610,33 @@ async fn main() {
         std::process::exit(2);
     }
     match command {
-        cli::Command::Stop => {
-            match server_control::stop(&startup.state.path).await {
-                Ok(true) => println!("LocallyCloud stopped."),
-                Ok(false) => {
-                    println!("No running LocallyCloud instance found for this state database.")
-                }
-                Err(error) => {
-                    eprintln!("locallycloud down: {error}");
-                    std::process::exit(1);
-                }
-            }
-            return;
-        }
         cli::Command::FinOps(options) => {
             if let Err(error) = finops_cli::execute(options, &startup).await {
                 eprintln!("locallycloud: {error}");
                 std::process::exit(1);
             }
-            return;
+            return None;
         }
         cli::Command::AccountBootstrap => {
             if let Err(error) = accounts::bootstrap(startup).await {
                 tracing::error!(%error, "Account bootstrap failed");
                 std::process::exit(5);
             }
-            return;
+            return None;
         }
         cli::Command::ApplyDynamoDbMigration(policy) => {
             if let Err(error) = dynamodb_migration::apply(policy, startup.state.path).await {
                 tracing::error!(%error, "DynamoDB migration failed");
                 std::process::exit(5);
             }
-            return;
+            return None;
         }
         cli::Command::InspectDynamoDbMigration => {
             if let Err(error) = dynamodb_migration::inspect(startup.state.path).await {
                 tracing::error!(%error, "DynamoDB inspection failed");
                 std::process::exit(5);
             }
-            return;
+            return None;
         }
         cli::Command::RecoverEc2Orphan(id, bundle) => {
             if let Err(error) = migration::ec2_orphan(&startup.state, id, &bundle).await {
@@ -607,7 +644,7 @@ async fn main() {
                 std::process::exit(5);
             }
             println!("Legacy OCI cleanup verified. Start LocallyCloud to restore the instance.");
-            return;
+            return None;
         }
         cli::Command::MigrateS3Encryption => {
             if let Err(error) = migration::s3(
@@ -621,7 +658,7 @@ async fn main() {
                 tracing::error!(%error, "S3 encryption migration failed");
                 std::process::exit(5);
             }
-            return;
+            return None;
         }
         _ => {}
     }
@@ -1540,10 +1577,17 @@ async fn main() {
         tracing::error!(error = %err, "server terminated with error");
         std::process::exit(1);
     }
-    drop(state_lock);
-    if let Ok(peer) = stop_response.await {
-        server_control::acknowledge(peer).await;
-    }
+    let peer = stop_response.await.ok().and_then(|peer| match peer.into_std() {
+        Ok(peer) => Some(peer),
+        Err(error) => {
+            tracing::warn!(cause_code = "shutdown_socket_release_failed", %error, "Cannot confirm shutdown to the CLI");
+            None
+        }
+    });
+    Some(Shutdown {
+        lease: state_lock,
+        peer,
+    })
 }
 
 #[cfg(test)]

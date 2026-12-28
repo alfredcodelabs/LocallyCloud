@@ -186,6 +186,10 @@ locallycloud-architecture = { path = "crates/architecture" }
 [profile.release]
 strip = "symbols"
 
+[profile.release.package.locallycloud]
+opt-level = "s"
+strip = "symbols"
+
 [profile.dev]
 debug = "line-tables-only"
 

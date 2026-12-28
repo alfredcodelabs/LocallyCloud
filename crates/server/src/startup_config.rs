@@ -84,6 +84,25 @@ pub struct StateConfig {
 }
 
 impl StateConfig {
+    pub async fn load() -> Result<Self, StartupError> {
+        let get = |name: &str| std::env::var_os(name);
+        Self::resolve(load_document(&get).await?.state.path, &get)
+    }
+
+    fn resolve(
+        configured_path: Option<PathBuf>,
+        get: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, StartupError> {
+        let path = match get("LOCALLYCLOUD_STATE_DB") {
+            Some(path) => absolute(path.into(), "LOCALLYCLOUD_STATE_DB")?,
+            None => match configured_path {
+                Some(path) => absolute(path, "state.path")?,
+                None => StateDb::default_path_from_lookup(get)?,
+            },
+        };
+        Ok(Self { path })
+    }
+
     pub async fn open(&self) -> Result<StateDb, StartupError> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || StateDb::open(path))
@@ -482,13 +501,6 @@ impl StartupConfig {
             .map_err(|_| invalid("LOCALLYCLOUD_HTTP_INTEGRATION_LOCAL_ORIGINS"))?;
         }
         apigateway.validate().map_err(StartupError::Invalid)?;
-        let path = match get("LOCALLYCLOUD_STATE_DB") {
-            Some(path) => absolute(path.into(), "LOCALLYCLOUD_STATE_DB")?,
-            None => match document.state.path {
-                Some(path) => absolute(path, "state.path")?,
-                None => StateDb::default_path_from_lookup(get)?,
-            },
-        };
         Ok(Self {
             common,
             iam,
@@ -499,7 +511,7 @@ impl StartupConfig {
             cloudformation,
             cloudfront,
             apigateway,
-            state: StateConfig { path },
+            state: StateConfig::resolve(document.state.path, get)?,
             logging,
             s3,
             s3_credential_sources,

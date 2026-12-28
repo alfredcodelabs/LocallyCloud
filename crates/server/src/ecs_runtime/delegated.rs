@@ -58,8 +58,7 @@ fn helper(operation: Operation, root: Option<&Path>) -> io::Result<Command> {
     }
     command
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("TOKIO_WORKER_THREADS", "1");
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default());
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
