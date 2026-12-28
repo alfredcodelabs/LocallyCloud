@@ -6,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use locallycloud_compute::oci_image::{
-    ImageDigest, ImageRootfsCache, LayerCompression, UnpackLimits,
+    ImageDigest, ImageRootfsCache, LayerCompression, UnpackError, UnpackLimits, Unpacker,
 };
 use sha2::{Digest, Sha256};
 
@@ -15,6 +15,14 @@ const LIMITS: UnpackLimits = UnpackLimits {
     max_entries: 6,
     max_unpacked_bytes: LAYER.len() as u64,
 };
+
+pub(super) fn unpack_root(directory: &Path) -> io::Result<()> {
+    unpack(&mut Unpacker::new(directory, LIMITS)).map_err(io::Error::other)
+}
+
+fn unpack(unpacker: &mut Unpacker) -> Result<(), UnpackError> {
+    unpacker.apply_layer(LayerCompression::None, LAYER)
+}
 
 pub(super) fn materialize(directory: &Path) -> io::Result<PathBuf> {
     locallycloud_compute::private_dir::ensure(directory)?;
@@ -33,9 +41,7 @@ pub(super) fn materialize(directory: &Path) -> io::Result<PathBuf> {
     lock.lock()?;
     cache.prepare()?;
     let rootfs = cache
-        .build(&digest, LIMITS, |unpacker| {
-            unpacker.apply_layer(LayerCompression::None, LAYER)
-        })
+        .build(&digest, LIMITS, unpack)
         .map_err(io::Error::other)?;
     Ok(rootfs.path().to_path_buf())
 }

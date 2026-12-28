@@ -33,6 +33,7 @@ mod instance_metadata;
 mod public_ipv4;
 mod root_volume;
 pub use instance_metadata::{InstanceMetadataOptions, MetadataHttpEndpoint, MetadataHttpTokens};
+pub use root_volume::volume_id as root_volume_id;
 mod instance_types;
 mod instance_user_data;
 pub use images::{
@@ -212,6 +213,12 @@ pub struct InstanceSpec {
     pub user_data: Option<Vec<u8>>,
 }
 
+impl InstanceSpec {
+    fn has_root_volume(&self) -> bool {
+        local_image(&self.image_id).is_some_and(|image| image.root_volume().is_some())
+    }
+}
+
 /// EC2-controlled launch context for instance-local metadata.
 pub struct InstanceLaunchIdentity<'a> {
     pub account_id: &'a str,
@@ -227,6 +234,7 @@ pub enum InstanceStartError {
     RootfsUnavailable,
     RootfsNotDirectory,
     BuiltinRootfsUnavailable,
+    RootVolumeUnavailable,
     RuntimeUnavailable,
     MetadataUnavailable,
     BootAlreadyActive,
@@ -244,6 +252,7 @@ impl std::fmt::Display for InstanceStartError {
             Self::BuiltinRootfsUnavailable => {
                 "LocallyCloud could not prepare the built-in EC2 image in its cache directory"
             }
+            Self::RootVolumeUnavailable => "LocallyCloud could not prepare the EC2 root volume",
             Self::RuntimeUnavailable => "The EC2 guest requires an available crun or youki runtime",
             Self::MetadataUnavailable => "The EC2 guest metadata service could not be prepared",
             Self::BootAlreadyActive => "The EC2 instance already has an active boot",
@@ -295,6 +304,10 @@ pub trait InstanceRuntime: Send + Sync {
         Err(InstanceStartError::MetadataUnavailable)
     }
     async fn stop_instance(&self, instance_id: &str) -> Result<(), String>;
+    /// Called once the instance runtime has stopped and released its root filesystem.
+    async fn delete_instance_storage(&self, _instance_id: &str) -> Result<(), String> {
+        Ok(())
+    }
     async fn instance_running(&self, instance_id: &str) -> bool;
 
     async fn connected_ecs_boot(&self, _account: &str, _region: &str, _id: &str) -> Option<String> {
@@ -3103,14 +3116,14 @@ impl Ec2Handler {
         )
         .await
         {
-            self.cleanup_failed_start(&key, &spec.instance_id, runtime.as_ref())
+            self.cleanup_failed_start(&key, &spec, runtime.as_ref())
                 .await;
             return Err(error);
         }
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
             Err(_) => {
-                self.cleanup_failed_start(&key, &spec.instance_id, runtime.as_ref())
+                self.cleanup_failed_start(&key, &spec, runtime.as_ref())
                     .await;
                 return Err(Ec2Error::new(
                     "InternalError",
@@ -3131,7 +3144,7 @@ impl Ec2Handler {
             )
             .await
         {
-            self.cleanup_failed_start(&key, &spec.instance_id, runtime.as_ref())
+            self.cleanup_failed_start(&key, &spec, runtime.as_ref())
                 .await;
             return Err(error);
         }
@@ -3302,12 +3315,6 @@ impl Ec2Handler {
         req: &ServiceRequest,
         input: &Input,
     ) -> Result<String, Ec2Error> {
-        let _permit = self
-            .instance_operations
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Ec2Error::new("InternalError", "EC2 instance operations unavailable"))?;
         for key in input.fields.keys() {
             if ["Action", "Version", "DryRun"].contains(&key.as_str())
                 || indexed_key(key, "InstanceId").is_some()
@@ -3321,12 +3328,37 @@ impl Ec2Handler {
         let Some(_) = ids.first() else {
             return Err(Ec2Error::new("MissingParameter", "InstanceId is required"));
         };
+        let handler = self.clone();
+        let account = req.account_id.clone();
+        let region = req.region.clone();
+        tokio::spawn(async move {
+            handler
+                .terminate_admitted_instances(account, region, ids)
+                .await
+        })
+        .await
+        .map_err(|_| {
+            Ec2Error::new(
+                "InternalError",
+                "EC2 instance termination worker unavailable",
+            )
+        })?
+    }
+
+    async fn terminate_admitted_instances(
+        &self,
+        account: String,
+        region: String,
+        ids: Vec<String>,
+    ) -> Result<String, Ec2Error> {
+        let _permit =
+            self.instance_operations.acquire().await.map_err(|_| {
+                Ec2Error::new("InternalError", "EC2 instance operations unavailable")
+            })?;
         let runtime = self.runtime.as_ref().ok_or_else(|| {
             Ec2Error::new("UnsupportedOperation", "Instance runtime is not configured")
         })?;
         let handler = self.clone();
-        let account = req.account_id.clone();
-        let region = req.region.clone();
         let operation_ids = ids.clone();
         let mut connected_boots = BTreeMap::new();
         for id in &ids {
@@ -3441,17 +3473,18 @@ impl Ec2Handler {
     async fn cleanup_failed_start(
         &self,
         key: &(String, String),
-        id: &str,
+        spec: &InstanceSpec,
         runtime: &dyn InstanceRuntime,
     ) {
-        let stopped = runtime.stop_instance(id).await.is_ok();
+        let id = spec.instance_id.clone();
+        let cleaned = runtime.stop_instance(&id).await.is_ok()
+            && (!spec.has_root_volume() || runtime.delete_instance_storage(&id).await.is_ok());
         let handler = self.clone();
         let key = key.clone();
-        let id = id.to_owned();
         let result = tokio::task::spawn_blocking(move || {
             let mut state = handler.scopes.lock().unwrap();
             if let Some(scope) = state.get_mut(&key) {
-                if stopped {
+                if cleaned {
                     let mut changes = vec![Change::delete("instance", &id)];
                     changes.extend(
                         scope
@@ -3475,6 +3508,7 @@ impl Ec2Handler {
                     let mut instance = instance.clone();
                     instance.state = InstanceState::ShuttingDown;
                     instance.endpoint = None;
+                    instance.termination_requested = true;
                     handler.persist(&key, &[Change::put("instance", &id, &instance)?])?;
                     scope.instances.insert(id, instance);
                 }
@@ -3497,6 +3531,45 @@ impl Ec2Handler {
         id: &str,
         observed_endpoint: Option<SocketAddr>,
     ) -> Result<(), Ec2Error> {
+        let runtime = self
+            .runtime
+            .as_deref()
+            .ok_or_else(Self::sharing_unavailable)?;
+        let _permit = if let Some(endpoint) = observed_endpoint {
+            let permit = self
+                .instance_operations
+                .acquire()
+                .await
+                .map_err(|_| Self::sharing_unavailable())?;
+            if runtime.instance_running(id).await
+                || !self.record_exited_termination(key, id, endpoint).await?
+            {
+                return Ok(());
+            }
+            runtime
+                .stop_instance(id)
+                .await
+                .map_err(|_| Ec2Error::new("InternalError", "Could not stop instance"))?;
+            Some(permit)
+        } else {
+            None
+        };
+        let Some(has_volume) = self
+            .scopes
+            .lock()
+            .map_err(|_| Self::sharing_unavailable())?
+            .get(key)
+            .and_then(|scope| scope.instances.get(id))
+            .filter(|instance| instance.termination_pending())
+            .map(|instance| instance.spec.has_root_volume())
+        else {
+            return Ok(());
+        };
+        if has_volume {
+            runtime.delete_instance_storage(id).await.map_err(|_| {
+                Ec2Error::new("InternalError", "Could not remove instance root volume")
+            })?;
+        }
         let handler = self.clone();
         let key = key.clone();
         let id = id.to_owned();
@@ -3504,12 +3577,7 @@ impl Ec2Handler {
             let mut state = handler.scopes.lock().unwrap();
             if let Some(scope) = state.get(&key) {
                 if let Some(instance) = scope.instances.get(&id) {
-                    if instance.state == InstanceState::Terminated
-                        || observed_endpoint.is_some_and(|endpoint| {
-                            instance.state != InstanceState::Running
-                                || instance.endpoint != Some(endpoint)
-                        })
-                    {
+                    if instance.state == InstanceState::Terminated {
                         return Ok(());
                     }
                     let mut instance = instance.clone();
@@ -3539,6 +3607,42 @@ impl Ec2Handler {
         })
         .await
         .map_err(|_| Ec2Error::new("InternalError", "EC2 instance cleanup worker unavailable"))?
+    }
+
+    async fn record_exited_termination(
+        &self,
+        key: &(String, String),
+        id: &str,
+        endpoint: SocketAddr,
+    ) -> Result<bool, Ec2Error> {
+        let handler = self.clone();
+        let key = key.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut state = handler
+                .scopes
+                .lock()
+                .map_err(|_| Self::sharing_unavailable())?;
+            let Some(scope) = state.get_mut(&key) else {
+                return Ok(false);
+            };
+            let Some(instance) = scope.instances.get(&id).filter(|instance| {
+                instance.state == InstanceState::Running && instance.endpoint == Some(endpoint)
+            }) else {
+                return Ok(false);
+            };
+            let mut proposed = instance.clone();
+            proposed.state = InstanceState::ShuttingDown;
+            proposed.endpoint = None;
+            proposed.termination_requested = true;
+            proposed.resume_on_restart = false;
+            handler.persist(&key, &[Change::put("instance", &id, &proposed)?])?;
+            scope.revoke_instance_bridges(&id);
+            scope.instances.insert(id, proposed);
+            Ok(true)
+        })
+        .await
+        .map_err(|_| Self::sharing_unavailable())?
     }
 
     async fn record_shutdown_state(
@@ -3823,43 +3927,19 @@ async fn serve_instance_proxy(
             break;
         }
         if !runtime.instance_running(&spec.instance_id).await {
-            let Ok(_permit) = handler.instance_operations.acquire().await else {
-                break;
-            };
-            let still_owned = scopes.lock().is_ok_and(|state| {
-                state
-                    .get(&key)
-                    .and_then(|scope| scope.instances.get(&spec.instance_id))
-                    .is_some_and(|instance| {
-                        instance.state == InstanceState::Running
-                            && instance.endpoint == Some(proxy_endpoint)
-                    })
-            });
-            if !still_owned {
-                break;
-            }
-            let result = if runtime.stop_instance(&spec.instance_id).await.is_ok() {
-                handler
-                    .mark_terminated(&key, &spec.instance_id, Some(proxy_endpoint))
-                    .await
-            } else {
-                tracing::warn!(
-                    service = "ec2",
-                    cause_code = "exited_guest_cleanup_pending",
-                    "EC2 exited guest cleanup remains pending"
-                );
-                handler
-                    .record_shutdown_state(&key, &spec.instance_id, InstanceState::Stopping)
-                    .await
-            };
-            if result.is_err() {
+            if handler
+                .mark_terminated(&key, &spec.instance_id, Some(proxy_endpoint))
+                .await
+                .is_err()
+            {
                 tracing::warn!(
                     service = "ec2",
                     cause_code = "exited_state_persistence_pending",
                     "EC2 exited instance state persistence remains pending"
                 );
+                break;
             }
-            break;
+            continue;
         }
         let Ok(Ok((mut inbound, peer))) = accepted else {
             continue;

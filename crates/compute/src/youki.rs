@@ -222,7 +222,7 @@ pub enum TaskRootFilesystem {
 enum BundleMode {
     HostNetwork,
     Isolated,
-    SharedRootfsService,
+    Instance(TaskRootFilesystem),
     Task(TaskRootFilesystem, Option<GuestIdMappings>),
 }
 
@@ -230,7 +230,7 @@ impl BundleMode {
     fn isolated_network(self) -> bool {
         match self {
             Self::HostNetwork => false,
-            Self::Isolated | Self::SharedRootfsService | Self::Task(..) => true,
+            Self::Isolated | Self::Instance(_) | Self::Task(..) => true,
         }
     }
 }
@@ -624,7 +624,8 @@ impl YoukiRuntime {
         config["root"]["path"] = serde_json::Value::from(rootfs.display().to_string());
         config["root"]["readonly"] = serde_json::Value::Bool(!matches!(
             mode,
-            BundleMode::Task(TaskRootFilesystem::Writable, _)
+            BundleMode::Instance(TaskRootFilesystem::Writable)
+                | BundleMode::Task(TaskRootFilesystem::Writable, _)
         ));
         if spec.memory_mb == 0 {
             return Err(exec_failed("OCI memory_mb must be positive"));
@@ -638,7 +639,7 @@ impl YoukiRuntime {
         config["linux"]["resources"]["memory"]["swap"] = serde_json::json!(memory_bytes);
 
         let writable_tmp = match mode {
-            BundleMode::SharedRootfsService => {
+            BundleMode::Instance(TaskRootFilesystem::ReadOnly) => {
                 let tmp = bundle.join("tmp");
                 tokio::fs::create_dir(&tmp)
                     .await
@@ -658,7 +659,7 @@ impl YoukiRuntime {
                     .is_ok_and(|metadata| metadata.is_dir())
                     .then_some(tmp)
             }
-            BundleMode::Task(..) => None,
+            BundleMode::Instance(TaskRootFilesystem::Writable) | BundleMode::Task(..) => None,
         };
         if let Some(guest_tmp) = writable_tmp {
             let mounts = config["mounts"]
@@ -845,7 +846,7 @@ impl YoukiRuntime {
             return Err(exec_failed(format!("rootfs not found: {}", spec.image)));
         }
         let bundle = match mode {
-            BundleMode::SharedRootfsService => self.shared_service_bundle(task_id),
+            BundleMode::Instance(_) => self.shared_service_bundle(task_id),
             BundleMode::HostNetwork | BundleMode::Isolated | BundleMode::Task(..) => {
                 let nanos = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -857,7 +858,7 @@ impl YoukiRuntime {
         };
         let bundle_root = self.bundle_root.clone();
         tokio::task::spawn_blocking(move || match mode {
-            BundleMode::SharedRootfsService => Self::ensure_shared_service_root(&bundle_root),
+            BundleMode::Instance(_) => Self::ensure_shared_service_root(&bundle_root),
             BundleMode::HostNetwork | BundleMode::Isolated | BundleMode::Task(..) => {
                 crate::private_dir::ensure(&bundle_root)
             }
@@ -1103,23 +1104,28 @@ impl YoukiRuntime {
         .map_err(IsolatedServiceStartError::into_runtime_error)
     }
 
-    /// Start a service from a shared rootfs with private scratch space and guest endpoints.
-    pub async fn start_shared_rootfs_service(
+    /// Start an instance with a stable bundle and guest-local endpoints.
+    pub async fn start_instance_service(
         &self,
         task_id: &str,
         spec: &TaskSpec,
         guest_port: u16,
         readiness_timeout: Duration,
-        cpu_units: u32,
         setup: Arc<dyn IsolatedGuestSetup>,
+        root_filesystem: TaskRootFilesystem,
     ) -> Result<TaskHandle, IsolatedServiceStartError> {
+        let cpu_units = spec
+            .vcpu_count
+            .checked_mul(CPU_UNITS_PER_VCPU)
+            .ok_or_else(|| exec_failed("OCI vcpu_count exceeds supported CPU units"))
+            .map_err(IsolatedServiceStartError::Launch)?;
         self.start_service(
             task_id,
             spec,
             guest_port,
             readiness_timeout,
             cpu_units,
-            Some(setup),
+            Some((root_filesystem, setup)),
         )
         .await
     }
@@ -1169,17 +1175,16 @@ impl YoukiRuntime {
         guest_port: u16,
         readiness_timeout: Duration,
         cpu_units: u32,
-        setup: Option<Arc<dyn IsolatedGuestSetup>>,
+        instance: Option<(TaskRootFilesystem, Arc<dyn IsolatedGuestSetup>)>,
     ) -> Result<TaskHandle, IsolatedServiceStartError> {
         if guest_port == 0 {
             return Err(IsolatedServiceStartError::Launch(exec_failed(
                 "guest TCP port must be nonzero",
             )));
         }
-        let mode = if setup.is_some() {
-            BundleMode::SharedRootfsService
-        } else {
-            BundleMode::Isolated
+        let (mode, setup) = match instance {
+            Some((root_filesystem, setup)) => (BundleMode::Instance(root_filesystem), Some(setup)),
+            None => (BundleMode::Isolated, None),
         };
         let handle = self
             .start_task_with_network_and_cpu(task_id, spec, mode, cpu_units, setup)
@@ -2031,7 +2036,7 @@ mod tests {
                     &bundle,
                     &spec(),
                     &rootfs,
-                    BundleMode::SharedRootfsService,
+                    BundleMode::Instance(TaskRootFilesystem::ReadOnly),
                     1024,
                     None,
                 )

@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState};
-use locallycloud_compute::youki::{IsolatedServiceStartError, RecoveryInventory, YoukiRuntime};
+use locallycloud_compute::youki::{
+    IsolatedServiceStartError, RecoveryInventory, TaskRootFilesystem, YoukiRuntime,
+};
 use locallycloud_core::handler::ServiceRequest;
 use locallycloud_core::integration::ecs::{
     ContainerInstanceRuntime, ContainerInstanceVerificationError, Ec2TaskPlacement,
@@ -29,6 +31,9 @@ use metadata::{EcsBootstrapError, MetadataSetup};
 
 #[path = "ec2_image.rs"]
 mod image;
+
+#[path = "ec2_volume.rs"]
+mod volume;
 
 const CPU_UNITS_PER_VCPU: u32 = 1024;
 const DEFAULT_ECS_CLUSTER: &str = "default";
@@ -118,6 +123,7 @@ pub struct Ec2OciRuntime {
     config: Ec2RuntimeConfig,
     image_cache: PathBuf,
     bundle_root: Option<PathBuf>,
+    volumes: Option<Arc<volume::RootVolumes>>,
     recovery_inventory: Mutex<RecoveryInventory>,
 }
 
@@ -205,6 +211,7 @@ impl Ec2OciRuntime {
             config,
             registry,
             bundle_root,
+            volumes: state_path.map(volume::RootVolumes::beside).map(Arc::new),
             image_cache: locallycloud_compute::private_dir::work_dir("ec2-images"),
             ..Self::default()
         }
@@ -378,8 +385,30 @@ impl InstanceRuntime for Ec2OciRuntime {
         if spec.capacity.architecture != image.architecture || spec.guest_port != image.port {
             return Err(InstanceStartError::UnsupportedImage);
         }
-        let rootfs = self.rootfs(image.kind).await?;
         let runtime = self.runtime()?;
+        let (rootfs, access) = match image.kind {
+            LocalImageKind::Http => (self.rootfs(image.kind).await?, TaskRootFilesystem::ReadOnly),
+            LocalImageKind::Ecs => {
+                let volumes = self
+                    .volumes
+                    .clone()
+                    .ok_or(InstanceStartError::RootVolumeUnavailable)?;
+                let id = spec.instance_id.clone();
+                let path = tokio::task::spawn_blocking(move || volumes.prepare(&id))
+                    .await
+                    .map_err(|_| InstanceStartError::RootVolumeUnavailable)?
+                    .map_err(|error| {
+                        tracing::warn!(
+                            service = "ec2",
+                            cause_code = "root_volume_unavailable",
+                            error_kind = ?error.kind(),
+                            "could not prepare the EC2 root volume"
+                        );
+                        InstanceStartError::RootVolumeUnavailable
+                    })?;
+                (path, TaskRootFilesystem::Writable)
+            }
+        };
         let capacity = spec.capacity;
         let task = TaskSpec {
             working_dir: None,
@@ -428,13 +457,13 @@ impl InstanceRuntime for Ec2OciRuntime {
             entry.insert(boot.clone());
         }
         let result = runtime
-            .start_shared_rootfs_service(
+            .start_instance_service(
                 &spec.instance_id,
                 &task,
                 spec.guest_port,
                 Duration::from_secs(self.config.startup_timeout_secs),
-                capacity.vcpus * CPU_UNITS_PER_VCPU,
                 setup,
+                access,
             )
             .await;
         if let Err(error) = result {
@@ -622,6 +651,26 @@ impl InstanceRuntime for Ec2OciRuntime {
             }
         }
         running
+    }
+
+    async fn delete_instance_storage(&self, instance_id: &str) -> Result<(), String> {
+        let volumes = self
+            .volumes
+            .clone()
+            .ok_or("EC2 root volume store unavailable")?;
+        let id = instance_id.to_owned();
+        tokio::task::spawn_blocking(move || volumes.remove(&id))
+            .await
+            .map_err(|_| "EC2 root volume cleanup worker unavailable")?
+            .map_err(|error| {
+                tracing::warn!(
+                    service = "ec2",
+                    cause_code = "root_volume_cleanup_pending",
+                    error_kind = ?error.kind(),
+                    "could not remove the EC2 root volume"
+                );
+                "EC2 root volume cleanup failed".into()
+            })
     }
 }
 

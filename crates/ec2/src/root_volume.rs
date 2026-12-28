@@ -108,7 +108,7 @@ pub(super) fn parse_launch(
     }))
 }
 
-pub(super) fn volume_id(instance_id: &str) -> Option<String> {
+pub fn volume_id(instance_id: &str) -> Option<String> {
     let suffix = ec2_id_suffix(instance_id, "i-")?;
     Some(format!("vol-{suffix}"))
 }
