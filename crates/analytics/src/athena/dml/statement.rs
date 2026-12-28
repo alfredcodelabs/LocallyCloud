@@ -1,12 +1,12 @@
 //! Parse the Iceberg mutation envelope before lowering its expressions to a read-only SELECT.
 use super::*;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::iter::Peekable;
 
+mod insert;
 mod merge;
 
-const INSERT_FORM: &str = "Local Athena Iceberg INSERT requires INSERT INTO table SELECT ...";
 const UPDATE_FORM: &str =
     "Local Athena Iceberg UPDATE requires UPDATE table SET column = expression [WHERE predicate]";
 const DELETE_FORM: &str =
@@ -21,7 +21,7 @@ pub(super) struct Statement<'a> {
 }
 
 enum Mutation<'a> {
-    Insert(&'a str),
+    Insert(insert::Insert<'a>),
     Update(Update<'a>),
     Delete(&'a str),
     Merge(merge::Merge<'a>),
@@ -52,18 +52,15 @@ impl<'a> Statement<'a> {
             .ok_or_else(|| WorkerFailure::failed("Iceberg DML statement is empty", 0))?;
         let (database, table, mutation) = if verb.word("INSERT") {
             if !tokens.next().is_some_and(|token| token.word("INTO")) {
-                return Err(WorkerFailure::failed(INSERT_FORM, 0));
+                return Err(WorkerFailure::failed(insert::INSERT_FORM, 0));
             }
-            let (database, table) = table_name(sql, &mut tokens, default_database, INSERT_FORM)?;
-            let start = tokens
-                .next()
-                .filter(|token| token.word("SELECT") || token.word("WITH"))
-                .ok_or_else(|| WorkerFailure::failed(INSERT_FORM, 0))?
-                .start;
-            let select = end
-                .and_then(|end| sql.get(start..end))
-                .ok_or_else(|| WorkerFailure::failed(INSERT_FORM, 0))?;
-            (database, table, Mutation::Insert(select))
+            let (database, table) =
+                table_name(sql, &mut tokens, default_database, insert::INSERT_FORM)?;
+            (
+                database,
+                table,
+                Mutation::Insert(insert::Insert::parse(sql, tokens, end)?),
+            )
         } else if verb.word("UPDATE") {
             let (database, table) = table_name(sql, &mut tokens, default_database, UPDATE_FORM)?;
             (
@@ -115,7 +112,7 @@ impl<'a> Statement<'a> {
         target: &duckdb::MutationTarget<'_>,
     ) -> Result<Cow<'a, str>, WorkerFailure> {
         let select = match &self.mutation {
-            Mutation::Insert(select) => Cow::Borrowed(*select),
+            Mutation::Insert(insert) => Cow::Borrowed(insert.source_sql()),
             Mutation::Update(update) => Cow::Owned(update.select(&self.table, schema, target)?),
             Mutation::Delete(predicate) => {
                 let columns = schema
@@ -161,9 +158,11 @@ impl<'a> Statement<'a> {
             allow_values: matches!(self.mutation, Mutation::Merge(_)),
         };
         let select = self.select(schema, &target)?;
-        let (result, scanned, partitions) = match self.mutation {
-            Mutation::Insert(_) => {
-                let (result, scanned) = engine.query_sql(access, &select, database).await?;
+        let (result, scanned, partitions) = match &self.mutation {
+            Mutation::Insert(insert) => {
+                let (result, scanned) = insert.read(engine, access, database).await?;
+                let result =
+                    insert.align(result, schema, initial_scanned.saturating_add(scanned))?;
                 (result, scanned, FilePartitions::new())
             }
             Mutation::Merge(_) | Mutation::Update(_) | Mutation::Delete(_) => {
@@ -274,6 +273,54 @@ impl AffectedRows {
 }
 
 type Tokens<'a> = Peekable<std::vec::IntoIter<parameters::Token<'a>>>;
+
+fn column_list(
+    sql: &str,
+    tokens: &mut Tokens<'_>,
+    form: &'static str,
+    duplicate: &'static str,
+) -> Result<Vec<String>, WorkerFailure> {
+    let invalid = || WorkerFailure::failed(form, 0);
+    if !consume(tokens, |token| token.symbol(b'(')) {
+        return Ok(Vec::new());
+    }
+    let mut columns = Vec::new();
+    let mut unique = HashSet::new();
+    loop {
+        let column = identifier(sql, tokens.next().ok_or_else(invalid)?, form)?;
+        if !unique.insert(column.to_ascii_lowercase()) {
+            return Err(WorkerFailure::failed(duplicate, 0));
+        }
+        columns.push(column);
+        if !consume(tokens, |token| token.symbol(b',')) {
+            break;
+        }
+    }
+    expect(tokens, |token| token.symbol(b')'), form)?;
+    Ok(columns)
+}
+
+fn consume(
+    tokens: &mut Tokens<'_>,
+    predicate: impl FnOnce(&parameters::Token<'_>) -> bool,
+) -> bool {
+    if tokens.peek().is_some_and(predicate) {
+        tokens.next();
+        true
+    } else {
+        false
+    }
+}
+
+fn expect(
+    tokens: &mut Tokens<'_>,
+    predicate: impl FnOnce(&parameters::Token<'_>) -> bool,
+    message: &'static str,
+) -> Result<(), WorkerFailure> {
+    consume(tokens, predicate)
+        .then_some(())
+        .ok_or_else(|| WorkerFailure::failed(message, 0))
+}
 
 impl<'a> Update<'a> {
     fn parse(sql: &'a str, mut tokens: Tokens<'a>) -> Result<Self, WorkerFailure> {

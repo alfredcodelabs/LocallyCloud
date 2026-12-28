@@ -339,27 +339,7 @@ fn insert_columns<'a>(
         .iter()
         .zip(&result.columns)
         .map(|(field, source)| {
-            let kind = match field.field_type.as_primitive_type() {
-                Some(PrimitiveType::Boolean) => "boolean",
-                Some(PrimitiveType::Int) => "integer",
-                Some(PrimitiveType::Long) => "bigint",
-                Some(PrimitiveType::Float) => "float",
-                Some(PrimitiveType::Double) => "double",
-                Some(PrimitiveType::Date) => "date",
-                Some(PrimitiveType::Timestamp) => "timestamp",
-                Some(PrimitiveType::Timestamptz) => "timestamptz",
-                Some(PrimitiveType::String) => "varchar",
-                Some(PrimitiveType::Decimal {
-                    precision: 18,
-                    scale: 2,
-                }) => "decimal(18,2)",
-                _ => {
-                    return Err(WorkerFailure::failed(
-                        "Iceberg DML column type is unsupported",
-                        scanned,
-                    ))
-                }
-            };
+            let kind = iceberg_column_kind(&field.field_type, scanned)?;
             if source.kind != kind
                 && !matches!(
                     (source.kind, kind),
@@ -381,6 +361,33 @@ fn insert_columns<'a>(
             })
         })
         .collect()
+}
+
+fn iceberg_column_kind(
+    field_type: &iceberg::spec::Type,
+    scanned: u64,
+) -> Result<&'static str, WorkerFailure> {
+    Ok(match field_type.as_primitive_type() {
+        Some(PrimitiveType::Boolean) => "boolean",
+        Some(PrimitiveType::Int) => "integer",
+        Some(PrimitiveType::Long) => "bigint",
+        Some(PrimitiveType::Float) => "float",
+        Some(PrimitiveType::Double) => "double",
+        Some(PrimitiveType::Date) => "date",
+        Some(PrimitiveType::Timestamp) => "timestamp",
+        Some(PrimitiveType::Timestamptz) => "timestamptz",
+        Some(PrimitiveType::String) => "varchar",
+        Some(PrimitiveType::Decimal {
+            precision: 18,
+            scale: 2,
+        }) => "decimal(18,2)",
+        _ => {
+            return Err(WorkerFailure::failed(
+                "Iceberg DML column type is unsupported",
+                scanned,
+            ))
+        }
+    })
 }
 
 fn validate_metadata_location(

@@ -25,6 +25,12 @@ pub(super) trait IcebergQueryEngine: Send + Sync {
         sql: &str,
         database: Option<&str>,
     ) -> Result<(QueryResult, u64), WorkerFailure>;
+    async fn query_insert_values(
+        &self,
+        access: QueryAccess<'_>,
+        sql: &str,
+        database: Option<&str>,
+    ) -> Result<(QueryResult, u64), WorkerFailure>;
     async fn query_mutation(
         &self,
         access: QueryAccess<'_>,
@@ -51,6 +57,19 @@ impl IcebergQueryEngine for DuckDbEngine {
         self.run(access, QueryInput::Sql(sql, database, select::Mode::Read))
             .await
             .map(MutationQueryResult::into_read_result)
+    }
+    async fn query_insert_values(
+        &self,
+        access: QueryAccess<'_>,
+        sql: &str,
+        database: Option<&str>,
+    ) -> Result<(QueryResult, u64), WorkerFailure> {
+        self.run(
+            access,
+            QueryInput::Sql(sql, database, select::Mode::InsertValues),
+        )
+        .await
+        .map(MutationQueryResult::into_read_result)
     }
     async fn query_mutation(
         &self,

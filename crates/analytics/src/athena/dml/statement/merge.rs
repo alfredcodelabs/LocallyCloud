@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 pub(super) const MERGE_FORM: &str =
     "Local Athena Iceberg MERGE requires a parenthesized SELECT or VALUES source with an alias";
+const DUPLICATE_COLUMN: &str = "Iceberg MERGE column list contains duplicates";
 const INVALID_CLAUSE: &str =
     "Local Athena Iceberg MERGE supports one matched UPDATE, one matched DELETE and one unmatched INSERT";
 const ACTION: &str = "_locallycloud_merge_action";
@@ -67,7 +68,7 @@ impl<'a> Merge<'a> {
         let source = fragment(sql, &mut tokens, |token| token.symbol(b')'), MERGE_FORM)?;
         expect(&mut tokens, |token| token.symbol(b')'), MERGE_FORM)?;
         let source_alias = alias(sql, &mut tokens)?;
-        let source_columns = column_list(sql, &mut tokens)?;
+        let source_columns = column_list(sql, &mut tokens, MERGE_FORM, DUPLICATE_COLUMN)?;
         expect(&mut tokens, |token| token.word("ON"), MERGE_FORM)?;
         let predicate = fragment(sql, &mut tokens, |token| token.word("WHEN"), MERGE_FORM)?;
 
@@ -366,7 +367,7 @@ impl<'a> Unmatched<'a> {
         tokens: &mut Tokens<'a>,
     ) -> Result<Self, WorkerFailure> {
         expect(tokens, |token| token.word("INSERT"), INVALID_CLAUSE)?;
-        let columns = column_list(sql, tokens)?;
+        let columns = column_list(sql, tokens, MERGE_FORM, DUPLICATE_COLUMN)?;
         expect(tokens, |token| token.word("VALUES"), INVALID_CLAUSE)?;
         expect(tokens, |token| token.symbol(b'('), INVALID_CLAUSE)?;
         let mut values = Vec::new();
@@ -429,57 +430,6 @@ fn alias(sql: &str, tokens: &mut Tokens<'_>) -> Result<String, WorkerFailure> {
             .ok_or_else(|| WorkerFailure::failed(MERGE_FORM, 0))?,
         MERGE_FORM,
     )
-}
-
-fn column_list(sql: &str, tokens: &mut Tokens<'_>) -> Result<Vec<String>, WorkerFailure> {
-    if !consume(tokens, |token| token.symbol(b'(')) {
-        return Ok(Vec::new());
-    }
-    let mut columns = Vec::new();
-    let mut unique = HashSet::new();
-    loop {
-        let column = identifier(
-            sql,
-            tokens
-                .next()
-                .ok_or_else(|| WorkerFailure::failed(MERGE_FORM, 0))?,
-            MERGE_FORM,
-        )?;
-        if !unique.insert(column.to_ascii_lowercase()) {
-            return Err(WorkerFailure::failed(
-                "Iceberg MERGE column list contains duplicates",
-                0,
-            ));
-        }
-        columns.push(column);
-        if !consume(tokens, |token| token.symbol(b',')) {
-            break;
-        }
-    }
-    expect(tokens, |token| token.symbol(b')'), MERGE_FORM)?;
-    Ok(columns)
-}
-
-fn consume(
-    tokens: &mut Tokens<'_>,
-    predicate: impl FnOnce(&parameters::Token<'_>) -> bool,
-) -> bool {
-    if tokens.peek().is_some_and(predicate) {
-        tokens.next();
-        true
-    } else {
-        false
-    }
-}
-
-fn expect(
-    tokens: &mut Tokens<'_>,
-    predicate: impl FnOnce(&parameters::Token<'_>) -> bool,
-    message: &'static str,
-) -> Result<(), WorkerFailure> {
-    consume(tokens, predicate)
-        .then_some(())
-        .ok_or_else(|| WorkerFailure::failed(message, 0))
 }
 
 fn fragment<'a>(

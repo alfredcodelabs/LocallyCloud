@@ -8,26 +8,31 @@ mod dialect;
 const MAX_SELECT_AST_DEPTH: usize = 48;
 const MAX_GLUE_TABLE_REFERENCES: usize = 16;
 const MAX_CTE_ALIASES: usize = 64;
-const MAX_MERGE_VALUES_ROWS: usize = 4096;
-const MAX_MERGE_VALUES_COLUMNS: usize = 1024;
+const MAX_VALUES_ROWS: usize = 4096;
+const MAX_VALUES_COLUMNS: usize = 1024;
 const AST_SANDBOX: &str = "SET threads=2; SET memory_limit='128MiB'; SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET enable_external_access=false; SET lock_configuration=true;";
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
     Read,
+    InsertValues,
     Mutation(MutationTarget<'a>),
 }
 
 impl<'a> Mode<'a> {
     fn mutation(self) -> Option<MutationTarget<'a>> {
         match self {
-            Self::Read => None,
+            Self::Read | Self::InsertValues => None,
             Self::Mutation(target) => Some(target),
         }
     }
 
     fn allows_values(self) -> bool {
-        self.mutation().is_some_and(|target| target.allow_values)
+        match self {
+            Self::Read => false,
+            Self::InsertValues => true,
+            Self::Mutation(target) => target.allow_values,
+        }
     }
 }
 
@@ -556,10 +561,10 @@ fn visit(
                     if !mode.allows_values()
                         || rows.is_none_or(|rows| {
                             rows.is_empty()
-                                || rows.len() > MAX_MERGE_VALUES_ROWS
+                                || rows.len() > MAX_VALUES_ROWS
                                 || rows.iter().any(|row| {
                                     row.as_array().is_none_or(|cells| {
-                                        cells.is_empty() || cells.len() > MAX_MERGE_VALUES_COLUMNS
+                                        cells.is_empty() || cells.len() > MAX_VALUES_COLUMNS
                                     })
                                 })
                         })
