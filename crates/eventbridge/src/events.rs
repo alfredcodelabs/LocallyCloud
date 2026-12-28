@@ -1488,7 +1488,7 @@ impl EventsService {
         let detail_type = required(entry, "DetailType")?;
         let detail = optional(entry, "Detail").unwrap_or_else(|| "{}".into());
         let detail: Value = serde_json::from_str(&detail)
-            .map_err(|_| EventsError::Validation("Detail must be valid JSON".into()))?;
+            .map_err(|_| EventsError::MalformedDetail("Detail must be valid JSON".into()))?;
         if !detail.is_object() {
             return Err(EventsError::Validation(
                 "Detail must be a JSON object".into(),
@@ -4540,6 +4540,45 @@ mod tests {
             .scope_if_present(ctx.account, ctx.region)
             .is_some());
         assert_eq!(service.store.pending_fanouts().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn put_events_reports_malformed_detail_without_dropping_other_entries() {
+        let service = test_service(OffsetDateTime::now_utc());
+        let ctx = RequestContext {
+            account: "111111111111",
+            region: "us-east-1",
+            request_id: "batch",
+        };
+        let result = service
+            .dispatch(
+                "PutEvents",
+                &ctx,
+                &json!({"Entries":[
+                    {"Source":"app.orders", "DetailType":"created", "Detail":"{\"order\":1}"},
+                    {"Source":"app.orders", "DetailType":"created", "Detail":"{"},
+                    {"Source":"app.orders", "DetailType":"created", "Detail":"{\"order\":3}"}
+                ]}),
+            )
+            .await
+            .unwrap();
+        // https://docs.aws.amazon.com/eventbridge/latest/APIReference/API_PutEventsResultEntry.html
+        assert_eq!(result["FailedEntryCount"], 1);
+        let entries = result["Entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1]["ErrorCode"], "MalformedDetail");
+        assert!(entries[1].get("EventId").is_none());
+
+        let pending = service.store.pending_fanouts().await.unwrap();
+        assert_eq!(pending.len(), 2);
+        for (index, order) in [(0, 1), (2, 3)] {
+            let id = entries[index]["EventId"].as_str().unwrap();
+            let published = pending
+                .iter()
+                .find(|event| event.event["id"] == id)
+                .unwrap();
+            assert_eq!(published.event["detail"]["order"], order);
+        }
     }
 
     #[tokio::test]

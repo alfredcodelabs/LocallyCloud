@@ -37,6 +37,7 @@ error_type!(EventsError, "events", AwsProtocol::Json11, {
     ResourceAlreadyExists => ("ResourceAlreadyExistsException", 400),
     InvalidToken => ("InvalidToken", 400),
     InvalidEventPattern => ("InvalidEventPatternException", 400),
+    MalformedDetail => ("MalformedDetail", 400),
     Validation => ("ValidationException", 400),
     ManagedRule => ("ManagedRuleException", 400),
     ConcurrentModification => ("ConcurrentModificationException", 400),
