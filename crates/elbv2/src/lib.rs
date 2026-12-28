@@ -10,11 +10,12 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::response::Response;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::alb::AlbOriginApi;
+use locallycloud_core::integration::alb::{AlbCertificates, AlbOriginApi};
 use locallycloud_core::integration::authorization::AuthorizationRequest;
 use locallycloud_core::integration::identity::trusted_role;
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
+use locallycloud_core::tls::DomainIo;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,8 +24,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, Duration, Instant};
 use uuid::Uuid;
 mod http_forward;
+mod listener_tls;
 mod persistence;
 mod rules;
+use listener_tls::{CertificateLease, CertificateSource, ListenerProtocol};
 pub use persistence::PersistError;
 use persistence::{Persistence, SavedAlb, SavedGroup, SavedListener};
 
@@ -321,6 +324,8 @@ struct Listener {
     lb_arn: String,
     target_group_arn: String,
     port: u16,
+    protocol: ListenerProtocol,
+    certificate: Option<CertificateLease>,
     task: JoinHandle<()>,
     origin_ingress: mpsc::Sender<DuplexStream>,
     rules: Arc<Mutex<rules::Rules>>,
@@ -328,8 +333,8 @@ struct Listener {
 
 impl Listener {
     fn xml(&self) -> String {
-        format!("<member><ListenerArn>{}</ListenerArn><LoadBalancerArn>{}</LoadBalancerArn><Port>{}</Port><Protocol>HTTP</Protocol><DefaultActions><member><Type>forward</Type><TargetGroupArn>{}</TargetGroupArn><Order>1</Order></member></DefaultActions></member>",
-            xml(&self.arn), xml(&self.lb_arn), self.port, xml(&self.target_group_arn))
+        format!("<member><ListenerArn>{}</ListenerArn><LoadBalancerArn>{}</LoadBalancerArn><Port>{}</Port>{}<DefaultActions><member><Type>forward</Type><TargetGroupArn>{}</TargetGroupArn><Order>1</Order></member></DefaultActions></member>",
+            xml(&self.arn), xml(&self.lb_arn), self.port, self.protocol.xml(), xml(&self.target_group_arn))
     }
 }
 
@@ -671,6 +676,7 @@ pub struct Elbv2Handler {
     resolver: Option<Arc<dyn TargetEndpointResolver>>,
     alb_network: Option<Arc<dyn AlbNetworkPreflight>>,
     alb_endpoint: Option<Arc<dyn AlbEndpointAllocator>>,
+    certificates: Option<Arc<dyn AlbCertificates>>,
 }
 
 impl Default for Elbv2Handler {
@@ -686,6 +692,7 @@ impl Default for Elbv2Handler {
             resolver: None,
             alb_network: None,
             alb_endpoint: None,
+            certificates: None,
         }
     }
 }
@@ -847,29 +854,22 @@ impl Elbv2Handler {
                 return Err("invalid restored listener ARN".into());
             }
             let q = Query {
-                params: BTreeMap::from([
+                params: [
                     ("Action".into(), "CreateListener".into()),
                     ("Version".into(), VERSION.into()),
                     ("LoadBalancerArn".into(), saved.arn.clone()),
-                    ("Protocol".into(), "HTTP".into()),
                     ("Port".into(), listener.port.to_string()),
                     ("DefaultActions.member.1.Type".into(), "forward".into()),
                     (
                         "DefaultActions.member.1.TargetGroupArn".into(),
                         listener.target_group_arn,
                     ),
-                ]),
+                ]
+                .into_iter()
+                .chain(listener.protocol.extra_params())
+                .collect(),
             };
-            self.create_listener(&req, &q)?;
-            let mut state = self.albs.lock().map_err(|_| Error::internal())?;
-            let actual = state
-                .load_balancers
-                .get_mut(scope)
-                .and_then(|a| a.get_mut(name))
-                .and_then(|a| a.listeners.get_mut(&listener.port))
-                .ok_or("restored listener missing")?;
-            actual.arn = listener.arn;
-            drop(state);
+            self.create_listener(&req, &q, Some(listener.arn))?;
             self.restore_listener_rules(scope, name, listener.port, listener.rules)?;
         }
         Ok(())
@@ -961,7 +961,7 @@ impl Elbv2Handler {
             ElbAction::ModifyTargetGroupAttributes => self.target_attributes(req, q, true),
             ElbAction::DescribeLoadBalancers => self.describe_albs(req, q),
             ElbAction::DeleteLoadBalancer => return self.delete_alb(req, q),
-            ElbAction::CreateListener => self.create_listener(req, q),
+            ElbAction::CreateListener => self.create_listener(req, q, None),
             ElbAction::DescribeListeners => self.describe_listeners(req, q),
             ElbAction::DeleteListener => return self.delete_listener(req, q),
             ElbAction::CreateRule => self.create_rule(req, q),
@@ -1364,22 +1364,28 @@ impl Elbv2Handler {
         Ok((envelope("DeleteLoadBalancer", "", &req.request_id), retired))
     }
 
-    fn create_listener(&self, req: &ServiceRequest, q: &Query) -> Result<String, Error> {
+    fn create_listener(
+        &self,
+        req: &ServiceRequest,
+        q: &Query,
+        restored_arn: Option<String>,
+    ) -> Result<String, Error> {
         q.only(&[
             "Action",
             "Version",
             "LoadBalancerArn",
             "Protocol",
             "Port",
+            "Certificates.member.1.CertificateArn",
+            "SslPolicy",
             "DefaultActions.member.1.Type",
             "DefaultActions.member.1.TargetGroupArn",
         ])?;
         let lb_arn = q.required("LoadBalancerArn")?;
         let tg_arn = q.required("DefaultActions.member.1.TargetGroupArn")?;
-        if q.required("Protocol")? != "HTTP"
-            || q.required("DefaultActions.member.1.Type")? != "forward"
-        {
-            return Err(Error::invalid("Only HTTP forward listeners are supported"));
+        let protocol = ListenerProtocol::parse(q)?;
+        if q.required("DefaultActions.member.1.Type")? != "forward" {
+            return Err(Error::invalid("Only forward default actions are supported"));
         }
         let port = q
             .required("Port")?
@@ -1428,15 +1434,19 @@ impl Elbv2Handler {
             .map_err(|error| listener_bind_error(error.kind()))?;
         bound.set_nonblocking(true).map_err(|_| Error::internal())?;
         let listener = TcpListener::from_std(bound).map_err(|_| Error::internal())?;
-        let suffix = Uuid::new_v4().simple().to_string();
-        let arn = format!(
-            "arn:aws:elasticloadbalancing:{}:{}:listener/app/{}/{}/{}",
-            req.region,
-            req.account_id,
-            alb.name,
-            alb.arn.rsplit('/').next().unwrap_or(""),
-            &suffix[..16]
-        );
+        let restoring = restored_arn.is_some();
+        let arn = restored_arn.unwrap_or_else(|| {
+            let suffix = Uuid::new_v4().simple().to_string();
+            format!(
+                "arn:aws:elasticloadbalancing:{}:{}:listener/app/{}/{}/{}",
+                req.region,
+                req.account_id,
+                alb.name,
+                alb.arn.rsplit('/').next().unwrap_or(""),
+                &suffix[..16]
+            )
+        });
+        let certificate = protocol.attach(self.certificates.as_ref(), &scope, &arn, restoring)?;
         let target_group_arn = tg.arn.clone();
         let lb_arn_owned = alb.arn.clone();
         let rules = Arc::new(Mutex::new(rules::Rules::new()));
@@ -1479,17 +1489,21 @@ impl Elbv2Handler {
                 arn: arn.clone(),
                 port,
                 target_group_arn: target_group_arn.clone(),
+                protocol: protocol.clone(),
                 rules: rules::Rules::new(),
             });
             persistence.save(&scope, "alb", &alb.name, &saved)?;
         }
         let (origin_ingress, requests) = mpsc::channel(MAX_LISTENER_TASKS);
-        let task = tokio::spawn(run_listener(listener, context, requests));
+        let source = certificate.as_ref().map(|lease| lease.source.clone());
+        let task = tokio::spawn(run_listener(listener, context, requests, source));
         let listener = Listener {
             arn,
             lb_arn: lb_arn_owned.clone(),
             target_group_arn,
             port,
+            protocol,
+            certificate,
             task,
             origin_ingress,
             rules,
@@ -1592,6 +1606,7 @@ impl Elbv2Handler {
             listener
         };
         listener.task.abort();
+        drop(listener.certificate);
         Ok((
             envelope("DeleteListener", "", &req.request_id),
             vec![listener.task],
@@ -2116,9 +2131,11 @@ pub async fn register_with_state_and_alb_integrations(
     network: Arc<dyn AlbNetworkPreflight>,
     endpoint: Arc<dyn AlbEndpointAllocator>,
     state: Arc<locallycloud_state::StateDb>,
+    certificates: Arc<dyn AlbCertificates>,
 ) -> Result<Arc<Elbv2Handler>, PersistError> {
     let mut handler = Elbv2Handler::with_alb_integrations(vpc, resolver, network, endpoint);
     Arc::make_mut(&mut handler).registry = Arc::downgrade(registry);
+    Arc::make_mut(&mut handler).certificates = Some(certificates);
     handler.ready.store(false, Ordering::Release);
     let restored = tokio::task::spawn_blocking(move || -> Result<Elbv2Handler, PersistError> {
         let persistence = Arc::new(Persistence::new(
@@ -2188,6 +2205,7 @@ impl AlbOriginApi for Elbv2Handler {
                     alb.scheme == AlbScheme::InternetFacing && alb.endpoint.bind_ip == address
                 })
                 .and_then(|alb| alb.listeners.get(&port))
+                .filter(|listener| matches!(listener.protocol, ListenerProtocol::Http))
                 .map(|listener| listener.origin_ingress.clone())
         })
         .await
@@ -2590,6 +2608,7 @@ async fn run_listener(
     listener: TcpListener,
     context: ListenerContext,
     mut origin_ingress: mpsc::Receiver<DuplexStream>,
+    certificate: Option<Arc<CertificateSource>>,
 ) {
     while !context.ready.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2610,24 +2629,39 @@ async fn run_listener(
             accepted = listener.accept() => {
                 let Ok((client, source)) = accepted else { break; };
                 let std::net::IpAddr::V4(source_ip) = source.ip() else { continue; };
-                admit_connection(client, source_ip, &context, &mut tasks).await;
+                let tls = certificate.clone();
+                admit_connection(client, source_ip, tls.is_none(), &context, &mut tasks, move |socket| async move {
+                    match tls {
+                        Some(tls) => tls.accept(socket).await,
+                        None => Some(DomainIo::Http(socket)),
+                    }
+                }).await;
             }
             Some(client) = origin_ingress.recv() => {
-                admit_connection(client, Ipv4Addr::LOCALHOST, &context, &mut tasks).await;
+                admit_connection(client, Ipv4Addr::LOCALHOST, true, &context, &mut tasks, |socket| async { Some(socket) }).await;
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
 }
 
-async fn admit_connection<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+async fn admit_connection<I, J, F, Fut>(
     mut client: I,
     source_ip: Ipv4Addr,
+    plain_http: bool,
     context: &Arc<ListenerContext>,
     tasks: &mut JoinSet<()>,
-) {
+    prepare: F,
+) where
+    I: AsyncWrite + Unpin + Send + 'static,
+    J: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce(I) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Option<J>> + Send,
+{
     if tasks.len() >= MAX_LISTENER_TASKS {
-        let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        if plain_http {
+            let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
         return;
     }
     if !context.network.allows_ingress(
@@ -2641,6 +2675,9 @@ async fn admit_connection<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
     let context = context.clone();
     tasks.spawn(async move {
+        let Some(client) = prepare(client).await else {
+            return;
+        };
         let traffic = context.traffic.clone();
         http_forward::serve(
             client,
@@ -2653,6 +2690,7 @@ async fn admit_connection<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
             },
             traffic,
+            http::HeaderValue::from_static(if plain_http { "http" } else { "https" }),
         )
         .await;
     });
@@ -3834,6 +3872,7 @@ mod tests {
                 traffic: None,
             },
             mpsc::channel(1).1,
+            None,
         ));
         async fn wait_health(handler: &Elbv2Handler, expected: HealthState) {
             timeout(Duration::from_secs(5), async {

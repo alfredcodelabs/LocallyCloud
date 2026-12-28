@@ -189,8 +189,12 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for MeteredIo<I> {
     }
 }
 
-pub(super) async fn serve<I, F, Fut>(client: I, connect: F, target: Option<Arc<TrafficTarget>>)
-where
+pub(super) async fn serve<I, F, Fut>(
+    client: I,
+    connect: F,
+    target: Option<Arc<TrafficTarget>>,
+    scheme: HeaderValue,
+) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn(String, String, Option<Arc<Traffic>>) -> Fut + Send + Sync,
     Fut: Future<Output = Option<TcpStream>> + Send,
@@ -214,7 +218,8 @@ where
         let connect = &connect;
         let tunnel = &tunnel;
         let traffic = traffic.clone();
-        async move { Ok::<_, Infallible>(forward(request, connect, tunnel, traffic).await) }
+        let scheme = scheme.clone();
+        async move { Ok::<_, Infallible>(forward(request, connect, tunnel, traffic, scheme).await) }
     });
     let connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -279,6 +284,7 @@ async fn forward<F, Fut>(
     connect: &F,
     tunnel: &Mutex<Option<Tunnel>>,
     traffic: Option<Arc<Traffic>>,
+    scheme: HeaderValue,
 ) -> Response<Body>
 where
     F: Fn(String, String, Option<Arc<Traffic>>) -> Fut,
@@ -336,6 +342,7 @@ where
     if let Some(host_header) = host_header {
         request.headers_mut().insert(header::HOST, host_header);
     }
+    request.headers_mut().insert("x-forwarded-proto", scheme);
     if websocket {
         set_websocket_headers(request.headers_mut());
     } else {
@@ -628,6 +635,7 @@ mod tests {
                     TcpStream::connect(target).await.ok()
                 },
                 None,
+                HeaderValue::from_static("http"),
             )
             .await;
         };
@@ -692,6 +700,7 @@ mod tests {
                     TcpStream::connect(target_address).await.ok()
                 },
                 None,
+                HeaderValue::from_static("http"),
             )
             .await;
         };
@@ -796,6 +805,7 @@ mod tests {
                 socket,
                 |_, _, _| async { TcpStream::connect(target_addr).await.ok() },
                 Some(traffic),
+                HeaderValue::from_static("http"),
             )
             .await;
         };

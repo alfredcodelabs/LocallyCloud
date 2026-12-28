@@ -1025,6 +1025,7 @@ async fn main() {
         }),
         Arc::new(locallycloud_elbv2::LoopbackAlbEndpointAllocator::default()),
         state.clone(),
+        acm.clone(),
     )
     .await
     {

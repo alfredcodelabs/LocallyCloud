@@ -116,7 +116,14 @@ pub(crate) fn validate_ecs_alb_property_names(
             "Matcher",
             "TargetGroupAttributes",
         ],
-        LISTENER => &["LoadBalancerArn", "Port", "Protocol", "DefaultActions"],
+        LISTENER => &[
+            "LoadBalancerArn",
+            "Port",
+            "Protocol",
+            "DefaultActions",
+            "Certificates",
+            "SslPolicy",
+        ],
         _ => return Ok(()),
     };
     if props.is_null() {
@@ -215,7 +222,10 @@ pub(crate) fn validate_ecs_alb_property_names(
             ensure_known_properties(id, kind, &props["Matcher"], &["HttpCode"])?;
             list(&props["TargetGroupAttributes"], &["Key", "Value"])?;
         }
-        LISTENER => list(&props["DefaultActions"], &["Type", "TargetGroupArn"])?,
+        LISTENER => {
+            list(&props["DefaultActions"], &["Type", "TargetGroupArn"])?;
+            list(&props["Certificates"], &["CertificateArn"])?;
+        }
         _ => {}
     }
     Ok(())
@@ -734,10 +744,33 @@ fn elb_fields(
             }
         }
         LISTENER => {
-            if props["Protocol"] != "HTTP" {
-                return Err(CfnError::Validation(format!(
-                    "{id} supports HTTP listeners"
-                )));
+            use locallycloud_core::integration::alb::ALB_TLS_POLICY;
+            match props["Protocol"].as_str() {
+                Some("HTTP")
+                    if props.get("Certificates").is_none() && props.get("SslPolicy").is_none() => {}
+                Some("HTTPS") => {
+                    let Some([certificate]) = props["Certificates"].as_array().map(Vec::as_slice)
+                    else {
+                        return Err(CfnError::Validation(format!(
+                            "{id} requires one listener certificate"
+                        )));
+                    };
+                    if props["SslPolicy"] != ALB_TLS_POLICY {
+                        return Err(CfnError::Validation(format!(
+                            "{id} requires SslPolicy {ALB_TLS_POLICY}"
+                        )));
+                    }
+                    fields.push((
+                        "Certificates.member.1.CertificateArn".into(),
+                        required_property(certificate, "CertificateArn", id)?,
+                    ));
+                    fields.push(("SslPolicy".into(), ALB_TLS_POLICY.into()));
+                }
+                _ => {
+                    return Err(CfnError::Validation(format!(
+                        "{id} has unsupported listener protocol or settings"
+                    )))
+                }
             }
             for key in ["LoadBalancerArn", "Protocol", "Port"] {
                 fields.push((key.into(), query_value(id, props, key)?));
@@ -2314,6 +2347,25 @@ mod tests {
         }
         props["Scheme"] = false.into();
         assert!(elb_fields("ALB", ALB, &props, "web").is_err());
+    }
+
+    #[test]
+    fn https_listener_maps_its_single_certificate_and_policy() {
+        use locallycloud_core::integration::alb::ALB_TLS_POLICY;
+        let mut properties = json!({
+            "LoadBalancerArn": "alb", "Port": 443, "Protocol": "HTTPS",
+            "DefaultActions": [{"Type": "forward", "TargetGroupArn": "group"}],
+            "Certificates": [{"CertificateArn": "certificate"}], "SslPolicy": ALB_TLS_POLICY,
+        });
+        let fields = elb_fields("Listener", LISTENER, &properties, "").unwrap();
+        assert!(fields.contains(&(
+            "Certificates.member.1.CertificateArn".into(),
+            "certificate".into()
+        )));
+        assert!(fields.contains(&("SslPolicy".into(), ALB_TLS_POLICY.into())));
+        properties["Certificates"] =
+            json!([{"CertificateArn": "first"}, {"CertificateArn": "second"}]);
+        assert!(elb_fields("Listener", LISTENER, &properties, "").is_err());
     }
 
     #[test]

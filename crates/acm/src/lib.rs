@@ -41,7 +41,7 @@ struct Certificate {
     tags: BTreeMap<String, String>,
     imported_at: i64,
     tls: Option<Arc<AcmTlsIdentity>>,
-    associations: BTreeMap<String, String>,
+    associations: BTreeMap<String, Option<String>>,
     request: Option<request::PendingRequest>,
 }
 
@@ -205,6 +205,7 @@ impl AcmHandler {
             if existing
                 .associations
                 .values()
+                .flatten()
                 .any(|dns_name| !metadata.names.iter().any(|name| covers(name, dns_name)))
             {
                 return Err(invalid_parameter());
@@ -535,7 +536,7 @@ impl AcmAssociationApi for AcmHandler {
             .and_then(|certs| certs.get_mut(arn))
             .ok_or(AssociationDecision::NotFound)?
             .associations
-            .insert(consumer_id.into(), dns_name.into());
+            .insert(consumer_id.into(), Some(dns_name.into()));
         Ok(())
     }
 
@@ -561,6 +562,82 @@ impl AcmAssociationApi for AcmHandler {
             .ok_or(AssociationDecision::NotFound)?;
         cert.associations.remove(consumer_id);
         Ok(())
+    }
+}
+
+impl locallycloud_core::integration::alb::AlbCertificates for AcmHandler {
+    fn associate(
+        &self,
+        account: &str,
+        region: &str,
+        certificate: &str,
+        listener: &str,
+    ) -> Result<(), locallycloud_core::integration::alb::AlbCertificateError> {
+        use locallycloud_core::integration::alb::AlbCertificateError;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AlbCertificateError::Unavailable)?;
+        let scope = Scope {
+            account: account.into(),
+            region: region.into(),
+        };
+        let cert = state
+            .certs
+            .get_mut(&scope)
+            .and_then(|certs| certs.get_mut(certificate))
+            .ok_or(AlbCertificateError::NotFound)?;
+        if cert.tls.is_none() {
+            return Err(AlbCertificateError::Unusable);
+        }
+        cert.associations.insert(listener.into(), None);
+        Ok(())
+    }
+
+    fn identity(
+        &self,
+        account: &str,
+        region: &str,
+        certificate: &str,
+    ) -> Result<
+        locallycloud_core::tls::TlsIdentity,
+        locallycloud_core::integration::alb::AlbCertificateError,
+    > {
+        use locallycloud_core::integration::alb::AlbCertificateError;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| AlbCertificateError::Unavailable)?;
+        let scope = Scope {
+            account: account.into(),
+            region: region.into(),
+        };
+        let cert = state
+            .certs
+            .get(&scope)
+            .and_then(|certs| certs.get(certificate))
+            .ok_or(AlbCertificateError::NotFound)?;
+        let time = now();
+        if time < cert.metadata.not_before || time >= cert.metadata.not_after {
+            return Err(AlbCertificateError::Unusable);
+        }
+        let material = cert.tls.as_ref().ok_or(AlbCertificateError::Unusable)?;
+        Ok(locallycloud_core::tls::TlsIdentity {
+            certificate_der: material.certificate_der.clone(),
+            private_key_der: Zeroizing::new(material.private_key_der.to_vec()),
+        })
+    }
+
+    fn release(&self, account: &str, region: &str, certificate: &str, listener: &str) {
+        if let Err(AssociationDecision::StateUnavailable) =
+            AcmAssociationApi::release(self, account, region, certificate, listener)
+        {
+            tracing::error!(
+                service = "acm",
+                cause_code = "association_state_unavailable",
+                "Failed to release an ALB certificate association"
+            );
+        }
     }
 }
 

@@ -46,6 +46,8 @@ pub(crate) struct SavedListener {
     pub port: u16,
     pub target_group_arn: String,
     #[serde(default)]
+    pub(super) protocol: super::ListenerProtocol,
+    #[serde(default)]
     pub rules: rules::Rules,
 }
 #[derive(Serialize, Deserialize)]
@@ -81,6 +83,7 @@ impl SavedAlb {
                     arn: l.arn.clone(),
                     port: l.port,
                     target_group_arn: l.target_group_arn.clone(),
+                    protocol: l.protocol.clone(),
                     rules: l
                         .rules
                         .lock()
@@ -101,6 +104,16 @@ fn saved_alb_without_scheme_restores_as_internal() {
     }))
     .unwrap();
     assert!(matches!(saved.scheme, AlbScheme::Internal));
+}
+
+#[cfg(test)]
+#[test]
+fn listener_without_a_saved_protocol_remains_http() {
+    let listener: SavedListener = serde_json::from_value(serde_json::json!({
+        "arn": "listener", "port": 8080, "target_group_arn": "group",
+    }))
+    .unwrap();
+    assert!(matches!(listener.protocol, super::ListenerProtocol::Http));
 }
 
 pub(crate) struct Persistence {

@@ -63,6 +63,19 @@ pub fn tls_config(identity: &TlsIdentity) -> io::Result<ServerConfig> {
     Ok(config)
 }
 
+/// Terminate TLS for an owned listener whose backend only handles HTTP/1.1.
+pub async fn accept_http1(tcp: TcpStream, identity: TlsIdentity) -> io::Result<DomainIo> {
+    let mut config = tls_config(&identity)?;
+    drop(identity);
+    config
+        .alpn_protocols
+        .retain(|protocol| protocol == b"http/1.1");
+    let stream = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+        .accept(tcp)
+        .await?;
+    Ok(DomainIo::Https(Box::new(stream)))
+}
+
 /// HTTP/2 signs the authority as `host`; expose it consistently before routing and IAM.
 pub fn normalize_http2_authority<B>(
     request: &mut http::Request<B>,
