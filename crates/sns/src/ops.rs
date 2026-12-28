@@ -25,6 +25,7 @@ use crate::store::{DedupRecord, InsertResult, SnsStore, TopicState, DEDUP_WINDOW
 
 /// Maximum SNS message size in bytes.
 const MAX_MESSAGE_SIZE: usize = 262_144;
+const MAX_SUBJECT_CHARACTERS: usize = 99;
 /// Pagination page size.
 const PAGE_SIZE: usize = 100;
 
@@ -821,6 +822,16 @@ async fn do_publish(
         ));
     }
     let subject = input.get("Subject");
+    if subject.as_deref().is_some_and(|value| {
+        value.chars().take(MAX_SUBJECT_CHARACTERS + 1).count() > MAX_SUBJECT_CHARACTERS
+            || value.chars().any(|character| {
+                character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+            })
+    }) {
+        return Err(SnsError::InvalidParameter(format!(
+            "Subject must be at most {MAX_SUBJECT_CHARACTERS} characters and contain no line breaks or control characters"
+        )));
+    }
     let attributes = input.message_attributes()?;
 
     // Size validation (body + subject + attributes).

@@ -904,6 +904,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publish_rejects_invalid_subjects_and_reports_batch_failures_by_id() {
+        let reg = registry();
+        let sns = handler(&reg, "sns");
+        let topic = sns_json(&sns, "CreateTopic", json!({"Name": "subjects"})).await;
+        let topic_arn = topic["TopicArn"].as_str().unwrap();
+
+        // https://docs.aws.amazon.com/sns/latest/api/API_Publish.html
+        let too_long = "é".repeat(100);
+        for subject in [
+            &too_long,
+            "line\nbreak",
+            "line\u{2028}break",
+            "bad\u{85}value",
+        ] {
+            let response = sns
+                .handle(json_req(
+                    "AmazonSimpleNotificationService",
+                    "Publish",
+                    json!({"TopicArn": topic_arn, "Message": "body", "Subject": subject}),
+                ))
+                .await;
+            let (status, body) = body_of(response).await;
+            assert_eq!(status, 400);
+            assert!(body.contains("InvalidParameter"));
+        }
+
+        let response = sns
+            .handle(query_req(&format!(
+                "Action=Publish&TopicArn={topic_arn}&Message=body&Subject=line%0Dbreak"
+            )))
+            .await;
+        let (status, body) = body_of(response).await;
+        assert_eq!(status, 400);
+        assert!(body.contains("<Code>InvalidParameter</Code>"));
+
+        let batch = sns_json(
+            &sns,
+            "PublishBatch",
+            json!({
+                "TopicArn": topic_arn,
+                "PublishBatchRequestEntries": [
+                    {"Id": "valid", "Message": "body", "Subject": "é".repeat(99)},
+                    {"Id": "invalid", "Message": "body", "Subject": too_long},
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(batch["Successful"].as_array().unwrap().len(), 1);
+        assert_eq!(batch["Successful"][0]["Id"], "valid");
+        assert_eq!(batch["Failed"].as_array().unwrap().len(), 1);
+        assert_eq!(batch["Failed"][0]["Id"], "invalid");
+        assert_eq!(batch["Failed"][0]["Code"], "InvalidParameter");
+        assert_eq!(batch["Failed"][0]["SenderFault"], true);
+    }
+
+    #[tokio::test]
     async fn raw_delivery_sends_bare_body() {
         let reg = registry();
         let sns = handler(&reg, "sns");
