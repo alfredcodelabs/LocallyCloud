@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use crate::ec2_runtime::Ec2RuntimeConfig;
 use locallycloud_apigateway::ApiGatewayConfig;
 use locallycloud_cloudformation::CloudFormationConfig;
+use locallycloud_cloudfront::{CloudFrontConfig, ViewerCountries};
 use locallycloud_cloudwatch_logs::LogsConfig;
 use locallycloud_cognito::CognitoConfig;
 use locallycloud_core::config::LocallyCloudConfig;
@@ -50,6 +51,7 @@ pub struct StartupConfig {
     pub duckdb: DuckDbConfig,
     pub ec2: Ec2RuntimeConfig,
     pub cloudformation: CloudFormationConfig,
+    pub cloudfront: ViewerCountries,
     pub apigateway: ApiGatewayConfig,
     pub state: StateConfig,
     pub logging: LoggingConfig,
@@ -182,6 +184,7 @@ struct FileConfig {
     duckdb: DuckDbOverrides,
     ec2: Ec2RuntimeConfig,
     cloudformation: CloudFormationConfig,
+    cloudfront: CloudFrontConfig,
     apigateway: ApiGatewayConfig,
     state: StateOverrides,
     logging: LoggingConfig,
@@ -428,6 +431,10 @@ impl StartupConfig {
                 })?;
         }
         cloudformation.validate().map_err(StartupError::Invalid)?;
+        let cloudfront = document
+            .cloudfront
+            .resolve()
+            .map_err(|error| StartupError::Invalid(error.into()))?;
         let mut apigateway = document.apigateway;
         for (name, target) in [
             (
@@ -490,6 +497,7 @@ impl StartupConfig {
             duckdb: document.duckdb.resolve(get)?,
             ec2,
             cloudformation,
+            cloudfront,
             apigateway,
             state: StateConfig { path },
             logging,

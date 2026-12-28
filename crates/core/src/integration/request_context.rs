@@ -66,6 +66,19 @@ fn peer_ip(headers: &HeaderMap) -> Option<IpAddr> {
     headers.get(TRUSTED_PEER_IP)?.to_str().ok()?.parse().ok()
 }
 
+/// The socket peer attested by Core for a public request. Internal IAM forwarding
+/// can carry an original caller's IP, which is not the peer of a viewer connection.
+pub fn verified_peer_ip(request: &ServiceRequest) -> Option<IpAddr> {
+    if request
+        .headers
+        .get("x-locallycloud-verified-internal-scope")
+        .is_some_and(|value| value == "1")
+    {
+        return None;
+    }
+    peer_ip(&request.headers)
+}
+
 /// Core strips client-supplied values for these reserved headers before native dispatch.
 /// Generic internal calls have no network context. Parameter references can carry the
 /// public caller's attested source IP and the forwarding service identity.

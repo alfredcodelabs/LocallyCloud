@@ -1277,12 +1277,13 @@ async fn main() {
             "cloudfront",
             move || {
                 let cipher = locallycloud_state::StateCipher::from_env()?;
-                locallycloud_cloudfront::register_with_state_and_origins(
+                locallycloud_cloudfront::register_with_config(
                     &registry,
                     state,
                     cipher,
                     origin_dns,
                     Some(hosting),
+                    startup.cloudfront,
                 )
             },
             |_| ("state_initialization_failed", None),

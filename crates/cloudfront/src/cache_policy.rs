@@ -1,13 +1,15 @@
 //! Read-only managed cache policies shared by distribution validation and discovery.
 use http::{header, HeaderMap, HeaderName, HeaderValue, Uri};
 
-use super::{error, xml_response, CloudFrontHandler, Method, Response, ServiceRequest, NS};
+use super::{
+    error, xml_response, CloudFrontHandler, Method, Response, ServiceRequest, ViewerCountries, NS,
+};
 
 const COLLECTION: &str = "/2020-05-31/cache-policy";
 const LIST_PAGE_SIZE: usize = 100;
 pub(super) const NOT_FOUND: &str = "NoSuchCachePolicy";
 const MAX_RETAINED_CACHE_KEY_BYTES: usize = 8 * 1024;
-const VIEWER_COUNTRY: &str = "CloudFront-Viewer-Country";
+const VIEWER_COUNTRY: HeaderName = HeaderName::from_static("cloudfront-viewer-country");
 
 // https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html
 pub(super) const CACHING_DISABLED_ID: &str = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad";
@@ -223,13 +225,16 @@ impl CacheKey {
         mut path: String,
         viewer: &ServiceRequest,
         policy: Option<&ManagedCachePolicy>,
+        viewer_countries: &ViewerCountries,
     ) -> Result<Self, http::uri::InvalidUri> {
         let mut headers = Vec::new();
         if let Some(policy) = policy {
             policy.query_strings.append(&mut path, viewer.uri.query());
             for name in policy.headers {
-                // Loopback has no trusted country data. A viewer cannot supply edge metadata.
-                if name.eq_ignore_ascii_case(VIEWER_COUNTRY) {
+                if name.eq_ignore_ascii_case(VIEWER_COUNTRY.as_str()) {
+                    if let Some(country) = viewer_countries.resolve(viewer) {
+                        headers.push((VIEWER_COUNTRY, country.clone()));
+                    }
                     continue;
                 }
                 let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {

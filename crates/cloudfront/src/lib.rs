@@ -27,12 +27,14 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod cache_policy;
+mod config;
 mod origin;
 mod origin_access_control;
 mod persistence;
 mod tags;
 mod vpc_origin;
 use cache_policy::CacheKey;
+pub use config::{CloudFrontConfig, ViewerCountries};
 use origin::Origin;
 use origin_access_control::OriginAccessControl;
 pub use persistence::CloudFrontPersistenceError;
@@ -301,6 +303,7 @@ pub struct CloudFrontHandler {
     persistence: Option<Arc<Persistence>>,
     origin_dns: Option<Arc<OriginDnsResolver>>,
     amplify: Option<Arc<dyn HostingOrigin>>,
+    viewer_countries: ViewerCountries,
 }
 
 pub type OriginDnsResolver = dyn Fn(&str, &str) -> Option<std::net::Ipv4Addr> + Send + Sync;
@@ -313,6 +316,7 @@ impl CloudFrontHandler {
             persistence: None,
             origin_dns: None,
             amplify: None,
+            viewer_countries: ViewerCountries::default(),
         })
     }
 
@@ -914,7 +918,12 @@ impl CloudFrontHandler {
                 return viewer_error(400);
             }
             let private_origin = dist.config.origin_access_control_id.is_some();
-            let Ok(key) = CacheKey::new(path, request, dist.config.cache_policy.managed()) else {
+            let Ok(key) = CacheKey::new(
+                path,
+                request,
+                dist.config.cache_policy.managed(),
+                &self.viewer_countries,
+            ) else {
                 return viewer_error(400);
             };
             let cached = dist
@@ -1116,6 +1125,24 @@ pub fn register_with_state_and_origins(
     origin_dns: Option<Arc<OriginDnsResolver>>,
     amplify: Option<Arc<dyn HostingOrigin>>,
 ) -> Result<Arc<CloudFrontHandler>, CloudFrontPersistenceError> {
+    register_with_config(
+        registry,
+        database,
+        cipher,
+        origin_dns,
+        amplify,
+        ViewerCountries::default(),
+    )
+}
+
+pub fn register_with_config(
+    registry: &Arc<ServiceRegistry>,
+    database: Arc<StateDb>,
+    cipher: StateCipher,
+    origin_dns: Option<Arc<OriginDnsResolver>>,
+    amplify: Option<Arc<dyn HostingOrigin>>,
+    viewer_countries: ViewerCountries,
+) -> Result<Arc<CloudFrontHandler>, CloudFrontPersistenceError> {
     let persistence = Persistence::new(database, cipher)?;
     let state = persistence.restore()?;
     Ok(register_handler(
@@ -1126,6 +1153,7 @@ pub fn register_with_state_and_origins(
             persistence: Some(Arc::new(persistence)),
             origin_dns,
             amplify,
+            viewer_countries,
         }),
     ))
 }
@@ -2712,7 +2740,6 @@ mod tests {
         impl HostingOrigin for HostingFixture {
             async fn asset(&self, site_id: &str, request: http::Request<Body>) -> Response {
                 assert_eq!(site_id, "0123456789abcdef0123456789abcdef");
-                assert!(!request.headers().contains_key("cloudfront-viewer-country"));
                 let field = |name| {
                     request
                         .headers()
@@ -2721,11 +2748,12 @@ mod tests {
                         .unwrap_or_default()
                 };
                 let mut response = Response::new(Body::from(format!(
-                    "{}|{}|{}|{}",
+                    "{}|{}|{}|{}|{}",
                     request.uri(),
                     field("host"),
                     field("cookie"),
                     field("authorization"),
+                    field("cloudfront-viewer-country"),
                 )));
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
@@ -2738,7 +2766,14 @@ mod tests {
         let registry = ServiceRegistry::with_known_services();
         InternalDispatcher::ensure_standalone(&registry);
         let mut cloudfront = CloudFrontHandler::new(&registry);
-        Arc::get_mut(&mut cloudfront).unwrap().amplify = Some(Arc::new(HostingFixture));
+        let handler = Arc::get_mut(&mut cloudfront).unwrap();
+        handler.amplify = Some(Arc::new(HostingFixture));
+        let config: CloudFrontConfig = serde_json::from_str(
+            r#"{"viewer_countries":{"127.0.0.2":"AR","::ffff:127.0.0.3":"GB"}}"#,
+        )
+        .unwrap();
+        handler.viewer_countries = config.resolve().unwrap();
+        register_handler(&registry, cloudfront.clone());
 
         // https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html
         let policy = "4c02794c-7c81-4ba1-8b5d-e05fb0f95ed8";
@@ -2820,8 +2855,47 @@ mod tests {
             };
             assert_eq!(
                 body,
-                format!("/test/index.html?dpl=42|{host}|__dpl={deployment}|{auth}")
+                format!("/test/index.html?dpl=42|{host}|__dpl={deployment}|{auth}|")
             );
+        }
+
+        // https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/header-caching.html
+        let dispatcher = registry.internal_dispatcher().unwrap();
+        let mut viewer = request(Method::GET, "/index.html?dpl=geo", "", Some(&host));
+        viewer
+            .headers
+            .insert("forwarded", HeaderValue::from_static("for=127.0.0.2"));
+        viewer
+            .headers
+            .insert("x-forwarded-for", HeaderValue::from_static("127.0.0.2"));
+        viewer.headers.insert(
+            "x-locallycloud-trusted-peer-ip",
+            HeaderValue::from_static("127.0.0.2"),
+        );
+        viewer
+            .headers
+            .insert("cloudfront-viewer-country", HeaderValue::from_static("US"));
+        for (peer, country, cache) in [
+            ("127.0.0.2", "AR", "Miss from cloudfront"),
+            ("::ffff:127.0.0.2", "AR", "Hit from cloudfront"),
+            ("127.0.0.3", "GB", "Miss from cloudfront"),
+            ("127.0.0.4", "", "Miss from cloudfront"),
+        ] {
+            let response = dispatcher
+                .dispatch_verified_connection(
+                    &viewer.method,
+                    &viewer.uri,
+                    &viewer.headers,
+                    Bytes::new(),
+                    &viewer.request_id,
+                    peer.parse().unwrap(),
+                    false,
+                )
+                .await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["x-cache"], cache);
+            let body = to_bytes(response.into_body(), MAX_BODY).await.unwrap();
+            assert_eq!(body, format!("/test/index.html?dpl=geo|{host}|||{country}"));
         }
     }
 
