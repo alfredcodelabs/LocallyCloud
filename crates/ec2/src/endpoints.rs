@@ -1,5 +1,5 @@
 use super::*;
-use locallycloud_core::integration::ecs::DiscoveryService;
+use locallycloud_core::integration::ecs::RegionalTaskService;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct VpcEndpoint {
@@ -33,14 +33,21 @@ pub(super) const ID_PREFIX: &str = "vpce";
 const AVAILABLE_ENDPOINT_STATE: &str = "available";
 const ENDPOINT_HTTPS_PORT: u16 = 443;
 // RFC 5737 TEST-NET-3. These guest-only destinations never leave the emulator.
-const PUBLIC_DISCOVERY_ADDRESSES: [(DiscoveryService, Ipv4Addr); 2] = [
-    (DiscoveryService::Ecs, Ipv4Addr::new(203, 0, 113, 1)),
-    (DiscoveryService::Ec2, Ipv4Addr::new(203, 0, 113, 2)),
+const PUBLIC_TASK_ENDPOINTS: [(RegionalTaskService, Ipv4Addr); RegionalTaskService::ALL.len()] = [
+    (RegionalTaskService::Ecs, Ipv4Addr::new(203, 0, 113, 1)),
+    (RegionalTaskService::Ec2, Ipv4Addr::new(203, 0, 113, 2)),
+    (
+        RegionalTaskService::SecretsManager,
+        Ipv4Addr::new(203, 0, 113, 3),
+    ),
+    (RegionalTaskService::S3, Ipv4Addr::new(203, 0, 113, 4)),
+    (RegionalTaskService::Sts, Ipv4Addr::new(203, 0, 113, 5)),
+    (RegionalTaskService::Kms, Ipv4Addr::new(203, 0, 113, 6)),
 ];
 const DEFAULT_ENDPOINT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"*","Resource":"*"}]}"#;
 
 fn sdk_gateway_only(service: &str) -> bool {
-    DiscoveryService::from_name(service).is_some()
+    RegionalTaskService::from_name(service).is_some_and(RegionalTaskService::is_discovery)
 }
 
 fn interface_https_reachable(
@@ -207,17 +214,17 @@ pub struct InterfaceEndpointContext {
 }
 
 impl InterfaceEndpointContext {
-    pub fn discovery_service(&self) -> Option<DiscoveryService> {
+    pub fn discovery_service(&self) -> Option<RegionalTaskService> {
         if !self.private_dns || self.policy_document != DEFAULT_ENDPOINT_POLICY {
             return None;
         }
-        DiscoveryService::from_name(&self.service)
+        RegionalTaskService::from_name(&self.service).filter(|service| service.is_discovery())
     }
 }
 
 impl Ec2Handler {
-    pub fn public_discovery_service(ip: Ipv4Addr) -> Option<DiscoveryService> {
-        PUBLIC_DISCOVERY_ADDRESSES
+    pub fn public_task_endpoint(ip: Ipv4Addr) -> Option<RegionalTaskService> {
+        PUBLIC_TASK_ENDPOINTS
             .into_iter()
             .find_map(|(service, address)| (address == ip).then_some(service))
     }
@@ -320,34 +327,38 @@ impl Ec2Handler {
         self.endpoint_dns_addresses(account, region, source_eni_id, name, None)
     }
 
-    pub(super) fn discovery_endpoint_dns_addresses(
+    pub(super) fn task_endpoint_dns_addresses(
         &self,
         account: &str,
         region: &str,
         name: &str,
         source: &TaskNetworkLease,
-    ) -> Vec<Ipv4Addr> {
-        let Some(service) = DiscoveryService::from_regional_hostname(name, region) else {
-            return Vec::new();
-        };
-        let mut addresses =
-            self.endpoint_dns_addresses(account, region, &source.eni_id, name, Some(service));
-        if addresses.is_empty() {
-            addresses.extend(PUBLIC_DISCOVERY_ADDRESSES.into_iter().filter_map(
-                |(candidate, ip)| {
-                    (candidate == service
-                        && self.ecs_bridge_public_service_access(
-                            account,
-                            region,
-                            &source.eni_id,
-                            &source.task_id,
-                            service.as_str(),
-                        ))
-                    .then_some(ip)
-                },
-            ));
+    ) -> Option<Vec<Ipv4Addr>> {
+        let service = RegionalTaskService::from_regional_hostname(name, region)?;
+        let discovery = service.is_discovery().then_some(service);
+        if discovery.is_none() && source.bridge.is_none() {
+            return None;
         }
-        addresses
+        let mut addresses =
+            self.endpoint_dns_addresses(account, region, &source.eni_id, name, discovery);
+        if addresses.is_empty() {
+            addresses.extend(
+                PUBLIC_TASK_ENDPOINTS
+                    .into_iter()
+                    .filter_map(|(candidate, ip)| {
+                        (candidate == service
+                            && self.ecs_bridge_public_service_access(
+                                account,
+                                region,
+                                &source.eni_id,
+                                &source.task_id,
+                                service.as_str(),
+                            ))
+                        .then_some(ip)
+                    }),
+            );
+        }
+        (source.bridge.is_some() || !addresses.is_empty()).then_some(addresses)
     }
 
     fn endpoint_dns_addresses(
@@ -356,7 +367,7 @@ impl Ec2Handler {
         region: &str,
         source_eni_id: &str,
         name: &str,
-        discovery: Option<DiscoveryService>,
+        discovery: Option<RegionalTaskService>,
     ) -> Vec<Ipv4Addr> {
         let Ok(state) = self.scopes.lock() else {
             return Vec::new();
@@ -371,7 +382,9 @@ impl Ec2Handler {
         for endpoint in scope.vpc_endpoints.values().filter(|endpoint| {
             endpoint.kind == EndpointKind::Interface
                 && endpoint.vpc_id == source.vpc_id
-                && DiscoveryService::from_name(&endpoint.service) == discovery
+                && RegionalTaskService::from_name(&endpoint.service)
+                    .filter(|service| service.is_discovery())
+                    == discovery
         }) {
             let regional = endpoint_dns_name(endpoint, None);
             let service_host = format!("{}.{}.amazonaws.com", endpoint.service, region);
@@ -1210,14 +1223,12 @@ impl Ec2Handler {
             return false;
         }
         let default = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("valid IPv4 default route");
-        let gateway = match DiscoveryService::from_name(service) {
-            Some(service) => PUBLIC_DISCOVERY_ADDRESSES
-                .iter()
-                .find_map(|(candidate, ip)| {
-                    (*candidate == service)
-                        .then(|| scope.route_target(&eni.vpc_id, &eni.subnet_id, *ip))
-                        .flatten()
-                }),
+        let gateway = match RegionalTaskService::from_name(service) {
+            Some(service) => PUBLIC_TASK_ENDPOINTS.iter().find_map(|(candidate, ip)| {
+                (*candidate == service)
+                    .then(|| scope.route_target(&eni.vpc_id, &eni.subnet_id, *ip))
+                    .flatten()
+            }),
             None => scope
                 .route_table_for_subnet(&eni.vpc_id, &eni.subnet_id)
                 .and_then(|table| table.routes.get(&default)),
@@ -1243,14 +1254,14 @@ impl Ec2Handler {
             })
     }
 
-    /// Resolve an allowed private endpoint or guest-only public discovery destination.
-    pub fn ecs_discovery_ingress(
+    /// Resolve an allowed private discovery endpoint or guest-only public AWS destination.
+    pub fn ecs_task_endpoint_ingress(
         &self,
         account: &str,
         region: &str,
         source: &TaskNetworkLease,
         destination: std::net::SocketAddrV4,
-    ) -> Option<DiscoveryService> {
+    ) -> Option<RegionalTaskService> {
         if let Some(service) = self
             .interface_endpoint_access(
                 account,
@@ -1266,7 +1277,7 @@ impl Ec2Handler {
         if destination.port() != ENDPOINT_HTTPS_PORT {
             return None;
         }
-        let service = Self::public_discovery_service(*destination.ip())?;
+        let service = Self::public_task_endpoint(*destination.ip())?;
         self.ecs_bridge_public_service_access(
             account,
             region,
@@ -1690,12 +1701,13 @@ mod tests {
                 .private_endpoint_dns_addresses(ACCOUNT, REGION, &lease.eni_id, &regional_name,)
                 .is_empty());
             let [endpoint_ip]: [Ipv4Addr; 1] = handler
-                .discovery_endpoint_dns_addresses(ACCOUNT, REGION, &regional_name, &lease)
+                .task_endpoint_dns_addresses(ACCOUNT, REGION, &regional_name, &lease)
+                .unwrap()
                 .try_into()
                 .unwrap();
             let destination = std::net::SocketAddrV4::new(endpoint_ip, ENDPOINT_HTTPS_PORT);
             assert!(handler
-                .ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination)
+                .ecs_task_endpoint_ingress(ACCOUNT, REGION, &lease, destination)
                 .is_none());
             endpoints.push((service, endpoint_id, destination));
         }
@@ -1707,8 +1719,8 @@ mod tests {
         for (service, endpoint_id, destination) in endpoints {
             assert!(permitted(service));
             assert_eq!(
-                handler.ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination),
-                DiscoveryService::from_name(service)
+                handler.ecs_task_endpoint_ingress(ACCOUNT, REGION, &lease, destination),
+                RegionalTaskService::from_name(service)
             );
             assert!(!handler.ecs_discovery_endpoint_access(
                 ACCOUNT,
@@ -1744,7 +1756,7 @@ mod tests {
             }
             assert!(!permitted(service));
             assert!(handler
-                .ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination)
+                .ecs_task_endpoint_ingress(ACCOUNT, REGION, &lease, destination)
                 .is_none());
         }
     }

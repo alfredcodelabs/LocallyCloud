@@ -18,7 +18,7 @@ use locallycloud_compute::youki::{YoukiRuntime, VPC_EGRESS_PORT};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::integration::authorization::ServiceRoleCredentials;
 use locallycloud_core::integration::correlation::CorrelationContext;
-use locallycloud_core::integration::ecs::DiscoveryService;
+use locallycloud_core::integration::ecs::RegionalTaskService;
 use locallycloud_core::integration::identity::CallerIdentity;
 use locallycloud_core::integration::logs::{
     GroupRef, InternalLogSink, LogScope, ProducerContext, ProducerLogEvent, ProducerStreamSpec,
@@ -81,21 +81,22 @@ pub struct PreparedGuest {
 }
 
 #[derive(Clone)]
-pub(super) struct DiscoveryTransport {
+pub(super) struct TaskEndpointTransport {
     state: Arc<GuestState>,
     source: Arc<TaskNetworkLease>,
     tls: Arc<GuestCallbackTls>,
 }
 
-#[derive(Clone, Copy)]
-struct RegionalDiscovery {
-    service: DiscoveryService,
-    port: u16,
+#[derive(Clone)]
+struct RegionalTaskEndpoint {
+    service: RegionalTaskService,
+    destination: SocketAddrV4,
+    source: Arc<TaskNetworkLease>,
 }
 
-impl DiscoveryTransport {
-    pub(super) fn service(&self, destination: SocketAddrV4) -> Option<DiscoveryService> {
-        self.state.ec2.ecs_discovery_ingress(
+impl TaskEndpointTransport {
+    pub(super) fn service(&self, destination: SocketAddrV4) -> Option<RegionalTaskService> {
+        self.state.ec2.ecs_task_endpoint_ingress(
             &self.state.account,
             &self.state.region,
             &self.source,
@@ -107,18 +108,16 @@ impl DiscoveryTransport {
         &self,
         stream: TcpStream,
         destination: SocketAddrV4,
-        service: DiscoveryService,
+        service: RegionalTaskService,
     ) -> std::io::Result<()> {
         if self.service(destination) != Some(service) {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let region = &self.state.region;
-        let resolver = self.tls.for_discovery_endpoint(region, service).await?;
-        let hostname: Arc<str> = service.regional_hostname(region).into();
+        let resolver = self.tls.for_task_endpoint(region, service).await?;
         let transport = self.clone();
         let app = Router::new().fallback(any(move |mut request: Request| {
             let transport = transport.clone();
-            let hostname = hostname.clone();
             async move {
                 let Some(ConnectInfo(connection)) = request
                     .extensions()
@@ -130,7 +129,7 @@ impl DiscoveryTransport {
                         "Task endpoint connection metadata is unavailable",
                     );
                 };
-                if !regional_authority_matches(&request, &connection, &hostname, destination.port())
+                if !regional_authority_matches(&request, &connection, destination.port())
                     || transport.service(destination) != Some(service)
                 {
                     return plain(
@@ -141,9 +140,10 @@ impl DiscoveryTransport {
                 request
                     .extensions_mut()
                     .insert(ConnectInfo(GuestConnection(connection)));
-                request.extensions_mut().insert(RegionalDiscovery {
+                request.extensions_mut().insert(RegionalTaskEndpoint {
                     service,
-                    port: destination.port(),
+                    destination,
+                    source: transport.source.clone(),
                 });
                 transport.state.sdk_request(request).await
             }
@@ -152,22 +152,16 @@ impl DiscoveryTransport {
     }
 }
 
-fn regional_authority_matches(
-    request: &Request,
-    connection: &ConnectionInfo,
-    hostname: &str,
-    port: u16,
-) -> bool {
+fn regional_authority_matches(request: &Request, connection: &ConnectionInfo, port: u16) -> bool {
+    let Some(hostname) = connection.server_name.as_deref() else {
+        return false;
+    };
     let mut values = request.headers().get_all(http::header::HOST).iter();
     let authority = values
         .next()
         .and_then(|host| host.to_str().ok())
         .and_then(|host| host.parse::<http::uri::Authority>().ok());
     connection.secure_transport
-        && connection
-            .server_name
-            .as_deref()
-            .is_some_and(|sni| sni.eq_ignore_ascii_case(hostname))
         && values.next().is_none()
         && authority.is_some_and(|authority| {
             let actual_port = if authority.as_str() == authority.host() {
@@ -254,8 +248,11 @@ fn task_endpoint_port(endpoint: &str) -> Result<u16, String> {
 }
 
 impl PreparedGuest {
-    pub(super) fn discovery_transport(&self, source: Arc<TaskNetworkLease>) -> DiscoveryTransport {
-        DiscoveryTransport {
+    pub(super) fn task_endpoint_transport(
+        &self,
+        source: Arc<TaskNetworkLease>,
+    ) -> TaskEndpointTransport {
+        TaskEndpointTransport {
             state: self.state.clone(),
             source,
             tls: self.tls.clone(),
@@ -777,8 +774,8 @@ impl GuestState {
         let expected_host = connection.server_name.as_deref().unwrap_or("127.0.0.1");
         let expected_port = request
             .extensions()
-            .get::<RegionalDiscovery>()
-            .map_or(self.aws_port, |endpoint| endpoint.port);
+            .get::<RegionalTaskEndpoint>()
+            .map_or(self.aws_port, |endpoint| endpoint.destination.port());
         let port = if authority.as_str() == authority.host() {
             Some(443)
         } else {
@@ -836,11 +833,8 @@ impl GuestState {
                 protocol,
             );
         };
-        if parts
-            .extensions
-            .get::<RegionalDiscovery>()
-            .is_some_and(|endpoint| endpoint.service.as_str() != service.as_str())
-        {
+        let task_endpoint = parts.extensions.get::<RegionalTaskEndpoint>();
+        if task_endpoint.is_some_and(|endpoint| endpoint.service.as_str() != service.as_str()) {
             return error(
                 "AccessDeniedException",
                 "Task request service does not match the interface endpoint",
@@ -986,7 +980,18 @@ impl GuestState {
                 protocol,
             );
         }
-        if !self.allows_service(service.as_str()) {
+        let route_allowed = match task_endpoint {
+            Some(endpoint) => {
+                self.ec2.ecs_task_endpoint_ingress(
+                    &self.account,
+                    &self.region,
+                    &endpoint.source,
+                    endpoint.destination,
+                ) == Some(endpoint.service)
+            }
+            None => self.allows_service(service.as_str()),
+        };
+        if !route_allowed {
             return error(
                 "VpcEndpointUnavailableException",
                 "VPC endpoint or task egress is unavailable",
@@ -2719,12 +2724,7 @@ fn regional_endpoint_authority_requires_the_expected_tls_name_and_port() {
             .unwrap()
     };
     for host in [hostname, "ecs.us-west-2.amazonaws.com:443"] {
-        assert!(regional_authority_matches(
-            &request(host),
-            &connection,
-            hostname,
-            443
-        ));
+        assert!(regional_authority_matches(&request(host), &connection, 443));
     }
     for host in [
         "ecs.us-west-2.amazonaws.com:444",
@@ -2734,7 +2734,6 @@ fn regional_endpoint_authority_requires_the_expected_tls_name_and_port() {
         assert!(!regional_authority_matches(
             &request(host),
             &connection,
-            hostname,
             443
         ));
     }
@@ -2742,7 +2741,6 @@ fn regional_endpoint_authority_requires_the_expected_tls_name_and_port() {
     assert!(!regional_authority_matches(
         &request(hostname),
         &connection,
-        hostname,
         443
     ));
 }

@@ -112,7 +112,7 @@ pub struct VpcDnsScope {
 struct Scope {
     vpc: Option<VpcDnsScope>,
     local_hostname: Option<Arc<str>>,
-    discovery: Option<Arc<TaskNetworkLease>>,
+    task_network: Option<Arc<TaskNetworkLease>>,
 }
 impl Scope {
     fn enabled(&self) -> bool {
@@ -139,25 +139,24 @@ impl Scope {
             vec![Ipv4Addr::LOCALHOST]
         } else {
             let scope = self.vpc.as_ref()?;
-            let mut addresses = if let Some(source) = &self.discovery {
-                scope.ec2.discovery_endpoint_dns_addresses(
+            let managed = self.task_network.as_ref().and_then(|source| {
+                scope.ec2.task_endpoint_dns_addresses(
                     &scope.account,
                     &scope.region,
                     &question.name,
                     source,
                 )
-            } else {
-                Vec::new()
-            };
-            if addresses.is_empty() {
-                addresses = scope.ec2.private_endpoint_dns_addresses(
+            });
+            let is_managed = managed.is_some();
+            let mut addresses = managed.unwrap_or_else(|| {
+                scope.ec2.private_endpoint_dns_addresses(
                     &scope.account,
                     &scope.region,
                     &scope.eni,
                     &question.name,
-                );
-            }
-            if addresses.is_empty() {
+                )
+            });
+            if addresses.is_empty() && !is_managed {
                 addresses.extend(
                     scope
                         .ec2
@@ -167,7 +166,7 @@ impl Scope {
                         .map(|(_, ip)| ip),
                 );
             }
-            if addresses.is_empty() {
+            if addresses.is_empty() && !is_managed {
                 return None;
             }
             addresses
@@ -292,7 +291,7 @@ pub fn serve(
                 eni,
             }),
             local_hostname: None,
-            discovery: None,
+            task_network: None,
         },
     )
 }
@@ -315,12 +314,12 @@ pub fn serve_local_endpoint(
         Scope {
             vpc,
             local_hostname: Some(hostname.trim_end_matches('.').to_ascii_lowercase().into()),
-            discovery: None,
+            task_network: None,
         },
     )
 }
 
-/// Resolve regional discovery names using private endpoints or the bridge's public route.
+/// Resolve regional task endpoints using private discovery or the bridge's public route.
 pub fn serve_ecs_endpoint(
     udp: UdpSocket,
     tcp: TcpListener,
@@ -336,7 +335,7 @@ pub fn serve_ecs_endpoint(
         Scope {
             vpc: Some(vpc),
             local_hostname: Some(hostname.trim_end_matches('.').to_ascii_lowercase().into()),
-            discovery: Some(source),
+            task_network: Some(source),
         },
     )
 }
@@ -585,7 +584,7 @@ mod tests {
         let scope = Scope {
             vpc: None,
             local_hostname: None,
-            discovery: None,
+            task_network: None,
         };
         let reply = scope
             .managed_reply(&query("api123.execute-api.localhost", 1))

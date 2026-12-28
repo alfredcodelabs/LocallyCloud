@@ -156,26 +156,45 @@ pub enum ContainerInstanceVerificationError {
     Unavailable,
 }
 
-/// Read-only service discovery offered to a task over its interface endpoint.
+/// AWS regional service endpoints terminated by the ECS task gateway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiscoveryService {
+pub enum RegionalTaskService {
     Ecs,
     Ec2,
+    SecretsManager,
+    S3,
+    Sts,
+    Kms,
 }
 
-impl DiscoveryService {
+impl RegionalTaskService {
+    pub const ALL: [Self; 6] = [
+        Self::Ecs,
+        Self::Ec2,
+        Self::SecretsManager,
+        Self::S3,
+        Self::Sts,
+        Self::Kms,
+    ];
+
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "ecs" => Some(Self::Ecs),
-            "ec2" => Some(Self::Ec2),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|service| service.as_str() == name)
+    }
+
+    pub fn is_discovery(self) -> bool {
+        matches!(self, Self::Ecs | Self::Ec2)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ecs => "ecs",
             Self::Ec2 => "ec2",
+            Self::SecretsManager => "secretsmanager",
+            Self::S3 => "s3",
+            Self::Sts => "sts",
+            Self::Kms => "kms",
         }
     }
 
@@ -184,12 +203,15 @@ impl DiscoveryService {
     }
 
     pub fn from_regional_hostname(hostname: &str, region: &str) -> Option<Self> {
-        let (service, actual_region) = hostname.strip_suffix(".amazonaws.com")?.split_once('.')?;
-        if actual_region == region {
-            Self::from_name(service)
-        } else {
-            None
-        }
+        let suffix = hostname
+            .strip_suffix(".amazonaws.com")?
+            .strip_suffix(region)?;
+        let service = suffix.strip_suffix('.')?;
+        Self::from_name(service).or_else(|| {
+            let bucket = service.strip_suffix(".s3")?;
+            // The regional S3 wildcard certificate covers exactly one DNS label.
+            crate::endpoint::valid_dns_label(bucket).then_some(Self::S3)
+        })
     }
 }
 

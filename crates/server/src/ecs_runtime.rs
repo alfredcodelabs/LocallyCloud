@@ -225,7 +225,7 @@ impl IsolatedGuestSetup for GuestSetup {
             ),
             (
                 self.private_api.clone(),
-                prepared.discovery_transport(self.network.clone()),
+                prepared.task_endpoint_transport(self.network.clone()),
             ),
         )
         .await

@@ -20,7 +20,8 @@ use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 use zeroize::Zeroizing;
 
 use super::{DomainListener, TlsIdentity, TlsIdentityResolver};
-use crate::integration::ecs::DiscoveryService;
+use crate::endpoint::valid_dns_label;
+use crate::integration::ecs::RegionalTaskService;
 
 /// The CA is installed only in owned guests. Private keys never leave the host process.
 /// Construct lazily and share across execution environments belonging to one executor.
@@ -46,17 +47,19 @@ struct RegionalGuestTls {
     identity: TlsIdentity,
 }
 
-struct DiscoveryTls {
-    hostname: String,
+struct RegionalTaskTls {
+    service: RegionalTaskService,
     regional: Arc<RegionalGuestTls>,
 }
 
 #[async_trait::async_trait]
-impl TlsIdentityResolver for DiscoveryTls {
+impl TlsIdentityResolver for RegionalTaskTls {
     async fn resolve(&self, server_name: &str) -> Option<TlsIdentity> {
-        server_name
-            .eq_ignore_ascii_case(&self.hostname)
-            .then(|| self.regional.copy_identity())
+        (RegionalTaskService::from_regional_hostname(
+            &server_name.to_ascii_lowercase(),
+            &self.regional.region,
+        ) == Some(self.service))
+        .then(|| self.regional.copy_identity())
     }
 }
 
@@ -97,15 +100,6 @@ fn leaf_identity(names: Vec<String>, ca: &CaMaterial) -> io::Result<TlsIdentity>
     Ok(identity)
 }
 
-fn valid_label(label: &str) -> bool {
-    (1..=63).contains(&label.len())
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-}
-
 #[async_trait::async_trait]
 impl TlsIdentityResolver for RegionalGuestTls {
     async fn resolve(&self, server_name: &str) -> Option<TlsIdentity> {
@@ -113,11 +107,15 @@ impl TlsIdentityResolver for RegionalGuestTls {
         let ordinary = format!(".execute-api.{}.amazonaws.com", self.region);
         let endpoint = format!(".execute-api.{}.vpce.amazonaws.com", self.region);
         let local = format!(".execute-api.{}.amazonaws.localhost", self.region);
-        let allowed = server_name.strip_suffix(&ordinary).is_some_and(valid_label)
-            || server_name.strip_suffix(&local).is_some_and(valid_label)
+        let allowed = server_name
+            .strip_suffix(&ordinary)
+            .is_some_and(valid_dns_label)
+            || server_name
+                .strip_suffix(&local)
+                .is_some_and(valid_dns_label)
             || server_name
                 .strip_suffix(&endpoint)
-                .is_some_and(|label| label.starts_with("vpce-") && valid_label(label));
+                .is_some_and(|label| label.starts_with("vpce-") && valid_dns_label(label));
         allowed.then(|| self.copy_identity())
     }
 }
@@ -200,13 +198,13 @@ impl GuestCallbackTls {
     }
 
     /// Use the guest CA and accept just the standard DNS name of the selected service.
-    pub async fn for_discovery_endpoint(
+    pub async fn for_task_endpoint(
         &self,
         region: &str,
-        service: DiscoveryService,
+        service: RegionalTaskService,
     ) -> io::Result<Arc<dyn TlsIdentityResolver>> {
-        Ok(Arc::new(DiscoveryTls {
-            hostname: service.regional_hostname(region),
+        Ok(Arc::new(RegionalTaskTls {
+            service,
             regional: self.for_region(region).await?,
         }))
     }
@@ -248,16 +246,18 @@ impl GuestCallbackTls {
         let identity = cell
             .get_or_try_init(|| async move {
                 tokio::task::spawn_blocking(move || {
-                    let identity = leaf_identity(
-                        vec![
-                            format!("*.execute-api.{region}.amazonaws.com"),
-                            format!("*.execute-api.{region}.vpce.amazonaws.com"),
-                            format!("*.execute-api.{region}.amazonaws.localhost"),
-                            DiscoveryService::Ecs.regional_hostname(&region),
-                            DiscoveryService::Ec2.regional_hostname(&region),
-                        ],
-                        &ca,
-                    )?;
+                    let names = [
+                        format!("*.execute-api.{region}.amazonaws.com"),
+                        format!("*.execute-api.{region}.vpce.amazonaws.com"),
+                        format!("*.execute-api.{region}.amazonaws.localhost"),
+                        format!("*.{}", RegionalTaskService::S3.regional_hostname(&region)),
+                    ]
+                    .into_iter()
+                    .chain(
+                        RegionalTaskService::ALL.map(|service| service.regional_hostname(&region)),
+                    )
+                    .collect();
+                    let identity = leaf_identity(names, &ca)?;
                     Ok::<_, io::Error>(Arc::new(RegionalGuestTls { region, identity }))
                 })
                 .await
@@ -666,10 +666,10 @@ mod execute_api_tests {
     }
 
     #[tokio::test]
-    async fn regional_discovery_tls_resolves_only_the_selected_service_and_region() {
+    async fn regional_task_tls_resolves_only_the_selected_service_and_region() {
         let tls = GuestCallbackTls::new().await.unwrap();
         let resolver = tls
-            .for_discovery_endpoint("us-west-2", DiscoveryService::Ecs)
+            .for_task_endpoint("us-west-2", RegionalTaskService::Ecs)
             .await
             .unwrap();
         assert!(resolver
@@ -685,6 +685,69 @@ mod execute_api_tests {
             assert!(resolver.resolve(name).await.is_none(), "{name}");
         }
         assert!(resolver.resolve_without_sni().await.is_none());
+        for service in RegionalTaskService::ALL {
+            let resolver = tls.for_task_endpoint("us-west-2", service).await.unwrap();
+            let host = service.regional_hostname("us-west-2");
+            assert!(resolver.resolve(&host).await.is_some());
+            assert_eq!(
+                resolver
+                    .resolve(&format!("test-bucket.{host}"))
+                    .await
+                    .is_some(),
+                service == RegionalTaskService::S3
+            );
+            assert!(resolver
+                .resolve(&format!("bucket.with.dots.{host}"))
+                .await
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn regional_s3_tls_accepts_a_virtual_hosted_bucket() {
+        let tls = GuestCallbackTls::new().await.unwrap();
+        let resolver = tls
+            .for_task_endpoint("us-west-2", RegionalTaskService::S3)
+            .await
+            .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = "fixture-bucket.s3.us-west-2.amazonaws.com";
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(host, address)
+            .add_root_certificate(reqwest::Certificate::from_pem(tls.ca_pem().as_bytes()).unwrap())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let app = Router::new().route(
+            "/key",
+            get(|headers: http::HeaderMap| async move {
+                headers[http::header::HOST].to_str().unwrap().to_owned()
+            }),
+        );
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            GuestCallbackTls::serve_connection(stream, app, resolver).await
+        };
+        let fetch = async {
+            let response = client
+                .get(format!("https://{host}:{}/key", address.port()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK);
+            assert_eq!(
+                response.text().await.unwrap(),
+                format!("{host}:{}", address.port())
+            );
+            drop(client);
+        };
+        let (served, ()) =
+            tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(serve, fetch) })
+                .await
+                .unwrap();
+        served.unwrap();
     }
 
     #[tokio::test]

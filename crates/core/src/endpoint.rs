@@ -7,6 +7,15 @@
 
 use std::net::SocketAddr;
 
+pub(crate) fn valid_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 /// Resolves the endpoint advertised to compute guests and used for cross-service calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointResolver {

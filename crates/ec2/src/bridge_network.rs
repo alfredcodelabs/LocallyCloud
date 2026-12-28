@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn native_service_egress_requires_a_live_public_bridge_route_and_https_egress() {
-        use locallycloud_core::integration::ecs::DiscoveryService;
+        use locallycloud_core::integration::ecs::RegionalTaskService;
 
         let handler = fixture();
         let task = "bridge-with-logs";
@@ -247,13 +247,10 @@ mod tests {
             .unwrap();
         let allowed =
             || handler.ecs_bridge_public_service_access(ACCOUNT, REGION, ENI, task, "logs");
-        let discovery_addresses = |service: DiscoveryService| {
-            handler.discovery_endpoint_dns_addresses(
-                ACCOUNT,
-                REGION,
-                &service.regional_hostname(REGION),
-                &lease,
-            )
+        let endpoint_addresses = |host: &str| {
+            handler
+                .task_endpoint_dns_addresses(ACCOUNT, REGION, host, &lease)
+                .unwrap()
         };
         let key = (ACCOUNT.into(), REGION.into());
         let gateway = "igw-bridge";
@@ -307,7 +304,9 @@ mod tests {
             );
         }
         assert!(!allowed(), "routing must also respect the security group");
-        assert!(discovery_addresses(DiscoveryService::Ecs).is_empty());
+        for service in RegionalTaskService::ALL {
+            assert!(endpoint_addresses(&service.regional_hostname(REGION)).is_empty());
+        }
         handler
             .scopes
             .lock()
@@ -320,12 +319,19 @@ mod tests {
             .egress = default_egress();
         assert!(allowed());
         let mut destinations = Vec::new();
-        for service in [DiscoveryService::Ecs, DiscoveryService::Ec2] {
-            let addresses = discovery_addresses(service);
+        for service in RegionalTaskService::ALL {
+            let host = service.regional_hostname(REGION);
+            let addresses = endpoint_addresses(&host);
             assert_eq!(addresses.len(), 1);
+            if service == RegionalTaskService::S3 {
+                assert_eq!(
+                    endpoint_addresses(&format!("test-bucket.{host}")),
+                    addresses
+                );
+            }
             let destination = std::net::SocketAddrV4::new(addresses[0], 443);
             assert_eq!(
-                handler.ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination),
+                handler.ecs_task_endpoint_ingress(ACCOUNT, REGION, &lease, destination),
                 Some(service)
             );
             destinations.push(destination);
@@ -340,7 +346,7 @@ mod tests {
             .remove(gateway);
         for destination in destinations {
             assert_eq!(
-                handler.ecs_discovery_ingress(ACCOUNT, REGION, &lease, destination),
+                handler.ecs_task_endpoint_ingress(ACCOUNT, REGION, &lease, destination),
                 None
             );
         }

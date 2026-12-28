@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use crate::ecs_guest::DiscoveryTransport;
+use crate::ecs_guest::TaskEndpointTransport;
 use crate::ecs_runtime::TaskConnector;
 
 const MAX_CONNECTIONS: usize = 64;
@@ -31,7 +31,7 @@ struct NetworkContext {
     tasks: TaskConnector,
     instances: Arc<dyn InstanceRuntime>,
     private_api: locallycloud_ec2::private_api::PrivateApiTransport,
-    discovery: DiscoveryTransport,
+    task_endpoint: TaskEndpointTransport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +60,7 @@ impl NetworkContext {
                 endpoint: target.endpoint,
             });
         }
-        if Ec2Handler::public_discovery_service(*destination.ip()).is_some() {
+        if Ec2Handler::public_task_endpoint(*destination.ip()).is_some() {
             return None;
         }
         self.ec2
@@ -122,16 +122,16 @@ impl NetworkContext {
             .await;
             return;
         }
-        let discovery = endpoint
+        let service = endpoint
             .and_then(|endpoint| endpoint.discovery_service())
             .or_else(|| {
-                Ec2Handler::public_discovery_service(*address.ip())?;
-                self.discovery.service(address)
+                Ec2Handler::public_task_endpoint(*address.ip())?;
+                self.task_endpoint.service(address)
             });
-        if let Some(service) = discovery {
+        if let Some(service) = service {
             let _ = timeout(
                 NON_PRIVATE_CONNECTION_LIFETIME,
-                self.discovery.serve(guest, address, service),
+                self.task_endpoint.serve(guest, address, service),
             )
             .await;
             return;
@@ -192,7 +192,7 @@ impl NetworkEndpoints {
         connectors: (TaskConnector, Arc<dyn InstanceRuntime>),
         transports: (
             locallycloud_ec2::private_api::PrivateApiTransport,
-            DiscoveryTransport,
+            TaskEndpointTransport,
         ),
     ) -> Result<Self, String> {
         let (tasks, instances) = connectors;
@@ -232,7 +232,7 @@ impl NetworkEndpoints {
             tasks,
             instances,
             private_api: transports.0,
-            discovery: transports.1,
+            task_endpoint: transports.1,
         });
         workers.push(tokio::spawn(serve_tcp(listener, context)));
         Ok(Self { workers })
