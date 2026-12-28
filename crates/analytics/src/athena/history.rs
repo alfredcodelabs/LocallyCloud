@@ -220,6 +220,7 @@ impl QueryPersistence {
             submitted_bits: record.submission_time.to_bits(),
             completed_bits: record.completion_time.map(f64::to_bits),
             reason: record.reason.as_deref(),
+            failure_kind: record.failure_kind,
             scanned_bytes: record.scanned_bytes,
             update_count: record.mutation.update_count(),
             publication: record.mutation.intent(),
@@ -250,6 +251,8 @@ struct QueryRef<'a> {
     submitted_bits: u64,
     completed_bits: Option<u64>,
     reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_kind: Option<super::QueryFailureKind>,
     scanned_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     update_count: Option<u64>,
@@ -278,6 +281,8 @@ struct StoredQuery {
     submitted_bits: u64,
     completed_bits: Option<u64>,
     reason: Option<String>,
+    #[serde(default)]
+    failure_kind: Option<super::QueryFailureKind>,
     scanned_bytes: u64,
     #[serde(default)]
     update_count: Option<u64>,
@@ -322,6 +327,7 @@ impl StoredQuery {
             submission_time: f64::from_bits(self.submitted_bits),
             completion_time: self.completed_bits.map(f64::from_bits),
             reason: self.reason,
+            failure_kind: self.failure_kind,
             scanned_bytes: self.scanned_bytes,
             result: self.result.map(StoredResult::into_result).transpose()?,
             result_token: self.result_token,
@@ -549,6 +555,7 @@ mod tests {
             submission_time: 1.234_567_890_123_456,
             completion_time: Some(2.345_678_901_234_567),
             reason: None,
+            failure_kind: None,
             scanned_bytes: 0,
             result: Some(QueryResult {
                 columns: vec![ResultColumn {

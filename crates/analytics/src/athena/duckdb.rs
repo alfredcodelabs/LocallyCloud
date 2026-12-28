@@ -1032,6 +1032,7 @@ mod tests {
             submission_time: 0.0,
             completion_time: None,
             reason: None,
+            failure_kind: None,
             scanned_bytes: 0,
             result: None,
             result_token: "cli-result".into(),

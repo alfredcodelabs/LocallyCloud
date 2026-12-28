@@ -1180,6 +1180,18 @@ impl S3Handler {
         {
             context.insert("s3:x-amz-content-sha256".into(), vec![value.into()]);
         }
+        if matches!(
+            action,
+            "s3:PutObject" | "s3:DeleteObject" | "s3:DeleteObjectVersion"
+        ) {
+            if let Some(value) = req
+                .headers
+                .get(http::header::IF_MATCH)
+                .and_then(|value| value.to_str().ok())
+            {
+                context.insert("s3:if-match".into(), vec![value.into()]);
+            }
+        }
         if action == "s3:PutObject" {
             let query = QueryParams::parse(req.uri.query());
             let creates_object = match req.method {
@@ -1193,7 +1205,6 @@ impl S3Handler {
             );
             for (header, key) in [
                 ("if-none-match", "s3:if-none-match"),
-                ("if-match", "s3:if-match"),
                 ("x-amz-acl", "s3:x-amz-acl"),
             ] {
                 if let Some(value) = req
@@ -2389,6 +2400,14 @@ impl S3Handler {
                 };
                 self.authorize_action(req, action, &format!("arn:aws:s3:::{b}/{k}"))
                     .await?;
+                if req
+                    .headers
+                    .get(http::header::IF_MATCH)
+                    .is_some_and(|value| value != "*")
+                {
+                    self.authorize_object_read(req, b, k, q.get("versionId"))
+                        .await?;
+                }
                 self.run_mutation(
                     req,
                     storage_account,

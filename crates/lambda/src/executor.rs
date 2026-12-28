@@ -5660,6 +5660,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scaled_reservations_distinguish_default_and_load_test_budgets() {
+        for (budget_mib, expected) in [(4096, 3), (10240, 9)] {
+            let exec = build_executor(
+                Arc::new(InvocationBroker::new()),
+                GuestBehavior::EchoUppercaseLen,
+            )
+            .await
+            .with_memory_budget(budget_mib);
+            for index in 0..expected {
+                exec.reserve_memory(&index.to_string(), 1024).await.unwrap();
+            }
+            assert!(matches!(
+                exec.reserve_memory("overflow", 1024).await,
+                Err(LambdaError::LocalCapacityExceeded(_))
+            ));
+            assert_eq!(exec.memory_reservations.lock().unwrap().len(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn host_capacity_rejection_does_not_publish_aws_throttles() {
         let metrics = Arc::new(RecordingMetrics::default());
         let registry = observability_registry(metrics.clone());

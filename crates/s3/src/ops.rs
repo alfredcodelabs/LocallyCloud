@@ -2216,6 +2216,15 @@ pub async fn delete_object(
     let b = bucket(ctx, bucket_name).await?;
     let now = OffsetDateTime::now_utc();
     let mut guard = b.write().await;
+    if let Some(expected) = header(headers, "if-match") {
+        let (current, current_version) =
+            selected_object(&guard, key, None).map_err(|_| S3Error::PreconditionFailed)?;
+        if version_id.is_some_and(|version| version != current_version.as_deref().unwrap_or("null"))
+            || !etag_matches(expected, &current.etag)
+        {
+            return Err(S3Error::PreconditionFailed);
+        }
+    }
     ensure_deletable(&guard, key, version_id, headers)?;
     let mut deleted_marker = false;
     let response_version = if let Some(version_id) = version_id {

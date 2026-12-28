@@ -50,7 +50,6 @@ const MAX_BATCH_REQUEST_BODY: usize = 6 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 1_000 * 1024;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_RECORDS: usize = 500;
-const MAX_BUFFERED_RECORDS: usize = 1_000;
 const MAX_BUFFERED_BYTES: usize = 10 * 1024 * 1024;
 const LEGACY_EXTENDED_S3_HINTS: (u32, u32) = (1, 60);
 const MAX_DELIVERY_ATTEMPTS: u8 = 6;
@@ -1023,7 +1022,7 @@ impl FirehoseHandler {
             ));
         }
         let (buffered_records, buffered_bytes) = buffered_usage(stream);
-        if buffered_records >= MAX_BUFFERED_RECORDS
+        if buffered_records >= self.inner.config.max_buffered_records as usize
             || buffered_bytes.saturating_add(data.len()) > MAX_BUFFERED_BYTES
         {
             return Err(FirehoseError::ServiceUnavailable(
@@ -1112,7 +1111,7 @@ impl FirehoseHandler {
                 }));
                 continue;
             }
-            if buffered_records >= MAX_BUFFERED_RECORDS
+            if buffered_records >= self.inner.config.max_buffered_records as usize
                 || buffered_bytes.saturating_add(data.len()) > MAX_BUFFERED_BYTES
             {
                 failed += 1;
@@ -1235,18 +1234,19 @@ fn authorize_roles(
     let evaluator = registry
         .authorization_evaluator(&ServiceName::new("iam"))
         .ok_or(FailureCode::InternalError)?;
+    let request = |role_arn: &str, action: &str, resource: &str| ServiceRoleAuthorizationRequest {
+        execution_region: Some(scope.region.clone()),
+        delegated_caller: delegated_caller.clone(),
+        caller_context: caller_context.cloned().unwrap_or_default(),
+        source_arn: None,
+        caller: caller.clone(),
+        role_arn: role_arn.to_owned(),
+        service_principal: FIREHOSE_SERVICE_PRINCIPAL.into(),
+        action: action.into(),
+        resource: resource.into(),
+    };
     let authorize = |role_arn: &str, action: &str, resource: &str, denied: FailureCode| {
-        let request = ServiceRoleAuthorizationRequest {
-            execution_region: Some(scope.region.clone()),
-            delegated_caller: delegated_caller.clone(),
-            caller_context: caller_context.cloned().unwrap_or_default(),
-            source_arn: None,
-            caller: caller.clone(),
-            role_arn: role_arn.to_owned(),
-            service_principal: FIREHOSE_SERVICE_PRINCIPAL.into(),
-            action: action.into(),
-            resource: resource.into(),
-        };
+        let request = request(role_arn, action, resource);
         if caller_context.is_some() {
             evaluator.authorize_service_role(request)
         } else {
@@ -1269,21 +1269,21 @@ fn authorize_roles(
             )?;
         }
     }
-    let objects = format!("{}/*", destination.bucket_arn);
+    // S3 evaluates each resolved object key against both the role and bucket policies.
+    // Iceberg locations, partition values, and backup keys are resolved at delivery.
+    let authorize_s3_role = |role_arn: &str| {
+        let request = request(role_arn, "s3:PutObject", &destination.bucket_arn);
+        if caller_context.is_some() {
+            evaluator.authorize_service_role_assignment(request)
+        } else {
+            evaluator.authorize_service_role_trust(request)
+        }
+        .map_err(|error| failure::role_failure(error, FailureCode::S3AccessDenied))
+    };
     if caller_context.is_some() && destination.error_backup.is_some() {
-        authorize(
-            &destination.s3_role_arn,
-            "s3:PutObject",
-            &objects,
-            FailureCode::S3AccessDenied,
-        )?;
+        authorize_s3_role(&destination.s3_role_arn)?;
     }
-    authorize(
-        &destination.role_arn,
-        "s3:PutObject",
-        &objects,
-        FailureCode::S3AccessDenied,
-    )?;
+    authorize_s3_role(&destination.role_arn)?;
     for target in destination.iceberg_targets() {
         let table = format!(
             "arn:aws:glue:{}:{}:table/{}/{}",
@@ -1297,12 +1297,6 @@ fn authorize_roles(
                 FailureCode::GlueAccessDenied,
             )?;
         }
-        authorize(
-            &destination.role_arn,
-            "s3:GetObject",
-            &objects,
-            FailureCode::S3AccessDenied,
-        )?;
     }
     Ok(())
 }
@@ -1465,12 +1459,7 @@ impl Inner {
                                 )
                             }),
                     };
-                    if authorization.is_err() && batch.legacy_kinesis_s3 {
-                        if self.defer_unauthorized_batch(batch).await.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
+                    let authorization_failed = authorization.is_err();
                     let mut cancelled = batch.cancelled.clone();
                     let outcome = tokio::select! {
                         biased;
@@ -1483,6 +1472,15 @@ impl Inner {
                             }
                         } => outcome,
                     };
+                    if batch.legacy_kinesis_s3
+                        && (authorization_failed
+                            || matches!(outcome, Err(FailureCode::S3AccessDenied)))
+                    {
+                        if self.defer_unauthorized_batch(batch).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     let observed_at = Instant::now();
                     if let Err(failure) = outcome {
                         let (cause, status) = failure.diagnostic();
@@ -1534,10 +1532,7 @@ impl Inner {
             let now = Instant::now();
             let due = streams
                 .values()
-                .filter_map(|stream| {
-                    stream
-                        .delivery_delay(now, Duration::from_millis(inner.config.coalesce_delay_ms))
-                })
+                .filter_map(|stream| stream.delivery_delay(now, &inner.config))
                 .min();
             if streams.values().any(|stream| {
                 stream.source.as_ref().is_some_and(|source| !source.stopped)
@@ -1851,6 +1846,7 @@ impl Inner {
             .ok_or("SOURCE_UNAVAILABLE")?;
         let mut records = Vec::new();
         let mut bytes = 0;
+        let record_limit = self.config.max_buffered_records as usize;
         let mut cursor = next_shard % shards.len();
         for offset in 0..shards.len() {
             let index = (next_shard + offset) % shards.len();
@@ -1870,7 +1866,14 @@ impl Inner {
             let iterator = iterator["ShardIterator"]
                 .as_str()
                 .ok_or("SOURCE_UNAVAILABLE")?;
-            let page = self.call_kinesis(key, "GetRecords", json!({"ShardIterator":iterator,"Limit":(MAX_BUFFERED_RECORDS / shards.len()).max(1)})).await.map_err(|_| "SOURCE_UNAVAILABLE")?;
+            let page = self
+                .call_kinesis(
+                    key,
+                    "GetRecords",
+                    json!({"ShardIterator":iterator,"Limit":(record_limit / shards.len()).max(1)}),
+                )
+                .await
+                .map_err(|_| "SOURCE_UNAVAILABLE")?;
             let mut full = false;
             for record in page["Records"].as_array().ok_or("SOURCE_UNAVAILABLE")? {
                 let sequence = record["SequenceNumber"]
@@ -1880,8 +1883,7 @@ impl Inner {
                 let data = base64::engine::general_purpose::STANDARD
                     .decode(data)
                     .map_err(|_| "SOURCE_UNAVAILABLE")?;
-                if bytes + data.len() > MAX_BUFFERED_BYTES || records.len() >= MAX_BUFFERED_RECORDS
-                {
+                if bytes + data.len() > MAX_BUFFERED_BYTES || records.len() >= record_limit {
                     full = true;
                     break;
                 }
@@ -1889,7 +1891,7 @@ impl Inner {
                 records.push((shard.to_string(), sequence.to_string(), data));
             }
             cursor = (index + 1) % shards.len();
-            if full || bytes >= MAX_BUFFERED_BYTES || records.len() >= MAX_BUFFERED_RECORDS {
+            if full || bytes >= MAX_BUFFERED_BYTES || records.len() >= record_limit {
                 break;
             }
         }
@@ -1973,7 +1975,7 @@ impl Inner {
             .iter_mut()
             .filter_map(|(key, stream)| {
                 if stream
-                    .delivery_delay(now, Duration::from_millis(self.config.coalesce_delay_ms))
+                    .delivery_delay(now, &self.config)
                     .is_none_or(|delay| !delay.is_zero())
                 {
                     return None;

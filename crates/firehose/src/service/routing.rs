@@ -1222,10 +1222,7 @@ mod tests {
         let now = Instant::now();
         retained.exhaust_primary_at(now, pending);
         assert_eq!(
-            retained.delivery_delay(
-                now,
-                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
-            ),
+            retained.delivery_delay(now, &crate::FirehoseConfig::default()),
             Some(Duration::from_secs(300))
         );
         drop(restored);
@@ -1331,16 +1328,13 @@ mod tests {
             .sum();
         stream.exhaust_primary_at(now, bytes);
         assert_eq!(
-            stream.delivery_delay(
-                now,
-                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
-            ),
+            stream.delivery_delay(now, &crate::FirehoseConfig::default()),
             Some(Duration::from_secs(300))
         );
         assert_eq!(
             stream.delivery_delay(
                 now + Duration::from_secs(300),
-                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+                &crate::FirehoseConfig::default()
             ),
             Some(Duration::ZERO)
         );
@@ -1357,10 +1351,7 @@ mod tests {
             .sum();
         stream.exhaust_primary_at(now, bytes);
         assert_eq!(
-            stream.delivery_delay(
-                now,
-                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
-            ),
+            stream.delivery_delay(now, &crate::FirehoseConfig::default()),
             Some(Duration::ZERO)
         );
     }

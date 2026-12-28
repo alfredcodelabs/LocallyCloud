@@ -1609,6 +1609,7 @@ async fn http_preflight_denial_does_not_create_a_stream() {
 // A typed evaluator double exercises the worker contract, not IAM policy/SigV4 fidelity.
 #[derive(Default)]
 struct RoleDecisions {
+    prefix_only: AtomicBool,
     deny_primary_put: AtomicBool,
     deny_update: AtomicBool,
     resource_requests: Mutex<Vec<AuthorizationRequest>>,
@@ -1658,12 +1659,21 @@ impl AuthorizationEvaluator for RoleDecisions {
             Some("local" | "locallycloud")
         );
         let missing_role = internal && request.delegated_identity.is_none();
+        let outside_prefix = internal
+            && self.prefix_only.load(Ordering::Acquire)
+            && request.action.starts_with("s3:")
+            && !request
+                .resource
+                .starts_with("arn:aws:s3:::ack-loss-lake/events/")
+            && !request
+                .resource
+                .starts_with("arn:aws:s3:::ack-loss-lake/errors/");
         let deny_put = internal
             && request.action == "s3:PutObject"
             && !request.resource.contains("/errors/")
             && self.deny_primary_put.swap(false, Ordering::AcqRel);
         self.resource_requests.lock().unwrap().push(request);
-        if missing_role || deny_put {
+        if missing_role || outside_prefix || deny_put {
             return Err(AuthorizationError::Denied);
         }
         Ok(())
@@ -1673,8 +1683,29 @@ impl AuthorizationEvaluator for RoleDecisions {
         &self,
         request: ServiceRoleAuthorizationRequest,
     ) -> Result<(), AuthorizationError> {
+        if self.prefix_only.load(Ordering::Acquire)
+            && request.resource == "arn:aws:s3:::ack-loss-lake/*"
+        {
+            return Err(AuthorizationError::Denied);
+        }
         self.role_requests.lock().unwrap().push(request);
         Ok(())
+    }
+
+    fn authorize_service_role_assignment(
+        &self,
+        request: ServiceRoleAuthorizationRequest,
+    ) -> Result<(), AuthorizationError> {
+        assert_eq!(request.resource, "arn:aws:s3:::ack-loss-lake");
+        self.authorize_service_role(request)
+    }
+
+    fn authorize_service_role_trust(
+        &self,
+        request: ServiceRoleAuthorizationRequest,
+    ) -> Result<(), AuthorizationError> {
+        assert_eq!(request.resource, "arn:aws:s3:::ack-loss-lake");
+        self.authorize_service_role_execution(request)
     }
 
     fn authorize_service_role_execution(
@@ -1689,7 +1720,7 @@ impl AuthorizationEvaluator for RoleDecisions {
         ));
         self.role_requests.lock().unwrap().push(request.clone());
         assert!(
-            request.resource == "arn:aws:s3:::ack-loss-lake/*"
+            request.resource == "arn:aws:s3:::ack-loss-lake"
                 || request.resource == "arn:aws:glue:us-east-1:000000000000:table/lake/events"
         );
         let mut failures = self.failures.lock().unwrap();
@@ -1744,16 +1775,6 @@ async fn http_role_rejections_consume_retry_budget_without_dispatching_denied_wo
             "glue:UpdateTable",
             AuthorizationError::Denied,
             "Glue.AccessDenied",
-        ),
-        (
-            "s3:GetObject",
-            AuthorizationError::Denied,
-            "S3.AccessDenied",
-        ),
-        (
-            "s3:PutObject",
-            AuthorizationError::Denied,
-            "S3.AccessDenied",
         ),
         (
             "glue:GetTable",
@@ -1891,6 +1912,7 @@ async fn http_iceberg_and_backup_propagate_separate_execution_roles() {
     use locallycloud_core::registry::{AwsProtocol, ServiceMetadata};
     let fixture = Fixture::new().await;
     let decisions = Arc::new(RoleDecisions::default());
+    decisions.prefix_only.store(true, Ordering::Release);
     fixture
         .registry
         .register_native_with_authorization_evaluator(

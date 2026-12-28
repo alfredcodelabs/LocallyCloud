@@ -2,6 +2,10 @@
 use serde::Deserialize;
 use std::ffi::OsString;
 
+const DEFAULT_MAX_BUFFERED_RECORDS: u64 = 1_000;
+// Also bounds the page requested from a single Kinesis shard.
+const MAX_BUFFERED_RECORDS_LIMIT: u64 = 10_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FirehoseConfig {
@@ -13,6 +17,7 @@ pub struct FirehoseConfig {
     pub metadata_query_timeout_secs: u64,
     pub metadata_max_concurrency: u64,
     pub max_retry_delay_secs: u64,
+    pub max_buffered_records: u64,
 }
 
 impl Default for FirehoseConfig {
@@ -26,6 +31,7 @@ impl Default for FirehoseConfig {
             metadata_query_timeout_secs: 3,
             metadata_max_concurrency: 2,
             max_retry_delay_secs: 30,
+            max_buffered_records: DEFAULT_MAX_BUFFERED_RECORDS,
         }
     }
 }
@@ -56,6 +62,11 @@ impl FirehoseConfig {
                 64,
             ),
             ("max_retry_delay_secs", self.max_retry_delay_secs, 3600),
+            (
+                "max_buffered_records",
+                self.max_buffered_records,
+                MAX_BUFFERED_RECORDS_LIMIT,
+            ),
         ] {
             if !(1..=maximum).contains(&value) {
                 return Err(format!("firehose.{name} must be between 1 and {maximum}"));
@@ -95,6 +106,10 @@ impl FirehoseConfig {
             (
                 "LOCALLYCLOUD_FIREHOSE_MAX_RETRY_DELAY_SECS",
                 &mut self.max_retry_delay_secs,
+            ),
+            (
+                "LOCALLYCLOUD_FIREHOSE_MAX_BUFFERED_RECORDS",
+                &mut self.max_buffered_records,
             ),
         ] {
             if let Some(value) = get(name) {

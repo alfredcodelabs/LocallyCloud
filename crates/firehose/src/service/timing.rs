@@ -151,7 +151,7 @@ impl DeliveryStream {
     pub(super) fn delivery_delay(
         &self,
         now: Instant,
-        coalesce_delay: Duration,
+        config: &crate::FirehoseConfig,
     ) -> Option<Duration> {
         if self.terminal_failure
             || self.in_flight.is_some()
@@ -175,12 +175,14 @@ impl DeliveryStream {
             let (size_mib, interval_seconds) = self.destination.extended_s3_hints();
             (
                 (size_mib as usize * 1024 * 1024).min(MAX_BUFFERED_BYTES),
-                Duration::from_secs(u64::from(interval_seconds)).min(coalesce_delay),
+                Duration::from_secs(u64::from(interval_seconds))
+                    .min(Duration::from_millis(config.coalesce_delay_ms)),
             )
         };
         if self.buffered_bytes >= size
             || (policy.is_none()
-                && (self.source.is_some() || self.pending.len() >= MAX_BUFFERED_RECORDS))
+                && (self.source.is_some()
+                    || self.pending.len() >= config.max_buffered_records as usize))
         {
             return Some(Duration::ZERO);
         }
@@ -672,6 +674,60 @@ mod tests {
                 assert_eq!(stream.retry_token, Some(token));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn configured_queue_limit_preserves_the_put_record_batch_contract() {
+        let config = crate::FirehoseConfig {
+            max_buffered_records: 2,
+            ..Default::default()
+        };
+        let (handler, handle) = FirehoseHandler::from_parts(
+            Weak::new(),
+            None,
+            HashMap::new(),
+            Arc::new(routing::JqEvaluator::with_config(&config)),
+            config,
+        );
+        let scope = Scope {
+            account_id: "000000000000".into(),
+            region: "us-east-1".into(),
+        };
+        let key = StreamKey::new(&scope, "bounded");
+        let mut stream = stream(Instant::now());
+        stream.pending.clear();
+        stream.buffered_bytes = 0;
+        handler.inner.lock_streams().unwrap().insert(key, stream);
+        let record = json!({"Data":"eyJpZCI6MX0="});
+        let single = || {
+            serde_json::from_value(json!({"DeliveryStreamName":"bounded","Record":record})).unwrap()
+        };
+        let batch = |count| {
+            serde_json::from_value(
+                json!({"DeliveryStreamName":"bounded","Records":vec![record.clone();count]}),
+            )
+            .unwrap()
+        };
+        handler.put_record(single(), &scope).unwrap();
+        let result = handler
+            .put_record_batch(batch(2), &scope)
+            .unwrap()
+            .into_value();
+        assert_eq!(result["FailedPutCount"], 1);
+        assert!(result["RequestResponses"][0]["RecordId"].is_string());
+        assert_eq!(
+            result["RequestResponses"][1]["ErrorCode"],
+            "ServiceUnavailableException"
+        );
+        assert!(matches!(
+            handler.put_record(single(), &scope),
+            Err(FirehoseError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            handler.put_record_batch(batch(MAX_BATCH_RECORDS + 1), &scope),
+            Err(FirehoseError::InvalidArgument(_))
+        ));
+        handle.shutdown().await;
     }
 
     #[test]
@@ -1203,25 +1259,19 @@ mod tests {
         sized.pending = VecDeque::from([vec![1; 1024 * 1024 - 1].into()]);
         sized.buffered_bytes = 1024 * 1024 - 1;
         assert_eq!(
-            sized.delivery_delay(
-                now,
-                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
-            ),
+            sized.delivery_delay(now, &crate::FirehoseConfig::default()),
             Some(Duration::from_secs(60))
         );
         sized.pending.push_back(vec![2].into());
         sized.buffered_bytes += 1;
         assert_eq!(
-            sized.delivery_delay(
-                now,
-                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
-            ),
+            sized.delivery_delay(now, &crate::FirehoseConfig::default()),
             Some(Duration::ZERO)
         );
         assert_eq!(
             sized.delivery_delay(
                 now + Duration::from_secs(60),
-                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+                &crate::FirehoseConfig::default()
             ),
             Some(Duration::ZERO)
         );
@@ -1349,7 +1399,7 @@ mod tests {
         assert_eq!(
             loaded.delivery_delay(
                 loaded.pending_since.unwrap().monotonic,
-                Duration::from_millis(crate::FirehoseConfig::default().coalesce_delay_ms)
+                &crate::FirehoseConfig::default()
             ),
             Some(Duration::from_secs(60))
         );

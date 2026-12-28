@@ -91,10 +91,7 @@ impl DuckDbEngine {
                     || table.parameters["metadata_location"].as_str()
                         != Some(target.expected_metadata)
                 {
-                    return Err(failure(
-                        "ICEBERG_COMMIT_ERROR: Iceberg target changed during the mutation",
-                        scanned,
-                    ));
+                    return Err(WorkerFailure::iceberg_commit_conflict(scanned));
                 }
             }
             if !is_iceberg_table(&table) {

@@ -716,7 +716,7 @@ impl PreparedMutation {
         let mut written = Vec::new();
         for object in publication.objects {
             let location = object.location;
-            if let Err(error) = put_object(
+            let receipt = match put_object(
                 access.registry,
                 access.scope,
                 access.caller,
@@ -727,9 +727,13 @@ impl PreparedMutation {
             )
             .await
             {
-                return Err(cleanup(&access, written, self.scanned, error).await);
-            }
-            written.push(location);
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    cleanup(&access, written, self.scanned).await;
+                    return Err(error);
+                }
+            };
+            written.push((location, receipt));
         }
         let mut glue_headers = HeaderMap::new();
         glue_headers.insert(
@@ -749,7 +753,8 @@ impl PreparedMutation {
         {
             Ok(response) => response,
             Err(error) => {
-                return Err(cleanup(&access, written, self.scanned, error).await);
+                cleanup(&access, written, self.scanned).await;
+                return Err(error);
             }
         };
         let status = response.status();
@@ -768,14 +773,16 @@ impl PreparedMutation {
                     .and_then(|kind| kind.rsplit('#').next())
                     == Some("ConcurrentModificationException")
             });
-        let message = if conflict {
-            "ICEBERG_COMMIT_ERROR: Iceberg target changed during the mutation"
+        let error = if conflict {
+            WorkerFailure::iceberg_commit_conflict(self.scanned)
         } else {
-            "ICEBERG_COMMIT_ERROR: Glue rejected the Iceberg update"
+            WorkerFailure::failed(
+                "ICEBERG_COMMIT_ERROR: Glue rejected the Iceberg update",
+                self.scanned,
+            )
         };
-        let error = WorkerFailure::failed(message, self.scanned);
         if status.is_client_error() {
-            return Err(cleanup(&access, written, self.scanned, error).await);
+            cleanup(&access, written, self.scanned).await;
         }
         Err(error)
     }
@@ -783,29 +790,18 @@ impl PreparedMutation {
 
 async fn cleanup(
     access: &duckdb::QueryAccess<'_>,
-    objects: Vec<S3Location>,
+    objects: Vec<(S3Location, S3WriteReceipt)>,
     scanned: u64,
-    mut error: WorkerFailure,
-) -> WorkerFailure {
-    let mut removed_all = true;
-    for location in objects.into_iter().rev() {
-        removed_all &= delete_object(
-            access.registry,
-            access.scope,
-            access.caller,
-            &location.bucket,
-            &location.key,
-            scanned,
-        )
-        .await
-        .is_ok();
-    }
-    if let WorkerFailure::Failed { reason, .. } = &mut error {
-        if !removed_all {
-            reason.push_str(". Some unpublished Iceberg objects could not be removed");
+) {
+    let mut first_failure = None;
+    for (location, receipt) in objects.into_iter().rev() {
+        if let Err(error) = delete_object(access, &location, &receipt, scanned).await {
+            first_failure.get_or_insert(error);
         }
     }
-    error
+    if let Some(error) = first_failure {
+        log_cleanup_failure(access, &error, CleanupTarget::IcebergObjects);
+    }
 }
 
 #[cfg(test)]
@@ -816,6 +812,185 @@ mod tests {
     };
     use iceberg::TableCreation;
     use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    struct GlueConflict;
+
+    #[async_trait]
+    impl NativeHandler for GlueConflict {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            assert_eq!(request.headers["x-amz-target"], "AWSGlue.UpdateTable");
+            Response::builder()
+                .status(400)
+                .body(Body::from(
+                    r#"{"__type":"ConcurrentModificationException"}"#,
+                ))
+                .unwrap()
+        }
+    }
+
+    struct DenyCleanup(Arc<dyn NativeHandler>);
+
+    #[async_trait]
+    impl NativeHandler for DenyCleanup {
+        async fn handle(&self, request: ServiceRequest) -> Response {
+            if request.method == Method::DELETE {
+                return Response::builder().status(403).body(Body::empty()).unwrap();
+            }
+            self.0.handle(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_cleanup_removes_only_the_written_version_and_preserves_the_error() {
+        use crate::athena::tests::{analytics_registry, ACCOUNT_ID, REGION};
+        use locallycloud_core::registry::ServiceMetadata;
+
+        for deny_cleanup in [false, true] {
+            let (registry, _) = analytics_registry();
+            locallycloud_s3::register(&registry);
+            registry.register_native(
+                ServiceName::new("glue"),
+                ServiceMetadata::new(AwsProtocol::Json11, Some("AWSGlue")),
+                Arc::new(GlueConflict),
+            );
+            let weak = Arc::downgrade(&registry);
+            let scope = Scope::new(ACCOUNT_ID, REGION);
+            let location = S3Location {
+                bucket: "cleanup-test".into(),
+                key: "iceberg/data/object".into(),
+            };
+            for (action, path, body) in [
+                ("s3:CreateBucket", "/cleanup-test", ""),
+                (
+                    "s3:PutBucketVersioning",
+                    "/cleanup-test?versioning",
+                    "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+                ),
+            ] {
+                let response = s3_request(
+                    &weak,
+                    &scope,
+                    None,
+                    action,
+                    "arn:aws:s3:::cleanup-test".into(),
+                    Method::PUT,
+                    path.parse().unwrap(),
+                    HeaderMap::new(),
+                    Bytes::from_static(body.as_bytes()),
+                )
+                .await
+                .unwrap();
+                assert!(response.status().is_success());
+            }
+            let previous = put_object(
+                &weak,
+                &scope,
+                None,
+                &location.bucket,
+                &location.key,
+                Bytes::from_static(b"committed"),
+                0,
+            )
+            .await
+            .unwrap();
+            let previous_version = previous.version.as_ref().unwrap().to_str().unwrap();
+            let history = Arc::new(Mutex::new(QueryRecord {
+                lazy_result: false,
+                mutation: QueryMutation::None,
+                lifecycle: Arc::default(),
+                persistence: None,
+                id: "conflicting-query".into(),
+                spec: QuerySpec {
+                    query_string: "INSERT INTO lake.records VALUES (1)".into(),
+                    context: None,
+                    result_configuration: ResultConfiguration {
+                        output_location: String::new(),
+                    },
+                    work_group: None,
+                    engine: workgroups::Engine::V3,
+                    selected_engine: String::new(),
+                    managed_results: true,
+                },
+                effective_output_location: location.clone(),
+                state: QueryState::Running,
+                submission_time: 0.0,
+                completion_time: None,
+                reason: None,
+                failure_kind: None,
+                scanned_bytes: 0,
+                result: None,
+                result_token: String::new(),
+                caller: None,
+            }));
+            if deny_cleanup {
+                let entry = registry.lookup(&ServiceName::new("s3")).unwrap();
+                registry.register_native(
+                    ServiceName::new("s3"),
+                    entry.metadata,
+                    Arc::new(DenyCleanup(entry.handler.unwrap())),
+                );
+            }
+            let access = duckdb::QueryAccess {
+                registry: &weak,
+                scope: &scope,
+                caller: None,
+                record: &history,
+            };
+            if !deny_cleanup {
+                let stale = S3WriteReceipt {
+                    version: None,
+                    etag: Some(HeaderValue::from_static("\"a-different-write\"")),
+                };
+                let error = delete_object(&access, &location, &stale, 0)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    WorkerFailure::Failed { reason, .. } if reason.contains("412")
+                ));
+            }
+            let mutation = PreparedMutation {
+                updated: 1,
+                scanned: 0,
+                publication: Some(Publication {
+                    objects: vec![S3Object {
+                        location: location.clone(),
+                        body: Bytes::from_static(b"unpublished"),
+                    }],
+                    update: json!({"DatabaseName":"lake","TableInput":{"Name":"records"}}),
+                }),
+            };
+            let failure = mutation.publish(access).await.unwrap_err();
+            assert!(matches!(
+                failure, WorkerFailure::Failed { kind: Some(QueryFailureKind::IcebergCommitConflict), ref reason, .. }
+                if reason == "ICEBERG_COMMIT_ERROR: Iceberg target changed during the mutation"
+            ));
+            let versions = s3_request(
+                &weak,
+                &scope,
+                None,
+                "s3:ListBucketVersions",
+                "arn:aws:s3:::cleanup-test".into(),
+                Method::GET,
+                Uri::from_static("/cleanup-test?versions"),
+                HeaderMap::new(),
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+            assert!(versions.status().is_success());
+            let xml = axum::body::to_bytes(versions.into_body(), 4096)
+                .await
+                .unwrap();
+            let xml = std::str::from_utf8(&xml).unwrap();
+            assert!(xml.contains(previous_version));
+            assert!(!xml.contains("<DeleteMarker>"));
+            assert_eq!(
+                xml.matches("<Version>").count(),
+                if deny_cleanup { 2 } else { 1 }
+            );
+        }
+    }
 
     #[test]
     fn preflights_manifest_count_before_decoding_descriptors() {

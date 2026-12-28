@@ -144,6 +144,7 @@ async fn seed_active(handler: AthenaHandler, scope: Scope, state: QueryState) ->
             submission_time: now_epoch().unwrap(),
             completion_time: None,
             reason: None,
+            failure_kind: None,
             scanned_bytes: 0,
             result: None,
             result_token: Uuid::new_v4().to_string(),
@@ -161,6 +162,53 @@ async fn seed_active(handler: AthenaHandler, scope: Scope, state: QueryState) ->
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn iceberg_commit_conflict_remains_structured_after_restart() {
+    let (root, db) = fixture().await;
+    let (registry, handler) = restore(db.clone()).await;
+    let id = seed_active(
+        handler.clone(),
+        Scope::new(OWNER, REGION),
+        QueryState::Running,
+    )
+    .await;
+    let record = handler.query(OWNER, REGION, &id).unwrap();
+    let WorkerFailure::Failed {
+        reason,
+        scanned,
+        kind,
+    } = WorkerFailure::iceberg_commit_conflict(0)
+    else {
+        panic!("expected a terminal worker error");
+    };
+    fail_query(&record, reason, scanned, kind).await;
+    drop(record);
+    drop(handler);
+    drop(registry);
+    let (_registry, handler) = restore(db.clone()).await;
+    let result = call(
+        &handler,
+        OWNER,
+        REGION,
+        "GetQueryExecution",
+        json!({"QueryExecutionId":id}),
+    )
+    .await
+    .unwrap();
+    let status = &result["QueryExecution"]["Status"];
+    assert_eq!(status["State"], "FAILED");
+    assert_eq!(
+        status["AthenaError"],
+        json!({
+            "ErrorCategory": 2, "ErrorType": 233, "Retryable": false,
+            "ErrorMessage": status["StateChangeReason"]
+        })
+    );
+    drop(handler);
+    drop(db);
+    tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
 #[tokio::test]

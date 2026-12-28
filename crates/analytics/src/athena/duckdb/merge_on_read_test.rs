@@ -456,8 +456,13 @@ async fn duckdb_reads_position_deletes_from_authorized_iceberg_mirror() {
         ..target
     };
     assert!(matches!(
-        engine.query_mutation(access(), query, None, stale_target).await,
-        Err(WorkerFailure::Failed { reason, .. }) if reason.contains("target changed")
+        engine
+            .query_mutation(access(), query, None, stale_target)
+            .await,
+        Err(WorkerFailure::Failed {
+            kind: Some(crate::athena::QueryFailureKind::IcebergCommitConflict),
+            ..
+        })
     ));
     let current = get_object(&weak, &scope, None, "analytics-data", METADATA, 0)
         .await

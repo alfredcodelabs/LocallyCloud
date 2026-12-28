@@ -255,7 +255,7 @@ impl Inner {
             .and_then(|r| r.authorization_evaluator(&ServiceName::new("iam")))
             .ok_or(FailureCode::InternalError)?;
         evaluator
-            .authorize_service_role_execution(ServiceRoleAuthorizationRequest {
+            .authorize_service_role_trust(ServiceRoleAuthorizationRequest {
                 execution_region: Some(batch.key.scope.region.clone()),
                 delegated_caller: None,
                 caller_context: Default::default(),
@@ -264,7 +264,7 @@ impl Inner {
                 role_arn: batch.destination.s3_role_arn.clone(),
                 service_principal: FIREHOSE_SERVICE_PRINCIPAL.into(),
                 action: "s3:PutObject".into(),
-                resource: format!("{}/*", batch.destination.bucket_arn),
+                resource: batch.destination.bucket_arn.clone(),
             })
             .map_err(|error| role_failure(error, FailureCode::S3AccessDenied))
     }

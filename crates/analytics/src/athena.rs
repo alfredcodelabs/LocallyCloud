@@ -214,6 +214,7 @@ struct QueryRecord {
     submission_time: f64,
     completion_time: Option<f64>,
     reason: Option<String>,
+    failure_kind: Option<QueryFailureKind>,
     scanned_bytes: u64,
     result: Option<QueryResult>,
     result_token: String,
@@ -721,6 +722,7 @@ impl AthenaHandler {
             submission_time: now_epoch()?,
             completion_time: None,
             reason: None,
+            failure_kind: None,
             scanned_bytes: 0,
             result: None,
             result_token: Uuid::new_v4().to_string(),
@@ -768,6 +770,11 @@ impl AthenaHandler {
         }
         if let Some(reason) = &record.reason {
             status.insert("StateChangeReason".into(), reason.clone().into());
+        }
+        if let (Some(QueryFailureKind::IcebergCommitConflict), Some(reason)) =
+            (record.failure_kind, &record.reason)
+        {
+            status.insert("AthenaError".into(), iceberg_conflict_error(reason));
         }
         let context = serde_json::to_value(record.spec.context.clone().unwrap_or_default())
             .map_err(|_| AthenaError::Internal)?;
@@ -971,7 +978,7 @@ impl AthenaHandler {
         .await
         .map_err(|error| match error {
             WorkerFailure::Failed {
-                access_denied: true,
+                kind: Some(QueryFailureKind::AccessDenied),
                 ..
             } => AthenaError::AccessDenied,
             _ => AthenaError::Internal,
@@ -1406,13 +1413,32 @@ fn now_epoch() -> Result<f64, AthenaError> {
         .map_err(|_| AthenaError::Internal)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum QueryFailureKind {
+    AccessDenied,
+    IcebergCommitConflict,
+}
+
+fn iceberg_conflict_error(reason: &str) -> Value {
+    // The AWS error catalog lists Iceberg as type 233. A commit failure
+    // recorded in Athena reported USER and Retryable=false.
+    const USER_ERROR_CATEGORY: u32 = 2;
+    const ICEBERG_ERROR_TYPE: u32 = 233;
+    json!({
+        "ErrorCategory": USER_ERROR_CATEGORY,
+        "ErrorType": ICEBERG_ERROR_TYPE,
+        "Retryable": false,
+        "ErrorMessage": reason,
+    })
+}
+
 #[derive(Debug)]
 enum WorkerFailure {
     Cancelled,
     Failed {
         reason: String,
         scanned: u64,
-        access_denied: bool,
+        kind: Option<QueryFailureKind>,
     },
 }
 
@@ -1421,7 +1447,15 @@ impl WorkerFailure {
         Self::Failed {
             reason: reason.into(),
             scanned,
-            access_denied: false,
+            kind: None,
+        }
+    }
+
+    fn iceberg_commit_conflict(scanned: u64) -> Self {
+        Self::Failed {
+            reason: "ICEBERG_COMMIT_ERROR: Iceberg target changed during the mutation".into(),
+            scanned,
+            kind: Some(QueryFailureKind::IcebergCommitConflict),
         }
     }
 }
@@ -1448,7 +1482,7 @@ fn require_iam(
     let denied = || WorkerFailure::Failed {
         reason: format!("Access denied for {action} on {resource}"),
         scanned,
-        access_denied: true,
+        kind: Some(QueryFailureKind::AccessDenied),
     };
     let registry = registry
         .upgrade()
@@ -1566,7 +1600,12 @@ where
         .map_err(|_| QueryCommitError::Unavailable)?
 }
 
-async fn fail_query(record: &Arc<Mutex<QueryRecord>>, reason: String, scanned: u64) {
+async fn fail_query(
+    record: &Arc<Mutex<QueryRecord>>,
+    reason: String,
+    scanned: u64,
+    kind: Option<QueryFailureKind>,
+) {
     let completed = now_epoch().ok();
     let result = commit_query_async(
         record,
@@ -1576,6 +1615,7 @@ async fn fail_query(record: &Arc<Mutex<QueryRecord>>, reason: String, scanned: u
             query.mutation = QueryMutation::None;
             query.completion_time = completed;
             query.reason = Some(reason);
+            query.failure_kind = kind;
             query.scanned_bytes = scanned;
             query.result = None;
             query.lazy_result = false;
@@ -1626,7 +1666,7 @@ async fn run_query(
         Ok(true) => {}
         Ok(false) => return,
         Err(_) => {
-            fail_query(&record, QUERY_STORAGE_FAILURE.into(), 0).await;
+            fail_query(&record, QUERY_STORAGE_FAILURE.into(), 0, None).await;
             return;
         }
     }
@@ -1669,8 +1709,10 @@ async fn run_query(
     {
         Ok(()) | Err(WorkerFailure::Cancelled) => {}
         Err(WorkerFailure::Failed {
-            reason, scanned, ..
-        }) => fail_query(&record, reason, scanned).await,
+            reason,
+            scanned,
+            kind,
+        }) => fail_query(&record, reason, scanned, kind).await,
     }
 }
 
@@ -1740,20 +1782,22 @@ async fn execute_query(
     }
     let publication_started_at = now_epoch()
         .map_err(|_| WorkerFailure::failed("Athena query clock is unavailable", scanned))?;
-    if !spec.managed_results {
-        put_object(
-            registry,
-            scope,
-            caller,
-            &effective_output_location.bucket,
-            &effective_output_location.key,
-            Bytes::from(csv.into_bytes()),
-            scanned,
+    let result_receipt = if !spec.managed_results {
+        Some(
+            put_object(
+                registry,
+                scope,
+                caller,
+                &effective_output_location.bucket,
+                &effective_output_location.key,
+                Bytes::from(csv.into_bytes()),
+                scanned,
+            )
+            .await?,
         )
-        .await?;
     } else {
-        drop(csv);
-    }
+        None
+    };
 
     let mut completed_mutation = QueryMutation::None;
     if let Some(prepared) = mutation {
@@ -1780,8 +1824,9 @@ async fn execute_query(
             Err(_) => Err(WorkerFailure::failed(QUERY_STORAGE_FAILURE, scanned)),
         };
         if let Err(error) = publication {
-            if !spec.managed_results {
-                remove_failed_query_result(access(), effective_output_location, scanned).await;
+            if let Some(receipt) = &result_receipt {
+                remove_failed_query_result(access(), effective_output_location, receipt, scanned)
+                    .await;
             }
             return Err(error);
         }
@@ -1823,8 +1868,11 @@ async fn execute_query(
             }
             return Ok(());
         }
-        if !spec.managed_results && !matches!(committed, Err(QueryCommitError::Unavailable)) {
-            remove_failed_query_result(access(), effective_output_location, scanned).await;
+        if let Some(receipt) = result_receipt
+            .as_ref()
+            .filter(|_| !matches!(committed, Err(QueryCommitError::Unavailable)))
+        {
+            remove_failed_query_result(access(), effective_output_location, receipt, scanned).await;
         }
         return match committed {
             Ok(_) => Err(WorkerFailure::Cancelled),
@@ -1837,29 +1885,47 @@ async fn execute_query(
 async fn remove_failed_query_result(
     access: duckdb::QueryAccess<'_>,
     output: &S3Location,
+    receipt: &S3WriteReceipt,
     scanned: u64,
 ) {
-    if delete_object(
-        access.registry,
-        access.scope,
-        access.caller,
-        &output.bucket,
-        &output.key,
-        scanned,
-    )
-    .await
-    .is_err()
-    {
-        if let Ok(query) = access.record.lock() {
-            locallycloud_core::observability::log_service_error(
-                "athena",
-                Some("StartQueryExecution"),
-                &query.id,
-                "failed_query_result_cleanup",
-                500,
-            );
-        }
+    if let Err(error) = delete_object(&access, output, receipt, scanned).await {
+        log_cleanup_failure(&access, &error, CleanupTarget::QueryResult);
     }
+}
+
+enum CleanupTarget {
+    QueryResult,
+    IcebergObjects,
+}
+
+fn log_cleanup_failure(
+    access: &duckdb::QueryAccess<'_>,
+    error: &WorkerFailure,
+    target: CleanupTarget,
+) {
+    let Ok(query) = access.record.lock() else {
+        return;
+    };
+    let denied = matches!(
+        error,
+        WorkerFailure::Failed {
+            kind: Some(QueryFailureKind::AccessDenied),
+            ..
+        }
+    );
+    let (cause, status) = match (target, denied) {
+        (CleanupTarget::QueryResult, true) => ("query_result_cleanup_access_denied", 403),
+        (CleanupTarget::QueryResult, false) => ("failed_query_result_cleanup", 500),
+        (CleanupTarget::IcebergObjects, true) => ("iceberg_cleanup_access_denied", 403),
+        (CleanupTarget::IcebergObjects, false) => ("failed_iceberg_cleanup", 500),
+    };
+    locallycloud_core::observability::log_service_error(
+        "athena",
+        Some("StartQueryExecution"),
+        &query.id,
+        cause,
+        status,
+    );
 }
 
 async fn read_query(
@@ -3262,6 +3328,11 @@ async fn get_object(
         .map_err(|_| WorkerFailure::failed("Query exceeded the 64 MiB scan limit", SCAN_LIMIT + 1))
 }
 
+struct S3WriteReceipt {
+    version: Option<HeaderValue>,
+    etag: Option<HeaderValue>,
+}
+
 async fn put_object(
     registry: &Weak<ServiceRegistry>,
     scope: &Scope,
@@ -3270,7 +3341,7 @@ async fn put_object(
     key: &str,
     body: Bytes,
     scanned: u64,
-) -> Result<(), WorkerFailure> {
+) -> Result<S3WriteReceipt, WorkerFailure> {
     let uri: Uri = format!(
         "/{}/{}",
         percent_encode(bucket, false),
@@ -3304,46 +3375,74 @@ async fn put_object(
             scanned,
         ));
     }
-    Ok(())
+    Ok(S3WriteReceipt {
+        version: response.headers().get("x-amz-version-id").cloned(),
+        etag: response.headers().get(http::header::ETAG).cloned(),
+    })
 }
 
 async fn delete_object(
-    registry: &Weak<ServiceRegistry>,
-    scope: &Scope,
-    caller: Option<&AthenaCaller>,
-    bucket: &str,
-    key: &str,
+    access: &duckdb::QueryAccess<'_>,
+    location: &S3Location,
+    receipt: &S3WriteReceipt,
     scanned: u64,
 ) -> Result<(), WorkerFailure> {
-    let uri: Uri = format!(
+    let S3Location { bucket, key } = location;
+    let mut uri = format!(
         "/{}/{}",
         percent_encode(bucket, false),
         percent_encode(key, true)
-    )
-    .parse()
-    .map_err(|_| WorkerFailure::failed("S3 result URI is invalid", scanned))?;
+    );
+    let action = match &receipt.version {
+        Some(version) => {
+            let version = version
+                .to_str()
+                .ok()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    WorkerFailure::failed("S3 write returned an invalid version ID", scanned)
+                })?;
+            uri.push_str("?versionId=");
+            uri.push_str(&percent_encode(version, false));
+            "s3:DeleteObjectVersion"
+        }
+        None => "s3:DeleteObject",
+    };
+    let mut headers = HeaderMap::new();
+    if receipt
+        .version
+        .as_ref()
+        .is_none_or(|version| version == "null")
+    {
+        let etag = receipt.etag.clone().ok_or_else(|| {
+            WorkerFailure::failed("S3 write did not return a cleanup precondition", scanned)
+        })?;
+        headers.insert(http::header::IF_MATCH, etag);
+    }
+    let uri: Uri = uri
+        .parse()
+        .map_err(|_| WorkerFailure::failed("S3 result URI is invalid", scanned))?;
     let response = s3_request(
-        registry,
-        scope,
-        caller,
-        "s3:DeleteObject",
+        access.registry,
+        access.scope,
+        access.caller,
+        action,
         format!("arn:aws:s3:::{bucket}/{key}"),
         Method::DELETE,
         uri,
-        HeaderMap::new(),
+        headers,
         Bytes::new(),
     )
     .await?;
-    if !response.status().is_success() {
-        return Err(WorkerFailure::failed(
-            format!(
-                "S3 DeleteObject for the query result failed with status {}",
-                response.status()
-            ),
-            scanned,
-        ));
+    let status = response.status();
+    if status.is_success() || status == http::StatusCode::NOT_FOUND {
+        return Ok(());
     }
-    Ok(())
+    Err(WorkerFailure::Failed {
+        reason: format!("S3 {action} failed with status {status}"),
+        scanned,
+        kind: (status == http::StatusCode::FORBIDDEN).then_some(QueryFailureKind::AccessDenied),
+    })
 }
 
 async fn glue_json_request<T: DeserializeOwned>(
@@ -4073,6 +4172,7 @@ mod tests {
                 submission_time: 0.0,
                 completion_time: Some(1.0),
                 reason: None,
+                failure_kind: None,
                 scanned_bytes: 0,
                 result: Some(QueryResult {
                     columns: vec![ResultColumn {
@@ -4506,6 +4606,7 @@ mod tests {
                 submission_time: 0.0,
                 completion_time: Some(1.0),
                 reason: None,
+                failure_kind: None,
                 scanned_bytes: 100,
                 result: Some(QueryResult {
                     columns: vec![
@@ -4750,6 +4851,7 @@ mod tests {
                 submission_time: 0.0,
                 completion_time: None,
                 reason: None,
+                failure_kind: None,
                 scanned_bytes: 0,
                 result: None,
                 result_token: "test".into(),
@@ -4889,6 +4991,7 @@ mod tests {
             submission_time: 0.0,
             completion_time: None,
             reason: None,
+            failure_kind: None,
             scanned_bytes: 0,
             result: None,
             result_token: "token".into(),
@@ -5001,16 +5104,20 @@ mod tests {
                 ..
             })
         ));
-        delete_object(
+        let cleared = s3_request(
             &weak,
             &scope,
             None,
-            "analytics-data",
-            "results/query-iceberg.csv",
-            0,
+            "s3:DeleteObject",
+            "arn:aws:s3:::analytics-data/results/query-iceberg.csv".into(),
+            Method::DELETE,
+            Uri::from_static("/analytics-data/results/query-iceberg.csv"),
+            HeaderMap::new(),
+            Bytes::new(),
         )
         .await
         .unwrap();
+        assert!(cleared.status().is_success());
         assert!(matches!(
             handler.get_query_results(input(), &request, None).await,
             Err(AthenaError::ModeledInvalidRequest {
@@ -5574,6 +5681,7 @@ mod preview_tests {
             submission_time: 0.0,
             completion_time: None,
             reason: None,
+            failure_kind: None,
             scanned_bytes: 0,
             result: None,
             result_token: "preview-results".into(),
