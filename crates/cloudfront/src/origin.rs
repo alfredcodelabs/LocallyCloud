@@ -8,6 +8,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Uri};
 use locallycloud_core::handler::ServiceRequest;
 use locallycloud_core::integration::alb::{AlbOriginProtocol, AlbOriginTarget};
+use locallycloud_core::integration::amplify::{hosting_site_id, HostingOrigin};
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 use locallycloud_core::integration::InternalDispatcher;
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
@@ -24,6 +25,11 @@ pub(super) enum Origin {
         region: String,
     },
     ApiGateway {
+        host: HeaderValue,
+        prefix: String,
+    },
+    Amplify {
+        site_id: String,
         host: HeaderValue,
         prefix: String,
     },
@@ -147,6 +153,16 @@ impl Origin {
                     }
                 }
                 let prefix = origin_prefix(path)?;
+                if let Some(site_id) = hosting_site_id(host) {
+                    if protocol_policy != "https-only" {
+                        return Err("InvalidArgument");
+                    }
+                    return Ok(Self::Amplify {
+                        site_id: site_id.to_owned(),
+                        host: HeaderValue::from_str(host).map_err(|_| "InvalidArgument")?,
+                        prefix,
+                    });
+                }
                 if let Ok(address) = host.parse::<Ipv4Addr>() {
                     if !address.is_loopback() || protocol_policy != "http-only" {
                         return Err("InvalidArgument");
@@ -277,6 +293,7 @@ impl Origin {
         uri: Uri,
         mut headers: HeaderMap,
         origin_dns: Option<&Arc<OriginDnsResolver>>,
+        amplify: Option<&dyn HostingOrigin>,
         vpc_endpoint: Option<&EndpointConfig>,
     ) -> Result<Response, u16> {
         match self {
@@ -345,6 +362,25 @@ impl Origin {
                 )
                 .await
                 .map_err(|_| 504)
+            }
+            Self::Amplify {
+                site_id,
+                host,
+                prefix,
+            } => {
+                let amplify = amplify.ok_or(503u16)?;
+                headers
+                    .entry(http::header::HOST)
+                    .or_insert_with(|| host.clone());
+                let mut request = http::Request::builder()
+                    .method(viewer.method.clone())
+                    .uri(origin_uri(prefix, &uri))
+                    .body(axum::body::Body::empty())
+                    .map_err(|_| 400u16)?;
+                *request.headers_mut() = headers;
+                tokio::time::timeout(CUSTOM_ORIGIN_TIMEOUT, amplify.asset(site_id, request))
+                    .await
+                    .map_err(|_| 504u16)
             }
             Self::Alb {
                 endpoint,

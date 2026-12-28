@@ -1250,26 +1250,6 @@ async fn main() {
         .await
     };
     gateway_waf.set_cognito_jwks(cognito);
-    {
-        let registry = registry.clone();
-        let state = state.clone();
-        let origin_dns = route53.map(|route53| {
-            let resolve =
-                move |account: &str, hostname: &str| route53.origin_ipv4(account, hostname);
-            Arc::new(resolve) as Arc<locallycloud_cloudfront::OriginDnsResolver>
-        });
-        let _ = try_initialize_persistent_service(
-            "cloudfront",
-            move || {
-                let cipher = locallycloud_state::StateCipher::from_env()?;
-                locallycloud_cloudfront::register_with_state_and_origin_dns(
-                    &registry, state, cipher, origin_dns,
-                )
-            },
-            |_| ("state_initialization_failed", None),
-        )
-        .await;
-    }
     let amplify_port = if config.tls.is_none() {
         std::num::NonZeroU16::new(config.listen_addr.port())
     } else {
@@ -1283,6 +1263,32 @@ async fn main() {
         })
         .await
     };
+    {
+        let registry = registry.clone();
+        let state = state.clone();
+        let hosting: Arc<dyn locallycloud_core::integration::amplify::HostingOrigin> =
+            amplify.clone();
+        let origin_dns = route53.map(|route53| {
+            let resolve =
+                move |account: &str, hostname: &str| route53.origin_ipv4(account, hostname);
+            Arc::new(resolve) as Arc<locallycloud_cloudfront::OriginDnsResolver>
+        });
+        let _ = try_initialize_persistent_service(
+            "cloudfront",
+            move || {
+                let cipher = locallycloud_state::StateCipher::from_env()?;
+                locallycloud_cloudfront::register_with_state_and_origins(
+                    &registry,
+                    state,
+                    cipher,
+                    origin_dns,
+                    Some(hosting),
+                )
+            },
+            |_| ("state_initialization_failed", None),
+        )
+        .await;
+    }
     let mut amplify_work = state.path().as_os_str().to_owned();
     amplify_work.push(".amplify-gen3-ssr");
     let amplify_ssr = Arc::new(locallycloud_amplify::gen3::SsrRuntime::new(

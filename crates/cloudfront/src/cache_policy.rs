@@ -7,6 +7,7 @@ const COLLECTION: &str = "/2020-05-31/cache-policy";
 const LIST_PAGE_SIZE: usize = 100;
 pub(super) const NOT_FOUND: &str = "NoSuchCachePolicy";
 const MAX_RETAINED_CACHE_KEY_BYTES: usize = 8 * 1024;
+const VIEWER_COUNTRY: &str = "CloudFront-Viewer-Country";
 
 // https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html
 pub(super) const CACHING_DISABLED_ID: &str = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad";
@@ -16,7 +17,7 @@ pub(super) const MEDIA_PACKAGE_ID: &str = "08627262-05a9-4f76-9ded-b50ca2e3a84f"
 pub(super) const ORIGIN_CACHE_CONTROL_ID: &str = "83da9c7e-98b4-4e11-a168-04f0df8e2c65";
 pub(super) const ORIGIN_CACHE_CONTROL_QUERY_ID: &str = "4cc15a8a-d715-48a4-82b8-cc0b614638fe";
 
-enum QueryStrings {
+enum Selection {
     None,
     All,
     Allowlist(&'static [&'static str]),
@@ -28,34 +29,53 @@ pub(super) struct ManagedCachePolicy {
     pub(super) min_ttl: u64,
     pub(super) default_ttl: u64,
     pub(super) max_ttl: u64,
-    headers: &'static [HeaderName],
-    query_strings: QueryStrings,
-    pub(super) cookies: bool,
+    headers: &'static [&'static str],
+    query_strings: Selection,
+    cookies: Selection,
     gzip: bool,
     brotli: bool,
+    amplify_only: bool,
 }
 
-static ORIGIN_CACHE_CONTROL_HEADERS: [HeaderName; 5] = [
-    header::HOST,
-    header::ORIGIN,
-    HeaderName::from_static("x-http-method-override"),
-    HeaderName::from_static("x-http-method"),
-    HeaderName::from_static("x-method-override"),
+const ORIGIN_CACHE_CONTROL_HEADERS: &[&str] = &[
+    "x-method-override",
+    "origin",
+    "host",
+    "x-http-method",
+    "x-http-method-override",
 ];
 
 const ORIGIN_CACHE_CONTROL: ManagedCachePolicy = ManagedCachePolicy {
     id: ORIGIN_CACHE_CONTROL_ID,
-    name: "Managed-UseOriginCacheControlHeaders",
+    name: "UseOriginCacheControlHeaders",
     min_ttl: 0,
     default_ttl: 0,
     max_ttl: 31_536_000,
-    headers: &ORIGIN_CACHE_CONTROL_HEADERS,
-    query_strings: QueryStrings::None,
-    cookies: true,
+    headers: ORIGIN_CACHE_CONTROL_HEADERS,
+    query_strings: Selection::None,
+    cookies: Selection::All,
     gzip: true,
     brotli: true,
+    amplify_only: false,
 };
 
+const AMPLIFY_DYNAMIC_HEADERS: &[&str] = &[
+    "Authorization",
+    "Accept",
+    "CloudFront-Viewer-Country",
+    "Host",
+];
+
+const AMPLIFY_DYNAMIC_V2_HEADERS: &[&str] = &[
+    "Authorization",
+    "RSC",
+    "Accept",
+    "CloudFront-Viewer-Country",
+    "X-Amplify-Dpl",
+    "Host",
+];
+
+// Sorted by policy ID for pagination. Amplify settings from AWS ListCachePolicies.
 const POLICIES: &[ManagedCachePolicy] = &[
     ManagedCachePolicy {
         id: MEDIA_PACKAGE_ID,
@@ -63,11 +83,45 @@ const POLICIES: &[ManagedCachePolicy] = &[
         min_ttl: 0,
         default_ttl: 86_400,
         max_ttl: 31_536_000,
-        headers: &[header::ORIGIN],
-        query_strings: QueryStrings::Allowlist(&["aws.manifestfilter", "start", "end", "m"]),
-        cookies: false,
+        headers: &["origin"],
+        query_strings: Selection::Allowlist(&["aws.manifestfilter", "start", "end", "m"]),
+        cookies: Selection::None,
         gzip: true,
         brotli: false,
+        amplify_only: false,
+    },
+    ManagedCachePolicy::amplify(
+        "17322e93-4707-445a-93bc-6c8c16621822",
+        "Managed-Amplify-DefaultNoCookies-V2",
+        AMPLIFY_DYNAMIC_V2_HEADERS,
+        Selection::Allowlist(&["__dpl"]),
+        Selection::All,
+    ),
+    ManagedCachePolicy::amplify(
+        "1b1c9610-973a-4fb9-9932-a6c274840887",
+        "Managed-Amplify-Default-V2",
+        AMPLIFY_DYNAMIC_V2_HEADERS,
+        Selection::All,
+        Selection::All,
+    ),
+    ManagedCachePolicy::amplify(
+        "1c6db51a-a33f-469a-8245-dae26771f530",
+        "Managed-Amplify-ImageOptimization",
+        &["Authorization", "Accept", "Host"],
+        Selection::None,
+        Selection::All,
+    ),
+    ManagedCachePolicy {
+        min_ttl: 2,
+        default_ttl: 2,
+        max_ttl: 600,
+        ..ManagedCachePolicy::amplify(
+            "2e54312d-136d-493c-8eb9-b001f22f67d2",
+            "Managed-Amplify",
+            &["Authorization", "CloudFront-Viewer-Country", "Host"],
+            Selection::All,
+            Selection::All,
+        )
     },
     ManagedCachePolicy {
         id: CACHING_DISABLED_ID,
@@ -76,17 +130,38 @@ const POLICIES: &[ManagedCachePolicy] = &[
         default_ttl: 0,
         max_ttl: 0,
         headers: &[],
-        query_strings: QueryStrings::None,
-        cookies: false,
+        query_strings: Selection::None,
+        cookies: Selection::None,
         gzip: false,
         brotli: false,
+        amplify_only: false,
     },
+    ManagedCachePolicy::amplify(
+        "4c02794c-7c81-4ba1-8b5d-e05fb0f95ed8",
+        "Managed-Amplify-StaticContent-V2",
+        &[
+            "Authorization",
+            "RSC",
+            "CloudFront-Viewer-Country",
+            "X-Amplify-Dpl",
+            "Host",
+        ],
+        Selection::Allowlist(&["__dpl"]),
+        Selection::Allowlist(&["dpl"]),
+    ),
     ManagedCachePolicy {
         id: ORIGIN_CACHE_CONTROL_QUERY_ID,
-        name: "Managed-UseOriginCacheControlHeaders-QueryStrings",
-        query_strings: QueryStrings::All,
+        name: "UseOriginCacheControlHeaders-QueryStrings",
+        query_strings: Selection::All,
         ..ORIGIN_CACHE_CONTROL
     },
+    ManagedCachePolicy::amplify(
+        "4d1d2f1d-3a71-49ad-9e08-7ea5d843a556",
+        "Managed-Amplify-Default",
+        AMPLIFY_DYNAMIC_HEADERS,
+        Selection::All,
+        Selection::All,
+    ),
     ManagedCachePolicy {
         id: CACHING_OPTIMIZED_ID,
         name: "Managed-CachingOptimized",
@@ -94,12 +169,34 @@ const POLICIES: &[ManagedCachePolicy] = &[
         default_ttl: 86_400,
         max_ttl: 31_536_000,
         headers: &[],
-        query_strings: QueryStrings::None,
-        cookies: false,
+        query_strings: Selection::None,
+        cookies: Selection::None,
         gzip: true,
         brotli: true,
+        amplify_only: false,
     },
+    ManagedCachePolicy::amplify(
+        "766eb028-1aff-4eb2-a5a4-2674e1538f26",
+        "Managed-Amplify-ImageOptimization-V2",
+        AMPLIFY_DYNAMIC_V2_HEADERS,
+        Selection::Allowlist(&["__dpl"]),
+        Selection::All,
+    ),
+    ManagedCachePolicy::amplify(
+        "7e5fad67-ee98-4ad0-b05a-394999eefc1a",
+        "Managed-Amplify-StaticContent",
+        &["Authorization", "Host"],
+        Selection::None,
+        Selection::None,
+    ),
     ORIGIN_CACHE_CONTROL,
+    ManagedCachePolicy::amplify(
+        "a6bad946-36c3-4c33-aa98-362c74a7fb13",
+        "Managed-Amplify-DefaultNoCookies",
+        AMPLIFY_DYNAMIC_HEADERS,
+        Selection::None,
+        Selection::All,
+    ),
     ManagedCachePolicy {
         id: CACHING_UNCOMPRESSED_ID,
         name: "Managed-CachingOptimizedForUncompressedObjects",
@@ -107,10 +204,11 @@ const POLICIES: &[ManagedCachePolicy] = &[
         default_ttl: 86_400,
         max_ttl: 31_536_000,
         headers: &[],
-        query_strings: QueryStrings::None,
-        cookies: false,
+        query_strings: Selection::None,
+        cookies: Selection::None,
         gzip: false,
         brotli: false,
+        amplify_only: false,
     },
 ];
 
@@ -130,17 +228,30 @@ impl CacheKey {
         if let Some(policy) = policy {
             policy.query_strings.append(&mut path, viewer.uri.query());
             for name in policy.headers {
+                // Loopback has no trusted country data. A viewer cannot supply edge metadata.
+                if name.eq_ignore_ascii_case(VIEWER_COUNTRY) {
+                    continue;
+                }
+                let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
+                    continue;
+                };
                 headers.extend(
                     viewer
                         .headers
-                        .get_all(name)
+                        .get_all(&name)
                         .iter()
-                        .take(if *name == header::HOST { 1 } else { usize::MAX })
-                        .map(|value| (name.clone(), value.clone())),
+                        .take(if name == header::HOST { 1 } else { usize::MAX })
+                        .map(|value| {
+                            let mut value = value.clone();
+                            if name == header::AUTHORIZATION {
+                                value.set_sensitive(true);
+                            }
+                            (name.clone(), value)
+                        }),
                 );
             }
-            if policy.cookies {
-                if let Some(cookies) = canonical_cookies(&viewer.headers) {
+            if policy.forwards_cookies() {
+                if let Some(cookies) = canonical_cookies(&viewer.headers, &policy.cookies) {
                     headers.push((header::COOKIE, cookies));
                 }
             }
@@ -200,7 +311,7 @@ impl CacheKey {
     }
 }
 
-impl QueryStrings {
+impl Selection {
     fn append(&self, path: &mut String, query: Option<&str>) {
         let Some(query) = query else { return };
         match self {
@@ -223,18 +334,24 @@ impl QueryStrings {
         }
     }
 
-    fn xml(&self) -> String {
+    fn includes(&self, name: &str) -> bool {
         match self {
-            Self::None => "<QueryStringBehavior>none</QueryStringBehavior>".into(),
-            Self::All => "<QueryStringBehavior>all</QueryStringBehavior>".into(),
-            Self::Allowlist(names) => {
-                selection_xml("QueryStringBehavior", "QueryStrings", names.iter().copied())
-            }
+            Self::None => false,
+            Self::All => true,
+            Self::Allowlist(names) => names.contains(&name),
+        }
+    }
+
+    fn xml(&self, behavior: &str, collection: &str) -> String {
+        match self {
+            Self::None => format!("<{behavior}>none</{behavior}>"),
+            Self::All => format!("<{behavior}>all</{behavior}>"),
+            Self::Allowlist(names) => selection_xml(behavior, collection, names.iter().copied()),
         }
     }
 }
 
-fn canonical_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
+fn canonical_cookies(headers: &HeaderMap, selection: &Selection) -> Option<HeaderValue> {
     let mut cookies = Vec::new();
     for header in headers.get_all(header::COOKIE) {
         for pair in header.to_str().ok()?.split(';').map(str::trim) {
@@ -248,7 +365,7 @@ fn canonical_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
             {
                 return None;
             }
-            if !name.starts_with('$') {
+            if !name.starts_with('$') && selection.includes(name) {
                 cookies.push((name, pair));
             }
         }
@@ -257,14 +374,16 @@ fn canonical_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
         return None;
     }
     cookies.sort_by_key(|&(name, _)| name);
-    HeaderValue::from_str(
+    let mut header = HeaderValue::from_str(
         &cookies
             .into_iter()
             .map(|(_, pair)| pair)
             .collect::<Vec<_>>()
             .join("; "),
     )
-    .ok()
+    .ok()?;
+    header.set_sensitive(true);
+    Some(header)
 }
 
 fn accepts_encoding(value: &str, encoding: &str) -> bool {
@@ -301,8 +420,40 @@ pub(super) fn managed(id: &str) -> Option<&'static ManagedCachePolicy> {
 }
 
 impl ManagedCachePolicy {
+    const fn amplify(
+        id: &'static str,
+        name: &'static str,
+        headers: &'static [&'static str],
+        cookies: Selection,
+        query_strings: Selection,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            min_ttl: 0,
+            default_ttl: 0,
+            max_ttl: 31_536_000,
+            headers,
+            cookies,
+            query_strings,
+            gzip: true,
+            brotli: true,
+            amplify_only: true,
+        }
+    }
+
     pub(super) fn forwards_host(&self) -> bool {
-        self.headers.contains(&header::HOST)
+        self.headers
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(header::HOST.as_str()))
+    }
+
+    pub(super) fn forwards_cookies(&self) -> bool {
+        !matches!(self.cookies, Selection::None)
+    }
+
+    pub(super) fn requires_amplify(&self) -> bool {
+        self.amplify_only
     }
 
     fn accept_encoding(&self, headers: &HeaderMap) -> Option<HeaderValue> {
@@ -337,13 +488,11 @@ impl ManagedCachePolicy {
             brotli,
             ..
         } = self;
-        let headers = selection_xml(
-            "HeaderBehavior",
-            "Headers",
-            self.headers.iter().map(HeaderName::as_str),
-        );
-        let query = self.query_strings.xml();
-        let cookies = if self.cookies { "all" } else { "none" };
+        let headers = selection_xml("HeaderBehavior", "Headers", self.headers.iter().copied());
+        let query = self
+            .query_strings
+            .xml("QueryStringBehavior", "QueryStrings");
+        let cookies = self.cookies.xml("CookieBehavior", "Cookies");
         format!(
             "<CachePolicyConfig xmlns=\"{NS}\"><Name>{name}</Name>\
              <DefaultTTL>{default_ttl}</DefaultTTL><MaxTTL>{max_ttl}</MaxTTL><MinTTL>{min_ttl}</MinTTL>\
@@ -351,7 +500,7 @@ impl ManagedCachePolicy {
              <EnableAcceptEncodingGzip>{gzip}</EnableAcceptEncodingGzip>\
              <EnableAcceptEncodingBrotli>{brotli}</EnableAcceptEncodingBrotli>\
              <HeadersConfig>{headers}</HeadersConfig>\
-             <CookiesConfig><CookieBehavior>{cookies}</CookieBehavior></CookiesConfig>\
+             <CookiesConfig>{cookies}</CookiesConfig>\
              <QueryStringsConfig>{query}</QueryStringsConfig>\
              </ParametersInCacheKeyAndForwardedToOrigin></CachePolicyConfig>"
         )

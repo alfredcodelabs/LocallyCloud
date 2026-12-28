@@ -12,6 +12,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::{header, uri::Authority, HeaderMap, Method, StatusCode, Uri};
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+use locallycloud_core::integration::amplify::HostingOrigin;
 use locallycloud_core::integration::authorization::AuthorizationRequest;
 use locallycloud_core::integration::identity::trusted_role;
 use locallycloud_core::integration::request_context::verified_request_context;
@@ -86,7 +87,8 @@ impl CachePolicy {
     }
 
     fn forwards_cookies(self) -> bool {
-        self.managed().is_some_and(|policy| policy.cookies)
+        self.managed()
+            .is_some_and(cache_policy::ManagedCachePolicy::forwards_cookies)
     }
 
     fn success_ttl(self, headers: &HeaderMap) -> Duration {
@@ -298,6 +300,7 @@ pub struct CloudFrontHandler {
     state: Arc<Mutex<State>>,
     persistence: Option<Arc<Persistence>>,
     origin_dns: Option<Arc<OriginDnsResolver>>,
+    amplify: Option<Arc<dyn HostingOrigin>>,
 }
 
 pub type OriginDnsResolver = dyn Fn(&str, &str) -> Option<std::net::Ipv4Addr> + Send + Sync;
@@ -309,6 +312,7 @@ impl CloudFrontHandler {
             state: Arc::new(Mutex::new(State::default())),
             persistence: None,
             origin_dns: None,
+            amplify: None,
         })
     }
 
@@ -970,6 +974,7 @@ impl CloudFrontHandler {
                         uri,
                         origin_headers,
                         self.origin_dns.as_ref(),
+                        self.amplify.as_deref(),
                         vpc_endpoint,
                     )
                     .await
@@ -1101,6 +1106,16 @@ pub fn register_with_state_and_origin_dns(
     cipher: StateCipher,
     origin_dns: Option<Arc<OriginDnsResolver>>,
 ) -> Result<Arc<CloudFrontHandler>, CloudFrontPersistenceError> {
+    register_with_state_and_origins(registry, database, cipher, origin_dns, None)
+}
+
+pub fn register_with_state_and_origins(
+    registry: &Arc<ServiceRegistry>,
+    database: Arc<StateDb>,
+    cipher: StateCipher,
+    origin_dns: Option<Arc<OriginDnsResolver>>,
+    amplify: Option<Arc<dyn HostingOrigin>>,
+) -> Result<Arc<CloudFrontHandler>, CloudFrontPersistenceError> {
     let persistence = Persistence::new(database, cipher)?;
     let state = persistence.restore()?;
     Ok(register_handler(
@@ -1110,6 +1125,7 @@ pub fn register_with_state_and_origin_dns(
             state: Arc::new(Mutex::new(state)),
             persistence: Some(Arc::new(persistence)),
             origin_dns,
+            amplify,
         }),
     ))
 }
@@ -1729,12 +1745,13 @@ fn parse_distribution_config(mut root: Node) -> Result<Config, &'static str> {
         }
         Some(id) => CachePolicy::Managed(cache_policy::managed(id).ok_or(cache_policy::NOT_FOUND)?),
     };
-    if cache_policy
-        .managed()
-        .is_some_and(cache_policy::ManagedCachePolicy::forwards_host)
-        && !matches!(target, Origin::Alb { .. } | Origin::VpcAlb { .. })
-    {
-        return Err("InvalidArgument");
+    if let Some(policy) = cache_policy.managed() {
+        if (policy.requires_amplify() && !matches!(target, Origin::Amplify { .. }))
+            || (policy.forwards_host()
+                && matches!(target, Origin::S3 { .. } | Origin::ApiGateway { .. }))
+        {
+            return Err("InvalidArgument");
+        }
     }
     let default_root_object = root
         .child("DefaultRootObject")
@@ -2685,6 +2702,127 @@ mod tests {
         assert!(page.child("NextMarker").is_none());
         let invalid = request(Method::GET, &format!("{path}?MaxItems=-1"), "", None);
         assert_eq!(cloudfront.process(&invalid).await.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn amplify_policy_uses_configured_site_and_selected_viewer_fields() {
+        struct HostingFixture;
+
+        #[async_trait]
+        impl HostingOrigin for HostingFixture {
+            async fn asset(&self, site_id: &str, request: http::Request<Body>) -> Response {
+                assert_eq!(site_id, "0123456789abcdef0123456789abcdef");
+                assert!(!request.headers().contains_key("cloudfront-viewer-country"));
+                let field = |name| {
+                    request
+                        .headers()
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                };
+                let mut response = Response::new(Body::from(format!(
+                    "{}|{}|{}|{}",
+                    request.uri(),
+                    field("host"),
+                    field("cookie"),
+                    field("authorization"),
+                )));
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("s-maxage=60"),
+                );
+                response
+            }
+        }
+
+        let registry = ServiceRegistry::with_known_services();
+        InternalDispatcher::ensure_standalone(&registry);
+        let mut cloudfront = CloudFrontHandler::new(&registry);
+        Arc::get_mut(&mut cloudfront).unwrap().amplify = Some(Arc::new(HostingFixture));
+
+        // https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html
+        let policy = "4c02794c-7c81-4ba1-8b5d-e05fb0f95ed8";
+        let config = API_ORIGIN_CONFIG.replace(
+            "</DefaultCacheBehavior>",
+            &format!("<CachePolicyId>{policy}</CachePolicyId></DefaultCacheBehavior>"),
+        );
+        let wrong_origin = config
+            .replace("probe.execute-api.us-west-2.amazonaws.com", "127.0.0.1")
+            .replace("https-only", "http-only");
+        assert!(parse_config(wrong_origin.as_bytes()).is_err());
+        let config = config.replace(
+            "probe.execute-api.us-west-2.amazonaws.com",
+            "amplify-site-0123456789abcdef0123456789abcdef.aws.localhost",
+        );
+        let created = cloudfront
+            .process(&request(
+                Method::POST,
+                &format!("{API}/distribution"),
+                config,
+                None,
+            ))
+            .await;
+        assert_eq!(created.status(), 201);
+        let location = created.headers()["location"].to_str().unwrap();
+        let host = domain(location.rsplit('/').next().unwrap());
+        for (query, cookie, auth, country, expected_cache) in [
+            (
+                "dpl=42&extra=1",
+                "session=1; __dpl=blue",
+                "Bearer one",
+                "US",
+                "Miss from cloudfront",
+            ),
+            (
+                "dpl=42&extra=2",
+                "__dpl=blue; session=2",
+                "Bearer one",
+                "GB",
+                "Hit from cloudfront",
+            ),
+            (
+                "dpl=42",
+                "__dpl=blue",
+                "Bearer two",
+                "GB",
+                "Miss from cloudfront",
+            ),
+            (
+                "dpl=42",
+                "__dpl=green",
+                "Bearer two",
+                "GB",
+                "Miss from cloudfront",
+            ),
+        ] {
+            let mut read = request(
+                Method::GET,
+                &format!("/index.html?{query}"),
+                "",
+                Some(&host),
+            );
+            read.headers
+                .insert(header::COOKIE, HeaderValue::from_static(cookie));
+            read.headers
+                .insert(header::AUTHORIZATION, HeaderValue::from_static(auth));
+            read.headers.insert(
+                "cloudfront-viewer-country",
+                HeaderValue::from_static(country),
+            );
+            let response = cloudfront.process(&read).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["x-cache"], expected_cache);
+            let body = to_bytes(response.into_body(), MAX_BODY).await.unwrap();
+            let deployment = if cookie.contains("green") {
+                "green"
+            } else {
+                "blue"
+            };
+            assert_eq!(
+                body,
+                format!("/test/index.html?dpl=42|{host}|__dpl={deployment}|{auth}")
+            );
+        }
     }
 
     #[tokio::test]

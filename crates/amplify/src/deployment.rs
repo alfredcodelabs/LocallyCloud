@@ -7,6 +7,9 @@ use axum::body::{to_bytes, Body};
 use axum::response::{IntoResponse, Response};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use http::{header, Method, Request, StatusCode};
+use locallycloud_core::integration::amplify::{
+    hosting_site_id, HostingOrigin, CAPABILITY_LEN, HOSTING_SITE_PREFIX as SITE_PREFIX, SITE_SUFFIX,
+};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -22,11 +25,8 @@ const UPLOAD_ORIGIN: &str = "amplify-upload.aws.localhost";
 const GEN3_UPLOAD_ORIGIN: &str = "amplifygen3-upload.aws.localhost";
 const GEN3_SITE_PREFIX: &str = "amplifygen3-site-";
 const GEN3_BACKEND_PREFIX: &str = "amplifygen3-backend-";
-const SITE_PREFIX: &str = "amplify-site-";
-const SITE_SUFFIX: &str = ".aws.localhost";
 pub(crate) const UPLOAD_WINDOW_SECONDS: f64 = 8.0 * 60.0 * 60.0;
 const EXPIRED: &str = "The deployment upload has expired";
-const CAPABILITY_LEN: usize = 32;
 const MAX_PARALLEL_UPLOADS: usize = 2;
 const UPLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -83,8 +83,7 @@ pub fn public_origin(host: &str) -> Option<PublicOrigin<'_>> {
     {
         return valid_capability(id).then_some(PublicOrigin::Gen3Site(id));
     }
-    let id = host.strip_prefix(SITE_PREFIX)?.strip_suffix(SITE_SUFFIX)?;
-    valid_capability(id).then_some(PublicOrigin::Site(id))
+    hosting_site_id(host).map(PublicOrigin::Site)
 }
 
 fn valid_capability(value: &str) -> bool {
@@ -463,6 +462,17 @@ impl Handler {
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             })?;
         asset.respond(data)
+    }
+}
+
+#[async_trait::async_trait]
+impl HostingOrigin for Handler {
+    async fn asset(&self, site_id: &str, request: Request<Body>) -> Response {
+        if !valid_capability(site_id) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        self.serve_public(PublicOrigin::Site(site_id), request)
+            .await
     }
 }
 
