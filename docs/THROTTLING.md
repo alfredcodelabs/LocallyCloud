@@ -13,6 +13,7 @@ each enforce their own limits.
 | SQS → Lambda | Adaptive and provisioned pollers, concurrency caps, partial acknowledgements and redrive. | Exact AWS scaling ramp. |
 | DynamoDB | Optional one-second table write windows, batch unprocessed entries and transaction cancellation. Limits use provisioned capacity or modeled warm throughput. | Read/GSI enforcement, hot partitions, burst/adaptive capacity, account quotas and throttling metrics. |
 | Kinesis | Optional shard write windows and per-entry batch failures. | Read throttling, on-demand throughput and complete throttling observability. |
+| Firehose | `PutRecordBatch` accepts up to 500 records and 4 MiB of record data. A full [local queue](SETUP.md#configuration) returns per-record failures. | Sustained AWS ingestion throughput. |
 
 Coverage applies to native handlers. Proxied services depend on the external backend.
 API Gateway, SNS, S3 and other services still need throughput review. Scheduler and Pipes

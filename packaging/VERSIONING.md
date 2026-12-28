@@ -49,6 +49,21 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.2.3 release
+
+Tag `v0.2.3`. Package revision `1`.
+
+- The desktop executable is smaller. `locallycloud down` waits for runtime shutdown
+  before confirming. See [installation without sudo](../docs/SETUP.md#user-only-installation-without-sudo).
+- Firehose honors destination S3 prefix permissions in strict IAM. Athena adds
+  workgroup query history, Iceberg `INSERT ... VALUES` and structured commit conflicts.
+- Step Functions authorizes DynamoDB queries against the selected index. EventBridge
+  reports malformed event details per entry.
+- CloudFront adds Amplify Hosting origins, managed cache policies and origin cache controls.
+
+[Service limits](../docs/SERVICES.md) ·
+[Back up state before upgrading](../docs/FAQ.md#will-my-resources-survive-a-restart).
+
 ## 0.2.2 release
 
 Tag `v0.2.2`. Package revision `1`.

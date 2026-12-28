@@ -388,6 +388,10 @@ DuckDB supports Iceberg v2 reads and writes. Writes require an unsorted table
 with no partition or one identity partition on a date or string column. Row
 updates and deletes require the current partition layout.
 
+Allow `s3:DeleteObjectVersion` on the table prefixes in versioned buckets
+(`s3:DeleteObject` in unversioned buckets) so Athena can remove unpublished
+files after a commit conflict.
+
 Use `UNLOAD` to export a query to an empty prefix in an existing S3 bucket:
 
 ```sql
@@ -415,8 +419,9 @@ and expanded parameter SQL to a separate native 1 MiB budget.
 Query history, result metadata and client-token idempotency are encrypted and
 scoped by account and region. Completed query reads survive restart; an interrupted
 active query is restored as failed rather than silently rerun. Reusing a client
-token with a different request fails. Result pagination validates its limits and
-cursor scope. These controls do not imply the full Athena SQL or history API.
+token with a different request fails. `ListQueryExecutions` returns IDs from the
+selected workgroup, newest first. It defaults to `primary` and returns up to
+50 IDs per page.
 
 See [DuckDB preparation](SETUP.md#duckdb).
 
@@ -461,8 +466,7 @@ Plan ARNs are global; listing does not filter them by the request region. Execut
 still requires an existing IAM role and the supported ARC permissions, and turns
 the destination On before turning the origin Off. ARC clusters, control panels,
 routing controls and safety rules persist together with routing-control states,
-so restored plans can use their original controls. Route 53 health checks also
-persist; hosted zones and DNS records currently remain process-local.
+so restored plans can use their original controls.
 
 ### API Gateway endpoints and custom domains
 

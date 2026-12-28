@@ -22,7 +22,7 @@ rootless OCI without a Docker daemon.
 | Arch Linux | [Install the Arch package](docs/SETUP.md#arch-linux-package) |
 | Other supported Linux hosts | [Run the AppImage](docs/SETUP.md#appimage-without-installation) or [build from source](docs/SETUP.md#from-source) |
 
-Run LocallyCloud as your regular user. See [architectures and host requirements](docs/PLATFORMS.md).
+Run LocallyCloud as your regular user. See [installation in your home directory](docs/SETUP.md#user-only-installation-without-sudo) and [host requirements](docs/PLATFORMS.md).
 
 ## Quick start
 
@@ -73,7 +73,7 @@ to test permissions and cross-account delivery in supported flows.
 - [Lambda runtime packs](docs/LAMBDA.md) and [SES email capture](docs/SES.md)
 - [Billing estimates](docs/FINOPS.md) and [threat modeling from deployed stacks](docs/THREAT_MODELING.md)
 - [Troubleshooting](docs/FAQ.md) and [backpressure tests](docs/THROTTLING.md)
-- [Release notes and packaging](packaging/VERSIONING.md#022-release)
+- [Release notes and packaging](packaging/VERSIONING.md#023-release)
 
 ## Development and releases
 

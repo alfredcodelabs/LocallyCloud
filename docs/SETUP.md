@@ -97,6 +97,13 @@ desktop integration or register the program with a package manager. Keep
 `~/.local/bin` in your `PATH`. Preparing optional host tools and OCI permissions
 may still require administrator access; see [runtime requirements](#optional-runtime-dependencies).
 
+### Stop LocallyCloud
+
+Run `locallycloud down` from another terminal with the same state database
+configuration. It waits for shutdown before returning. State stays on disk.
+See [what to back up](FAQ.md#will-my-resources-survive-a-restart) and
+[Lambda runtime caching](LAMBDA.md#install-only-what-you-use).
+
 ## Optional runtime dependencies
 
 The server can start without a compute runtime. Install these dependencies only for the workflows that need them. The `.deb` recommends `dbus-user-session`; check that it is installed before using OCI compute, since APT may skip recommendations.
@@ -218,7 +225,7 @@ use the environment variables below.
 | `stepfunctions` | `execution_poll_interval_ms` (default 10, range 1–10000), `athena_poll_interval_ms` (50, range 1–10000), `athena_cancel_timeout_secs` (5, range 1–300) |
 | `sns` | `http_local_origins` (exact HTTP(S) origins permitted for local subscribers; default `[]`), `http_client_cache_capacity` (16, range 1–256), `http_timeout_secs` (5, range 1–300), `outbox_retry_initial_secs` (1, range 1–300), `outbox_retry_max_secs` (30, range 1–3600; at least the initial delay), `email_sender` (`no-reply@sns.amazonaws.com`), `auto_confirm_email_subscriptions` (false) |
 | `kinesis` | `max_buffered_bytes` (67108864, range 1–1073741824, in-memory backend only), `simulate_write_limits` (false) |
-| `firehose` | `source_poll_interval_ms` (1000, range 1–60000), `s3_dispatch_timeout_secs` (10, range 1–300), `max_retry_delay_secs` (30, range 1–3600), `coalesce_delay_ms` (2000, range 1–60000), `error_log_timeout_secs` (2, range 1–300), `metadata_jq_path` (absolute path, `/usr/bin/jq`), `metadata_query_timeout_secs` (3, range 1–300), `metadata_max_concurrency` (2, range 1–64) |
+| `firehose` | `source_poll_interval_ms` (1000, range 1–60000), `s3_dispatch_timeout_secs` (10, range 1–300), `max_retry_delay_secs` (30, range 1–3600), `coalesce_delay_ms` (2000, range 1–60000), `error_log_timeout_secs` (2, range 1–300), `metadata_jq_path` (absolute path, `/usr/bin/jq`), `metadata_query_timeout_secs` (3, range 1–300), `metadata_max_concurrency` (2, range 1–64), `max_buffered_records` (1000, range 1–10000) |
 | `kms` | `internal_fault` (omitted by default; `unavailable` or `delay`), `internal_fault_after_calls` (0), `internal_fault_delay_ms` (5000, range 1–300000). Fault injection applies only to typed internal calls and requires a loopback listener |
 | `ssm` | `kms_timeout_ms` (2000, range 1–300000), per internal KMS validation/encryption/decryption call |
 | `secretsmanager` | `kms_timeout_ms` (2000, range 1–300000), per internal KMS validation/encryption/decryption call |
@@ -408,6 +415,7 @@ transaction durability remain in the shared state layer.
 | `LOCALLYCLOUD_FIREHOSE_METADATA_QUERY_TIMEOUT_SECS` | Deadline for each metadata admission wait and jq execution; 1–300 seconds. Fixed CPU/memory/output safeguards still apply | `3` |
 | `LOCALLYCLOUD_FIREHOSE_METADATA_MAX_CONCURRENCY` | Concurrent jq processes; 1–64 | `2` |
 | `LOCALLYCLOUD_FIREHOSE_MAX_RETRY_DELAY_SECS` | Maximum delivery retry delay; 1–3600 seconds | `30` |
+| `LOCALLYCLOUD_FIREHOSE_MAX_BUFFERED_RECORDS` | Local per-stream queue capacity, 1–10000 records within a 10 MiB payload budget. See [batch API limits](THROTTLING.md#coverage). | `1000` |
 | `LOCALLYCLOUD_CLOUDTRAIL_QUEUE_CAPACITY` | Capacity of the local CloudTrail command and audit event queue; 1–16384 entries | `1024` |
 | `LOCALLYCLOUD_RDS_DATA_REAPER_INTERVAL_MS` | Local RDS Data API transaction cleanup interval; 1–60000 milliseconds | `1000` |
 | `LOCALLYCLOUD_LOGS_DELIVERY_RETRY_INTERVAL_MS` | Pending metric/subscription retry interval; 1–60000 milliseconds | `5000` |

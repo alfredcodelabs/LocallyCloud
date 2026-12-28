@@ -16,19 +16,30 @@ each accepted record. CloudWatch Logs counts accepted message bytes. The
 usage report shows observed requests, measured billing units and pricing coverage.
 Older requests without measured units for these services stay unpriced.
 
-Rates use the first paid tier. Storage, resource-hours, data transfer,
-discounts, and taxes are outside the measured estimate. DynamoDB request counts
-approximate capacity units. Measured forecasts exclude SQS
+The monthly forecast scales measured usage to the target traffic and keeps
+resource costs separate. It prices known rates for stored Secrets Manager secrets,
+Application Load Balancer hours, zonal NAT gateway hours and Elastic IPv4
+allocations. ALB traffic is reported separately as hourly LCU usage where measured.
+Compare scenarios from 100,000 to 1 million events.
+
+Rates use the first paid tier. DynamoDB request counts approximate capacity
+units. Measured forecasts exclude SQS
 receives because LocallyCloud cannot distinguish empty polls from successful
 receives. Use the editable scenario if receives matter to your estimate.
 
-Remaining coverage includes Step Functions transitions and execution duration,
+Unpriced usage includes general data transfer, storage outside the supported
+resource charges, regional NAT gateway hours, NAT data processing, discounts and
+taxes. Other gaps include Step Functions transitions and execution duration,
 EventBridge Scheduler and Pipes, Athena query scans, Kinesis ingestion,
-API Gateway WebSockets, and ECS, EC2, RDS and load balancer runtime charges.
+API Gateway WebSockets, and ECS, EC2 and RDS compute charges.
 
 For scripts, `locallycloud cost report --days 7` reads the running dashboard over
 loopback HTTP. Match the server's host and port. Use the browser dashboard when
 HTTP is disabled.
+
+The JSON report includes `awsQuoteBasis` with observed usage and monthly
+resource quantities formatted for the AWS Pricing Calculator. LocallyCloud
+prepares these requests locally without sending them to AWS.
 
 The built-in catalog covers us-east-1. Run
 `locallycloud pricing update --region us-east-2` to load rates for another Region.

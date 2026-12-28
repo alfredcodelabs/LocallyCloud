@@ -60,7 +60,7 @@ Run LocallyCloud in a Linux virtual machine and use it from the host:
 
 1. Create a VM with a Tier 2 distribution, for example Ubuntu 24.04 or Debian 13. Use the arm64
    image on Apple Silicon and the amd64 image on Intel. Use a VM with loopback port forwarding, such as QEMU or UTM.
-2. Install the `.deb` in the VM with `apt` and start `locallycloud` as a regular user.
+2. Install the `.deb` in the VM with `apt`.
 3. Forward the VM's port 4566 to port 4566 on the host's loopback interface. With QEMU user
    networking:
 
@@ -69,7 +69,7 @@ Run LocallyCloud in a Linux virtual machine and use it from the host:
    ```
 
    UTM, VirtualBox, and Parallels offer the same setting as a port-forwarding rule. Inside the VM,
-   start LocallyCloud with `LOCALLYCLOUD_HOST=0.0.0.0` so that it accepts the forwarded
+   run `LOCALLYCLOUD_HOST=0.0.0.0 locallycloud up` as your regular user so that it accepts the forwarded
    connection; the forward itself only listens on the host's loopback.
 4. On the host, use `http://127.0.0.1:4566` as the endpoint, exactly as on Linux. The AWS CLI
    profile, SDKs, Terraform, and SAM need no other change, and the dashboard is at

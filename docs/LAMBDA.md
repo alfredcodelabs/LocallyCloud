@@ -40,9 +40,10 @@ through `LOCALLYCLOUD_RUNTIME_PACKS_DIR`; the default is
 
 Guests share pack files through hard links. If the pack store and the Lambda work
 directory are on different filesystems, the first cold start of each pack version
-copies it once into `runtime-pack-mirrors/` next to the work directory and verifies
-it; later environments link to that copy. Keep both on one filesystem to avoid the
-extra copy, and delete old mirrors only while LocallyCloud is stopped.
+creates a verified copy under `<Lambda work directory>/runtime-pack-mirrors/`.
+Later environments link to that copy, which is retained after `locallycloud down`.
+Keep the pack store and work directory on one filesystem to avoid the copy.
+You can delete the mirror directory while LocallyCloud is stopped.
 
 ## Function packages and SDKs
 
