@@ -109,7 +109,9 @@ toolchain. RDS Data API uses the same runtime. [RDS prerequisites](SETUP.md#opti
 Keep the state directory and its original `LOCALLYCLOUD_KMS_MASTER_KEY`. Stop the
 emulator before backing up the directory. Include any RDS or ExtendDB data paths
 configured outside it. S3 objects and ECR layers can live beside the database in
-`<state-db>.s3-blobs-v2/` and `<state-db>.ecr-blobs-v1/`.
+`<state-db>.s3-blobs-v2/` and `<state-db>.ecr-blobs-v1/`. Back up
+`<state-db>.ec2-volumes/` for bundled ECS host root filesystems.
+At-rest encryption for those guest files depends on the host filesystem.
 
 Interrupted Step Functions executions become `ABORTED`. ECS reconciles services
 after a restart. Standalone tasks require a new run.

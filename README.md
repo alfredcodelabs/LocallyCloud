@@ -73,7 +73,7 @@ to test permissions and cross-account delivery in supported flows.
 - [Lambda runtime packs](docs/LAMBDA.md) and [SES email capture](docs/SES.md)
 - [Billing estimates](docs/FINOPS.md) and [threat modeling from deployed stacks](docs/THREAT_MODELING.md)
 - [Troubleshooting](docs/FAQ.md) and [backpressure tests](docs/THROTTLING.md)
-- [Release notes and packaging](packaging/VERSIONING.md#020-release)
+- [Release notes and packaging](packaging/VERSIONING.md#022-release)
 
 ## Development and releases
 

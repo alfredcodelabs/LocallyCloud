@@ -49,6 +49,22 @@ startup time and memory in `report.json`; it does not certify OCI or other datab
 SBOMs describe Rust dependencies. Native-library coverage and VM/OCI checks remain separate.
 Vulnerability findings block publication; review applicability before adding exceptions.
 
+## 0.2.2 release
+
+Tag `v0.2.2`. Package revision `1`.
+
+- Launch ECS hosts from the bundled AMI in SSM. EC2 preserves the root filesystem
+  across stop and restart, and ECS supports draining and rolling deployments.
+- Route through HTTPS ALB listeners backed by ACM certificate chains. CloudFront
+  supports regional API Gateway and same-account ALB origins, including internal ALBs.
+- Deploy versioned Lambda artifacts with SAM, inspect EventBridge DLQ errors,
+  and install DuckDB on demand with `locallycloud runtime install duckdb`.
+- Estimate ALB, NAT gateway, and public IPv4 costs in [Billing](../docs/FINOPS.md)
+  and export usage to the AWS Pricing Calculator.
+
+[Service limits](../docs/SERVICES.md) ·
+[Back up state before upgrading](../docs/FAQ.md#will-my-resources-survive-a-restart).
+
 ## 0.2.1 release
 
 Tag `v0.2.1`. Package revision `1`.

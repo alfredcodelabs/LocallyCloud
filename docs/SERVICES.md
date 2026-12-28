@@ -429,15 +429,12 @@ its secret. This uses the default Secrets Manager KMS key. Password rotation,
 customer-managed keys, and switching password management on existing instances
 are unsupported. See [RDS password management](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-secrets-manager.html).
 
-### ACM certificate requests
+### ACM certificates
 
-`RequestCertificate` stores a scoped, encrypted public certificate request. DNS
-requests return CNAME validation records; email requests return validation metadata.
-Requests stay `PENDING_VALIDATION`: no validation email, DNS verification or
-certificate issuance runs. A pending certificate cannot supply TLS material to
-API Gateway or a load balancer. Idempotency tokens survive restarts and apply for
-one hour within the account and region. Imported certificates keep their existing
-TLS behavior.
+`RequestCertificate` returns validation metadata and stays `PENDING_VALIDATION`.
+For TLS, import an RSA/SHA-256 certificate with an unencrypted PKCS#8 key.
+Supply the PEM chain in issuer order for CA-signed certificates, with the
+private root CA last when applicable.
 
 ### CloudTrail trails
 
@@ -545,8 +542,7 @@ independent of the authorization type configured for the WebSocket routes.
 
 For REGIONAL REST or HTTP custom domains:
 
-1. Import a valid RSA certificate and its unencrypted PKCS#8 private key into ACM
-   in the API's region.
+1. [Import the certificate into ACM](#acm-certificates) in the API's region.
 2. Create the domain and base-path/API mapping through the CLI, CloudFormation or
    supported SAM `HttpApi.Domain` configuration. HTTP and HTTPS use the configured
    port; see [transport settings](SETUP.md#https-for-aws-clients).
@@ -561,10 +557,9 @@ To test HTTPS while bypassing DNS:
 curl --resolve api.example.test:4566:127.0.0.1 --cacert certificate.pem https://api.example.test:4566/shop/orders
 ```
 
-LocallyCloud does not change OS DNS or certificate trust. ACM imports persist
-encrypted with the state key; detach domains before deleting their certificates.
-Use distinct domain names across accounts and regions. EDGE endpoints, automatic
-ACM issuance, certificate chains, mutual TLS and wildcard domains are unsupported.
+Detach domains before deleting their certificates. Use distinct domain names
+across accounts and regions. EDGE endpoints, mutual TLS and wildcard domains are
+unsupported.
 Authorizers and private-domain restrictions still apply; private custom domains
 have no TLS data plane.
 
@@ -619,16 +614,29 @@ upload. Cookie-mode auth and explicit trusted origins are unsupported.
 - **VPC.** IPv4 only. Peering, Transit Gateway and security-group sharing are
   outside native coverage. RAM subnet sharing supports account and organization
   grants. Participants own their instances, ENIs and security groups.
-- **EC2.** Guests use OCI root filesystems. EBS-backed storage, disk quotas
-  and volume performance settings are outside native coverage.
+- **EC2.** The bundled ECS AMI keeps its root filesystem in
+  [persistent state](FAQ.md#will-my-resources-survive-a-restart). Volume size
+  and type are metadata. Disk quotas, I/O limits and standalone EBS volumes
+  are unsupported.
 - **ECS.** One Linux container and up to one TCP port per task. Services require
   a port. Fargate services are limited to two replicas. Use IP targets for
-  `awsvpc` and instance targets for EC2 `bridge`. ECS and EC2 discovery through
-  regional hostnames requires reachable interface endpoints with private DNS.
-  The official ECS agent and Fargate Spot are outside native coverage.
-- **ALB.** HTTP listeners, target groups and health checks only.
-- **CloudFront.** Custom cache policies and edge response compression are
-  outside native coverage.
+  `awsvpc` and instance targets for EC2 `bridge`. For ECS and EC2 discovery, use
+  interface endpoints with private DNS. Bridge tasks can also reach regional
+  HTTPS endpoints for ECS, EC2, Secrets Manager, S3, STS and KMS with a task
+  role, public IPv4 on the host, an internet gateway route and HTTPS egress.
+  The official ECS agent and Fargate Spot are unsupported.
+- **ALB.** HTTP targets and health checks. HTTPS listeners use one imported
+  ACM certificate and `ELBSecurityPolicy-TLS13-1-2-2021-06` with HTTP/1.1.
+- **CloudFront.** Origins are limited to S3, regional API Gateway over HTTPS,
+  and same-account ALBs. Internet-facing ALBs need listener ingress from
+  `127.0.0.1/32`. Use the published address for HTTP. For HTTPS, point one
+  Route 53 A record to it and use a matching certificate trusted by the
+  emulator, for example through `SSL_CERT_FILE`.
+  For internal ALBs, use `VpcOriginConfig` with `http-only` or `https-only`.
+  Allow `com.amazonaws.global.cloudfront.origin-facing` on the listener port.
+  The VPC needs an internet gateway and a private subnet with a free IPv4
+  address. Managed ENIs, managed security groups, custom cache policies and
+  edge response compression are unsupported.
 
 ## Persistence and limits
 

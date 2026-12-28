@@ -1193,9 +1193,9 @@ impl Ec2Handler {
         let Some(scope) = state.get(&(account.into(), region.into())) else {
             return false;
         };
-        if !scope
+        if scope
             .active_bridge(task_id)
-            .is_some_and(|bridge| bridge.eni_id == eni_id)
+            .is_none_or(|bridge| bridge.eni_id != eni_id)
         {
             return false;
         }
