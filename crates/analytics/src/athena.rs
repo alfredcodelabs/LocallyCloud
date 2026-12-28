@@ -12,9 +12,11 @@ use http::{HeaderMap, HeaderValue, Method, Uri};
 use locallycloud_core::error_mapping::AwsError;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::{
-    AuthorizationError, AuthorizationRequest, Refusal,
+    verified_caller, AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, Refusal,
 };
-use locallycloud_core::integration::identity::{trusted_role, CallerIdentity, IdentityPropagator};
+use locallycloud_core::integration::identity::{
+    trusted_role, CallerIdentity, IdentityPropagator, PRINCIPAL_HEADER,
+};
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceName, ServiceRegistry};
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -123,6 +125,53 @@ struct AthenaCaller {
     delegated_identity: Option<CallerIdentity>,
 }
 
+impl AthenaCaller {
+    fn permissive(
+        evaluator: &dyn AuthorizationEvaluator,
+        request: &ServiceRequest,
+    ) -> Option<Self> {
+        let (mut request_identity, delegated_identity) =
+            verified_caller(evaluator, request).ok().or_else(|| {
+                // In permissive mode the front door admits unsigned requests.
+                // Only a verified signature can become a forwarded AWS identity.
+                let access_key_id = RequestIdentity::access_key_from_authorization(
+                    request
+                        .headers
+                        .get(http::header::AUTHORIZATION)?
+                        .to_str()
+                        .ok()?,
+                )?;
+                evaluator
+                    .verify_sigv4(
+                        &request.account_id,
+                        &request.method,
+                        &request.uri,
+                        &request.headers,
+                        &request.body,
+                        &request.region,
+                        "athena",
+                    )
+                    .then(|| {
+                        (
+                            RequestIdentity {
+                                account_id: request.account_id.clone(),
+                                access_key_id: Some(access_key_id),
+                                arn: None,
+                            },
+                            None,
+                        )
+                    })
+            })?;
+        if delegated_identity.is_none() {
+            request_identity.arn = Some(evaluator.resolve_caller_arn(&request_identity).ok()??);
+        }
+        Some(Self {
+            request_identity,
+            delegated_identity,
+        })
+    }
+}
+
 fn attach_dispatch_identity(
     headers: &mut HeaderMap,
     caller: Option<&AthenaCaller>,
@@ -135,7 +184,12 @@ fn attach_dispatch_identity(
             IdentityPropagator::attach(headers, identity);
             None
         }
-        None => caller.and_then(|caller| caller.request_identity.access_key_id.as_deref()),
+        None => {
+            if let Some(arn) = caller.and_then(|caller| caller.request_identity.arn.as_deref()) {
+                headers.insert(PRINCIPAL_HEADER, HeaderValue::from_str(arn)?);
+            }
+            caller.and_then(|caller| caller.request_identity.access_key_id.as_deref())
+        }
     };
     let access_key = access_key.unwrap_or("locallycloud");
     headers.insert(
@@ -384,7 +438,13 @@ impl AthenaHandler {
             return Ok(None);
         };
         if !evaluator.strict_sigv4_required() {
-            return Ok(None);
+            return Ok(match operation {
+                "StartQueryExecution"
+                | "GetQueryResults"
+                | "CreateWorkGroup"
+                | "UpdateWorkGroup" => AthenaCaller::permissive(evaluator.as_ref(), request),
+                _ => None,
+            });
         }
         let delegated_identity = trusted_role(request);
         let access_key_id = if delegated_identity.is_some() {
@@ -3866,6 +3926,63 @@ mod tests {
                 format!("AWS4-HMAC-SHA256 Credential=AKIAREADER/19700101/eu-west-1/{service}/aws4_request")
             );
         }
+    }
+
+    #[test]
+    fn permissive_query_forwards_only_an_authenticated_principal() {
+        struct Permissive;
+        impl AuthorizationEvaluator for Permissive {
+            fn authorize(&self, _: AuthorizationRequest) -> Result<(), AuthorizationError> {
+                Ok(())
+            }
+
+            fn verify_sigv4(
+                &self,
+                account: &str,
+                _: &Method,
+                _: &Uri,
+                _: &HeaderMap,
+                body: &[u8],
+                _: &str,
+                service: &str,
+            ) -> bool {
+                account == ACCOUNT_ID && service == "athena" && body == b"verified fixture"
+            }
+
+            fn resolve_caller_arn(
+                &self,
+                identity: &RequestIdentity,
+            ) -> Result<Option<String>, AuthorizationError> {
+                assert_eq!(identity.access_key_id.as_deref(), Some("AKIAREADER"));
+                Ok(Some(format!("arn:aws:iam::{ACCOUNT_ID}:user/reader")))
+            }
+        }
+        let mut request = role_request();
+        assert!(matches!(
+            AthenaCaller::permissive(&Permissive, &request)
+                .unwrap()
+                .delegated_identity,
+            Some(CallerIdentity::AssumedRole { .. })
+        ));
+        request
+            .headers
+            .remove("x-locallycloud-verified-internal-scope");
+        request.headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static(
+                "AWS4-HMAC-SHA256 Credential=AKIAREADER/20261006/us-east-1/athena/aws4_request",
+            ),
+        );
+        assert!(AthenaCaller::permissive(&Permissive, &request).is_none());
+        request.body = Bytes::from_static(b"verified fixture");
+        let caller = AthenaCaller::permissive(&Permissive, &request).unwrap();
+        let mut headers = HeaderMap::new();
+        attach_dispatch_identity(&mut headers, Some(&caller), REGION, "s3").unwrap();
+        assert_eq!(
+            headers[PRINCIPAL_HEADER],
+            format!("arn:aws:iam::{ACCOUNT_ID}:user/reader")
+        );
+        assert!(caller.delegated_identity.is_none());
     }
 
     #[test]
