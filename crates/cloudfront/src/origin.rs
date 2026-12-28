@@ -275,10 +275,10 @@ impl Origin {
         distribution: &str,
         private_origin: bool,
         uri: Uri,
+        mut headers: HeaderMap,
         origin_dns: Option<&Arc<OriginDnsResolver>>,
         vpc_endpoint: Option<&EndpointConfig>,
     ) -> Result<Response, u16> {
-        let mut headers = HeaderMap::new();
         match self {
             Self::S3 { bucket, region } => {
                 let host = HeaderValue::from_str(&format!("{bucket}.s3.{region}.amazonaws.com"))
@@ -327,11 +327,10 @@ impl Origin {
                 {
                     return Err(502);
                 }
-                let path = format!("{prefix}{}", uri.path());
-                if !permitted_invoke_path(&path) {
+                let target: Uri = origin_uri(prefix, &uri).parse().map_err(|_| 400u16)?;
+                if !permitted_invoke_path(target.path()) {
                     return Err(400);
                 }
-                let target = path.parse().map_err(|_| 400u16)?;
                 headers.insert("host", host.clone());
                 // The distribution forwards an ordinary public invocation with no caller identity.
                 tokio::time::timeout(
@@ -381,7 +380,8 @@ impl Origin {
                     protocol,
                     &host,
                     &viewer.method,
-                    format!("{prefix}{}", uri.path()),
+                    origin_uri(prefix, &uri),
+                    headers,
                 )
                 .await
             })
@@ -403,7 +403,8 @@ impl Origin {
                         protocol,
                         host,
                         &viewer.method,
-                        format!("{prefix}{}", uri.path()),
+                        origin_uri(prefix, &uri),
+                        headers,
                     ),
                 )
                 .await
@@ -411,6 +412,11 @@ impl Origin {
             }
         }
     }
+}
+
+fn origin_uri(prefix: &str, uri: &Uri) -> String {
+    let target = uri.path_and_query().map_or("/", |target| target.as_str());
+    format!("{prefix}{target}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,16 +429,18 @@ async fn dispatch_alb(
     host: &str,
     method: &http::Method,
     path: String,
+    mut headers: HeaderMap,
 ) -> Result<Response, u16> {
     let alb = registry
         .alb_origin_api(&ServiceName::new("elasticloadbalancing"))
         .ok_or(502u16)?;
-    let request = http::Request::builder()
+    headers.insert(http::header::HOST, host.parse().map_err(|_| 400u16)?);
+    let mut request = http::Request::builder()
         .method(method.clone())
         .uri(path)
-        .header("host", host)
         .body(axum::body::Body::empty())
         .map_err(|_| 400u16)?;
+    *request.headers_mut() = headers;
     alb.request(account, target, port, protocol, request)
         .await
         .ok_or(502)

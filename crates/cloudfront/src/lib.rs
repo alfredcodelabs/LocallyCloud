@@ -31,6 +31,7 @@ mod origin_access_control;
 mod persistence;
 mod tags;
 mod vpc_origin;
+use cache_policy::CacheKey;
 use origin::Origin;
 use origin_access_control::OriginAccessControl;
 pub use persistence::CloudFrontPersistenceError;
@@ -76,6 +77,13 @@ enum CachePolicy {
 }
 
 impl CachePolicy {
+    fn managed(self) -> Option<&'static cache_policy::ManagedCachePolicy> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Managed(policy) => Some(policy),
+        }
+    }
+
     fn success_ttl(self, headers: &HeaderMap) -> Duration {
         match self {
             Self::Legacy(ttl) => {
@@ -86,6 +94,9 @@ impl CachePolicy {
                 }
             }
             Self::Managed(policy) => {
+                if policy.min_ttl == 0 && prohibits_caching(headers) {
+                    return Duration::ZERO;
+                }
                 let seconds = origin_cache_age(headers).unwrap_or(policy.default_ttl);
                 Duration::from_secs(
                     seconds.clamp(policy.min_ttl, policy.max_ttl.min(MAX_CACHE_TTL_SECONDS)),
@@ -180,7 +191,7 @@ struct Distribution {
     updated_at: String,
     config: Config,
     tags: Tags,
-    cache: HashMap<String, Cached>,
+    cache: HashMap<CacheKey, Cached>,
     cache_bytes: usize,
     invalidations: Vec<Invalidation>,
 }
@@ -707,15 +718,22 @@ impl CloudFrontHandler {
             return error("InternalError", 500);
         }
         dist.cache_generation += 1;
-        for path in &invalidation.paths {
-            if path == "/*" {
-                dist.cache.clear();
-                dist.cache_bytes = 0;
-                break;
-            }
-            if let Some(entry) = dist.cache.remove(path) {
-                dist.cache_bytes -= entry.body.len();
-            }
+        if invalidation.paths.iter().any(|path| path == "/*") {
+            dist.cache.clear();
+            dist.cache_bytes = 0;
+        } else {
+            let mut removed_bytes = 0;
+            dist.cache.retain(|key, entry| {
+                let expired = invalidation
+                    .paths
+                    .iter()
+                    .any(|path| key.matches_invalidation(path));
+                if expired {
+                    removed_bytes += entry.body.len();
+                }
+                !expired
+            });
+            dist.cache_bytes -= removed_bytes;
         }
         let xml = invalidation_xml(&invalidation);
         let location = format!("{API}/distribution/{id}/invalidation/{}", invalidation.id);
@@ -853,14 +871,17 @@ impl CloudFrontHandler {
                 return viewer_error(400);
             }
             let private_origin = dist.config.origin_access_control_id.is_some();
+            let Ok(key) = CacheKey::new(path, request, dist.config.cache_policy.managed()) else {
+                return viewer_error(400);
+            };
             let cached = dist
                 .cache
-                .get(&path)
+                .get(&key)
                 .filter(|entry| !private_origin && entry.expires > Instant::now())
                 .cloned();
             (
                 dist.config.origin.clone(),
-                path,
+                key,
                 dist.account.clone(),
                 private_origin,
                 cached,
@@ -884,15 +905,14 @@ impl CloudFrontHandler {
         let Some(dispatcher) = registry.internal_dispatcher() else {
             return viewer_error(503);
         };
-        let Ok(uri) = key.parse::<Uri>() else {
-            return viewer_error(400);
-        };
+        let origin_headers = key.origin_headers(&request.headers, cache_policy.managed());
         let fetch = |uri: Uri| {
             let origin = &origin;
             let registry = &registry;
             let dispatcher = &dispatcher;
             let account = &account;
             let vpc_endpoint = vpc_endpoint.as_ref();
+            let origin_headers = origin_headers.clone();
             async move {
                 origin
                     .fetch(
@@ -903,13 +923,14 @@ impl CloudFrontHandler {
                         id,
                         private_origin,
                         uri,
+                        origin_headers,
                         self.origin_dns.as_ref(),
                         vpc_endpoint,
                     )
                     .await
             }
         };
-        let mut response = match fetch(uri).await {
+        let mut response = match fetch(key.uri.clone()).await {
             Ok(response) => response,
             Err(status) => return viewer_error(status),
         };
@@ -953,6 +974,7 @@ impl CloudFrontHandler {
             && !ttl.is_zero()
             && request.method == Method::GET
             && body.len() <= MAX_OBJECT_BYTES
+            && key.is_retainable()
             && origin_headers.get("set-cookie").is_none()
         {
             let mut state = self.state.lock().await;
@@ -974,7 +996,7 @@ impl CloudFrontHandler {
                 }
                 dist.cache_bytes += body.len();
                 dist.cache.insert(
-                    key.clone(),
+                    key,
                     Cached {
                         status,
                         body: body.clone(),
@@ -1783,9 +1805,9 @@ fn parse_invalidation(body: &[u8]) -> Result<(String, Vec<String>), &'static str
         .map(|n| n.text.clone())
         .collect();
     if values.len() != quantity
-        || values
-            .iter()
-            .any(|p| !p.starts_with('/') || p.len() > 1024 || (p.contains('*') && p != "/*"))
+        || values.iter().any(|p| {
+            !p.starts_with('/') || p.len() > 1024 || p.strip_suffix('*').unwrap_or(p).contains('*')
+        })
     {
         return Err("InvalidArgument");
     }
@@ -1879,6 +1901,8 @@ mod tests {
         }
     }
 
+    const API_ORIGIN_CONFIG: &str = r#"<DistributionConfig><CallerReference>api-origin</CallerReference><Comment/><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>api</Id><DomainName>probe.execute-api.us-west-2.amazonaws.com</DomainName><OriginPath>/test</OriginPath><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>https-only</OriginProtocolPolicy><OriginSslProtocols><Quantity>1</Quantity><Items><SslProtocol>TLSv1.2</SslProtocol></Items></OriginSslProtocols></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>api</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy></DefaultCacheBehavior></DistributionConfig>"#;
+
     struct RegionalApiOrigin {
         calls: AtomicUsize,
     }
@@ -1897,6 +1921,29 @@ mod tests {
             );
             assert_eq!(request.region, "us-west-2");
             assert!(!request.headers.contains_key("authorization"));
+            if request.uri.path() == "/test/clip.m3u8" {
+                let header = |name| {
+                    request
+                        .headers
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                };
+                assert!(!request.headers.contains_key("cookie"));
+                let query = request.uri.query().unwrap_or_default();
+                let mut response = Response::new(Body::from(format!(
+                    "{query}|{}|{}",
+                    header("origin"),
+                    header("accept-encoding"),
+                )));
+                if query == "start=0" {
+                    response.headers_mut().insert(
+                        "cache-control",
+                        HeaderValue::from_static("private, no-store"),
+                    );
+                }
+                return response;
+            }
             assert_eq!(request.uri.path(), "/test/");
             Response::new(Body::from("origin response"))
         }
@@ -1916,7 +1963,7 @@ mod tests {
         InternalDispatcher::ensure_standalone(&registry);
         let cloudfront = CloudFrontHandler::new(&registry);
         // https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_CustomOriginConfig.html
-        let config = r#"<DistributionConfig><CallerReference>api-origin</CallerReference><Comment/><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>api</Id><DomainName>probe.execute-api.us-west-2.amazonaws.com</DomainName><OriginPath>/test</OriginPath><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>https-only</OriginProtocolPolicy><OriginSslProtocols><Quantity>1</Quantity><Items><SslProtocol>TLSv1.2</SslProtocol></Items></OriginSslProtocols></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>api</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy></DefaultCacheBehavior></DistributionConfig>"#;
+        let config = API_ORIGIN_CONFIG;
         let parsed = parse_config(config.as_bytes()).unwrap();
         assert!(matches!(
             restore_config(parsed.xml.as_bytes()).unwrap().origin,
@@ -1968,6 +2015,159 @@ mod tests {
         let management = request(Method::GET, "/@connections/id", "", Some(&viewer_host));
         assert_eq!(cloudfront.process(&management).await.status(), 400);
         assert_eq!(api.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn media_package_varies_cache_and_origin_on_the_same_fields() {
+        let registry = ServiceRegistry::with_known_services();
+        let api = Arc::new(RegionalApiOrigin {
+            calls: AtomicUsize::new(0),
+        });
+        registry.register_native(
+            ServiceName::new("execute-api"),
+            ServiceMetadata::new(AwsProtocol::RestJson, None),
+            api.clone(),
+        );
+        InternalDispatcher::ensure_standalone(&registry);
+        let cloudfront = CloudFrontHandler::new(&registry);
+        let policy_id = cache_policy::MEDIA_PACKAGE_ID;
+        let policy = cloudfront
+            .process(&request(
+                Method::GET,
+                &format!("{API}/cache-policy/{policy_id}/config"),
+                Bytes::new(),
+                None,
+            ))
+            .await;
+        assert_eq!(policy.status(), 200);
+        let xml = to_bytes(policy.into_body(), MAX_BODY).await.unwrap();
+        let policy = parse_xml(&xml).unwrap();
+        let fields = policy
+            .child("ParametersInCacheKeyAndForwardedToOrigin")
+            .unwrap();
+        assert_eq!(fields.value("EnableAcceptEncodingGzip").unwrap(), "true");
+        assert_eq!(fields.value("EnableAcceptEncodingBrotli").unwrap(), "false");
+        let queries = fields.child("QueryStringsConfig").unwrap();
+        assert_eq!(queries.value("QueryStringBehavior").unwrap(), "whitelist");
+        let query_list = queries.child("QueryStrings").unwrap();
+        assert_eq!(query_list.quantity().unwrap(), 4);
+        let items = query_list.child("Items").unwrap();
+        let names: Vec<_> = items
+            .children("Name")
+            .iter()
+            .map(|name| name.text.as_str())
+            .collect();
+        assert_eq!(names, ["aws.manifestfilter", "start", "end", "m"]);
+
+        let config = API_ORIGIN_CONFIG.replace(
+            "</DefaultCacheBehavior>",
+            &format!("<CachePolicyId>{policy_id}</CachePolicyId></DefaultCacheBehavior>"),
+        );
+        let created = cloudfront
+            .process(&request(
+                Method::POST,
+                &format!("{API}/distribution"),
+                config,
+                None,
+            ))
+            .await;
+        assert_eq!(created.status(), 201);
+        let location = created.headers()["location"].to_str().unwrap();
+        let host = domain(location.rsplit('/').next().unwrap());
+
+        let viewer = |query: &str, origin: &'static str, encoding: &'static str| {
+            let mut viewer = request(Method::GET, &format!("/clip.m3u8?{query}"), "", Some(&host));
+            viewer
+                .headers
+                .insert("origin", HeaderValue::from_static(origin));
+            viewer
+                .headers
+                .insert("accept-encoding", HeaderValue::from_static(encoding));
+            viewer
+                .headers
+                .insert("cookie", HeaderValue::from_static("session=fixture"));
+            viewer
+                .headers
+                .insert("authorization", HeaderValue::from_static("Bearer fixture"));
+            viewer
+        };
+        let get = |viewer| {
+            let cloudfront = &cloudfront;
+            async move {
+                let response = cloudfront.process(&viewer).await;
+                assert_eq!(response.status(), 200);
+                let cache = response.headers()["x-cache"].clone();
+                let body = to_bytes(response.into_body(), MAX_BODY).await.unwrap();
+                (cache, body)
+            }
+        };
+
+        // https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html
+        let a = "https://one.example";
+        let b = "https://two.example";
+        let (cache, body) = get(viewer("ignored=one&start=12&m=1", a, "br,gzip")).await;
+        assert_eq!(cache, "Miss from cloudfront");
+        assert_eq!(body, "start=12&m=1|https://one.example|gzip");
+        let (cache, body) = get(viewer("start=12&m=1&ignored=two", a, "gzip,deflate")).await;
+        assert_eq!(cache, "Hit from cloudfront");
+        assert_eq!(body, "start=12&m=1|https://one.example|gzip");
+        for (query, origin, encoding, expected) in [
+            (
+                "start=13&m=1",
+                a,
+                "gzip",
+                "start=13&m=1|https://one.example|gzip",
+            ),
+            (
+                "start=12&m=1",
+                b,
+                "gzip",
+                "start=12&m=1|https://two.example|gzip",
+            ),
+            (
+                "start=12&m=1",
+                a,
+                "br,gzip;q=0",
+                "start=12&m=1|https://one.example|identity",
+            ),
+        ] {
+            let (cache, body) = get(viewer(query, origin, encoding)).await;
+            assert_eq!(cache, "Miss from cloudfront");
+            assert_eq!(body, expected);
+        }
+        assert_eq!(api.calls.load(Ordering::SeqCst), 4);
+        for _ in 0..2 {
+            assert_eq!(
+                get(viewer("start=0", a, "gzip")).await.0,
+                "Miss from cloudfront"
+            );
+        }
+
+        for (index, pattern) in ["/clip.m3u8?start=12&amp;m=1", "/clip.m3u8*"]
+            .iter()
+            .enumerate()
+        {
+            let invalidation = format!("<InvalidationBatch><CallerReference>media-{index}</CallerReference><Paths><Quantity>1</Quantity><Items><Path>{pattern}</Path></Items></Paths></InvalidationBatch>");
+            let invalidated = cloudfront
+                .process(&request(
+                    Method::POST,
+                    &format!("{location}/invalidation"),
+                    invalidation,
+                    None,
+                ))
+                .await;
+            assert_eq!(invalidated.status(), 201);
+            assert_eq!(
+                get(viewer("start=12&m=1", a, "gzip")).await.0,
+                "Miss from cloudfront"
+            );
+            let cache = if index == 0 {
+                "Hit from cloudfront"
+            } else {
+                "Miss from cloudfront"
+            };
+            assert_eq!(get(viewer("start=13&m=1", a, "gzip")).await.0, cache);
+        }
     }
 
     #[tokio::test]
