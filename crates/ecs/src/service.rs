@@ -1678,6 +1678,10 @@ impl EcsHandler {
             uses_capacity_provider,
             replacement_pending: false,
         };
+        let accepted_task = initialization_failure
+            .as_ref()
+            .filter(|_| record.service_name.is_none())
+            .map(|_| task_value(&arn, scope, &record));
         if let Some(reason) = initialization_failure.as_ref() {
             record.status = "STOPPED".into();
             record.stop_code = Some(TaskStopCode::TaskFailedToStart);
@@ -1732,7 +1736,10 @@ impl EcsHandler {
             }
         }
         if let Some(reason) = initialization_failure {
-            return Ok(task_initialization_failure(&arn, &reason));
+            return Ok(match accepted_task {
+                Some(task) => json!({"tasks":[task],"failures":[]}),
+                None => task_initialization_failure(&arn, &reason),
+            });
         }
         if let Err(error) =
             self.authorize_image_execution(scope, task.execution_role_arn.as_deref(), &task.image)

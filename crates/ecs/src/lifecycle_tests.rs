@@ -1591,20 +1591,17 @@ async fn container_secrets_use_the_execution_role_and_stay_out_of_task_readback(
             .run_task(with_token(), &scope(), None)
             .await
             .unwrap();
-        let failure = &response["failures"][0];
-        assert_eq!(response["tasks"], json!([]));
-        assert_eq!(failure["reason"], "RESOURCE:INIT_ERROR");
-        let message = failure["detail"].as_str().unwrap();
-        // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/stopped-tasks-error-messages-updates.html
-        assert!(message.starts_with("ResourceInitializationError:"));
-        assert!(message.contains("ssm:GetParameters"));
-        assert!(message.contains(PARAMETER_ARN));
-        assert!(message.contains(expected));
-        assert!(!message.contains(VALUE));
+        assert_eq!(response["failures"], json!([]));
+        let [accepted] = response["tasks"].as_array().unwrap().as_slice() else {
+            panic!("expected exactly one accepted task");
+        };
+        assert_eq!(accepted["lastStatus"], "PENDING");
+        assert_eq!(accepted["desiredStatus"], "RUNNING");
+        assert!(accepted.get("stoppedReason").is_none());
         let described = handler
             .describe_tasks(
                 serde_json::from_value(json!({
-                    "cluster":"web", "tasks":[failure["arn"]],
+                    "cluster":"web", "tasks":[accepted["taskArn"]],
                 }))
                 .unwrap(),
                 &scope(),
@@ -1612,9 +1609,16 @@ async fn container_secrets_use_the_execution_role_and_stay_out_of_task_readback(
             .await
             .unwrap();
         let task = &described["tasks"][0];
+        assert_eq!(task["taskArn"], accepted["taskArn"]);
         assert_eq!(task["lastStatus"], "STOPPED");
         assert_eq!(task["stopCode"], "TaskFailedToStart");
-        assert_eq!(task["stoppedReason"], message);
+        let message = task["stoppedReason"].as_str().unwrap();
+        // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/stopped-tasks-error-messages-updates.html
+        assert!(message.starts_with("ResourceInitializationError:"));
+        assert!(message.contains("ssm:GetParameters"));
+        assert!(message.contains(PARAMETER_ARN));
+        assert!(message.contains(expected));
+        assert!(!message.contains(VALUE));
         let replayed = handler
             .run_task(with_token(), &scope(), None)
             .await

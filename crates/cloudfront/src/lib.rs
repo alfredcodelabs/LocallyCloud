@@ -543,7 +543,12 @@ impl CloudFrontHandler {
             .iter()
             .map(|distribution| distribution_summary_xml(distribution))
             .collect::<String>();
-        let xml = format!("<DistributionList xmlns=\"{NS}\"><Marker>{marker}</Marker><MaxItems>{max_items}</MaxItems><IsTruncated>{truncated}</IsTruncated><Quantity>{}</Quantity><Items>{items}</Items>{next_marker}</DistributionList>", page.len());
+        let items = if items.is_empty() {
+            items
+        } else {
+            format!("<Items>{items}</Items>")
+        };
+        let xml = format!("<DistributionList xmlns=\"{NS}\"><Marker>{marker}</Marker><MaxItems>{max_items}</MaxItems><IsTruncated>{truncated}</IsTruncated><Quantity>{}</Quantity>{items}{next_marker}</DistributionList>", page.len());
         xml_response(200, &xml, None, None, None)
     }
 
@@ -2190,6 +2195,24 @@ mod tests {
             seen.push(id.to_owned());
         }
         assert!(seen[0] < seen[1]);
+
+        // DistributionList.Items is optional when no distributions match the page.
+        // https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_DistributionList.html
+        let after_last = request(
+            Method::GET,
+            &format!("{path}?MaxItems=1&Marker={}", seen[1]),
+            Bytes::new(),
+            None,
+        );
+        let response = cloudfront.process(&after_last).await;
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), MAX_BODY).await.unwrap();
+        let empty_page = parse_xml_with_text(&body, false).unwrap();
+        assert_eq!(empty_page.quantity().unwrap(), 0);
+        assert_eq!(empty_page.value("IsTruncated").unwrap(), "false");
+        assert!(empty_page.child("Items").is_none());
+        assert!(empty_page.child("NextMarker").is_none());
+
         let zero = request(
             Method::GET,
             &format!("{path}?MaxItems=0"),
