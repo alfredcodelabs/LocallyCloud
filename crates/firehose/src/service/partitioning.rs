@@ -548,12 +548,42 @@ impl Inner {
     }
 }
 
+pub(super) fn validate_error_prefix(template: &str) -> Result<(), FirehoseError> {
+    let parts = parse_prefix(template, true)?;
+    if render_prefix(&parts, &[], time::OffsetDateTime::UNIX_EPOCH).is_none() {
+        return Err(FirehoseError::InvalidArgument(format!(
+            "The evaluated S3 error prefix must contain at most {MAX_EXTENDED_S3_PREFIX_BYTES} bytes and identify a safe object path"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn render_backup_prefix(
+    template: &str,
+    batch: &Batch,
+    records: &[usize],
+) -> Result<String, FailureCode> {
+    if !template.contains("!{") {
+        return Ok(template.to_owned());
+    }
+    let started_ms = batch.started_ms.ok_or(FailureCode::InternalError)?;
+    let arrival = oldest_arrival(batch, records, started_ms)?;
+    render_error_prefix(template, arrival)
+}
+
 fn error_prefix(batch: &Batch, arrival: time::OffsetDateTime) -> Result<String, FailureCode> {
     let template = batch
         .destination
         .s3_error_output_prefix
         .as_deref()
         .ok_or(FailureCode::InternalError)?;
+    render_error_prefix(template, arrival)
+}
+
+fn render_error_prefix(
+    template: &str,
+    arrival: time::OffsetDateTime,
+) -> Result<String, FailureCode> {
     let parts = parse_prefix(template, true).map_err(|_| FailureCode::InternalError)?;
     render_prefix(&parts, &[], arrival).ok_or(FailureCode::InternalError)
 }
@@ -639,6 +669,15 @@ mod tests {
             legacy_kinesis_s3: false,
             started_ms: Some(before_midnight),
         };
+        let backup_template = "errors/!{firehose:error-output-type}/!{timestamp:yyyy-MM-dd}/";
+        assert_eq!(
+            render_backup_prefix(backup_template, &batch, &[0, 1]).unwrap(),
+            "errors/processing-failed/2026-12-22/"
+        );
+        assert_eq!(
+            render_backup_prefix(backup_template, &batch, &[0]).unwrap(),
+            "errors/processing-failed/2026-12-23/"
+        );
         let metadata = [Some("a"), Some("a"), Some("b"), None, None]
             .into_iter()
             .map(|brand| brand.map(|brand| vec![json!(brand)]))

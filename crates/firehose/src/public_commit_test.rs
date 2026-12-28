@@ -1070,25 +1070,31 @@ async fn http_backup_validation_and_log_failure_do_not_fake_delivery() {
     let mut config = WireServer::stream_config("missing-logs", 0, 0);
     config["IcebergDestinationConfiguration"]["S3BackupMode"] = json!("FailedDataOnly");
     config["IcebergDestinationConfiguration"]["S3Configuration"]["ErrorOutputPrefix"] =
-        json!("errors/");
+        json!("errors/!{firehose:error-output-type}/");
     config["IcebergDestinationConfiguration"]["CloudWatchLoggingOptions"] =
         json!({"Enabled":true,"LogGroupName":"/missing","LogStreamName":"missing"});
     wire.call("Firehose_20150804.CreateDeliveryStream", config)
         .await;
     let original = fixture.registry.lookup(&ServiceName::new("s3")).unwrap();
-    let fault = Arc::new(FailOnce {
-        inner: original.handler.unwrap(),
-        stage: Stage::Metadata,
-        after_write: false,
+    let fault = Arc::new(BackupAckLoss {
+        inner: Arc::new(FailOnce {
+            inner: original.handler.unwrap(),
+            stage: Stage::Metadata,
+            after_write: false,
+            fired: AtomicBool::new(false),
+        }),
         fired: AtomicBool::new(false),
     });
     fixture
         .registry
-        .register_native(ServiceName::new("s3"), original.metadata, fault);
+        .register_native(ServiceName::new("s3"), original.metadata, fault.clone());
     wire.put("missing-logs", 1, false).await;
     wire.wait_backup("missing-logs").await;
+    assert!(fault.fired.load(Ordering::Acquire));
     assert_eq!(wire.rows().await, [(0, "row-0".into())]);
-    assert_eq!(wire.backup_keys().await.len(), 1);
+    let keys = wire.backup_keys().await;
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].starts_with("errors/processing-failed/"));
     wire.delete_stream("missing-logs").await;
     wire.stop().await;
 }

@@ -55,8 +55,9 @@ Tag `v0.2.3`. Package revision `1`.
 
 - The desktop executable is smaller. `locallycloud down` waits for runtime shutdown
   before confirming. See [installation without sudo](../docs/SETUP.md#user-only-installation-without-sudo).
-- Firehose honors destination S3 prefix permissions in strict IAM. Athena adds
-  workgroup query history, Iceberg `INSERT ... VALUES` and structured commit conflicts.
+- Athena accepts REST-JSON and JSON 1.1 clients. It adds workgroup query history,
+  Iceberg `INSERT ... VALUES` and structured commit conflicts.
+- Firehose honors destination S3 prefix permissions in strict IAM.
 - Step Functions authorizes DynamoDB queries against the selected index. EventBridge
   reports malformed event details per entry.
 - CloudFront adds Amplify Hosting origins, managed cache policies and origin cache controls.

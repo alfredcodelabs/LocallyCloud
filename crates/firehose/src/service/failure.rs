@@ -158,6 +158,8 @@ pub(super) struct ErrorBackup {
     pub logging: Option<LoggingOptions>,
 }
 
+const MAX_TABLE_ERROR_PREFIX_BYTES: usize = 1024;
+
 pub(super) fn backup_configuration(
     mode: Option<&str>,
     table_prefix: Option<&str>,
@@ -173,18 +175,43 @@ pub(super) fn backup_configuration(
     if let Some(options) = &config.cloud_watch_logging_options {
         options.validate()?;
     }
+    let global_prefix = config.error_output_prefix.as_deref();
     match mode {
-        None if table_prefix.is_none() && config.error_output_prefix.is_none() && config.cloud_watch_logging_options.as_ref().is_none_or(|o| !o.enabled) => Ok(None),
+        None if table_prefix.is_none()
+            && global_prefix.is_none()
+            && config.cloud_watch_logging_options.as_ref().is_none_or(|options| !options.enabled) =>
+        {
+            Ok(None)
+        }
         Some("FailedDataOnly") => {
-            if config.error_output_prefix.as_ref().is_some_and(|p| p.len()>512) || table_prefix.is_some_and(|p|p.len()>1024) {
-                return Err(FirehoseError::InvalidArgument("S3 error output prefix exceeds its field limit".into()));
+            if table_prefix.is_some_and(|prefix| prefix.len() > MAX_TABLE_ERROR_PREFIX_BYTES) {
+                return Err(FirehoseError::InvalidArgument(format!(
+                    "S3ErrorOutputPrefix must contain at most {MAX_TABLE_ERROR_PREFIX_BYTES} bytes"
+                )));
             }
-            let prefix=table_prefix.or(config.error_output_prefix.as_deref()).ok_or_else(|| unsupported("FailedDataOnly requires an explicit literal ErrorOutputPrefix or S3ErrorOutputPrefix"))?;
-            if [table_prefix,config.error_output_prefix.as_deref()].into_iter().flatten().any(|prefix|
-                prefix.is_empty() || prefix.starts_with('/') || prefix.contains(['\0','\\','%']) || prefix.contains("!{") || prefix.split('/').any(|p|p=="..")) {
-                return Err(unsupported("S3 error output prefix must be a nonempty safe literal; automatic prefix expressions are not implemented"));
+            let prefix = table_prefix.or(global_prefix).ok_or_else(|| {
+                unsupported("FailedDataOnly requires ErrorOutputPrefix or S3ErrorOutputPrefix")
+            })?;
+            if [table_prefix, global_prefix].into_iter().flatten().any(|prefix| {
+                prefix.is_empty()
+                    || prefix.starts_with('/')
+                    || prefix.contains(['\0', '\\', '%'])
+                    || prefix.split('/').any(|part| part == "..")
+            }) {
+                return Err(unsupported("S3 error output prefix must identify a safe object path"));
             }
-            Ok(Some(ErrorBackup{prefix:prefix.into(),global_prefix:config.error_output_prefix.clone(),table_prefix:table_prefix.map(str::to_owned),logging:config.cloud_watch_logging_options.clone()}))
+            if table_prefix.is_some_and(|prefix| prefix.contains("!{")) {
+                return Err(unsupported("S3ErrorOutputPrefix requires a literal prefix"));
+            }
+            if let Some(template) = global_prefix {
+                partitioning::validate_error_prefix(template)?;
+            }
+            Ok(Some(ErrorBackup {
+                prefix: prefix.into(),
+                global_prefix: config.error_output_prefix.clone(),
+                table_prefix: table_prefix.map(str::to_owned),
+                logging: config.cloud_watch_logging_options.clone(),
+            }))
         },
         _ => Err(unsupported("Iceberg error backup requires explicit S3BackupMode=FailedDataOnly; AllData is not supported")),
     }
@@ -277,10 +304,11 @@ impl Inner {
             return Err(FailureCode::InternalError);
         }
         let groups = self.backup_groups(batch).await?;
-        for (prefix, indices) in groups {
+        for (template, indices) in groups {
             if indices.is_empty() {
                 continue;
             }
+            let prefix = partitioning::render_backup_prefix(&template, batch, &indices)?;
             let mut body = Vec::new();
             for index in indices {
                 let record = batch.records.get(index).ok_or(FailureCode::InternalError)?;
@@ -292,7 +320,8 @@ impl Inner {
                 body.push(b'\n');
             }
             let token = if batch.destination.routing.is_some() {
-                routing::prefix_token(batch.token, &prefix)
+                // Different templates can render to the same prefix.
+                routing::prefix_token(batch.token, &template)
             } else {
                 batch.token
             };

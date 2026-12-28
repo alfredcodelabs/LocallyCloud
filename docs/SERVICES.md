@@ -356,6 +356,10 @@ In-place changes are limited to Iceberg buffering and Extended S3 prefix and
 encryption settings. Use a nonempty Extended S3 prefix of up to 512 bytes.
 Batches already claimed for delivery keep their original S3 key on retry.
 
+For Iceberg error backups, use the stream-level `S3Configuration.ErrorOutputPrefix`
+for expressions. A per-table `S3ErrorOutputPrefix` takes precedence as a literal
+prefix.
+
 ### Firehose Iceberg schemas
 
 The local Iceberg writer accepts 1–1,000 flat columns. Empty or wider schemas fail
