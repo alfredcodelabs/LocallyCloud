@@ -1,4 +1,4 @@
-//! Internal cursor metadata for durable Lambda stream starting positions.
+//! Shared DynamoDB resource and stream contracts for native integrations.
 use async_trait::async_trait;
 
 pub const DYNAMODB_STREAMS_API_VERSION: u16 = 1;
@@ -13,6 +13,26 @@ pub fn replication_role_arn(account: &str) -> String {
 
 /// Maximum size of the UTF-8 attribute name in TimeToLiveSpecification.
 pub const TTL_ATTRIBUTE_NAME_MAX_BYTES: usize = 255;
+
+/// Resolve the resource of a table operation for IAM. A supplied table ARN
+/// already carries the resource's region and account.
+pub fn table_operation_resource(
+    operation: &str,
+    table: &str,
+    index: Option<&str>,
+    region: &str,
+    account: &str,
+) -> String {
+    let table_arn = if table.starts_with("arn:") {
+        table.to_owned()
+    } else {
+        format!("arn:aws:dynamodb:{region}:{account}:table/{table}")
+    };
+    match (operation, index) {
+        ("Query" | "Scan" | "SearchVectors", Some(index)) => format!("{table_arn}/index/{index}"),
+        _ => table_arn,
+    }
+}
 
 #[async_trait]
 pub trait DynamoDbStreamsApi: Send + Sync {

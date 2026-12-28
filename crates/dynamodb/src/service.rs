@@ -10,7 +10,9 @@ use serde_json::Value;
 
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::{AuthorizationError, AuthorizationRequest};
-use locallycloud_core::integration::dynamodb::REPLICATION_SERVICE_PRINCIPAL;
+use locallycloud_core::integration::dynamodb::{
+    table_operation_resource, REPLICATION_SERVICE_PRINCIPAL,
+};
 use locallycloud_core::integration::request_context::verified_request_context;
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
@@ -256,6 +258,41 @@ fn context<'a>(store: &'a TableStore, request: &'a ServiceRequest) -> Ctx<'a> {
     }
 }
 
+fn resource_arn_prefix(request: &ServiceRequest) -> String {
+    format!(
+        "arn:aws:dynamodb:{}:{}:",
+        request.region, request.account_id
+    )
+}
+
+fn resolve_query_table(
+    request: &ServiceRequest,
+    op: &str,
+    body: &mut Value,
+) -> Result<(), DdbError> {
+    if op != "Query" {
+        return Ok(());
+    }
+    let Some(Value::String(table)) = body.get_mut("TableName") else {
+        return Ok(());
+    };
+    if !table.starts_with("arn:") {
+        return Ok(());
+    }
+    let scope = resource_arn_prefix(request);
+    let resource = table.strip_prefix(&scope).ok_or_else(|| {
+        DdbError::UnsupportedOperation(
+            "Cross-account or cross-Region resource access is not supported".into(),
+        )
+    })?;
+    let name = resource
+        .strip_prefix("table/")
+        .ok_or_else(|| DdbError::Validation("TableName must identify a table".into()))?;
+    crate::store::validate_table_name(name)?;
+    *table = name.to_owned();
+    Ok(())
+}
+
 pub(crate) async fn authorize(
     registry: &Weak<ServiceRegistry>,
     keys: &dyn PartitionKeys,
@@ -263,10 +300,7 @@ pub(crate) async fn authorize(
     op: &str,
     body: &Value,
 ) -> Result<(), DdbError> {
-    let scope = format!(
-        "arn:aws:dynamodb:{}:{}:",
-        request.region, request.account_id
-    );
+    let scope = resource_arn_prefix(request);
     for (_, resource) in authorization_targets(op, body)? {
         if resource.starts_with("arn:") && !resource.starts_with(&scope) {
             return Err(DdbError::UnsupportedOperation(
@@ -333,22 +367,13 @@ pub(crate) async fn authorize(
         let resource = if table == "*" {
             table
         } else {
-            let table_arn = if table.starts_with("arn:") {
-                table
-            } else {
-                format!(
-                    "arn:aws:dynamodb:{}:{}:table/{table}",
-                    request.region, request.account_id
-                )
-            };
-            if matches!(op, "Query" | "Scan" | "SearchVectors") {
-                body.get("IndexName")
-                    .and_then(Value::as_str)
-                    .map(|index| format!("{table_arn}/index/{index}"))
-                    .unwrap_or(table_arn)
-            } else {
-                table_arn
-            }
+            table_operation_resource(
+                op,
+                &table,
+                body.get("IndexName").and_then(Value::as_str),
+                &request.region,
+                &request.account_id,
+            )
         };
         let mut context = verified_request_context(request);
         if let Some(values) = leading_keys
@@ -540,6 +565,9 @@ impl NativeHandler for DynamoHandler {
             Ok(body) => body,
             Err(err) => return err.into_response(&request.request_id, Some(op.as_str())),
         };
+        if let Err(error) = resolve_query_table(&request, &op, &mut body) {
+            return error.into_response(&request.request_id, Some(op.as_str()));
+        }
         if let Err(error) =
             authorize(&self.registry, self.store.as_ref(), &request, &op, &body).await
         {
@@ -2329,6 +2357,20 @@ mod tests {
         assert_eq!(item["id"]["S"], "a");
         assert_eq!(item["gsk"]["S"], "x");
         assert!(item.get("extra").is_none());
+
+        // https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html
+        let arn = "arn:aws:dynamodb:us-east-1:000000000000:table/gbl";
+        let query = |table: &str| q.replacen("gbl", table, 1);
+        let (status, by_arn) = call_json(&h, "Query", &query(arn)).await;
+        assert_eq!(status, 200);
+        assert_eq!(by_arn, v);
+        for invalid_table in [
+            "arn:aws:dynamodb:us-west-2:000000000000:table/gbl",
+            "arn:aws:dynamodb:us-east-1:111111111111:table/gbl",
+            "arn:aws:dynamodb:us-east-1:000000000000:table/gbl/index/gsi",
+        ] {
+            assert_eq!(call(&h, "Query", &query(invalid_table)).await.status(), 400);
+        }
 
         // GSI consistent read is rejected.
         let qc = r#"{"TableName":"gbl","IndexName":"gsi","ConsistentRead":true,"KeyConditionExpression":"gsk = :v","ExpressionAttributeValues":{":v":{"S":"x"}}}"#;

@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use locallycloud_core::integration::authorization::ServiceRoleAuthorizationRequest;
+use locallycloud_core::integration::dynamodb::table_operation_resource;
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::ServiceRegistry;
@@ -2955,14 +2956,13 @@ impl Interpreter {
                     .get("TableName")
                     .and_then(Value::as_str)
                     .ok_or_else(|| AslError::runtime("DynamoDB integration requires TableName"))?;
-                let arn = if name.starts_with("arn:") {
-                    name.into()
-                } else {
-                    format!(
-                        "arn:aws:dynamodb:{}:{}:table/{name}",
-                        self.region, self.account
-                    )
-                };
+                let arn = table_operation_resource(
+                    operation,
+                    name,
+                    payload.get("IndexName").and_then(Value::as_str),
+                    &self.region,
+                    &self.account,
+                );
                 (format!("dynamodb:{operation}"), arn)
             }
             "states" => {
@@ -3459,7 +3459,7 @@ mod lambda_error_tests {
 }
 
 #[cfg(test)]
-mod sqs_authorization_tests {
+mod task_authorization_tests {
     use super::*;
     use locallycloud_core::integration::authorization::{
         AuthorizationError, AuthorizationEvaluator, AuthorizationRequest,
@@ -3467,7 +3467,7 @@ mod sqs_authorization_tests {
     use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName};
 
     #[test]
-    fn batch_actions_use_real_iam_permissions_and_local_urls_use_execution_region() {
+    fn sdk_tasks_authorize_the_target_action_and_resource() {
         struct StrictRole;
         impl AuthorizationEvaluator for StrictRole {
             fn strict_sigv4_required(&self) -> bool {
@@ -3502,6 +3502,7 @@ mod sqs_authorization_tests {
                             | "sqs:ChangeMessageVisibility", "arn:aws:sqs:eu-west-1:111111111111:ledger")
                             | ("cloudwatch:PutMetricData", "*")
                             | ("logs:PutLogEvents", "arn:aws:logs:eu-west-1:111111111111:log-group:/taxes:log-stream:batch")
+                            | ("dynamodb:Query", "arn:aws:dynamodb:eu-west-1:111111111111:table/rules/index/status-index")
                     );
                 if allowed {
                     Ok(())
@@ -3576,6 +3577,31 @@ mod sqs_authorization_tests {
                     "States.Permissions"
                 );
             }
+        }
+        // https://docs.aws.amazon.com/service-authorization/latest/reference/list_dynamodb.html
+        for table in [
+            "rules",
+            "arn:aws:dynamodb:eu-west-1:111111111111:table/rules",
+        ] {
+            let result = interpreter.authorize_json_task(
+                "dynamodb",
+                "DynamoDB_20120810.Query",
+                &json!({"TableName": table, "IndexName": "status-index"}),
+            );
+            assert!(result.is_ok(), "{table}: {result:?}");
+        }
+        for payload in [
+            json!({"TableName": "rules", "IndexName": "other-index"}),
+            json!({"TableName": "rules"}),
+            json!({"TableName": "arn:aws:dynamodb:us-east-1:111111111111:table/rules", "IndexName": "status-index"}),
+        ] {
+            assert_eq!(
+                interpreter
+                    .authorize_json_task("dynamodb", "DynamoDB_20120810.Query", &payload)
+                    .unwrap_err()
+                    .error,
+                "States.Permissions",
+            );
         }
         assert!(interpreter
             .authorize_json_task(
