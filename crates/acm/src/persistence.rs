@@ -20,6 +20,8 @@ struct StoredCertificate {
     tags: BTreeMap<String, String>,
     imported_at: i64,
     certificate_der: Vec<u8>,
+    #[serde(default)]
+    intermediates_der: Vec<Vec<u8>>,
     private_key_der: Vec<u8>,
     #[serde(default)]
     request: Option<crate::request::PendingRequest>,
@@ -67,7 +69,9 @@ impl AcmPersistence {
                 || (stored.request.is_none()
                     && (stored.private_key_der.is_empty() || stored.certificate_der.is_empty()))
                 || (stored.request.is_some()
-                    && (!stored.private_key_der.is_empty() || !stored.certificate_der.is_empty()))
+                    && (!stored.private_key_der.is_empty()
+                        || !stored.certificate_der.is_empty()
+                        || !stored.intermediates_der.is_empty()))
             {
                 return Err(internal());
             }
@@ -80,6 +84,7 @@ impl AcmPersistence {
                 tls: if stored.request.is_none() {
                     Some(Arc::new(AcmTlsIdentity {
                         certificate_der: std::mem::take(&mut stored.certificate_der),
+                        intermediates_der: std::mem::take(&mut stored.intermediates_der),
                         private_key_der: Zeroizing::new(std::mem::take(
                             &mut stored.private_key_der,
                         )),
@@ -109,6 +114,9 @@ impl AcmPersistence {
             imported_at: certificate.imported_at,
             certificate_der: tls
                 .map(|tls| tls.certificate_der.clone())
+                .unwrap_or_default(),
+            intermediates_der: tls
+                .map(|tls| tls.intermediates_der.clone())
                 .unwrap_or_default(),
             private_key_der: tls
                 .map(|tls| tls.private_key_der.to_vec())

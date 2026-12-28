@@ -2762,12 +2762,15 @@ dependencies = [
  "pem 3.0.6",
  "ring",
  "rusqlite",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "time",
  "tokio",
  "tracing",
  "uuid",
+ "webpki-roots",
  "zeroize",
 ]
 

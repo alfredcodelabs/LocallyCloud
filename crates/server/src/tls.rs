@@ -101,6 +101,7 @@ impl ControlPlaneResolver {
         }
         let identity = TlsIdentity {
             certificate_der: certs.remove(0).into_contents(),
+            intermediates_der: Vec::new(),
             private_key_der: Zeroizing::new(keys.remove(0).into_contents()),
         };
         // Validate the key/certificate pair at startup, before reporting readiness.
@@ -163,6 +164,7 @@ impl TlsIdentityResolver for ControlPlaneResolver {
     async fn resolve_without_sni(&self) -> Option<TlsIdentity> {
         Some(TlsIdentity {
             certificate_der: self.identity.certificate_der.clone(),
+            intermediates_der: self.identity.intermediates_der.clone(),
             private_key_der: self.identity.private_key_der.clone(),
         })
     }

@@ -33,8 +33,10 @@ use zeroize::Zeroizing;
 // unrecognized_name alert, before any ServerHello or traffic keys exist.
 const UNRECOGNIZED_NAME_ALERT: &[u8] = &[21, 3, 3, 0, 2, 2, 112];
 
+#[derive(Clone)]
 pub struct TlsIdentity {
     pub certificate_der: Vec<u8>,
+    pub intermediates_der: Vec<Vec<u8>>,
     pub private_key_der: Zeroizing<Vec<u8>>,
 }
 
@@ -55,7 +57,10 @@ pub fn tls_config(identity: &TlsIdentity) -> io::Result<ServerConfig> {
         .map_err(io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(identity.certificate_der.clone())],
+            std::iter::once(identity.certificate_der.clone())
+                .chain(identity.intermediates_der.iter().cloned())
+                .map(CertificateDer::from)
+                .collect(),
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.private_key_der.to_vec())),
         )
         .map_err(io::Error::other)?;
@@ -379,6 +384,7 @@ mod tests {
             async fn resolve(&self, name: &str) -> Option<TlsIdentity> {
                 (name == "localhost").then(|| TlsIdentity {
                     certificate_der: self.0.certificate_der.clone(),
+                    intermediates_der: self.0.intermediates_der.clone(),
                     private_key_der: self.0.private_key_der.clone(),
                 })
             }
@@ -387,6 +393,7 @@ mod tests {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let resolver = Arc::new(LocalIdentity(TlsIdentity {
             certificate_der: certificate.cert.der().to_vec(),
+            intermediates_der: Vec::new(),
             private_key_der: Zeroizing::new(certificate.signing_key.serialize_der()),
         }));
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();

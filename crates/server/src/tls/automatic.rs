@@ -160,6 +160,7 @@ fn identity_with_names(
     let leaf_private: PrivateKeyDer<'static> = leaf_key.into();
     let identity = TlsIdentity {
         certificate_der: leaf.der().to_vec(),
+        intermediates_der: Vec::new(),
         private_key_der: Zeroizing::new(leaf_private.secret_der().to_vec()),
     };
     tls_config(&identity)?;
@@ -248,10 +249,7 @@ impl RegionIdentities {
             })
             .await
             .ok()?;
-        Some(TlsIdentity {
-            certificate_der: identity.certificate_der.clone(),
-            private_key_der: Zeroizing::new(identity.private_key_der.to_vec()),
-        })
+        Some(identity.as_ref().clone())
     }
 }
 

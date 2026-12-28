@@ -24,3 +24,6 @@ uuid.workspace = true
 zeroize.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+rustls-pki-types.workspace = true
+webpki.workspace = true
+webpki-roots.workspace = true

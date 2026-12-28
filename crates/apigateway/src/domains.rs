@@ -356,6 +356,7 @@ pub(crate) fn fixture_bindings() -> DomainBindings {
             match self.preflight(account, region, arn, name) {
                 AssociationDecision::Eligible => Ok(locallycloud_acm::AcmTlsIdentity {
                     certificate_der: vec![0],
+                    intermediates_der: Vec::new(),
                     private_key_der: vec![0].into(),
                 }),
                 error => Err(error),

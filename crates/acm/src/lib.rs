@@ -62,10 +62,7 @@ pub enum AssociationDecision {
 
 /// Validated local TLS material for an internal consumer. Never log or serialize it.
 /// The private PKCS8 DER is zeroized on drop and only stored in authenticated ciphertext.
-pub struct AcmTlsIdentity {
-    pub certificate_der: Vec<u8>,
-    pub private_key_der: Zeroizing<Vec<u8>>,
-}
+pub use locallycloud_core::tls::TlsIdentity as AcmTlsIdentity;
 
 /// A typed certificate association preflight. It never exports private material.
 pub trait AcmAssociationApi: Send + Sync {
@@ -169,10 +166,6 @@ impl AcmHandler {
         if cert.is_empty() || cert.len() > 32768 || key.is_empty() || key.len() > 5120 {
             return Err(invalid_parameter());
         }
-        // Full path verification is required before accepting any supplied chain.
-        if chain.is_some() {
-            return Err(invalid_parameter());
-        }
         if replacement.is_some() && body.contains_key("Tags") {
             return Err(invalid_parameter());
         }
@@ -182,10 +175,17 @@ impl AcmHandler {
             BTreeMap::new()
         };
         let now = now();
-        let material = material::validate(&cert, &key, now).map_err(|_| invalid_parameter())?;
+        let material = material::validate(
+            &cert,
+            &key,
+            chain.as_ref().map(|value| value.as_slice()),
+            now,
+        )
+        .map_err(|_| invalid_parameter())?;
         let metadata = material.metadata;
         let tls = Arc::new(AcmTlsIdentity {
             certificate_der: material.certificate_der,
+            intermediates_der: material.intermediates_der,
             private_key_der: material.private_key_der,
         });
         let scope = scope(req);
@@ -504,10 +504,7 @@ impl AcmAssociationApi for AcmHandler {
             .tls
             .as_ref()
             .ok_or(AssociationDecision::UnsupportedMaterial)?;
-        Ok(AcmTlsIdentity {
-            certificate_der: material.certificate_der.clone(),
-            private_key_der: Zeroizing::new(material.private_key_der.to_vec()),
-        })
+        Ok(material.as_ref().clone())
     }
 
     fn acquire(
@@ -622,10 +619,7 @@ impl locallycloud_core::integration::alb::AlbCertificates for AcmHandler {
             return Err(AlbCertificateError::Unusable);
         }
         let material = cert.tls.as_ref().ok_or(AlbCertificateError::Unusable)?;
-        Ok(locallycloud_core::tls::TlsIdentity {
-            certificate_der: material.certificate_der.clone(),
-            private_key_der: Zeroizing::new(material.private_key_der.to_vec()),
-        })
+        Ok(material.as_ref().clone())
     }
 
     fn release(&self, account: &str, region: &str, certificate: &str, listener: &str) {

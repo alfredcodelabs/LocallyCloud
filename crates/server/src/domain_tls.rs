@@ -18,9 +18,6 @@ impl locallycloud_core::tls::TlsIdentityResolver for DomainTls {
             .certificates
             .tls_identity(&self.account, &region, &arn, server_name)
             .ok()?;
-        Some(locallycloud_core::tls::TlsIdentity {
-            certificate_der: identity.certificate_der,
-            private_key_der: identity.private_key_der,
-        })
+        Some(identity)
     }
 }

@@ -67,6 +67,7 @@ impl RegionalGuestTls {
     fn copy_identity(&self) -> TlsIdentity {
         TlsIdentity {
             certificate_der: self.identity.certificate_der.clone(),
+            intermediates_der: self.identity.intermediates_der.clone(),
             private_key_der: self.identity.private_key_der.clone(),
         }
     }
@@ -94,6 +95,7 @@ fn leaf_identity(names: Vec<String>, ca: &CaMaterial) -> io::Result<TlsIdentity>
     let private_key: PrivateKeyDer<'static> = leaf_key.into();
     let identity = TlsIdentity {
         certificate_der: leaf.der().to_vec(),
+        intermediates_der: Vec::new(),
         private_key_der: Zeroizing::new(private_key.secret_der().to_vec()),
     };
     super::tls_config(&identity)?;
@@ -346,6 +348,7 @@ impl TlsIdentityResolver for GuestCallbackTls {
             || matches!(server_name, "localhost" | "127.0.0.1"))
         .then(|| TlsIdentity {
             certificate_der: self.identity.certificate_der.clone(),
+            intermediates_der: self.identity.intermediates_der.clone(),
             private_key_der: self.identity.private_key_der.clone(),
         })
     }

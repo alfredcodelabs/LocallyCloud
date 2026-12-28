@@ -124,6 +124,9 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 zeroize = "=1.9.0"
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
 rustls-native-certs = "=0.8.4"
+rustls-pki-types = "=1.14.1"
+webpki = { package = "rustls-webpki", version = "=0.103.17", features = ["ring"] }
+webpki-roots = "=1.0.12"
 # Zip package handling for Lambda code (deflate only; no bzip2/zstd to keep the footprint small)
 zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
 
