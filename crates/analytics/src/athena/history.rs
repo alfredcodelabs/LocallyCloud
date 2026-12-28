@@ -1,10 +1,22 @@
 //! Per-query encrypted history. Startup and mutations run on blocking workers.
 use super::*;
 use crate::persistence::{PersistError, Persistence};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 const SNAPSHOT_VERSION: u32 = 1;
 const ACCOUNT_ID_LENGTH: usize = 12;
 const INTERRUPTED_REASON: &str = "The emulator restarted before the query completed";
+// https://docs.aws.amazon.com/athena/latest/APIReference/API_ListQueryExecutions.html
+const MAX_QUERY_EXECUTIONS_PER_PAGE: usize = 50;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(super) struct ListQueryExecutionsRequest {
+    work_group: Option<String>,
+    max_results: Option<usize>,
+    next_token: Option<String>,
+}
 
 #[derive(Default)]
 pub(crate) struct QueryHistory {
@@ -14,6 +26,87 @@ pub(crate) struct QueryHistory {
 }
 
 impl QueryHistory {
+    pub(super) fn list(
+        &self,
+        state: &crate::state::AnalyticsState,
+        scope: &Scope,
+        input: ListQueryExecutionsRequest,
+    ) -> Result<Value, AthenaError> {
+        let max = input.max_results.unwrap_or(MAX_QUERY_EXECUTIONS_PER_PAGE);
+        if !(1..=MAX_QUERY_EXECUTIONS_PER_PAGE).contains(&max) {
+            return Err(AthenaError::InvalidRequest(format!(
+                "MaxResults must be between 1 and {MAX_QUERY_EXECUTIONS_PER_PAGE}"
+            )));
+        }
+        let group = input.work_group.as_deref().unwrap_or(workgroups::PRIMARY);
+        let _gate = self.lifecycle.lock().map_err(|_| AthenaError::Internal)?;
+        workgroups::resolve(state, scope, group)?;
+        let after = input
+            .next_token
+            .map(|token| self.cursor(scope, group, token))
+            .transpose()?;
+
+        // Retain only the requested page and one lookahead, even with a large history.
+        let mut page = BinaryHeap::with_capacity(max + 1);
+        for entry in self
+            .queries
+            .iter()
+            .filter(|entry| entry.key().scope == *scope)
+        {
+            let query = entry.value().lock().map_err(|_| AthenaError::Internal)?;
+            if workgroup(&query) != group {
+                continue;
+            }
+            let key = (query.submission_time.to_bits(), query.id.as_str());
+            if after
+                .as_ref()
+                .is_some_and(|(time, id)| key >= (*time, id.as_str()))
+            {
+                continue;
+            }
+            page.push(Reverse((key.0, query.id.clone())));
+            if page.len() > max + 1 {
+                page.pop();
+            }
+        }
+        let mut ids: Vec<_> = page
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse((_, id))| id)
+            .collect();
+        let more = ids.len() > max;
+        ids.truncate(max);
+        let mut response = json!({"QueryExecutionIds": ids});
+        if more {
+            response["NextToken"] = json!(ids.last());
+        }
+        Ok(response)
+    }
+
+    fn cursor(
+        &self,
+        scope: &Scope,
+        group: &str,
+        token: String,
+    ) -> Result<(u64, String), AthenaError> {
+        let invalid = || AthenaError::InvalidRequest("Invalid NextToken".into());
+        if Uuid::parse_str(&token).is_err() {
+            return Err(invalid());
+        }
+        let entry = self
+            .queries
+            .get(&QueryKey {
+                scope: scope.clone(),
+                id: token,
+            })
+            .ok_or_else(invalid)?;
+        let query = entry.value().lock().map_err(|_| AthenaError::Internal)?;
+        if workgroup(&query) != group {
+            return Err(invalid());
+        }
+        Ok((query.submission_time.to_bits(), query.id.clone()))
+    }
+
     pub(crate) fn restore(
         &self,
         persistence: &Arc<Persistence>,

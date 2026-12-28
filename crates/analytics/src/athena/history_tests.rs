@@ -165,6 +165,82 @@ async fn seed_active(handler: AthenaHandler, scope: Scope, state: QueryState) ->
 }
 
 #[tokio::test]
+async fn list_query_executions_pages_by_workgroup_and_scope_after_restart() {
+    let (root, db) = fixture().await;
+    let (_registry, handler) = restore(db.clone()).await;
+    let other = "999900001111";
+    for (account, region) in [(OWNER, REGION), (OWNER, "us-west-2"), (other, REGION)] {
+        group(&handler, account, region).await;
+    }
+    let oldest = seed_active(
+        handler.clone(),
+        Scope::new(OWNER, REGION),
+        QueryState::Queued,
+    )
+    .await;
+    let newest = seed_active(
+        handler.clone(),
+        Scope::new(OWNER, REGION),
+        QueryState::Running,
+    )
+    .await;
+    for (account, region) in [(OWNER, "us-west-2"), (other, REGION)] {
+        seed_active(
+            handler.clone(),
+            Scope::new(account, region),
+            QueryState::Queued,
+        )
+        .await;
+    }
+    async fn list(
+        handler: &AthenaHandler,
+        account: &str,
+        region: &str,
+        input: Value,
+    ) -> Result<Value, AthenaError> {
+        call(handler, account, region, "ListQueryExecutions", input).await
+    }
+    let first = list(
+        &handler,
+        OWNER,
+        REGION,
+        json!({"WorkGroup":GROUP,"MaxResults":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["QueryExecutionIds"], json!([newest]));
+    let token = first["NextToken"].clone();
+    assert!(token.is_string());
+    drop(handler);
+    let (_registry, handler) = restore(db).await;
+    let next = json!({"WorkGroup":GROUP,"MaxResults":1,"NextToken":token});
+    assert_eq!(
+        list(&handler, OWNER, REGION, next.clone()).await.unwrap(),
+        json!({"QueryExecutionIds":[oldest]})
+    );
+    for (account, region, input) in [
+        (other, REGION, next.clone()),
+        (OWNER, "us-west-2", next),
+        (OWNER, REGION, json!({"NextToken":token})),
+        (OWNER, REGION, json!({"MaxResults":0})),
+        (OWNER, REGION, json!({"MaxResults":51})),
+        (OWNER, REGION, json!({"WorkGroup":"missing"})),
+        (OWNER, REGION, json!({"NextToken":"invalid"})),
+    ] {
+        assert!(matches!(
+            list(&handler, account, region, input).await,
+            Err(AthenaError::InvalidRequest(_))
+        ));
+    }
+    assert_eq!(
+        list(&handler, OWNER, REGION, json!({})).await.unwrap(),
+        json!({"QueryExecutionIds":[]})
+    );
+    drop(handler);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
 async fn iceberg_commit_conflict_remains_structured_after_restart() {
     let (root, db) = fixture().await;
     let (registry, handler) = restore(db.clone()).await;

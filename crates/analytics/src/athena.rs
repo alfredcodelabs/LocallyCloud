@@ -361,6 +361,13 @@ impl AthenaHandler {
             .map_err(|_| AthenaError::Internal)?;
         }
         match operation {
+            "ListQueryExecutions" => {
+                let state = Arc::clone(&self.state);
+                let input = decode(&request.body)?;
+                tokio::task::spawn_blocking(move || state.query_history.list(&state, &scope, input))
+                    .await
+                    .map_err(|_| AthenaError::Internal)?
+            }
             "StartQueryExecution" => {
                 self.start_query_execution(decode(&request.body)?, request, caller)
                     .await
