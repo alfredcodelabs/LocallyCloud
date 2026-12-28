@@ -17,8 +17,8 @@ pub(super) enum Protocol {
 }
 
 impl Protocol {
-    pub(super) fn for_request(request: &ServiceRequest) -> Self {
-        if request.uri.path() == "/" {
+    pub(super) fn for_path(path: &str) -> Self {
+        if path == "/" {
             Self::JsonRpc
         } else {
             Self::Rest

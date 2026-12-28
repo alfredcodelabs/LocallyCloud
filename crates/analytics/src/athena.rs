@@ -18,9 +18,7 @@ use locallycloud_core::integration::identity::{
     trusted_role, CallerIdentity, IdentityPropagator, PRINCIPAL_HEADER,
 };
 use locallycloud_core::integration::RequestIdentity;
-#[cfg(test)]
-use locallycloud_core::registry::AwsProtocol;
-use locallycloud_core::registry::{ServiceName, ServiceRegistry};
+use locallycloud_core::registry::{AwsProtocol, ServiceName, ServiceRegistry};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::Field as ParquetField;
 use quick_xml::events::Event;
@@ -307,7 +305,7 @@ impl AthenaHandler {
     }
 
     async fn process(&self, request: &ServiceRequest) -> Result<Value, AthenaError> {
-        let (operation, body) = wire::Protocol::for_request(request).decode(request)?;
+        let (operation, body) = wire::Protocol::for_path(request.uri.path()).decode(request)?;
         let caller = self.authorize(request, operation, &body)?;
         let scope = Scope::new(&request.account_id, &request.region);
         if matches!(
@@ -1087,6 +1085,10 @@ fn result_page(
 
 #[async_trait]
 impl NativeHandler for AthenaHandler {
+    fn ingress_error_protocol(&self, path: &str) -> Option<AwsProtocol> {
+        Some(wire::Protocol::for_path(path).error_protocol())
+    }
+
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
         let state = self.state.clone();
         let account = account.to_owned();
@@ -1109,7 +1111,7 @@ impl NativeHandler for AthenaHandler {
     }
 
     async fn handle(&self, request: ServiceRequest) -> Response {
-        let protocol = wire::Protocol::for_request(&request);
+        let protocol = wire::Protocol::for_path(request.uri.path());
         match self.process(&request).await {
             Ok(value) => Response::builder()
                 .status(200)
@@ -3848,6 +3850,66 @@ mod tests {
             evaluator.clone(),
         );
         (registry, evaluator)
+    }
+
+    #[tokio::test]
+    async fn ingress_rejection_uses_the_requested_athena_protocol() {
+        let (registry, evaluator) = strict_registry();
+        registry.register_native(
+            ServiceName::new("athena"),
+            ServiceMetadata::new(AwsProtocol::Json11, Some(TARGET_PREFIX)),
+            Arc::new(AthenaHandler::new(Arc::downgrade(&registry))),
+        );
+        let dispatcher = InternalDispatcher::new(
+            registry,
+            ProxyConfig {
+                backend_url: "http://127.0.0.1:1".into(),
+                upstream_timeout: Duration::from_secs(2),
+            },
+            LegacyHealth::new(false),
+            REGION.into(),
+            ACCOUNT_ID.into(),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static(
+                "AWS4-HMAC-SHA256 Credential=AKIATEST/20261228/us-east-1/athena/aws4_request",
+            ),
+        );
+        for (method, path, content_type, rest_error) in [
+            (Method::GET, "/query-executions", "application/json", true),
+            (Method::POST, "/", CONTENT_TYPE, false),
+        ] {
+            let response = dispatcher
+                .dispatch(
+                    &method,
+                    &path.parse().unwrap(),
+                    &headers,
+                    Bytes::new(),
+                    "athena-ingress",
+                )
+                .await;
+            assert_eq!(response.status(), 403);
+            assert_eq!(response.headers()[http::header::CONTENT_TYPE], content_type);
+            assert_eq!(response.headers()["x-amzn-requestid"], "athena-ingress");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-amzn-errortype")
+                    .map(|value| value.to_str().unwrap()),
+                rest_error.then_some("SignatureDoesNotMatch")
+            );
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body["__type"].as_str(),
+                (!rest_error).then_some("SignatureDoesNotMatch")
+            );
+        }
+        assert!(evaluator.calls.lock().unwrap().is_empty());
     }
 
     fn role_request() -> ServiceRequest {

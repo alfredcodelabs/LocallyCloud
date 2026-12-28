@@ -45,6 +45,12 @@ pub struct ServiceRequest {
 pub trait NativeHandler: Send + Sync {
     async fn handle(&self, request: ServiceRequest) -> Response;
 
+    /// Select the wire format for ingress errors after routing and before handler dispatch.
+    /// Services with a single protocol use their registry metadata.
+    fn ingress_error_protocol(&self, _path: &str) -> Option<crate::registry::AwsProtocol> {
+        None
+    }
+
     /// Whether this request's body goes to [`Self::handle_streaming`] unbuffered instead of
     /// being read whole first. Decided from the head alone, so the handler must authenticate
     /// the request without its body; Core never streams a body it must verify a signature over.
