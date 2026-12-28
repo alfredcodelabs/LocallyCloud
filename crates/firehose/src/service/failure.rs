@@ -262,7 +262,7 @@ impl Inner {
                 source_arn: None,
                 caller: caller.clone(),
                 role_arn: batch.destination.s3_role_arn.clone(),
-                service_principal: "firehose.amazonaws.com".into(),
+                service_principal: FIREHOSE_SERVICE_PRINCIPAL.into(),
                 action: "s3:PutObject".into(),
                 resource: format!("{}/*", batch.destination.bucket_arn),
             })

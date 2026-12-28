@@ -25,7 +25,9 @@ use locallycloud_core::integration::authorization::{
     ResourcePolicyEvaluationRequest, S3PutPresignRequest, ServiceRoleAuthorizationRequest,
     ServiceRoleCredentials, SigningCredentials,
 };
-use locallycloud_core::integration::{amplifygen3, arn::AWS_ACCOUNT_ID_DIGITS};
+use locallycloud_core::integration::{
+    amplifygen3, arn::AWS_ACCOUNT_ID_DIGITS, iam::FIREHOSE_SERVICE_PRINCIPAL,
+};
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
 
 use crate::config::IamCredentials;
@@ -47,6 +49,8 @@ use crate::{
     model::{now_iso8601, AccessKey, IamUser},
 };
 use locallycloud_core::integration::RequestIdentity;
+
+const EXTERNAL_ID_CONTEXT_KEY: &str = "sts:externalid";
 
 /// State shared by the IAM and STS handlers.
 struct IamStsState {
@@ -192,6 +196,10 @@ impl IamStsState {
     ) -> Result<(), AuthorizationError> {
         let account = &request.caller.account_id;
         let mut context = BTreeMap::new();
+        // Firehose assumes delivery roles with its own account as ExternalId.
+        if request.service_principal == FIREHOSE_SERVICE_PRINCIPAL {
+            context.insert(EXTERNAL_ID_CONTEXT_KEY.into(), vec![account.clone()]);
+        }
         if let Some(source) = &request.source_arn {
             let parts: Vec<_> = source.splitn(6, ':').collect();
             let (expected_service, resource_prefix) = match request.service_principal.as_str() {
@@ -341,7 +349,7 @@ impl IamStsState {
             locallycloud_core::integration::request_context::verified_request_context(request),
         );
         if let Some(external_id) = query.get("ExternalId") {
-            context.insert("sts:externalid".into(), vec![external_id.into()]);
+            context.insert(EXTERNAL_ID_CONTEXT_KEY.into(), vec![external_id.into()]);
         }
         caller.apply_attributes(&mut context);
         context.extend(prepared.attributes.context.clone());
@@ -3471,6 +3479,48 @@ mod tests {
             .get_role(account, "firehose")
             .unwrap()
             .assume_role_policy_document;
+        // https://docs.aws.amazon.com/us_en/AmazonCloudWatch/latest/logs/CreateFirehoseStream.html
+        let other_account = "111122223333";
+        for (principal, external_id, claimed_id, expected) in [
+            (FIREHOSE_SERVICE_PRINCIPAL, account, other_account, Ok(())),
+            (
+                FIREHOSE_SERVICE_PRINCIPAL,
+                other_account,
+                other_account,
+                Err(AuthorizationError::Denied),
+            ),
+            (
+                "lambda.amazonaws.com",
+                account,
+                account,
+                Err(AuthorizationError::Denied),
+            ),
+        ] {
+            store.update_role(account, "firehose", |role| {
+                role.assume_role_policy_document = serde_json::json!({
+                    "Statement": {
+                        "Effect": "Allow",
+                        "Principal": {"Service": principal},
+                        "Action": "sts:AssumeRole",
+                        "Condition": {"StringEquals": {"sts:ExternalId": external_id}}
+                    }
+                })
+                .to_string();
+            });
+            let conditioned = ServiceRoleAuthorizationRequest {
+                service_principal: principal.into(),
+                caller_context: BTreeMap::from([(
+                    EXTERNAL_ID_CONTEXT_KEY.into(),
+                    vec![claimed_id.into()],
+                )]),
+                ..request.clone()
+            };
+            assert_eq!(state.authorize_service_role(conditioned.clone()), expected);
+            assert_eq!(
+                state.authorize_service_role_execution(conditioned),
+                expected
+            );
+        }
         store.update_role(account, "firehose", |role| role.assume_role_policy_document = r#"{"Statement":{"Effect":"Deny","Principal":{"Service":"firehose.amazonaws.com"},"Action":"sts:AssumeRole"}}"#.into());
         assert_eq!(
             state.authorize_service_role_trust(no_identity_grant),

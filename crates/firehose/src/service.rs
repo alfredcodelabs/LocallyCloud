@@ -15,7 +15,9 @@ use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::{
     verified_caller, AuthorizationError, AuthorizationRequest, ServiceRoleAuthorizationRequest,
 };
-use locallycloud_core::integration::{identity::CallerIdentity, RequestIdentity};
+use locallycloud_core::integration::{
+    iam::FIREHOSE_SERVICE_PRINCIPAL, identity::CallerIdentity, RequestIdentity,
+};
 use locallycloud_core::registry::{AwsProtocol, ServiceName, ServiceRegistry};
 use locallycloud_state::StateDb;
 use serde::de::DeserializeOwned;
@@ -1241,7 +1243,7 @@ fn authorize_roles(
             source_arn: None,
             caller: caller.clone(),
             role_arn: role_arn.to_owned(),
-            service_principal: "firehose.amazonaws.com".into(),
+            service_principal: FIREHOSE_SERVICE_PRINCIPAL.into(),
             action: action.into(),
             resource: resource.into(),
         };
