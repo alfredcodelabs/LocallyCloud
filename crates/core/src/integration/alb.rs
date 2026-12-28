@@ -1,4 +1,4 @@
-//! Internal access to a native application load balancer's HTTP listener.
+//! Internal access to a native application load balancer's listeners and certificates.
 use crate::tls::TlsIdentity;
 use axum::body::Body;
 use http::{Request, Response};
@@ -31,8 +31,14 @@ pub trait AlbCertificates: Send + Sync {
     fn release(&self, account: &str, region: &str, certificate: &str, listener: &str);
 }
 
-pub const ALB_ORIGIN_API_VERSION: u16 = 1;
+pub const ALB_ORIGIN_API_VERSION: u16 = 2;
 pub const ALB_TLS_POLICY: &str = "ELBSecurityPolicy-TLS13-1-2-2021-06";
+
+#[derive(Clone, Copy)]
+pub enum AlbOriginProtocol<'a> {
+    Http,
+    Https { hostname: &'a str },
+}
 
 #[async_trait::async_trait]
 pub trait AlbOriginApi: Send + Sync {
@@ -46,6 +52,7 @@ pub trait AlbOriginApi: Send + Sync {
         account: &str,
         address: Ipv4Addr,
         port: u16,
+        protocol: AlbOriginProtocol<'_>,
         request: Request<Body>,
     ) -> Option<Response<Body>>;
 }

@@ -354,6 +354,20 @@ impl Route53Service {
         records.first().map(|r| (*r).clone())
     }
 
+    /// Resolve a single authoritative A record for an in-process origin consumer.
+    pub fn origin_ipv4(&self, account: &str, hostname: &str) -> Option<std::net::Ipv4Addr> {
+        let name = canonical_name(hostname).ok()?;
+        let (records, _) = dns::select_records(self, account, &name)?;
+        let record = records
+            .iter()
+            .find(|record| record.key.record_type == "A")?;
+        let values = self.record_values(account, record);
+        let [address] = values.as_slice() else {
+            return None;
+        };
+        address.parse().ok()
+    }
+
     #[cfg(test)]
     fn resolve_records(&self, account_id: &str, name: &str, record_type: &str) -> Vec<String> {
         let Ok(name) = canonical_name(name) else {
@@ -2281,6 +2295,11 @@ mod tests {
             vec!["127.0.0.1"]
         );
         assert!(service.resolve_records("b", "example.test", "A").is_empty());
+        assert_eq!(
+            service.origin_ipv4("a", "example.test"),
+            Some(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(service.origin_ipv4("b", "example.test"), None);
         let (_, body) = call(&service, request(Method::GET, path, "a", "us-east-1", "")).await;
         assert!(body.contains("<AliasTarget>"));
         assert!(body.contains("<EvaluateTargetHealth>true</EvaluateTargetHealth>"));

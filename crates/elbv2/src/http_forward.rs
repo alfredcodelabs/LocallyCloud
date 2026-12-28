@@ -248,7 +248,8 @@ pub(super) async fn serve<I, F, Fut>(
 /// Use the listener's ordinary HTTP parser over an in-process connection.
 pub(super) async fn origin_request(
     listener: &tokio::sync::mpsc::Sender<tokio::io::DuplexStream>,
-    mut request: Request<Body>,
+    tls: Option<(&locallycloud_core::tls::OriginTls, &str)>,
+    request: Request<Body>,
 ) -> Option<Response<Body>> {
     let permit = match listener.try_reserve() {
         Ok(permit) => permit,
@@ -259,6 +260,18 @@ pub(super) async fn origin_request(
     };
     let (client, ingress) = tokio::io::duplex(MAX_HEAD_BYTES);
     permit.send(ingress);
+    match tls {
+        Some((connector, hostname)) => {
+            transmit_origin(connector.connect(client, hostname).await?, request).await
+        }
+        None => transmit_origin(client, request).await,
+    }
+}
+
+async fn transmit_origin(
+    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    mut request: Request<Body>,
+) -> Option<Response<Body>> {
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(MAX_HEAD_BYTES)
         .handshake(TokioIo::new(client))

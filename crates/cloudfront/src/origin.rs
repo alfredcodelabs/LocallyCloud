@@ -1,16 +1,18 @@
 //! Origin selection and request admission for the CloudFront viewer.
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::response::Response;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Uri};
 use locallycloud_core::handler::ServiceRequest;
+use locallycloud_core::integration::alb::AlbOriginProtocol;
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 use locallycloud_core::integration::InternalDispatcher;
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 
-use super::{only_children, optional_default, Node};
+use super::{only_children, optional_default, Node, OriginDnsResolver};
 
 const CUSTOM_ORIGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -25,10 +27,16 @@ pub(super) enum Origin {
         prefix: String,
     },
     Alb {
-        address: Ipv4Addr,
+        endpoint: AlbEndpoint,
         port: u16,
         prefix: String,
     },
+}
+
+#[derive(Clone)]
+pub(super) enum AlbEndpoint {
+    Http(Ipv4Addr),
+    Https(String),
 }
 
 impl Origin {
@@ -114,11 +122,27 @@ impl Origin {
                         return Err("InvalidArgument");
                     }
                     return Ok(Self::Alb {
-                        address,
+                        endpoint: AlbEndpoint::Http(address),
                         port: http_port,
                         prefix,
                     });
                 }
+                let Some((id, suffix)) = host.split_once(".execute-api.") else {
+                    if protocol_policy != "https-only"
+                        || host.len() > 253
+                        || !host.contains('.')
+                        || !host
+                            .split('.')
+                            .all(locallycloud_core::endpoint::valid_dns_label)
+                    {
+                        return Err("InvalidArgument");
+                    }
+                    return Ok(Self::Alb {
+                        endpoint: AlbEndpoint::Https(host.to_ascii_lowercase()),
+                        port: https_port,
+                        prefix,
+                    });
+                };
                 if http_port != 80
                     || https_port != 443
                     || protocol_policy != "https-only"
@@ -126,7 +150,6 @@ impl Origin {
                 {
                     return Err("InvalidArgument");
                 }
-                let (id, suffix) = host.split_once(".execute-api.").ok_or("InvalidArgument")?;
                 let region = suffix
                     .strip_suffix(".amazonaws.com")
                     .ok_or("InvalidArgument")?;
@@ -189,6 +212,7 @@ impl Origin {
         distribution: &str,
         private_origin: bool,
         uri: Uri,
+        origin_dns: Option<&Arc<OriginDnsResolver>>,
     ) -> Result<Response, u16> {
         let mut headers = HeaderMap::new();
         match self {
@@ -260,26 +284,48 @@ impl Origin {
                 .map_err(|_| 504)
             }
             Self::Alb {
-                address,
+                endpoint,
                 port,
                 prefix,
             } => {
                 let alb = registry
                     .alb_origin_api(&ServiceName::new("elasticloadbalancing"))
                     .ok_or(502u16)?;
-                let request = http::Request::builder()
-                    .method(viewer.method.clone())
-                    .uri(format!("{prefix}{}", uri.path()))
-                    .header("host", address.to_string())
-                    .body(axum::body::Body::empty())
-                    .map_err(|_| 400u16)?;
-                tokio::time::timeout(
-                    CUSTOM_ORIGIN_TIMEOUT,
-                    alb.request(account, *address, *port, request),
-                )
+                tokio::time::timeout(CUSTOM_ORIGIN_TIMEOUT, async {
+                    let (address, host, protocol) = match endpoint {
+                        AlbEndpoint::Http(address) => {
+                            (*address, address.to_string(), AlbOriginProtocol::Http)
+                        }
+                        AlbEndpoint::Https(hostname) => {
+                            let resolve = origin_dns.ok_or(502u16)?.clone();
+                            let account = account.to_owned();
+                            let name = hostname.clone();
+                            let address =
+                                tokio::task::spawn_blocking(move || resolve(&account, &name))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .filter(Ipv4Addr::is_loopback)
+                                    .ok_or(502u16)?;
+                            (
+                                address,
+                                hostname.clone(),
+                                AlbOriginProtocol::Https { hostname },
+                            )
+                        }
+                    };
+                    let request = http::Request::builder()
+                        .method(viewer.method.clone())
+                        .uri(format!("{prefix}{}", uri.path()))
+                        .header("host", host)
+                        .body(axum::body::Body::empty())
+                        .map_err(|_| 400u16)?;
+                    alb.request(account, address, *port, protocol, request)
+                        .await
+                        .ok_or(502)
+                })
                 .await
                 .map_err(|_| 504u16)?
-                .ok_or(502)
             }
         }
     }

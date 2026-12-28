@@ -334,7 +334,7 @@ fn write_name(out: &mut Vec<u8>, name: &str) -> Result<(), ()> {
     Ok(())
 }
 
-fn select_records(
+pub(super) fn select_records(
     service: &Route53Service,
     account: &str,
     name: &str,

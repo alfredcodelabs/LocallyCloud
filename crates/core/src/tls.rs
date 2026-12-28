@@ -64,16 +64,62 @@ pub fn tls_config(identity: &TlsIdentity) -> io::Result<ServerConfig> {
 }
 
 /// Terminate TLS for an owned listener whose backend only handles HTTP/1.1.
-pub async fn accept_http1(tcp: TcpStream, identity: TlsIdentity) -> io::Result<DomainIo> {
+pub async fn accept_http1<I: AsyncRead + AsyncWrite + Unpin>(
+    stream: I,
+    identity: TlsIdentity,
+) -> io::Result<tokio_rustls::server::TlsStream<I>> {
     let mut config = tls_config(&identity)?;
     drop(identity);
     config
         .alpn_protocols
         .retain(|protocol| protocol == b"http/1.1");
-    let stream = tokio_rustls::TlsAcceptor::from(Arc::new(config))
-        .accept(tcp)
-        .await?;
-    Ok(DomainIo::Https(Box::new(stream)))
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+        .accept(stream)
+        .await
+}
+
+/// TLS client for existing, owned origin streams. The system trust store is loaded
+/// once on first use and never populated with the certificate presented by an origin.
+#[derive(Default)]
+pub struct OriginTls {
+    connector: tokio::sync::OnceCell<Option<tokio_rustls::TlsConnector>>,
+}
+
+impl OriginTls {
+    pub async fn connect<I: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: I,
+        hostname: &str,
+    ) -> Option<tokio_rustls::client::TlsStream<I>> {
+        use tokio_rustls::rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
+        let name = ServerName::try_from(hostname.to_owned()).ok()?;
+        let connector = self
+            .connector
+            .get_or_init(|| async {
+                tokio::task::spawn_blocking(|| {
+                    let mut roots = RootCertStore::empty();
+                    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+                    if roots.is_empty() {
+                        return None;
+                    }
+                    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+                    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+                        .with_safe_default_protocol_versions()
+                        .ok()?
+                        .with_root_certificates(roots)
+                        .with_no_client_auth();
+                    config.alpn_protocols.push(b"http/1.1".to_vec());
+                    config.resumption = tokio_rustls::rustls::client::Resumption::disabled();
+                    Some(tokio_rustls::TlsConnector::from(Arc::new(config)))
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+            .await
+            .as_ref()?;
+        connector.connect(name, stream).await.ok()
+    }
 }
 
 /// HTTP/2 signs the authority as `host`; expose it consistently before routing and IAM.

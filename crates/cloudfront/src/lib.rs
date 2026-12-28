@@ -245,7 +245,10 @@ pub struct CloudFrontHandler {
     registry: Weak<ServiceRegistry>,
     state: Arc<Mutex<State>>,
     persistence: Option<Arc<Persistence>>,
+    origin_dns: Option<Arc<OriginDnsResolver>>,
 }
+
+pub type OriginDnsResolver = dyn Fn(&str, &str) -> Option<std::net::Ipv4Addr> + Send + Sync;
 
 impl CloudFrontHandler {
     pub fn new(registry: &Arc<ServiceRegistry>) -> Arc<Self> {
@@ -253,6 +256,7 @@ impl CloudFrontHandler {
             registry: Arc::downgrade(registry),
             state: Arc::new(Mutex::new(State::default())),
             persistence: None,
+            origin_dns: None,
         })
     }
 
@@ -876,6 +880,7 @@ impl CloudFrontHandler {
                         id,
                         private_origin,
                         uri,
+                        self.origin_dns.as_ref(),
                     )
                     .await
             }
@@ -987,6 +992,15 @@ pub fn register_with_state(
     database: Arc<StateDb>,
     cipher: StateCipher,
 ) -> Result<Arc<CloudFrontHandler>, CloudFrontPersistenceError> {
+    register_with_state_and_origin_dns(registry, database, cipher, None)
+}
+
+pub fn register_with_state_and_origin_dns(
+    registry: &Arc<ServiceRegistry>,
+    database: Arc<StateDb>,
+    cipher: StateCipher,
+    origin_dns: Option<Arc<OriginDnsResolver>>,
+) -> Result<Arc<CloudFrontHandler>, CloudFrontPersistenceError> {
     let persistence = Persistence::new(database, cipher)?;
     let state = persistence.restore()?;
     Ok(register_handler(
@@ -995,6 +1009,7 @@ pub fn register_with_state(
             registry: Arc::downgrade(registry),
             state: Arc::new(Mutex::new(state)),
             persistence: Some(Arc::new(persistence)),
+            origin_dns,
         }),
     ))
 }
@@ -1089,9 +1104,13 @@ fn error(code: &str, status: u16) -> Response {
     xml_response(status, &xml, None, None, None)
 }
 fn viewer_error(status: u16) -> Response {
-    Response::builder()
+    let mut response = Response::builder()
         .status(status)
-        .header("content-type", "text/plain")
+        .header("content-type", "text/plain");
+    if matches!(status, 502 | 504) {
+        response = response.header("x-cache", "Error from cloudfront");
+    }
+    response
         .body(Body::from("CloudFront request failed"))
         .expect("valid response")
 }
@@ -1882,6 +1901,15 @@ mod tests {
         assert!(matches!(
             parse_config(alb.as_bytes()).unwrap().origin,
             Origin::Alb { port: 18080, .. }
+        ));
+        let https_alb = other_host.replace("127.0.0.1", "origin.example.test");
+        assert!(matches!(
+            parse_config(https_alb.as_bytes()).unwrap().origin,
+            Origin::Alb {
+                endpoint: origin::AlbEndpoint::Https(ref hostname),
+                port: 443,
+                ..
+            } if hostname == "origin.example.test"
         ));
         assert!(parse_config(alb.replace("127.0.0.1", "192.0.2.1").as_bytes()).is_err());
         let created = cloudfront

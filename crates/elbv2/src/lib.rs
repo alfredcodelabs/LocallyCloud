@@ -10,12 +10,12 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::response::Response;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::alb::{AlbCertificates, AlbOriginApi};
+use locallycloud_core::integration::alb::{AlbCertificates, AlbOriginApi, AlbOriginProtocol};
 use locallycloud_core::integration::authorization::AuthorizationRequest;
 use locallycloud_core::integration::identity::trusted_role;
 use locallycloud_core::integration::RequestIdentity;
 use locallycloud_core::registry::{AwsProtocol, ServiceMetadata, ServiceName, ServiceRegistry};
-use locallycloud_core::tls::DomainIo;
+use locallycloud_core::tls::OriginTls;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
@@ -677,6 +677,7 @@ pub struct Elbv2Handler {
     alb_network: Option<Arc<dyn AlbNetworkPreflight>>,
     alb_endpoint: Option<Arc<dyn AlbEndpointAllocator>>,
     certificates: Option<Arc<dyn AlbCertificates>>,
+    origin_tls: Arc<OriginTls>,
 }
 
 impl Default for Elbv2Handler {
@@ -693,6 +694,7 @@ impl Default for Elbv2Handler {
             alb_network: None,
             alb_endpoint: None,
             certificates: None,
+            origin_tls: Arc::default(),
         }
     }
 }
@@ -2187,6 +2189,7 @@ impl AlbOriginApi for Elbv2Handler {
         account: &str,
         address: Ipv4Addr,
         port: u16,
+        protocol: AlbOriginProtocol<'_>,
         request: http::Request<Body>,
     ) -> Option<Response> {
         if !matches!(*request.method(), http::Method::GET | http::Method::HEAD) {
@@ -2194,6 +2197,11 @@ impl AlbOriginApi for Elbv2Handler {
         }
         let state = self.albs.clone();
         let account = account.to_owned();
+        let tls = match protocol {
+            AlbOriginProtocol::Http => None,
+            AlbOriginProtocol::Https { hostname } => Some((&*self.origin_tls, hostname)),
+        };
+        let secure = tls.is_some();
         let ingress = tokio::task::spawn_blocking(move || {
             let state = state.lock().ok()?;
             state
@@ -2205,13 +2213,15 @@ impl AlbOriginApi for Elbv2Handler {
                     alb.scheme == AlbScheme::InternetFacing && alb.endpoint.bind_ip == address
                 })
                 .and_then(|alb| alb.listeners.get(&port))
-                .filter(|listener| matches!(listener.protocol, ListenerProtocol::Http))
+                .filter(|listener| {
+                    matches!(listener.protocol, ListenerProtocol::Https { .. }) == secure
+                })
                 .map(|listener| listener.origin_ingress.clone())
         })
         .await
         .ok()
         .flatten()?;
-        http_forward::origin_request(&ingress, request).await
+        http_forward::origin_request(&ingress, tls, request).await
     }
 }
 
@@ -2629,37 +2639,25 @@ async fn run_listener(
             accepted = listener.accept() => {
                 let Ok((client, source)) = accepted else { break; };
                 let std::net::IpAddr::V4(source_ip) = source.ip() else { continue; };
-                let tls = certificate.clone();
-                admit_connection(client, source_ip, tls.is_none(), &context, &mut tasks, move |socket| async move {
-                    match tls {
-                        Some(tls) => tls.accept(socket).await,
-                        None => Some(DomainIo::Http(socket)),
-                    }
-                }).await;
+                admit_connection(client, source_ip, &context, &mut tasks, certificate.clone()).await;
             }
             Some(client) = origin_ingress.recv() => {
-                admit_connection(client, Ipv4Addr::LOCALHOST, true, &context, &mut tasks, |socket| async { Some(socket) }).await;
+                admit_connection(client, Ipv4Addr::LOCALHOST, &context, &mut tasks, certificate.clone()).await;
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
 }
 
-async fn admit_connection<I, J, F, Fut>(
-    mut client: I,
+async fn admit_connection(
+    mut client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     source_ip: Ipv4Addr,
-    plain_http: bool,
     context: &Arc<ListenerContext>,
     tasks: &mut JoinSet<()>,
-    prepare: F,
-) where
-    I: AsyncWrite + Unpin + Send + 'static,
-    J: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: FnOnce(I) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Option<J>> + Send,
-{
+    certificate: Option<Arc<CertificateSource>>,
+) {
     if tasks.len() >= MAX_LISTENER_TASKS {
-        if plain_http {
+        if certificate.is_none() {
             let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
         }
         return;
@@ -2675,25 +2673,37 @@ async fn admit_connection<I, J, F, Fut>(
     }
     let context = context.clone();
     tasks.spawn(async move {
-        let Some(client) = prepare(client).await else {
-            return;
-        };
-        let traffic = context.traffic.clone();
-        http_forward::serve(
-            client,
-            move |host, path, meter| {
-                let context = context.clone();
-                async move {
-                    context
-                        .connect_request(&host, &path, meter.as_deref())
-                        .await
+        match certificate {
+            Some(tls) => {
+                if let Some(stream) = tls.accept(client).await {
+                    serve_client(stream, context, "https").await;
                 }
-            },
-            traffic,
-            http::HeaderValue::from_static(if plain_http { "http" } else { "https" }),
-        )
-        .await;
+            }
+            None => serve_client(client, context, "http").await,
+        }
     });
+}
+
+async fn serve_client(
+    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    context: Arc<ListenerContext>,
+    scheme: &'static str,
+) {
+    let traffic = context.traffic.clone();
+    http_forward::serve(
+        client,
+        move |host, path, meter| {
+            let context = context.clone();
+            async move {
+                context
+                    .connect_request(&host, &path, meter.as_deref())
+                    .await
+            }
+        },
+        traffic,
+        http::HeaderValue::from_static(scheme),
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -3532,11 +3542,23 @@ mod tests {
                 .unwrap()
         };
         assert!(handler
-            .request("222222222222", address, listener_port, origin_request())
+            .request(
+                "222222222222",
+                address,
+                listener_port,
+                AlbOriginProtocol::Http,
+                origin_request()
+            )
             .await
             .is_none());
         let origin = handler
-            .request("111111111111", address, listener_port, origin_request())
+            .request(
+                "111111111111",
+                address,
+                listener_port,
+                AlbOriginProtocol::Http,
+                origin_request(),
+            )
             .await
             .unwrap();
         assert_eq!(origin.status(), 503);
@@ -3588,7 +3610,13 @@ mod tests {
         );
         assert!(response.ends_with(b"OK"));
         let origin = handler
-            .request("111111111111", address, listener_port, origin_request())
+            .request(
+                "111111111111",
+                address,
+                listener_port,
+                AlbOriginProtocol::Http,
+                origin_request(),
+            )
             .await
             .unwrap();
         assert_eq!(origin.status(), 200);
@@ -3618,7 +3646,13 @@ mod tests {
         );
         assert!(TcpStream::connect(socket).await.is_err());
         assert!(handler
-            .request("111111111111", address, listener_port, origin_request())
+            .request(
+                "111111111111",
+                address,
+                listener_port,
+                AlbOriginProtocol::Http,
+                origin_request()
+            )
             .await
             .is_none());
         assert_eq!(

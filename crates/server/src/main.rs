@@ -1199,7 +1199,7 @@ async fn main() {
                 .then(|| vec![alias_address])
         }));
     }
-    let dns = if let (Some(bind), Some(route53)) = (startup.route53.dns_bind, route53) {
+    let dns = if let (Some(bind), Some(route53)) = (startup.route53.dns_bind, route53.clone()) {
         match locallycloud_route53::DnsServer::start(
             route53,
             config.account_id.clone(),
@@ -1231,11 +1231,18 @@ async fn main() {
     {
         let registry = registry.clone();
         let state = state.clone();
+        let origin_dns = route53.map(|route53| {
+            let resolve =
+                move |account: &str, hostname: &str| route53.origin_ipv4(account, hostname);
+            Arc::new(resolve) as Arc<locallycloud_cloudfront::OriginDnsResolver>
+        });
         let _ = try_initialize_persistent_service(
             "cloudfront",
             move || {
                 let cipher = locallycloud_state::StateCipher::from_env()?;
-                locallycloud_cloudfront::register_with_state(&registry, state, cipher)
+                locallycloud_cloudfront::register_with_state_and_origin_dns(
+                    &registry, state, cipher, origin_dns,
+                )
             },
             |_| ("state_initialization_failed", None),
         )

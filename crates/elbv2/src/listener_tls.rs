@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use locallycloud_core::integration::alb::{AlbCertificateError, AlbCertificates, ALB_TLS_POLICY};
-use locallycloud_core::tls::{accept_http1, DomainIo};
+use locallycloud_core::tls::accept_http1;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{timeout, Duration};
 
 use super::{xml, Error, Query, Scope};
@@ -122,7 +122,10 @@ pub(super) struct CertificateSource {
 }
 
 impl CertificateSource {
-    pub(super) async fn accept(self: Arc<Self>, stream: TcpStream) -> Option<DomainIo> {
+    pub(super) async fn accept<I: AsyncRead + AsyncWrite + Unpin>(
+        self: Arc<Self>,
+        stream: I,
+    ) -> Option<impl AsyncRead + AsyncWrite + Unpin> {
         timeout(HANDSHAKE_TIMEOUT, async {
             let identity = tokio::task::spawn_blocking(move || {
                 self.provider

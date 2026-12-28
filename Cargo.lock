@@ -3121,6 +3121,7 @@ dependencies = [
  "hyper-util",
  "rcgen",
  "reqwest",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",

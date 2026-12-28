@@ -7,7 +7,7 @@
 
 use std::net::SocketAddr;
 
-pub(crate) fn valid_dns_label(label: &str) -> bool {
+pub fn valid_dns_label(label: &str) -> bool {
     (1..=63).contains(&label.len())
         && !label.starts_with('-')
         && !label.ends_with('-')
