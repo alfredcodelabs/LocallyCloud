@@ -12,6 +12,12 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, Uri};
 
+/// Wire format and static operation name for a resolved native ingress route.
+pub struct IngressMetadata {
+    pub protocol: crate::registry::AwsProtocol,
+    pub operation: Option<&'static str>,
+}
+
 /// Host-attested interface endpoint ingress. Never reconstructed from HTTP headers.
 #[derive(Debug, Clone)]
 pub struct PrivateApiIngress {
@@ -45,9 +51,9 @@ pub struct ServiceRequest {
 pub trait NativeHandler: Send + Sync {
     async fn handle(&self, request: ServiceRequest) -> Response;
 
-    /// Select the wire format for ingress errors after routing and before handler dispatch.
-    /// Services with a single protocol use their registry metadata.
-    fn ingress_error_protocol(&self, _path: &str) -> Option<crate::registry::AwsProtocol> {
+    /// Describe a route after service resolution, for errors and activity before parsing the body.
+    /// Returning no metadata uses the registry protocol and Core's operation inference.
+    fn ingress_metadata(&self, _method: &Method, _path: &str) -> Option<IngressMetadata> {
         None
     }
 

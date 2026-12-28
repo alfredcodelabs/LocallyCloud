@@ -129,15 +129,10 @@ impl<'a> Route<'a> {
 
 // Methods, labels and query bindings follow the Athena REST-JSON SDK model:
 // https://docs.aws.amazon.com/athena/latest/ug/sdk-request-format.html
-fn route(request: &ServiceRequest) -> Result<Route<'_>, AthenaError> {
-    let mut segments = request
-        .uri
-        .path()
-        .strip_prefix('/')
-        .unwrap_or_default()
-        .splitn(4, '/');
+fn route<'a>(method: &Method, path: &'a str) -> Option<Route<'a>> {
+    let mut segments = path.strip_prefix('/')?.splitn(4, '/');
     let route = match (
-        &request.method,
+        method,
         segments.next(),
         segments.next(),
         segments.next(),
@@ -185,13 +180,18 @@ fn route(request: &ServiceRequest) -> Result<Route<'_>, AthenaError> {
         (&Method::GET, Some("engine-versions"), None, None, None) => {
             Route::new("ListEngineVersions").query(Query::Page)
         }
-        _ => return Err(invalid("The requested Athena operation is not supported")),
+        _ => return None,
     };
-    Ok(route)
+    Some(route)
+}
+
+pub(super) fn rest_operation(method: &Method, path: &str) -> Option<&'static str> {
+    route(method, path).map(|route| route.operation)
 }
 
 fn rest_input(request: &ServiceRequest) -> Result<(&'static str, Bytes), AthenaError> {
-    let route = route(request)?;
+    let route = route(&request.method, request.uri.path())
+        .ok_or_else(|| invalid("The requested Athena operation is not supported"))?;
     let mut body = if request.body.is_empty() {
         Map::new()
     } else {

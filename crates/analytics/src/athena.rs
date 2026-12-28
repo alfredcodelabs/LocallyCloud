@@ -10,7 +10,7 @@ use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use http::{HeaderMap, HeaderValue, Method, Uri};
 use locallycloud_core::error_mapping::AwsError;
-use locallycloud_core::handler::{NativeHandler, ServiceRequest};
+use locallycloud_core::handler::{IngressMetadata, NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::{
     verified_caller, AuthorizationError, AuthorizationEvaluator, AuthorizationRequest, Refusal,
 };
@@ -18,7 +18,9 @@ use locallycloud_core::integration::identity::{
     trusted_role, CallerIdentity, IdentityPropagator, PRINCIPAL_HEADER,
 };
 use locallycloud_core::integration::RequestIdentity;
-use locallycloud_core::registry::{AwsProtocol, ServiceName, ServiceRegistry};
+#[cfg(test)]
+use locallycloud_core::registry::AwsProtocol;
+use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::Field as ParquetField;
 use quick_xml::events::Event;
@@ -1085,8 +1087,15 @@ fn result_page(
 
 #[async_trait]
 impl NativeHandler for AthenaHandler {
-    fn ingress_error_protocol(&self, path: &str) -> Option<AwsProtocol> {
-        Some(wire::Protocol::for_path(path).error_protocol())
+    fn ingress_metadata(&self, method: &Method, path: &str) -> Option<IngressMetadata> {
+        let protocol = wire::Protocol::for_path(path);
+        match protocol {
+            wire::Protocol::JsonRpc => None,
+            wire::Protocol::Rest => Some(IngressMetadata {
+                protocol: protocol.error_protocol(),
+                operation: wire::rest_operation(method, path),
+            }),
+        }
     }
 
     async fn resource_regions(&self, account: &str) -> Result<Vec<String>, &'static str> {
@@ -3910,6 +3919,85 @@ mod tests {
             );
         }
         assert!(evaluator.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn activity_attributes_athena_rest_requests_by_method_and_path() {
+        let (registry, _) = analytics_registry();
+        registry.register_native(
+            ServiceName::new("athena"),
+            ServiceMetadata::new(AwsProtocol::Json11, Some(TARGET_PREFIX)),
+            Arc::new(AthenaHandler::new(Arc::downgrade(&registry))),
+        );
+        let dispatcher = registry.internal_dispatcher().unwrap();
+        for (method, path, target, body, content_type, status, operation) in [
+            (
+                Method::GET,
+                "/query-executions",
+                None,
+                "",
+                "application/json",
+                200,
+                "ListQueryExecutions",
+            ),
+            (
+                Method::POST,
+                "/query-executions",
+                Some("AmazonAthena.ListQueryExecutions"),
+                "{}",
+                "application/json",
+                400,
+                "StartQueryExecution",
+            ),
+            (
+                Method::PATCH,
+                "/query-executions",
+                Some("AmazonAthena.ListQueryExecutions"),
+                "",
+                "application/json",
+                400,
+                "Unknown",
+            ),
+            (
+                Method::POST,
+                "/",
+                Some("AmazonAthena.ListQueryExecutions"),
+                "{}",
+                CONTENT_TYPE,
+                200,
+                "ListQueryExecutions",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(
+                    "AWS4-HMAC-SHA256 Credential=AKIATEST/20261228/us-east-1/athena/aws4_request",
+                ),
+            );
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static(content_type),
+            );
+            if let Some(target) = target {
+                headers.insert("x-amz-target", HeaderValue::from_static(target));
+            }
+            let response = dispatcher
+                .dispatch(
+                    &method,
+                    &path.parse().unwrap(),
+                    &headers,
+                    Bytes::from_static(body.as_bytes()),
+                    "athena-activity",
+                )
+                .await;
+            assert_eq!(response.status(), status);
+            let activity = serde_json::to_value(registry.activity.snapshot()).unwrap();
+            let record = &activity["records"][0];
+            assert_eq!(record["requestId"], "athena-activity");
+            assert_eq!(record["operation"], operation, "{method} {path}");
+            assert_eq!(record["httpStatus"], status);
+        }
     }
 
     fn role_request() -> ServiceRequest {

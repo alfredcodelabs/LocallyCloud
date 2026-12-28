@@ -977,23 +977,32 @@ impl InternalDispatcher {
         if let Some(meter) = &self.meter {
             meter.record(decision.service_name.as_str(), bytes_in);
         }
-        let protocol = registry
-            .lookup(&decision.service_name)
-            .map(|entry| {
-                entry
+        let (default_protocol, ingress) = registry.lookup(&decision.service_name).map_or(
+            (AwsProtocol::RestJson, None),
+            |entry| {
+                let ingress = entry
                     .handler
                     .as_deref()
-                    .and_then(|handler| handler.ingress_error_protocol(uri.path()))
-                    .unwrap_or(entry.metadata.protocol)
-            })
-            .unwrap_or(AwsProtocol::RestJson);
-        let operation = safe_operation(
-            decision.service_name.as_str(),
-            method,
-            uri,
-            x_amz_target.as_deref(),
-            &body,
+                    .and_then(|handler| handler.ingress_metadata(method, uri.path()));
+                (entry.metadata.protocol, ingress)
+            },
         );
+        let (protocol, operation) = match ingress {
+            Some(metadata) => (
+                metadata.protocol,
+                metadata.operation.unwrap_or("Unknown").to_owned(),
+            ),
+            None => (
+                default_protocol,
+                safe_operation(
+                    decision.service_name.as_str(),
+                    method,
+                    uri,
+                    x_amz_target.as_deref(),
+                    &body,
+                ),
+            ),
+        };
         let resource = crate::activity::resource_name(decision.service_name.as_str(), &path, &body);
         // This excludes only dashboard reads from diagnostics, never from the audit observer.
         let dashboard_read = headers
