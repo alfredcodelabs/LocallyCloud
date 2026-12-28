@@ -322,25 +322,33 @@ impl Persistence {
                     }) {
                         value.spec.guest_port = image.port;
                     }
+                    let terminating = value.termination_pending();
                     if recover_orphans && value.state != InstanceState::Terminated {
-                        value.resume_on_restart |= value.state == InstanceState::Running;
-                        if value.resume_on_restart {
+                        if terminating || value.state != InstanceState::Stopped {
+                            pending_recovery.insert(id.clone(), (account.clone(), region.clone()));
+                        }
+                        if !terminating
+                            && (value.resume_on_restart || value.state == InstanceState::Running)
+                        {
+                            value.resume_on_restart = true;
                             pending_resumes
                                 .insert(id.clone(), (value.owner.clone(), region.clone()));
                         }
                     }
-                    value.state = match value.state {
-                        InstanceState::Terminated | InstanceState::Stopped => value.state,
-                        InstanceState::Pending
-                        | InstanceState::Running
-                        | InstanceState::ShuttingDown
-                        | InstanceState::Stopping => {
-                            if recover_orphans {
-                                pending_recovery
-                                    .insert(id.clone(), (account.clone(), region.clone()));
-                                InstanceState::Stopping
-                            } else {
-                                InstanceState::Stopped
+                    value.state = if terminating {
+                        InstanceState::ShuttingDown
+                    } else {
+                        match value.state {
+                            InstanceState::Terminated | InstanceState::Stopped => value.state,
+                            InstanceState::Pending
+                            | InstanceState::Running
+                            | InstanceState::ShuttingDown
+                            | InstanceState::Stopping => {
+                                if recover_orphans {
+                                    InstanceState::Stopping
+                                } else {
+                                    InstanceState::Stopped
+                                }
                             }
                         }
                     };

@@ -155,7 +155,7 @@ impl Ec2Handler {
         ) {
             return Err(pending_error());
         }
-        if self.has_ecs_termination_intent(scope, id)? {
+        if self.has_termination_intent(scope, id)? {
             self.mark_terminated(scope, id, None).await?;
         } else {
             self.commit_control_state(

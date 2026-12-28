@@ -1861,6 +1861,62 @@ async fn orphan_recovery_is_scoped_retryable_and_empty_after_a_clean_restart() {
 }
 
 #[tokio::test]
+async fn interrupted_termination_retries_root_volume_cleanup_without_ecs_registration() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let runtime = Arc::new(RecoveringRuntime {
+        guest: super::tests::mock_runtime(false).await,
+        attempts: AtomicUsize::new(0),
+        fail: AtomicBool::new(false),
+        ecs_boot: None,
+    });
+    let db = TestDb::new();
+    let mut handler = db.handler(7).unwrap();
+    handler.runtime = Some(runtime.clone());
+    let (_, subnet, _) = super::tests::instance_network(&handler).await;
+    let parameter = match Architecture::NATIVE {
+        Architecture::X86_64 => {
+            "/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id"
+        }
+        Architecture::Arm64 => {
+            "/aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id"
+        }
+    };
+    let ami = public_image_parameter(parameter).unwrap();
+    let launched = ok(&handler, &format!("Action=RunInstances&ImageId={ami}&InstanceType={TEST_INSTANCE_TYPE}&MinCount=1&MaxCount=1&SubnetId={subnet}")).await;
+    let instance = id(&launched, "instanceId");
+    let volume = id(&launched, "volumeId");
+    let describe = format!("Action=DescribeInstances&InstanceId.1={instance}");
+    let describe_volume = format!("Action=DescribeVolumes&VolumeId.1={volume}");
+    let terminate = format!("Action=TerminateInstances&InstanceId.1={instance}");
+
+    runtime.fail.store(true, Ordering::Relaxed);
+    assert_eq!(call(&handler, "111", "us-east-1", &terminate).await.0, 500);
+    ok(&handler, &describe_volume).await;
+    drop(handler);
+
+    let restored = Arc::new(db.handler_with_runtime(7, Some(runtime.clone())).unwrap());
+    restored.start_orphan_recovery().unwrap().await.unwrap();
+    assert!(runtime.instance_running(&instance).await);
+    ok(&restored, &describe_volume).await;
+    drop(restored);
+
+    runtime.fail.store(false, Ordering::Relaxed);
+    let recovered = Arc::new(db.handler_with_runtime(7, Some(runtime.clone())).unwrap());
+    recovered.start_orphan_recovery().unwrap().await.unwrap();
+    let observed = ok(&recovered, &describe).await;
+    assert!(observed.contains("<name>terminated</name>"), "{observed}");
+    let (status, error) = call(&recovered, "111", "us-east-1", &describe_volume).await;
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("InvalidVolume.NotFound"));
+    assert!(!runtime.instance_running(&instance).await);
+    ok(&recovered, &terminate).await;
+    let clean = Arc::new(db.handler_with_runtime(7, Some(runtime.clone())).unwrap());
+    assert!(clean.start_orphan_recovery().is_none());
+    assert_eq!(runtime.attempts.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn connected_host_termination_intent_recovers_after_an_interrupted_stop() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let runtime = Arc::new(RecoveringRuntime {

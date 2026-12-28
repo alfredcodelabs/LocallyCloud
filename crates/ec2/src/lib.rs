@@ -337,12 +337,21 @@ struct Instance {
     tags: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<InstanceProfileBinding>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    termination_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ecs_termination: Option<EcsHostTermination>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     resume_on_restart: bool,
     #[serde(skip)]
     endpoint: Option<SocketAddr>,
+}
+
+impl Instance {
+    fn termination_pending(&self) -> bool {
+        self.state != InstanceState::Terminated
+            && (self.termination_requested || self.ecs_termination.is_some())
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -2960,6 +2969,7 @@ impl Ec2Handler {
                 state: InstanceState::Pending,
                 tags,
                 profile,
+                termination_requested: false,
                 ecs_termination: None,
                 resume_on_restart: false,
                 endpoint: None,
@@ -3357,6 +3367,7 @@ impl Ec2Handler {
                     }
                     instance.state = InstanceState::ShuttingDown;
                     instance.endpoint = None;
+                    instance.termination_requested = true;
                     instance.resume_on_restart = false;
                     proposed.entry(key).or_default().push(instance);
                 }
@@ -3504,6 +3515,7 @@ impl Ec2Handler {
                     let mut instance = instance.clone();
                     instance.state = InstanceState::Terminated;
                     instance.endpoint = None;
+                    instance.termination_requested = false;
                     instance.resume_on_restart = false;
                     if let Some(termination) = &mut instance.ecs_termination {
                         termination.completed_at = Some(std::time::SystemTime::now());
@@ -3573,11 +3585,7 @@ impl Ec2Handler {
         .map_err(|_| Ec2Error::new("InternalError", "EC2 shutdown worker unavailable"))?
     }
 
-    fn has_ecs_termination_intent(
-        &self,
-        key: &(String, String),
-        id: &str,
-    ) -> Result<bool, Ec2Error> {
+    fn has_termination_intent(&self, key: &(String, String), id: &str) -> Result<bool, Ec2Error> {
         let state = self
             .scopes
             .lock()
@@ -3585,7 +3593,7 @@ impl Ec2Handler {
         Ok(state
             .get(key)
             .and_then(|scope| scope.instances.get(id))
-            .is_some_and(|instance| instance.ecs_termination.is_some()))
+            .is_some_and(Instance::termination_pending))
     }
 
     pub async fn shutdown(&self) {
@@ -3637,7 +3645,7 @@ impl Ec2Handler {
                 );
                 continue;
             }
-            let result = match self.has_ecs_termination_intent(&key, &id) {
+            let result = match self.has_termination_intent(&key, &id) {
                 Ok(true) => self.mark_terminated(&key, &id, None).await,
                 Ok(false) => {
                     self.record_shutdown_state(&key, &id, InstanceState::Stopped)
