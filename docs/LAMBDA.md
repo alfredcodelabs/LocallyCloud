@@ -68,6 +68,9 @@ host certificate trust is unchanged. Custom CA paths must be absolute guest
 paths. The isolated non-VPC path exposes the local AWS endpoint, not general
 outbound Internet access.
 
+Use [strict IAM](SETUP.md#strict-iam-credentials) when a function needs its
+execution role to read S3 buckets that require authenticated access.
+
 As in AWS, `HOME` is not set unless the function or its image defines it. Libraries
 that need a home directory (for example DuckDB) must be configured with a writable
 path such as `/tmp`. The guest still runs as UID 0 inside its user namespace, whereas

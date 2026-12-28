@@ -364,6 +364,9 @@ supported range and actual column count. This is a local safety bound, not an AW
 
 ### Athena and DuckDB
 
+Query executions, workgroups and engine versions accept both
+[REST-JSON and JSON 1.1 clients](https://docs.aws.amazon.com/athena/latest/ug/sdk-request-format.html).
+
 The built-in reader supports constant SELECTs and single-table projection, `SELECT *`,
 filters, `COUNT` and exact integer `SUM`. Glue text tables support flat JSONL,
 LazySimpleSerDe with a single-byte delimiter, and OpenCSVSerde with default
@@ -632,14 +635,16 @@ upload. Cookie-mode auth and explicit trusted origins are unsupported.
 - **ALB.** HTTP targets and health checks. HTTPS listeners use one imported
   ACM certificate and `ELBSecurityPolicy-TLS13-1-2-2021-06` with HTTP/1.1.
 - **CloudFront.** Origins are limited to S3, regional API Gateway over HTTPS,
-  and same-account ALBs. Internet-facing ALBs need listener ingress from
-  `127.0.0.1/32`. Use the published address for HTTP. For HTTPS, point one
-  Route 53 A record to it and use a matching certificate trusted by the
-  emulator, for example through `SSL_CERT_FILE`.
+  local Amplify Hosting sites and same-account ALBs. Internet-facing ALBs need
+  listener ingress from `127.0.0.1/32`. Use the published address for HTTP.
+  For HTTPS, point one Route 53 A record to it and use a matching certificate
+  trusted by the emulator, for example through `SSL_CERT_FILE`.
   For internal ALBs, use `VpcOriginConfig` with `http-only` or `https-only`.
   Allow `com.amazonaws.global.cloudfront.origin-facing` on the listener port.
   The VPC needs an internet gateway and a private subnet with a free IPv4
-  address. Managed ENIs, managed security groups, custom cache policies and
+  address. Policies that forward the viewer's `Host` require an ALB or Amplify
+  Hosting origin. Amplify policies require a Hosting origin.
+  Managed ENIs, managed security groups, custom cache policies and
   edge response compression are unsupported.
 
 ## Persistence and limits

@@ -38,6 +38,9 @@ Time scale `0.01` makes one retry second last 10 ms and reduces event age propor
 > capacity above the experiment's demand. Increasing an execution quota does not
 > increase the memory budget.
 
+For a scaled test on a host with enough RAM, use
+`LOCALLYCLOUD_COMPUTE_MEMORY_BUDGET_MB=10240` for a 10 GiB Lambda budget.
+
 ## Diagnosis
 
 | Signal | Meaning |

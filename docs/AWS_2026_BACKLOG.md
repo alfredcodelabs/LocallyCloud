@@ -5,6 +5,8 @@ Recorded December 6, 2026; updated December 7 with DynamoDB implementation work
 and a dedicated EventBridge review. Announcement coverage runs through December 6. Dates
 below are launch announcements, not dates when documentation was refreshed.
 
+See the [service guide](SERVICES.md#amplify-hosting) for current Amplify support.
+
 ## Lambda first
 
 | Announcement | Date | LocallyCloud status |

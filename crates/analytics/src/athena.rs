@@ -18,7 +18,9 @@ use locallycloud_core::integration::identity::{
     trusted_role, CallerIdentity, IdentityPropagator, PRINCIPAL_HEADER,
 };
 use locallycloud_core::integration::RequestIdentity;
-use locallycloud_core::registry::{AwsProtocol, ServiceName, ServiceRegistry};
+#[cfg(test)]
+use locallycloud_core::registry::AwsProtocol;
+use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::Field as ParquetField;
 use quick_xml::events::Event;
@@ -43,6 +45,7 @@ mod sql;
 mod unload;
 #[cfg(test)]
 mod unload_tests;
+mod wire;
 pub(crate) mod workgroups;
 use duckdb::IcebergQueryEngine;
 pub use duckdb::{DuckDbEngine, DuckDbInstallation, DuckDbSource};
@@ -304,17 +307,8 @@ impl AthenaHandler {
     }
 
     async fn process(&self, request: &ServiceRequest) -> Result<Value, AthenaError> {
-        if request.method != Method::POST
-            || request.uri.path() != "/"
-            || request.uri.query().is_some()
-        {
-            return Err(AthenaError::InvalidRequest(
-                "Athena only accepts POST requests at /".into(),
-            ));
-        }
-        validate_content_type(&request.headers)?;
-        let operation = target(&request.headers)?;
-        let caller = self.authorize(request, operation)?;
+        let (operation, body) = wire::Protocol::for_request(request).decode(request)?;
+        let caller = self.authorize(request, operation, &body)?;
         let scope = Scope::new(&request.account_id, &request.region);
         if matches!(
             operation,
@@ -323,7 +317,7 @@ impl AthenaHandler {
             let state = Arc::clone(&self.state);
             let role_scope = scope.clone();
             let role_operation = operation.to_owned();
-            let body = request.body.clone();
+            let body = body.clone();
             let required = tokio::task::spawn_blocking(move || {
                 workgroups::requires_service_role(&state, &role_scope, &role_operation, &body)
             })
@@ -346,7 +340,6 @@ impl AthenaHandler {
             let handler = self.clone();
             let scope = Scope::new(&request.account_id, &request.region);
             let operation = operation.to_owned();
-            let body = request.body.clone();
             return tokio::task::spawn_blocking(move || {
                 let _gate = handler
                     .lifecycle
@@ -363,19 +356,19 @@ impl AthenaHandler {
         match operation {
             "ListQueryExecutions" => {
                 let state = Arc::clone(&self.state);
-                let input = decode(&request.body)?;
+                let input = decode(&body)?;
                 tokio::task::spawn_blocking(move || state.query_history.list(&state, &scope, input))
                     .await
                     .map_err(|_| AthenaError::Internal)?
             }
             "StartQueryExecution" => {
-                self.start_query_execution(decode(&request.body)?, request, caller)
+                self.start_query_execution(decode(&body)?, request, caller)
                     .await
             }
-            "GetQueryExecution" => self.get_query_execution(decode(&request.body)?, request),
+            "GetQueryExecution" => self.get_query_execution(decode(&body)?, request),
             "StopQueryExecution" => {
                 let handler = self.clone();
-                let input = decode(&request.body)?;
+                let input = decode(&body)?;
                 tokio::task::spawn_blocking(move || handler.stop_query_execution(input, &scope))
                     .await
                     .map_err(|_| AthenaError::Internal)?
@@ -384,7 +377,7 @@ impl AthenaHandler {
                 "GetQueryResultStream (Arrow streaming) is not supported by native Athena".into(),
             )),
             "GetQueryResults" => {
-                self.get_query_results(decode(&request.body)?, request, caller.as_ref())
+                self.get_query_results(decode(&body)?, request, caller.as_ref())
                     .await
             }
             _ => Err(AthenaError::InvalidRequest(
@@ -438,6 +431,7 @@ impl AthenaHandler {
         &self,
         request: &ServiceRequest,
         operation: &str,
+        body: &[u8],
     ) -> Result<Option<AthenaCaller>, AthenaError> {
         let Some(registry) = self.registry.upgrade() else {
             return Err(AthenaError::Internal);
@@ -484,10 +478,10 @@ impl AthenaHandler {
             },
             delegated_identity,
         };
-        let input: Value = if request.body.is_empty() {
+        let input: Value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(&request.body)
+            serde_json::from_slice(body)
                 .map_err(|_| AthenaError::InvalidRequest("Request body is invalid".into()))?
         };
         let work_group = input
@@ -1115,10 +1109,11 @@ impl NativeHandler for AthenaHandler {
     }
 
     async fn handle(&self, request: ServiceRequest) -> Response {
+        let protocol = wire::Protocol::for_request(&request);
         match self.process(&request).await {
             Ok(value) => Response::builder()
                 .status(200)
-                .header(http::header::CONTENT_TYPE, CONTENT_TYPE)
+                .header(http::header::CONTENT_TYPE, protocol.content_type())
                 .header("x-amzn-RequestId", &request.request_id)
                 .body(Body::from(value.to_string()))
                 .expect("Athena JSON response is valid"),
@@ -1129,7 +1124,8 @@ impl NativeHandler for AthenaHandler {
                 };
                 let mut rendered = AwsError::from(error)
                     .with_request_id(request.request_id)
-                    .render(AwsProtocol::Json11);
+                    .with_rest_json_message_key("Message")
+                    .render(protocol.error_protocol());
                 if let Some(code) = detail {
                     let mut body: Value =
                         serde_json::from_str(&rendered.body).expect("rendered JSON error is valid");
@@ -1327,28 +1323,14 @@ fn validate_start(input: &StartQueryExecutionRequest) -> Result<(), AthenaError>
     Ok(())
 }
 
-fn validate_content_type(headers: &HeaderMap) -> Result<(), AthenaError> {
-    let media_type = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim);
-    if media_type.is_some_and(|value| value.eq_ignore_ascii_case(CONTENT_TYPE)) {
-        Ok(())
-    } else {
-        Err(AthenaError::InvalidRequest(format!(
-            "Content-Type must be {CONTENT_TYPE}"
-        )))
-    }
-}
-
 fn target(headers: &HeaderMap) -> Result<&str, AthenaError> {
     let target = headers
         .get("x-amz-target")
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| AthenaError::InvalidRequest("X-Amz-Target is required".into()))?;
     target
-        .strip_prefix("AmazonAthena.")
+        .strip_prefix(TARGET_PREFIX)
+        .and_then(|value| value.strip_prefix('.'))
         .filter(|operation| !operation.is_empty() && !operation.contains('.'))
         .ok_or_else(|| AthenaError::InvalidRequest("X-Amz-Target is invalid".into()))
 }
@@ -3898,7 +3880,7 @@ mod tests {
         let handler = AthenaHandler::new(Arc::downgrade(&registry));
         let mut request = role_request();
         let caller = handler
-            .authorize(&request, "GetQueryResults")
+            .authorize(&request, "GetQueryResults", &request.body)
             .unwrap()
             .unwrap();
         let calls = evaluator.calls.lock().unwrap();
@@ -3913,7 +3895,7 @@ mod tests {
             .headers
             .remove("x-locallycloud-verified-internal-scope");
         assert!(matches!(
-            handler.authorize(&request, "GetQueryResults"),
+            handler.authorize(&request, "GetQueryResults", &request.body),
             Err(AthenaError::AccessDenied)
         ));
         request.headers.insert(
@@ -3922,7 +3904,7 @@ mod tests {
         );
         request.account_id = "999999999999".into();
         assert!(matches!(
-            handler.authorize(&request, "GetQueryResults"),
+            handler.authorize(&request, "GetQueryResults", &request.body),
             Err(AthenaError::AccessDenied)
         ));
         request.account_id = ACCOUNT_ID.into();
@@ -3931,7 +3913,7 @@ mod tests {
             HeaderValue::from_static("arn:aws:iam::000000000000:role/denied/sfn"),
         );
         assert!(matches!(
-            handler.authorize(&request, "GetQueryResults"),
+            handler.authorize(&request, "GetQueryResults", &request.body),
             Err(AthenaError::AccessDenied)
         ));
     }
@@ -3941,7 +3923,7 @@ mod tests {
         let (registry, evaluator) = strict_registry();
         let handler = AthenaHandler::new(Arc::downgrade(&registry));
         let caller = handler
-            .authorize(&role_request(), "StartQueryExecution")
+            .authorize(&role_request(), "StartQueryExecution", &[])
             .unwrap()
             .unwrap();
         let weak = Arc::downgrade(&registry);
@@ -4003,7 +3985,7 @@ mod tests {
             ),
         );
         assert!(matches!(
-            handler.authorize(&request, "GetQueryResults"),
+            handler.authorize(&request, "GetQueryResults", &request.body),
             Err(AthenaError::AccessDenied)
         ));
         request.headers.insert(
@@ -4011,7 +3993,7 @@ mod tests {
             HeaderValue::from_static("1"),
         );
         let caller = handler
-            .authorize(&request, "GetQueryResults")
+            .authorize(&request, "GetQueryResults", &request.body)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -4146,7 +4128,7 @@ mod tests {
         let mut handler = AthenaHandler::new(Arc::downgrade(&registry));
         let request = role_request();
         let reader = handler
-            .authorize(&request, "GetQueryResults")
+            .authorize(&request, "GetQueryResults", &request.body)
             .unwrap()
             .unwrap();
         handler.queries.insert(

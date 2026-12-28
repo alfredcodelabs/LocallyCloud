@@ -86,10 +86,10 @@ Known services start as `Proxied` and become `Native` when their handler registe
 Proxying requires a configured, reachable fallback. Check `/_locallycloud/status`
 or [startup wiring](crates/server/src/main.rs).
 
-Implemented native handlers are cheap at idle, so the binary registers the available native
-services by default. Per-service background work (SQS visibility timers, EventBridge scheduler,
-retries) must start lazily on first relevant use, never at registration, so idle services consume
-no background CPU.
+Register native handlers at startup and initialize optional dependencies on first use.
+Resume durable work when due. Inject dependencies through constructors and keep
+failures scoped to the affected capability. See the dependency injection and failure
+isolation rules in `.agents/rules/code.md` when the local harness is available.
 
 ### Persistence
 
@@ -154,7 +154,6 @@ services already in the [service catalog](docs/SERVICES.md).
   `code-rules` slice of `whitebox-review`.
 - Write all repository documentation in English. Exception: agent skills under
   `.agents/skills/` may be written in Spanish.
-- Constructor injection / explicit wiring; avoid hidden globals.
 - Prefer self-explanatory code over comments; always use braces in conditionals.
 - Parse client strings into enums at the boundary; match on enums internally.
 - Follow existing locallycloud patterns; copy before inventing.

@@ -2822,6 +2822,7 @@ dependencies = [
  "locallycloud-s3",
  "locallycloud-state",
  "parquet",
+ "percent-encoding",
  "quick-xml",
  "rusqlite",
  "serde",

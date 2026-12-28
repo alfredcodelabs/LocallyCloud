@@ -75,12 +75,21 @@ needs the [optional host tools and runtime packs](#optional-runtime-dependencies
 
 ### User-only installation without sudo
 
-For an LLM agent or a user without administrator access, install the executable under your home directory. From a source checkout with the build dependencies already available:
+Install LocallyCloud in your home directory from a source checkout with the build
+dependencies already available.
 
 ```sh
 cargo build --release --locked -p locallycloud
 install -Dm755 target/release/locallycloud "$HOME/.local/bin/locallycloud"
 export PATH="$HOME/.local/bin:$PATH"
+```
+
+To add the dashboard to your application menu, install the launcher and icon.
+
+```sh
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+install -Dm644 packaging/assets/locallycloud.desktop "$data_home/applications/locallycloud.desktop"
+install -Dm644 packaging/assets/locallycloud-128.png "$data_home/icons/hicolor/128x128/apps/locallycloud.png"
 ```
 
 Alternatively, on a supported Debian or Ubuntu host with the required system libraries already installed, extract the downloaded `.deb` for that host's architecture without registering a system package:
@@ -216,6 +225,7 @@ use the environment variables below.
 | `rds` | `data_dir` (absolute path; default XDG data directory), `pg_bin_dir` (optional host PostgreSQL bin directory; relative paths resolve from the startup working directory) |
 | `rds.runtime` | `tool_check_timeout_secs` (default 5, range 1–300), `command_timeout_secs` (60, range 1–3600), `connect_timeout_secs` (5, range 1–300), `startup_timeout_secs` (30, range 1–3600), `shutdown_timeout_secs` (30, range 1–3600), `poll_interval_ms` (25, range 1–10000) |
 | `route53` | `dns_bind` (optional loopback socket address; DNS disabled when omitted), `dns_tcp_timeout_secs` (2, range 1–300), `dns_max_tcp_connections` (32, range 1–1024) |
+| `cloudfront` | `viewer_countries` maps socket peer IPs to two uppercase country letters, for example `{"127.0.0.2":"AR","127.0.0.3":"GB"}`. Policies that select viewer country use the mapped value in both the cache key and the origin request. Default `{}`. |
 | `ecr` | `upload_idle_timeout_secs` (3600, range 1–86400), applied to pending upload sessions and stalled request bodies |
 | `cloudformation` | `operation_capacity`: concurrent stack operations (default 4, range 1–64); the same stack remains mutually exclusive. `custom_resource_poll_interval_ms` (100, range 1–1000) |
 | `s3` | `notification_queue_capacity` (default 1024, range 1–16384), `notification_retry_interval_ms` (1000, range 100–60000), `kms_call_timeout_ms` (3000, range 1–60000) |
@@ -550,6 +560,14 @@ For either user-only installation above:
 
 ```sh
 rm -f -- "$HOME/.local/bin/locallycloud"
+```
+
+If you installed the dashboard launcher, remove its files from
+`$XDG_DATA_HOME` or `~/.local/share`.
+
+```sh
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+rm -f -- "$data_home/applications/locallycloud.desktop" "$data_home/icons/hicolor/128x128/apps/locallycloud.png"
 ```
 
 If you used Debian package extraction, also remove its extraction directory:
