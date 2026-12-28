@@ -13,6 +13,7 @@ locallycloud-state.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 http.workspace = true
+httpdate.workspace = true
 bytes.workspace = true
 serde_json.workspace = true
 serde.workspace = true

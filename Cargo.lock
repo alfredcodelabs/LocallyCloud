@@ -2990,6 +2990,7 @@ dependencies = [
  "axum",
  "bytes",
  "http",
+ "httpdate",
  "locallycloud-core",
  "locallycloud-state",
  "quick-xml",

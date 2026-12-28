@@ -13,6 +13,14 @@ pub(super) const CACHING_DISABLED_ID: &str = "4135ea2d-6df8-44a3-9df3-4b5a84be39
 pub(super) const CACHING_OPTIMIZED_ID: &str = "658327ea-f89d-4fab-a63d-7e88639e58f6";
 pub(super) const CACHING_UNCOMPRESSED_ID: &str = "b2884449-e4de-46a7-ac36-70bc7f1ddd6d";
 pub(super) const MEDIA_PACKAGE_ID: &str = "08627262-05a9-4f76-9ded-b50ca2e3a84f";
+pub(super) const ORIGIN_CACHE_CONTROL_ID: &str = "83da9c7e-98b4-4e11-a168-04f0df8e2c65";
+pub(super) const ORIGIN_CACHE_CONTROL_QUERY_ID: &str = "4cc15a8a-d715-48a4-82b8-cc0b614638fe";
+
+enum QueryStrings {
+    None,
+    All,
+    Allowlist(&'static [&'static str]),
+}
 
 pub(super) struct ManagedCachePolicy {
     id: &'static str,
@@ -21,10 +29,32 @@ pub(super) struct ManagedCachePolicy {
     pub(super) default_ttl: u64,
     pub(super) max_ttl: u64,
     headers: &'static [HeaderName],
-    query_strings: &'static [&'static str],
+    query_strings: QueryStrings,
+    pub(super) cookies: bool,
     gzip: bool,
     brotli: bool,
 }
+
+static ORIGIN_CACHE_CONTROL_HEADERS: [HeaderName; 5] = [
+    header::HOST,
+    header::ORIGIN,
+    HeaderName::from_static("x-http-method-override"),
+    HeaderName::from_static("x-http-method"),
+    HeaderName::from_static("x-method-override"),
+];
+
+const ORIGIN_CACHE_CONTROL: ManagedCachePolicy = ManagedCachePolicy {
+    id: ORIGIN_CACHE_CONTROL_ID,
+    name: "Managed-UseOriginCacheControlHeaders",
+    min_ttl: 0,
+    default_ttl: 0,
+    max_ttl: 31_536_000,
+    headers: &ORIGIN_CACHE_CONTROL_HEADERS,
+    query_strings: QueryStrings::None,
+    cookies: true,
+    gzip: true,
+    brotli: true,
+};
 
 const POLICIES: &[ManagedCachePolicy] = &[
     ManagedCachePolicy {
@@ -34,7 +64,8 @@ const POLICIES: &[ManagedCachePolicy] = &[
         default_ttl: 86_400,
         max_ttl: 31_536_000,
         headers: &[header::ORIGIN],
-        query_strings: &["aws.manifestfilter", "start", "end", "m"],
+        query_strings: QueryStrings::Allowlist(&["aws.manifestfilter", "start", "end", "m"]),
+        cookies: false,
         gzip: true,
         brotli: false,
     },
@@ -45,9 +76,16 @@ const POLICIES: &[ManagedCachePolicy] = &[
         default_ttl: 0,
         max_ttl: 0,
         headers: &[],
-        query_strings: &[],
+        query_strings: QueryStrings::None,
+        cookies: false,
         gzip: false,
         brotli: false,
+    },
+    ManagedCachePolicy {
+        id: ORIGIN_CACHE_CONTROL_QUERY_ID,
+        name: "Managed-UseOriginCacheControlHeaders-QueryStrings",
+        query_strings: QueryStrings::All,
+        ..ORIGIN_CACHE_CONTROL
     },
     ManagedCachePolicy {
         id: CACHING_OPTIMIZED_ID,
@@ -56,10 +94,12 @@ const POLICIES: &[ManagedCachePolicy] = &[
         default_ttl: 86_400,
         max_ttl: 31_536_000,
         headers: &[],
-        query_strings: &[],
+        query_strings: QueryStrings::None,
+        cookies: false,
         gzip: true,
         brotli: true,
     },
+    ORIGIN_CACHE_CONTROL,
     ManagedCachePolicy {
         id: CACHING_UNCOMPRESSED_ID,
         name: "Managed-CachingOptimizedForUncompressedObjects",
@@ -67,7 +107,8 @@ const POLICIES: &[ManagedCachePolicy] = &[
         default_ttl: 86_400,
         max_ttl: 31_536_000,
         headers: &[],
-        query_strings: &[],
+        query_strings: QueryStrings::None,
+        cookies: false,
         gzip: false,
         brotli: false,
     },
@@ -87,28 +128,21 @@ impl CacheKey {
     ) -> Result<Self, http::uri::InvalidUri> {
         let mut headers = Vec::new();
         if let Some(policy) = policy {
-            let mut separator = '?';
-            for pair in viewer
-                .uri
-                .query()
-                .into_iter()
-                .flat_map(|query| query.split('&'))
-            {
-                let name = pair.split_once('=').map_or(pair, |(name, _)| name);
-                if policy.query_strings.contains(&name) {
-                    path.push(separator);
-                    path.push_str(pair);
-                    separator = '&';
-                }
-            }
+            policy.query_strings.append(&mut path, viewer.uri.query());
             for name in policy.headers {
                 headers.extend(
                     viewer
                         .headers
                         .get_all(name)
                         .iter()
+                        .take(if *name == header::HOST { 1 } else { usize::MAX })
                         .map(|value| (name.clone(), value.clone())),
                 );
+            }
+            if policy.cookies {
+                if let Some(cookies) = canonical_cookies(&viewer.headers) {
+                    headers.push((header::COOKIE, cookies));
+                }
             }
             if let Some(encoding) = policy.accept_encoding(&viewer.headers) {
                 headers.push((header::ACCEPT_ENCODING, encoding));
@@ -166,6 +200,73 @@ impl CacheKey {
     }
 }
 
+impl QueryStrings {
+    fn append(&self, path: &mut String, query: Option<&str>) {
+        let Some(query) = query else { return };
+        match self {
+            Self::None => {}
+            Self::All => {
+                path.push('?');
+                path.push_str(query);
+            }
+            Self::Allowlist(names) => {
+                let mut separator = '?';
+                for pair in query.split('&') {
+                    let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+                    if names.contains(&name) {
+                        path.push(separator);
+                        path.push_str(pair);
+                        separator = '&';
+                    }
+                }
+            }
+        }
+    }
+
+    fn xml(&self) -> String {
+        match self {
+            Self::None => "<QueryStringBehavior>none</QueryStringBehavior>".into(),
+            Self::All => "<QueryStringBehavior>all</QueryStringBehavior>".into(),
+            Self::Allowlist(names) => {
+                selection_xml("QueryStringBehavior", "QueryStrings", names.iter().copied())
+            }
+        }
+    }
+}
+
+fn canonical_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut cookies = Vec::new();
+    for header in headers.get_all(header::COOKIE) {
+        for pair in header.to_str().ok()?.split(';').map(str::trim) {
+            let (name, value) = pair.split_once('=')?;
+            let octets = value
+                .strip_prefix('"')
+                .and_then(|quoted| quoted.strip_suffix('"'))
+                .unwrap_or(value);
+            if HeaderName::from_bytes(name.as_bytes()).is_err()
+                || !octets.bytes().all(|byte| matches!(byte, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+            {
+                return None;
+            }
+            if !name.starts_with('$') {
+                cookies.push((name, pair));
+            }
+        }
+    }
+    if cookies.is_empty() {
+        return None;
+    }
+    cookies.sort_by_key(|&(name, _)| name);
+    HeaderValue::from_str(
+        &cookies
+            .into_iter()
+            .map(|(_, pair)| pair)
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+    .ok()
+}
+
 fn accepts_encoding(value: &str, encoding: &str) -> bool {
     let mut parts = value.split(';').map(str::trim);
     parts
@@ -200,6 +301,10 @@ pub(super) fn managed(id: &str) -> Option<&'static ManagedCachePolicy> {
 }
 
 impl ManagedCachePolicy {
+    pub(super) fn forwards_host(&self) -> bool {
+        self.headers.contains(&header::HOST)
+    }
+
     fn accept_encoding(&self, headers: &HeaderMap) -> Option<HeaderValue> {
         if !self.gzip && !self.brotli {
             return None;
@@ -237,11 +342,8 @@ impl ManagedCachePolicy {
             "Headers",
             self.headers.iter().map(HeaderName::as_str),
         );
-        let query = selection_xml(
-            "QueryStringBehavior",
-            "QueryStrings",
-            self.query_strings.iter().copied(),
-        );
+        let query = self.query_strings.xml();
+        let cookies = if self.cookies { "all" } else { "none" };
         format!(
             "<CachePolicyConfig xmlns=\"{NS}\"><Name>{name}</Name>\
              <DefaultTTL>{default_ttl}</DefaultTTL><MaxTTL>{max_ttl}</MaxTTL><MinTTL>{min_ttl}</MinTTL>\
@@ -249,7 +351,7 @@ impl ManagedCachePolicy {
              <EnableAcceptEncodingGzip>{gzip}</EnableAcceptEncodingGzip>\
              <EnableAcceptEncodingBrotli>{brotli}</EnableAcceptEncodingBrotli>\
              <HeadersConfig>{headers}</HeadersConfig>\
-             <CookiesConfig><CookieBehavior>none</CookieBehavior></CookiesConfig>\
+             <CookiesConfig><CookieBehavior>{cookies}</CookieBehavior></CookiesConfig>\
              <QueryStringsConfig>{query}</QueryStringsConfig>\
              </ParametersInCacheKeyAndForwardedToOrigin></CachePolicyConfig>"
         )

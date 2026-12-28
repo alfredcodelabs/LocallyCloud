@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::response::Response;
 use bytes::Bytes;
-use http::{uri::Authority, HeaderMap, Method, StatusCode, Uri};
+use http::{header, uri::Authority, HeaderMap, Method, StatusCode, Uri};
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
 use locallycloud_core::integration::authorization::AuthorizationRequest;
 use locallycloud_core::integration::identity::trusted_role;
@@ -61,6 +61,7 @@ const VIEWER_RESPONSE_HEADERS: &[&str] = &[
     "etag",
     "last-modified",
     "cache-control",
+    "expires",
 ];
 
 #[derive(Clone, Copy)]
@@ -84,6 +85,10 @@ impl CachePolicy {
         }
     }
 
+    fn forwards_cookies(self) -> bool {
+        self.managed().is_some_and(|policy| policy.cookies)
+    }
+
     fn success_ttl(self, headers: &HeaderMap) -> Duration {
         match self {
             Self::Legacy(ttl) => {
@@ -97,7 +102,18 @@ impl CachePolicy {
                 if policy.min_ttl == 0 && prohibits_caching(headers) {
                     return Duration::ZERO;
                 }
-                let seconds = origin_cache_age(headers).unwrap_or(policy.default_ttl);
+                let seconds = origin_cache_age(headers)
+                    .or_else(|| {
+                        let expires = headers.get(header::EXPIRES)?.to_str().ok()?;
+                        let expires = httpdate::parse_http_date(expires).ok()?;
+                        Some(
+                            expires
+                                .duration_since(SystemTime::now())
+                                .unwrap_or_default()
+                                .as_secs(),
+                        )
+                    })
+                    .unwrap_or(policy.default_ttl);
                 Duration::from_secs(
                     seconds.clamp(policy.min_ttl, policy.max_ttl.min(MAX_CACHE_TTL_SECONDS)),
                 )
@@ -149,6 +165,14 @@ fn prohibits_caching(headers: &HeaderMap) -> bool {
         ["private", "no-store", "no-cache"]
             .iter()
             .any(|directive| name.eq_ignore_ascii_case(directive))
+            && !excludes_set_cookie(directive)
+    })
+}
+
+fn excludes_set_cookie(directive: &str) -> bool {
+    directive.split_once('=').is_some_and(|(name, fields)| {
+        name.trim().eq_ignore_ascii_case("no-cache")
+            && fields.trim().eq_ignore_ascii_case("\"Set-Cookie\"")
     })
 }
 
@@ -210,6 +234,21 @@ struct Cached {
     body: Bytes,
     headers: HeaderMap,
     expires: Instant,
+}
+
+impl Cached {
+    fn size(&self) -> usize {
+        self.body.len()
+            + self
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    std::mem::size_of::<(http::HeaderName, http::HeaderValue)>()
+                        + name.as_str().len()
+                        + value.len()
+                })
+                .sum::<usize>()
+    }
 }
 
 #[derive(Default)]
@@ -729,7 +768,7 @@ impl CloudFrontHandler {
                     .iter()
                     .any(|path| key.matches_invalidation(path));
                 if expired {
-                    removed_bytes += entry.body.len();
+                    removed_bytes += entry.size();
                 }
                 !expired
             });
@@ -897,7 +936,13 @@ impl CloudFrontHandler {
             )
         };
         if let Some(entry) = cached {
-            return cached_response(entry, request.method == Method::HEAD, true);
+            return viewer_response(
+                entry.status,
+                entry.headers,
+                entry.body,
+                request.method == Method::HEAD,
+                true,
+            );
         }
         let Some(registry) = self.registry.upgrade() else {
             return viewer_error(503);
@@ -954,12 +999,15 @@ impl CloudFrontHandler {
             Ok(body) => body,
             Err(_) => return viewer_error(502),
         };
-        let mut result = Response::builder()
-            .status(status)
-            .header("x-cache", "Miss from cloudfront");
+        let mut viewer_headers = HeaderMap::new();
         for &name in VIEWER_RESPONSE_HEADERS {
             if let Some(value) = origin_headers.get(name) {
-                result = result.header(name, value);
+                viewer_headers.insert(name, value.clone());
+            }
+        }
+        if cache_policy.forwards_cookies() {
+            for value in origin_headers.get_all(header::SET_COOKIE) {
+                viewer_headers.append(header::SET_COOKIE, value.clone());
             }
         }
         // Protected reads re-evaluate the bucket policy on every request.
@@ -975,44 +1023,49 @@ impl CloudFrontHandler {
             && request.method == Method::GET
             && body.len() <= MAX_OBJECT_BYTES
             && key.is_retainable()
-            && origin_headers.get("set-cookie").is_none()
+            && (cache_policy.forwards_cookies() || !origin_headers.contains_key(header::SET_COOKIE))
         {
+            let mut entry = Cached {
+                status,
+                body: body.clone(),
+                headers: viewer_headers.clone(),
+                expires: Instant::now() + ttl,
+            };
+            if cache_directives(&origin_headers).any(excludes_set_cookie) {
+                entry.headers.remove(header::SET_COOKIE);
+            }
+            let size = entry.size();
+            if size > MAX_CACHE_BYTES {
+                return viewer_response(status, viewer_headers, body, false, false);
+            }
             let mut state = self.state.lock().await;
             if let Some(dist) = state.distributions.get_mut(id).filter(|d| {
                 d.etag == revision && d.cache_generation == cache_generation && d.config.enabled
             }) {
                 while dist.cache.len() >= MAX_CACHE_ENTRIES
-                    || dist.cache_bytes + body.len() > MAX_CACHE_BYTES
+                    || dist.cache_bytes + size > MAX_CACHE_BYTES
                 {
                     let Some(first) = dist.cache.keys().next().cloned() else {
                         break;
                     };
                     if let Some(removed) = dist.cache.remove(&first) {
-                        dist.cache_bytes -= removed.body.len();
+                        dist.cache_bytes -= removed.size();
                     }
                 }
                 if let Some(old) = dist.cache.remove(&key) {
-                    dist.cache_bytes -= old.body.len();
+                    dist.cache_bytes -= old.size();
                 }
-                dist.cache_bytes += body.len();
-                dist.cache.insert(
-                    key,
-                    Cached {
-                        status,
-                        body: body.clone(),
-                        headers: origin_headers.clone(),
-                        expires: Instant::now() + ttl,
-                    },
-                );
+                dist.cache_bytes += size;
+                dist.cache.insert(key, entry);
             }
         }
-        result
-            .body(if request.method == Method::HEAD {
-                Body::empty()
-            } else {
-                Body::from(body)
-            })
-            .expect("valid response")
+        viewer_response(
+            status,
+            viewer_headers,
+            body,
+            request.method == Method::HEAD,
+            false,
+        )
     }
 }
 
@@ -1200,27 +1253,29 @@ fn viewer_protocol_response(
     }
 }
 
-fn cached_response(entry: Cached, head: bool, hit: bool) -> Response {
-    let mut builder = Response::builder().status(entry.status).header(
+fn viewer_response(
+    status: StatusCode,
+    mut headers: HeaderMap,
+    body: Bytes,
+    head: bool,
+    hit: bool,
+) -> Response {
+    headers.insert(
         "x-cache",
-        if hit {
+        http::HeaderValue::from_static(if hit {
             "Hit from cloudfront"
         } else {
             "Miss from cloudfront"
-        },
+        }),
     );
-    for &name in VIEWER_RESPONSE_HEADERS {
-        if let Some(value) = entry.headers.get(name) {
-            builder = builder.header(name, value);
-        }
-    }
-    builder
-        .body(if head {
-            Body::empty()
-        } else {
-            Body::from(entry.body)
-        })
-        .expect("valid cache response")
+    let mut response = Response::new(if head {
+        Body::empty()
+    } else {
+        Body::from(body)
+    });
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
 }
 fn escape(value: &str) -> String {
     value
@@ -1674,6 +1729,13 @@ fn parse_distribution_config(mut root: Node) -> Result<Config, &'static str> {
         }
         Some(id) => CachePolicy::Managed(cache_policy::managed(id).ok_or(cache_policy::NOT_FOUND)?),
     };
+    if cache_policy
+        .managed()
+        .is_some_and(cache_policy::ManagedCachePolicy::forwards_host)
+        && !matches!(target, Origin::Alb { .. } | Origin::VpcAlb { .. })
+    {
+        return Err("InvalidArgument");
+    }
     let default_root_object = root
         .child("DefaultRootObject")
         .map(|n| n.text.clone())
@@ -1818,6 +1880,7 @@ fn parse_invalidation(body: &[u8]) -> Result<(String, Vec<String>), &'static str
 mod tests {
     use super::*;
     use http::HeaderValue;
+    use locallycloud_core::integration::alb::{AlbOriginApi, AlbOriginProtocol, AlbOriginTarget};
     use locallycloud_core::integration::InternalDispatcher;
     use locallycloud_core::proxy::{LegacyHealth, ProxyConfig};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2168,6 +2231,200 @@ mod tests {
             };
             assert_eq!(get(viewer("start=13&m=1", a, "gzip")).await.0, cache);
         }
+    }
+
+    struct CookieOrigin;
+
+    #[async_trait]
+    impl NativeHandler for CookieOrigin {
+        async fn handle(&self, _: ServiceRequest) -> Response {
+            panic!("CloudFront must invoke the ALB listener API")
+        }
+    }
+
+    #[async_trait]
+    impl AlbOriginApi for CookieOrigin {
+        fn vpc_origin_available(&self, _: &str, _: &str) -> bool {
+            false
+        }
+
+        async fn request(
+            &self,
+            account: &str,
+            target: AlbOriginTarget,
+            port: u16,
+            protocol: AlbOriginProtocol<'_>,
+            request: http::Request<Body>,
+        ) -> Option<Response> {
+            assert_eq!(account, "000000000000");
+            assert!(matches!(target, AlbOriginTarget::Published(ip) if ip.is_loopback()));
+            assert!(matches!(protocol, AlbOriginProtocol::Http));
+            assert_eq!(port, 18080);
+            assert!(!request.headers().contains_key(header::AUTHORIZATION));
+            let field = |name| {
+                request
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+            };
+            let mut response = Response::new(Body::from(format!(
+                "{}|{}|{}|{}",
+                request.uri(),
+                field("host"),
+                field("cookie"),
+                field("x-http-method-override"),
+            )));
+            if request.uri().path() != "/test/uncached" {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(if field("x-http-method-override") == "HEAD" {
+                        "s-maxage=60, no-cache=\"Set-Cookie\""
+                    } else {
+                        "s-maxage=60, max-age=0"
+                    }),
+                );
+            }
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_static("theme=light"));
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_static("view=wide"));
+            Some(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_cache_control_partitions_cookie_and_host_variants() {
+        let registry = ServiceRegistry::with_known_services();
+        let alb = Arc::new(CookieOrigin);
+        registry.register_native_with_alb_origin_api(
+            ServiceName::new("elasticloadbalancing"),
+            ServiceMetadata::new(AwsProtocol::Query, None),
+            alb.clone(),
+            alb,
+        );
+        InternalDispatcher::ensure_standalone(&registry);
+        let cloudfront = CloudFrontHandler::new(&registry);
+        // https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html#managed-cache-policy-use-origin-cache-control-headers
+        // https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Cookies.html
+        for (policy, includes_query) in [
+            (cache_policy::ORIGIN_CACHE_CONTROL_ID, false),
+            (cache_policy::ORIGIN_CACHE_CONTROL_QUERY_ID, true),
+        ] {
+            let config = API_ORIGIN_CONFIG.replace("api-origin", policy).replace(
+                "</DefaultCacheBehavior>",
+                &format!("<CachePolicyId>{policy}</CachePolicyId></DefaultCacheBehavior>"),
+            );
+            assert!(parse_config(config.as_bytes()).is_err());
+            let config = config
+                .replace("probe.execute-api.us-west-2.amazonaws.com", "127.0.0.1")
+                .replace("<HTTPPort>80</HTTPPort>", "<HTTPPort>18080</HTTPPort>")
+                .replace("https-only", "http-only");
+            let created = cloudfront
+                .process(&request(
+                    Method::POST,
+                    &format!("{API}/distribution"),
+                    config,
+                    None,
+                ))
+                .await;
+            assert_eq!(created.status(), 201);
+            let location = created.headers()["location"].to_str().unwrap();
+            let host = domain(location.rsplit('/').next().unwrap());
+            let port_host = format!("{host}:8443");
+            let visit =
+                |path: &str, host: &str, cookies: &'static str, method_override: &'static str| {
+                    let mut viewer = request(Method::GET, path, "", Some(host));
+                    viewer
+                        .headers
+                        .insert(header::COOKIE, HeaderValue::from_static(cookies));
+                    viewer.headers.insert(
+                        header::AUTHORIZATION,
+                        HeaderValue::from_static("Bearer fixture"),
+                    );
+                    viewer.headers.insert(
+                        "x-http-method-override",
+                        HeaderValue::from_static(method_override),
+                    );
+                    let cloudfront = &cloudfront;
+                    async move {
+                        let response = cloudfront.process(&viewer).await;
+                        assert_eq!(response.status(), 200);
+                        let cache = response.headers()["x-cache"].clone();
+                        let cookies = response
+                            .headers()
+                            .get_all(header::SET_COOKIE)
+                            .iter()
+                            .count();
+                        let body = to_bytes(response.into_body(), MAX_BODY).await.unwrap();
+                        (cache, cookies, body)
+                    }
+                };
+            let (cache, cookies, body) =
+                visit("/data?color=red", &host, "$Version=1; b=2; a=1", "GET").await;
+            assert_eq!(cache, "Miss from cloudfront");
+            assert_eq!(cookies, 2);
+            let query = if includes_query { "?color=red" } else { "" };
+            assert_eq!(body, format!("/test/data{query}|{host}|a=1; b=2|GET"));
+            let (cache, cookies, _) = visit("/data?color=red", &host, "a=1; b=2", "GET").await;
+            assert_eq!(cache, "Hit from cloudfront");
+            assert_eq!(cookies, 2);
+            let (cache, _, _) = visit("/data?color=blue", &host, "a=1; b=2", "GET").await;
+            assert_eq!(
+                cache,
+                if includes_query {
+                    "Miss from cloudfront"
+                } else {
+                    "Hit from cloudfront"
+                }
+            );
+            for (host, cookie) in [(&host, "a=9; b=2"), (&port_host, "a=1; b=2")] {
+                let (cache, _, body) = visit("/data?color=red", host, cookie, "GET").await;
+                assert_eq!(cache, "Miss from cloudfront");
+                assert_eq!(body, format!("/test/data{query}|{host}|{cookie}|GET"));
+            }
+            assert_eq!(visit("/data", &host, "a=1", "HEAD").await.1, 2);
+            let (cache, cookies, _) = visit("/data", &host, "a=1", "HEAD").await;
+            assert_eq!(cache, "Hit from cloudfront");
+            assert_eq!(cookies, 0);
+            for _ in 0..2 {
+                assert_eq!(
+                    visit("/uncached", &host, "a=1", "GET").await.0,
+                    "Miss from cloudfront"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn origin_policy_uses_expires_only_without_cache_control_age() {
+        let policy = CachePolicy::Managed(
+            cache_policy::managed(cache_policy::ORIGIN_CACHE_CONTROL_ID).unwrap(),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::EXPIRES,
+            HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"),
+        );
+        assert_eq!(policy.success_ttl(&headers), Duration::ZERO);
+        headers.insert(
+            header::EXPIRES,
+            HeaderValue::from_str(&httpdate::fmt_http_date(
+                SystemTime::now() + Duration::from_secs(3600),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            policy.success_ttl(&headers),
+            Duration::from_secs(MAX_CACHE_TTL_SECONDS)
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=10, s-maxage=8"),
+        );
+        assert_eq!(policy.success_ttl(&headers), Duration::from_secs(8));
     }
 
     #[tokio::test]

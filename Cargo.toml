@@ -76,6 +76,7 @@ axum = { version = "=0.8.9", features = ["ws", "http2"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server-auto", "tokio"] }
 http = "1"
+httpdate = "=1.0.3"
 http-body = "=1.0.1"
 http-body-util = "0.1"
 bytes = "1"

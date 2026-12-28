@@ -434,7 +434,9 @@ async fn dispatch_alb(
     let alb = registry
         .alb_origin_api(&ServiceName::new("elasticloadbalancing"))
         .ok_or(502u16)?;
-    headers.insert(http::header::HOST, host.parse().map_err(|_| 400u16)?);
+    if let http::header::Entry::Vacant(entry) = headers.entry(http::header::HOST) {
+        entry.insert(host.parse().map_err(|_| 400u16)?);
+    }
     let mut request = http::Request::builder()
         .method(method.clone())
         .uri(path)
