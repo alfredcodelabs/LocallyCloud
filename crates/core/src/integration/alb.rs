@@ -31,7 +31,7 @@ pub trait AlbCertificates: Send + Sync {
     fn release(&self, account: &str, region: &str, certificate: &str, listener: &str);
 }
 
-pub const ALB_ORIGIN_API_VERSION: u16 = 2;
+pub const ALB_ORIGIN_API_VERSION: u16 = 3;
 pub const ALB_TLS_POLICY: &str = "ELBSecurityPolicy-TLS13-1-2-2021-06";
 
 #[derive(Clone, Copy)]
@@ -40,17 +40,25 @@ pub enum AlbOriginProtocol<'a> {
     Https { hostname: &'a str },
 }
 
+pub enum AlbOriginTarget {
+    Published(Ipv4Addr),
+    Vpc(String),
+}
+
 #[async_trait::async_trait]
 pub trait AlbOriginApi: Send + Sync {
     fn version(&self) -> u16 {
         ALB_ORIGIN_API_VERSION
     }
 
-    /// Routes through a listener published by an internet-facing ALB in this account.
+    /// Check the modeled network prerequisites for an internal ALB owned by the account.
+    fn vpc_origin_available(&self, account: &str, arn: &str) -> bool;
+
+    /// Routes through an owned ALB listener using the selected ingress.
     async fn request(
         &self,
         account: &str,
-        address: Ipv4Addr,
+        target: AlbOriginTarget,
         port: u16,
         protocol: AlbOriginProtocol<'_>,
         request: Request<Body>,

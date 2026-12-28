@@ -378,7 +378,7 @@ impl CloudFrontHandler {
     }
 }
 
-fn if_match(request: &ServiceRequest) -> Option<&str> {
+pub(super) fn if_match(request: &ServiceRequest) -> Option<&str> {
     request
         .headers
         .get(http::header::IF_MATCH)?

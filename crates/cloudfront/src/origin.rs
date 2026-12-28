@@ -7,11 +7,12 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Uri};
 use locallycloud_core::handler::ServiceRequest;
-use locallycloud_core::integration::alb::AlbOriginProtocol;
+use locallycloud_core::integration::alb::{AlbOriginProtocol, AlbOriginTarget};
 use locallycloud_core::integration::identity::{CallerIdentity, IdentityPropagator};
 use locallycloud_core::integration::InternalDispatcher;
 use locallycloud_core::registry::{ServiceName, ServiceRegistry};
 
+use super::vpc_origin::{EndpointConfig, Protocol};
 use super::{only_children, optional_default, Node, OriginDnsResolver};
 
 const CUSTOM_ORIGIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,6 +30,12 @@ pub(super) enum Origin {
     Alb {
         endpoint: AlbEndpoint,
         port: u16,
+        prefix: String,
+    },
+    VpcAlb {
+        id: String,
+        owner: Option<String>,
+        host: String,
         prefix: String,
     },
 }
@@ -49,8 +56,9 @@ impl Origin {
         match (
             origin.child("S3OriginConfig"),
             origin.child("CustomOriginConfig"),
+            origin.child("VpcOriginConfig"),
         ) {
-            (Some(s3), None) if path.is_empty() => {
+            (Some(s3), None, None) if path.is_empty() => {
                 only_children(s3, &["OriginAccessIdentity"])?;
                 optional_default(s3, "OriginAccessIdentity", "")?;
                 let (bucket, suffix) = host.split_once(".s3.").ok_or("InvalidArgument")?;
@@ -68,7 +76,42 @@ impl Origin {
                     region: region.into(),
                 })
             }
-            (None, Some(config)) => {
+            (None, None, Some(config)) => {
+                optional_default(origin, "OriginAccessControlId", "")?;
+                only_children(
+                    config,
+                    &[
+                        "VpcOriginId",
+                        "OwnerAccountId",
+                        "OriginReadTimeout",
+                        "OriginKeepaliveTimeout",
+                        "OriginHttpVersion",
+                    ],
+                )?;
+                optional_default(config, "OriginReadTimeout", "30")?;
+                optional_default(config, "OriginKeepaliveTimeout", "5")?;
+                optional_default(config, "OriginHttpVersion", "http1.1")?;
+                let id = config.value("VpcOriginId")?;
+                if id.is_empty()
+                    || id.len() > 64
+                    || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+                    || host.len() > 253
+                    || !host
+                        .split('.')
+                        .all(locallycloud_core::endpoint::valid_dns_label)
+                {
+                    return Err("InvalidArgument");
+                }
+                Ok(Self::VpcAlb {
+                    id: id.into(),
+                    owner: config
+                        .child("OwnerAccountId")
+                        .map(|owner| owner.text.clone()),
+                    host: host.to_ascii_lowercase(),
+                    prefix: origin_prefix(path)?,
+                })
+            }
+            (None, Some(config), None) => {
                 optional_default(origin, "OriginAccessControlId", "")?;
                 only_children(
                     config,
@@ -103,20 +146,7 @@ impl Origin {
                         return Err("InvalidArgument");
                     }
                 }
-                if !path.is_empty()
-                    && (!path.starts_with('/')
-                        || path.starts_with("//")
-                        || path.len() > 255
-                        || path.parse::<Uri>().ok().is_none_or(|uri| {
-                            uri.scheme().is_some()
-                                || uri.authority().is_some()
-                                || uri.query().is_some()
-                                || uri.path() != path
-                        }))
-                {
-                    return Err("InvalidArgument");
-                }
-                let prefix = path.trim_end_matches('/').to_owned();
+                let prefix = origin_prefix(path)?;
                 if let Ok(address) = host.parse::<Ipv4Addr>() {
                     if !address.is_loopback() || protocol_policy != "http-only" {
                         return Err("InvalidArgument");
@@ -172,9 +202,42 @@ impl Origin {
     pub(super) fn default_path_is_available(&self) -> bool {
         !matches!(self, Self::S3 { .. })
     }
+
+    pub(super) fn vpc_origin_id(&self) -> Option<&str> {
+        if let Self::VpcAlb { id, .. } = self {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn vpc_origin_owner(&self) -> Option<&str> {
+        if let Self::VpcAlb { owner, .. } = self {
+            owner.as_deref()
+        } else {
+            None
+        }
+    }
 }
 
-fn parse_port(value: &str) -> Result<u16, &'static str> {
+fn origin_prefix(path: &str) -> Result<String, &'static str> {
+    if !path.is_empty()
+        && (!path.starts_with('/')
+            || path.starts_with("//")
+            || path.len() > 255
+            || path.parse::<Uri>().ok().is_none_or(|uri| {
+                uri.scheme().is_some()
+                    || uri.authority().is_some()
+                    || uri.query().is_some()
+                    || uri.path() != path
+            }))
+    {
+        return Err("InvalidArgument");
+    }
+    Ok(path.trim_end_matches('/').into())
+}
+
+pub(super) fn parse_port(value: &str) -> Result<u16, &'static str> {
     value
         .parse::<u16>()
         .ok()
@@ -213,6 +276,7 @@ impl Origin {
         private_origin: bool,
         uri: Uri,
         origin_dns: Option<&Arc<OriginDnsResolver>>,
+        vpc_endpoint: Option<&EndpointConfig>,
     ) -> Result<Response, u16> {
         let mut headers = HeaderMap::new();
         match self {
@@ -287,46 +351,89 @@ impl Origin {
                 endpoint,
                 port,
                 prefix,
-            } => {
-                let alb = registry
-                    .alb_origin_api(&ServiceName::new("elasticloadbalancing"))
-                    .ok_or(502u16)?;
-                tokio::time::timeout(CUSTOM_ORIGIN_TIMEOUT, async {
-                    let (address, host, protocol) = match endpoint {
-                        AlbEndpoint::Http(address) => {
-                            (*address, address.to_string(), AlbOriginProtocol::Http)
-                        }
-                        AlbEndpoint::Https(hostname) => {
-                            let resolve = origin_dns.ok_or(502u16)?.clone();
-                            let account = account.to_owned();
-                            let name = hostname.clone();
-                            let address =
-                                tokio::task::spawn_blocking(move || resolve(&account, &name))
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .filter(Ipv4Addr::is_loopback)
-                                    .ok_or(502u16)?;
-                            (
-                                address,
-                                hostname.clone(),
-                                AlbOriginProtocol::Https { hostname },
-                            )
-                        }
-                    };
-                    let request = http::Request::builder()
-                        .method(viewer.method.clone())
-                        .uri(format!("{prefix}{}", uri.path()))
-                        .header("host", host)
-                        .body(axum::body::Body::empty())
-                        .map_err(|_| 400u16)?;
-                    alb.request(account, address, *port, protocol, request)
-                        .await
-                        .ok_or(502)
-                })
+            } => tokio::time::timeout(CUSTOM_ORIGIN_TIMEOUT, async {
+                let (address, host, protocol) = match endpoint {
+                    AlbEndpoint::Http(address) => {
+                        (*address, address.to_string(), AlbOriginProtocol::Http)
+                    }
+                    AlbEndpoint::Https(hostname) => {
+                        let resolve = origin_dns.ok_or(502u16)?.clone();
+                        let account = account.to_owned();
+                        let name = hostname.clone();
+                        let address = tokio::task::spawn_blocking(move || resolve(&account, &name))
+                            .await
+                            .ok()
+                            .flatten()
+                            .filter(Ipv4Addr::is_loopback)
+                            .ok_or(502u16)?;
+                        (
+                            address,
+                            hostname.clone(),
+                            AlbOriginProtocol::Https { hostname },
+                        )
+                    }
+                };
+                dispatch_alb(
+                    registry,
+                    account,
+                    AlbOriginTarget::Published(address),
+                    *port,
+                    protocol,
+                    &host,
+                    &viewer.method,
+                    format!("{prefix}{}", uri.path()),
+                )
+                .await
+            })
+            .await
+            .map_err(|_| 504u16)?,
+            Self::VpcAlb { host, prefix, .. } => {
+                let endpoint = vpc_endpoint.ok_or(502u16)?;
+                let protocol = match endpoint.protocol {
+                    Protocol::Http => AlbOriginProtocol::Http,
+                    Protocol::Https => AlbOriginProtocol::Https { hostname: host },
+                };
+                tokio::time::timeout(
+                    CUSTOM_ORIGIN_TIMEOUT,
+                    dispatch_alb(
+                        registry,
+                        account,
+                        AlbOriginTarget::Vpc(endpoint.arn.clone()),
+                        endpoint.port(),
+                        protocol,
+                        host,
+                        &viewer.method,
+                        format!("{prefix}{}", uri.path()),
+                    ),
+                )
                 .await
                 .map_err(|_| 504u16)?
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_alb(
+    registry: &ServiceRegistry,
+    account: &str,
+    target: AlbOriginTarget,
+    port: u16,
+    protocol: AlbOriginProtocol<'_>,
+    host: &str,
+    method: &http::Method,
+    path: String,
+) -> Result<Response, u16> {
+    let alb = registry
+        .alb_origin_api(&ServiceName::new("elasticloadbalancing"))
+        .ok_or(502u16)?;
+    let request = http::Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header("host", host)
+        .body(axum::body::Body::empty())
+        .map_err(|_| 400u16)?;
+    alb.request(account, target, port, protocol, request)
+        .await
+        .ok_or(502)
 }

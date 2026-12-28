@@ -55,6 +55,7 @@ use persistence::{Change, Persistence};
 use shared::{NetworkAdmission, ResourceIndex, ResourceKind, TokenIdentity, TokenScope};
 mod authorization;
 mod bridge_network;
+mod cloudfront_origin;
 use bridge_network::BridgeNetwork;
 pub use bridge_network::BridgeNetworkError;
 mod instance_profile;
@@ -107,9 +108,17 @@ struct Subnet {
 enum RulePeer {
     Cidr(Ipv4Net),
     Group(String),
+    CloudFrontOrigin,
 }
 
 impl RulePeer {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Cidr(_) | Self::Group(_) => 1,
+            Self::CloudFrontOrigin => cloudfront_origin::PREFIX_LIST_WEIGHT,
+        }
+    }
+
     fn contains(&self, ip: &Ipv4Addr) -> bool {
         matches!(self, Self::Cidr(cidr) if cidr.contains(ip))
     }
@@ -118,6 +127,7 @@ impl RulePeer {
         match self {
             Self::Cidr(cidr) => cidr.contains(&ip),
             Self::Group(id) => group_ids.contains(id),
+            Self::CloudFrontOrigin => false,
         }
     }
 }
@@ -1137,6 +1147,31 @@ impl Ec2Handler {
         source: Ipv4Addr,
         port: u16,
     ) -> bool {
+        self.group_ingress_allowed(account, region, group_ids, port, |peer| {
+            peer.contains(&source)
+        })
+    }
+
+    pub fn security_groups_allow_cloudfront_origin(
+        &self,
+        account: &str,
+        region: &str,
+        group_ids: &[String],
+        port: u16,
+    ) -> bool {
+        self.group_ingress_allowed(account, region, group_ids, port, |peer| {
+            matches!(peer, RulePeer::CloudFrontOrigin)
+        })
+    }
+
+    fn group_ingress_allowed(
+        &self,
+        account: &str,
+        region: &str,
+        group_ids: &[String],
+        port: u16,
+        matches_source: impl Fn(&RulePeer) -> bool,
+    ) -> bool {
         if group_ids.is_empty() {
             return false;
         }
@@ -1170,7 +1205,7 @@ impl Ec2Handler {
         }
         groups.iter().any(|group| {
             group.ingress.iter().any(|rule| {
-                rule.peer.contains(&source)
+                matches_source(&rule.peer)
                     && (rule.protocol == "-1"
                         || (rule.protocol == "tcp"
                             && rule.from_port.is_some_and(|from| from <= port)
@@ -1694,6 +1729,7 @@ impl Ec2Handler {
             "DescribeVpcEndpoints" => self.describe_vpc_endpoints(key, req, input),
             "ModifyVpcEndpoint" => self.modify_vpc_endpoint(key, input),
             "DescribePrefixLists" => self.describe_prefix_lists(&req.region, input),
+            "DescribeManagedPrefixLists" => self.describe_managed_prefix_lists(input),
             "DeleteVpcEndpoints" => self.delete_vpc_endpoints(key, input),
             _ => Err(Ec2Error::new(
                 "InvalidAction",
@@ -4084,6 +4120,7 @@ fn register_handler(registry: &ServiceRegistry, handler: Arc<Ec2Handler>) -> Arc
         "DescribeVpcEndpoints",
         "ModifyVpcEndpoint",
         "DescribePrefixLists",
+        "DescribeManagedPrefixLists",
         "DeleteVpcEndpoints",
     ]
     .into_iter()
@@ -4579,6 +4616,7 @@ impl Input {
                 let supported = match kind {
                     "IpRanges" => matches!(attribute, "CidrIp" | "Description"),
                     "Groups" => matches!(attribute, "GroupId" | "UserId" | "Description"),
+                    "PrefixListIds" => matches!(attribute, "PrefixListId" | "Description"),
                     _ => false,
                 };
                 if !supported {
@@ -4688,13 +4726,21 @@ impl Input {
         let peer = match (
             self.one(cidr_key)?,
             self.one("IpPermissions.1.Groups.1.GroupId")?,
+            self.one("IpPermissions.1.PrefixListIds.1.PrefixListId")?,
         ) {
-            (Some(cidr), None) => RulePeer::Cidr(parse_any_ipv4_cidr(cidr, "CidrIp")?),
-            (None, Some(id)) if !id.is_empty() => RulePeer::Group(id.into()),
+            (Some(cidr), None, None) => RulePeer::Cidr(parse_any_ipv4_cidr(cidr, "CidrIp")?),
+            (None, Some(id), None) if !id.is_empty() => RulePeer::Group(id.into()),
+            (None, None, Some(cloudfront_origin::PREFIX_LIST_ID)) => RulePeer::CloudFrontOrigin,
+            (None, None, Some(_)) => {
+                return Err(Ec2Error::new(
+                    "InvalidPrefixListID.NotFound",
+                    "The prefix list does not exist",
+                ))
+            }
             _ => {
                 return Err(Ec2Error::new(
                     "InvalidParameterValue",
-                    "Specify exactly one CIDR or security group peer",
+                    "Specify exactly one CIDR, security group or prefix list peer",
                 ))
             }
         };
@@ -4706,21 +4752,26 @@ impl Input {
                 "UserId requires a security group peer",
             ));
         }
-        let description_key = match &peer {
-            RulePeer::Cidr(_) => "IpPermissions.1.IpRanges.1.Description",
-            RulePeer::Group(_) => "IpPermissions.1.Groups.1.Description",
+        let collection = match &peer {
+            RulePeer::Cidr(_) => "IpRanges",
+            RulePeer::Group(_) => "Groups",
+            RulePeer::CloudFrontOrigin => "PrefixListIds",
         };
-        let other_key = match &peer {
-            RulePeer::Cidr(_) => "IpPermissions.1.Groups.1.Description",
-            RulePeer::Group(_) => "IpPermissions.1.IpRanges.1.Description",
-        };
-        if self.one(other_key)?.is_some() {
-            return Err(Ec2Error::new(
-                "InvalidParameterValue",
-                "Description must match the rule peer",
-            ));
+        for other in ["IpRanges", "Groups", "PrefixListIds"] {
+            if other != collection
+                && self
+                    .one(&format!("IpPermissions.1.{other}.1.Description"))?
+                    .is_some()
+            {
+                return Err(Ec2Error::new(
+                    "InvalidParameterValue",
+                    "Description must match the rule peer",
+                ));
+            }
         }
-        let description = self.one(description_key)?.map(str::to_owned);
+        let description = self
+            .one(&format!("IpPermissions.1.{collection}.1.Description"))?
+            .map(str::to_owned);
         if description.as_ref().is_some_and(|value| {
             value.len() > 255 || (!value.is_empty() && !valid_group_text(value))
         }) {

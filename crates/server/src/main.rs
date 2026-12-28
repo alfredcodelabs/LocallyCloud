@@ -300,6 +300,28 @@ impl locallycloud_elbv2::AlbNetworkPreflight for Ec2AlbNetworkPreflight {
             .security_groups_allow_ingress(account, region, groups, source, port)
     }
 
+    fn allows_cloudfront_vpc_ingress(
+        &self,
+        account: &str,
+        region: &str,
+        groups: &[String],
+        port: u16,
+    ) -> bool {
+        self.ec2
+            .security_groups_allow_cloudfront_origin(account, region, groups, port)
+    }
+
+    fn cloudfront_origin_network_available(
+        &self,
+        account: &str,
+        region: &str,
+        vpc: &str,
+        subnets: &[(String, String)],
+    ) -> bool {
+        self.ec2
+            .cloudfront_origin_network_available(account, region, vpc, subnets)
+    }
+
     fn allows_target_route(
         &self,
         account: &str,

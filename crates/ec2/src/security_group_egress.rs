@@ -115,6 +115,9 @@ impl Ec2Handler {
         })?;
         let mut items = String::new();
         for (mut rule, owner) in permissions {
+            if egress && matches!(rule.peer, RulePeer::CloudFrontOrigin) {
+                return Err(Ec2Error::unsupported("CloudFront origin-facing egress"));
+            }
             if let RulePeer::Group(peer_id) = &rule.peer {
                 let referenced = scope.security_groups.get(peer_id).ok_or_else(|| {
                     Ec2Error::new(
@@ -163,7 +166,13 @@ impl Ec2Handler {
                     rules.remove(index);
                 }
                 (true, None) => {
-                    if rules.len() >= MAX_SECURITY_GROUP_RULES {
+                    if rules
+                        .iter()
+                        .map(|existing| existing.peer.weight())
+                        .sum::<usize>()
+                        + rule.peer.weight()
+                        > MAX_SECURITY_GROUP_RULES
+                    {
                         return Err(Ec2Error::new(
                             "RulesPerSecurityGroupLimitExceeded",
                             "Too many security group rules",
@@ -331,6 +340,10 @@ fn rule_ids(input: &Input) -> Result<BTreeSet<String>, Ec2Error> {
 fn rule_item(group: &str, owner: &str, rule: &IngressRule, egress: bool) -> String {
     let peer = match &rule.peer {
         RulePeer::Cidr(cidr) => format!("<cidrIpv4>{cidr}</cidrIpv4>"),
+        RulePeer::CloudFrontOrigin => format!(
+            "<prefixListId>{}</prefixListId>",
+            super::cloudfront_origin::PREFIX_LIST_ID
+        ),
         RulePeer::Group(id) => format!(
             "<referencedGroupInfo><groupId>{}</groupId><userId>{}</userId></referencedGroupInfo>",
             escape(id),
@@ -357,16 +370,17 @@ pub(super) fn permission_xml(rule: &IngressRule, owner: &str) -> String {
         .unwrap_or_default();
     let peer = match &rule.peer {
         RulePeer::Cidr(cidr) => {
-            format!("<groups/><ipRanges><item><cidrIp>{cidr}</cidrIp>{description}</item></ipRanges>")
+            format!("<groups/><ipRanges><item><cidrIp>{cidr}</cidrIp>{description}</item></ipRanges><prefixListIds/>")
         }
         RulePeer::Group(id) => format!(
-            "<groups><item><userId>{}</userId><groupId>{}</groupId>{description}</item></groups><ipRanges/>",
+            "<groups><item><userId>{}</userId><groupId>{}</groupId>{description}</item></groups><ipRanges/><prefixListIds/>",
             escape(rule.peer_owner.as_deref().unwrap_or(owner)),
             escape(id)
         ),
+        RulePeer::CloudFrontOrigin => format!("<groups/><ipRanges/><prefixListIds><item><prefixListId>{}</prefixListId>{description}</item></prefixListIds>", super::cloudfront_origin::PREFIX_LIST_ID),
     };
     format!(
-        "<item><ipProtocol>{}</ipProtocol>{}{peer}<ipv6Ranges/><prefixListIds/></item>",
+        "<item><ipProtocol>{}</ipProtocol>{}{peer}<ipv6Ranges/></item>",
         escape(&rule.protocol),
         ports_xml(rule.from_port, rule.to_port)
     )

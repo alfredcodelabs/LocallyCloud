@@ -1354,6 +1354,7 @@ impl Ec2Handler {
                             RulePeer::Group(id) => {
                                 ep.kind == EndpointKind::Interface && ep.group_ids.contains(id)
                             }
+                            RulePeer::CloudFrontOrigin => false,
                         })
                 })
             }) {

@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::response::Response;
 use locallycloud_core::handler::{NativeHandler, ServiceRequest};
-use locallycloud_core::integration::alb::{AlbCertificates, AlbOriginApi, AlbOriginProtocol};
+use locallycloud_core::integration::alb::{
+    AlbCertificates, AlbOriginApi, AlbOriginProtocol, AlbOriginTarget,
+};
 use locallycloud_core::integration::authorization::AuthorizationRequest;
 use locallycloud_core::integration::identity::trusted_role;
 use locallycloud_core::integration::RequestIdentity;
@@ -187,6 +189,26 @@ pub trait AlbNetworkPreflight: Send + Sync {
         port: u16,
     ) -> bool;
 
+    fn allows_cloudfront_vpc_ingress(
+        &self,
+        _account: &str,
+        _region: &str,
+        _groups: &[String],
+        _port: u16,
+    ) -> bool {
+        false
+    }
+
+    fn cloudfront_origin_network_available(
+        &self,
+        _account: &str,
+        _region: &str,
+        _vpc: &str,
+        _subnets: &[(String, String)],
+    ) -> bool {
+        false
+    }
+
     /// Check the route selected for a private target from the ALB subnets.
     /// Implementations may reject an appliance path they cannot actually forward.
     fn allows_target_route(
@@ -327,7 +349,7 @@ struct Listener {
     protocol: ListenerProtocol,
     certificate: Option<CertificateLease>,
     task: JoinHandle<()>,
-    origin_ingress: mpsc::Sender<DuplexStream>,
+    origin_ingress: mpsc::Sender<(DuplexStream, IngressSource)>,
     rules: Arc<Mutex<rules::Rules>>,
 }
 
@@ -2184,10 +2206,28 @@ pub fn register_with_vpc_preflight(
 
 #[async_trait]
 impl AlbOriginApi for Elbv2Handler {
+    fn vpc_origin_available(&self, account: &str, arn: &str) -> bool {
+        let Some(network) = &self.alb_network else {
+            return false;
+        };
+        let Ok(state) = self.albs.lock() else {
+            return false;
+        };
+        let Some((region, alb)) = internal_origin_alb(&state, account, arn) else {
+            return false;
+        };
+        network.cloudfront_origin_network_available(
+            account,
+            region,
+            &alb.network.vpc_id,
+            &alb.network.subnets,
+        )
+    }
+
     async fn request(
         &self,
         account: &str,
-        address: Ipv4Addr,
+        target: AlbOriginTarget,
         port: u16,
         protocol: AlbOriginProtocol<'_>,
         request: http::Request<Body>,
@@ -2204,25 +2244,59 @@ impl AlbOriginApi for Elbv2Handler {
         let secure = tls.is_some();
         let ingress = tokio::task::spawn_blocking(move || {
             let state = state.lock().ok()?;
-            state
-                .load_balancers
-                .iter()
-                .filter(|((owner, _), _)| owner == &account)
-                .flat_map(|(_, balancers)| balancers.values())
-                .find(|alb| {
-                    alb.scheme == AlbScheme::InternetFacing && alb.endpoint.bind_ip == address
-                })
-                .and_then(|alb| alb.listeners.get(&port))
+            let (alb, source) = match target {
+                AlbOriginTarget::Published(address) => (
+                    state
+                        .load_balancers
+                        .iter()
+                        .filter(|((owner, _), _)| owner == &account)
+                        .flat_map(|(_, balancers)| balancers.values())
+                        .find(|alb| {
+                            alb.scheme == AlbScheme::InternetFacing
+                                && alb.endpoint.bind_ip == address
+                        })?,
+                    IngressSource::Socket(Ipv4Addr::LOCALHOST),
+                ),
+                AlbOriginTarget::Vpc(arn) => (
+                    internal_origin_alb(&state, &account, &arn)?.1,
+                    IngressSource::CloudFrontVpc,
+                ),
+            };
+            alb.listeners
+                .get(&port)
                 .filter(|listener| {
                     matches!(listener.protocol, ListenerProtocol::Https { .. }) == secure
                 })
-                .map(|listener| listener.origin_ingress.clone())
+                .map(|listener| (listener.origin_ingress.clone(), source))
         })
         .await
         .ok()
         .flatten()?;
-        http_forward::origin_request(&ingress, tls, request).await
+        http_forward::origin_request(&ingress.0, ingress.1, tls, request).await
     }
+}
+
+fn internal_origin_alb<'a, 'b>(
+    state: &'a AlbState,
+    account: &str,
+    arn: &'b str,
+) -> Option<(&'b str, &'a LoadBalancer)> {
+    let mut fields = arn
+        .strip_prefix("arn:aws:elasticloadbalancing:")?
+        .splitn(3, ':');
+    let region = fields.next()?;
+    if fields.next()? != account {
+        return None;
+    }
+    let (name, _) = fields
+        .next()?
+        .strip_prefix("loadbalancer/app/")?
+        .split_once('/')?;
+    let alb = state
+        .load_balancers
+        .get(&(account.into(), region.into()))?
+        .get(name)?;
+    (alb.scheme == AlbScheme::Internal && alb.arn == arn).then_some((region, alb))
 }
 
 fn register_handler(
@@ -2614,10 +2688,16 @@ impl ListenerContext {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IngressSource {
+    Socket(Ipv4Addr),
+    CloudFrontVpc,
+}
+
 async fn run_listener(
     listener: TcpListener,
     context: ListenerContext,
-    mut origin_ingress: mpsc::Receiver<DuplexStream>,
+    mut origin_ingress: mpsc::Receiver<(DuplexStream, IngressSource)>,
     certificate: Option<Arc<CertificateSource>>,
 ) {
     while !context.ready.load(Ordering::Acquire) {
@@ -2639,10 +2719,10 @@ async fn run_listener(
             accepted = listener.accept() => {
                 let Ok((client, source)) = accepted else { break; };
                 let std::net::IpAddr::V4(source_ip) = source.ip() else { continue; };
-                admit_connection(client, source_ip, &context, &mut tasks, certificate.clone()).await;
+                admit_connection(client, IngressSource::Socket(source_ip), &context, &mut tasks, certificate.clone()).await;
             }
-            Some(client) = origin_ingress.recv() => {
-                admit_connection(client, Ipv4Addr::LOCALHOST, &context, &mut tasks, certificate.clone()).await;
+            Some((client, source)) = origin_ingress.recv() => {
+                admit_connection(client, source, &context, &mut tasks, certificate.clone()).await;
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
         }
@@ -2651,7 +2731,7 @@ async fn run_listener(
 
 async fn admit_connection(
     mut client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    source_ip: Ipv4Addr,
+    source: IngressSource,
     context: &Arc<ListenerContext>,
     tasks: &mut JoinSet<()>,
     certificate: Option<Arc<CertificateSource>>,
@@ -2662,13 +2742,22 @@ async fn admit_connection(
         }
         return;
     }
-    if !context.network.allows_ingress(
-        &context.account,
-        &context.region,
-        &context.group_ids,
-        source_ip,
-        context.port,
-    ) {
+    let allowed = match source {
+        IngressSource::Socket(ip) => context.network.allows_ingress(
+            &context.account,
+            &context.region,
+            &context.group_ids,
+            ip,
+            context.port,
+        ),
+        IngressSource::CloudFrontVpc => context.network.allows_cloudfront_vpc_ingress(
+            &context.account,
+            &context.region,
+            &context.group_ids,
+            context.port,
+        ),
+    };
+    if !allowed {
         return;
     }
     let context = context.clone();
@@ -3544,7 +3633,7 @@ mod tests {
         assert!(handler
             .request(
                 "222222222222",
-                address,
+                AlbOriginTarget::Published(address),
                 listener_port,
                 AlbOriginProtocol::Http,
                 origin_request()
@@ -3554,7 +3643,7 @@ mod tests {
         let origin = handler
             .request(
                 "111111111111",
-                address,
+                AlbOriginTarget::Published(address),
                 listener_port,
                 AlbOriginProtocol::Http,
                 origin_request(),
@@ -3612,7 +3701,7 @@ mod tests {
         let origin = handler
             .request(
                 "111111111111",
-                address,
+                AlbOriginTarget::Published(address),
                 listener_port,
                 AlbOriginProtocol::Http,
                 origin_request(),
@@ -3648,7 +3737,7 @@ mod tests {
         assert!(handler
             .request(
                 "111111111111",
-                address,
+                AlbOriginTarget::Published(address),
                 listener_port,
                 AlbOriginProtocol::Http,
                 origin_request()

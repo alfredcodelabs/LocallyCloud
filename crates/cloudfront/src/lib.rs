@@ -30,6 +30,7 @@ mod origin;
 mod origin_access_control;
 mod persistence;
 mod tags;
+mod vpc_origin;
 use origin::Origin;
 use origin_access_control::OriginAccessControl;
 pub use persistence::CloudFrontPersistenceError;
@@ -205,6 +206,7 @@ struct State {
     distributions: BTreeMap<String, Distribution>,
     caller_refs: HashMap<(String, String), String>,
     origin_access_controls: HashMap<String, BTreeMap<String, OriginAccessControl>>,
+    vpc_origins: HashMap<String, BTreeMap<String, vpc_origin::VpcOrigin>>,
 }
 
 struct ListPage<'a> {
@@ -279,6 +281,9 @@ impl CloudFrontHandler {
         }
         let path = request.uri.path().trim_end_matches('/');
         if let Some(response) = self.origin_access_control(request, path) {
+            return response;
+        }
+        if let Some(response) = self.vpc_origin_control(request, path) {
             return response;
         }
         if let Some(response) = self.cache_policy(request, path) {
@@ -439,6 +444,9 @@ impl CloudFrontHandler {
         if !state.accepts_origin_access_control(&request.account_id, &config) {
             return error("InvalidOriginAccessControl", 400);
         }
+        if !state.accepts_vpc_origin(&request.account_id, &config) {
+            return error("InvalidArgument", 400);
+        }
         if state
             .caller_refs
             .contains_key(&(request.account_id.clone(), config.caller_reference.clone()))
@@ -561,6 +569,9 @@ impl CloudFrontHandler {
         let mut state = self.state.blocking_lock();
         if !state.accepts_origin_access_control(&request.account_id, &config) {
             return error("InvalidOriginAccessControl", 400);
+        }
+        if !state.accepts_vpc_origin(&request.account_id, &config) {
+            return error("InvalidArgument", 400);
         }
         let Some(dist) = state
             .distributions
@@ -805,11 +816,12 @@ impl CloudFrontHandler {
             cache_generation,
             cache_policy,
             custom_errors,
+            vpc_endpoint,
         ) = {
-            let mut state = self.state.lock().await;
+            let state = self.state.lock().await;
             let Some(dist) = state
                 .distributions
-                .get_mut(id)
+                .get(id)
                 .filter(|d| d.account == request.account_id && d.config.enabled)
             else {
                 return viewer_error(404);
@@ -851,6 +863,11 @@ impl CloudFrontHandler {
                 dist.cache_generation,
                 dist.config.cache_policy,
                 dist.config.custom_errors.clone(),
+                dist.config
+                    .origin
+                    .vpc_origin_id()
+                    .and_then(|id| state.vpc_origin(&dist.account, id))
+                    .map(|origin| origin.config.clone()),
             )
         };
         if let Some(entry) = cached {
@@ -870,6 +887,7 @@ impl CloudFrontHandler {
             let registry = &registry;
             let dispatcher = &dispatcher;
             let account = &account;
+            let vpc_endpoint = vpc_endpoint.as_ref();
             async move {
                 origin
                     .fetch(
@@ -881,6 +899,7 @@ impl CloudFrontHandler {
                         private_origin,
                         uri,
                         self.origin_dns.as_ref(),
+                        vpc_endpoint,
                     )
                     .await
             }
@@ -975,6 +994,7 @@ impl NativeHandler for CloudFrontHandler {
     async fn has_global_resources(&self, account: &str) -> Result<bool, &'static str> {
         let state = self.state.lock().await;
         Ok(state.origin_access_controls.contains_key(account)
+            || state.vpc_origins.contains_key(account)
             || state.distributions.values().any(|d| d.account == account))
     }
 
@@ -1100,7 +1120,10 @@ fn error(code: &str, status: u16) -> Response {
         cache_policy::NOT_FOUND => "The cache policy does not exist.",
         _ => code,
     };
-    let xml = format!("<ErrorResponse xmlns=\"{NS}\"><Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error><RequestId>locallycloud</RequestId></ErrorResponse>");
+    error_with_message(code, status, message)
+}
+fn error_with_message(code: &str, status: u16, message: &str) -> Response {
+    let xml = format!("<ErrorResponse xmlns=\"{NS}\"><Error><Type>Sender</Type><Code>{code}</Code><Message>{}</Message></Error><RequestId>locallycloud</RequestId></ErrorResponse>", escape(message));
     xml_response(status, &xml, None, None, None)
 }
 fn viewer_error(status: u16) -> Response {
@@ -1501,6 +1524,7 @@ fn parse_distribution_config(mut root: Node) -> Result<Config, &'static str> {
             "DomainName",
             "S3OriginConfig",
             "CustomOriginConfig",
+            "VpcOriginConfig",
             "OriginPath",
             "OriginAccessControlId",
             "ConnectionAttempts",

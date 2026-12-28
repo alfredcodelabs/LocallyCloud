@@ -1,6 +1,9 @@
 //! Incremental, encrypted storage for CloudFront control-plane records.
 
-use super::{restore_config, Config, Distribution, Invalidation, OriginAccessControl, State, Tags};
+use super::{
+    restore_config, vpc_origin::VpcOrigin, Config, Distribution, Invalidation, OriginAccessControl,
+    State, Tags,
+};
 use locallycloud_state::{StateCipher, StateCipherError, StateDb, StateError};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -25,6 +28,7 @@ pub enum CloudFrontPersistenceError {
 pub(super) enum Kind {
     Distribution,
     OriginAccessControl,
+    VpcOrigin,
     Invalidation,
 }
 
@@ -33,6 +37,7 @@ impl Kind {
         match self {
             Self::Distribution => "distribution",
             Self::OriginAccessControl => "origin-access-control",
+            Self::VpcOrigin => "vpc-origin",
             Self::Invalidation => "invalidation",
         }
     }
@@ -76,6 +81,7 @@ impl Persistence {
         // Build referenced resources and indexes before restoring their children.
         for kind in [
             Kind::OriginAccessControl,
+            Kind::VpcOrigin,
             Kind::Distribution,
             Kind::Invalidation,
         ] {
@@ -90,6 +96,13 @@ impl Persistence {
                     &payload,
                 )?;
                 match kind {
+                    Kind::VpcOrigin => {
+                        state
+                            .vpc_origins
+                            .entry(account)
+                            .or_default()
+                            .insert(id, serde_json::from_slice(&decoded)?);
+                    }
                     Kind::OriginAccessControl => {
                         state
                             .origin_access_controls
@@ -102,6 +115,7 @@ impl Persistence {
                         let config = restore_config(saved.config.as_bytes())
                             .map_err(|_| CloudFrontPersistenceError::InvalidRecord)?;
                         if !state.accepts_origin_access_control(&account, &config)
+                            || !state.accepts_vpc_origin(&account, &config)
                             || state.distributions.contains_key(&id)
                             || state
                                 .caller_refs
@@ -184,6 +198,15 @@ impl Persistence {
         self.save(account, Kind::OriginAccessControl, "", id, control)
     }
 
+    pub(super) fn save_vpc_origin(
+        &self,
+        account: &str,
+        id: &str,
+        origin: &VpcOrigin,
+    ) -> Result<(), CloudFrontPersistenceError> {
+        self.save(account, Kind::VpcOrigin, "", id, origin)
+    }
+
     pub(super) fn save_invalidation(
         &self,
         account: &str,
@@ -242,9 +265,26 @@ impl Persistence {
         account: &str,
         id: &str,
     ) -> Result<(), CloudFrontPersistenceError> {
+        self.delete_origin(account, id, Kind::OriginAccessControl)
+    }
+
+    pub(super) fn delete_vpc_origin(
+        &self,
+        account: &str,
+        id: &str,
+    ) -> Result<(), CloudFrontPersistenceError> {
+        self.delete_origin(account, id, Kind::VpcOrigin)
+    }
+
+    fn delete_origin(
+        &self,
+        account: &str,
+        id: &str,
+        kind: Kind,
+    ) -> Result<(), CloudFrontPersistenceError> {
         self.database.connection()?.execute(
             "DELETE FROM cloudfront_entities WHERE account = ?1 AND kind = ?2 AND parent = '' AND id = ?3",
-            params![account, Kind::OriginAccessControl.key(), id],
+            params![account, kind.key(), id],
         )?;
         Ok(())
     }
