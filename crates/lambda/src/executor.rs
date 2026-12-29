@@ -675,7 +675,7 @@ pub struct InvokeResult {
     pub init: Option<InitReport>,
     /// Output a managed runtime produced during Init, emitted before `START`.
     pub init_logs: String,
-    /// Tail of the exact formatted lines delivered to CloudWatch (at most 4 KiB).
+    /// Tail of the formatted invocation logs (at most 4 KiB), independent of delivery.
     pub(crate) formatted_log_tail: Option<Vec<u8>>,
 }
 
@@ -1248,7 +1248,7 @@ impl Executor {
                         formatted_log_tail: None,
                     };
                     self.publish_invocation_logs(account, region, func, &mut result)
-                        .await?;
+                        .await;
                     return Ok(result);
                 }
                 Err(ColdStartError::Init(failure)) => {
@@ -1269,7 +1269,7 @@ impl Executor {
                         formatted_log_tail: None,
                     };
                     self.publish_invocation_logs(account, region, func, &mut result)
-                        .await?;
+                        .await;
                     return Ok(result);
                 }
             },
@@ -1444,7 +1444,7 @@ impl Executor {
         );
         if !reusable || !has_extensions {
             self.publish_invocation_logs(account, region, func, &mut result)
-                .await?;
+                .await;
         }
 
         if reusable && has_extensions {
@@ -1467,12 +1467,9 @@ impl Executor {
                     complete.duration_us = started.elapsed().as_micros() as u64;
                     complete.billed_duration_ms =
                         billed_ms(complete.duration_us, complete.init.as_ref());
-                    if let Err(error) = executor
+                    executor
                         .publish_invocation_logs(&account, &region, &function, &mut complete)
-                        .await
-                    {
-                        tracing::warn!(%error, "extension invocation logs not published");
-                    }
+                        .await;
                     if phase.is_ok() {
                         executor.return_warm(&pool_key, &env_key, generation).await;
                     } else {
@@ -1495,7 +1492,7 @@ impl Executor {
             let (tail, _) = self.read_environment_logs(&env_key).await;
             result.logs.push_str(&tail);
             self.publish_invocation_logs(account, region, func, &mut result)
-                .await?;
+                .await;
             if phase.is_ok() {
                 self.return_warm(&pool_key, &env_key, generation).await;
             } else {
@@ -1606,9 +1603,9 @@ impl Executor {
         region: &str,
         func: &LambdaFunction,
         result: &mut InvokeResult,
-    ) -> Result<(), LambdaError> {
+    ) {
         let Some(registry) = self.registry.upgrade() else {
-            return Ok(());
+            return;
         };
         if let Some(observer) = registry.usage.get() {
             if result.request_id.is_some() && result.billed_duration_ms > 0 {
@@ -1623,77 +1620,88 @@ impl Executor {
                 });
             }
         }
-        let sink = registry
-            .log_sink(&ServiceName::new("logs"))
-            .ok_or_else(|| LambdaError::InternalError("CloudWatch Logs is unavailable".into()))?;
         let (Some(request_id), Some(stream_name)) = (
             result.request_id.as_deref(),
             result.log_stream_name.as_deref(),
         ) else {
-            return Ok(());
+            return;
         };
-        let scope = LogScope::new(account, region);
-        let context = ProducerContext {
-            source_arn: None,
-            source_service: "lambda".into(),
-            identity: CallerIdentity::AssumedRole {
-                role_arn: func.role.clone(),
-                session_name: request_id.to_string(),
-            },
-            correlation: CorrelationContext {
-                flow_id: request_id.to_string(),
-                span_id: Uuid::new_v4().to_string(),
-            },
-            loop_depth: 0,
-        };
-        let group = sink
-            .ensure_group(
-                scope.clone(),
-                ProducerGroupSpec {
-                    name: func
-                        .logging_config
-                        .log_group_name(&func.function_name)
-                        .into_owned(),
-                },
-                context.clone(),
-            )
-            .await
-            .map_err(|_| {
-                LambdaError::InternalError("CloudWatch Logs group publication failed".into())
-            })?;
-        let target = sink
-            .ensure_stream(
-                scope.clone(),
-                group,
-                ProducerStreamSpec {
-                    name: stream_name.to_string(),
-                },
-                context.clone(),
-            )
-            .await
-            .map_err(|_| {
-                LambdaError::InternalError("CloudWatch Logs stream publication failed".into())
-            })?;
-        let timestamp_ms = now_ms();
         let lines = crate::logging::invocation_lines(result, func);
-        if lines.is_empty() {
-            result.formatted_log_tail = Some(Vec::new());
-            return Ok(());
+        result.formatted_log_tail = Some(if lines.is_empty() {
+            Vec::new()
+        } else {
+            log_tail_from_lines(&lines)
+        });
+
+        // Handler execution has already completed. Telemetry cannot change its result.
+        let publication: Result<(), &'static str> = async {
+            let sink = registry
+                .log_sink(&ServiceName::new("logs"))
+                .ok_or("log_sink_unavailable")?;
+            let scope = LogScope::new(account, region);
+            let context = ProducerContext {
+                source_arn: None,
+                source_service: "lambda".into(),
+                identity: CallerIdentity::AssumedRole {
+                    role_arn: func.role.clone(),
+                    session_name: request_id.to_string(),
+                },
+                correlation: CorrelationContext {
+                    flow_id: request_id.to_string(),
+                    span_id: Uuid::new_v4().to_string(),
+                },
+                loop_depth: 0,
+            };
+            let group = sink
+                .ensure_group(
+                    scope.clone(),
+                    ProducerGroupSpec {
+                        name: func
+                            .logging_config
+                            .log_group_name(&func.function_name)
+                            .into_owned(),
+                    },
+                    context.clone(),
+                )
+                .await
+                .map_err(|_| "log_group_publication_failed")?;
+            let target = sink
+                .ensure_stream(
+                    scope.clone(),
+                    group,
+                    ProducerStreamSpec {
+                        name: stream_name.to_string(),
+                    },
+                    context.clone(),
+                )
+                .await
+                .map_err(|_| "log_stream_publication_failed")?;
+            if lines.is_empty() {
+                return Ok(());
+            }
+            let timestamp_ms = now_ms();
+            let events = lines
+                .into_iter()
+                .map(|message| ProducerLogEvent {
+                    timestamp_ms,
+                    message,
+                })
+                .collect();
+            sink.append(scope, target, events, context)
+                .await
+                .map_err(|_| "log_events_publication_failed")?;
+            Ok(())
         }
-        result.formatted_log_tail = Some(log_tail_from_lines(&lines));
-        let events = lines
-            .into_iter()
-            .map(|message| ProducerLogEvent {
-                timestamp_ms,
-                message,
-            })
-            .collect();
-        sink.append(scope, target, events, context)
-            .await
-            .map_err(|_| {
-                LambdaError::InternalError("CloudWatch Logs event publication failed".into())
-            })?;
-        Ok(())
+        .await;
+        if let Err(cause_code) = publication {
+            tracing::warn!(
+                service = "lambda",
+                operation = "Invoke",
+                request_id,
+                cause_code,
+                "CloudWatch Logs publication failed"
+            );
+        }
     }
 
     /// Record the vended `AWS/Lambda` Invocations, Errors, and Duration metrics for one
@@ -5582,6 +5590,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingLogs {
         events: Mutex<Vec<(String, String, String)>>,
+        reject_group_creation: bool,
     }
     #[async_trait]
     impl InternalLogSink for RecordingLogs {
@@ -5599,6 +5608,9 @@ mod tests {
             spec: ProducerGroupSpec,
             context: ProducerContext,
         ) -> Result<GroupRef, SinkError> {
+            if self.reject_group_creation {
+                return Err(SinkError::Rejected("AccessDeniedException".into()));
+            }
             AcceptingLogs.ensure_group(scope, spec, context).await
         }
         async fn ensure_stream(
@@ -5944,6 +5956,35 @@ mod tests {
             .filter(|(group, name, _)| group == "/aws/lambda/fn" && name == stream)
             .map(|(_, _, message)| message.clone())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn rejected_cloudwatch_publication_preserves_invocation_result_and_tail() {
+        // Invoke API errors are reserved for failures that prevent function execution.
+        // https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html
+        let logs = Arc::new(RecordingLogs {
+            reject_group_creation: true,
+            ..RecordingLogs::default()
+        });
+        let registry =
+            observability_registry_with_logs(Arc::new(RecordingMetrics::default()), logs.clone());
+        let exec = build_executor(
+            Arc::new(InvocationBroker::new()),
+            GuestBehavior::EchoUppercaseLen,
+        )
+        .await
+        .with_service_registry(Arc::downgrade(&registry));
+        let function = func("nodejs22.x", 10, zip_with(&[("index.js", b"x")]));
+
+        let result = exec
+            .invoke_sync("000000000000", "us-east-1", &function, b"{}".to_vec())
+            .await
+            .unwrap();
+
+        assert!(matches!(result.outcome, Outcome::Success(_)));
+        let tail = String::from_utf8(result.formatted_log_tail.unwrap()).unwrap();
+        assert!(tail.contains("REPORT RequestId:"));
+        assert!(logs.events.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
