@@ -2453,7 +2453,10 @@ impl Inner {
                             }
                         }
                     }
+                    let immediate_backup = updated.primary_failure.backup_immediately()
+                        && updated.destination.error_backup.is_some();
                     if updated.terminal_failure
+                        || immediate_backup
                         || (!updated.is_direct_s3() && updated.retry_expired(now))
                         || (batch.legacy_kinesis_s3
                             && updated.delivery_attempts >= MAX_DELIVERY_ATTEMPTS)

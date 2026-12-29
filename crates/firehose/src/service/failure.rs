@@ -47,6 +47,11 @@ pub(super) enum FailureCode {
 }
 
 impl FailureCode {
+    pub(super) fn backup_immediately(self) -> bool {
+        // The routing journal has confirmed delivery of every valid group.
+        matches!(self, Self::MalformedIcebergField)
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Self::InternalError
@@ -283,7 +288,9 @@ impl DeliveryStream {
             .destination
             .s3_buffering_hints
             .as_ref()
-            .filter(|_| self.phase == DeliveryPhase::Backup)
+            .filter(|_| {
+                self.phase == DeliveryPhase::Backup && !self.primary_failure.backup_immediately()
+            })
             .and_then(|hints| {
                 let size = hints.size_in_m_bs.unwrap_or(5) as usize * 1024 * 1024;
                 let seconds = hints.interval_in_seconds.unwrap_or(300) as u64;

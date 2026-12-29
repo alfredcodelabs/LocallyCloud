@@ -158,9 +158,16 @@ async fn worker_restart_case(case: RecoveryCase) {
     if malformed {
         let config = &mut stream["IcebergDestinationConfiguration"];
         config["AppendOnly"] = json!(case != RecoveryCase::RoutedMalformedRow);
-        config["RetryOptions"] = json!({"DurationInSeconds":0});
+        let retry_seconds = if case == RecoveryCase::RoutedMalformedRow {
+            300
+        } else {
+            0
+        };
+        config["RetryOptions"] = json!({"DurationInSeconds":retry_seconds});
         config["S3BackupMode"] = json!("FailedDataOnly");
         config["S3Configuration"]["ErrorOutputPrefix"] = json!("errors/");
+        config["S3Configuration"]["BufferingHints"] =
+            json!({"SizeInMBs":128,"IntervalInSeconds":60});
     }
     firehose(&dispatcher, "CreateDeliveryStream", stream).await;
     if malformed {
