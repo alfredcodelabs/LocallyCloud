@@ -713,6 +713,59 @@ async fn fargate_rolling_deployment_respects_a_no_surge_budget() {
     ));
 }
 
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DeleteCluster.html
+#[tokio::test]
+async fn delete_cluster_reports_services_and_tasks_with_distinct_aws_errors() {
+    let (handler, _, _) = fixture();
+    let mut service = input();
+    service["desiredCount"] = 0.into();
+    handler
+        .process_async(&wire_request("CreateService", service))
+        .await
+        .unwrap();
+    let task = handler
+        .process_async(&wire_request(
+            "RunTask",
+            json!({"cluster":"web","taskDefinition":"web","launchType":"FARGATE",
+                "networkConfiguration":{"awsvpcConfiguration":{"subnets":["subnet-test"]}}}),
+        ))
+        .await
+        .unwrap();
+    for (code, action, request) in [
+        (
+            "ClusterContainsServicesException",
+            "DeleteService",
+            json!({"cluster":"web","service":"web"}),
+        ),
+        (
+            "ClusterContainsTasksException",
+            "StopTask",
+            json!({"cluster":"web","task":task["tasks"][0]["taskArn"]}),
+        ),
+    ] {
+        let response = handler
+            .handle(wire_request("DeleteCluster", json!({"cluster":"web"})))
+            .await;
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["__type"],
+            code
+        );
+        handler
+            .process_async(&wire_request(action, request))
+            .await
+            .unwrap();
+    }
+    let deleted = handler
+        .process_async(&wire_request("DeleteCluster", json!({"cluster":"web"})))
+        .await
+        .unwrap();
+    assert_eq!(deleted["cluster"]["status"], "INACTIVE");
+}
+
 // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DeleteService.html
 #[tokio::test]
 async fn deleted_service_is_inactive_after_restore_and_can_be_recreated() {

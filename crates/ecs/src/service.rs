@@ -3475,12 +3475,12 @@ impl EcsHandler {
                 service_scope == scope && service_cluster == &name
             })
         {
-            return Err(EcsError::Client("Cluster contains services".into()));
+            return Err(EcsError::ClusterContainsServices);
         }
         if state.tasks.iter().any(|((task_scope, _), task)| {
             task_scope == scope && task.cluster == name && task.status != "STOPPED"
         }) {
-            return Err(EcsError::Client("Cluster contains running tasks".into()));
+            return Err(EcsError::ClusterContainsTasks);
         }
         record.active = false;
         let retired = state
@@ -4563,6 +4563,8 @@ enum EcsError {
     InvalidParameter(String),
     ClusterNotFound(String),
     ClusterContainsContainerInstances,
+    ClusterContainsServices,
+    ClusterContainsTasks,
     ContainerInstanceInUse,
     UnsupportedMember(&'static str),
     ResourceInUse(String),
@@ -4608,6 +4610,16 @@ impl From<EcsError> for AwsError {
             EcsError::ClusterContainsContainerInstances => AwsError::new(
                 "ClusterContainsContainerInstancesException",
                 "Cluster contains registered container instances",
+                400,
+            ),
+            EcsError::ClusterContainsServices => AwsError::new(
+                "ClusterContainsServicesException",
+                "Cluster contains services",
+                400,
+            ),
+            EcsError::ClusterContainsTasks => AwsError::new(
+                "ClusterContainsTasksException",
+                "Cluster contains running tasks",
                 400,
             ),
             EcsError::ContainerInstanceInUse => AwsError::new(
