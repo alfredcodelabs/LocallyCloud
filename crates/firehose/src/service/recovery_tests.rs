@@ -47,15 +47,34 @@ async fn firehose(dispatcher: &InternalDispatcher, operation: &str, body: Value)
 
 #[tokio::test]
 async fn worker_restart_replays_committed_batch_without_duplicate_snapshot_or_rows() {
-    worker_restart_case(false).await;
+    worker_restart_case(RecoveryCase::Append).await;
 }
 
 #[tokio::test]
 async fn worker_restart_replays_receipt_after_another_writer_expires_its_snapshot() {
-    worker_restart_case(true).await;
+    worker_restart_case(RecoveryCase::ExpiredReceipt).await;
 }
 
-async fn worker_restart_case(expire: bool) {
+#[tokio::test]
+async fn worker_restart_preserves_malformed_rows_after_valid_commit_without_ack() {
+    worker_restart_case(RecoveryCase::MalformedRow).await;
+    worker_restart_case(RecoveryCase::RoutedMalformedRow).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryCase {
+    Append,
+    ExpiredReceipt,
+    MalformedRow,
+    RoutedMalformedRow,
+}
+
+async fn worker_restart_case(case: RecoveryCase) {
+    let expire = case == RecoveryCase::ExpiredReceipt;
+    let malformed = matches!(
+        case,
+        RecoveryCase::MalformedRow | RecoveryCase::RoutedMalformedRow
+    );
     // S3/Glue stay live here to isolate Firehose journal recovery; the public CLI
     // gate separately restarts the complete server and restores the Glue catalog.
     let registry = ServiceRegistry::with_known_services();
@@ -127,13 +146,40 @@ async fn worker_restart_case(expire: bool) {
         "StorageDescriptor":{"Location":"s3://ack-loss-lake/events/"}
     }})).await;
     let role = "arn:aws:iam::000000000000:role/firehose";
-    firehose(&dispatcher, "CreateDeliveryStream", json!({"DeliveryStreamName":"journal-stream","IcebergDestinationConfiguration":{
+    let mut stream = json!({"DeliveryStreamName":"journal-stream","IcebergDestinationConfiguration":{
         "BufferingHints":{"SizeInMBs":1,"IntervalInSeconds":0},
         "CatalogConfiguration":{"CatalogARN":"arn:aws:glue:us-east-1:000000000000:catalog"},
         "RoleARN":role,"S3Configuration":{"BucketARN":"arn:aws:s3:::ack-loss-lake","RoleARN":role},
         "AppendOnly":true,"DestinationTableConfigurationList":[{"DestinationDatabaseName":"lake","DestinationTableName":"events"}]
-    }})).await;
-    firehose(&dispatcher, "PutRecord", json!({"DeliveryStreamName":"journal-stream","Record":{"Data":base64::engine::general_purpose::STANDARD.encode(br#"{"id":7,"payload":"once"}"#)}})).await;
+    }});
+    let valid = br#"{"id":7,"payload":"once"}"#;
+    let invalid = br#"{"id":"bad"}"#;
+    let encode = |row: &[u8]| base64::engine::general_purpose::STANDARD.encode(row);
+    if malformed {
+        let config = &mut stream["IcebergDestinationConfiguration"];
+        config["AppendOnly"] = json!(case != RecoveryCase::RoutedMalformedRow);
+        config["RetryOptions"] = json!({"DurationInSeconds":0});
+        config["S3BackupMode"] = json!("FailedDataOnly");
+        config["S3Configuration"]["ErrorOutputPrefix"] = json!("errors/");
+    }
+    firehose(&dispatcher, "CreateDeliveryStream", stream).await;
+    if malformed {
+        firehose(
+            &dispatcher,
+            "PutRecordBatch",
+            json!({"DeliveryStreamName":"journal-stream",
+                "Records":[{"Data":encode(invalid)},{"Data":encode(valid)}]
+            }),
+        )
+        .await;
+    } else {
+        firehose(
+            &dispatcher,
+            "PutRecord",
+            json!({"DeliveryStreamName":"journal-stream","Record":{"Data":encode(valid)}}),
+        )
+        .await;
+    }
     tokio::time::timeout(Duration::from_secs(5), held.committed.notified())
         .await
         .unwrap();
@@ -201,13 +247,29 @@ async fn worker_restart_case(expire: bool) {
     let (handler, resumed) =
         FirehoseHandler::with_state(Arc::downgrade(&registry), state.clone()).unwrap();
     crate::register_handler(&registry, handler);
-    {
+    let replay_token = Uuid::parse_str(&token).unwrap();
+    let committed_token = {
         let streams = resumed.inner.lock_streams().unwrap();
-        let replay = streams.values().next().unwrap();
-        assert_eq!(replay.retained.len(), 1);
-        assert_eq!(replay.retry_token, Some(Uuid::parse_str(&token).unwrap()));
+        let (key, replay) = streams.iter().next().unwrap();
+        assert_eq!(replay.retained.len(), if malformed { 2 } else { 1 });
+        assert_eq!(replay.retry_token, Some(replay_token));
         assert!(replay.in_flight.is_none());
-    }
+        if malformed {
+            let plan = resumed
+                .inner
+                .load_routing_plan(key, replay_token)
+                .unwrap()
+                .unwrap();
+            let [group] = plan.groups.as_slice() else {
+                panic!("expected one Iceberg group")
+            };
+            assert_eq!(group.records, [1]);
+            assert!(!group.delivered);
+            group.token
+        } else {
+            replay_token
+        }
+    };
     resumed.resume().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -290,7 +352,7 @@ async fn worker_restart_case(expire: bool) {
         assert_eq!(metadata["snapshots"].as_array().unwrap().len(), 1);
         assert_eq!(
             metadata["snapshots"][0]["summary"]["locallycloud.batch-token"],
-            token
+            committed_token.to_string()
         );
     }
     let result = query_results(&dispatcher, "SELECT id, payload FROM lake.events").await;
@@ -316,6 +378,54 @@ async fn worker_restart_case(expire: bool) {
         expected.extend((100..400).map(|id| (id, format!("row-{id}"))));
     }
     assert_eq!(rows, expected);
+    if malformed {
+        let (status, listing) = call(
+            &dispatcher,
+            Method::GET,
+            "/ack-loss-lake?list-type=2&prefix=errors/",
+            None,
+            Bytes::new(),
+        )
+        .await;
+        assert!(status.is_success());
+        let listing = std::str::from_utf8(&listing).unwrap();
+        let keys = listing
+            .split("<Key>")
+            .skip(1)
+            .map(|item| item.split_once("</Key>").unwrap().0)
+            .collect::<Vec<_>>();
+        let [key] = keys.as_slice() else {
+            panic!("expected one backup: {listing}")
+        };
+        let path = format!("/ack-loss-lake/{key}");
+        let (status, backup) = call(&dispatcher, Method::GET, &path, None, Bytes::new()).await;
+        assert!(status.is_success());
+        let backup = std::str::from_utf8(&backup)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>();
+        let [row] = backup.as_slice() else {
+            panic!("expected one rejected row")
+        };
+        let row: Value = serde_json::from_str(row).unwrap();
+        assert_eq!(row["rawData"], encode(invalid));
+        assert_eq!(row["errorCode"], "Iceberg.MalformedFieldWithinRecord");
+        assert_eq!(row["errorMessage"], "Firehose is unable to convert column data in your record to the column type specified within the schema.");
+        assert_eq!(row["attemptsMade"], 1);
+        let arrived = row["arrivalTimestamp"].as_u64().unwrap();
+        let ended = row["attemptEndingTimestamp"].as_u64().unwrap();
+        assert!(arrived <= ended);
+        let description = firehose(
+            &dispatcher,
+            "DescribeDeliveryStream",
+            json!({"DeliveryStreamName":"journal-stream"}),
+        )
+        .await;
+        assert_eq!(
+            description["DeliveryStreamDescription"]["LocallyCloudBackup"]["BackedUpRecordCount"],
+            1
+        );
+    }
     resumed.shutdown().await;
     std::fs::remove_dir_all(root).unwrap();
 }

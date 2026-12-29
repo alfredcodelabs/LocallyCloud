@@ -1247,7 +1247,7 @@ async fn native_glue_nullable_identity_partitions_round_trip_through_firehose_an
             &[br#"{"id":5,"value":42}"#.to_vec()],
         )
         .await;
-        assert!(matches!(invalid, Err(iceberg::Error::Unsupported)));
+        assert!(matches!(invalid, Err(iceberg::Error::RejectedRows(indices)) if indices == [0]));
         let after_invalid = json_call(
             &fixture.dispatcher,
             "GetTable",

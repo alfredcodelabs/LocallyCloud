@@ -33,6 +33,8 @@ pub(super) enum FailureCode {
     S3NotAcknowledged,
     #[serde(rename = "MetadataExtraction.Failed")]
     MetadataExtractionFailed,
+    #[serde(rename = "Iceberg.MalformedFieldWithinRecord")]
+    MalformedIcebergField,
     #[serde(rename = "Iceberg.NoSuchTable")]
     NoSuchTable,
     #[serde(rename = "Glue.AccessDenied")]
@@ -55,6 +57,7 @@ impl FailureCode {
             | Self::S3Timeout
             | Self::S3NotAcknowledged => "InternalError",
             Self::MetadataExtractionFailed => "MetadataExtraction.Failed",
+            Self::MalformedIcebergField => "Iceberg.MalformedFieldWithinRecord",
             Self::NoSuchTable => "Iceberg.NoSuchTable",
             Self::GlueAccessDenied => "Glue.AccessDenied",
             Self::S3AccessDenied => "S3.AccessDenied",
@@ -74,6 +77,7 @@ impl FailureCode {
             Self::KinesisAccessDenied => ("kinesis_access_denied", 403),
             Self::GlueAccessDenied | Self::S3AccessDenied => (self.code(), 403),
             Self::MetadataExtractionFailed
+            | Self::MalformedIcebergField
             | Self::NoSuchTable
             | Self::S3KmsDisabled
             | Self::S3KmsInvalidState
@@ -96,6 +100,9 @@ impl FailureCode {
             Self::MetadataExtractionFailed => {
                 "Metadata extraction did not produce one valid Iceberg route for each record"
             }
+            Self::MalformedIcebergField => {
+                "Firehose is unable to convert column data in your record to the column type specified within the schema."
+            }
             Self::NoSuchTable => "The configured Iceberg destination table does not exist",
             Self::GlueAccessDenied => "Access to the configured Glue catalog was denied",
             Self::S3AccessDenied => "Access to the configured S3 destination was denied",
@@ -113,6 +120,8 @@ impl From<iceberg::Error> for FailureCode {
             iceberg::Error::GlueAccessDenied => Self::GlueAccessDenied,
             iceberg::Error::S3AccessDenied => Self::S3AccessDenied,
             iceberg::Error::Unsupported
+            | iceberg::Error::MalformedField
+            | iceberg::Error::RejectedRows(_)
             | iceberg::Error::SchemaFieldCount(_)
             | iceberg::Error::Transient => Self::InternalError,
         }
@@ -372,19 +381,20 @@ impl Inner {
         }
         let groups = self.backup_groups(batch).await?;
         let mut backed_up = 0;
-        for (template, indices) in groups {
-            if indices.is_empty() {
+        for (template, rows) in groups {
+            if rows.is_empty() {
                 continue;
             }
+            let indices: Vec<_> = rows.iter().map(|(index, _)| *index).collect();
             let prefix = partitioning::render_backup_prefix(&template, batch, &indices)?;
             let mut body = Vec::new();
-            let row_count = indices.len();
-            for index in indices {
+            let row_count = rows.len();
+            for (index, failure) in rows {
                 let record = batch.records.get(index).ok_or(FailureCode::InternalError)?;
                 let envelope = FailedRecord {
                     raw_data: base64::engine::general_purpose::STANDARD.encode(record),
-                    error_code: batch.primary_failure.code(),
-                    error_message: batch.primary_failure.message(),
+                    error_code: failure.code(),
+                    error_message: failure.message(),
                     attempts_made: batch.delivery_attempts,
                     arrival_timestamp: batch.record_arrivals.get(index).copied().flatten(),
                     attempt_ending_timestamp: batch.primary_attempt_ended_ms,

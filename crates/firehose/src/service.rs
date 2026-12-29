@@ -231,6 +231,7 @@ struct Batch {
     primary_failure: FailureCode,
     delivery_attempts: u8,
     primary_attempt_ended_ms: Option<u64>,
+    replaying_retained: bool,
     key: StreamKey,
     generation: Uuid,
     version: u64,
@@ -692,7 +693,10 @@ impl FirehoseHandler {
                     "Local Iceberg writer supports between 1 and {} columns; table schema has {count}",
                     iceberg::MAX_SCHEMA_FIELDS
                 )),
-                iceberg::Error::Unsupported | iceberg::Error::NoSuchTable => {
+                iceberg::Error::Unsupported
+                | iceberg::Error::NoSuchTable
+                | iceberg::Error::MalformedField
+                | iceberg::Error::RejectedRows(_) => {
                     FirehoseError::InvalidArgument(
                         "Iceberg table metadata is unsupported or unavailable".into(),
                     )
@@ -2099,6 +2103,7 @@ impl Inner {
                     primary_failure: stream.primary_failure,
                     delivery_attempts: stream.delivery_attempts,
                     primary_attempt_ended_ms: stream.primary_attempt_ended_ms,
+                    replaying_retained: queue == "retained",
                     key: key.clone(),
                     generation: stream.generation,
                     version: stream.version,
@@ -2229,25 +2234,8 @@ impl Inner {
         if let Some(config) = &batch.destination.s3_partitioning {
             return self.deliver_partitioned_s3(batch, config).await;
         }
-        if let Some(routing) = &batch.destination.routing {
-            return self.deliver_routed_batch(batch, routing, &dispatcher).await;
-        }
         if let Some(target) = &batch.destination.iceberg {
-            return iceberg::append(
-                iceberg::Context {
-                    dispatcher: &dispatcher,
-                    dispatch_timeout: Duration::from_secs(self.config.s3_dispatch_timeout_secs),
-                    account: &batch.key.scope.account_id,
-                    region: &batch.key.scope.region,
-                    bucket: &target.bucket,
-                    role_arn: &batch.destination.role_arn,
-                },
-                target,
-                batch.token,
-                &batch.records,
-            )
-            .await
-            .map_err(FailureCode::from);
+            return self.deliver_iceberg_batch(batch, target, &dispatcher).await;
         }
         let key = batch.s3_object_key();
         let mut body = Vec::new();

@@ -637,6 +637,7 @@ mod tests {
             primary_failure: FailureCode::InternalError,
             delivery_attempts: 0,
             primary_attempt_ended_ms: None,
+            replaying_retained: false,
             key: StreamKey::new(
                 &Scope {
                     account_id: "000000000000".into(),

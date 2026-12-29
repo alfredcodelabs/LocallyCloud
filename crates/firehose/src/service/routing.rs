@@ -537,6 +537,31 @@ pub(super) struct Group {
     pub token: Uuid,
     pub records: Vec<usize>,
     pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rejected: Vec<usize>,
+}
+
+impl Group {
+    fn reject_rows(&mut self, positions: &[usize]) -> Result<(), FailureCode> {
+        if positions
+            .last()
+            .is_none_or(|last| *last >= self.records.len())
+            || positions.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(FailureCode::InternalError);
+        }
+        let mut positions = positions.iter().copied().peekable();
+        let mut position = 0;
+        self.records.retain(|index| {
+            let rejected = positions.next_if_eq(&position).is_some();
+            position += 1;
+            if rejected {
+                self.rejected.push(*index);
+            }
+            !rejected
+        });
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -591,6 +616,7 @@ impl Plan {
                         token: Uuid::from_bytes(id),
                         records,
                         delivered: false,
+                        rejected: Vec::new(),
                     }
                 })
                 .collect(),
@@ -605,6 +631,11 @@ impl Plan {
         records.extend(
             self.groups
                 .iter()
+                .flat_map(|group| group.rejected.iter().copied()),
+        );
+        records.extend(
+            self.groups
+                .iter()
                 .filter(|group| !group.delivered)
                 .flat_map(|group| group.records.iter().copied()),
         );
@@ -614,7 +645,7 @@ impl Plan {
 }
 
 impl Plan {
-    fn validate(&self, config: &RoutingConfiguration, count: usize) -> bool {
+    fn validate(&self, table_count: usize, count: usize) -> bool {
         if self.partitioned_s3.is_some()
             || self.record_count != count
             || self.groups.len() > count
@@ -625,18 +656,22 @@ impl Plan {
         let mut indices = self.failed.clone();
         let mut groups = std::collections::BTreeSet::new();
         for group in &self.groups {
-            if group.table >= config.tables.len()
-                || group.records.is_empty()
+            if group.table >= table_count
+                || (group.records.is_empty() && group.rejected.is_empty())
+                || (!group.rejected.is_empty() && group.operation != Operation::Insert)
                 || !groups.insert((group.table, group.operation))
             {
                 return false;
             }
             indices.extend(&group.records);
+            indices.extend(&group.rejected);
         }
         indices.sort_unstable();
         indices.len() == count && indices.into_iter().eq(0..count)
     }
 }
+
+type BackupRows = BTreeMap<String, Vec<(usize, FailureCode)>>;
 
 impl Inner {
     pub(super) fn load_routing_plan(
@@ -691,14 +726,19 @@ impl Inner {
                 .map(|record| record.payload.len())
                 .sum()
         };
-        let Some(config) = &stream.destination.routing else {
+        if stream.destination.iceberg.is_none() {
             return all_bytes();
-        };
+        }
+        let table_count = stream
+            .destination
+            .routing
+            .as_ref()
+            .map_or(1, |config| config.tables.len());
         let Some(token) = stream.retry_token else {
             return all_bytes();
         };
         match self.load_routing_plan(key, token) {
-            Ok(Some(plan)) if plan.validate(config, stream.retained.len()) => plan
+            Ok(Some(plan)) if plan.validate(table_count, stream.retained.len()) => plan
                 .undelivered()
                 .into_iter()
                 .filter_map(|index| stream.retained.get(index))
@@ -764,19 +804,38 @@ impl Inner {
         .map_err(|_| FailureCode::InternalError)?
     }
 
-    async fn routing_plan(
-        self: &Arc<Self>,
-        batch: &Batch,
-        config: &RoutingConfiguration,
-    ) -> Result<Plan, FailureCode> {
-        let cached = self.load_batch_routing_plan(batch).await?;
+    async fn routing_plan(self: &Arc<Self>, batch: &Batch) -> Result<Plan, FailureCode> {
+        let config = batch.destination.routing.as_ref();
+        let cached = if config.is_some() || batch.replaying_retained {
+            self.load_batch_routing_plan(batch).await?
+        } else {
+            None
+        };
         if let Some(plan) = cached {
-            return if plan.validate(config, batch.records.len()) {
+            return if plan.validate(
+                config.map_or(1, |config| config.tables.len()),
+                batch.records.len(),
+            ) {
                 Ok(plan)
             } else {
                 Err(FailureCode::InternalError)
             };
         }
+        let Some(config) = config else {
+            return Ok(Plan {
+                groups: vec![Group {
+                    table: 0,
+                    operation: Operation::Insert,
+                    token: batch.token,
+                    records: (0..batch.records.len()).collect(),
+                    delivered: false,
+                    rejected: Vec::new(),
+                }],
+                failed: Vec::new(),
+                record_count: batch.records.len(),
+                partitioned_s3: None,
+            });
+        };
         let metadata = match &config.query {
             Some(query) => self
                 .metadata_evaluator
@@ -799,15 +858,17 @@ impl Inner {
         Ok(plan)
     }
 
-    pub(super) async fn deliver_routed_batch(
+    pub(super) async fn deliver_iceberg_batch(
         self: &Arc<Self>,
         batch: &Batch,
-        config: &RoutingConfiguration,
+        default_target: &iceberg::Target,
         dispatcher: &locallycloud_core::integration::InternalDispatcher,
     ) -> Result<(), FailureCode> {
-        let mut plan = self.routing_plan(batch, config).await?;
+        use std::borrow::Cow;
+        let routing = batch.destination.routing.as_ref();
+        let mut plan = self.routing_plan(batch).await?;
         for index in 0..plan.groups.len() {
-            let group = plan
+            let mut group = plan
                 .groups
                 .get(index)
                 .cloned()
@@ -815,111 +876,162 @@ impl Inner {
             if group.delivered {
                 continue;
             }
-            let table = config
-                .tables
-                .get(group.table)
-                .ok_or(FailureCode::InternalError)?;
-            let target = iceberg::Target {
-                database: table.destination_database_name.clone(),
-                table: table.destination_table_name.clone(),
-                bucket: batch.destination.bucket.clone(),
+            let (target, keys) = match routing {
+                Some(config) => {
+                    let table = config
+                        .tables
+                        .get(group.table)
+                        .ok_or(FailureCode::InternalError)?;
+                    (
+                        Cow::Owned(iceberg::Target {
+                            database: table.destination_database_name.clone(),
+                            table: table.destination_table_name.clone(),
+                            bucket: batch.destination.bucket.clone(),
+                        }),
+                        table.unique_keys.as_slice(),
+                    )
+                }
+                None => (Cow::Borrowed(default_target), &[][..]),
             };
-            let records = group
-                .records
-                .iter()
-                .map(|index| {
-                    batch
-                        .records
-                        .get(*index)
-                        .cloned()
-                        .ok_or(FailureCode::InternalError)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            iceberg::write(
-                iceberg::Context {
-                    dispatcher,
-                    dispatch_timeout: Duration::from_secs(self.config.s3_dispatch_timeout_secs),
-                    account: &batch.key.scope.account_id,
-                    region: &batch.key.scope.region,
-                    bucket: &target.bucket,
-                    role_arn: &batch.destination.role_arn,
-                },
-                &target,
-                group.token,
-                &records,
-                group.operation.iceberg(),
-                &table.unique_keys,
-            )
-            .await
-            .map_err(FailureCode::from)?;
-            plan.groups
-                .get_mut(index)
-                .ok_or(FailureCode::InternalError)?
-                .delivered = true;
-            self.remember_routing_plan(batch, plan.clone()).await?;
+            while !group.records.is_empty() {
+                let records = if group.records.iter().copied().eq(0..batch.records.len()) {
+                    Cow::Borrowed(batch.records.as_slice())
+                } else {
+                    Cow::Owned(
+                        group
+                            .records
+                            .iter()
+                            .map(|index| {
+                                batch
+                                    .records
+                                    .get(*index)
+                                    .cloned()
+                                    .ok_or(FailureCode::InternalError)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                    )
+                };
+                let result = iceberg::write(
+                    iceberg::Context {
+                        dispatcher,
+                        dispatch_timeout: Duration::from_secs(self.config.s3_dispatch_timeout_secs),
+                        account: &batch.key.scope.account_id,
+                        region: &batch.key.scope.region,
+                        bucket: &target.bucket,
+                        role_arn: &batch.destination.role_arn,
+                    },
+                    &target,
+                    group.token,
+                    &records,
+                    group.operation.iceberg(),
+                    keys,
+                )
+                .await;
+                match result {
+                    Ok(()) => break,
+                    Err(iceberg::Error::RejectedRows(positions)) if group.rejected.is_empty() => {
+                        // Keep the rejected indices before the valid subset can commit.
+                        // A replay receipt alone cannot recover the failed subset.
+                        group.reject_rows(&positions)?;
+                        plan.groups[index] = group.clone();
+                        self.remember_routing_plan(batch, plan.clone()).await?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            group.delivered = true;
+            let journaled = routing.is_some() || !group.rejected.is_empty();
+            plan.groups[index] = group;
+            if journaled {
+                self.remember_routing_plan(batch, plan.clone()).await?;
+            }
         }
-        if plan.failed.is_empty() {
-            Ok(())
-        } else {
-            Err(FailureCode::MetadataExtractionFailed)
+        if !plan.failed.is_empty() {
+            return Err(FailureCode::MetadataExtractionFailed);
         }
+        if plan.groups.iter().any(|group| !group.rejected.is_empty()) {
+            return Err(FailureCode::MalformedIcebergField);
+        }
+        Ok(())
     }
 
     pub(super) async fn backup_groups(
         self: &Arc<Self>,
         batch: &Batch,
-    ) -> Result<BTreeMap<String, Vec<usize>>, FailureCode> {
+    ) -> Result<BackupRows, FailureCode> {
         let backup = batch
             .destination
             .error_backup
             .as_ref()
             .ok_or(FailureCode::InternalError)?;
-        let Some(config) = &batch.destination.routing else {
-            return Ok(BTreeMap::from([(
-                backup.prefix.clone(),
-                (0..batch.records.len()).collect(),
-            )]));
-        };
+        let config = batch.destination.routing.as_ref();
         let plan = self.load_batch_routing_plan(batch).await?;
         let Some(plan) = plan else {
             return Ok(BTreeMap::from([(
-                backup
-                    .global_prefix
-                    .clone()
-                    .unwrap_or_else(|| backup.prefix.clone()),
-                (0..batch.records.len()).collect(),
+                if config.is_some() {
+                    backup
+                        .global_prefix
+                        .as_ref()
+                        .unwrap_or(&backup.prefix)
+                        .clone()
+                } else {
+                    backup.prefix.clone()
+                },
+                (0..batch.records.len())
+                    .map(|index| (index, batch.primary_failure))
+                    .collect(),
             )]));
         };
-        if !plan.validate(config, batch.records.len()) {
+        if !plan.validate(
+            config.map_or(1, |config| config.tables.len()),
+            batch.records.len(),
+        ) {
             return Err(FailureCode::InternalError);
         }
-        let mut groups = BTreeMap::new();
+        let mut groups = BackupRows::new();
         if !plan.failed.is_empty() {
             groups.insert(
                 backup
                     .global_prefix
                     .clone()
                     .unwrap_or_else(|| backup.prefix.clone()),
-                plan.failed,
+                plan.failed
+                    .into_iter()
+                    .map(|index| (index, FailureCode::MetadataExtractionFailed))
+                    .collect(),
             );
         }
-        for group in plan.groups.into_iter().filter(|group| !group.delivered) {
-            let table = config
-                .tables
-                .get(group.table)
-                .ok_or(FailureCode::InternalError)?;
-            let prefix = table
-                .s3_error_output_prefix
-                .as_ref()
-                .or(backup.global_prefix.as_ref())
+        for group in plan.groups {
+            if group.delivered && group.rejected.is_empty() {
+                continue;
+            }
+            let prefix = config
+                .and_then(|config| config.tables.get(group.table))
+                .and_then(|table| {
+                    table
+                        .s3_error_output_prefix
+                        .as_ref()
+                        .or(backup.global_prefix.as_ref())
+                })
                 .unwrap_or(&backup.prefix);
-            groups
-                .entry(prefix.clone())
-                .or_insert_with(Vec::new)
-                .extend(group.records);
+            let records = groups.entry(prefix.clone()).or_default();
+            records.extend(
+                group
+                    .rejected
+                    .into_iter()
+                    .map(|index| (index, FailureCode::MalformedIcebergField)),
+            );
+            if !group.delivered {
+                records.extend(
+                    group
+                        .records
+                        .into_iter()
+                        .map(|index| (index, batch.primary_failure)),
+                );
+            }
         }
         for records in groups.values_mut() {
-            records.sort_unstable();
+            records.sort_unstable_by_key(|(index, _)| *index);
         }
         Ok(groups)
     }
@@ -1071,7 +1183,7 @@ mod tests {
         let hinted = Plan::build(&append_hint, metadata.clone(), token, 3);
         assert_eq!(hinted.failed, vec![2]);
         let mut plan = Plan::build(&config, metadata.clone(), token, 3);
-        assert!(plan.validate(&config, 3));
+        assert!(plan.validate(config.tables.len(), 3));
         assert_eq!(plan.failed, vec![2]);
         let repeated = Plan::build(&config, metadata, token, 3);
         assert_eq!(
@@ -1082,7 +1194,7 @@ mod tests {
         plan.groups[0].delivered = true;
         assert_eq!(plan.undelivered(), vec![1, 2]);
         plan.groups[1].records.push(0);
-        assert!(!plan.validate(&config, 3));
+        assert!(!plan.validate(config.tables.len(), 3));
     }
 
     fn sample_stream(destination: DestinationConfig) -> DeliveryStream {
@@ -1202,8 +1314,14 @@ mod tests {
             .unwrap();
         assert!(plan.groups[0].delivered);
         let groups = restored.inner.backup_groups(&retry).await.unwrap();
-        assert_eq!(groups.get("errors/global/"), Some(&vec![2]));
-        assert_eq!(groups.get("errors/sap/"), Some(&vec![1]));
+        assert_eq!(
+            groups.get("errors/global/"),
+            Some(&vec![(2, FailureCode::MetadataExtractionFailed)])
+        );
+        assert_eq!(
+            groups.get("errors/sap/"),
+            Some(&vec![(1, retry.primary_failure)])
+        );
         assert!(!groups.contains_key("errors/present/"));
         let mut retained = sample_stream(batch.destination.clone());
         retained.retained = batch

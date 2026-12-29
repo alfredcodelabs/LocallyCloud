@@ -135,6 +135,8 @@ pub(super) enum Error {
     NoSuchTable,
     GlueAccessDenied,
     S3AccessDenied,
+    MalformedField,
+    RejectedRows(Vec<usize>),
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -422,6 +424,51 @@ fn exact_cents(value: &str) -> Result<i64> {
     Ok(if negative { -cents } else { cents })
 }
 
+fn field_string(value: &Value) -> Result<&str> {
+    value.as_str().ok_or(Error::MalformedField)
+}
+
+fn field_bool(value: &Value) -> Result<bool> {
+    value.as_bool().ok_or(Error::MalformedField)
+}
+
+fn field_i32(kind: &str, value: &Value) -> Result<i32> {
+    if kind == "int" {
+        return value
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or(Error::MalformedField);
+    }
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|_| Error::Unsupported)?;
+    let date =
+        time::Date::parse(field_string(value)?, &format).map_err(|_| Error::MalformedField)?;
+    Ok(date.to_julian_day() - 2_440_588)
+}
+
+fn field_i64(kind: &str, value: &Value) -> Result<i64> {
+    match kind {
+        "long" => value.as_i64().ok_or(Error::MalformedField),
+        "decimal(18,2)" | "decimal(18, 2)" => {
+            exact_cents(field_string(value)?).map_err(|_| Error::MalformedField)
+        }
+        "timestamp" | "timestamptz" => {
+            let date = time::OffsetDateTime::parse(
+                field_string(value)?,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .map_err(|_| Error::MalformedField)?;
+            if date.unix_timestamp_nanos() % 1000 != 0
+                || (kind == "timestamp" && date.offset() != time::UtcOffset::UTC)
+            {
+                return Err(Error::MalformedField);
+            }
+            i64::try_from(date.unix_timestamp_nanos() / 1000).map_err(|_| Error::MalformedField)
+        }
+        _ => Err(Error::Unsupported),
+    }
+}
+
 fn parquet_rows(records: &[Vec<u8>], fields: &[Value]) -> Result<Vec<u8>> {
     let rows = records
         .iter()
@@ -490,7 +537,7 @@ fn parquet_rows(records: &[Vec<u8>], fields: &[Value]) -> Result<Vec<u8>> {
             "string" => {
                 let values = values
                     .iter()
-                    .map(|v| v.as_str().map(ByteArray::from).ok_or(Error::Unsupported))
+                    .map(|value| field_string(value).map(ByteArray::from))
                     .collect::<Result<Vec<_>>>()?;
                 column
                     .typed::<ByteArrayType>()
@@ -500,7 +547,7 @@ fn parquet_rows(records: &[Vec<u8>], fields: &[Value]) -> Result<Vec<u8>> {
             "boolean" => {
                 let values = values
                     .iter()
-                    .map(|v| v.as_bool().ok_or(Error::Unsupported))
+                    .map(|value| field_bool(value))
                     .collect::<Result<Vec<_>>>()?;
                 column
                     .typed::<BoolType>()
@@ -510,21 +557,7 @@ fn parquet_rows(records: &[Vec<u8>], fields: &[Value]) -> Result<Vec<u8>> {
             "int" | "date" => {
                 let values = values
                     .iter()
-                    .map(|v| {
-                        if kind == "int" {
-                            return v
-                                .as_i64()
-                                .and_then(|v| i32::try_from(v).ok())
-                                .ok_or(Error::Unsupported);
-                        }
-                        let date = time::Date::parse(
-                            v.as_str().ok_or(Error::Unsupported)?,
-                            &time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
-                                .map_err(|_| Error::Unsupported)?,
-                        )
-                        .map_err(|_| Error::Unsupported)?;
-                        Ok(date.to_julian_day() - 2_440_588)
-                    })
+                    .map(|value| field_i32(kind, value))
                     .collect::<Result<Vec<_>>>()?;
                 column
                     .typed::<Int32Type>()
@@ -534,27 +567,7 @@ fn parquet_rows(records: &[Vec<u8>], fields: &[Value]) -> Result<Vec<u8>> {
             _ => {
                 let values = values
                     .iter()
-                    .map(|v| match kind {
-                        "long" => v.as_i64().ok_or(Error::Unsupported),
-                        "decimal(18,2)" | "decimal(18, 2)" => {
-                            exact_cents(v.as_str().ok_or(Error::Unsupported)?)
-                        }
-                        "timestamp" | "timestamptz" => {
-                            let date = time::OffsetDateTime::parse(
-                                v.as_str().ok_or(Error::Unsupported)?,
-                                &time::format_description::well_known::Rfc3339,
-                            )
-                            .map_err(|_| Error::Unsupported)?;
-                            if date.unix_timestamp_nanos() % 1000 != 0
-                                || (kind == "timestamp" && date.offset() != time::UtcOffset::UTC)
-                            {
-                                return Err(Error::Unsupported);
-                            }
-                            i64::try_from(date.unix_timestamp_nanos() / 1000)
-                                .map_err(|_| Error::Unsupported)
-                        }
-                        _ => Err(Error::Unsupported),
-                    })
+                    .map(|value| field_i64(kind, value))
                     .collect::<Result<Vec<_>>>()?;
                 column
                     .typed::<Int64Type>()
@@ -587,11 +600,12 @@ impl PartitionColumn<'_> {
             None | Some(Value::Null) if !self.required => Ok(None),
             Some(Value::String(value)) => {
                 if matches!(self.kind, PartitionKind::Date) {
-                    Literal::date_from_str(value).map_err(|_| Error::Unsupported)?;
+                    Literal::date_from_str(value).map_err(|_| Error::MalformedField)?;
                 }
                 Ok(Some(value.clone()))
             }
-            _ => Err(Error::Unsupported),
+            None | Some(Value::Null) => Err(Error::Unsupported),
+            Some(_) => Err(Error::MalformedField),
         }
     }
 
@@ -966,6 +980,7 @@ pub(super) enum WriteOperation {
     Delete,
 }
 
+#[cfg(test)]
 pub(super) async fn append(
     ctx: Context<'_>,
     target: &Target,
@@ -973,6 +988,87 @@ pub(super) async fn append(
     records: &[Vec<u8>],
 ) -> Result<()> {
     write(ctx, target, token, records, WriteOperation::Insert, &[]).await
+}
+
+fn prepare_groups(
+    records: &[Vec<u8>],
+    fields: &[Value],
+    equality_fields: &[Value],
+    partition: Option<&PartitionColumn<'_>>,
+    operation: WriteOperation,
+) -> Result<Vec<mutation::Group>> {
+    let mut groups: BTreeMap<Option<String>, Vec<Vec<u8>>> = BTreeMap::new();
+    for record in records {
+        let value: Value = serde_json::from_slice(record).map_err(|_| Error::Unsupported)?;
+        let partition = partition
+            .map(|column| column.value(&value))
+            .transpose()?
+            .flatten();
+        groups.entry(partition).or_default().push(record.clone());
+    }
+    // Validate every partition before writing any object.
+    groups
+        .into_iter()
+        .map(|(partition, records)| {
+            mutation::prepare_group(partition, records, fields, equality_fields, operation)
+        })
+        .collect()
+}
+
+fn rejected_rows(
+    records: &[Vec<u8>],
+    fields: &[Value],
+    partition: Option<&PartitionColumn<'_>>,
+) -> Result<Vec<usize>> {
+    let fields = fields
+        .iter()
+        .map(|field| {
+            let name = field["name"].as_str().ok_or(Error::Unsupported)?;
+            let kind = field["type"].as_str().ok_or(Error::Unsupported)?;
+            parquet_type(kind)?;
+            Ok((name, kind, field["required"] == true))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut rejected = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let row: Value = serde_json::from_slice(record).map_err(|_| Error::Unsupported)?;
+        if let Some(column) = partition {
+            match column.value(&row) {
+                Ok(_) => {}
+                Err(Error::MalformedField) => {
+                    rejected.push(index);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let row = row.as_object().ok_or(Error::Unsupported)?;
+        for &(name, kind, required) in &fields {
+            let value = row.get(name).filter(|value| !value.is_null());
+            let result = match value {
+                None if required => return Err(Error::Unsupported),
+                None => continue,
+                Some(value) => match kind {
+                    "string" => field_string(value).map(|_| ()),
+                    "boolean" => field_bool(value).map(|_| ()),
+                    "int" | "date" => field_i32(kind, value).map(|_| ()),
+                    _ => field_i64(kind, value).map(|_| ()),
+                },
+            };
+            match result {
+                Ok(()) => {}
+                Err(Error::MalformedField) => {
+                    rejected.push(index);
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if rejected.is_empty() {
+        return Err(Error::MalformedField);
+    }
+    Ok(rejected)
 }
 
 pub(super) async fn write(
@@ -1017,29 +1113,23 @@ pub(super) async fn write(
             }
         };
         let partition_column = partition_column(&raw)?;
-        let mut groups: BTreeMap<Option<String>, Vec<Vec<u8>>> = BTreeMap::new();
-        for record in records {
-            let value: Value = serde_json::from_slice(record).map_err(|_| Error::Unsupported)?;
-            let partition = match &partition_column {
-                Some(column) => column.value(&value)?,
-                None => None,
-            };
-            groups.entry(partition).or_default().push(record.clone());
-        }
-        // Validate every partition before writing any object.
-        let groups = groups
-            .into_iter()
-            .map(|(partition, records)| {
-                let group = mutation::prepare_group(
-                    partition,
+        let fields = schema_fields(&raw)?;
+        let groups = match prepare_groups(
+            records,
+            fields,
+            &equality_fields,
+            partition_column.as_ref(),
+            operation,
+        ) {
+            Err(Error::MalformedField) if operation == WriteOperation::Insert => {
+                return Err(Error::RejectedRows(rejected_rows(
                     records,
-                    schema_fields(&raw)?,
-                    &equality_fields,
-                    operation,
-                )?;
-                Ok(group)
-            })
-            .collect::<Result<Vec<_>>>()?;
+                    fields,
+                    partition_column.as_ref(),
+                )?));
+            }
+            groups => groups?,
+        };
         // An update publishes separate data and equality-delete manifests.
         let additional_manifests = if operation == WriteOperation::Update {
             2
