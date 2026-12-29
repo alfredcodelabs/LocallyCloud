@@ -635,7 +635,8 @@ mod tests {
         let batch = Batch {
             phase: DeliveryPhase::Primary,
             primary_failure: FailureCode::InternalError,
-            first_attempt: true,
+            delivery_attempts: 0,
+            primary_attempt_ended_ms: None,
             key: StreamKey::new(
                 &Scope {
                     account_id: "000000000000".into(),

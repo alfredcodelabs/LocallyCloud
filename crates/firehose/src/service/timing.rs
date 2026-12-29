@@ -270,6 +270,7 @@ mod tests {
             batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
+            primary_attempt_ended_ms: None,
             retry_at: None,
             pending_since: Some(StartedAt::at(now).unwrap()),
             retry_started: None,
@@ -1464,6 +1465,7 @@ mod tests {
                 "retry_started_ms",
                 "retry_due_ms",
                 "primary_failure",
+                "primary_attempt_ended_ms",
             ] {
                 saved.as_object_mut().unwrap().remove(name);
             }
@@ -1478,6 +1480,7 @@ mod tests {
         let legacy = persistence::load(&state).unwrap().remove(&key).unwrap();
         assert_eq!(legacy.iceberg_policy().unwrap().interval_seconds, 300);
         assert_eq!(legacy.primary_failure, FailureCode::InternalError);
+        assert!(legacy.primary_attempt_ended_ms.is_none());
         assert!(legacy.retry_remaining(Instant::now()).unwrap() > Duration::from_secs(298));
         let second = persistence::load(&state).unwrap().remove(&key).unwrap();
         assert_eq!(
@@ -1541,11 +1544,14 @@ mod tests {
             assert_eq!(backup.phase, DeliveryPhase::Backup);
             assert_eq!(backup.primary_failure, failure);
             assert_eq!(backup.token, token);
+            let ended = backup.primary_attempt_ended_ms.unwrap();
+            assert_eq!(backup.delivery_attempts, 1);
             // Crash after the backup side effect but before its acknowledgement is observed.
             let loaded = persistence::load(&state).unwrap().remove(&key).unwrap();
             assert_eq!(loaded.phase, DeliveryPhase::Backup);
             assert_eq!(loaded.backed_up_records, 0);
             assert_eq!(loaded.primary_failure, failure);
+            assert_eq!(loaded.primary_attempt_ended_ms, Some(ended));
             handler
                 .inner
                 .lock_streams()
@@ -1554,6 +1560,8 @@ mod tests {
             let retry = handler.inner.take_batches().pop().unwrap();
             assert_eq!(retry.phase, DeliveryPhase::Backup);
             assert_eq!(retry.token, token);
+            assert_eq!(retry.primary_attempt_ended_ms, Some(ended));
+            assert_eq!(retry.delivery_attempts, 1);
             handler.inner.complete_batch(retry, false);
             for attempt in 1..MAX_DELIVERY_ATTEMPTS {
                 let at = Instant::now() + Duration::from_secs(u64::from(attempt) * 30);
@@ -1565,6 +1573,8 @@ mod tests {
             let loaded = persistence::load(&state).unwrap().remove(&key).unwrap();
             assert!(loaded.terminal_failure);
             assert_eq!(loaded.backup_attempts, MAX_DELIVERY_ATTEMPTS);
+            assert_eq!(loaded.primary_attempt_ended_ms, Some(ended));
+            assert_eq!(loaded.delivery_attempts, 1);
             assert_eq!(loaded.phase, DeliveryPhase::Backup);
             assert_eq!(
                 loaded

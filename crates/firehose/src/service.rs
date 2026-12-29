@@ -184,6 +184,7 @@ struct DeliveryStream {
     batch_s3_key: Option<String>,
     in_flight: Option<InFlight>,
     delivery_attempts: u8,
+    primary_attempt_ended_ms: Option<u64>,
     retry_at: Option<Instant>,
     pending_since: Option<StartedAt>,
     retry_started: Option<StartedAt>,
@@ -228,7 +229,8 @@ struct InFlight {
 struct Batch {
     phase: DeliveryPhase,
     primary_failure: FailureCode,
-    first_attempt: bool,
+    delivery_attempts: u8,
+    primary_attempt_ended_ms: Option<u64>,
     key: StreamKey,
     generation: Uuid,
     version: u64,
@@ -726,6 +728,7 @@ impl FirehoseHandler {
             batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
+            primary_attempt_ended_ms: None,
             retry_at: None,
             pending_since: None,
             retry_started: None,
@@ -1486,7 +1489,8 @@ impl Inner {
                         let (cause, status) = failure.diagnostic();
                         let direct_s3 =
                             batch.destination.iceberg.is_none() && !batch.legacy_kinesis_s3;
-                        let new_failure = batch.first_attempt || batch.primary_failure != failure;
+                        let new_failure =
+                            batch.delivery_attempts == 0 || batch.primary_failure != failure;
                         if direct_s3 && new_failure {
                             tracing::warn!(service = "firehose", operation = "DeliverBatch",
                                 request_id = %batch.token, cause_code = cause, status,
@@ -2093,7 +2097,8 @@ impl Inner {
                 Some(Batch {
                     phase: stream.phase,
                     primary_failure: stream.primary_failure,
-                    first_attempt: stream.delivery_attempts == 0,
+                    delivery_attempts: stream.delivery_attempts,
+                    primary_attempt_ended_ms: stream.primary_attempt_ended_ms,
                     key: key.clone(),
                     generation: stream.generation,
                     version: stream.version,
@@ -2438,10 +2443,15 @@ impl Inner {
                 DeliveryPhase::Primary => {
                     updated.primary_failure = result.err().unwrap_or_default();
                     updated.delivery_attempts = updated.delivery_attempts.saturating_add(1);
+                    let backup_time = updated.destination.error_backup.as_ref().map(|_| {
+                        let ended = StartedAt::at(now);
+                        updated.primary_attempt_ended_ms = ended.as_ref().ok().map(|at| at.unix_ms);
+                        ended
+                    });
                     if (updated.is_direct_s3() || updated.iceberg_policy().is_some())
                         && updated.retry_started.is_none()
                     {
-                        match StartedAt::at(now) {
+                        match backup_time.unwrap_or_else(|| StartedAt::at(now)) {
                             Ok(started) => updated.retry_started = Some(started),
                             Err(_) => {
                                 updated.terminal_failure = !updated.is_direct_s3();
@@ -3285,6 +3295,7 @@ mod tests {
             batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
+            primary_attempt_ended_ms: None,
             retry_at: None,
             pending_since: None,
             retry_started: None,
@@ -3570,6 +3581,7 @@ mod tests {
                 batch_s3_key: None,
                 in_flight: None,
                 delivery_attempts: MAX_DELIVERY_ATTEMPTS,
+                primary_attempt_ended_ms: None,
                 retry_at: None,
                 pending_since: None,
                 retry_started: None,
@@ -3633,6 +3645,7 @@ mod tests {
                 batch_s3_key: None,
                 in_flight: None,
                 delivery_attempts: 0,
+                primary_attempt_ended_ms: None,
                 retry_at: None,
                 pending_since: None,
                 retry_started: None,

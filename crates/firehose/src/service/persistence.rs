@@ -27,6 +27,8 @@ struct SavedStream {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch_s3_key: Option<String>,
     delivery_attempts: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    primary_attempt_ended_ms: Option<u64>,
     terminal_failure: bool,
     #[serde(default)]
     pending_since_ms: Option<u64>,
@@ -65,6 +67,7 @@ impl SavedStream {
             batch_s3_prefix: stream.batch_s3_prefix.clone(),
             batch_s3_key: stream.batch_s3_key.clone(),
             delivery_attempts: stream.delivery_attempts,
+            primary_attempt_ended_ms: stream.primary_attempt_ended_ms,
             terminal_failure: stream.terminal_failure,
             phase: stream.phase,
             backup_attempts: stream.backup_attempts,
@@ -144,6 +147,7 @@ impl SavedStream {
             batch_s3_key: self.batch_s3_key,
             in_flight: None,
             delivery_attempts: self.delivery_attempts,
+            primary_attempt_ended_ms: self.primary_attempt_ended_ms,
             retry_at: self.retry_due_ms.map(StartedAt::restore_deadline),
             terminal_failure: self.terminal_failure,
             phase: self.phase,

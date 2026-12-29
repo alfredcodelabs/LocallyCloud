@@ -166,6 +166,19 @@ pub(super) struct ErrorBackup {
     pub logging: Option<LoggingOptions>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FailedRecord {
+    raw_data: String,
+    error_code: &'static str,
+    error_message: &'static str,
+    attempts_made: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arrival_timestamp: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_ending_timestamp: Option<u64>,
+}
+
 const MAX_TABLE_ERROR_PREFIX_BYTES: usize = 1024;
 
 pub(super) fn backup_configuration(
@@ -240,6 +253,7 @@ impl DeliveryStream {
         self.primary_failure = FailureCode::InternalError;
         self.backup_attempts = 0;
         self.delivery_attempts = 0;
+        self.primary_attempt_ended_ms = None;
         self.retry_started = None;
         self.retry_at = None;
         self.retry_token = None;
@@ -367,9 +381,14 @@ impl Inner {
             let row_count = indices.len();
             for index in indices {
                 let record = batch.records.get(index).ok_or(FailureCode::InternalError)?;
-                // Bounded local error envelope; full AWS Iceberg error-file fixtures remain a gate.
-                let envelope = json!({"rawData":base64::engine::general_purpose::STANDARD.encode(record),
-                    "errorCode":batch.primary_failure.code(),"errorMessage":batch.primary_failure.message()});
+                let envelope = FailedRecord {
+                    raw_data: base64::engine::general_purpose::STANDARD.encode(record),
+                    error_code: batch.primary_failure.code(),
+                    error_message: batch.primary_failure.message(),
+                    attempts_made: batch.delivery_attempts,
+                    arrival_timestamp: batch.record_arrivals.get(index).copied().flatten(),
+                    attempt_ending_timestamp: batch.primary_attempt_ended_ms,
+                };
                 serde_json::to_writer(&mut body, &envelope)
                     .map_err(|_| FailureCode::InternalError)?;
                 body.push(b'\n');

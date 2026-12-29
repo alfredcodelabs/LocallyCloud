@@ -1101,6 +1101,7 @@ mod tests {
             batch_s3_key: None,
             in_flight: None,
             delivery_attempts: 0,
+            primary_attempt_ended_ms: None,
             retry_at: None,
             pending_since: None,
             retry_started: None,

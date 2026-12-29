@@ -992,6 +992,7 @@ async fn http_backup_ack_loss_retries_only_backup_and_logs_are_sanitized() {
         br#"{"id":1,"payload":"DO_NOT_LOG_RECORD_OR_CREDENTIALS"}"#.as_slice(),
         br#"{"id":2,"payload":"second row"}"#.as_slice(),
     ];
+    let before_put = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
     let records =
         raw.map(|record| json!({"Data":base64::engine::general_purpose::STANDARD.encode(record)}));
     wire.call(
@@ -1011,11 +1012,18 @@ async fn http_backup_ack_loss_retries_only_backup_and_logs_are_sanitized() {
     let keys = wire.backup_keys().await;
     assert_eq!(keys.len(), 1);
     let bytes = wire.get(&format!("s3://ack-loss-lake/{}", keys[0])).await;
+    let after_backup = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
     let recovered: Vec<_> = serde_json::Deserializer::from_slice(&bytes)
         .into_iter::<Value>()
         .map(|envelope| {
+            let envelope = envelope.unwrap();
+            let arrival = i128::from(envelope["arrivalTimestamp"].as_u64().unwrap());
+            let ended = i128::from(envelope["attemptEndingTimestamp"].as_u64().unwrap());
+            assert!((before_put..=after_backup).contains(&arrival));
+            assert!((arrival..=after_backup).contains(&ended));
+            assert_eq!(envelope["attemptsMade"], 1);
             base64::engine::general_purpose::STANDARD
-                .decode(envelope.unwrap()["rawData"].as_str().unwrap())
+                .decode(envelope["rawData"].as_str().unwrap())
                 .unwrap()
         })
         .collect();
