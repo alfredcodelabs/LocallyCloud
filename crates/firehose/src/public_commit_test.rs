@@ -1114,6 +1114,22 @@ async fn http_backup_validation_and_log_failure_do_not_fake_delivery() {
         assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
         assert_eq!(value["__type"], "InvalidArgumentException");
     }
+    let mut config = WireServer::stream_config("backup-buffer-bounds", 0, 0);
+    let iceberg = &mut config["IcebergDestinationConfiguration"];
+    iceberg["S3BackupMode"] = json!("FailedDataOnly");
+    iceberg["S3Configuration"]["ErrorOutputPrefix"] = json!("errors/");
+    // The live Firehose API rejects 30 seconds for S3 backup buffering even with
+    // a valid primary buffer, and identifies the backup-specific range.
+    for (size, seconds) in [(128, 30), (1, 59), (128, 901), (0, 60), (129, 60)] {
+        config["IcebergDestinationConfiguration"]["S3Configuration"]["BufferingHints"] =
+            json!({"SizeInMBs":size,"IntervalInSeconds":seconds});
+        let (status, value) = wire
+            .send("Firehose_20150804.CreateDeliveryStream", config.clone())
+            .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(value["__type"], "InvalidArgumentException");
+        assert_eq!(value["message"], "S3 Backup destination configuration only supports BufferingHints.IntervalInSeconds ranging from 60-900 seconds and BufferingHints.SizeInMBs ranging from 1-128 MB");
+    }
     let streams = wire
         .call("Firehose_20150804.ListDeliveryStreams", json!({}))
         .await;
@@ -1121,6 +1137,13 @@ async fn http_backup_validation_and_log_failure_do_not_fake_delivery() {
         .as_array()
         .unwrap()
         .is_empty());
+    for (size, seconds) in [(1, 60), (128, 900)] {
+        config["IcebergDestinationConfiguration"]["S3Configuration"]["BufferingHints"] =
+            json!({"SizeInMBs":size,"IntervalInSeconds":seconds});
+        wire.call("Firehose_20150804.CreateDeliveryStream", config.clone())
+            .await;
+        wire.delete_stream("backup-buffer-bounds").await;
+    }
     let mut config = WireServer::stream_config("missing-logs", 0, 0);
     config["IcebergDestinationConfiguration"]["S3BackupMode"] = json!("FailedDataOnly");
     config["IcebergDestinationConfiguration"]["S3Configuration"]["ErrorOutputPrefix"] =

@@ -2993,7 +2993,7 @@ fn validate_iceberg_configuration(
         config.destination_table_configuration_list.clone(),
     )?;
     if let Some(hints) = &config.s3_configuration.buffering_hints {
-        IcebergDeliveryPolicy::parse(Some(hints), None)?;
+        hints.validate_iceberg_backup()?;
     }
     let error_backup = failure::backup_configuration(
         config.s3_backup_mode.as_deref(),

@@ -49,6 +49,24 @@ impl BufferingHints {
     const DEFAULT: (u32, u32) = (5, 300);
     const SIZE_MIB: std::ops::RangeInclusive<i64> = 1..=128;
     const INTERVAL_SECONDS: std::ops::RangeInclusive<i64> = 0..=900;
+    const ICEBERG_BACKUP_MIN_SECONDS: i64 = 60;
+
+    pub(super) fn validate_iceberg_backup(&self) -> Result<(), FirehoseError> {
+        let (Some(size), Some(interval)) = (self.size_in_m_bs, self.interval_in_seconds) else {
+            return Self::policy(Some(self)).map(|_| ());
+        };
+        let seconds = Self::ICEBERG_BACKUP_MIN_SECONDS..=*Self::INTERVAL_SECONDS.end();
+        if seconds.contains(&interval) && Self::SIZE_MIB.contains(&size) {
+            return Ok(());
+        }
+        Err(FirehoseError::InvalidArgument(format!(
+            "S3 Backup destination configuration only supports BufferingHints.IntervalInSeconds ranging from {}-{} seconds and BufferingHints.SizeInMBs ranging from {}-{} MB",
+            seconds.start(),
+            seconds.end(),
+            Self::SIZE_MIB.start(),
+            Self::SIZE_MIB.end(),
+        )))
+    }
 
     // https://docs.aws.amazon.com/firehose/latest/APIReference/API_BufferingHints.html
     pub(super) fn policy(hints: Option<&Self>) -> Result<(u32, u32), FirehoseError> {
