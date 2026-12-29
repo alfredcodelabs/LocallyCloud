@@ -259,18 +259,7 @@ impl DeferredExecution {
                 tracing::warn!(service = "lambda", cause_code = "runtime_api_server_failed");
             }
         });
-        let weak = Arc::downgrade(&executor);
-        let reaper = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(REAP_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let Some(executor) = weak.upgrade() else {
-                    break;
-                };
-                executor.reap_expired_warm().await;
-            }
-        });
+        let reaper = executor.spawn_reaper(REAP_INTERVAL);
         Ok(Running {
             executor,
             jobs: AsyncMutex::new(Some([api, reaper])),

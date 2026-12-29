@@ -625,6 +625,7 @@ pub struct Executor {
     warm: DashMap<String, Mutex<WarmPool>>,
     /// Serializes idle-pool changes across function keys.
     warm_gate: Mutex<()>,
+    warm_deadline_changed: Arc<tokio::sync::Notify>,
     warm_sequence: AtomicU64,
     /// Idle timeout after which a retained environment is evicted.
     idle_timeout: Duration,
@@ -995,6 +996,7 @@ impl Executor {
             reaper_gate: tokio::sync::Mutex::new(()),
             warm: DashMap::new(),
             warm_gate: Mutex::new(()),
+            warm_deadline_changed: Arc::default(),
             warm_sequence: AtomicU64::new(0),
             idle_timeout: Duration::from_secs(crate::config::DEFAULT_WARM_IDLE_TIMEOUT_SECS),
             max_warm_per_key: crate::config::DEFAULT_MAX_WARM_PER_KEY,
@@ -3102,6 +3104,10 @@ impl Executor {
                     }
                 }
             }
+            // A new idle environment cannot expire before one already in the pool.
+            if total == 1 && to_stop.is_empty() {
+                self.warm_deadline_changed.notify_one();
+            }
             if total > self.max_warm_total {
                 let (_, key, victim) = oldest.expect("nonempty warm pool exceeds limit");
                 if let Some(entry) = self.warm.get(&key) {
@@ -3143,14 +3149,73 @@ impl Executor {
         }
     }
 
-    /// Reap expired environments across all function pools, including functions never invoked again.
+    fn next_warm_deadline(&self) -> Option<Instant> {
+        let _gate = self.warm_gate.lock().unwrap();
+        self.warm
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .lock()
+                    .unwrap()
+                    .envs
+                    .iter()
+                    .map(|env| env.last_used + self.idle_timeout)
+                    .min()
+            })
+            .min()
+    }
+
+    pub(crate) fn spawn_reaper(
+        self: &Arc<Self>,
+        recovery_interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        let deadline_changed = self.warm_deadline_changed.clone();
+        tokio::spawn(async move {
+            let mut recovery = tokio::time::interval(recovery_interval);
+            recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let Some(executor) = weak.upgrade() else {
+                    break;
+                };
+                if executor.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let deadline = executor.next_warm_deadline();
+                drop(executor);
+                let wait_for_expiry = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    _ = recovery.tick() => {
+                        if let Some(executor) = weak.upgrade() {
+                            executor.reap_expired_warm().await;
+                        }
+                    }
+                    _ = wait_for_expiry => {
+                        if let Some(executor) = weak.upgrade() {
+                            let _reaper = executor.reaper_gate.lock().await;
+                            if !executor.closed.load(Ordering::Acquire) {
+                                executor.evict_idle_warm().await;
+                            }
+                        }
+                    }
+                    _ = deadline_changed.notified() => {}
+                }
+            }
+        })
+    }
+
+    /// Recover abandoned guests and reap expired warm environments.
     pub async fn reap_expired_warm(&self) {
         let _reaper = self.reaper_gate.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        // The service calls this every minute even when no function is invoked. Avoid
-        // provisioning an owner namespace on an installation that has never used Lambda.
+        // Avoid provisioning an owner namespace on an installation that has never used Lambda.
         if let Ok(owner_dir) = rootfs_owner_dir(&self.rootfs_root) {
             if owner_dir.is_dir() {
                 if let Err(error) = self.with_owner_lock(|dir| self.recover_building_rootfs(dir)) {
@@ -3167,6 +3232,10 @@ impl Executor {
         for key in failed {
             self.stop_env(&key).await;
         }
+        self.evict_idle_warm().await;
+    }
+
+    async fn evict_idle_warm(&self) {
         let keys: Vec<String> = self.warm.iter().map(|entry| entry.key().clone()).collect();
         for key in keys {
             self.evict_expired(&key).await;
@@ -4829,6 +4898,40 @@ mod tests {
         exec.idle_timeout = Duration::ZERO;
         exec.reap_expired_warm().await;
         assert_eq!(std::fs::read_dir(&exec.rootfs_root).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn warm_deadline_releases_guest_before_periodic_recovery() {
+        let broker = Arc::new(InvocationBroker::new());
+        let (mut exec, _) = build_executor_tracked(broker, GuestBehavior::EchoUppercaseLen).await;
+        exec.idle_timeout = Duration::from_millis(250);
+        let exec = Arc::new(exec);
+        let reaper = exec.spawn_reaper(Duration::from_secs(60));
+        let f = func("nodejs22.x", 10, zip_with(&[("index.js", b"x")]));
+        exec.invoke_sync("000000000000", "us-east-1", &f, b"a".to_vec())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let no_rootfs = tokio::fs::read_dir(&exec.rootfs_root)
+                    .await
+                    .unwrap()
+                    .next_entry()
+                    .await
+                    .unwrap()
+                    .is_none();
+                if no_rootfs && exec.memory_reservations.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the idle deadline must release the guest independently of recovery");
+        assert!(exec.owned_envs.is_empty());
+        exec.shutdown().await;
+        reaper.abort();
+        let _ = reaper.await;
     }
 
     #[tokio::test]
