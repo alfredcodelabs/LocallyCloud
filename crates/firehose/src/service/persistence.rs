@@ -34,12 +34,14 @@ struct SavedStream {
     pending_since_ms: Option<u64>,
     #[serde(default)]
     retry_started_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_retry_started_ms: Option<u64>,
     #[serde(default)]
     retry_due_ms: Option<u64>,
     #[serde(default)]
     phase: DeliveryPhase,
     #[serde(default)]
-    backup_attempts: u8,
+    backup_attempts: u32,
     #[serde(default)]
     backed_up_records: u64,
     #[serde(default)]
@@ -76,6 +78,7 @@ impl SavedStream {
             encryption: stream.encryption.clone(),
             pending_since_ms: stream.pending_since.map(|start| start.unix_ms),
             retry_started_ms: stream.retry_started.map(|start| start.unix_ms),
+            backup_retry_started_ms: stream.backup_retry_started.map(|start| start.unix_ms),
             retry_due_ms: stream.retry_at.map(|due| {
                 now.unix_ms.saturating_add(
                         due.saturating_duration_since(Instant::now()).as_millis() as u64,
@@ -157,6 +160,7 @@ impl SavedStream {
             encryption: self.encryption,
             pending_since: self.pending_since_ms.map(StartedAt::restore),
             retry_started: self.retry_started_ms.map(StartedAt::restore),
+            backup_retry_started: self.backup_retry_started_ms.map(StartedAt::restore),
         })
     }
 }
@@ -344,6 +348,19 @@ pub(super) fn load(state: &StateDb) -> Result<HashMap<StreamKey, DeliveryStream>
                 StartedAt::now()
                     .map_err(|_| std::io::Error::other("Firehose clock unavailable"))?,
             );
+        }
+        if stream.phase == DeliveryPhase::Backup
+            && !stream.retained.is_empty()
+            && stream.backup_retry_started.is_none()
+        {
+            migrated = true;
+            let now = Instant::now();
+            stream.start_backup_retry_window(now);
+            if stream.terminal_failure && !stream.backup_retry_remaining(now).is_zero() {
+                // Older versions stopped backup after six attempts.
+                stream.terminal_failure = false;
+                stream.retry_at = None;
+            }
         }
         if migrated {
             save_config(&connection, key, stream)?;

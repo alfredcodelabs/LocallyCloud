@@ -188,9 +188,10 @@ struct DeliveryStream {
     retry_at: Option<Instant>,
     pending_since: Option<StartedAt>,
     retry_started: Option<StartedAt>,
+    backup_retry_started: Option<StartedAt>,
     terminal_failure: bool,
     phase: DeliveryPhase,
-    backup_attempts: u8,
+    backup_attempts: u32,
     backed_up_records: u64,
     primary_failure: FailureCode,
     /// Server-side encryption key type; only `AWS_OWNED_CMK` is supported locally.
@@ -739,6 +740,7 @@ impl FirehoseHandler {
             terminal_failure: false,
             phase: DeliveryPhase::Primary,
             backup_attempts: 0,
+            backup_retry_started: None,
             backed_up_records: 0,
             primary_failure: FailureCode::InternalError,
             encryption,
@@ -1210,11 +1212,19 @@ impl FirehoseHandler {
             ));
         }
         self.inner.ensure_worker()?;
+        let backup_retry_started = if stream.phase == DeliveryPhase::Backup {
+            Some(StartedAt::now()?)
+        } else {
+            None
+        };
         let mut updated = stream.take_for_update();
         updated.terminal_failure = false;
-        updated.delivery_attempts = 0;
+        if updated.phase == DeliveryPhase::Primary {
+            updated.delivery_attempts = 0;
+            updated.retry_started = None;
+        }
         updated.backup_attempts = 0;
-        updated.retry_started = None;
+        updated.backup_retry_started = backup_retry_started;
         updated.retry_at = None;
         // Keep retry_token and retained bytes: Iceberg checks the same token after a lost ACK.
         if let Err(error) = self.inner.persist_create(&key, &updated) {
@@ -1988,19 +1998,39 @@ impl Inner {
                 {
                     return None;
                 }
-                if stream.phase == DeliveryPhase::Primary
-                    && !stream.retained.is_empty()
-                    && stream.retry_expired(now)
-                {
-                    if stream.is_direct_s3() {
+                let retry_expired = match stream.phase {
+                    DeliveryPhase::Primary => stream.retry_expired(now),
+                    DeliveryPhase::Backup => stream.backup_retry_remaining(now).is_zero(),
+                };
+                if !stream.retained.is_empty() && retry_expired {
+                    if stream.phase == DeliveryPhase::Primary && stream.is_direct_s3() {
                         self.expire_direct_s3_batch(key, stream, now);
                         return None;
                     }
                     let mut updated = stream.take_for_update();
-                    let backup_bytes = self.pending_backup_bytes(key, &updated);
-                    updated.exhaust_primary_at(now, backup_bytes);
+                    match updated.phase {
+                        DeliveryPhase::Primary => {
+                            let backup_bytes = self.pending_backup_bytes(key, &updated);
+                            updated.exhaust_primary_at(now, backup_bytes);
+                        }
+                        DeliveryPhase::Backup => {
+                            updated.terminal_failure = true;
+                            updated.retry_at = None;
+                        }
+                    }
                     match self.persist_create(key, &updated) {
-                        Ok(()) => *stream = updated,
+                        Ok(()) => {
+                            if stream.phase == DeliveryPhase::Backup {
+                                tracing::warn!(
+                                    service = "firehose",
+                                    operation = "ExpireBackup",
+                                    request_id = %updated.retry_token.unwrap_or_default(),
+                                    cause_code = "backup_retention_expired",
+                                    "Firehose retained a failed backup for manual recovery after its retry window expired"
+                                );
+                            }
+                            *stream = updated;
+                        }
                         Err(_) => {
                             stream.pending = updated.pending;
                             stream.retained = updated.retained;
@@ -2416,17 +2446,11 @@ impl Inner {
             match batch.phase {
                 DeliveryPhase::Backup => {
                     updated.backup_attempts = updated.backup_attempts.saturating_add(1);
-                    updated.terminal_failure = updated.backup_attempts >= MAX_DELIVERY_ATTEMPTS;
-                    updated.retry_at = if updated.terminal_failure {
-                        None
-                    } else {
-                        Some(
-                            now + failure::backoff(
-                                updated.backup_attempts,
-                                Duration::from_secs(self.config.max_retry_delay_secs),
-                            ),
-                        )
-                    };
+                    let delay = failure::backoff(
+                        updated.backup_attempts,
+                        Duration::from_secs(self.config.max_retry_delay_secs),
+                    );
+                    updated.retry_at = Some(now + delay.min(updated.backup_retry_remaining(now)));
                 }
                 DeliveryPhase::Primary => {
                     updated.primary_failure = result.err().unwrap_or_default();
@@ -3293,6 +3317,7 @@ mod tests {
             terminal_failure: false,
             phase: DeliveryPhase::Primary,
             backup_attempts: 0,
+            backup_retry_started: None,
             backed_up_records: 0,
             primary_failure: FailureCode::InternalError,
             encryption: None,
@@ -3579,6 +3604,7 @@ mod tests {
                 terminal_failure: true,
                 phase: DeliveryPhase::Primary,
                 backup_attempts: 0,
+                backup_retry_started: None,
                 backed_up_records: 0,
                 primary_failure: FailureCode::InternalError,
                 encryption: None,
@@ -3643,6 +3669,7 @@ mod tests {
                 terminal_failure: false,
                 phase: DeliveryPhase::Primary,
                 backup_attempts: 0,
+                backup_retry_started: None,
                 backed_up_records: 0,
                 primary_failure: FailureCode::InternalError,
                 encryption: None,

@@ -31,6 +31,13 @@ struct WireServer {
 impl WireServer {
     async fn start(registry: Arc<ServiceRegistry>) -> Self {
         let firehose = crate::register(&registry);
+        Self::start_registered(registry, firehose).await
+    }
+
+    async fn start_registered(
+        registry: Arc<ServiceRegistry>,
+        firehose: crate::FirehoseHandle,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let config = LocallyCloudConfig::resolve(&|key| match key {
@@ -1269,9 +1276,9 @@ impl NativeHandler for DenyBackup {
             && self.denied.load(Ordering::Acquire)
         {
             return Response::builder()
-                .status(503)
+                .status(403)
                 .body(axum::body::Body::from(
-                    "<Error><Code>InternalError</Code></Error>",
+                    "<Error><Code>AccessDenied</Code></Error>",
                 ))
                 .unwrap();
         }
@@ -1280,9 +1287,27 @@ impl NativeHandler for DenyBackup {
 }
 
 #[tokio::test]
-async fn http_exhausted_backup_retains_bytes_and_manual_retry_does_not_reenter_iceberg() {
+async fn http_backup_recovers_automatically_after_restart_and_delivers_the_next_batch() {
     let fixture = Fixture::new().await;
-    let wire = WireServer::start(fixture.registry.clone()).await;
+    let state_dir = std::env::temp_dir().join(format!(
+        "locallycloud-firehose-unblock-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let state_path = state_dir.join("state.sqlite3");
+    let state = Arc::new(
+        tokio::task::spawn_blocking(move || locallycloud_state::StateDb::open(state_path))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let policy = crate::FirehoseConfig {
+        max_retry_delay_secs: 1,
+        ..crate::FirehoseConfig::default()
+    };
+    let firehose =
+        crate::register_with_state_and_config(&fixture.registry, state.clone(), policy.clone())
+            .unwrap();
+    let wire = WireServer::start_registered(fixture.registry.clone(), firehose).await;
     let mut config = WireServer::stream_config("blocked-backup", 0, 0);
     config["IcebergDestinationConfiguration"]["S3BackupMode"] = json!("FailedDataOnly");
     config["IcebergDestinationConfiguration"]["S3Configuration"]["ErrorOutputPrefix"] =
@@ -1290,21 +1315,22 @@ async fn http_exhausted_backup_retains_bytes_and_manual_retry_does_not_reenter_i
     wire.call("Firehose_20150804.CreateDeliveryStream", config)
         .await;
     let original = fixture.registry.lookup(&ServiceName::new("s3")).unwrap();
-    let primary = Arc::new(FailOnce {
-        inner: original.handler.unwrap(),
-        stage: Stage::Metadata,
-        after_write: false,
-        fired: AtomicBool::new(false),
-    });
     let denied = Arc::new(DenyBackup {
-        inner: primary,
+        inner: original.handler.unwrap(),
         denied: AtomicBool::new(true),
     });
     fixture
         .registry
         .register_native(ServiceName::new("s3"), original.metadata, denied.clone());
-    wire.put("blocked-backup", 1, false).await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    let rejected = json!({"id":"invalid","payload":"malformed"});
+    wire.call(
+        "Firehose_20150804.PutRecord",
+        json!({"DeliveryStreamName":"blocked-backup","Record":{
+            "Data":base64::engine::general_purpose::STANDARD.encode(rejected.to_string())
+        }}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let description = wire
                 .call(
@@ -1313,11 +1339,11 @@ async fn http_exhausted_backup_retains_bytes_and_manual_retry_does_not_reenter_i
                 )
                 .await;
             let d = &description["DeliveryStreamDescription"];
-            if d["LocallyCloudDeliveryFailure"]["State"] == "RETRY_EXHAUSTED" {
-                assert_eq!(d["LocallyCloudBackup"]["Phase"], "Backup");
-                assert_eq!(d["LocallyCloudBackup"]["Attempts"], 6);
-                assert_eq!(d["LocallyCloudBackup"]["BackedUpRecordCount"], 0);
-                assert_eq!(d["LocallyCloudDeliveryFailure"]["RetainedRecordCount"], 1);
+            assert_ne!(d["LocallyCloudDeliveryFailure"]["State"], "RETRY_EXHAUSTED");
+            if d["LocallyCloudBackup"]["Attempts"]
+                .as_u64()
+                .is_some_and(|attempts| attempts > 6)
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1325,16 +1351,27 @@ async fn http_exhausted_backup_retains_bytes_and_manual_retry_does_not_reenter_i
     })
     .await
     .unwrap();
+    wire.put("blocked-backup", 2, false).await;
     assert_eq!(wire.rows().await, [(0, "row-0".into())]);
     assert!(wire.backup_keys().await.is_empty());
+    wire.stop().await;
     denied.denied.store(false, Ordering::Release);
-    wire.call(
-        "Firehose_20150804.LocallyCloudRetryDeliveryStream",
-        json!({"DeliveryStreamName":"blocked-backup"}),
-    )
-    .await;
+    let firehose =
+        crate::register_with_state_and_config(&fixture.registry, state.clone(), policy).unwrap();
+    let wire = WireServer::start_registered(fixture.registry.clone(), firehose).await;
     wire.wait_backup("blocked-backup").await;
-    assert_eq!(wire.rows().await, [(0, "row-0".into())]);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = wire.rows().await;
+            if rows.len() > 1 {
+                assert_eq!(rows, [(0, "row-0".into()), (2, "row-2".into())]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let keys = wire.backup_keys().await;
     assert_eq!(keys.len(), 1);
     let value: Value =
@@ -1343,12 +1380,13 @@ async fn http_exhausted_backup_retains_bytes_and_manual_retry_does_not_reenter_i
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(value["rawData"].as_str().unwrap())
         .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap(),
-        json!({"id":1,"payload":"row-1"})
-    );
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), rejected);
+    assert_eq!(value["errorCode"], "Iceberg.MalformedFieldWithinRecord");
+    assert_eq!(value["attemptsMade"], 1);
     wire.delete_stream("blocked-backup").await;
     wire.stop().await;
+    drop(state);
+    tokio::fs::remove_dir_all(state_dir).await.unwrap();
 }
 
 #[tokio::test]

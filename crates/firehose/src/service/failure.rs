@@ -253,10 +253,10 @@ pub(super) fn backup_configuration(
     }
 }
 
-pub(super) fn backoff(attempt: u8, maximum: Duration) -> Duration {
+pub(super) fn backoff(attempt: u32, maximum: Duration) -> Duration {
     Duration::from_secs(
         1_u64
-            .checked_shl(u32::from(attempt.saturating_sub(1)))
+            .checked_shl(attempt.saturating_sub(1))
             .unwrap_or(u64::MAX),
     )
     .min(maximum)
@@ -270,6 +270,7 @@ impl DeliveryStream {
         self.delivery_attempts = 0;
         self.primary_attempt_ended_ms = None;
         self.retry_started = None;
+        self.backup_retry_started = None;
         self.retry_at = None;
         self.retry_token = None;
         self.batch_s3_prefix = None;
@@ -284,6 +285,9 @@ impl DeliveryStream {
         };
         self.terminal_failure = self.destination.error_backup.is_none();
         self.backup_attempts = 0;
+        if self.phase == DeliveryPhase::Backup {
+            self.start_backup_retry_window(now);
+        }
         self.retry_at = self
             .destination
             .s3_buffering_hints
@@ -294,7 +298,9 @@ impl DeliveryStream {
             .and_then(|hints| {
                 let size = hints.size_in_m_bs.unwrap_or(5) as usize * 1024 * 1024;
                 let seconds = hints.interval_in_seconds.unwrap_or(300) as u64;
-                (buffered_bytes < size && seconds > 0).then(|| now + Duration::from_secs(seconds))
+                (buffered_bytes < size && seconds > 0).then(|| {
+                    now + Duration::from_secs(seconds).min(self.backup_retry_remaining(now))
+                })
             });
     }
 }

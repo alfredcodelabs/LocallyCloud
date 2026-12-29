@@ -1220,6 +1220,7 @@ mod tests {
             terminal_failure: false,
             phase: DeliveryPhase::Primary,
             backup_attempts: 0,
+            backup_retry_started: None,
             backed_up_records: 0,
             primary_failure: FailureCode::InternalError,
             encryption: None,

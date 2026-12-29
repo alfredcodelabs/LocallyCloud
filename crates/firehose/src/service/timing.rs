@@ -2,7 +2,7 @@
 use super::*;
 
 // https://docs.aws.amazon.com/firehose/latest/dev/retry.html
-const DIRECT_S3_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const DIRECT_PUT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct IcebergDeliveryPolicy {
@@ -146,7 +146,7 @@ impl StartedAt {
         // Only the longest supported retry window matters; bound corrupt/ancient timestamps.
         let elapsed = current_ms
             .saturating_sub(u128::from(unix_ms))
-            .min(DIRECT_S3_RETENTION.as_millis()) as u64;
+            .min(DIRECT_PUT_RETENTION.as_millis()) as u64;
         Self {
             unix_ms,
             monotonic: now - Duration::from_millis(elapsed),
@@ -211,7 +211,7 @@ impl DeliveryStream {
 
     pub(super) fn retry_remaining(&self, now: Instant) -> Option<Duration> {
         let retention = if self.is_direct_s3() || self.destination.s3_partitioning.is_some() {
-            DIRECT_S3_RETENTION
+            DIRECT_PUT_RETENTION
         } else {
             Duration::from_secs(u64::from(self.iceberg_policy()?.retry_seconds))
         };
@@ -223,6 +223,22 @@ impl DeliveryStream {
 
     pub(super) fn retry_expired(&self, now: Instant) -> bool {
         self.retry_started.is_some() && self.retry_remaining(now).is_some_and(|left| left.is_zero())
+    }
+
+    pub(super) fn start_backup_retry_window(&mut self, now: Instant) {
+        self.backup_retry_started = self
+            .retained
+            .iter()
+            .find_map(|record| record.arrival_ms)
+            .map(StartedAt::restore)
+            .or(self.retry_started)
+            .or_else(|| StartedAt::at(now).ok());
+    }
+
+    pub(super) fn backup_retry_remaining(&self, now: Instant) -> Duration {
+        self.backup_retry_started.map_or(Duration::ZERO, |start| {
+            DIRECT_PUT_RETENTION.saturating_sub(now.saturating_duration_since(start.monotonic))
+        })
     }
 }
 
@@ -277,6 +293,7 @@ mod tests {
             terminal_failure: false,
             phase: DeliveryPhase::Primary,
             backup_attempts: 0,
+            backup_retry_started: None,
             backed_up_records: 0,
             primary_failure: FailureCode::InternalError,
             encryption: None,
@@ -1549,6 +1566,7 @@ mod tests {
             // Crash after the backup side effect but before its acknowledgement is observed.
             let loaded = persistence::load(&state).unwrap().remove(&key).unwrap();
             assert_eq!(loaded.phase, DeliveryPhase::Backup);
+            let backup_started_ms = loaded.backup_retry_started.unwrap().unix_ms;
             assert_eq!(loaded.backed_up_records, 0);
             assert_eq!(loaded.primary_failure, failure);
             assert_eq!(loaded.primary_attempt_ended_ms, Some(ended));
@@ -1571,8 +1589,12 @@ mod tests {
                 handler.inner.complete_batch_at(retry, false, at);
             }
             let loaded = persistence::load(&state).unwrap().remove(&key).unwrap();
-            assert!(loaded.terminal_failure);
-            assert_eq!(loaded.backup_attempts, MAX_DELIVERY_ATTEMPTS);
+            assert!(!loaded.terminal_failure);
+            assert_eq!(
+                loaded.backup_retry_started.unwrap().unix_ms,
+                backup_started_ms
+            );
+            assert_eq!(loaded.backup_attempts, u32::from(MAX_DELIVERY_ATTEMPTS));
             assert_eq!(loaded.primary_attempt_ended_ms, Some(ended));
             assert_eq!(loaded.delivery_attempts, 1);
             assert_eq!(loaded.phase, DeliveryPhase::Backup);
@@ -1586,16 +1608,28 @@ mod tests {
             );
             assert_eq!(loaded.backed_up_records, 0);
             assert_eq!(loaded.primary_failure, failure);
-            let mut loaded = loaded;
-            loaded.terminal_failure = false;
-            loaded.retry_at = None;
-            loaded.backup_attempts = 0;
+            let loaded = if failure == FailureCode::NoSuchTable {
+                let mut legacy = loaded;
+                legacy.backup_retry_started = None;
+                legacy.terminal_failure = true;
+                handler.inner.persist_create(&key, &legacy).unwrap();
+                let migrated = persistence::load(&state).unwrap().remove(&key).unwrap();
+                assert!(!migrated.terminal_failure);
+                assert_eq!(
+                    migrated.backup_retry_started.unwrap().unix_ms,
+                    backup_started_ms
+                );
+                migrated
+            } else {
+                loaded
+            };
             handler
                 .inner
                 .lock_streams()
                 .unwrap()
                 .insert(key.clone(), loaded);
-            let retry = handler.inner.take_batches().pop().unwrap();
+            let recovered_at = now + Duration::from_secs(7 * 30);
+            let retry = handler.inner.take_batches_at(recovered_at).pop().unwrap();
             assert_eq!(retry.phase, DeliveryPhase::Backup);
             handler.inner.complete_batch(retry, true);
             let loaded = persistence::load(&state).unwrap().remove(&key).unwrap();
@@ -1608,5 +1642,43 @@ mod tests {
             drop(state);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn backup_retention_stops_automatic_delivery_at_the_deadline_and_keeps_the_batch() {
+        let now = Instant::now();
+        let key = StreamKey::new(
+            &Scope {
+                account_id: "000000000000".into(),
+                region: "us-east-1".into(),
+            },
+            "expired-backup",
+        );
+        let (handler, _) = FirehoseHandler::new(Weak::new());
+        let mut expired = stream(now);
+        expired.phase = DeliveryPhase::Backup;
+        expired.pending.clear();
+        expired.retained.push_back(b"failed".to_vec().into());
+        expired.backup_retry_started = Some(StartedAt::at(now).unwrap());
+        let token = Uuid::new_v4();
+        expired.retry_token = Some(token);
+        handler
+            .inner
+            .lock_streams()
+            .unwrap()
+            .insert(key.clone(), expired);
+
+        assert!(handler
+            .inner
+            .take_batches_at(now + DIRECT_PUT_RETENTION)
+            .is_empty());
+        let streams = handler.inner.lock_streams().unwrap();
+        let expired = &streams[&key];
+        assert!(expired.terminal_failure);
+        assert_eq!(expired.retry_token, Some(token));
+        assert_eq!(expired.retained.front().unwrap().payload, b"failed");
+        assert!(expired
+            .delivery_delay(now + DIRECT_PUT_RETENTION, &handler.inner.config)
+            .is_none());
     }
 }
