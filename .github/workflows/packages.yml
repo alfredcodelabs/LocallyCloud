@@ -60,7 +60,7 @@ jobs:
   dependency-audit:
     needs: version
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: '2'
     steps:
@@ -86,8 +86,14 @@ jobs:
           RUST_VERSION: ${{ needs.version.outputs.rust }}
         run: |
           cargo +"$RUST_VERSION" install --locked cargo-audit@0.23.0
+      - name: Fetch the RustSec advisory database
+        timeout-minutes: 5
+        run: |
+          git clone --depth 1 --no-tags https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/rustsec-advisory-db"
+          git -C "$RUNNER_TEMP/rustsec-advisory-db" rev-parse HEAD
       - name: Audit the server and optional worker
-        run: bash scripts/check-dependencies.sh
+        timeout-minutes: 5
+        run: bash scripts/check-dependencies.sh --no-fetch --db "$RUNNER_TEMP/rustsec-advisory-db"
 
   architecture-review:
     runs-on: ubuntu-24.04
