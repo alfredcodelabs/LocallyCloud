@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   repair:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - name: Verify packages and replace only the checksum manifest

@@ -25,7 +25,7 @@ defaults:
 
 jobs:
   version:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.version.outputs.rust }}
@@ -59,7 +59,7 @@ jobs:
 
   dependency-audit:
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: '2'
@@ -76,7 +76,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: packages-v1
-          key: ubuntu-24.04-${{ runner.arch }}-rust-${{ needs.version.outputs.rust }}-audit-0.23.0
+          key: ubuntu-26.04-${{ runner.arch }}-rust-${{ needs.version.outputs.rust }}-audit-0.23.0
           cmd-format: rustup run ${{ needs.version.outputs.rust }} {0}
           cache-targets: 'false'
           cache-all-crates: 'true'
@@ -96,7 +96,7 @@ jobs:
         run: bash scripts/check-dependencies.sh --no-fetch --db "$RUNNER_TEMP/rustsec-advisory-db"
 
   architecture-review:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -124,9 +124,9 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-24.04
+            runner: ubuntu-26.04
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
     container: debian:13
     timeout-minutes: 120
@@ -247,6 +247,7 @@ jobs:
 
   appimage:
     needs: debian
+    # Smoke-test the AppImage on the oldest supported Ubuntu runtime.
     strategy:
       fail-fast: false
       matrix:
@@ -291,7 +292,7 @@ jobs:
       matrix:
         image: ['debian:13', 'ubuntu:24.04', 'ubuntu:26.04']
         arch: [amd64, arm64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     container: ${{ matrix.image }}
     timeout-minutes: 15
     steps:
@@ -333,7 +334,7 @@ jobs:
 
   arch:
     needs: [version, dependency-audit]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     container: archlinux:base-devel
     timeout-minutes: 60
     steps:
@@ -374,9 +375,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-26.04
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
     # Use one clean, glibc 2.39 build environment for both architectures.
     container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
@@ -411,7 +412,7 @@ jobs:
 
   arch-extenddb-install:
     needs: [arch, extenddb]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     container: archlinux:base-devel
     timeout-minutes: 15
     steps:
@@ -438,7 +439,7 @@ jobs:
 
   release-assets:
     needs: [architecture-review, debian, debian-install, arch, extenddb, arch-extenddb-install, appimage]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -461,7 +462,7 @@ jobs:
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: release-assets
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: write
