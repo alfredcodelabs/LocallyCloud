@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -329,37 +329,40 @@ impl RuntimePack {
         if amplify {
             verify_amplify_source(&manifest.source, architecture)?;
         }
-        let inventory = bounded(&directory.join("inventory.json"), 32 * 1024 * 1024)?;
-        if !digest(&inventory, &manifest.inventory_sha256) {
-            return Err(invalid("runtime pack inventory checksum mismatch"));
-        }
-        let mut entries: Vec<Entry> = serde_json::from_slice(&inventory)?;
+        let mut entries: Vec<Entry> = {
+            let inventory = bounded(&directory.join("inventory.json"), 32 * 1024 * 1024)?;
+            if !digest(&inventory, &manifest.inventory_sha256) {
+                return Err(invalid("runtime pack inventory checksum mismatch"));
+            }
+            serde_json::from_slice(&inventory)?
+        };
         if entries.len() > 100_000 {
             return Err(invalid("runtime pack has too many entries"));
         }
-        entries.sort_by(|a, b| a.path().cmp(b.path()));
+        entries.sort_unstable_by(|a, b| a.path().cmp(b.path()));
         let root = directory.join("rootfs");
         if !fs::symlink_metadata(&root)?.is_dir() {
             return Err(invalid("runtime pack rootfs must be a real directory"));
         }
-        let mut directories = HashSet::from([PathBuf::new()]);
-        let mut seen = HashSet::new();
+        let mut directories = HashSet::from([Path::new("")]);
+        let mut previous = None;
         let mut bytes = 0u64;
         for entry in &entries {
             let path = entry.path();
             relative(path)?;
-            if !seen.insert(path.to_path_buf())
+            if previous == Some(path)
                 || !directories.contains(path.parent().unwrap_or(Path::new("")))
             {
                 return Err(invalid(
                     "runtime pack has duplicate paths or a linked parent",
                 ));
             }
+            previous = Some(path);
             let source = root.join(path);
             let metadata = fs::symlink_metadata(&source)?;
             match entry {
                 Entry::Directory { .. } if metadata.is_dir() => {
-                    directories.insert(path.to_path_buf());
+                    directories.insert(path);
                 }
                 Entry::File { sha256, mode, .. } if metadata.is_file() => {
                     bytes = bytes
@@ -483,9 +486,23 @@ impl RuntimePack {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PackVersion {
+    directory: PathBuf,
+    runtime: String,
+    architecture: String,
+}
+
+type Verification = OnceLock<io::Result<Arc<RuntimePack>>>;
+
+enum CachedVerification {
+    Pending(Weak<Verification>),
+    Verified(Weak<RuntimePack>),
+}
+
 pub struct RuntimePacks {
     directory: PathBuf,
-    verified: Mutex<HashMap<PathBuf, Weak<RuntimePack>>>,
+    verified: Mutex<HashMap<PackVersion, CachedVerification>>,
     mirrors: Mutex<HashMap<PathBuf, Weak<RuntimePack>>>,
 }
 
@@ -595,38 +612,91 @@ impl RuntimePacks {
         let loader = self.clone();
         let runtime = runtime.to_owned();
         let architecture = architecture.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let load = || -> io::Result<Arc<RuntimePack>> {
-                let root = fs::canonicalize(&loader.directory)?;
-                let catalog = shared_lock(&root, ".catalog.lock")?;
-                let directory = fs::canonicalize(root.join(&runtime).join(&architecture))?;
-                if directory == root || !directory.starts_with(&root) {
-                    return Err(invalid("active runtime pack escapes its configured root"));
-                }
-                {
-                    let cache = loader.verified.lock().map_err(|_| invalid("runtime pack lock poisoned"))?;
-                    if let Some(pack) = cache.get(&directory).and_then(Weak::upgrade) {
-                        if pack.runtime != runtime || pack.architecture != architecture {
-                            return Err(invalid("active runtime pack identity does not match the requested runtime"));
-                        }
+        tokio::task::spawn_blocking(move || loader.load_active(runtime, architecture))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    fn load_active(
+        &self,
+        runtime: String,
+        architecture: String,
+    ) -> Result<Arc<RuntimePack>, String> {
+        let load = || {
+            let root = fs::canonicalize(&self.directory)?;
+            let catalog = shared_lock(&root, ".catalog.lock")?;
+            let directory = fs::canonicalize(root.join(&runtime).join(&architecture))?;
+            if directory == root || !directory.starts_with(&root) {
+                return Err(invalid("active runtime pack escapes its configured root"));
+            }
+            let version = PackVersion {
+                directory,
+                runtime: runtime.clone(),
+                architecture: architecture.clone(),
+            };
+            self.verify_version(version, catalog, RuntimePack::load_leased)
+        };
+        load().map_err(|error| format!(
+            "Official runtime pack {runtime}/{architecture} unavailable or invalid: {error}. Run locallycloud runtime install {runtime}. Runtime packs directory: {}",
+            self.directory.display()
+        ))
+    }
+
+    fn verify_version(
+        &self,
+        version: PackVersion,
+        catalog: SharedLease,
+        verify: impl FnOnce(&Path, &str, &str, SharedLease) -> io::Result<RuntimePack>,
+    ) -> io::Result<Arc<RuntimePack>> {
+        let pending = {
+            let mut cache = self
+                .verified
+                .lock()
+                .map_err(|_| invalid("runtime pack lock poisoned"))?;
+            let existing = match cache.get(&version) {
+                Some(CachedVerification::Verified(pack)) => {
+                    if let Some(pack) = pack.upgrade() {
                         return Ok(pack);
                     }
+                    None
                 }
-                let lease = shared_lock(&directory, ".lease")?;
-                // CLI mutations are excluded only until the immutable version is pinned.
-                // Hashing a large pack must not block unrelated installs or activation.
-                drop(catalog);
-                let pack = Arc::new(RuntimePack::load_leased(&directory, &runtime, &architecture, lease)?);
-                let mut cache = loader.verified.lock().map_err(|_| invalid("runtime pack lock poisoned"))?;
-                cache.retain(|_, pack| pack.strong_count() != 0);
-                cache.insert(directory, Arc::downgrade(&pack));
-                Ok(pack)
+                Some(CachedVerification::Pending(pending)) => pending.upgrade(),
+                None => None,
             };
-            load().map_err(|error| format!(
-                "Official runtime pack {runtime}/{architecture} unavailable or invalid: {error}. Run locallycloud runtime install {runtime}. Runtime packs directory: {}",
-                loader.directory.display()
-            ))
-        }).await.map_err(|e| e.to_string())?
+            existing.unwrap_or_else(|| {
+                cache.retain(|_, entry| match entry {
+                    CachedVerification::Pending(pending) => pending.strong_count() != 0,
+                    CachedVerification::Verified(pack) => pack.strong_count() != 0,
+                });
+                let pending = Arc::new(Verification::new());
+                cache.insert(
+                    version.clone(),
+                    CachedVerification::Pending(Arc::downgrade(&pending)),
+                );
+                pending
+            })
+        };
+        let lease = shared_lock(&version.directory, ".lease")?;
+        // Pin the version before releasing the catalog so activation can proceed during hashing.
+        drop(catalog);
+        pending
+            .get_or_init(|| {
+                let pack = Arc::new(verify(
+                    &version.directory,
+                    &version.runtime,
+                    &version.architecture,
+                    lease,
+                )?);
+                let mut cache = self
+                    .verified
+                    .lock()
+                    .map_err(|_| invalid("runtime pack lock poisoned"))?;
+                cache.insert(version, CachedVerification::Verified(Arc::downgrade(&pack)));
+                Ok(pack)
+            })
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
     }
 }
 
@@ -885,6 +955,8 @@ mod tests {
             json!({"path":"etc/trust.pem/escape","kind":"directory"}),
         ));
         assert!(fixture.load().is_err());
+        fixture.publish(Some(json!({"path":"etc","kind":"directory"})));
+        assert!(fixture.load().is_err());
     }
 
     #[test]
@@ -922,6 +994,81 @@ mod tests {
                 .unwrap();
             assert!(contender.try_lock().is_err(), "{name}");
             exclusive.unlock().unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_loaders_share_the_pack_or_validation_error_and_can_retry() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        for corrupt in [false, true] {
+            let fixture = Fixture::new();
+            let version = PackVersion {
+                directory: fixture.0.clone(),
+                runtime: "python3.13".into(),
+                architecture: "x86_64".into(),
+            };
+            let loader = RuntimePacks::new(fixture.0.clone());
+            let file = fixture.0.join("rootfs/etc/trust.pem");
+            if corrupt {
+                fs::write(&file, b"modified").unwrap();
+            }
+            let (entered, started) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let timeout = Duration::from_secs(5);
+            let (first, second) = std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    let catalog = shared_lock(&fixture.0, ".catalog.lock").unwrap();
+                    loader.verify_version(
+                        version.clone(),
+                        catalog,
+                        move |path, runtime, architecture, lease| {
+                            entered.send(()).unwrap();
+                            resume.recv_timeout(timeout).unwrap();
+                            RuntimePack::load_leased(path, runtime, architecture, lease)
+                        },
+                    )
+                });
+                started.recv_timeout(timeout).unwrap();
+                let second = scope.spawn(|| {
+                    let catalog = shared_lock(&fixture.0, ".catalog.lock").unwrap();
+                    loader.verify_version(version.clone(), catalog, |_, _, _, _| {
+                        panic!("overlapping call repeated verification")
+                    })
+                });
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let joined = matches!(
+                        loader.verified.lock().unwrap().get(&version),
+                        Some(CachedVerification::Pending(pending)) if pending.strong_count() == 2
+                    );
+                    if joined {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "second request did not join");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                release.send(()).unwrap();
+                (first.join().unwrap(), second.join().unwrap())
+            });
+            match (first, second) {
+                (Ok(first), Ok(second)) if !corrupt => assert!(Arc::ptr_eq(&first, &second)),
+                (Err(first), Err(second)) if corrupt => {
+                    assert_eq!(first.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(
+                        first.to_string(),
+                        "runtime pack file checksum or size mismatch"
+                    );
+                    assert_eq!(first.to_string(), second.to_string());
+                    fs::write(&file, b"original").unwrap();
+                    let catalog = shared_lock(&fixture.0, ".catalog.lock").unwrap();
+                    assert!(loader
+                        .verify_version(version, catalog, RuntimePack::load_leased)
+                        .is_ok());
+                }
+                _ => panic!("callers did not receive the expected verification result"),
+            }
         }
     }
 

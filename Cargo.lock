@@ -3319,6 +3319,7 @@ dependencies = [
  "locallycloud",
  "locallycloud-analytics",
  "locallycloud-cloudwatch-logs",
+ "locallycloud-cloudwatch-monitoring",
  "locallycloud-core",
  "locallycloud-s3",
  "locallycloud-state",

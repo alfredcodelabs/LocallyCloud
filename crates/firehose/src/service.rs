@@ -1467,7 +1467,7 @@ impl Inner {
                         outcome = async {
                             authorization?;
                             match batch.phase {
-                                DeliveryPhase::Primary => self.deliver_batch(&batch).await,
+                                DeliveryPhase::Primary => self.deliver_batch(&batch).await.map(|()| 0),
                                 DeliveryPhase::Backup => self.deliver_error_backup(&batch).await,
                             }
                         } => outcome,
@@ -2364,9 +2364,16 @@ impl Inner {
 
     #[cfg(test)]
     fn complete_batch_at(&self, batch: Batch, delivered: bool, now: Instant) {
+        let backed_up = if batch.phase == DeliveryPhase::Backup {
+            batch.records.len()
+        } else {
+            0
+        };
         self.complete_delivery_at(
             batch,
-            delivered.then_some(()).ok_or(FailureCode::InternalError),
+            delivered
+                .then_some(backed_up)
+                .ok_or(FailureCode::InternalError),
             now,
         );
     }
@@ -2374,7 +2381,7 @@ impl Inner {
     fn complete_delivery_at(
         &self,
         mut batch: Batch,
-        result: Result<(), FailureCode>,
+        result: Result<usize, FailureCode>,
         now: Instant,
     ) {
         let delivered = result.is_ok();
@@ -2398,6 +2405,7 @@ impl Inner {
         let delivered_bytes = stream.in_flight.as_ref().map_or(0, |flight| flight.bytes);
         let mut updated = stream.take_for_update();
         updated.in_flight = None;
+        let backed_up = result.unwrap_or_default();
         if delivered {
             updated.buffered_bytes = updated.buffered_bytes.saturating_sub(delivered_bytes);
             if let Some(source) = updated
@@ -2407,19 +2415,7 @@ impl Inner {
             {
                 source.checkpoints.append(&mut source.fetched_shards);
             }
-            if batch.phase == DeliveryPhase::Backup {
-                updated.backed_up_records = updated.backed_up_records.saturating_add(
-                    self.routing_plans
-                        .lock()
-                        .ok()
-                        .and_then(|plans| {
-                            plans
-                                .get(&(batch.key.clone(), batch.token))
-                                .map(|plan| plan.undelivered().len())
-                        })
-                        .unwrap_or(count) as u64,
-                );
-            }
+            updated.backed_up_records = updated.backed_up_records.saturating_add(backed_up as u64);
             updated.reset_batch();
         } else {
             updated.retry_token = Some(batch.token);
@@ -2510,8 +2506,12 @@ impl Inner {
         *stream = updated;
         if delivered {
             if let Ok(mut plans) = self.routing_plans.lock() {
-                plans.remove(&(batch.key, batch.token));
+                plans.remove(&(batch.key.clone(), batch.token));
             }
+        }
+        drop(streams);
+        if backed_up > 0 {
+            self.emit_failed_row_count(&batch, backed_up, now);
         }
     }
 }

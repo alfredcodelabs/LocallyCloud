@@ -5,6 +5,14 @@ use locallycloud_core::integration::identity::CallerIdentity;
 use locallycloud_core::integration::logs::{
     LogScope, ProducerContext, ProducerLogEvent, StreamRef,
 };
+use locallycloud_core::integration::metrics::{
+    EmitOutcome, MetricObservation, MetricOrigin, MetricUnit,
+};
+
+const FIREHOSE_METRICS_NAMESPACE: &str = "AWS/Firehose";
+const ICEBERG_FAILED_ROW_COUNT: &str = "DeliveryToIceberg.FailedRowCount";
+const DELIVERY_STREAM_DIMENSION: &str = "DeliveryStreamName";
+const STANDARD_METRIC_RESOLUTION_SECONDS: u16 = 60;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum DeliveryPhase {
@@ -271,6 +279,51 @@ pub(super) fn role_failure(error: AuthorizationError, denied: FailureCode) -> Fa
 }
 
 impl Inner {
+    pub(super) fn emit_failed_row_count(&self, batch: &Batch, rows: usize, now: Instant) {
+        if batch.destination.iceberg.is_none() {
+            return;
+        }
+        let Some(sink) = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.metric_sink(&ServiceName::new("monitoring")))
+        else {
+            return;
+        };
+        let Ok(completed) = StartedAt::at(now) else {
+            return;
+        };
+        let Ok(timestamp_ms) = i64::try_from(completed.unix_ms) else {
+            return;
+        };
+        let correlation_id = batch.token.to_string();
+        let outcome = sink.try_emit(vec![MetricObservation {
+            account_id: batch.key.scope.account_id.clone(),
+            region: batch.key.scope.region.clone(),
+            namespace: FIREHOSE_METRICS_NAMESPACE.into(),
+            metric_name: ICEBERG_FAILED_ROW_COUNT.into(),
+            dimensions: BTreeMap::from([(
+                DELIVERY_STREAM_DIMENSION.into(),
+                batch.key.name.clone(),
+            )]),
+            timestamp_ms,
+            value: rows as f64,
+            unit: Some(MetricUnit::Count),
+            storage_resolution: STANDARD_METRIC_RESOLUTION_SECONDS,
+            origin: MetricOrigin::AwsService,
+            correlation_id: correlation_id.clone(),
+        }]);
+        if outcome != EmitOutcome::Accepted {
+            locallycloud_core::observability::log_service_error(
+                "firehose",
+                Some("FailedRowCount"),
+                &correlation_id,
+                "metric_sink_rejected",
+                503,
+            );
+        }
+    }
+
     pub(super) fn authorize_backup(
         &self,
         batch: &Batch,
@@ -299,17 +352,19 @@ impl Inner {
     pub(super) async fn deliver_error_backup(
         self: &Arc<Self>,
         batch: &Batch,
-    ) -> Result<(), FailureCode> {
+    ) -> Result<usize, FailureCode> {
         if batch.destination.error_backup.is_none() {
             return Err(FailureCode::InternalError);
         }
         let groups = self.backup_groups(batch).await?;
+        let mut backed_up = 0;
         for (template, indices) in groups {
             if indices.is_empty() {
                 continue;
             }
             let prefix = partitioning::render_backup_prefix(&template, batch, &indices)?;
             let mut body = Vec::new();
+            let row_count = indices.len();
             for index in indices {
                 let record = batch.records.get(index).ok_or(FailureCode::InternalError)?;
                 // Bounded local error envelope; full AWS Iceberg error-file fixtures remain a gate.
@@ -327,8 +382,9 @@ impl Inner {
             };
             let key = object_key(&prefix, &batch.key.name, token);
             self.put_s3(batch, &key, Bytes::from(body)).await?;
+            backed_up += row_count;
         }
-        Ok(())
+        Ok(backed_up)
     }
 
     pub(super) async fn log_delivery_error(&self, batch: &Batch, failure: FailureCode) {

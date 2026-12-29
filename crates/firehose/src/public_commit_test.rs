@@ -74,12 +74,20 @@ impl WireServer {
             "AWSGlue" => "glue",
             "AmazonAthena" => "athena",
             "Logs_20140328" => "logs",
+            "GraniteServiceVersion20100801" => "monitoring",
             _ => panic!("unknown test service"),
         };
         self.client
             .post(&self.base)
             .header("x-amz-target", target)
-            .header("content-type", "application/x-amz-json-1.1")
+            .header(
+                "content-type",
+                if service == "monitoring" {
+                    "application/x-amz-json-1.0"
+                } else {
+                    "application/x-amz-json-1.1"
+                },
+            )
             .header(
                 "authorization",
                 format!(
@@ -177,6 +185,10 @@ impl WireServer {
     }
 
     async fn wait_backup(&self, name: &str) -> Value {
+        self.wait_backup_count(name, 1).await
+    }
+
+    async fn wait_backup_count(&self, name: &str, count: u64) -> Value {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let d = self
@@ -185,7 +197,8 @@ impl WireServer {
                         json!({"DeliveryStreamName":name}),
                     )
                     .await;
-                if d["DeliveryStreamDescription"]["LocallyCloudBackup"]["BackedUpRecordCount"] == 1
+                if d["DeliveryStreamDescription"]["LocallyCloudBackup"]["BackedUpRecordCount"]
+                    == count
                 {
                     return d;
                 }
@@ -914,6 +927,7 @@ impl NativeHandler for BackupAckLoss {
 #[tokio::test]
 async fn http_backup_ack_loss_retries_only_backup_and_logs_are_sanitized() {
     let fixture = Fixture::new().await;
+    locallycloud_cloudwatch_monitoring::register(&fixture.registry);
     locallycloud_cloudwatch_logs::register(&fixture.registry).unwrap();
     let wire = WireServer::start(fixture.registry.clone()).await;
     wire.call(
@@ -974,8 +988,17 @@ async fn http_backup_ack_loss_retries_only_backup_and_logs_are_sanitized() {
     fixture
         .registry
         .register_native(ServiceName::new("s3"), original.metadata, held.clone());
-    let raw = br#"{"id":1,"payload":"DO_NOT_LOG_RECORD_OR_CREDENTIALS"}"#;
-    wire.call("Firehose_20150804.PutRecord",json!({"DeliveryStreamName":"backup","Record":{"Data":base64::engine::general_purpose::STANDARD.encode(raw)}})).await;
+    let raw = [
+        br#"{"id":1,"payload":"DO_NOT_LOG_RECORD_OR_CREDENTIALS"}"#.as_slice(),
+        br#"{"id":2,"payload":"second row"}"#.as_slice(),
+    ];
+    let records =
+        raw.map(|record| json!({"Data":base64::engine::general_purpose::STANDARD.encode(record)}));
+    wire.call(
+        "Firehose_20150804.PutRecordBatch",
+        json!({"DeliveryStreamName":"backup","Records":records}),
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(5), held.ready.notified())
         .await
         .unwrap();
@@ -988,15 +1011,17 @@ async fn http_backup_ack_loss_retries_only_backup_and_logs_are_sanitized() {
     let keys = wire.backup_keys().await;
     assert_eq!(keys.len(), 1);
     let bytes = wire.get(&format!("s3://ack-loss-lake/{}", keys[0])).await;
-    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        base64::engine::general_purpose::STANDARD
-            .decode(envelope["rawData"].as_str().unwrap())
-            .unwrap(),
-        raw
-    );
+    let recovered: Vec<_> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter::<Value>()
+        .map(|envelope| {
+            base64::engine::general_purpose::STANDARD
+                .decode(envelope.unwrap()["rawData"].as_str().unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(recovered, raw);
     held.release.notify_one();
-    let completed = wire.wait_backup("backup").await;
+    let completed = wire.wait_backup_count("backup", 2).await;
     assert_eq!(
         completed["DeliveryStreamDescription"]["LocallyCloudBackup"]["Phase"],
         "Primary"
@@ -1039,6 +1064,35 @@ async fn http_backup_ack_loss_retries_only_backup_and_logs_are_sanitized() {
             serde_json::from_str(logs["events"][0]["message"].as_str().unwrap()).unwrap();
         assert_eq!(event["errorCode"], "InternalError");
     }
+    // Firehose counts rows acknowledged by S3 and publishes a stream-level series.
+    // https://docs.aws.amazon.com/firehose/latest/dev/apache-iceberg-metric.html
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let statistics = json!({
+        "Namespace":"AWS/Firehose","MetricName":"DeliveryToIceberg.FailedRowCount",
+        "Dimensions":[{"Name":"DeliveryStreamName","Value":"backup"}],
+        "StartTime":now - 60,"EndTime":now + 60,"Period":60,"Statistics":["Sum","SampleCount"]
+    });
+    let points = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let response = wire
+                .call(
+                    "GraniteServiceVersion20100801.GetMetricStatistics",
+                    statistics.clone(),
+                )
+                .await;
+            let points = response["Datapoints"].as_array().unwrap();
+            if !points.is_empty() {
+                break points.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(points.len(), 1, "{points:?}");
+    assert_eq!(points[0]["Sum"], 2.0);
+    assert_eq!(points[0]["SampleCount"], 1.0);
+    assert_eq!(points[0]["Unit"], "Count");
     wire.delete_stream("backup").await;
     wire.stop().await;
 }

@@ -34,3 +34,4 @@ reqwest.workspace = true
 locallycloud-analytics.workspace = true
 locallycloud-s3.workspace = true
 locallycloud-cloudwatch-logs.workspace = true
+locallycloud-cloudwatch-monitoring.workspace = true
