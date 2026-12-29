@@ -898,6 +898,80 @@ pub(super) enum Stage {
     Receipt,
 }
 
+struct RejectCatalogCommit {
+    inner: Arc<dyn NativeHandler>,
+    status: StatusCode,
+    error_type: &'static str,
+    attempts: AtomicUsize,
+}
+
+#[async_trait]
+impl NativeHandler for RejectCatalogCommit {
+    async fn handle(&self, request: ServiceRequest) -> Response {
+        if request
+            .headers
+            .get("x-amz-target")
+            .is_some_and(|target| target == "AWSGlue.UpdateTable")
+        {
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            return Response::builder()
+                .status(self.status)
+                .header("content-type", "application/x-amz-json-1.1")
+                .body(Body::from(json!({"__type":self.error_type}).to_string()))
+                .unwrap();
+        }
+        self.inner.handle(request).await
+    }
+}
+
+#[tokio::test]
+async fn iceberg_commit_rebases_only_on_modeled_glue_conflicts() {
+    // Glue UpdateTable models ConcurrentModificationException as HTTP 400.
+    // https://docs.aws.amazon.com/glue/latest/webapi/API_UpdateTable.html
+    for (status, error_type, attempts) in [
+        (
+            StatusCode::BAD_REQUEST,
+            "com.amazonaws.glue#ConcurrentModificationException",
+            3,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            "NotConcurrentModificationException",
+            1,
+        ),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ConcurrentModificationException",
+            1,
+        ),
+    ] {
+        let fixture = Fixture::new().await;
+        let before = fixture.table().await;
+        let glue = ServiceName::new("glue");
+        let original = fixture.registry.lookup(&glue).unwrap();
+        let rejected = Arc::new(RejectCatalogCommit {
+            inner: original.handler.unwrap(),
+            status,
+            error_type,
+            attempts: AtomicUsize::new(0),
+        });
+        fixture
+            .registry
+            .register_native(glue, original.metadata, rejected.clone());
+        let error = fixture.append(Uuid::new_v4(), 77).await.unwrap_err();
+        assert_eq!(
+            matches!(error, iceberg::Error::CommitConflict),
+            attempts > 1
+        );
+        assert_eq!(
+            rejected.attempts.load(Ordering::Relaxed),
+            attempts,
+            "{status} {error_type}"
+        );
+        assert_eq!(fixture.table().await, before, "{status} {error_type}");
+    }
+}
+
 pub(super) struct FailOnce {
     pub(super) inner: Arc<dyn NativeHandler>,
     pub(super) stage: Stage,

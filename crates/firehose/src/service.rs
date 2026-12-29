@@ -704,9 +704,9 @@ impl FirehoseHandler {
                 iceberg::Error::GlueAccessDenied | iceberg::Error::S3AccessDenied => {
                     FirehoseError::AccessDenied
                 }
-                iceberg::Error::Transient => FirehoseError::ServiceUnavailable(
-                    "Iceberg table metadata could not be read".into(),
-                ),
+                iceberg::Error::Transient | iceberg::Error::CommitConflict => {
+                    FirehoseError::ServiceUnavailable("Iceberg table metadata could not be read".into())
+                }
             })?;
         }
         let key = StreamKey::new(scope, &request.delivery_stream_name);

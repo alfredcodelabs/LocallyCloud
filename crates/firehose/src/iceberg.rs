@@ -29,6 +29,7 @@ const MAX_BODY: usize = 12 * 1024 * 1024;
 pub(super) const MAX_S3_ERROR_BODY: usize = 8192;
 const MAX_SNAPSHOTS: usize = 32;
 const MAX_MANIFESTS: usize = 256;
+const MAX_COMMIT_ATTEMPTS: usize = 3;
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const RETENTION_ENABLED: &str = "locallycloud.firehose.snapshot-retention-enabled";
 const COMMITTED_TOKENS: &str = "locallycloud.firehose.committed-batch-tokens";
@@ -132,6 +133,7 @@ pub(super) enum Error {
     Unsupported,
     SchemaFieldCount(usize),
     Transient,
+    CommitConflict,
     NoSuchTable,
     GlueAccessDenied,
     S3AccessDenied,
@@ -307,14 +309,22 @@ impl Context<'_> {
             .unwrap_or_default()
             .rsplit('#')
             .next();
-        if matches!(
-            status,
-            http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN
-        ) && code == Some("AccessDeniedException")
-        {
-            return Err(Error::GlueAccessDenied);
+        match (operation, status, code) {
+            (
+                _,
+                http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN,
+                Some("AccessDeniedException"),
+            ) => Err(Error::GlueAccessDenied),
+            ("GetTable", http::StatusCode::BAD_REQUEST, Some("EntityNotFoundException")) => {
+                Err(Error::NoSuchTable)
+            }
+            (
+                "UpdateTable",
+                http::StatusCode::BAD_REQUEST,
+                Some("ConcurrentModificationException"),
+            ) => Err(Error::CommitConflict),
+            _ => Ok((status, value)),
         }
-        Ok((status, value))
     }
 
     async fn get(&self, location: &str) -> Result<Bytes> {
@@ -881,12 +891,6 @@ async fn inspect(
         )
         .await?;
     if !status.is_success() {
-        let code = response["__type"].as_str().unwrap_or("");
-        if status == http::StatusCode::BAD_REQUEST
-            && code.rsplit('#').next() == Some("EntityNotFoundException")
-        {
-            return Err(Error::NoSuchTable);
-        }
         return Err(Error::Unsupported);
     }
     let table = response["Table"].clone();
@@ -1084,7 +1088,7 @@ pub(super) async fn write(
     }
     // A replay receipt is checked before generating objects for a new commit attempt.
     let batch = token.to_string();
-    for _ in 0..3 {
+    for _ in 0..MAX_COMMIT_ATTEMPTS {
         let (table, metadata_uri, metadata, mut manifests, manifest_count) =
             inspect(&ctx, target).await?;
         let raw = serde_json::to_value(&metadata).map_err(|_| Error::Unsupported)?;
@@ -1377,16 +1381,20 @@ pub(super) async fn write(
         }
         input.entry("Parameters").or_insert_with(|| json!({}))["metadata_location"] =
             json!(new_meta_uri);
-        let (status, response) = ctx.glue("UpdateTable", json!({"DatabaseName":target.database,"TableInput":input,"VersionId":version,"SkipArchive":true})).await?;
-        if status.is_success() {
-            return Ok(());
-        }
-        let error = response["__type"].as_str().unwrap_or_default();
-        if !error.contains("ConcurrentModificationException") {
-            return Err(Error::Transient);
+        let update = json!({
+            "DatabaseName": target.database,
+            "TableInput": input,
+            "VersionId": version,
+            "SkipArchive": true
+        });
+        match ctx.glue("UpdateTable", update).await {
+            Ok((status, _)) if status.is_success() => return Ok(()),
+            Ok(_) => return Err(Error::Transient),
+            Err(Error::CommitConflict) => continue,
+            Err(error) => return Err(error),
         }
     }
-    Err(Error::Transient)
+    Err(Error::CommitConflict)
 }
 
 #[cfg(test)]

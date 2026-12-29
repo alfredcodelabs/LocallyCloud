@@ -123,6 +123,7 @@ impl From<iceberg::Error> for FailureCode {
             | iceberg::Error::MalformedField
             | iceberg::Error::RejectedRows(_)
             | iceberg::Error::SchemaFieldCount(_)
+            | iceberg::Error::CommitConflict
             | iceberg::Error::Transient => Self::InternalError,
         }
     }
