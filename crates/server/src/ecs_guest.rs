@@ -2200,6 +2200,8 @@ mod tests {
             environment: HashMap::new(),
             memory_mb: 512,
             cpu: 256,
+            task_cpu_limit: None,
+            container_cpu_shares: 0,
             subnets: vec![subnet.clone()],
             security_groups: vec![group.clone()],
             account: "000000000000".into(),

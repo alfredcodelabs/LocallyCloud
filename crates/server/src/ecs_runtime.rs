@@ -15,7 +15,7 @@ use crate::ecs_guest::{GuestEndpoints, PreparedGuest};
 use crate::ecs_network::NetworkEndpoints;
 use locallycloud_compute::oci_image::{LayerCompression, UnpackError, UnpackLimits, Unpacker};
 use locallycloud_compute::runtime::{ComputeRuntime, RuntimeError, TaskSpec, TaskState, TaskUser};
-use locallycloud_compute::youki::{IsolatedGuestSetup, TaskRootFilesystem, YoukiRuntime};
+use locallycloud_compute::youki::{IsolatedGuestSetup, TaskCpu, TaskRootFilesystem, YoukiRuntime};
 use locallycloud_core::integration::ecr::linux_oci_architecture;
 use locallycloud_core::integration::ecs::{Ec2TaskPlacement, ImageSource};
 use locallycloud_core::registry::ServiceRegistry;
@@ -450,9 +450,6 @@ impl EcsOciRuntime {
 
 #[async_trait::async_trait]
 impl TaskRuntime for EcsOciRuntime {
-    fn minimum_ec2_cpu_units(&self) -> u32 {
-        locallycloud_compute::youki::MIN_CPU_UNITS
-    }
     fn supports_execution_identity(&self) -> bool {
         true
     }
@@ -737,6 +734,17 @@ impl EcsOciRuntime {
             },
             None => None,
         };
+        // ECS Linux container CPU shares are relative; a task-level CPU value is a hard quota.
+        // https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_ContainerDefinition.html
+        let cpu = match &boot {
+            Some(boot) => {
+                TaskCpu::on_instance(boot.vcpus, task.task_cpu_limit, task.container_cpu_shares)
+            }
+            None => Ok(TaskCpu::quota(task.cpu)),
+        };
+        let Ok(cpu) = cpu else {
+            return Err(startup.fail(TaskStartError::RuntimeStart).await);
+        };
         let network = match mode {
             TaskNetworkMode::Awsvpc(subnet) => self
                 .ec2
@@ -912,7 +920,7 @@ impl EcsOciRuntime {
             TaskRootFilesystem::Writable
         };
         let launch = runtime
-            .start_isolated_task(&task_id, &spec, task.cpu, setup, root_filesystem, mappings)
+            .start_isolated_task(&task_id, &spec, cpu, setup, root_filesystem, mappings)
             .await;
         if let Err(error) = launch {
             tracing::warn!(%task_id, %error, cause_code = "oci_launch_failed", "ECS task launch failed");

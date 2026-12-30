@@ -39,6 +39,10 @@ const DEPLOYMENT_CONFIGURATION_FIELDS: &[(&str, &str)] = &[
     ("MaximumPercent", "maximumPercent"),
     ("Strategy", "strategy"),
 ];
+const RUNTIME_PLATFORM_FIELDS: &[(&str, &str)] = &[
+    ("CpuArchitecture", "cpuArchitecture"),
+    ("OperatingSystemFamily", "operatingSystemFamily"),
+];
 
 /// Maximum wait without an improvement in the ECS service running count.
 const SERVICE_STABILIZE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -75,6 +79,7 @@ pub(crate) fn validate_ecs_alb_property_names(
             "Memory",
             "NetworkMode",
             "RequiresCompatibilities",
+            "RuntimePlatform",
             "TaskRoleArn",
             "ExecutionRoleArn",
         ],
@@ -313,6 +318,7 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
                 ("Memory", "memory"),
                 ("NetworkMode", "networkMode"),
                 ("RequiresCompatibilities", "requiresCompatibilities"),
+                ("RuntimePlatform", "runtimePlatform"),
                 ("TaskRoleArn", "taskRoleArn"),
                 ("ExecutionRoleArn", "executionRoleArn"),
             ],
@@ -362,6 +368,9 @@ fn ecs_body(id: &str, kind: &str, props: &Value) -> Result<Value, CfnError> {
         }
     }
     if kind == DEFINITION {
+        if let Some(platform) = props.get("RuntimePlatform") {
+            body["runtimePlatform"] = object(id, platform, RUNTIME_PLATFORM_FIELDS)?;
+        }
         let compatibility = match props["RequiresCompatibilities"]
             .as_array()
             .map(Vec::as_slice)
@@ -1690,6 +1699,40 @@ mod tests {
             );
             assert_eq!(body["containerDefinitions"][0]["user"], "postgres");
         }
+    }
+
+    #[tokio::test]
+    async fn native_task_definition_preserves_runtime_platform() {
+        // https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-ecs-taskdefinition-runtimeplatform.html
+        let registry = ServiceRegistry::with_known_services();
+        locallycloud_ecs::register_with_runtime(&registry, None);
+        let provisioner = Provisioner::new(
+            Arc::downgrade(&registry),
+            "us-east-1".into(),
+            "111111111111".into(),
+        );
+        let mut props = definition();
+        props["RuntimePlatform"] =
+            json!({"CpuArchitecture":"ARM64","OperatingSystemFamily":"LINUX"});
+        let definition = provisioner
+            .ecs_alb_resource("Task", "stack", DEFINITION, &props)
+            .await
+            .unwrap();
+        let response = provisioner
+            .ecs_call(
+                "DescribeTaskDefinition",
+                json!({"taskDefinition":definition.ref_value}),
+                "Task",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response["taskDefinition"]["runtimePlatform"],
+            json!({"cpuArchitecture":"ARM64","operatingSystemFamily":"LINUX"})
+        );
+
+        props["RuntimePlatform"]["CpuArch"] = "X86_64".into();
+        assert!(ecs_body("Task", DEFINITION, &props).is_err());
     }
 
     #[test]

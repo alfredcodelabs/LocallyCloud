@@ -42,9 +42,14 @@ use container_instances::ContainerInstanceRecord;
 mod discovery;
 #[path = "ec2_tasks.rs"]
 mod ec2_tasks;
-use ec2_tasks::{Ec2PlacementNetwork, Ec2Reservation, Ec2TaskSize, PlacementOutcome};
+use ec2_tasks::{
+    Ec2PlacementNetwork, Ec2Reservation, Ec2TaskSize, PlacementOutcome, TaskResources,
+};
 #[path = "persistence.rs"]
 mod persistence;
+#[path = "runtime_platform.rs"]
+mod runtime_platform;
+use runtime_platform::{PlatformCompatibility, RuntimePlatform};
 #[cfg(test)]
 #[path = "task_placement_tests.rs"]
 mod task_placement_tests;
@@ -202,6 +207,8 @@ pub struct TaskLaunch {
     pub environment: HashMap<String, String>,
     pub memory_mb: u32,
     pub cpu: u32,
+    pub task_cpu_limit: Option<u32>,
+    pub container_cpu_shares: u32,
     pub subnets: Vec<String>,
     pub security_groups: Vec<String>,
     pub account: String,
@@ -311,9 +318,6 @@ pub trait TaskRuntime: Send + Sync {
     }
     fn supports_awslogs(&self) -> bool {
         false
-    }
-    fn minimum_ec2_cpu_units(&self) -> u32 {
-        1
     }
     async fn preflight(
         &self,
@@ -1360,6 +1364,10 @@ impl EcsHandler {
             }
             (definition.clone(), containers[0].clone())
         };
+        let platform = RuntimePlatform::compatibility(&definition)?;
+        if !ec2 {
+            platform.require_native()?;
+        }
         let overrides = input
             .overrides
             .map(|overrides| {
@@ -1498,10 +1506,8 @@ impl EcsHandler {
             ),
             _ => None,
         };
-        let mut size = Ec2TaskSize::from_definition(&definition, &container, ec2)?;
-        if ec2 {
-            size.cpu_units = size.cpu_units.max(runtime.minimum_ec2_cpu_units());
-        }
+        let resources = TaskResources::from_definition(&definition, &container, ec2)?;
+        let size = resources.size;
         let task_id = Uuid::new_v4().to_string();
         let image = container["image"]
             .as_str()
@@ -1544,6 +1550,8 @@ impl EcsHandler {
             environment,
             memory_mb: size.memory_mib,
             cpu: size.cpu_units,
+            task_cpu_limit: resources.task_cpu_limit,
+            container_cpu_shares: resources.container_cpu_shares,
             subnets: network.subnets,
             security_groups: network.security_groups.unwrap_or_default(),
             account: scope.account.clone(),
@@ -1609,7 +1617,7 @@ impl EcsHandler {
             })?;
             self.refresh_ec2_tasks(Some(scope)).await;
             match self
-                .select_ec2_placement(scope, &cluster, placement_network, size)
+                .select_ec2_placement(scope, &cluster, placement_network, size, platform)
                 .await?
             {
                 PlacementOutcome::Selected(placement) => {
@@ -3510,6 +3518,9 @@ impl EcsHandler {
         scope: &Scope,
     ) -> Result<Value, EcsError> {
         valid_name(&input.family)?;
+        if let Some(platform) = &input.runtime_platform {
+            platform.validate()?;
+        }
         let compatibilities = input
             .requires_compatibilities
             .as_deref()
@@ -3568,7 +3579,7 @@ impl EcsHandler {
                     "hostPort must match containerPort in awsvpc or host mode".into(),
                 ));
             }
-            if container.cpu.is_some_and(|cpu| cpu < 0)
+            if container.cpu.is_some_and(|cpu| u32::try_from(cpu).is_err())
                 || container.memory.is_some_and(|memory| memory <= 0)
                 || container
                     .memory_reservation
@@ -3656,6 +3667,10 @@ impl EcsHandler {
         }
         if let Some(memory) = memory {
             value["memory"] = memory.to_string().into();
+        }
+        if let Some(platform) = input.runtime_platform {
+            value[runtime_platform::MEMBER] =
+                serde_json::to_value(platform).map_err(|_| EcsError::Internal)?;
         }
         self.persist_sync(
             scope,
@@ -3746,6 +3761,9 @@ fn service_container(
             launch_type.as_str()
         )));
     }
+    if launch_type == ServiceLaunchType::Fargate {
+        RuntimePlatform::compatibility(definition)?.require_native()?;
+    }
     let bridge = match (launch_type, definition["networkMode"].as_str()) {
         (_, Some(AWSVPC)) => false,
         (ServiceLaunchType::Ec2, Some(BRIDGE)) => true,
@@ -3777,7 +3795,7 @@ fn service_container(
         }
     }
     if launch_type == ServiceLaunchType::Ec2 {
-        Ec2TaskSize::from_definition(definition, container, true)?;
+        TaskResources::from_definition(definition, container, true)?;
     }
     Ok(container)
 }
@@ -4203,6 +4221,7 @@ struct RegisterTaskDefinition {
     requires_compatibilities: Option<Vec<String>>,
     task_role_arn: Option<String>,
     execution_role_arn: Option<String>,
+    runtime_platform: Option<RuntimePlatform>,
 }
 #[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -909,9 +909,89 @@ async fn bridge_tasks_project_host_bindings_and_reuse_released_static_ports() {
     );
 }
 
+// https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_RuntimePlatform.html
+// https://docs.aws.amazon.com/AmazonECS/latest/developerguide/api_failures_messages.html
 #[tokio::test]
-async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
-    let (_directory, store) = tokio::task::spawn_blocking(|| {
+async fn ecs_runtime_platform_survives_restart_and_controls_placement() {
+    let (_directory, store) = test_store().await;
+    let mut handler = EcsHandler::with_runtime(None);
+    handler.persistence = Some(store.clone());
+    let (native, foreign) = match std::env::consts::ARCH {
+        "x86_64" => ("X86_64", "ARM64"),
+        "aarch64" => ("ARM64", "X86_64"),
+        other => panic!("test requires a supported native architecture, got {other}"),
+    };
+    let platforms = [("foreign", foreign), ("native", native)];
+    for (family, architecture) in platforms {
+        let platform = json!({"cpuArchitecture": architecture, "operatingSystemFamily": "LINUX"});
+        let registered = call(
+            &handler,
+            "RegisterTaskDefinition",
+            json!({
+                "family": family, "networkMode": "bridge", "memory": "256",
+                "runtimePlatform": platform,
+                "containerDefinitions": [{"name": "worker", "image": "fixture:latest"}]
+            }),
+        )
+        .await;
+        assert_eq!(registered["taskDefinition"]["runtimePlatform"], platform);
+    }
+    drop(handler);
+
+    let runtime = Arc::new(Runtime::default());
+    let mut handler = EcsHandler::with_runtime(Some(runtime.clone()));
+    handler.container_runtime = Some(runtime.clone());
+    handler.state = Arc::new(Mutex::new(
+        tokio::task::spawn_blocking(move || store.restore().unwrap())
+            .await
+            .unwrap(),
+    ));
+    for (family, architecture) in platforms {
+        let response = call(
+            &handler,
+            "DescribeTaskDefinition",
+            json!({"taskDefinition": family}),
+        )
+        .await;
+        assert_eq!(
+            response["taskDefinition"]["runtimePlatform"],
+            json!({"cpuArchitecture": architecture, "operatingSystemFamily": "LINUX"})
+        );
+    }
+    call(
+        &handler,
+        "CreateCluster",
+        json!({"clusterName": "placement"}),
+    )
+    .await;
+    let registered = call(
+        &handler,
+        "RegisterContainerInstance",
+        json!({
+            "cluster": "placement",
+            "instanceIdentityDocument": "fixture-document",
+            "instanceIdentityDocumentSignature": "fixture-proof"
+        }),
+    )
+    .await;
+    let launch =
+        |family| json!({"cluster": "placement", "taskDefinition": family, "launchType": "EC2"});
+    let failure = call(&handler, "RunTask", launch("foreign")).await;
+    assert_eq!(failure["tasks"], json!([]));
+    assert_eq!(
+        failure["failures"],
+        json!([{"arn": registered["containerInstance"]["containerInstanceArn"], "reason": "ATTRIBUTE"}])
+    );
+    assert!(runtime.tasks.lock().unwrap().is_empty());
+
+    let launched = call(&handler, "RunTask", launch("native")).await;
+    assert_eq!(launched["failures"], json!([]));
+    assert_eq!(launched["tasks"][0]["lastStatus"], "RUNNING");
+    assert_eq!(runtime.tasks.lock().unwrap().len(), 1);
+}
+
+async fn test_store() -> (tempfile::TempDir, Arc<Persistence>) {
+    tokio::task::spawn_blocking(|| {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -925,7 +1005,12 @@ async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
         (directory, Arc::new(store))
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ec2_replica_service_waits_for_capacity_and_restores_desired_state() {
+    let (_directory, store) = test_store().await;
     let runtime = Arc::new(Runtime::default());
     let mut handler = EcsHandler::with_runtime(Some(runtime.clone()));
     handler.container_runtime = Some(runtime);

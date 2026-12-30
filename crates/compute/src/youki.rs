@@ -219,6 +219,40 @@ pub enum TaskRootFilesystem {
 }
 
 #[derive(Clone, Copy)]
+pub struct TaskCpu {
+    limit_units: u32,
+    shares: Option<u32>,
+}
+
+impl TaskCpu {
+    pub fn quota(limit_units: u32) -> Self {
+        Self {
+            limit_units,
+            shares: None,
+        }
+    }
+
+    /// Run a guest with relative CPU shares and an absolute ceiling of the host's capacity.
+    pub fn on_instance(
+        host_vcpus: u32,
+        task_limit_units: Option<u32>,
+        shares: u32,
+    ) -> Result<Self, RuntimeError> {
+        let host_limit_units = host_vcpus
+            .checked_mul(CPU_UNITS_PER_VCPU)
+            .ok_or_else(|| exec_failed("OCI host vCPU count exceeds supported CPU units"))?;
+        // Older task definitions may have a limit below the minimum OCI supports.
+        let limit_units = task_limit_units
+            .map(|limit| limit.max(MIN_CPU_QUOTA_UNITS))
+            .unwrap_or(host_limit_units);
+        Ok(Self {
+            limit_units: limit_units.min(host_limit_units),
+            shares: Some(shares),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
 enum BundleMode {
     HostNetwork,
     Isolated,
@@ -513,7 +547,7 @@ impl YoukiRuntime {
         spec: &TaskSpec,
         rootfs: &Path,
         mode: BundleMode,
-        cpu_units: u32,
+        cpu: TaskCpu,
         setup_gate: Option<&SetupGate>,
     ) -> Result<(), RuntimeError> {
         let gen = Command::new(&self.runtime_binary)
@@ -630,9 +664,12 @@ impl YoukiRuntime {
         if spec.memory_mb == 0 {
             return Err(exec_failed("OCI memory_mb must be positive"));
         }
-        let quota = cpu_quota(cpu_units)?;
+        let quota = cpu_quota(cpu.limit_units)?;
         config["linux"]["resources"]["cpu"]["period"] = serde_json::json!(CPU_PERIOD_US);
         config["linux"]["resources"]["cpu"]["quota"] = serde_json::json!(quota);
+        if let Some(shares) = cpu.shares {
+            config["linux"]["resources"]["cpu"]["shares"] = serde_json::json!(shares);
+        }
         let memory_bytes = u64::from(spec.memory_mb) * 1024 * 1024;
         config["linux"]["resources"]["memory"]["limit"] = serde_json::json!(memory_bytes);
         // OCI swap counts RAM+swap; equal values disable host swap for the guest.
@@ -794,7 +831,7 @@ impl YoukiRuntime {
         } else {
             BundleMode::HostNetwork
         };
-        self.start_task_with_network_and_cpu(task_id, spec, mode, cpu_units, None)
+        self.start_task_with_network_and_cpu(task_id, spec, mode, TaskCpu::quota(cpu_units), None)
             .await
     }
 
@@ -803,11 +840,11 @@ impl YoukiRuntime {
         task_id: &str,
         spec: &TaskSpec,
         mode: BundleMode,
-        cpu_units: u32,
+        cpu: TaskCpu,
         setup: Option<Arc<dyn IsolatedGuestSetup>>,
     ) -> Result<TaskHandle, RuntimeError> {
         let isolated_network = mode.isolated_network();
-        let expected_cpu_quota = cpu_quota(cpu_units)?;
+        let expected_cpu_quota = cpu_quota(cpu.limit_units)?;
         self.ensure_runtime_available()?;
         let controllers = tokio::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")
             .await
@@ -875,7 +912,7 @@ impl YoukiRuntime {
             .await
             .map_err(|error| exec_failed(format!("creating bundle dir: {error}")))?;
         if let Err(error) = self
-            .write_bundle_config(&bundle, spec, &rootfs, mode, cpu_units, setup_gate.as_ref())
+            .write_bundle_config(&bundle, spec, &rootfs, mode, cpu, setup_gate.as_ref())
             .await
         {
             let _ = tokio::fs::remove_dir_all(&bundle).await;
@@ -1138,7 +1175,7 @@ impl YoukiRuntime {
         &self,
         task_id: &str,
         spec: &TaskSpec,
-        cpu_units: u32,
+        cpu: TaskCpu,
         setup: Arc<dyn IsolatedGuestSetup>,
         root_filesystem: TaskRootFilesystem,
         mappings: Option<GuestIdMappings>,
@@ -1147,7 +1184,7 @@ impl YoukiRuntime {
             task_id,
             spec,
             BundleMode::Task(root_filesystem, mappings),
-            cpu_units,
+            cpu,
             Some(setup),
         )
         .await
@@ -1187,7 +1224,7 @@ impl YoukiRuntime {
             None => (BundleMode::Isolated, None),
         };
         let handle = self
-            .start_task_with_network_and_cpu(task_id, spec, mode, cpu_units, setup)
+            .start_task_with_network_and_cpu(task_id, spec, mode, TaskCpu::quota(cpu_units), setup)
             .await
             .map_err(IsolatedServiceStartError::Launch)?;
         self.wait_for_readiness(handle, guest_port, readiness_timeout)
@@ -1864,7 +1901,7 @@ fn exec_failed(reason: impl Into<String>) -> RuntimeError {
 const CPU_PERIOD_US: u64 = 100_000;
 const MIN_CPU_QUOTA_US: u32 = 1_000;
 const CPU_UNITS_PER_VCPU: u32 = 1_024;
-pub const MIN_CPU_UNITS: u32 =
+const MIN_CPU_QUOTA_UNITS: u32 =
     (MIN_CPU_QUOTA_US * CPU_UNITS_PER_VCPU).div_ceil(CPU_PERIOD_US as u32);
 
 fn cpu_quota(cpu_units: u32) -> Result<u64, RuntimeError> {
@@ -1998,7 +2035,7 @@ mod tests {
             (BundleMode::HostNetwork, true, true),
         ] {
             runtime
-                .write_bundle_config(&root, &spec(), &root, mode, 1024, None)
+                .write_bundle_config(&root, &spec(), &root, mode, TaskCpu::quota(1024), None)
                 .await
                 .unwrap();
             let value: serde_json::Value =
@@ -2037,7 +2074,7 @@ mod tests {
                     &spec(),
                     &rootfs,
                     BundleMode::Instance(TaskRootFilesystem::ReadOnly),
-                    1024,
+                    TaskCpu::quota(1024),
                     None,
                 )
                 .await
@@ -2078,9 +2115,16 @@ mod tests {
         let rt = YoukiRuntime::new(binary);
         let mut task = spec();
         task.memory_mb = 257;
-        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
-            .await
-            .unwrap();
+        rt.write_bundle_config(
+            &root,
+            &task,
+            &root,
+            BundleMode::HostNetwork,
+            TaskCpu::quota(1024),
+            None,
+        )
+        .await
+        .unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
         assert_eq!(
@@ -2097,9 +2141,16 @@ mod tests {
             (1024, 100_000),
             (2048, 200_000),
         ] {
-            rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, units, None)
-                .await
-                .unwrap();
+            rt.write_bundle_config(
+                &root,
+                &task,
+                &root,
+                BundleMode::Isolated,
+                TaskCpu::quota(units),
+                None,
+            )
+            .await
+            .unwrap();
             let value: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
             assert_eq!(value["linux"]["resources"]["cpu"]["period"], 100_000);
@@ -2112,9 +2163,16 @@ mod tests {
         }
         for gid in [999, 0] {
             task.user = Some(crate::runtime::TaskUser { uid: 999, gid });
-            rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
-                .await
-                .unwrap();
+            rt.write_bundle_config(
+                &root,
+                &task,
+                &root,
+                BundleMode::Isolated,
+                TaskCpu::quota(1024),
+                None,
+            )
+            .await
+            .unwrap();
             let value: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
             assert_eq!(
@@ -2133,7 +2191,14 @@ mod tests {
         }
         task.user = Some(crate::runtime::TaskUser { uid: 0, gid: 999 });
         assert!(rt
-            .write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
+            .write_bundle_config(
+                &root,
+                &task,
+                &root,
+                BundleMode::Isolated,
+                TaskCpu::quota(1024),
+                None
+            )
             .await
             .is_err());
         task.user = None;
@@ -2144,9 +2209,16 @@ mod tests {
             destination: PathBuf::from("/service-data"),
             read_only: false,
         }];
-        rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
-            .await
-            .unwrap();
+        rt.write_bundle_config(
+            &root,
+            &task,
+            &root,
+            BundleMode::Isolated,
+            TaskCpu::quota(1024),
+            None,
+        )
+        .await
+        .unwrap();
         let config: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(root.join("config.json")).await.unwrap())
                 .unwrap();
@@ -2164,20 +2236,41 @@ mod tests {
         std::os::unix::fs::symlink(&data, &alias).unwrap();
         task.mounts[0].source = alias;
         assert!(rt
-            .write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
+            .write_bundle_config(
+                &root,
+                &task,
+                &root,
+                BundleMode::Isolated,
+                TaskCpu::quota(1024),
+                None
+            )
             .await
             .is_err());
         task.mounts[0].source = data;
         task.mounts[0].destination = PathBuf::from("/alias");
         assert!(rt
-            .write_bundle_config(&root, &task, &root, BundleMode::Isolated, 1024, None)
+            .write_bundle_config(
+                &root,
+                &task,
+                &root,
+                BundleMode::Isolated,
+                TaskCpu::quota(1024),
+                None
+            )
             .await
             .is_err());
         task.mounts.clear();
         let gate = SetupGate::for_test();
-        rt.write_bundle_config(&root, &task, &root, BundleMode::Isolated, 256, Some(&gate))
-            .await
-            .unwrap();
+        rt.write_bundle_config(
+            &root,
+            &task,
+            &root,
+            BundleMode::Isolated,
+            TaskCpu::quota(256),
+            Some(&gate),
+        )
+        .await
+        .unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
         assert_eq!(
@@ -2199,18 +2292,32 @@ mod tests {
             .insert("PATH".into(), "/var/lang/bin:/usr/bin".into());
         task.env
             .insert("LAMBDA_TASK_ROOT".into(), "/var/task".into());
-        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
-            .await
-            .unwrap();
+        rt.write_bundle_config(
+            &root,
+            &task,
+            &root,
+            BundleMode::HostNetwork,
+            TaskCpu::quota(1024),
+            None,
+        )
+        .await
+        .unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
         assert_eq!(value["process"]["cwd"], "/");
         tokio::fs::create_dir_all(root.join("var/task"))
             .await
             .unwrap();
-        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
-            .await
-            .unwrap();
+        rt.write_bundle_config(
+            &root,
+            &task,
+            &root,
+            BundleMode::HostNetwork,
+            TaskCpu::quota(1024),
+            None,
+        )
+        .await
+        .unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
         assert_eq!(value["process"]["cwd"], "/var/task");
@@ -2228,34 +2335,69 @@ mod tests {
         tokio::fs::symlink("real-task", root.join("var/task"))
             .await
             .unwrap();
-        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
-            .await
-            .unwrap();
+        rt.write_bundle_config(
+            &root,
+            &task,
+            &root,
+            BundleMode::HostNetwork,
+            TaskCpu::quota(1024),
+            None,
+        )
+        .await
+        .unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
         assert_eq!(value["process"]["cwd"], "/");
         task.working_dir = Some("/srv/app".into());
-        rt.write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
-            .await
-            .unwrap();
+        rt.write_bundle_config(
+            &root,
+            &task,
+            &root,
+            BundleMode::HostNetwork,
+            TaskCpu::quota(1024),
+            None,
+        )
+        .await
+        .unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
         assert_eq!(value["process"]["cwd"], "/srv/app");
         task.working_dir = Some("srv/app".into());
         assert!(rt
-            .write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
+            .write_bundle_config(
+                &root,
+                &task,
+                &root,
+                BundleMode::HostNetwork,
+                TaskCpu::quota(1024),
+                None
+            )
             .await
             .is_err());
         task.working_dir = None;
         for units in [0, 1, 10] {
             assert!(rt
-                .write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, units, None)
+                .write_bundle_config(
+                    &root,
+                    &task,
+                    &root,
+                    BundleMode::HostNetwork,
+                    TaskCpu::quota(units),
+                    None
+                )
                 .await
                 .is_err());
         }
         task.memory_mb = 0;
         assert!(rt
-            .write_bundle_config(&root, &task, &root, BundleMode::HostNetwork, 1024, None)
+            .write_bundle_config(
+                &root,
+                &task,
+                &root,
+                BundleMode::HostNetwork,
+                TaskCpu::quota(1024),
+                None
+            )
             .await
             .is_err());
         std::fs::remove_dir_all(root).unwrap();
@@ -2263,8 +2405,8 @@ mod tests {
 
     #[test]
     fn cpu_max_verification_rejects_unlimited_or_wrong_limits() {
-        assert!(cpu_quota(MIN_CPU_UNITS - 1).is_err());
-        assert!(cpu_quota(MIN_CPU_UNITS).is_ok());
+        assert!(cpu_quota(MIN_CPU_QUOTA_UNITS - 1).is_err());
+        assert!(cpu_quota(MIN_CPU_QUOTA_UNITS).is_ok());
         assert_eq!(cpu_quota(256).unwrap(), 25_000);
         assert_eq!(cpu_quota(u32::MAX).unwrap(), 419_430_399_902);
         assert!(cpu_limit_matches("25000 100000\n", 25_000));
@@ -2278,6 +2420,56 @@ mod tests {
             "-1 100000",
         ] {
             assert!(!cpu_limit_matches(value, 25_000), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn instance_bundle_keeps_cpu_shares_separate_from_the_absolute_ceiling() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let binary = root.join("runtime");
+        link_runtime_fixture(&binary, "oci-spec.sh").await;
+        let runtime = YoukiRuntime::new(binary);
+        let task = spec();
+        let mode = BundleMode::Task(TaskRootFilesystem::Writable, None);
+        for (cpu, quota, shares) in [
+            (TaskCpu::on_instance(2, None, 2).unwrap(), 200_000, Some(2)),
+            (
+                TaskCpu::on_instance(2, None, 256).unwrap(),
+                200_000,
+                Some(256),
+            ),
+            (
+                TaskCpu::on_instance(2, Some(512), 256).unwrap(),
+                50_000,
+                Some(256),
+            ),
+            (
+                TaskCpu::on_instance(2, Some(1), 2).unwrap(),
+                u64::from(MIN_CPU_QUOTA_UNITS) * CPU_PERIOD_US / u64::from(CPU_UNITS_PER_VCPU),
+                Some(2),
+            ),
+            (
+                TaskCpu::on_instance(2, Some(4_096), 256).unwrap(),
+                200_000,
+                Some(256),
+            ),
+            (TaskCpu::quota(256), 25_000, None),
+        ] {
+            runtime
+                .write_bundle_config(root, &task, root, mode, cpu, None)
+                .await
+                .unwrap();
+            let config: serde_json::Value =
+                serde_json::from_slice(&tokio::fs::read(root.join("config.json")).await.unwrap())
+                    .unwrap();
+            let cpu = &config["linux"]["resources"]["cpu"];
+            assert_eq!(cpu["period"], 100_000);
+            assert_eq!(cpu["quota"], quota);
+            assert_eq!(
+                cpu.get("shares").and_then(serde_json::Value::as_u64),
+                shares
+            );
         }
     }
 

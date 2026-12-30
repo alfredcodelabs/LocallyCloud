@@ -141,6 +141,7 @@ struct InstanceBoot {
 pub(super) struct Ec2TaskBoot {
     _placement: tokio::sync::OwnedMutexGuard<()>,
     lifetime: Ec2HostLifetime,
+    pub vcpus: u32,
 }
 
 #[derive(Clone)]
@@ -342,6 +343,7 @@ impl Ec2OciRuntime {
                 stopping: boot.stopping.subscribe(),
                 completed,
             },
+            vcpus: boot.capacity.vcpus,
         })
     }
 }
